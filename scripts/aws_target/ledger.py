@@ -49,6 +49,7 @@ SpendingPurpose = Literal["deployment", "start", "admission"]
 ChargeKind = Literal["instance", "fixed", "explorer", "reconciliation", "transfer"]
 
 LEDGER_VERSION = 2
+_GATE_START_VERSION = 3
 LAUNCH_JOURNAL_LOCK = "cloud-gate-launches.lock"
 
 
@@ -1519,56 +1520,7 @@ def _decode(row: dict[str, object], *, reuse: _LedgerRows | None = None) -> Ledg
                 evidence.gate_reservations.append(cached[1])
                 reservations[attempt] = cached
                 continue
-        status = mapping(item['state'])
-        kind = text(status, 'kind')
-        if kind == 'pending':
-            gate_state = GateLaunchPending()
-        elif kind == 'running':
-            gate_state = GateRunning(text(status, 'instance_id'))
-        elif kind == 'absent':
-            gate_state = GateAbsent(instant(status, 'at'))
-        elif kind == 'terminated':
-            additional = (tuple(text(row, 'id') for row in rows(status, 'additional_instances'))
-                          if 'additional_instances' in status else ())
-            gate_state = GateTerminated(instant(status, 'at'), text(status, 'instance_id'), additional)
-        else:
-            raise LedgerUnavailable('unknown gate reservation state')
-        cleanup = GATE_CLEANUP_NOT_STARTED
-        if 'cleanup' in item:
-            saved = mapping(item['cleanup'])
-            instances = tuple(text(instance, 'id') for instance in rows(saved, 'instances'))
-            if not isinstance(gate_state, (GateRunning, GateLaunchPending)) or not instances:
-                raise LedgerUnavailable('Invalid gate cleanup state')
-            result_seen_at = instant(saved, 'result_seen_at') if 'result_seen_at' in saved else GATE_RESULT_NOT_RECEIVED
-            cleanup = GateCleanupPending(GateCleanupTargets(text(saved, 'region'), instances), result_seen_at)
-        transfer: GpuBundleTransfer | NoGpuBundleTransfer = NoGpuBundleTransfer()
-        if 'gpu_bundle_transfer' in item:
-            saved = mapping(item['gpu_bundle_transfer'])
-            transfer = GpuBundleTransfer(nonnegative_integer(saved, 'size_bytes'), money(text(saved, 'usd')))
-        reservation = GateReservation(
-            attempt, instant(item, 'at'), instant(item, 'expires'),
-            money(text(item, 'usd_per_hour')), money(text(item, 'allowance_usd')), gate_state,
-            str(item.get('instance_type', '')),
-            BoxRate(money(str(item.get('applied_usd_per_hour', item['usd_per_hour']))),
-                    str(item.get('rate_source', 'spot_max_usd_per_hour'))), str(item.get('region', '')),
-            tuple((text(rate, 'day'), BoxRate(money(text(rate, 'usd_per_hour')), text(rate, 'source')))
-                  for rate in rows(item, 'day_rates')) if 'day_rates' in item else (),
-            GateAllowance(money(text(mapping(item['booked_allowance']), 'usd')),
-                          text(mapping(item['booked_allowance']), 'source'))
-            if item.get('booked_allowance') is not None else GateAllowanceUnpriced(),
-            GateWorkerOwner(instant(mapping(item['owner']), 'pid'), text(mapping(item['owner']), 'start'),
-                            text(mapping(item['owner']), 'folder')) if item.get('owner') else GateOwnerUnknown(),
-            str(item.get('mode', '')),
-            GateTrialBudget(text(mapping(item['trial']), 'trial_id'), money(text(mapping(item['trial']), 'limit_usd')))
-            if item.get('trial') else NoGateTrial(), int(str(item.get('root_gib', 0))),
-            text(item, 'placement_claim') if 'placement_claim' in item else '', cleanup,
-            daily_limit_scope(text(item, OUTSIDE_DAILY_LIMIT)) if OUTSIDE_DAILY_LIMIT in item else COUNTED_IN_DAILY_LIMIT,
-            transfer,
-            running_started_at=instant(item, 'running_started_at') if 'running_started_at' in item else None,
-            termination_observed_at=instant(item, 'termination_observed_at') if 'termination_observed_at' in item else None,
-            termination_reason_code=text(item, 'termination_reason_code') if 'termination_reason_code' in item else '',
-            instance_last_seen_at=instant(item, 'instance_last_seen_at') if 'instance_last_seen_at' in item else None,
-            guest_boot_at=instant(item, 'guest_boot_at') if 'guest_boot_at' in item else None)
+        reservation = _decode_gate_reservation(item, attempt)
         evidence.gate_reservations.append(reservation)
         if reuse is not None:
             reservations[attempt] = (signature, reservation)
@@ -1640,6 +1592,59 @@ def _decode(row: dict[str, object], *, reuse: _LedgerRows | None = None) -> Ledg
     return evidence
 
 
+def _decode_gate_reservation(item: dict[str, object], attempt: str) -> GateReservation:
+    status = mapping(item['state'])
+    kind = text(status, 'kind')
+    if kind == 'pending':
+        gate_state = GateLaunchPending()
+    elif kind == 'running':
+        gate_state = GateRunning(text(status, 'instance_id'))
+    elif kind == 'absent':
+        gate_state = GateAbsent(instant(status, 'at'))
+    elif kind == 'terminated':
+        additional = (tuple(text(row, 'id') for row in rows(status, 'additional_instances'))
+                      if 'additional_instances' in status else ())
+        gate_state = GateTerminated(instant(status, 'at'), text(status, 'instance_id'), additional)
+    else:
+        raise LedgerUnavailable('unknown gate reservation state')
+    cleanup = GATE_CLEANUP_NOT_STARTED
+    if 'cleanup' in item:
+        saved = mapping(item['cleanup'])
+        instances = tuple(text(instance, 'id') for instance in rows(saved, 'instances'))
+        if not isinstance(gate_state, (GateRunning, GateLaunchPending)) or not instances:
+            raise LedgerUnavailable('Invalid gate cleanup state')
+        result_seen_at = instant(saved, 'result_seen_at') if 'result_seen_at' in saved else GATE_RESULT_NOT_RECEIVED
+        cleanup = GateCleanupPending(GateCleanupTargets(text(saved, 'region'), instances), result_seen_at)
+    transfer: GpuBundleTransfer | NoGpuBundleTransfer = NoGpuBundleTransfer()
+    if 'gpu_bundle_transfer' in item:
+        saved = mapping(item['gpu_bundle_transfer'])
+        transfer = GpuBundleTransfer(nonnegative_integer(saved, 'size_bytes'), money(text(saved, 'usd')))
+    return GateReservation(
+        attempt, instant(item, 'at'), instant(item, 'expires'),
+        money(text(item, 'usd_per_hour')), money(text(item, 'allowance_usd')), gate_state,
+        str(item.get('instance_type', '')),
+        BoxRate(money(str(item.get('applied_usd_per_hour', item['usd_per_hour']))),
+                str(item.get('rate_source', 'spot_max_usd_per_hour'))), str(item.get('region', '')),
+        tuple((text(rate, 'day'), BoxRate(money(text(rate, 'usd_per_hour')), text(rate, 'source')))
+              for rate in rows(item, 'day_rates')) if 'day_rates' in item else (),
+        GateAllowance(money(text(mapping(item['booked_allowance']), 'usd')),
+                      text(mapping(item['booked_allowance']), 'source'))
+        if item.get('booked_allowance') is not None else GateAllowanceUnpriced(),
+        GateWorkerOwner(instant(mapping(item['owner']), 'pid'), text(mapping(item['owner']), 'start'),
+                        text(mapping(item['owner']), 'folder')) if item.get('owner') else GateOwnerUnknown(),
+        str(item.get('mode', '')),
+        GateTrialBudget(text(mapping(item['trial']), 'trial_id'), money(text(mapping(item['trial']), 'limit_usd')))
+        if item.get('trial') else NoGateTrial(), int(str(item.get('root_gib', 0))),
+        text(item, 'placement_claim') if 'placement_claim' in item else '', cleanup,
+        daily_limit_scope(text(item, OUTSIDE_DAILY_LIMIT)) if OUTSIDE_DAILY_LIMIT in item else COUNTED_IN_DAILY_LIMIT,
+        transfer,
+        running_started_at=instant(item, 'running_started_at') if 'running_started_at' in item else None,
+        termination_observed_at=instant(item, 'termination_observed_at') if 'termination_observed_at' in item else None,
+        termination_reason_code=text(item, 'termination_reason_code') if 'termination_reason_code' in item else '',
+        instance_last_seen_at=instant(item, 'instance_last_seen_at') if 'instance_last_seen_at' in item else None,
+        guest_boot_at=instant(item, 'guest_boot_at') if 'guest_boot_at' in item else None)
+
+
 def _hana_exposure_state(record: dict[str, object]) -> HanaExposureOpen | HanaExposureClosed:
     state = mapping(record.get('state'))
     if state.get('kind') == 'open':
@@ -1706,40 +1711,7 @@ def _encode(state: LedgerEvidence) -> dict[str, object]:
                                      for row in state.charge_read_failures]}
            if state.charge_read_failures else {}),
         **({'cost_explorer_reads': list(state.cost_explorer_reads)} if state.cost_explorer_reads else {}),
-        'gate_reservations': [
-            {'attempt': r.attempt, 'at': r.at, 'expires': r.expires, 'usd_per_hour': str(r.usd_per_hour),
-             'allowance_usd': str(r.allowance_usd), 'instance_type': r.instance_type, 'region': r.region,
-             'mode': r.mode, 'root_gib': r.root_gib,
-             **({'running_started_at': r.running_started_at} if r.running_started_at is not None else {}),
-             **({'termination_observed_at': r.termination_observed_at} if r.termination_observed_at is not None else {}),
-             **({'termination_reason_code': r.termination_reason_code} if r.termination_reason_code else {}),
-             **({'instance_last_seen_at': r.instance_last_seen_at} if r.instance_last_seen_at is not None else {}),
-             **({'guest_boot_at': r.guest_boot_at} if r.guest_boot_at is not None else {}),
-             **({'gpu_bundle_transfer': {'size_bytes': r.gpu_bundle_transfer.size_bytes, 'usd': str(r.gpu_bundle_transfer.usd)}}
-                if isinstance(r.gpu_bundle_transfer, GpuBundleTransfer) else {}),
-             **({'placement_claim': r.placement_claim} if r.placement_claim else {}),
-             **({OUTSIDE_DAILY_LIMIT: r.daily_limit.words} if isinstance(r.daily_limit, OutsideDailyLimit) else {}),
-             **({'cleanup': {
-                 'region': r.cleanup.targets.region,
-                 'instances': [{'id': value} for value in r.cleanup.targets.instances],
-                 **({'result_seen_at': r.cleanup.result_seen_at} if isinstance(r.cleanup.result_seen_at, int) else {})}}
-                if isinstance(r.cleanup, GateCleanupPending) else {}),
-             'trial': {'trial_id': r.trial.trial_id, 'limit_usd': str(r.trial.limit_usd)}
-                      if isinstance(r.trial, GateTrialBudget) else None,
-             'owner': {'pid': r.owner.pid, 'start': r.owner.start, 'folder': r.owner.folder}
-                      if isinstance(r.owner, GateWorkerOwner) else None,
-             'booked_allowance': {'usd': str(r.booked_allowance.usd), 'source': r.booked_allowance.source}
-                                 if isinstance(r.booked_allowance, GateAllowance) else None,
-             'day_rates': [{'day': day, 'usd_per_hour': str(rate.usd_per_hour), 'source': rate.source}
-                           for day, rate in r.day_rates],
-             'applied_usd_per_hour': str(r.rate.usd_per_hour), 'rate_source': r.rate.source, 'state':
-             {'kind': 'pending'} if isinstance(r.state, GateLaunchPending) else
-             {'kind': 'running', 'instance_id': r.state.instance_id} if isinstance(r.state, GateRunning) else
-             {'kind': 'absent', 'at': r.state.at} if isinstance(r.state, GateAbsent) else
-             {'kind': 'terminated', 'at': r.state.at, 'instance_id': r.state.instance_id,
-              **({'additional_instances': [{'id': value} for value in r.state.additional_instances]}
-                 if r.state.additional_instances else {})}}
-            for r in state.gate_reservations],
+        'gate_reservations': [_encode_gate_reservation(row) for row in state.gate_reservations],
         "compute_requests": [
             {'at': r.at, 'stack': r.stack, 'region': r.region, 'spot_max_usd_per_hour': str(r.spot_max_usd_per_hour),
              'request_id': r.request_id,
@@ -1747,6 +1719,43 @@ def _encode(state: LedgerEvidence) -> dict[str, object]:
              {'outcome': 'instance', 'at': r.resolution.at, 'instance_id': r.resolution.instance_id}
              if isinstance(r.resolution, ComputeInstanceConfirmed) else {'outcome': 'absent', 'at': r.resolution.at}}
             for r in state.compute_requests],
+    }
+
+
+def _encode_gate_reservation(r: GateReservation) -> dict[str, object]:
+    return {
+        'attempt': r.attempt, 'at': r.at, 'expires': r.expires, 'usd_per_hour': str(r.usd_per_hour),
+        'allowance_usd': str(r.allowance_usd), 'instance_type': r.instance_type, 'region': r.region,
+        'mode': r.mode, 'root_gib': r.root_gib,
+        **({'running_started_at': r.running_started_at} if r.running_started_at is not None else {}),
+        **({'termination_observed_at': r.termination_observed_at} if r.termination_observed_at is not None else {}),
+        **({'termination_reason_code': r.termination_reason_code} if r.termination_reason_code else {}),
+        **({'instance_last_seen_at': r.instance_last_seen_at} if r.instance_last_seen_at is not None else {}),
+        **({'guest_boot_at': r.guest_boot_at} if r.guest_boot_at is not None else {}),
+        **({'gpu_bundle_transfer': {'size_bytes': r.gpu_bundle_transfer.size_bytes, 'usd': str(r.gpu_bundle_transfer.usd)}}
+           if isinstance(r.gpu_bundle_transfer, GpuBundleTransfer) else {}),
+        **({'placement_claim': r.placement_claim} if r.placement_claim else {}),
+        **({OUTSIDE_DAILY_LIMIT: r.daily_limit.words} if isinstance(r.daily_limit, OutsideDailyLimit) else {}),
+        **({'cleanup': {
+            'region': r.cleanup.targets.region,
+            'instances': [{'id': value} for value in r.cleanup.targets.instances],
+            **({'result_seen_at': r.cleanup.result_seen_at} if isinstance(r.cleanup.result_seen_at, int) else {})}}
+           if isinstance(r.cleanup, GateCleanupPending) else {}),
+        'trial': {'trial_id': r.trial.trial_id, 'limit_usd': str(r.trial.limit_usd)}
+                 if isinstance(r.trial, GateTrialBudget) else None,
+        'owner': {'pid': r.owner.pid, 'start': r.owner.start, 'folder': r.owner.folder}
+                 if isinstance(r.owner, GateWorkerOwner) else None,
+        'booked_allowance': {'usd': str(r.booked_allowance.usd), 'source': r.booked_allowance.source}
+                            if isinstance(r.booked_allowance, GateAllowance) else None,
+        'day_rates': [{'day': day, 'usd_per_hour': str(rate.usd_per_hour), 'source': rate.source}
+                      for day, rate in r.day_rates],
+        'applied_usd_per_hour': str(r.rate.usd_per_hour), 'rate_source': r.rate.source, 'state':
+        {'kind': 'pending'} if isinstance(r.state, GateLaunchPending) else
+        {'kind': 'running', 'instance_id': r.state.instance_id} if isinstance(r.state, GateRunning) else
+        {'kind': 'absent', 'at': r.state.at} if isinstance(r.state, GateAbsent) else
+        {'kind': 'terminated', 'at': r.state.at, 'instance_id': r.state.instance_id,
+         **({'additional_instances': [{'id': value} for value in r.state.additional_instances]}
+            if r.state.additional_instances else {})}
     }
 
 
@@ -3004,6 +3013,166 @@ def _limit_amount(old_usage: Decimal, adjustment: Decimal, reserves: Decimal) ->
     return _LimitAmount(old_usage + adjustment, adjustment, reserves)
 
 
+def _reservation_period_totals(state: LedgerEvidence, settings: SpendingSettings, now: int,
+                               fixed: tuple[Decimal, Decimal], readings: Sequence[ChargeRead],
+                               complete_days: Sequence[CompleteDayAmount], memory: _GatePricing | None = None, *,
+                               daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
+                               ) -> Iterator[tuple[Literal['daily', 'monthly'], str, _LimitAmount]]:
+    """Calculate the spend and reserves for each period a gate can affect."""
+    days = _gate_spend_days(state, settings, readings, now, reserve=True, memory=memory)
+    intervals = tuple(charge for day in days for charge in day.intervals)
+    zone = settings.accounting_zone
+    today = datetime.fromtimestamp(now, zone).date().isoformat()
+    daily, monthly = spending_periods(intervals, zone)
+    outside = outside_daily_limit_sources(state.gate_reservations)
+    outside |= frozenset(row.source for row in state.gpu_closure_copies if isinstance(row.daily_limit, OutsideDailyLimit))
+    counted, _ = spending_periods(tuple(charge for charge in intervals if charge.source not in outside), zone)
+    for day in daily if isinstance(daily_limit, CountedInDailyLimit) else ():
+        if day >= today:
+            bounds = period_bounds(date.fromisoformat(day), zone)
+            adjustment = complete_day_adjustment(complete_days, intervals, state.gate_reservations, *bounds)
+            yield 'daily', day, _limit_amount(counted.get(day, Decimal(0)), adjustment, fixed[0])
+    for month, amount in monthly.items():
+        if month >= today[:7]:
+            bounds = _month_bounds(date.fromisoformat(month + '-01'), zone)
+            adjustment = complete_day_adjustment(complete_days, intervals, state.gate_reservations, *bounds)
+            yield 'monthly', month, _limit_amount(amount, adjustment, fixed[1])
+
+
+@dataclass(frozen=True)
+class _GateStartBooking:
+    number: int
+    reservation: GateReservation
+
+
+@dataclass(frozen=True)
+class _GateStartRecord:
+    epoch: str
+    revision: int
+    last_booking_number: int
+    spending_inputs: str
+    as_of: int
+    bookings: tuple[_GateStartBooking, ...]
+    daily: Mapping[str, _LimitAmount]
+    monthly: Mapping[str, _LimitAmount]
+    trials: Mapping[str, tuple[Decimal, Decimal]]
+
+    def encode(self) -> dict[str, object]:
+        def periods(totals: Mapping[str, _LimitAmount]) -> dict[str, object]:
+            return {key: {'adjusted_usage_usd': str(value.adjusted_usage),
+                          'bill_adjustment_usd': str(value.adjustment), 'reserve_usd': str(value.reserves)}
+                    for key, value in totals.items()}
+
+        return {'version': _GATE_START_VERSION, 'epoch': self.epoch, 'revision': self.revision,
+                'last_booking_number': self.last_booking_number, 'spending_inputs': self.spending_inputs,
+                'as_of': self.as_of,
+                'gate_reservations': [dict(_encode_gate_reservation(row.reservation), booking_number=row.number)
+                                      for row in self.bookings],
+                'spending_totals': {'daily': periods(self.daily), 'monthly': periods(self.monthly),
+                    'trials': {trial: {'limit_usd': str(limit), 'usd': str(usd)}
+                               for trial, (limit, usd) in self.trials.items()}}}
+
+    @classmethod
+    def decode(cls, document: dict[str, object]) -> _GateStartRecord:
+        if document.get('version') != _GATE_START_VERSION:
+            raise LedgerUnavailable('unsupported gate start record version')
+        maximum = nonnegative_integer(document, 'last_booking_number')
+        bookings = tuple(_GateStartBooking(nonnegative_integer(item, 'booking_number'),
+                                           _decode_gate_reservation(item, text(item, 'attempt')))
+                         for item in rows(document, 'gate_reservations'))
+        if (any(not 0 < row.number <= maximum or not gate_is_open(row.reservation) for row in bookings)
+                or len({row.number for row in bookings}) != len(bookings)
+                or len({row.reservation.attempt for row in bookings}) != len(bookings)):
+            raise LedgerUnavailable('invalid gate start bookings')
+        totals = mapping(document['spending_totals'])
+
+        def periods(key: str) -> dict[str, _LimitAmount]:
+            result: dict[str, _LimitAmount] = {}
+            for period, raw in mapping(totals[key]).items():
+                amount = mapping(raw)
+                result[period] = _LimitAmount(conf.decimal(text(amount, 'adjusted_usage_usd')),
+                    conf.decimal(text(amount, 'bill_adjustment_usd')), money(text(amount, 'reserve_usd')))
+            return result
+
+        trials: dict[str, tuple[Decimal, Decimal]] = {}
+        for trial, raw in mapping(totals['trials']).items():
+            amount = mapping(raw)
+            trials[trial] = money(text(amount, 'limit_usd')), money(text(amount, 'usd'))
+        return cls(text(document, 'epoch'), nonnegative_integer(document, 'revision'), maximum,
+                   text(document, 'spending_inputs'), instant(document, 'as_of'), bookings,
+                   periods('daily'), periods('monthly'), trials)
+
+
+@dataclass(frozen=True)
+class _PreparedGateStart:
+    inputs: _GateStartInputs
+    record: _GateStartRecord
+    ended: tuple[_GateStartBooking, ...]
+
+
+class _GateBookingHistory:
+    def __init__(self, directory: Path) -> None:
+        self.path: Path = directory / 'cost-ledger-history.sqlite'
+
+    def write(self, epoch: str, bookings: Sequence[_GateStartBooking]) -> None:
+        """Save each confirmed outcome once before removing its open booking."""
+        values: list[tuple[str, str, int, str, int, int, int, str, str, str, str]] = []
+        for booking in bookings:
+            reservation = booking.reservation
+            state = reservation.state
+            if not isinstance(state, (GateAbsent, GateTerminated)):
+                raise LedgerUnavailable('an open booking cannot enter ended history')
+            start = reservation.at
+            outcome = 'absent' if isinstance(state, GateAbsent) else 'terminated'
+            seconds = 0 if isinstance(state, GateAbsent) else max(0, state.at - start)
+            values.append((f'{epoch}:{booking.number}', epoch, booking.number, reservation.attempt,
+                           start, state.at, seconds, reservation.region, reservation.instance_type, outcome,
+                           json.dumps(_encode_gate_reservation(reservation), separators=(',', ':'))))
+        try:
+            with closing(sqlite3.connect(self.path)) as db, db:
+                db.execute('PRAGMA synchronous=FULL').close()
+                db.execute('''CREATE TABLE IF NOT EXISTS bookings (
+                    booking_id TEXT PRIMARY KEY NOT NULL,
+                    epoch TEXT NOT NULL,
+                    booking_number INTEGER NOT NULL,
+                    attempt TEXT NOT NULL,
+                    usage_start INTEGER NOT NULL,
+                    usage_end INTEGER NOT NULL,
+                    seconds INTEGER NOT NULL,
+                    region TEXT NOT NULL,
+                    instance_type TEXT NOT NULL,
+                    outcome TEXT NOT NULL CHECK (outcome IN ('absent', 'terminated')),
+                    reservation TEXT NOT NULL,
+                    UNIQUE (epoch, attempt)
+                )''').close()
+                db.executemany('''INSERT INTO bookings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(booking_id) DO NOTHING''', values).close()
+            sync_folder(self.path.parent)
+        except (OSError, sqlite3.Error) as error:
+            raise LedgerUnavailable(f'ended booking history is unavailable: {error}') from error
+
+def _gate_start_totals(state: LedgerEvidence, settings: SpendingSettings, now: int,
+                       fixed: tuple[Decimal, Decimal], readings: Sequence[ChargeRead],
+                       complete_days: Sequence[CompleteDayAmount]
+                       ) -> tuple[dict[str, _LimitAmount], dict[str, _LimitAmount], dict[str, tuple[Decimal, Decimal]]]:
+    daily: dict[str, _LimitAmount] = {}
+    monthly: dict[str, _LimitAmount] = {}
+    for period, key, amount in _reservation_period_totals(state, settings, now, fixed, readings, complete_days):
+        (daily if period == 'daily' else monthly)[key] = amount
+    trials: dict[str, tuple[Decimal, Decimal]] = {}
+
+    def book(trial: GateTrialBudget, usd: Decimal) -> None:
+        previous_limit, previous_usd = trials.get(trial.trial_id, (trial.limit_usd, Decimal(0)))
+        trials[trial.trial_id] = min(trial.limit_usd, previous_limit), previous_usd + usd
+
+    for row in state.gate_reservations:
+        if isinstance(row.trial, GateTrialBudget):
+            book(row.trial, trial_gate_cost(row, settings.box_minimum_seconds))
+    for copy in state.gpu_closure_copies:
+        book(copy.trial, copy.transfer.usd)
+    return daily, monthly, trials
+
+
 @dataclass(frozen=True)
 class _GuardAccrual:
     amount: _LimitAmount
@@ -3404,6 +3573,55 @@ class CostLedger:
     def read_snapshot(self) -> LedgerEvidence:
         """Read the published evidence without creating coordination files."""
         return self._read()
+
+    def stage_gate_start(self, staging: Path, settings_path: Path, now: int) -> None:
+        """Stage the start record and its history without replacing the live ledger."""
+        if staging.resolve() == self.directory.resolve() or (staging / self.path.name).exists():
+            raise LedgerUnavailable('the gate start staging directory already has a ledger')
+        prepared = self._prepare_gate_start(settings_path, now)
+        staging.mkdir(parents=True, exist_ok=True)
+        _GateBookingHistory(staging).write(prepared.record.epoch, prepared.ended)
+        document = prepared.record.encode()
+        _ = _GateStartRecord.decode(document)
+        # The staging directory has no active readers. Only its JSON file commits the pair.
+        with (self.directory / 'cost-ledger.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if self._gate_start_inputs(settings_path) != prepared.inputs:
+                raise SpendingInputsChanged('Cost files changed during the spending check')
+            saved = staging / self.path.name
+            if saved.exists():
+                raise LedgerUnavailable('the gate start staging directory already has a ledger')
+            write_text_atomic(saved, json.dumps(document, separators=(',', ':')) + '\n')
+
+    def _prepare_gate_start(self, settings_path: Path, now: int) -> _PreparedGateStart:
+        """Prepare the compact record and ended bookings from a stable revision."""
+        inputs = self._gate_start_inputs(settings_path)
+        policy = read_settings(settings_path)
+        state = self._reconciled_snapshot(now)
+        costs = _charges(state, policy, now, current_window=True, require_fresh=False)
+        readings = self.read_bills()
+        self.price_gates(state, readings, now)
+        fixed = _fixed_reserve(state, policy, costs, readings, now)
+        complete = self.read_complete_day_amounts(policy, now)
+        daily, monthly, trials = _gate_start_totals(state, policy, now, fixed, readings, complete)
+        open_bookings: list[_GateStartBooking] = []
+        ended: list[_GateStartBooking] = []
+        for number, reservation in enumerate(state.gate_reservations, start=1):
+            (open_bookings if gate_is_open(reservation) else ended).append(_GateStartBooking(number, reservation))
+        if self._gate_start_inputs(settings_path) != inputs:
+            raise SpendingInputsChanged('Cost files changed during the spending check')
+        record = _GateStartRecord(uuid4().hex, 0, len(state.gate_reservations), inputs.spending_revision,
+                                  now, tuple(open_bookings), daily, monthly, trials)
+        return _PreparedGateStart(inputs, record, tuple(ended))
+
+    def _gate_start_inputs(self, settings_path: Path) -> _GateStartInputs:
+        charges = self.bill_paths()
+        hana = sorted((self.directory / 'hana' / 'provider').glob('*.json'))
+        files = (settings_path, conf.path('cloud_gate'), conf.repository_root() / 'config' / 'cloud_gate.conf',
+                 self.launch_history_path,
+                 self.directory / 'spot-prices.json', *charges, *hana)
+        inputs = tuple((str(path), _spending_file_version(path)) for path in files)
+        return _GateStartInputs(_spending_file_version(self.path), sha256(repr(inputs).encode()).hexdigest())
 
     def gate_claim_reservations(self, claim_id: str) -> tuple[GateReservation, ...]:
         """Read the reservations for a placement claim without the account lock."""
@@ -4023,30 +4241,12 @@ class CostLedger:
         daily_limit is the scope of the booking under check: a booking outside the daily limit meets only the
         monthly limit. The daily count of every booking leaves out the runs outside the daily limit.
         """
-        days = _gate_spend_days(state, settings, readings, now, reserve=True, memory=memory)
-        fixed_daily, fixed_monthly = fixed
-        today = datetime.fromtimestamp(now, settings.accounting_zone).date().isoformat()
-        intervals = tuple(charge for day in days for charge in day.intervals)
-        zone = settings.accounting_zone
-        daily, monthly = spending_periods(intervals, zone)
-        outside = outside_daily_limit_sources(state.gate_reservations)
-        outside |= frozenset(row.source for row in state.gpu_closure_copies if isinstance(row.daily_limit, OutsideDailyLimit))
-        counted, _months = spending_periods(tuple(charge for charge in intervals if charge.source not in outside), zone)
-        for day in daily if isinstance(daily_limit, CountedInDailyLimit) else ():
-            amount = counted.get(day, Decimal(0))
-            if day >= today:
-                bounds = period_bounds(date.fromisoformat(day), zone)
-                adjustment = complete_day_adjustment(complete_days, intervals, state.gate_reservations, *bounds)
-                count = _limit_amount(amount, adjustment, fixed_daily).limit_count
-                if count >= settings.daily_limit_usd:
-                    return LimitBreach('daily', day, count, settings.daily_limit_usd)
-        for month, amount in monthly.items():
-            if month >= today[:7]:
-                adjustment = complete_day_adjustment(complete_days, intervals, state.gate_reservations,
-                                                     *_month_bounds(date.fromisoformat(month + '-01'), zone))
-                count = _limit_amount(amount, adjustment, fixed_monthly).limit_count
-                if count >= settings.monthly_limit_usd:
-                    return LimitBreach('monthly', month, count, settings.monthly_limit_usd)
+        totals = _reservation_period_totals(state, settings, now, fixed, readings, complete_days, memory,
+                                           daily_limit=daily_limit)
+        for period, key, amount in totals:
+            limit = settings.daily_limit_usd if period == 'daily' else settings.monthly_limit_usd
+            if amount.limit_count >= limit:
+                return LimitBreach(period, key, amount.limit_count, limit)
         return WithinLimits()
 
 
@@ -4618,6 +4818,12 @@ class _SpendingFileVersion:
 @dataclass(frozen=True)
 class _SpendingFileMissing:
     """The file did not exist when the spending check read it."""
+
+
+@dataclass(frozen=True)
+class _GateStartInputs:
+    ledger: _SpendingFileVersion | _SpendingFileMissing
+    spending_revision: str
 
 
 def _spending_file_version(path: Path) -> _SpendingFileVersion | _SpendingFileMissing:

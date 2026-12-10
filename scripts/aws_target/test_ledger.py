@@ -30,7 +30,7 @@ from scripts.aws_target.ledger_test_support import (
 )
 from scripts.buildlog import aws_costs, store
 from scripts.lib import conf, process_stop
-from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, write_text_atomic
+from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, sync_folder, write_text_atomic
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff
 from scripts.production.staff_test_support import duty_holder_fixture
@@ -1776,11 +1776,46 @@ class LedgerTests(CostFixture):
             state.gate_reservations.extend((booking, ended))
 
         self.assertEqual(self.book.recheck_gate_booking(self.settings, booking.attempt, now), '')
+        before = self.root / 'before'
+        self.book.stage_gate_start(before, self.settings, now)
         self.write_complete_bill_fixture(ledger.ChargeRead('2026-01-15', now, self.start, midnight,
             Decimal(10), Decimal(0), Decimal(0), (
                 ledger.UsageTypeCost('USE2-SpotUsage:m7a.4xlarge', Decimal(10), Decimal(24)),)))
 
         self.assertEqual(self.book.recheck_gate_booking(self.settings, booking.attempt, now), 'monthly_limit')
+        after = self.root / 'after'
+        self.book.stage_gate_start(after, self.settings, now)
+        for folder, allows in ((before, True), (after, False)):
+            with self.subTest(allows=allows):
+                document = ledger.mapping(cast(object, json.loads((folder / self.book.path.name).read_text())))
+                totals = ledger.mapping(document['spending_totals'])
+                amount = ledger.mapping(ledger.mapping(totals['monthly'])['2026-01'])
+                count = Decimal(ledger.text(amount, 'adjusted_usage_usd')) + Decimal(ledger.text(amount, 'reserve_usd'))
+                self.assertEqual(count < 5, allows)
+                row, = ledger.rows(document, 'gate_reservations')
+                self.assertEqual(row['attempt'], booking.attempt)
+                self.assertEqual(row['booking_number'], 1)
+                with closing(sqlite3.connect(folder / 'cost-ledger-history.sqlite')) as db:
+                    with closing(db.execute('SELECT booking_id, attempt, usage_start, usage_end, seconds, outcome '
+                                            'FROM bookings')) as result:
+                        self.assertEqual(result.fetchall(), [(f"{document['epoch']}:2", ended.attempt,
+                            self.start, midnight, 86400, 'terminated')])
+
+    def test_gate_start_staging_refuses_a_changed_spending_revision(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        staging = self.root / 'staging'
+        def change_bill_revision(directory: Path) -> None:
+            sync_folder(directory)
+            if directory == staging:
+                self.costs({'monthly_limit_usd': '5'})
+
+        previous = self.book.path.read_bytes()
+        with mock.patch.object(ledger, 'sync_folder', side_effect=change_bill_revision):
+            with self.assertRaises(ledger.SpendingInputsChanged):
+                self.book.stage_gate_start(staging, self.settings, self.start + 1)
+        self.assertFalse((staging / self.book.path.name).exists())
+        self.assertEqual(self.book.path.read_bytes(), previous)
 
     def test_price_refresh_uses_the_configured_interval_across_restart(self) -> None:
         calls: list[int] = []
