@@ -86,6 +86,8 @@ Both pushes stay silent when each Claude group on the account has a queued move 
 The capacity check applies to moves set at 0% and uses only target evidence.
 The check includes producers, showrunners, and units.
 The low quota push requires units or showrunners on the account.
+The low quota check reads the current role selections after it runs due moves.
+It excludes roles that now select a different account.
 Role history removes consumed entries from coverage.
 Both pushes stay silent when the move queue is unreadable.
 The check reports unavailable role history and leaves recovery to the move runner.

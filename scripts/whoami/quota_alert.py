@@ -1086,19 +1086,31 @@ def _recover_workers(
     return recovery.readings
 
 
-def claude_roles(note: AgentNote, selection: ClaudeAccountsInUse) -> tuple[str, ...]:
-    """Roles come from the account configuration written on the note."""
-    del selection
-    return note.get_list("role") if note.tool == "claude" else ()
-
-
-_ROLE_GROUPS = {"unit": "units", "unit directors": "units", "units": "units",
-                "showrunner": "showrunners", "showrunners": "showrunners",
-                "producer": "producers", "producers": "producers", "worker": "workers", "workers": "workers"}
+_ROLE_GROUPS: dict[str, role_map.Role] = {
+    "unit": "units", "unit directors": "units", "units": "units",
+    "showrunner": "showrunners", "showrunners": "showrunners",
+    "producer": "producers", "producers": "producers", "worker": "workers", "workers": "workers",
+}
 
 
 def _claude_move_groups(roles: tuple[str, ...]) -> tuple[role_map.ClaudeGroup, ...]:
     return tuple(group for group in role_map.CLAUDE_GROUPS if any(_ROLE_GROUPS.get(role) == group for role in roles))
+
+
+def _claude_roles_on_account(label: str, roles: tuple[str, ...]) -> tuple[str, ...]:
+    """Keep note roles with the same account selection or with no selection."""
+    selections: Mapping[str, object] = role_map.read_authoritative_role_map().groups
+    current: list[str] = []
+    for role in roles:
+        group = _ROLE_GROUPS.get(role)
+        if group is not None and group != "workers":
+            effective = role_map.effective_claude_group(selections, group)
+            selected = cast(role_map.StoredGroupSelection | str | None, selections.get(effective))
+            target = selected["label"] if isinstance(selected, dict) else selected
+            if target is not None and note_file.canonical_label(target) != label:
+                continue
+        current.append(role)
+    return tuple(current)
 
 
 def push_roles(roles: tuple[str, ...]) -> str:
@@ -1234,19 +1246,18 @@ def _claude_quota_sender() -> bool:
     return socket.gethostname().split(".", 1)[0] == role_map.ROLE_MAP_HOST
 
 
-def claude_next_move_push(note: AgentNote, selection: ClaudeAccountsInUse, now: datetime) -> QuotaNotice:
+def claude_next_move_push(note: AgentNote, now: datetime) -> QuotaNotice:
     """A phone reminder only when an in-use account has an uncovered group."""
     from scripts.notify.push_texts import render
 
     if not _claude_quota_sender():
         return QuotaStatusNote(note.label, "only natedev sends Claude quota pushes")
-    roles = claude_roles(note, selection)
-    groups = _claude_move_groups(roles)
-    if "units" not in groups and "showrunners" not in groups:
-        return QuotaStatusNote(note.label, "no units or showrunners use this account")
     try:
+        roles = _claude_roles_on_account(note.label, note.get_list("role"))
+        if not {"units", "showrunners"}.intersection(_claude_move_groups(roles)):
+            return QuotaStatusNote(note.label, "no units or showrunners use this account")
         description = _claude_reminder_roles(note, roles, now)
-    except (next_moves.NextMoveError, UnicodeError) as error:
+    except (role_map.RoleMapUnavailable, next_moves.NextMoveError, UnicodeError) as error:
         return QuotaStatusNote(note.label, str(error))
     if description is None:
         return QuotaStatusNote(note.label, "what happens next is set up")
@@ -3484,7 +3495,7 @@ def _alert_for_saved_readings(notes: list[AgentNote], now: datetime, selection: 
             if note.tool == "codex" and note_file.remaining(note) == 0:
                 episode["reached_zero"] = True
             if episode.get("push") == "due":
-                push = (claude_next_move_push(note, selection, now) if note.tool == "claude"
+                push = (claude_next_move_push(note, now) if note.tool == "claude"
                         else codex_next_move_push(note, now, history=workers_history))
                 if isinstance(push, UserPush):
                     pushes.append(push)
