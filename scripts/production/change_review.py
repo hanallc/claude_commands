@@ -2903,9 +2903,10 @@ def publication_changes(commits: list[Commit], production: Path, *,
 
 
 def merge_commits(repo: Path, merge: str, *, excluded_refs: Sequence[str] = (),
-                  include_merges: bool = False) -> list[Commit]:
-    """Read the commits a merge brought in. Skip merge records by default."""
-    parents = _git(repo, "rev-list", "--parents", "-n", "1", merge, "--").split()[1:]
+                  include_merges: bool = False, parents: Sequence[str] | None = None) -> list[Commit]:
+    """Read the commits a merge brought in. Skip merge records by default. A caller that read the parents passes them."""
+    if parents is None:
+        parents = _git(repo, "rev-list", "--parents", "-n", "1", merge, "--").split()[1:]
     if len(parents) < 2:
         return []
     incoming = parents[1:] if include_merges else parents[1:2]
@@ -6055,6 +6056,32 @@ def list_ready_rows(repo: Path, production: Path, merge_branch: str, *,
         commits.report()
 
 
+class _MergeFacts:
+    """The parents, short hash and main state of each merge of a scan, read with one git call each.
+
+    A git call for each merge took 31 s of a 42 s scan at 2584 merges, and with load the publication passed its
+    120-second deadline. A scan of the merge branch reads "not on main" from one rev-list of that branch less main.
+    """
+
+    def __init__(self, repo: Path, merges: Sequence[str], merge_branch: str | None) -> None:
+        self.repo: Path = repo
+        self.parents: dict[str, list[str]] = {}
+        self.short: dict[str, str] = {}
+        if merges:
+            for line in _git(repo, "log", "--no-walk=unsorted", f"--abbrev={SHORT}", "--format=%H %h %P",
+                             *merges, "--").splitlines():
+                sha, short, *parents = line.split()
+                self.parents[sha] = parents
+                self.short[sha] = short
+        self.off_main: frozenset[str] | None = None
+        if merge_branch is not None:
+            self.off_main = frozenset(_git(repo, "rev-list", f"origin/{merge_branch}", "^origin/main", "--").split())
+
+    def on_main(self, merge: str) -> bool:
+        """A merge of the merge branch is on main unless the branch has it and main does not."""
+        return on_main(self.repo, merge) if self.off_main is None else merge not in self.off_main
+
+
 @contextmanager
 def _ready_target(path: Path, record: staff.StaffSnapshot, *, derived: bool) -> Generator[Path]:
     """Find the same owner's moved list under the directory lock."""
@@ -6121,6 +6148,8 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
     rows: list[WrittenReviewRow] = []
     matched_step = False
     exclusions = _Exclusions(repo, [entry.split("\t", 1)[0] for entry in merges], outside_refs)
+    facts = _MergeFacts(repo, [entry.split("\t", 1)[0] for entry in merges],
+                        merge_branch if isinstance(selection, ReadinessScan) else None)
     checkpoints = _recorded_checkpoints(record)
     recorded = {sha: (checkpoint.producer, checkpoint.unit) for sha, checkpoint in checkpoints.items()}
     for entry in merges:
@@ -6128,11 +6157,11 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
         if any(subject.endswith(f" into {ref.removeprefix('origin/')}") for ref in outside_refs):
             continue
         adding = isinstance(selection, AddBeforePush)
-        if merge in foreign or (not adding and not on_main(repo, merge)):
+        if merge in foreign or (not adding and not facts.on_main(merge)):
             continue
-        commits = (merge_commits(repo, merge, excluded_refs=exclusions(merge))
+        commits = (merge_commits(repo, merge, excluded_refs=exclusions(merge), parents=facts.parents[merge])
                    or ([_single_commit(repo, merge)] if adding else []))
-        short = _git(repo, "rev-parse", f"--short={SHORT}", merge).strip()
+        short = facts.short[merge]
         write_commits = [replace(commit, timestamp=max(commit.timestamp, IMAGES_CHECKED_FROM)) for commit in commits]
         for commit, reason in _uncovered_problems(write_commits):
             if entries(commit.message):
