@@ -980,7 +980,8 @@ class BatchProbeTests(GateSuitesFixture):
                                          self.state / "parent.cgroup").mark_children(environment)
                 _ = cast(object, reservation.enter_context(mock.patch.dict(os.environ, environment)))
                 self.assertEqual(grants, [placed])
-                self.assertEqual(requests, [owned.request])
+                expected_request = replace(owned.request, code_version=admission_client.LOADED_ADMISSION_CODE_VERSION)
+                self.assertEqual(requests, [expected_request])
                 grants.clear()
                 requests.clear()
             for prefix in configured:
