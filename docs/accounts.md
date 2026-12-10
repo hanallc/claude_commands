@@ -79,7 +79,8 @@ Open Accounts with `?view=move-form` to use the profile pilot.
 Set `ACCOUNTS_PROFILE_PILOT_REGISTRY` to the absolute path of the pilot listener's registry to enable role default changes.
 Select **Next** in the Accounts table or **Move** on the matching Role profiles line.
 For a group of test members, both controls open the same form after the pilot data loads.
-An empty group in the pilot opens the same form with an empty member list.
+When the roster has no group members, **Next** opens the account form.
+The Role profiles **Move** control still opens the shared form with an empty member list.
 If the pilot data is unavailable, **Next** shows the read error and opens the account controls.
 If a group has a live member, **Next** opens the account form immediately.
 A request from the Role profiles line for that group applies only to test members.

@@ -1346,7 +1346,8 @@ Set `ACCOUNTS_PROFILE_PILOT_REGISTRY` to the absolute path of the active registr
 The listener rejects the installed registry for pilot changes.
 
 **Next** in the Accounts table and **Move** on the Role profiles line open the same dialog for a pilot group of test members.
-An empty pilot group uses the same dialog with an empty member list.
+When the roster has no group members, **Next** opens the account form.
+The Role profiles **Move** control still opens the shared dialog with an empty member list.
 For groups outside the pilot, including groups with live members, **Next** opens the account form immediately.
 **Move** on the Role profiles line sends only test member requests for these groups.
 If Accounts cannot read the pilot data, **Next** opens the account form and shows the read error inside it.
