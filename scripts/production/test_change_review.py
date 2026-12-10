@@ -2759,6 +2759,26 @@ class ReadyListTests(ProducerFixture):
         self.assertEqual(self.live(merged)[0], 0)
         self.assertEqual(change_review.pending(self.listing)[-1][change_review.IMAGE], identity)
 
+    def test_a_scan_reads_again_only_a_merge_whose_rows_are_not_all_written(self) -> None:
+        """List 2607: a merge with every row written is not read again; a change that waits for its image is."""
+        shot = self.root / "shot.png"
+        _ = shot.write_bytes(b"fixture image")
+        identity = image_store.register_change(shot)
+        work = the_list.add(KEEPER_ID, "Work on the panel", owner=self.unit.id, source="test", changes={})
+        done = self.merge_change(f"Change-Review-Item: {work.id}\nChange-Review: Done | Read | Done result | image {identity}",
+                                 branch="done-branch")
+        waits = self.merge_change("Change-Review: Waits | Read | Waits result | image abcdef012345", branch="waits-branch")
+        self.promote()
+        self.assertEqual(self.ready()[0], 0)
+        with mock.patch.object(change_review, "merge_commits", wraps=change_review.merge_commits) as read:
+            code, output, errors = self.ready()
+        self.assertEqual(code, 0)
+        self.assertNotIn("| C", output)
+        self.assertIn("image abcdef012345 is unavailable", errors)
+        merges = {cast(str, call.args[1]) for call in read.call_args_list}
+        self.assertIn(waits, merges)
+        self.assertNotIn(done, merges)
+
     def test_list_ready_and_live_copy_images_page_ids_without_removing_the_sources(self) -> None:
         images = self.root / "links" / image_store.IMAGES_FOLDER
         single = self.root / "single.png"

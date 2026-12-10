@@ -6007,6 +6007,69 @@ class AddBeforePush:
 _READINESS_SCAN = ReadinessScan()
 
 
+class _ScannedMerges:
+    """List 2607: the merges whose rows a readiness scan wrote in full, so a later scan reads only the others.
+
+    A merge goes in the record only after a scan with no error commits its lists, and only when each of its rows
+    on those lists has an Item that links back to the row. A merge that waits for its image or for a step, a merge that is not on main yet
+    and a merge of another production stay out. A later scan reads a recorded merge again when one of its lists
+    lost its rows or a row has no linked Item. A lost line only makes a scan read that merge again.
+    """
+
+    def __init__(self, production: Path, merge_branch: str) -> None:
+        key = sha256(f"{production.expanduser().resolve()}\0{merge_branch}".encode()).hexdigest()
+        self.path: Path = change_routing.review_root() / ".change-review-scanned" / f"{key}.txt"
+        self.done: dict[str, tuple[str, tuple[Path, ...]]] = {}
+        self.finished: list[tuple[str, str, tuple[Path, ...]]] = []
+        self._rows: dict[Path, list[dict[str, str]]] = {}
+        self._links: dict[str, Collection[str]] | None = None
+        try:
+            text = self.path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            text = ""
+        for line in text.splitlines():
+            merge, short, *paths = line.split("\t")
+            self.done[merge] = (short, tuple(map(Path, paths)))
+
+    def _complete(self, short: str, paths: tuple[Path, ...]) -> bool:
+        """Each list has a row of the merge, and each row of the merge has an Item that links back to the row."""
+        if self._links is None:
+            records: Mapping[str, _BackfillListItem]
+            try:
+                records = _list_items_api().change_backfill_records().items
+            except (ChangeReviewError, OSError, ValueError):
+                # An unreadable List item leaves each merge unproven; the scan reads it and reports the item.
+                records = {}
+            self._links = {identity: row.reviews for identity, row in records.items()}
+        for path in paths:
+            if path not in self._rows:
+                try:
+                    self._rows[path] = _changes(path.read_text(encoding="utf-8"))
+                except (OSError, UnicodeError):
+                    self._rows[path] = []
+            rows = [row for row in self._rows[path] if _of_merge(row.get("Merged", ""), short)]
+            if not rows or any(f"{_owner(path)}/{row['#']}" not in self._links.get(_plain(row.get(ITEM, "")), ())
+                               for row in rows):
+                return False
+        return True
+
+    def skips(self, merge: str) -> bool:
+        """A recorded merge whose rows are all still on its lists."""
+        return merge in self.done and self._complete(*self.done[merge])
+
+    def save(self, failed: Collection[Path]) -> None:
+        """Append each finished merge whose lists committed and whose rows are complete; a short line is written whole."""
+        self._rows.clear()
+        self._links = None
+        lines = [f"{merge}\t{short}" + "".join(f"\t{path}" for path in paths) + "\n"
+                 for merge, short, paths in self.finished
+                 if merge not in self.done and not any(path in failed for path in paths) and self._complete(short, paths)]
+        if lines:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self.path.open("a", encoding="utf-8") as saved:
+                _ = saved.write("".join(lines))
+
+
 class _Exclusions:
     """The foreign history to exclude for each merge: the commits each outside branch had before it imported the merge.
 
@@ -6114,12 +6177,18 @@ def list_ready_rows(repo: Path, production: Path, merge_branch: str, *,
     A rehearsal writes the same rows to its copies of the lists (List 2649).
     """
     commits = _ReadinessCommits()
+    # A scan to the production's own lists reads only the merges whose rows are not all written (List 2607).
+    scanned = (_ScannedMerges(production, merge_branch)
+               if isinstance(selection, ReadinessScan) and review_list is None and rehearsal is None else None)
     try:
-        return _scan_ready_rows(repo, production, merge_branch, review_list, record, selection, known_producer, commits,
-                                rehearsal)
+        rows = _scan_ready_rows(repo, production, merge_branch, review_list, record, selection, known_producer, commits,
+                                rehearsal, scanned)
     finally:
         commits.commit()
         commits.report()
+    if scanned is not None:
+        scanned.save(commits.failures.keys())
+    return rows
 
 
 class _MergeFacts:
@@ -6170,7 +6239,8 @@ def _ready_target(path: Path, record: staff.StaffSnapshot, *, derived: bool) -> 
 def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_list: Path | None,
                      record: staff.StaffSnapshot | None, selection: ReadinessScan | CompletedStep | AddBeforePush,
                      known_producer: KnownMergeProducer | UnknownProducer, commit_report: _ReadinessCommits,
-                     rehearsal: ListRehearsal | None = None) -> list[WrittenReviewRow]:
+                     rehearsal: ListRehearsal | None = None,
+                     scanned: _ScannedMerges | None = None) -> list[WrittenReviewRow]:
     repo = repo.expanduser().resolve()
     # Opus read tip 2c, point 5: add_changes fetched origin main already, inside the main push lock.
     if not isinstance(selection, AddBeforePush):
@@ -6193,6 +6263,9 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
     else:
         merges = _git(repo, "log", "--reverse", "--first-parent", "--merges", f"--since={READY_FROM}T00:00:00Z",
                       "--format=%H%x09%s", f"origin/{merge_branch}", "--").splitlines()
+    if scanned is not None:
+        merges = [entry for entry in merges if not scanned.skips(entry.split("\t", 1)[0])]
+    waiting: set[str] = set()
     record = staff.snapshot() if record is None else record
     own_list = _line_value(production)
     scoped: set[Path] = set()
@@ -6221,10 +6294,11 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
     recorded = {sha: (checkpoint.producer, checkpoint.unit) for sha, checkpoint in checkpoints.items()}
     for entry in merges:
         merge, subject = entry.split("\t", 1)
-        if any(subject.endswith(f" into {ref.removeprefix('origin/')}") for ref in outside_refs):
+        if any(subject.endswith(f" into {ref.removeprefix('origin/')}") for ref in outside_refs) or merge in foreign:
+            # Another production reviews this merge, so this scan has nothing to write for it.
             continue
         adding = isinstance(selection, AddBeforePush)
-        if merge in foreign or (not adding and not facts.on_main(merge)):
+        if not adding and not facts.on_main(merge):
             continue
         commits = (merge_commits(repo, merge, excluded_refs=exclusions(merge), parents=facts.parents[merge])
                    or ([_single_commit(repo, merge)] if adding else []))
@@ -6261,6 +6335,7 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
                                   "--repo", str(repo), "--production", owner.name])
             print(f"{short}: after {readiness.step}; run {command}")
             noted.add(readiness.step)
+            waiting.add(merge)
 
         producer = (known_producer.producer
                     if isinstance(known_producer, KnownMergeProducer) and known_producer.merge == merge
@@ -6302,6 +6377,8 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
         def image_problem(change: PublicationChange, reason: str) -> None:
             commit = commits_by_sha[change.checkpoint]
             print(f"{short}: {commit.sha[:SHORT]} {commit.subject}: {reason}", file=sys.stderr)
+            # A change that waits for its image gets its row on a later scan.
+            waiting.add(merge)
 
         for (path, owner_doc), changes in routed.items():
             selected = changes
@@ -6323,6 +6400,8 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
             rows.extend(WrittenReviewRow(target, row) for row in written)
             if rehearsal is None:
                 close_confirmed_hidden(target, written, merge, production, stamp.date())
+        if scanned is not None and merge not in waiting:
+            scanned.finished.append((merge, short, tuple(dict.fromkeys(path for path, _ in routed))))
     if isinstance(selection, CompletedStep) and not matched_step:
         raise ChangeReviewError(f"{selection.merged}: no change waits for step {selection.step!r}; no row added")
     return rows
