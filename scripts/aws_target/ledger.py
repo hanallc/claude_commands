@@ -1688,6 +1688,8 @@ def _decode_gate_reservation(item: dict[str, object], attempt: str) -> GateReser
         termination_reason_code=text(item, 'termination_reason_code') if 'termination_reason_code' in item else '',
         instance_last_seen_at=instant(item, 'instance_last_seen_at') if 'instance_last_seen_at' in item else None,
         guest_boot_at=instant(item, 'guest_boot_at') if 'guest_boot_at' in item else None,
+        spot_interruption_observed_at=(instant(item, 'spot_interruption_observed_at')
+                                       if 'spot_interruption_observed_at' in item else None),
         client_token=text(item, 'client_token') if 'client_token' in item else '')
 
 
@@ -1787,6 +1789,8 @@ def _encode_gate_reservation(r: GateReservation) -> dict[str, object]:
         **({'termination_reason_code': r.termination_reason_code} if r.termination_reason_code else {}),
         **({'instance_last_seen_at': r.instance_last_seen_at} if r.instance_last_seen_at is not None else {}),
         **({'guest_boot_at': r.guest_boot_at} if r.guest_boot_at is not None else {}),
+        **({'spot_interruption_observed_at': r.spot_interruption_observed_at}
+           if r.spot_interruption_observed_at is not None else {}),
         **({'gpu_bundle_transfer': {'size_bytes': r.gpu_bundle_transfer.size_bytes, 'usd': str(r.gpu_bundle_transfer.usd)}}
            if isinstance(r.gpu_bundle_transfer, GpuBundleTransfer) else {}),
         **({'placement_claim': r.placement_claim} if r.placement_claim else {}),

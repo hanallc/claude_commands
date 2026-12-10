@@ -1858,6 +1858,32 @@ class LedgerTests(CostFixture):
         with self.assertRaisesRegex(ledger.LedgerUnavailable, 'unsupported ledger version'):
             ledger.CostLedger.migrate_gate_start_copy(output, self.root / 'second', self.settings, now)
 
+    def test_spot_interruption_survives_the_start_record_and_booking_history(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        interrupted_at = self.start + 600
+        instance = 'i-spot'
+        running = ledger.GateReservation('spot', self.start, self.start + 3600, Decimal(1), Decimal(0),
+            ledger.GateRunning(instance), instance_type='m7a.4xlarge', region='us-east-2')
+        with self.book.transaction() as state:
+            state.gate_reservations.append(running)
+        staging = self.root / 'staging'
+        self.book.stage_gate_start(staging, self.settings, interrupted_at)
+        book = ledger.CostLedger(staging)
+
+        observation = ledger.GateRuntimeObservation(interrupted_at, 'shutting-down', 'Server.SpotInstanceTermination')
+        book.record_gate_runtime(running.attempt, instance, observation)
+        [saved] = book.read_open_gate_evidence().gate_reservations
+        self.assertEqual(saved.spot_interruption_observed_at, interrupted_at)
+
+        outcome = ledger.GateTerminated(interrupted_at + 60, instance)
+        book.resolve_gate(running.attempt, outcome, settings_path=self.settings)
+        self.assertEqual(book.read_open_gate_evidence().gate_reservations, [])
+        ended = book.read_gate_booking(running.attempt)
+        assert ended is not None
+        self.assertEqual(ended.state, outcome)
+        self.assertEqual(ended.spot_interruption_observed_at, interrupted_at)
+
     def test_migration_refuses_source_live_and_existing_targets(self) -> None:
         live = self.root / 'targets' / 'aws'
         existing = self.root / 'existing'
