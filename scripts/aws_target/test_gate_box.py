@@ -74,13 +74,15 @@ class GateBoxTests(unittest.TestCase):
                 _ = source.write_bytes(controller)
                 with mock.patch.multiple(gate_box, __file__=str(source), GUEST=guest):
                     script = gate_box.user_data(links, "f" * 40, 20, 5, 1800)
-                session = trial_tests.boot_session(script)
+                _, boot = unpack_boot_script(script)
+                session = trial_tests.boot_session(boot)
                 expected = shlex.quote(f"{sha256(controller).hexdigest()} {sha256(guest.encode()).hexdigest()}")
                 self.assertIn(f"export GATE_CONTROLLER_INPUTS={expected}", session)
 
     def test_module_tool_profile_uses_the_boot_profile_order(self) -> None:
         script = gate_box.user_data({'step': 'size'}, 'f' * 40, 20, 5, 1800)
-        session = trial_tests.boot_session(script)
+        _, boot = unpack_boot_script(script)
+        session = trial_tests.boot_session(boot)
         self.assertIn('export GATE_NIX_TOOL_PROFILE="$system_profile $tool_folders $tool_outputs"', session)
         self.assertLess(session.index('export GATE_NIX_TOOL_PROFILE='), session.index('runuser -u gate-trial'))
         repo = ROOT
@@ -216,20 +218,20 @@ subprocess.run = fail_log_put
                 path = fixture.repo / 'scripts/aws_target/gate_box.py'
                 source = path.read_text().replace('def stage(name):', failure + 'def stage(name):')
                 source = source.replace("(root / 'boot.log').open('a')",
-                    f"(FailedStageWrite() if name == {name!r} else (root / 'boot.log').open('a'))")
+                    f"(FailedStageWrite() if name == {name!r} else (root / 'boot.log').open('a'))", 1)
                 _ = path.write_text(source)
                 _ = aws_trial.checked_git(fixture.repo, 'add', '.')
                 _ = aws_trial.checked_git(fixture.repo, 'commit', '-qm', 'Fail the candidate stage writer')
                 fixture.changed = aws_trial.checked_git(fixture.repo, 'rev-parse', 'HEAD')
                 _ = aws_trial.checked_git(fixture.repo, 'push', str(fixture.origin), 'HEAD:refs/heads/stage')
                 reply, traces = fixture.guest()
+                self.assertEqual(reply['verdict'], 'pass', reply)
                 self.assertIn(' stage=' + name + '\n', (fixture.root / 'box/failed-stage-write').read_text())
                 self.assertEqual(len(traces), 8)
                 runs = ledger.rows(reply, 'runs')
                 self.assertEqual([(row['round'], row['variant']) for row in runs],
                                  [(1, 'base'), (1, 'changed'), (2, 'changed'), (2, 'base'), (3, 'base'), (3, 'changed')])
                 self.assertTrue(all(row['status'] == 0 for row in runs))
-                self.assertEqual(reply['verdict'], 'pass')
                 self.assertNotIn('error', reply)
 
     @override
@@ -364,6 +366,8 @@ curl() {
                  'log': 'https://fixture.invalid/artifacts/attempt/gate.log'}
         with mock.patch.dict(os.environ, {'CONF_DIR': str(ROOT / 'config')}):
             script = gate_box.user_data(links, 'fixture-revision', 20, 5, 1800)
+        self.assertLessEqual(len(script.encode()), 16384)
+        _, script = unpack_boot_script(script)
         self.assertIn('--on-calendar=@1800000000', script)
         self.assertIn('shutdown -h now', script)
         self.assertIn('while sleep 5;', script)
@@ -374,7 +378,6 @@ curl() {
         self.assertIn('#chromium', script)
         self.assertIn('github:NixOS/nixpkgs/fixture-revision#bubblewrap', script)
         self.assertIn('stage=bwrap unavailable: bwrap or unprivileged user namespaces do not work for gate-trial', script)
-        self.assertLessEqual(len(script.encode()), 16384)
         objects = {
             'source': 'source/' + 'a' * 64 + '.bundle',
             'guest': 'requests/attempt.guest.py',
@@ -408,8 +411,8 @@ curl() {
         result = subprocess.run(['sh', '-n'], input=script, text=True, capture_output=True,
                                 timeout=TEST_HANG_GUARD_SECS, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn('base64 -d', script)
         self.assertNotIn(gate_box.GUEST, script)
+        self.assertNotIn(base64.b64encode(gate_box.GUEST.encode()).decode(), script)
         for name in ('guest.py', 'request.json'):
             with self.subTest(download=name):
                 self.assertIn(f'-o "$box_dir/{name}"', script)
@@ -452,7 +455,8 @@ curl() {
                                          'guest': 'https://fixture.invalid/guest.py',
                                          'result': 'https://fixture.invalid/result.json',
                                          'log': 'https://fixture.invalid/gate.log'}, 'f' * 40, 20, 5, 1800)
-            session = trial_tests.boot_session(script)
+            _, boot = unpack_boot_script(script)
+            session = trial_tests.boot_session(boot)
             start = session.index('cp -a /run/current-system/sw/bin/. "$box_dir/tool-profile/"')
             loop = session[session.index('\n', start) + 1:session.index('ln -sf "$(command -v python3)"')]
             profile = root / 'tool-profile'
@@ -480,8 +484,9 @@ curl() {
                  'log': 'https://fixture.invalid/artifacts/attempt/gate.log',
                  'result': 'https://fixture.invalid/artifacts/attempt/result.json'}
         script = gate_box.user_data(links, 'f' * 40, 20, 5, 1800)
-        self.assertIn('set -eu\numask 077\n', script)
         self.assertLess(len(base64.b64encode(script.encode())), 25600)
+        _, script = unpack_boot_script(script)
+        self.assertIn('set -eu\numask 077\n', script)
         self.assertNotIn('test_module_', script)
         self.assertNotIn('"modules"', script)
         self.assertNotIn(base64.b64encode(gate_box.GUEST.encode()).decode(), script)
@@ -565,13 +570,14 @@ curl() {
                  'production': 'true', 'expires': '1800000000', 'step': 'size'}
         paths = ('/nix/store/' + 'a' * 32 + '-fixture',)
         script = gate_box.user_data(links, 'a' * 40, 20, 5, 30, tool_paths=paths)
+        self.assertLess(len(script.encode()), 16 * 1024)
+        _, script = unpack_boot_script(script)
         self.assertNotIn('github', script)
         self.assertIn('set -- ' + paths[0], script)
         self.assertIn('path-info --recursive "$@"', script)
         self.assertIn('copy --from https://cache.nixos.org "$@"', script)
         self.assertIn('shell "$@"', script)
         self.assertIn("message='GateToolsUnavailable'", script)
-        self.assertLess(len(script.encode()), 16 * 1024)
 
     def test_production_boot_stages_and_errors_with_local_stubs(self) -> None:
         self.production_boot_stubs(('', 'boot', 'nix', 'tools shell', 'tools ready', 'bwrap unavailable',
@@ -604,6 +610,7 @@ curl() {
         links = {**dict.fromkeys(('guest', 'request', 'log', 'result', 'boot_error'), signed), 'step': 'size'}
         script = gate_box.user_data(links, 'fixture-revision', 20, 5, 1800)
         self.assertTrue(script.startswith('#!/bin/sh\nset +x +v\n'))
+        _, script = unpack_boot_script(script)
         session = trial_tests.boot_session(script)
         self.assertTrue(session.startswith('set +x +v\n'))
         self.assertFalse(TRANSFER_MARKER in session)
@@ -612,7 +619,9 @@ curl() {
         for line in curls:
             self.assertTrue('--config ' in line)
             self.assertFalse(TRANSFER_MARKER in line)
-        for line in (line for line in script.splitlines() if '$(curl ' in line):
+        transfer_commands = [line for line in script.splitlines() if 'http_code=$(curl ' in line]
+        self.assertEqual(len(transfer_commands), 2)
+        for line in transfer_commands:
             self.assertTrue("--write-out " in line and '2>/dev/null' in line)
             self.assertFalse('--show-error' in line)
 
