@@ -23,6 +23,7 @@ from contextlib import closing, redirect_stdout
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import Enum
+from functools import cached_property
 from pathlib import Path, PurePosixPath
 from types import UnionType
 from typing import TYPE_CHECKING, Literal, Protocol, cast, overload
@@ -261,17 +262,38 @@ def batch_name(key: DecisionKey) -> str:
 DEFAULT_GOAL = "1 - Ship Hana"
 
 
+@dataclass
+class ProjectGoals:
+    """Read the project goals once for a group of decision writes."""
+
+    proposals: Path
+    owner: staff.StaffId | None
+    _goals: dict[str, str] = field(default_factory=dict, init=False)
+
+    @cached_property
+    def _counts(self) -> dict[str, Counter[str]]:
+        counts: dict[str, Counter[str]] = defaultdict(Counter)
+        for issue in proposal_store_issues(self.proposals, owner=self.owner):
+            if issue.value("status") != "open" or "style" in issue.fields.get("tags", []):
+                continue
+            goal = plain(issue.value("backlog_goal"))
+            if GOAL.fullmatch(goal):
+                counts[plain(issue.value("project"))][goal] += 1
+        return counts
+
+    def goal(self, project: str) -> str:
+        if project not in self._goals:
+            counts = self._counts.get(plain(project))
+            if counts:
+                self._goals[project] = min(counts, key=lambda goal: (-counts[goal], int(goal.split(" - ", 1)[0]), goal))
+            else:
+                print(f"goal: no ranked {project} issue; default {DEFAULT_GOAL}")
+                self._goals[project] = DEFAULT_GOAL
+        return self._goals[project]
+
+
 def project_goal(proposals: Path, project: str, *, owner: staff.StaffId | None = None) -> str:
-    counts: Counter[str] = Counter()
-    for issue in proposal_store_issues(proposals, owner=owner):
-        goal = plain(issue.value("backlog_goal"))
-        if (issue.value("status") == "open" and "style" not in issue.fields.get("tags", [])
-                and plain(issue.value("project")) == plain(project) and GOAL.fullmatch(goal)):
-            counts[goal] += 1
-    if counts:
-        return min(counts, key=lambda goal: (-counts[goal], int(goal.split(" - ", 1)[0]), goal))
-    print(f"goal: no ranked {project} issue; default {DEFAULT_GOAL}")
-    return DEFAULT_GOAL
+    return ProjectGoals(proposals, owner).goal(project)
 
 
 def proposed_ranking(kind: style_ledger.FindingKind, finding_count: int, goal: str) -> str:
@@ -394,12 +416,7 @@ class DecisionWriter:
     repository: str
     standing: StandingStyleProduction | NoStyleProduction
     owner: staff.StaffId | None
-    goals: dict[str, str] = field(default_factory=dict)
-
-    def goal(self, project: str) -> str:
-        if project not in self.goals:
-            self.goals[project] = project_goal(self.proposals, project, owner=self.owner)
-        return self.goals[project]
+    goals: ProjectGoals
 
     def text(self, key: DecisionKey, findings: tuple[style_ledger.HeldFinding, ...]) -> str:
         crate = key.crate if key.crate != "." else self.repository
@@ -459,7 +476,8 @@ class DecisionWriter:
         issue = self.proposals / batch_name(key)
         approval = self.rule_approval(key, inherited)
         project = issue_project(self.ledger.repo, self.repository, key.crate, self.proposals.parent)
-        ranking = proposed_ranking(decision_kind(findings, self.definitions), len(findings), self.goal(project.project))
+        ranking = proposed_ranking(decision_kind(findings, self.definitions), len(findings),
+                                   self.goals.goal(project.project))
         caller = staff.snapshot().by_current_session(staff.caller_identity())
         proposed_by = caller.id if caller is not None and caller.kind == "unit" else self.standing.name
         with build_folders.temporary_build_folder(build_folders.UniqueBuildFolder("style-decision-")) as scratch:
@@ -483,7 +501,7 @@ class DecisionWriter:
         key = DecisionKey(decision.value("style_rule"), decision.value("style_crate"), decision.value("style_rule_blob"))
         findings = issue_findings(self.ledger, decision.path)
         ranking = proposed_ranking(decision_kind(findings, self.definitions), len(findings),
-                                   self.goal(plain(decision.value("project"))))
+                                   self.goals.goal(plain(decision.value("project"))))
         _ = refresh_decision(decision.path, len(findings), self.text(key, findings), ranking,
                              datetime.now(user_zone()).date())
 
@@ -510,9 +528,10 @@ def decision_writer(ledger: style_ledger.Ledger, proposals: Path, parent: str) -
 
     standing = configured_style_production(ledger.repo)
     holders = unit_file_holders(ledger.repo, standing.doc, ledger) if isinstance(standing, StandingStyleProduction) else {}
+    owner = _style_owner(standing)
     return DecisionWriter(ledger, proposals, parent, {rule.rule_id: rule for rule in rules.load_rules(ledger.repo)},
                           holders, RuleLinker(ledger.repo), ledger.git_common_directory(ledger.repo).parent.name, standing,
-                          _style_owner(standing))
+                          owner, ProjectGoals(proposals, owner))
 
 
 def find_decision(proposals: Path, key: DecisionKey, *, owner: staff.StaffId | None = None) -> Path | DecisionNotFiled:
@@ -889,7 +908,7 @@ def rank_proposals(ledger: style_ledger.Ledger, proposals: Path) -> None:
     owner = _configured_style_owner(ledger.repo)
     definitions = {rule.rule_id: rule for rule in rules.load_rules(ledger.repo)}
     directories = workspace_directories(ledger)
-    goals: dict[str, str] = {}
+    goals = ProjectGoals(proposals, owner)
     ranked = 0
     for issue in _open_store_issues(proposals, "style", owner=owner):
         if not is_decision(issue):
@@ -903,10 +922,8 @@ def rank_proposals(ledger: style_ledger.Ledger, proposals: Path) -> None:
                 raise style_ledger.LedgerError(f"unknown rule {unknown[0]}")
             if len({crate_for(directories, finding.path) for finding in findings}) != 1:
                 raise style_ledger.LedgerError("findings do not form one proposal batch")
-            project = plain(issue.value("project"))
-            if project not in goals:
-                goals[project] = project_goal(proposals, project, owner=owner)
-            ranking = proposed_ranking(decision_kind(findings, definitions), len(findings), goals[project])
+            ranking = proposed_ranking(decision_kind(findings, definitions), len(findings),
+                                       goals.goal(plain(issue.value("project"))))
             if fill_ranking(issue.path, ranking):
                 ranked += 1
                 print(f"ranked {issue.path}")

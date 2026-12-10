@@ -4561,21 +4561,35 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(200, {**saved, "processing_seconds": time.monotonic() - started})
 
     def alerts_post(self, query: str) -> None:
-        """Save one alert switch from the Alerts page."""
+        """Save an alert switch or move an alert receiver."""
         if not self.same_origin(required=True):
             self.json_response(403, {"reason": "Open Alerts on this console."})
             return
         try:
             if query or self.headers.get_content_type() != "application/x-www-form-urlencoded":
-                raise ValueError("Use the Alerts switch.")
+                raise ValueError("Use the Alerts page controls.")
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 64:
+            if not 0 < length <= 512:
                 raise ValueError("Invalid Alerts request size.")
             fields = parse_qs(self.rfile.read(length).decode("utf-8"), keep_blank_values=True)
-            if set(fields) != {"alert", "switch"} or any(len(values) != 1 for values in fields.values()):
-                raise ValueError("Use the Alerts switch.")
+            if any(len(values) != 1 for values in fields.values()):
+                raise ValueError("Use the Alerts page controls.")
         except ValueError as error:
             self.json_response(400, {"reason": str(error)})
+            return
+        if fields.keys() == {"alert", "duty", "recipient"}:
+            try:
+                moved = alerts_page.move_receiver(fields["alert"][0], fields["duty"][0], fields["recipient"][0])
+            except (KeyError, ValueError, staff.StaffRefused) as error:
+                self.json_response(400, {"reason": str(error)})
+            except OSError as error:
+                self.json_response(503, {"reason": str(error)})
+            else:
+                cast(ReviewLinksServer, self.server).clear_staff_snapshot()
+                self.json_response(200, {"receiver": moved.destination})
+            return
+        if fields.keys() != {"alert", "switch"}:
+            self.json_response(400, {"reason": "Use the Alerts page controls."})
             return
         result = alerts_page.save_switch(fields["alert"][0], fields["switch"][0])
         if isinstance(result, console_tune.Refused):

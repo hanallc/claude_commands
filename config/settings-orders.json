@@ -98,7 +98,8 @@
     "role.worker": 12
   },
   "style_reader": {
-    "membership": 68
+    "membership": 68,
+    "selection": 132
   },
   "user_zone": {
     "zone": 121
