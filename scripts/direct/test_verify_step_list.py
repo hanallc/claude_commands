@@ -508,11 +508,12 @@ fi
 
     def test_each_step_checks_its_package_when_it_runs(self) -> None:
         (Path(self.fixture.environment["BUILD_HOLD_DIR"]) / "other").unlink()
-        result = self.run_verify("check", "sample", "+", "doc", "missing")
+        # A natedev pin keeps the check on the local cargo; with no pin the queue can place it on the Mac.
+        result = self.run_verify("check", "sample", "--local", "requires Linux", "+", "doc", "missing")
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("package missing not found", result.stderr)
         calls = [event["args"][0] for event in self.fixture.cargo_events()]
-        self.assertEqual([verb for verb in calls if verb != "metadata"], ["check"])
+        self.assertEqual([verb for verb in calls if verb != "metadata"], ["check"], result.stderr)
         self.assertEqual(self.mac_rows(), [])
         self.assert_removed()
 
