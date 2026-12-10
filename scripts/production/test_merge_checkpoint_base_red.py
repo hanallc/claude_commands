@@ -15,7 +15,7 @@ from scripts.lib.build_steps import GATE_PRELAUNCH_REFUSED_STATUS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import checkpoint_gate, land_queue, land_runs, merge_bisect, merge_checkpoint, merge_group_record, showrunners, staff, the_list
 from scripts.production import test_merge_checkpoint_batch as group_tests
-from scripts.production.gate_routes import GateJobResult, GateRun, report_module_outcomes
+from scripts.production.gate_routes import GateJobResult, GateRun
 from scripts.production.investigation import ListDestination
 from scripts.production.merge_checkpoint_test_support import MergeCheckpointFixture, configure_test_environment
 from scripts.production.production_doc import ProductionDocument
@@ -32,41 +32,21 @@ def setUpModule() -> None:
 
 @final
 class RedNameTests(unittest.TestCase):
-    def test_main_probe_reads_both_attempts_from_an_older_mac_guest(self) -> None:
-        module = "lib/test_first.py"
-        modules = frozenset({module})
-        no_red = frozenset[str]()
-        for first, retry, expected in (
-            ("first assertion", "second assertion", modules),
-            ("killed: peak memory exceeds the limit", "second assertion", no_red),
-            ("first assertion", "killed: still running after 600 s, the module time limit", no_red),
-            ("first assertion", "test_first.py: a test read live memory /fixture", no_red),
-        ):
-            with self.subTest(first=first, retry=retry):
-                output = (f"Mac Linux guest gate failed\n--- {module} first run exit=1 ---\n{first}\n"
-                          f"--- {module} exit=1 ---\n{retry}\n")
-                self.assertEqual(checkpoint_gate.confirmed_gate_red(output), expected)
-
     def test_main_probe_requires_a_second_ordinary_failure(self) -> None:
         failed = GateJobResult("lib", "test_first.py", 1, 1, "first failure")
         stopped = GateJobResult("lib", "test_busy.py", 124, 10, "time limit", killed_for="time limit")
         run = GateRun((failed, stopped), 10, 0, executions=(failed, stopped), time_limit_report="time limit")
         self.assertEqual(run.module_outcomes()[failed.name], "unconfirmed")
-        self.assertEqual(checkpoint_gate.confirmed_gate_red(report_module_outcomes(run.module_outcomes())), frozenset())
-        legacy = f"--- {failed.name} exit=1 ---\nfirst failure\n"
-        self.assertEqual(checkpoint_gate.confirmed_gate_red(legacy), frozenset())
 
         retry = GateJobResult("lib", "test_first.py", 1, 2, "second failure")
         run = GateRun((retry, stopped), 10, 0, executions=(failed, retry, stopped), time_limit_report="time limit")
-        self.assertEqual(checkpoint_gate.confirmed_gate_red(report_module_outcomes(run.module_outcomes())),
-                         frozenset({failed.name}))
+        self.assertEqual(run.module_outcomes()[failed.name], "red")
 
     def test_main_probe_does_not_classify_stopped_or_unstarted_modules_as_red(self) -> None:
         output = ("--- lib/test_memory.py exit=1 ---\nkilled: peak memory exceeds the limit\n"
                   "--- lib/test_waiting.py exit=124 ---\ndid not start before the time limit\n"
                   "Module outcome: lib/test_memory.py stopped\n"
                   "Module outcome: lib/test_waiting.py did-not-run\n")
-        self.assertEqual(checkpoint_gate.confirmed_gate_red(output), frozenset())
         self.assertEqual(checkpoint_gate.red_names(GATE, output), frozenset())
 
     def test_gate_names_leave_out_modules_green_on_rerun_alone(self) -> None:

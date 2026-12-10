@@ -5,7 +5,7 @@ from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from enum import Enum, auto
 import hashlib
 import io
@@ -716,38 +716,24 @@ def write_gate_run(run: GateRun, executions: Sequence[Execution]) -> None:
             write_gate_folder_event(end, report_failure=False)
 
 
-def module_failed_after(tree: str, since: datetime) -> bool:
-    """Check the Buildlog for a test module failure on this tree after the pass."""
-    from scripts.buildlog import store
-    from scripts.lib import cancellation
+def module_failed_after(connection: sqlite3.Connection, tree: str, since: datetime) -> bool:
+    """Check the build log index for a test module failure on this tree after the pass.
 
-    # An imported gate can start in the month before it ends.
-    first_month = (since.astimezone(UTC).replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
-    tree_bytes = json.dumps(tree).encode()
-    for path in store.root().glob("*/????-??.jsonl"):
-        cancellation.check()
-        if path.stem < first_month:
-            continue
-        for row in store.streamed_rows(path, lambda line: tree_bytes in line):
-            if row.get("tree") != tree or row.get("dirty"):
-                continue
-            match row.get("kind"):
-                case "module_pass_invalidation":
-                    stamp = row.get("at")
-                    failed = bool(store.entries(row, "modules"))
-                case "gate_run":
-                    stamp = row.get("ended_at")
-                    failed = any(
-                        (module.get("suite"), module.get("module")) != TYPE_CHECK_JOB
-                        and type(module.get("status")) is int and module["status"] != 0
-                        and not module.get("restart") and not module.get("stop_reason")
-                        for module in store.entries(row, "modules")
-                    )
-                case _:
-                    continue
-            if failed and isinstance(stamp, str) and datetime.fromisoformat(stamp) > since:
-                return True
-    return False
+    A failure outside a gate timing record, or a clean-tree gate run that ended later with a red module,
+    counts. A hold restart, a gate stop and the type check do not count.
+    """
+    stamp = since.astimezone(UTC).isoformat()
+    return connection.execute(
+        """SELECT 1 FROM module_pass_invalidations
+           WHERE tree = :tree AND julianday(at) > julianday(:since)
+           UNION ALL
+           SELECT 1 FROM gate_runs AS run JOIN gate_modules AS module ON module.run_id = run.id
+           WHERE run.tree = :tree AND run.dirty = 0 AND julianday(run.ended_at) > julianday(:since)
+             AND module.status != 0 AND coalesce(module.restart, '') = '' AND coalesce(module.stop_reason, '') = ''
+             AND NOT (module.suite = :type_suite AND module.module = :type_module)
+           LIMIT 1""",
+        {"tree": tree, "since": stamp, "type_suite": TYPE_CHECK_JOB[0], "type_module": TYPE_CHECK_JOB[1]},
+    ).fetchone() is not None
 
 
 def write_pass_invalidations(modules: Iterable[tuple[str, str]], *, tree: str = "", at: float | None = None) -> None:

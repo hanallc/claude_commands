@@ -63,8 +63,7 @@ from scripts.build_queue import admission_records
 from scripts.production import affected_modules, duty_alert, staff
 from scripts.production.gate_modules import GateRefused, is_test_module
 from scripts.production.gate_routes import (
-    GatePlacementIncomplete, GateStoppedOnRed, ModuleDidNotRun, ModuleOutcome,
-    read_module_outcomes, read_red_report, report_module_outcomes,
+    GatePlacementIncomplete, GateStoppedOnRed, ModuleOutcome, read_module_outcomes, report_module_outcomes,
 )
 from scripts.production import gate
 from scripts.style.git_process import parse_tree_listing
@@ -102,7 +101,11 @@ class AwsGateUnavailable(GatePlacementIncomplete):
         return GATE_MACHINE_FAILURE_STATUS
 
 
-def alert_gate_fault(key: str, message: str, *, recipient: str = 'bob') -> None:
+# AWS gate faults go here when no duty names a recipient.
+GATE_FAULT_RECIPIENT = 'bob'
+
+
+def alert_gate_fault(key: str, message: str, *, recipient: str = GATE_FAULT_RECIPIENT) -> None:
     """Send one alert for this AWS gate fault."""
     try:
         values = conf.read_or_repository('lint')
@@ -2481,88 +2484,6 @@ class GateWorker:
                 discard_settled_source_archive(folder, self.book, attempt)
 
 
-@dataclass(frozen=True)
-class ProgressFailure:
-    status: int
-    output: str
-
-
-def time_limit_result(request: dict[str, object], text: str, elapsed: float,
-                      limit: float, vcpus: int) -> dict[str, object]:
-    """Recover attempts when the box reaches the deadline without a result."""
-    requested = tuple(path.removeprefix('scripts/') for path in cast(list[str], request['modules']))
-    selected = set(requested)
-    failure_logs: dict[str, ProgressFailure] = {}
-    completed: dict[str, gate.GateJobResult] = {}
-    running: set[str] = set()
-    executions: list[gate.GateJobResult] = []
-    events = re.finditer(
-        r"(?m)^(?:Starting module: (?P<start>\S+)|(?P<finish>\S+) exit=(?P<status>-?\d+)"
-        + r" seconds=(?P<seconds>\d+\.\d+)(?P<stopped> stopped)?|"
-        + r"--- (?:module attempt failure: )?(?P<failure>\S+) exit=(?P<failure_status>-?\d+) ---\n"
-        + r"(?P<output>(?:(?!^--- (?:module attempt failure: )?\S+ exit=-?\d+ ---$).*\n)*?)"
-        + r"--- end module failure ---)$", text)
-    for event in events:
-        name = event['start'] or event['finish'] or event['failure']
-        if name not in selected:
-            continue
-        if event['failure']:
-            failure_logs[name] = ProgressFailure(int(event['failure_status']), event['output'].removesuffix('\n'))
-            continue
-        if event['start']:
-            running.add(name)
-            _ = failure_logs.pop(name, None)
-            continue
-        running.discard(name)
-        suite, module = name.split('/', 1)
-        status = int(event['status'])
-        failure = failure_logs.pop(name, None)
-        output = failure.output if failure is not None and failure.status == status else ''
-        killed_for = ''
-        if event['stopped'] or status == 124:
-            detail = output.partition('\n')[0]
-            killed_for = detail if detail.startswith(('killed:', 'time limit:')) else 'The module stopped on the box.'
-        result = gate.GateJobResult(suite, module, status, float(event['seconds']),
-                                    gate.failure_log_tail(output) if output else '', killed_for=killed_for)
-        completed[name] = result
-        executions.append(result)
-    report = (f"time limit: limit {limit:g} s; elapsed {elapsed:.3f} s; "
-              f"running modules: {', '.join(sorted(running)) or '(none)'}")
-    for name in sorted(running):
-        suite, module = name.split('/', 1)
-        failure = failure_logs.get(name)
-        stopped = gate.GateJobResult(suite, module, 124, 0, failure.output if failure else report, killed_for=report)
-        executions.append(stopped)
-        completed[name] = stopped
-    jobs: list[gate.GateJobResult] = []
-    waiting: list[ModuleDidNotRun] = []
-    for name in requested:
-        if name in completed:
-            jobs.append(completed[name])
-        else:
-            waiting.append(ModuleDidNotRun(name))
-    run = gate.GateRun(tuple(jobs), elapsed, 0, executions=tuple(executions), time_limit_report=report,
-                       deadline_waiting=tuple(waiting))
-    outcomes = run.module_outcomes()
-    confirmed, skipped_count = read_red_report(text)
-    red = tuple(name for name in requested if name in confirmed and outcomes[name] is ModuleOutcome.RED)
-    if red:
-        skipped = tuple(waiting) if len(waiting) == skipped_count else ()
-        run = replace(run, red_stop=GateStoppedOnRed(red, skipped), deadline_waiting=() if skipped else tuple(waiting))
-    details = [f"--- {job.suite}/{job.module} exit={job.returncode} ---\n{job.output}"
-               for job in jobs if job.ordinary_failure]
-    run = replace(run, time_limit_report='\n'.join(line for line in (report, *details, report_module_outcomes(outcomes)) if line))
-    now = time.time()
-    record = gate_box.completion_record(run, ledger.text(request, 'attempt'), ledger.text(request, 'commit'),
-                                        ledger.text(request, 'tree'), store.host_name(), now - elapsed, now,
-                                        ledger.text(request, 'mode'))
-    record['vcpus'] = vcpus
-    record['max_jobs'] = vcpus
-    return {'attempt': request['attempt'], 'commit': request['commit'], 'tree': request['tree'],
-            'host': record['host'], 'verdict': 'fail', 'gate': gate_box.encode_run(run),
-            'record': record, 'gate_s': elapsed, 'history_limit_stopped': True}
-
-
 def record_history_limit_stop(request: dict[str, object], launch: dict[str, object]) -> None:
     factor = launch.get('gate_time_limit_factor')
     if request.get('task') != 'paired' and isinstance(factor, float) and factor > 0:
@@ -2773,12 +2694,17 @@ def report_evidence_result(run: gate.GateRun, record_id: str, commit: str) -> No
         detail = f'Run {record_id} tested main at {commit[:12]}.'
         try:
             recipient = duty_alert.recipient(staff.Duty.AWS_NOTICES)
-            alert_gate_fault(f'evidence-run:{record_id}', recipient.message(f'{message}\n{detail}'),
-                             recipient=recipient.address)
+            address, sent_to, text = recipient.address, str(recipient.staff_id), recipient.message(f'{message}\n{detail}')
+        except (OSError, ValueError, conf.Unusable, staff.StaffRefused) as error:
+            # The alert still reaches the default AWS gate recipient and the alerts page.
+            address = sent_to = GATE_FAULT_RECIPIENT
+            text = f'No {staff.Duty.AWS_NOTICES} recipient ({" ".join(str(error).split())}).\n{message}\n{detail}'
+        alert_gate_fault(f'evidence-run:{record_id}', text, recipient=address)
+        try:
             active.record(registry.EVIDENCE_RUN_ALERT, active.ActiveAlert(
-                message, time.time(), 'Read the evidence run in the build log.', detail, recipient.staff_id,
+                message, time.time(), 'Read the evidence run in the build log.', detail, sent_to,
                 'The next passing evidence run clears this alert.'))
-        except (OSError, conf.Unusable) as error:
+        except OSError as error:
             gate_record.report_not_written(error, record_name='evidence alert')
     elif run.passed:
         try:

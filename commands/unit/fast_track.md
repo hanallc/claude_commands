@@ -60,7 +60,8 @@ Each push stays pending in `~/.local/state/fast-track/records.jsonl`;
 next broad blind review receives its diff automatically and marks it reviewed
 with that pass. Findings use the normal ledger and repair path. The next merge
 gate takes main and tests the fix through the standard process. Neither
-follow-up is optional. The nightly full suite also tests it: on natedev,
-`claude-nightly.timer` runs `claude-nightly.service` on origin/main at
-03:00, and a red run messages the sdlc showrunner.
+follow-up is optional. The evidence run also tests it on origin/main with
+every module, after nate applies the List 2542 NixOS patch. On natedev,
+`claude-nightly.timer` runs the daily type check at 03:00, and a red check
+messages the sdlc showrunner.
 </FastTrack>

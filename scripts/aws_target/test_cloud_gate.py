@@ -6274,60 +6274,6 @@ wait_for_watchdog()
 
 
 class GateDispatchJournalTests(unittest.TestCase):
-    def test_deadline_fallback_keeps_a_failure_block_after_an_unframed_summary(self) -> None:
-        request: dict[str, object] = {'attempt': 'deadline', 'commit': 'commit', 'tree': 'tree', 'mode': 'gate',
-            'modules': ['scripts/lib/test_first.py', 'scripts/lib/test_busy.py']}
-        for marker in ('module attempt failure: ', ''):
-            with self.subTest(marker=marker):
-                log = ('lib/test_first.py exit=1 seconds=1.00\nStarting module: lib/test_busy.py\n'
-                       '--- lib/test_first.py exit=1 ---\nunframed deadline summary\n'
-                       f'--- {marker}lib/test_busy.py exit=-15 ---\nkilled: peak memory exceeds the limit\n'
-                       '--- end module failure ---\nlib/test_busy.py exit=-15 seconds=3.00 stopped\n')
-                row = cloud_gate.time_limit_result(request, log, 4, 3, 2)
-                first, busy = gate_box.decode_run(row['gate']).executions
-                self.assertEqual(first.output, '')
-                self.assertEqual(busy.output, 'killed: peak memory exceeds the limit')
-
-    def test_deadline_fallback_saves_each_attempts_own_failure_output(self) -> None:
-        request: dict[str, object] = {
-            'attempt': 'deadline', 'commit': 'commit', 'tree': 'tree', 'mode': 'gate',
-            'modules': ['scripts/lib/test_red.py', 'scripts/lib/test_busy.py'],
-        }
-        log = ('Starting module: lib/test_red.py\nStarting module: lib/test_busy.py\n'
-               '--- lib/test_red.py exit=1 ---\nfirst traceback\n--- end module failure ---\n'
-               'lib/test_red.py exit=1 seconds=0.50\nStarting module: lib/test_red.py\n'
-               '--- lib/test_red.py exit=1 ---\nretry traceback\n--- end module failure ---\n'
-               'lib/test_red.py exit=1 seconds=0.25\n')
-        row = cloud_gate.time_limit_result(request, log, 10, 9, 2)
-        run = gate_box.decode_run(row['gate'])
-        self.assertEqual([job.output for job in run.executions if job.module == 'test_red.py'],
-                         ['first traceback', 'retry traceback'])
-        self.assertEqual([job.name for job in run.executions], ['lib/test_red.py'] * 2 + ['lib/test_busy.py'])
-        self.assertIn('Stopped at the limit: 1 modules: lib/test_busy.py', gate.time_limit_notice(run, 'gate log'))
-
-    def test_deadline_fallback_keeps_red_attempts_and_omits_skipped_modules(self) -> None:
-        request: dict[str, object] = {
-            'attempt': 'deadline', 'commit': 'commit', 'tree': 'tree', 'mode': 'gate',
-            'modules': ['scripts/lib/test_red.py', 'scripts/lib/test_waiting.py', 'scripts/lib/test_busy.py'],
-        }
-        log = ('Starting module: lib/test_red.py\nlib/test_red.py exit=1 seconds=0.50\n'
-               'Starting module: lib/test_red.py\nlib/test_red.py exit=1 seconds=0.25\n'
-               'Starting module: lib/test_busy.py\nlib/test_busy.py exit=124 seconds=5.00 stopped\n'
-               'Red module: lib/test_red.py\n1 modules did not run\n'
-               'Module outcome: lib/test_red.py red\nModule outcome: lib/test_waiting.py did-not-run\n'
-               'Module outcome: lib/test_busy.py stopped\n')
-        row = cloud_gate.time_limit_result(request, log, 10, 9, 2)
-        cloud_gate.validate_result(row, request)
-        run = gate_box.decode_run(row['gate'])
-        self.assertFalse(run.passed)
-        self.assertEqual([job.name for job in run.jobs], ['lib/test_red.py', 'lib/test_busy.py'])
-        self.assertEqual(run.module_outcomes()['lib/test_busy.py'], 'stopped')
-        self.assertEqual([job.name for job in run.executions], ['lib/test_red.py'] * 2 + ['lib/test_busy.py'])
-        record = ledger.mapping(row['record'])
-        attempts = ledger.rows(record, 'modules')
-        self.assertEqual([module['module'] for module in attempts], ['test_red.py'] * 2 + ['test_busy.py'])
-        self.assertEqual(attempts[-1]['stop_reason'], 'The module stopped on the box.')
-        self.assertIn('Module outcome: lib/test_waiting.py did-not-run', run.time_limit_report)
     def test_worker_logs_the_run_word_refusal_before_a_controller_stop_error(self) -> None:
         with TemporaryDirectory() as directory, redirect_stderr(StringIO()) as errors:
             folder = Path(directory)
@@ -8556,6 +8502,19 @@ print('200', end='')
             self.assertEqual(outcome.run.false_evidence, (original,))
             self.assertEqual(active.active()[registry.EVIDENCE_RUN_ALERT].sent_to, target.staff_id)
             alert.assert_called_once()
+
+    def test_evidence_alert_reaches_the_default_recipient_when_the_duty_lookup_fails(self) -> None:
+        red = gate.GateJobResult('lib', 'test_red.py', 1, 1, 'fixture failure')
+        match = gate_record.ReusedModule('lib', 'test_red.py', 'earlier', '6:' + 'a' * 64)
+        run = gate.GateRun((red,), 1, 0, executions=(red, red), false_evidence=(match,))
+        with (mock.patch.dict(os.environ, {'XDG_STATE_HOME': str(self.root / 'state')}),
+              mock.patch.object(duty_alert, 'recipient', side_effect=conf.Unusable('no holder')),
+              mock.patch.object(cloud_gate, 'alert_gate_fault') as alert):
+            cloud_gate.report_evidence_result(run, 'gate-run', 'c' * 40)
+            self.assertEqual(active.active()[registry.EVIDENCE_RUN_ALERT].sent_to, cloud_gate.GATE_FAULT_RECIPIENT)
+        alert.assert_called_once()
+        self.assertEqual(alert.call_args.kwargs, {'recipient': cloud_gate.GATE_FAULT_RECIPIENT})
+        self.assertIn('no holder', cast(str, alert.call_args.args[1]))
 
     def test_working_tree_reads_a_same_size_edit_at_the_index_mtime(self) -> None:
         _ = gate.checked_git(self.repo, 'config', 'core.trustctime', 'false')

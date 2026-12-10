@@ -1465,16 +1465,30 @@ def used_reads_due() -> bool:
         return gate_record.used_reads_due(connection, day_start)
 
 
-def gate_reuse_allowed() -> bool:
-    """Require a finished evidence run since the start of the previous user day."""
+def tree_failed_after(tree: str, since: datetime) -> bool:
+    """Check the build log index for a later module failure on this tree; an unreadable index blocks reuse."""
     from scripts.buildlog import index
 
     try:
-        cutoff = user_day_start() - timedelta(days=1)
+        _ = index.update()
+        with closing(sqlite3.connect(index.read_only_path_uri(index.index_path()), uri=True)) as connection:
+            return gate_record.module_failed_after(connection, tree, since)
+    except (OSError, sqlite3.Error, ValueError) as error:
+        print(f"Later failures unreadable; tests are not reused: {' '.join(str(error).split())}", flush=True)
+        return True
+
+
+def gate_reuse_allowed() -> bool:
+    """Require a finished evidence run that started at most evidence.max_age_days (config/gate.conf) before today."""
+    from scripts.buildlog import index
+
+    try:
+        cutoff = user_day_start()
     except (OSError, ValueError) as error:
         print(f"User zone unavailable: {' '.join(str(error).split())}", file=sys.stderr, flush=True)
         print("reuse: off (user zone unavailable)", flush=True)
         return False
+    cutoff -= timedelta(days=conf.read("gate").whole("evidence.max_age_days"))
     try:
         path = index.index_path()
         if path.exists() or any(store.root().glob("*/*.jsonl")):
@@ -1985,7 +1999,7 @@ class PassedTreeLedger:
                             and record["tree"] == self.tree.tree and record["host"] == host_name()
                             and record["suites"] == self.suites):
                         at = datetime.fromisoformat(cast(str, record["at"]))
-                        if gate_record.module_failed_after(self.tree.tree, at):
+                        if tree_failed_after(self.tree.tree, at):
                             return False
                         if report:
                             with suppress(OSError, ValueError):
@@ -4243,7 +4257,11 @@ def _main_red_team(repo: Path, commit: str, job: GateJobResult, receipts: Sequen
 def _main_run(repo: Path, run: GateRun, commit: str, parent: str) -> MainRun:
     outcomes = run.module_outcomes()
     false_evidence = {match.name for match in run.false_evidence}
-    failed = [job for job in run.jobs if outcomes.get(job.name) is ModuleOutcome.RED and job.name not in false_evidence]
+    # A module that its own time limit or a memory stop kills is red on main, as before the evidence run;
+    # a module that the run deadline or a hold stops is not.
+    failed = [job for job in run.jobs if job.name not in false_evidence and (
+        outcomes.get(job.name) is ModuleOutcome.RED
+        or (outcomes.get(job.name) is ModuleOutcome.STOPPED and (job.memory_stopped or job.killed_for.startswith("killed:"))))]
     red: list[MainRunRed] = []
     if failed:
         members = staff.snapshot()

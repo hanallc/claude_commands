@@ -95,7 +95,6 @@ class CheckpointGateTests(unittest.TestCase):
                   "--- lib/test_gate.py rerun alone exit=1 ---\nfailed assertion\n"
                   "Red module: lib/test_gate.py\n1 modules did not run\n")
         self.assertTrue(checkpoint_gate.batch_probe_reproduced(GATE, output, red))
-        self.assertEqual(checkpoint_gate.confirmed_gate_red(output), red)
         self.assertEqual(checkpoint_gate.red_names(GATE, output), red)
         flake = "Rerun alone: lib/test_flake.py passed (first run exit 1, 0.12 s)\n"
         self.assertEqual(checkpoint_gate.gate_rerun_red(GATE, flake), frozenset({"lib/test_flake.py"}))

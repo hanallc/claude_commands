@@ -648,6 +648,48 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(self.rows("SELECT count(*) FROM gate_runs"), [(2,)])
         self.assertEqual(self.rows("SELECT count(*) FROM gate_modules"), [(3,)])
 
+    def test_a_later_clean_run_restores_reuse_after_a_pass_invalidation(self) -> None:
+        clean: Record = {**gate_run()["modules"][0], "status": 0, "restart": "", "failures": 0, "tests": [],
+                         "config_reads": [], "used_reads": [], "reuse_evidence": "clean", "input_key": "5:" + "a" * 64}
+        run: Record = {**gate_run(), "kind": "gate_run", "v": 1, "id": "before", "modules": [clean]}
+        self.write(self.host_file, run)
+        with mock.patch.object(store, "host_file", return_value=self.host_file):
+            gate_record.write_pass_invalidations([(str(clean["suite"]), str(clean["module"]))],
+                                                 at=datetime.fromisoformat("2026-11-04T12:00:00+00:00").timestamp())
+        self.assertEqual(index.update(), 2)
+        self.assertEqual(self.rows("SELECT run_id FROM gate_clean_passes"), [])
+
+        store.append_line(self.host_file, {**run, "id": "after", "started_at": "2026-11-05T12:00:00Z"})
+        self.assertEqual(index.update(), 1)
+        self.assertEqual(self.rows("SELECT run_id FROM gate_clean_passes"), [("after",)])
+
+    def test_a_tree_fails_after_its_pass_only_with_a_later_counted_failure(self) -> None:
+        tree, other = "c" * 40, "d" * 40
+        since = datetime.fromisoformat("2026-11-03T12:00:00+00:00")
+        red: Record = {**gate_run()["modules"][0], "restart": ""}
+        run: Record = {**gate_run(), "kind": "gate_run", "v": 1, "dirty": False, "tree": tree}
+        self.write(self.host_file,
+                   {**run, "id": "before", "ended_at": "2026-11-03T11:59:00Z", "modules": [red]},
+                   {**run, "id": "stopped", "modules": [{**red, "stop_reason": "time limit"}]},
+                   {**run, "id": "hold", "modules": [{**red, "restart": "hold"}]},
+                   {**run, "id": "dirty", "dirty": True, "modules": [red]},
+                   {**run, "id": "other", "tree": other, "modules": [red]})
+
+        def failed(name: str) -> bool:
+            _ = index.update()
+            with closing(index.read_only()) as connection:
+                return gate_record.module_failed_after(connection, name, since)
+
+        self.assertFalse(failed(tree))
+        self.assertTrue(failed(other))
+        with mock.patch.object(store, "host_file", return_value=self.host_file):
+            gate_record.write_pass_invalidations([("scripts", "test_example.py")], tree=other,
+                                                 at=(since - timedelta(hours=1)).timestamp())
+            self.assertFalse(failed(tree))
+            gate_record.write_pass_invalidations([("scripts", "test_example.py")], tree=tree,
+                                                 at=(since + timedelta(hours=1)).timestamp())
+        self.assertTrue(failed(tree))
+
     def test_update_enables_the_configured_spill_threshold(self) -> None:
         spill_pages = conf.read("buildlog").whole("index_spill_pages")
         with closing(index.open_for_update(index.index_path())) as writer:

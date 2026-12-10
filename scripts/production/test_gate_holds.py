@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from typing import cast, final, override
 from contextlib import redirect_stdout
 from unittest import mock
-from scripts.production import checkpoint_gate, gate, showrunners
+from scripts.production import gate, showrunners
 from scripts.production.gate_modules import GateRefused
 from scripts.lib.release_waiter import IntervalReleasePolling
 from scripts.build_hold.test_hold_applies import TemporaryHoldTest
@@ -299,9 +299,6 @@ class MergeGateHoldTests(TemporaryHoldTest):
         self.assertIn(hold_line, log)
         self.assertIn("Red module: lib/test_first.py\n1 modules did not run", log)
         self.assertNotIn("Red module: hooks", log)
-        legacy_output = (f"--- hooks/test_first.py first run exit=1 ---\n{hold_line}\n"
-                         "--- hooks/test_first.py rerun alone exit=1 ---\n")
-        self.assertFalse(checkpoint_gate.confirmed_gate_red(legacy_output))
         record.assert_called_once()
         saved = cast(gate_record.GateRun, record.call_args.args[0])
         hooks = [module for module in saved["modules"] if module["suite"] == "hooks"]

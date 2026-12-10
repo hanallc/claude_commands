@@ -1353,14 +1353,19 @@ class MainRedTests(unittest.TestCase):
         notice.assert_called_once()
         self.assertEqual(gate.read_main_red(self.saved()).module, changed.name)
 
-    def test_memory_stop_on_main_creates_no_red_issue(self) -> None:
+    def test_a_module_killed_on_main_by_its_own_limit_opens_a_main_red(self) -> None:
         _ = self.commit("fast-track(fixes): add the send test", main=True)
-        stopped = gate.GateJobResult("message", "test_send.py", 1, 1, "memory limit",
-                                     killed_for="memory limit", memory_stopped=True)
-        with mock.patch.object(showrunners, "tell", return_value="told builds") as notice:
-            gate.record_main_red(self.repo, gate.GateRun((stopped,), 2, 0, executions=(stopped, stopped)))
-        notice.assert_not_called()
-        self.assertEqual(list((self.root / "state/main-red").glob("*.json")), [])
+        for name, stopped in (
+            ("memory stop", gate.GateJobResult("message", "test_send.py", 1, 1, "memory limit",
+                                               killed_for="memory limit", memory_stopped=True)),
+            ("module time limit", gate.GateJobResult("message", "test_send.py", 124, 600, "hang",
+                                                     killed_for="killed: still running after 600 s, the module time limit")),
+        ):
+            with self.subTest(name), mock.patch.object(showrunners, "tell", return_value="told builds") as notice:
+                gate.record_main_red(self.repo, gate.GateRun((stopped,), 2, 0, executions=(stopped,)))
+                notice.assert_called_once()
+                self.assertEqual(gate.read_main_red(self.saved()).module, stopped.name)
+                self.saved().unlink()
 
     def test_a_red_main_module_tells_the_author_team_once_until_a_later_main_passes(self) -> None:
         first = self.commit("fast-track(fixes): add the send test", main=True)

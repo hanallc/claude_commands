@@ -35,7 +35,7 @@ from scripts.lib.process_failure import failure_detail
 from scripts.lib.step_report import report as report
 from scripts.message import session_send
 from scripts.production import merge_bisect, production_log, showrunners, staff
-from scripts.production.gate_routes import ModuleOutcome, hold_stop_reason, read_module_outcomes, read_red_report
+from scripts.production.gate_routes import ModuleOutcome, read_module_outcomes, read_red_report
 from scripts.production.production_doc import ProductionDocument
 
 TREE_CHANGED_STATUS = 77
@@ -439,10 +439,6 @@ def verify_retry_names(output: str) -> frozenset[str]:
 
 # A failed module in the gate output: `--- accounts/test_accounts.py exit=1 ---`.
 GATE_RED = re.compile(r"^--- (\S+) (?:rerun alone )?exit=(-?\d+) ---$", re.MULTILINE)
-GATE_ATTEMPT_HEADER = re.compile(r"^--- (\S+) (?:(first run|rerun alone) )?exit=(-?\d+) ---$", re.MULTILINE)
-GATE_ATTEMPT_STOP = re.compile(
-    r"^(?:time limit:|(?:\S+ )?killed:|\S+: (?:stopped during a (?P<hold_reason>\S+ hold)|"
-    + r"a test (?:started real |read live memory |attempted to write live configuration )))", re.MULTILINE)
 # A module that passed when the gate ran it again alone.
 GATE_GREEN_ALONE = re.compile(
     r"^(?:--- (\S+) passed on rerun alone; first run exit=|Rerun alone: (\S+) passed \(first run exit )",
@@ -472,33 +468,6 @@ def red_names(command: Sequence[str], output: str) -> frozenset[str]:
         return confirmed
     green = gate_rerun_red(command, output)
     return frozenset(match[1] for match in GATE_RED.finditer(output) if match[2] not in ("0", "124")) - green
-
-
-def confirmed_gate_red(output: str) -> frozenset[str]:
-    """Require a confirmed result before assigning a red to main."""
-    if outcomes := read_module_outcomes(output):
-        return frozenset(name for name, outcome in outcomes.items() if outcome is ModuleOutcome.RED)
-    red, _ = read_red_report(output)
-    mac_heading = "Mac Linux guest gate failed\n"
-    _, mac, mac_attempts = output.partition(mac_heading)
-    attempts = mac_attempts if mac else output
-    headings = list(GATE_ATTEMPT_HEADER.finditer(attempts))
-    first: set[str] = set()
-    confirmed: set[str] = set()
-    for index, heading in enumerate(headings):
-        name, label, status = heading[1], heading[2], heading[3]
-        end = headings[index + 1].start() if index + 1 < len(headings) else len(attempts)
-        ordinary = status == "1" and not any(
-            stop["hold_reason"] is None or stop["hold_reason"] == hold_stop_reason()
-            for stop in GATE_ATTEMPT_STOP.finditer(attempts, heading.end(), end)
-        )
-        if label == "first run" and ordinary:
-            first.add(name)
-        else:
-            if name in first and ordinary and (label == "rerun alone" or (mac and not label)):
-                confirmed.add(name)
-            first.discard(name)
-    return red | confirmed
 
 
 def mac_gate_red(step: CheckpointTestStep, result: subprocess.CompletedProcess[str],
