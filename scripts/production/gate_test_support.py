@@ -705,6 +705,9 @@ class MergeGateFixture(unittest.TestCase):
             descriptor = os.open(self.environment["BUILDLOG_JOBSERVER_FIFO"], os.O_RDWR | os.O_NONBLOCK)
             self.addCleanup(os.close, descriptor)
             _ = os.write(descriptor, b"+" * 31)
+            # List 2607: the fixture changes go on List items L1 and L2; the List lives under this case's root.
+            with isolated_staff_file(Path(self.environment["STAFF_FILE"]), self.environment):
+                fixture_list_items(self.environment, 1, 2, 3, 4)
 
     def jobserver_tokens(self) -> bytes:
         """Read the private pool without changing the available slots."""
@@ -818,8 +821,9 @@ class MergeGateFixture(unittest.TestCase):
                 VALUES (?, '2000-01-01', 'gate', ?, ?, 0, 0, 'full', 1000000)""",
                 [(f"fixture-normal-{jobs}", vcpus, jobs) for jobs in range(1, vcpus + 1)]).close()
         (self.root / "home").mkdir()
-        # A production with no Change review line: a gate always names one, and these write no rows.
-        self.write(self.quiet_production, "# Quiet production\n")
+        # A gate always names a production. List 2607: a merge with a change for an item needs a change list,
+        # so the fixture production has one, found from its showrunner, and the List has the fixture items.
+        self.write(self.quiet_production, "# Quiet production\n\n- **Change review:**\n")
         with isolated_staff_file(Path(self.environment["STAFF_FILE"]), self.environment):
             _ = fixture_member("showrunner", name="quiet", doc=staff.LiveDoc(remote.local_machine(), self.quiet_production))
         _ = self.git(self.root, "init", "--bare", str(self.origin))
@@ -1056,10 +1060,12 @@ class MergeGateFixture(unittest.TestCase):
         with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as stream:
             _ = stream.write(f"\n/{doc.name}\n")
         self.write(doc, f"# p\n\n## Production Context\n\n- **Change review:** `{review}`\n")
+        # The quiet production merges into the same branch. With a list of its own it would take this merge.
+        self.write(self.quiet_production, "# Quiet production\n")
         with isolated_staff_file(Path(self.environment["STAFF_FILE"]), self.environment):
             _ = fixture_member("showrunner", name="fixture-showrunner", doc=staff.LiveDoc(remote.local_machine(), doc))
             # The fixture unit runs phase l2, so its change goes on List item L2.
-            _ = fixture_list_items(self.environment, 2)
+            fixture_list_items(self.environment, 2)
         return review, doc
 
     def save_ci_receipt(self, tip: str, *, production: str = "quiet",

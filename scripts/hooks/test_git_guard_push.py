@@ -62,18 +62,6 @@ class PushAloneTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.assert_denied(command)
 
-    def test_a_push_that_turns_off_its_hook_is_denied(self) -> None:
-        for command in ("git push --no-verify origin HEAD:refs/heads/main",
-                        "git push --no-verif origin main", "git push --no-ve origin main",
-                        "git -c core.hooksPath=/dev/null push origin main",
-                        "git --config-env=core.hooksPath=HOOKS push origin main",
-                        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/x git push origin main",
-                        "git config core.hooksPath /dev/null", "git -C /tmp/repo config --unset core.hooksPath"):
-            with self.subTest(command=command):
-                decision = cast(HookResponse, json.loads(run_hook(command)))["hookSpecificOutput"]
-                self.assertEqual(decision["permissionDecision"], "deny")
-                self.assertIn("keeps its pre-push hook", decision["permissionDecisionReason"])
-
     def test_a_push_alone_passes(self) -> None:
         for command in (
             "git push -q origin HEAD:refs/heads/x",

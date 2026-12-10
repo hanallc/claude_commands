@@ -13,7 +13,7 @@ import re
 import subprocess
 import sys
 from collections.abc import Callable, Collection, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast
@@ -32,6 +32,7 @@ PUBLISHED = "origin/main"
 CONFIG_FOLDER = "config/"
 _UNIT_MERGE = re.compile(r"^Merge \S+ (?:phase )?\S+(?: shrink| as-built)? \([0-9a-f]{7,40}\) into \S+$")
 _REVERT = re.compile(r"^Revert\b")
+_MERGE_PHASE = re.compile(r"^Merge \S+ (?:phase )?(\S+)")
 _FAST_TRACK = re.compile(r"^fast-track\(")
 # A config tune carries its own approval record from tune.py, so it is no delivery here.
 _TUNE = re.compile(r"^tune\(")
@@ -42,16 +43,23 @@ _PRODUCTION_TOOL = re.compile(r"^production\(")
 MARKDOWN = ".md"
 
 
+def _step(*arguments: str) -> subprocess.CompletedProcess[str]:
+    """One git step; a step past git_step_timeout_seconds refuses the record, so main does not move."""
+    try:
+        return change_review.git_step(*arguments)
+    except change_review.ChangeReviewError as error:
+        raise MergeRecordRefused(str(error)) from error
+
+
 def _git(repo: Path, *arguments: str) -> str:
-    result = subprocess.run(["git", "-C", str(repo), *arguments], capture_output=True, text=True, check=False)
+    result = _step("-C", str(repo), *arguments)
     if result.returncode:
         raise MergeRecordRefused(f"git {' '.join(arguments)}: {(result.stderr or result.stdout).strip()}")
     return result.stdout
 
 
 def _resolves(repo: Path, ref: str) -> bool:
-    return subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "-q", f"{ref}^{{commit}}"],
-                          capture_output=True, check=False).returncode == 0
+    return _step("-C", str(repo), "rev-parse", "--verify", "-q", f"{ref}^{{commit}}").returncode == 0
 
 
 def _main_inputs(repo: Path, merge: str) -> tuple[str, ...]:
@@ -63,8 +71,7 @@ def _main_inputs(repo: Path, merge: str) -> tuple[str, ...]:
     """
     if not _resolves(repo, PUBLISHED):
         return ()
-    if not merge or subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", merge, PUBLISHED],
-                                   capture_output=True, check=False).returncode:
+    if not merge or _step("-C", str(repo), "merge-base", "--is-ancestor", merge, PUBLISHED).returncode:
         return (PUBLISHED,)
     lines = _git(repo, "rev-list", "--parents", "--ancestry-path", f"{merge}..{PUBLISHED}", "--").splitlines()
     path = {line.split()[0] for line in lines}
@@ -107,6 +114,26 @@ def refusal(kind: DeliveryKind, source: str) -> str:
            DeliveryKind.REVERT: "name the List item in the revert subject, for example \"Revert ... (List 123)\""}.get(
         kind, f"use a phase id that names the item (l123), or add a {change_review.WORK_ITEM_TRAILER}: L123 line")
     return f"{kind} {source[:10]} names no List item; nothing was pushed. Fix: {fix}, then send it again"
+
+
+def _require_listed(kind: DeliveryKind, source: str, items: tuple[str, ...]) -> tuple[str, ...]:
+    """Refuse before the merge when a named item is not on the List (Opus read round 2, point 3).
+
+    Without this check the change goes to a new separate item, its entry is not on the named item, and each
+    rerun stops again with no word about the cause.
+    """
+    from scripts.production import the_list
+
+    try:
+        listed = the_list.change_item_records()
+    except (the_list.ListError, OSError) as error:
+        raise MergeRecordRefused(f"{kind} {source[:10]}: the List cannot be read ({error}); nothing was pushed") from error
+    # Opus read tip 2c, point 8: a host with no List items refuses too; a skipped check made a stray item.
+    if missing := [item for item in items if item not in listed]:
+        raise MergeRecordRefused(
+            f"{kind} {source[:10]} names {', '.join(missing)}, which is not on the List; nothing was pushed. "
+            + "Fix: name an item that is on the List page, or file the item first, then send it again")
+    return items
 
 
 def _review_lines(messages: Iterable[str]) -> tuple[str, ...]:
@@ -152,32 +179,49 @@ def delivery_items(repo: Path, kind: DeliveryKind, source: str, base: str, *, ph
     items = resolve_items(phase, [message for _, _, message in incoming], [subject, *(row[1] for row in incoming)])
     if not items:
         raise MergeRecordRefused(refusal(kind, source))
-    return items
+    return _require_listed(kind, source, items)
+
+
+@dataclass(frozen=True)
+class _Planned:
+    records: tuple[DeliveryRecord, ...]
+    incoming: list[tuple[str, str, str]]
+    unsaved: tuple[DeliveryRecord, ...]
+
+
+def _plan_delivery(repo: Path, kind: DeliveryKind, source: str, base: str, merge: str, branch: str, *,
+                   phase: str = "", subject: str = "") -> _Planned:
+    """The records of one delivery, one per List item, not yet saved. Raise MergeRecordRefused when it names none."""
+    source = _git(repo, "rev-parse", "--verify", f"{source}^{{commit}}").strip()
+    merge = _git(repo, "rev-parse", "--verify", f"{merge}^{{commit}}").strip()
+    kept = {record.item: record for record in records_for_merge(merge) if record.source == source}
+    incoming = _incoming(repo, source, base, merge)
+    messages = [message for _, _, message in incoming]
+    items = resolve_items(phase, messages, [subject, *(row[1] for row in incoming)])
+    if not items and not kept:
+        raise MergeRecordRefused(refusal(kind, source))
+    missing = tuple(item for item in items if item not in kept)
+    if not missing:
+        return _Planned(tuple(kept.values()), incoming, ())
+    _ = _require_listed(kind, source, missing)
+    made = datetime.now(UTC).isoformat(timespec="seconds")
+    hidden = _no_visible(messages)
+    unsaved = tuple(DeliveryRecord(source, item, kind, merge, branch, tuple((sha, line) for sha, line, _ in incoming),
+                                   _review_lines(messages), _confirmed(source, item, hidden), made, str(repo.resolve()))
+                    for item in missing)
+    return _Planned((*kept.values(), *unsaved), incoming, unsaved)
 
 
 def record_delivery(repo: Path, kind: DeliveryKind, source: str, base: str, merge: str, branch: str, *,
                     phase: str = "", subject: str = "") -> tuple[DeliveryRecord, ...]:
     """Write one durable record per List item before main moves. Raise MergeRecordRefused to stop the merge.
 
-    Records that already name this merge stay as they are, so a resume never rewrites them.
+    Records that already name this merge stay as they are, so a resume writes only the missing ones.
     """
-    source = _git(repo, "rev-parse", "--verify", f"{source}^{{commit}}").strip()
-    merge = _git(repo, "rev-parse", "--verify", f"{merge}^{{commit}}").strip()
-    if kept := tuple(record for record in records_for_merge(merge) if record.source == source):
-        return kept
-    incoming = _incoming(repo, source, base, merge)
-    messages = [message for _, _, message in incoming]
-    items = resolve_items(phase, messages, [subject, *(row[1] for row in incoming)])
-    if not items:
-        raise MergeRecordRefused(refusal(kind, source))
-    made = datetime.now(UTC).isoformat(timespec="seconds")
-    hidden = _no_visible(messages)
-    records = tuple(DeliveryRecord(source, item, kind, merge, branch, tuple((sha, line) for sha, line, _ in incoming),
-                                   _review_lines(messages), _confirmed(source, item, hidden), made, str(repo.resolve()))
-                    for item in items)
-    for record in records:
+    planned = _plan_delivery(repo, kind, source, base, merge, branch, phase=phase, subject=subject)
+    for record in planned.unsaved:
         save(record)
-    return records
+    return planned.records
 
 
 def confirm_no_visible_change(source: str, item: str, reason: str, reviewer: str) -> DeliveryRecord:
@@ -354,57 +398,161 @@ def count(repo: Path, since: str, saved: Sequence[DeliveryRecord] | None = None,
                  tuple(missing), tuple(unresolved), tuple(duplicates), tuple(not_added), tuple(off_main))
 
 
-MAIN_REF = "refs/heads/main"
-_NO_COMMIT = "0" * 40
-_REMOTE_URL = re.compile(r"^[^/]+://|^[^/:]+:")
-
-
-def unrecorded_pushes(repo: Path, url: str, updates: Iterable[str],
-                      saved: Sequence[DeliveryRecord] | None = None) -> list[Delivery]:
-    """The deliveries a push to main carries with no record. A push to a local path, such as a test origin, is free."""
-    if url.startswith("file://") or not _REMOTE_URL.match(url):
-        return []
-    index: _Index | None = None
-    missing: list[Delivery] = []
-    for update in updates:
-        words = update.split()
-        if len(words) != 4 or words[2] != MAIN_REF or words[1] == _NO_COMMIT:
-            continue
-        index = index or _Index(records() if saved is None else saved)
-        revisions = (words[1],) if words[3] == _NO_COMMIT else (f"{words[3]}..{words[1]}",)
-        missing.extend(delivery for delivery in _deliveries(repo, revisions).deliveries if not index.find(delivery))
-    return missing
+def _plan_commit(repo: Path, kind: DeliveryKind, commit: str, branch: str, item: str = "") -> _Planned:
+    """Plan the records of one delivery commit; a merge records its second parent's commits."""
+    parents = _git(repo, "rev-list", "--parents", "-n", "1", commit, "--").split()
+    source, base = (parents[2], parents[1]) if len(parents) > 2 else (parents[0], parents[1] if len(parents) > 1 else "")
+    return _plan_delivery(repo, kind, source, base, parents[0], branch, phase=item.lower(),
+                          subject=_git(repo, "show", "-s", "--format=%B", commit, "--"))
 
 
 def record_commit(repo: Path, kind: DeliveryKind, commit: str, branch: str, item: str = "") -> tuple[DeliveryRecord, ...]:
     """Record one delivery commit; a merge records its second parent's commits."""
-    parents = _git(repo, "rev-list", "--parents", "-n", "1", commit, "--").split()
-    source, base = (parents[2], parents[1]) if len(parents) > 2 else (parents[0], parents[1] if len(parents) > 1 else "")
-    return record_delivery(repo, kind, source, base, parents[0], branch, phase=item.lower(),
-                           subject=_git(repo, "show", "-s", "--format=%B", commit, "--"))
+    planned = _plan_commit(repo, kind, commit, branch, item)
+    for record in planned.unsaved:
+        save(record)
+    return planned.records
 
 
-def record_missing(repo: Path, missing: Sequence[Delivery]) -> list[Delivery]:
-    """The pre-push writer: record each delivery that names its List item; return the ones that name none.
+@dataclass(frozen=True)
+class Backfill:
+    """One delivery on main with no record: the records it gets, or why it gets none.
 
-    A revert or direct commit then needs no hand step (review finding 5). The record is on disk before main moves.
+    foreign names its commits whose own item trailer names another item. fast_tracks names its fast-track commits.
+    Read both before a write: such a commit can belong to another delivery.
     """
-    left: list[Delivery] = []
-    for delivery in missing:
-        try:
-            _ = record_commit(repo, delivery.kind, delivery.commit, "main")
-        except MergeRecordRefused as error:
-            print(f"pre-push: {delivery.commit[:10]}: {error}", file=sys.stderr)
-            left.append(delivery)
-    return left
+    delivery: Delivery
+    records: tuple[DeliveryRecord, ...] = ()
+    foreign: tuple[str, ...] = ()
+    fast_tracks: tuple[str, ...] = ()
+    refused: str = ""
 
 
-def push_refusal(missing: Sequence[Delivery]) -> list[str]:
-    lines = [f"pre-push: main refused; {len(missing)} delivery(s) have no record (List 2607):"]
-    lines.extend(f"  {row.kind} {row.commit[:10]} {row.subject}" for row in missing)
-    lines.append("Fix: merge with merge_checkpoint, gate.py or fast_track, or run "
-                 + "merge_records.py record --kind <kind> --commit <sha> before the push.")
+def _backfill_one(repo: Path, delivery: Delivery) -> Backfill:
+    # A merge names its phase, as merge_checkpoint passed it to the record.
+    phase = _MERGE_PHASE.match(delivery.subject) if delivery.kind is DeliveryKind.MERGE else None
+    try:
+        planned = _plan_commit(repo, delivery.kind, delivery.commit, "main", phase[1] if phase else "")
+    except MergeRecordRefused as error:
+        return Backfill(delivery, refused=str(error))
+    items = {record.item for record in planned.records}
+    foreign: list[str] = []
+    fast_tracks: list[str] = []
+    for sha, subject, message in planned.incoming:
+        own = resolve_items("", [message], [subject])
+        if own and not items.intersection(own):
+            foreign.append(sha)
+        # A fast track is flagged inside another delivery; its own delivery is no surprise.
+        if _FAST_TRACK.match(subject) and sha != delivery.commit:
+            fast_tracks.append(sha)
+    return Backfill(delivery, planned.records, tuple(foreign), tuple(fast_tracks))
+
+
+def backfill(repo: Path, since: str, *, write: bool, branch: str = "origin/main",
+             saved: Sequence[DeliveryRecord] | None = None) -> list[Backfill]:
+    """Plan a record for each delivery to main since a date that has none; with write, save the planned records.
+
+    Without write this is the rehearsal: it lists each record and saves nothing.
+    """
+    index = _Index(records() if saved is None else saved)
+    planned = [_backfill_one(repo, delivery) for delivery in deliveries(repo, since, branch)
+               if not index.find(delivery)]
+    if write:
+        for row in planned:
+            for record in row.records:
+                # List 2649: only a backfilled record's row can close as "before Dec 10, no check".
+                save(replace(record, backfilled=True))
+    return planned
+
+
+def backfill_report(rows: Sequence[Backfill], *, write: bool) -> list[str]:
+    lines: list[str] = []
+    for row in rows:
+        head = f"{row.delivery.kind}\t{row.delivery.commit[:10]}\t{row.delivery.subject}"
+        if row.refused:
+            lines.append(f"{head}\trefused: {row.refused}")
+            continue
+        items = ",".join(record.item for record in row.records)
+        commits = len(row.records[0].commits) if row.records else 0
+        notes = [f"foreign: {' '.join(sha[:10] for sha in row.foreign)}"] if row.foreign else []
+        notes += [f"fast-track: {' '.join(sha[:10] for sha in row.fast_tracks)}"] if row.fast_tracks else []
+        lines.append("\t".join([head, items, f"{commits} commit(s)", *notes]))
+    saved = sum(len(row.records) for row in rows)
+    refused = sum(1 for row in rows if row.refused)
+    flagged = sum(1 for row in rows if row.foreign or row.fast_tracks)
+    verb = "saved" if write else "would save"
+    lines.append(f"{len(rows)} delivery(s) with no record: {verb} {saved} record(s); {refused} refused; "
+                 + f"{flagged} with foreign or fast-track commits")
     return lines
+
+
+# List 2649 form (b): nate's verdict for a backfilled entry whose merge gave no Visible line.
+EARLIER_VERDICT = "before Dec 10, no check"
+
+
+@dataclass(frozen=True)
+class EntryAdd:
+    """One saved record with no entry on its item. open: its row stays in To review.
+
+    Only a backfilled record with no Visible line gets a closed row; a record of a merge tool keeps its row open.
+    """
+
+    record: DeliveryRecord
+    open: bool
+
+
+def entries_to_add(repo: Path, since: str, *, branch: str = "origin/main",
+                   saved: Sequence[DeliveryRecord] | None = None) -> list[EntryAdd]:
+    """List 2649: each record of a delivery to main since a date whose item has no entry for that merge."""
+    # The rows go on the list oldest first, as add_changes adds them.
+    order = {sha: place for place, sha in enumerate(_main_since(repo, since, branch))}
+    have = change_review.entry_keys()
+    found = [record for record in (records() if saved is None else saved)
+             if record.merge in order and not _added(record, have)]
+    return [EntryAdd(record, bool(record.review_lines) or not record.backfilled) for record in sorted(found, key=lambda record: order[record.merge])]
+
+
+def add_entries(repo: Path, production: Path, since: str, *, write: bool,
+                branch: str = "origin/main") -> list[str]:
+    """List 2649: add the entry of each record with none; without write this is the rehearsal and changes nothing.
+
+    A record with Visible lines gets an open row. The backfill tool closes the row of each backfilled record with
+    no Visible line as EARLIER_VERDICT, with no verdict exchange. A merge tool's record keeps its row open.
+    Each row goes to the list of its merge's producer, as at a main push; production is the list for a merge
+    with no known producer. A rerun closes rows that a stop left open; the rehearsal names them.
+    """
+    pending = entries_to_add(repo, since, branch=branch)
+    lines = [f"{'open' if row.open else 'reviewed'}\t{row.record.item}\t{row.record.merge[:10]}\t"
+             + f"{_row_production(row.record.merge, production)}\t{row.record.summary()}" for row in pending]
+    opened = sum(1 for row in pending if row.open)
+    verb = "added" if write else "would add"
+    lines.append(f"{len(pending)} entry(s) not added: {verb} {opened} open row(s) and {len(pending) - opened} "
+                 + f"Reviewed row(s) ({EARLIER_VERDICT})")
+    on_main = set(_main_since(repo, since, branch))
+    backfilled = {(record.item, record.merge[:change_review.SHORT]) for record in records()
+                  if record.backfilled and record.merge in on_main and not record.review_lines}
+    day = change_review.now().date()
+    if not write:
+        left = change_review.close_backfilled_entries(backfilled, EARLIER_VERDICT, production, day, write=False)
+        lines.append(f"open now, a rerun would close {len(left)} row(s): " + (", ".join(left) or "none"))
+        return lines
+    if pending:
+        merges = tuple(dict.fromkeys(row.record.merge for row in pending))
+        _ = change_review.list_ready_rows(repo, production, "main", selection=change_review.AddBeforePush(merges))
+    closed = change_review.close_backfilled_entries(backfilled, EARLIER_VERDICT, production, day)
+    lines.append(f"closed {len(closed)} row(s) as {EARLIER_VERDICT}: " + (", ".join(closed) or "none"))
+    return lines
+
+
+def _main_since(repo: Path, since: str, branch: str) -> list[str]:
+    """Each commit on the branch since a date, oldest first: a record's merge is one of them when it is on main."""
+    return _git(repo, "rev-list", "--reverse", f"--since={since}", branch, "--").split()
+
+
+def _row_production(merge: str, production: Path) -> str:
+    """The producer whose list gets the row, or the given production when the merge has no known producer."""
+    producer = change_review.merge_producer(merge)
+    return f"producer {producer}" if isinstance(producer, str) else f"no producer: {production.stem}"
 
 
 def report(result: Count) -> list[str]:
@@ -432,9 +580,15 @@ def main(argv: list[str]) -> int:
     _ = recording.add_argument("--branch", default="main")
     _ = recording.add_argument("--item", default="", help="the List item when the subject names none, such as L123")
     _ = recording.add_argument("--repo", type=Path, default=Path.cwd())
-    pushing = commands.add_parser("pre-push", help="the git pre-push hook: refuse a main push with no record")
-    _ = pushing.add_argument("remote")
-    _ = pushing.add_argument("url")
+    filling = commands.add_parser("backfill", help="plan, or with --write save, a record for each delivery with none")
+    _ = filling.add_argument("--since", required=True)
+    _ = filling.add_argument("--write", action="store_true")
+    _ = filling.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[2])
+    entering = commands.add_parser("add-entries", help="List 2649: rehearse, or with --write add, each missing entry")
+    _ = entering.add_argument("--since", required=True)
+    _ = entering.add_argument("--production", required=True, help="the showrunner whose list gets the rows")
+    _ = entering.add_argument("--write", action="store_true")
+    _ = entering.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[2])
     hidden = commands.add_parser("no-visible-change")
     _ = hidden.add_argument("--source", required=True)
     _ = hidden.add_argument("--item", required=True)
@@ -451,12 +605,17 @@ def main(argv: list[str]) -> int:
                            wait=timedelta(minutes=minutes))
             print("\n".join(report(result)))
             return 1 if result.bad() else 0
-        if command == "pre-push":
-            missing = record_missing(Path.cwd(), unrecorded_pushes(Path.cwd(), cast(str, options.url),
-                                                                   sys.stdin.read().splitlines()))
-            if missing:
-                print("\n".join(push_refusal(missing)), file=sys.stderr)
-                return 1
+        if command == "backfill":
+            # The plan reads origin/main, so it fetches main first, as the count does.
+            _ = _git(cast(Path, options.repo), "fetch", "-q", "origin", "main")
+            writing = cast(bool, options.write)
+            print("\n".join(backfill_report(backfill(cast(Path, options.repo), cast(str, options.since), write=writing),
+                                             write=writing)))
+            return 0
+        if command == "add-entries":
+            _ = _git(cast(Path, options.repo), "fetch", "-q", "origin", "main")
+            print("\n".join(add_entries(cast(Path, options.repo), change_review.production_doc(cast(str, options.production)),
+                                         cast(str, options.since), write=cast(bool, options.write))))
             return 0
         if command == "record":
             item = cast(str, options.item)
@@ -470,7 +629,7 @@ def main(argv: list[str]) -> int:
                                            cast(str, options.reason), cast(str, options.reviewer))
         print(f"{record.item} {record.source[:10]}: {NO_VISIBLE_CHANGE} confirmed by {record.no_visible_change.reviewer if record.no_visible_change else ''}")
         return 0
-    except MergeRecordRefused as error:
+    except (MergeRecordRefused, change_review.ChangeReviewError) as error:
         print(f"merge_records: {error}", file=sys.stderr)
         return 2
 

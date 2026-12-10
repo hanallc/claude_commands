@@ -3296,12 +3296,16 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
         raise GateRefused(f"{change_review.refusal_summary(refused)}. {change_review.HELD_NEXT_STEP}")
     from scripts.production import merge_records
 
-    delivery_message = f"Merge {args.unit} {args.phase} ({args.checkpoint}) into {args.merge_branch}\n\n{args.body}"
+    message = f"Merge {args.unit} {args.phase} ({args.checkpoint}) into {args.merge_branch}\n\n{args.body}"
     try:
-        _ = merge_records.delivery_items(repo, merge_records.DeliveryKind.MERGE, checkpoint, pre_merge,
-                                         phase=str(args.phase), subject=delivery_message)
+        items = merge_records.delivery_items(repo, merge_records.DeliveryKind.MERGE, checkpoint, pre_merge,
+                                             phase=str(args.phase), subject=message)
     except merge_records.MergeRecordRefused as error:
         raise GateRefused(str(error)) from error
+    if len(items) == 1:
+        trailer = f"{change_review.WORK_ITEM_TRAILER}: {items[0]}"
+        if trailer not in message.splitlines():
+            message += f"\n\n{trailer}"
     producer = change_review.unit_producer(args.unit)
     if review_list is not None:
         try:
@@ -3319,7 +3323,6 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
             behavior_check.require_review(change)
         except (behavior_check.BehaviorCheckError, OSError) as error:
             raise GateRefused(str(error)) from error
-    subject = f"Merge {args.unit} {args.phase} ({args.checkpoint}) into {args.merge_branch}"
     recovery = ACTIVE_GATE_RECOVERY.get()
     merged = ""
     if isinstance(recovery, GateRecovery):
@@ -3330,7 +3333,6 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
     try:
         hold.wait_until_free()
         receipt = push_record_path(repo, "checkpoint", origin + ":" + checkpoint)
-        message = f"{subject}\n\n{args.body}"
         merged = merge_for_gate(repo, checkpoint, message)
         if isinstance(recovery, GateRecovery):
             recovery.rollback_head = merged
@@ -3341,16 +3343,18 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
             # A retry can leave HEAD on a commit that is not this merge; its hash must not go on the record.
             raise GateRefused(f"HEAD {merged[:10]} is not the merge of {checkpoint[:10]}; no delivery record was written")
         try:
-            _ = merge_records.record_delivery(repo, merge_records.DeliveryKind.MERGE, checkpoint, f"{merged}^1", merged,
-                                              str(args.merge_branch), phase=str(args.phase), subject=message)
+            deliveries = merge_records.record_delivery(repo, merge_records.DeliveryKind.MERGE, checkpoint,
+                f"{merged}^1", merged, str(args.merge_branch), phase=str(args.phase), subject=message)
         except merge_records.MergeRecordRefused as error:
             raise GateRefused(str(error)) from error
+        item = admission_records.ItemRecord(deliveries[0].item, "DELIVERY_RECORD")
         if merged != baseline:
             write_push_record(receipt, RecordedPush(baseline, merged, checkpoint))
         previous_unit = os.environ.get(admission_records.BUILDLOG_UNIT)
         os.environ[admission_records.BUILDLOG_UNIT] = args.unit
         try:
-            with admission_records.default_owner(args.unit), gate_suite_target(args, repo, target) as assigned:
+            with (copies.export_item(item), admission_records.default_owner(args.unit),
+                  gate_suite_target(args, repo, target) as assigned):
                 suites = run_gate_suites(repo, module_time_limit_s=float(args.module_time_limit_s),
                                          source="checkpoint", full=args.full, gate_job=args.gate_job, target=assigned,
                                          daily_limit=daily_limit_scope(args.daily_limit_words))
@@ -3401,8 +3405,13 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
         try:
             _ = land_main.push_to_origin(repo, "main", checked_git)
         except Exception:
-            for line in change_review.take_back_changes([merged], change_review.production_doc(args.production)):
-                print(line, flush=True)
+            # Opus read round 2, point 2: a push that the remote took before the error is on main, so its
+            # entries stay. When origin cannot be read, they stay too: an entry off main shows "not on main".
+            if reached_origin_main(repo, merged):
+                print(f"change review: {merged[:change_review.SHORT]} may be on main; its entries stay", flush=True)
+            else:
+                for line in change_review.take_back_changes([merged], change_review.production_doc(args.production)):
+                    print(line, flush=True)
             raise
     else:
         from scripts.production.checkpoint_gate import Stop
@@ -4794,6 +4803,17 @@ class AwsGateLaunchPending(GateSettlementPending):
 
 class MacLinuxTookNoRun(GateTookNoRun):
     """The assigned Mac Linux guest did not start the tests."""
+
+
+def reached_origin_main(repo: Path, merged: str) -> bool:
+    """Whether origin main may hold the merge: True when it does, and when origin cannot be read."""
+    from scripts.production import change_review
+
+    fetched = subprocess.run(["git", "-C", str(repo), "fetch", "-q", "origin", "main"],
+                             capture_output=True, text=True, check=False)
+    if fetched.returncode != 0:
+        return True
+    return change_review.on_main(repo, merged)
 
 
 def raise_gate_cleanup_failure(error: GatePlacementIncomplete, cleanup_error: Exception, action: str) -> NoReturn:

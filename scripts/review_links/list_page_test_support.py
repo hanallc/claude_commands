@@ -1701,6 +1701,32 @@ window.fixtureRefreshList=async()=>{
                 {'name': 'prefers-reduced-motion', 'value': 'reduce'}]}, browser.session)
             yield item, page, status, deliveries
 
+    @contextmanager
+    def delay_change_delivery_until_report(self, rows: tuple[str, ...]) -> Generator[None]:
+        reported = {row: threading.Event() for row in rows}
+        report = serve.ReviewLinksHandler.review_failure_post
+        deliver = change_page.deliver_with_outcome
+
+        def report_then_release(handler: serve.ReviewLinksHandler, query: str) -> None:
+            report(handler, query)
+            event = reported.get(handler.headers.get('X-Fixture-Change', ''))
+            if event is not None:
+                event.set()
+
+        def deliver_after_report(message: change_page.MessageDelivery | change_page.NoMessageDelivery,
+                                 status: change_page.DeliveryStatus) -> change_page.DeliveryOutcome:
+            if isinstance(message, change_page.MessageDelivery) and (event := reported.get(message.row)) is not None:
+                self.assertTrue(event.wait(TEST_HANG_GUARD_SECS), f"No save report for {message.row}.")
+            return deliver(message, status)
+
+        with (patch.object(serve.ReviewLinksHandler, 'review_failure_post', report_then_release),
+              patch.object(change_page, 'deliver_with_outcome', deliver_after_report)):
+            try:
+                yield
+            finally:
+                for event in reported.values():
+                    event.set()
+
     def check_studio_linked_changes(self, steps: str) -> None:
         self.studio_review_check(r"""
  const change=number=>document.querySelector('[data-studio-change="sdlc/C'+number+'"]');
@@ -2239,7 +2265,7 @@ window.fixtureRefreshList=async()=>{
         _ = write_config_fixture(config / "review_links.conf", f"studio_avatar_root={self.root / 'avatars'}\n")
         _ = write_config_fixture(config / "console.conf", f"page.list.owner={MORTY.id}\n")
         _ = (config / "change_review.conf").write_text(
-            f"lists_directory={changes}\nreview_links_directory={self.root / 'reviews'}\n")
+            f"lists_directory={changes}\nreview_links_directory={self.root / 'reviews'}\n# whole: 1..\ngit_step_timeout_seconds=300\n")
         environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
         environment.update({"CONF_DIR": str(config), "CHANGE_REVIEW_DIR": str(changes),
             "SHOWRUNNER_STATE_DIR": str(self.root / "state"), "STAFF_FILE": str(self.root / "staff.json"),

@@ -387,7 +387,8 @@ MACHINE_CHOICE_SUFFIX = "_machine_choice"
 LEGACY_WAIT_SUFFIXES = (GPU_SLOT_SUFFIX, HOME_HOLD_SUFFIX, OLD_HOME_HOLD_SUFFIX, CARGO_FOLDER_SUFFIX, BUILD_SPACE_SUFFIX,
                         RUN_LIMIT_SUFFIX, MACHINE_CHOICE_SUFFIX)
 # Records written before List 846 carry the old kind of a renamed record class.
-OLD_RECORD_KINDS = {"NatedevHeld": "HomeHeld"}
+# A Mac queue run saved before List 2602 named the Mac; it now asks for any macOS target.
+OLD_RECORD_KINDS = {"NatedevHeld": "HomeHeld", "MacQueueRoute": "MacOnly"}
 
 
 @lru_cache(maxsize=None)

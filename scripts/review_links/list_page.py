@@ -651,7 +651,12 @@ def field_html(field: str, value: object, today: datetime, names: staff_names.St
         return item_text_html(", ".join(f"L{entry.number} ({entry.condition})" for entry in dependencies)) or "None"
     if field == "related_to":
         return ", ".join(f"#{number}" for number in cast(tuple[int, ...], value)) or "None"
-    if field in ("state", "requested_by"):
+    if field == "requested_by":
+        requester = cast(the_list.ListRequester, value)
+        if isinstance(requester, the_list.RequestedBy):
+            return html.escape(requester)
+        return html.escape(owner_name(names.members, requester))
+    if field == "state":
         return html.escape(cast(str, value)) or "Not recorded"
     if field == "start_delay_hours":
         return html.escape(start_delay_choice(cast(int, value)))
@@ -699,6 +704,20 @@ def repeats_question(value: object, asked: frozenset[str]) -> bool:
 
 
 NO_ASKED_WORDS: frozenset[str] = frozenset()
+# List 1678: words that only say that an answer came; they add no fact to a status.
+ANSWER_REPORT_WORDS = frozenset({"a", "an", "the", "and", "is", "was", "it", "this", "that", "to", "of", "for",
+                                 "answer", "answers", "answered", "question", "says", "said", "specifies",
+                                 "specified", "chose", "chosen", "nate", "by", "with", "from"})
+
+
+def status_words(text: str) -> frozenset[str]:
+    return frozenset(re.findall(r"[a-z0-9]+", text.lower()))
+
+
+def repeats_answer(value: str, answers: tuple[str, ...]) -> bool:
+    """List 1678: a status repeats an answer when each word it adds is in the question or the answer."""
+    added = status_words(value) - ANSWER_REPORT_WORDS
+    return bool(answers) and bool(value.strip()) and added <= status_words(" ".join(answers))
 
 
 def asked_words(item: the_list.ListItem) -> frozenset[str]:
@@ -1668,6 +1687,8 @@ class QuestionCard:
     log_rows: tuple[tuple[datetime, str], ...]
     unread: bool = False
     filed_answer: the_list.ReturnedAnswerId | None = None
+    has_answer: bool = False
+    answer_text: str = ""
 
 
 def filed_answer_key(identity: the_list.ReturnedAnswerId) -> str:
@@ -1739,7 +1760,8 @@ def filed_exchange_cards(item: the_list.ListItem, today: datetime, names: staff_
                                                   question="Answer", answerer=answerer)))
         cards.append(QuestionCard(f'<section class="page-question"{answer_key}>' + body + '</section>',
                                   newest, pending or missing_time or unread and bool(answer_key), tuple(rows),
-                                  unread and bool(answer_key), filed_answer))
+                                  unread and bool(answer_key), filed_answer, has_answer=bool(answer_key),
+                                  answer_text=answer.text if answer_key and isinstance(answer, list_exchange.ExchangeAnswer) else ""))
     for identity, (stamp, source, words) in returned.items():
         if identity not in unshown_replies:
             continue
@@ -1748,7 +1770,8 @@ def filed_exchange_cards(item: the_list.ListItem, today: datetime, names: staff_
         body = (f'<section class="page-question" data-filed-answer="{filed_answer_key(identity)}">'
                 + f'<h3>Answer from {answerer} <span class="question-unread">Unread</span></h3>'
                 + time_html(stamp, today) + answer_html(words, answer_links) + '</section>')
-        cards.append(QuestionCard(body, stamp, True, (), unread=True, filed_answer=identity))
+        cards.append(QuestionCard(body, stamp, True, (), unread=True, filed_answer=identity, has_answer=True,
+                                  answer_text=words))
     return cards
 
 
@@ -2741,7 +2764,9 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     latest_status = progress.latest_status
     status_time = progress.status_time if isinstance(progress.status_time, datetime) else None
     followup_open = question and the_list.has_open_followup(item)
-    if question and not followup_open and (not latest_status.strip() or repeats_question(latest_status, asked)):
+    answered_by = question and not followup_open and (not latest_status.strip()
+                                                      or repeats_question(latest_status, asked))
+    if answered_by:
         latest_status = answer_state_text(item, names, entry.keeper)
         status_time = None
     delivered = the_list.delivered_status_lines(item)
@@ -2754,7 +2779,12 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     created = item_created_text(item.opened, today.tzinfo)
     created_line = f'<span class="list-created">{html.escape(created)}</span>' if created else ''
     status = ''
-    if latest_status and not duplicate_status and not stale_status and not (question_is_newest and not question):
+    # List 1678: an answer card replaces a status that only repeats it; a status with new facts stays.
+    shown_answers = tuple(card.answer_text for card in shown_cards if card.has_answer)
+    lead_has_answer = (question and not answered_by
+                       and repeats_answer(latest_status, (*shown_answers, *asked) if shown_answers else ()))
+    if (latest_status and not duplicate_status and not stale_status and not lead_has_answer
+            and not (question_is_newest and not question)):
         stamp = " · " + time_html(status_time, today) if status_time is not None else ""
         status = ('<section class="list-field-latest_status list-lead"><div class="list-status-heading">'
                   + f'<h3>{FIELD_LABELS["latest_status"]}{stamp}</h3>' + created_line + '</div>'
@@ -10666,6 +10696,7 @@ document.addEventListener('click',event=>{
  if(listCard) clearListOverlay();
  const frame=document.createElement('iframe');
  frame.title='Review card';
+ frame.consoleLinkHandler=window.frameElement?.consoleLinkHandler;
  frame.style.visibility='hidden';
  frame.linkedReviewDrafts=linkedReviewDrafts;
  frame.linkedReviewSaveReports=linkedReviewSaveReports;

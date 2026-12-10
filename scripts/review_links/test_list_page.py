@@ -5335,7 +5335,8 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_change_thumb_down_saves_and_clears_item_words(self) -> None:
-        with self.studio_linked_changes_fixture() as (item, page, _status, deliveries):
+        with (self.studio_linked_changes_fixture() as (item, page, _status, deliveries),
+              self.delay_change_delivery_until_report(('C3', 'C4'))):
             self.check_studio_linked_changes(r"""
  await openRow(row(1));
  const itemWords=()=>recordDetails(row(1)).querySelector('[data-feedback-form]').elements.words;
@@ -5366,20 +5367,30 @@ window.fetch=()=>new Promise(resolve=>{
   const previousDraft=changeDraft();
   edit(changeDraft(),'Keep the words in the change card.');
   edit(itemWords(),sent);
-  let releaseReceipt,receiveReceipt;
+  let releaseReceipt,receiveReceipt,confirmReceipt,sawPending=false;
   const delayReceipt=new Promise(resolve=>{releaseReceipt=resolve;});
   const receiptReady=new Promise(resolve=>{receiveReceipt=resolve;});
+  const receiptApplied=new Promise(resolve=>{confirmReceipt=resolve;});
+  const form=itemWords().form,capture=form.captureWords;
+  form.captureWords=()=>{
+   const draft=capture();
+   return {...draft,clear:()=>{draft.clear();confirmReceipt();}};
+  };
+  const changeRow='sdlc/C'+number;
   window.fetch=async(url,options)=>{
-   const response=await fetchPage(url,options);
-   if(url===reviewSaveFailurePath && options.body.get('row')==='sdlc/C'+number){
-    // Under load the first check can reach the server before the save is recorded; the page checks again.
+   if(url===reviewSaveFailurePath && options.body.get('row')===changeRow){
+    const response=await fetchPage(url,{...options,headers:{'X-Fixture-Change':'C'+number}});
     const receipt=await response.clone().json();
+    if(receipt?.outcome==='pending') sawPending=true;
     if(['saved','refused','missing','undone'].includes(receipt?.outcome)){
      receiveReceipt(receipt);
      await delayReceipt;
     }
-   }else if((url===reviewPagePath || url.startsWith(SEND_HOLD_PATH+'/')) && response.ok &&
-            (await response.clone().json()).words_saved===true){
+    return response;
+   }
+   const response=await fetchPage(url,options);
+   if(url===studioCardPath && options?.method==='POST' && options.body.get('row')===changeRow && response.ok &&
+      (await response.clone().json()).words_saved===true){
     return Response.json(null);
    }
    return response;
@@ -5391,12 +5402,15 @@ window.fetch=()=>new Promise(resolve=>{
    check(itemWords().value===sent,'Keep the item words until the receipt arrives.');
    if(newer) edit(itemWords(),newer);
    const receipt=await receiptReady;
+   check(sawPending,'The first report found delivery pending.');
    check(receipt?.outcome==='saved' && receipt.words_saved,'The server saved the submitted words.');
+   releaseReceipt();
+   if(receipt?.outcome==='saved' && receipt.words_saved) await receiptApplied;
   }finally{
    releaseReceipt();
+   form.captureWords=capture;
    window.fetch=fetchPage;
   }
-  await paint();
   await refreshList();
   await ready(()=>thumb(number,'not works').getAttribute('aria-pressed')==='true','the saved verdict');
   await openChange(number);
@@ -6257,6 +6271,37 @@ window.fetch=()=>new Promise(resolve=>{
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_answered_lead_card_replaces_latest_status(self) -> None:
+        pending = self.studio_team_question()
+        self.file_answered_studio_question()
+        _ = the_list.update(MORTY.id, pending.id, {"latest_status": "The team is waiting for a layout choice."},
+                            source="morty")
+        _ = the_list.update(MORTY.id, "L2", {"latest_status": "The answer specifies 800 pixels."}, source="morty")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            self.studio_review_check(r"""
+ const answered=await openRow(row(2));
+ const card=answered.querySelector('.list-lead-cards [data-filed-answer]');
+ check(card?.textContent.includes('Which width?') && card.textContent.includes('Use 800 pixels.'),
+  'The lead card shows the question and its answer.');
+ check(!answered.querySelector('.list-field-latest_status'),'The answered lead card replaces Latest status.');
+ const unanswered=await openRow(row(1));
+ check(unanswered.querySelector('.list-field-latest_status')?.textContent.includes(
+  'The team is waiting for a layout choice.'),'The unanswered question keeps Latest status.');
+""")
+
+    def test_answered_question_keeps_a_status_with_new_facts(self) -> None:
+        self.file_answered_studio_question()
+        for status, shown in (("The answer specifies 800 pixels.", False),
+                              ("The 800 pixel layout is on main.", True)):
+            with self.subTest(status=status):
+                _ = the_list.update(MORTY.id, "L1", {"latest_status": status}, source="morty")
+                detail = list_page.saved_action_state(MORTY.id, "L1", include_detail=True).get("detail_html", "")
+                self.assertIn("Use 800 pixels.", detail)
+                # The status text stays in the item log; only the lead Latest status section is checked.
+                self.assertEqual('class="list-field-latest_status' in detail, shown)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_followup_with_an_open_approval_shows_only_under_answering(self) -> None:
         self.file_answered_studio_question()
         item, = the_list.records(MORTY.id)
@@ -6888,6 +6933,66 @@ window.fetch=()=>new Promise(resolve=>{
  check(row(1).querySelector('[data-record-link-notice]').hidden,'Opening the card clears the load error.');
  close();
 """.replace("KEY", json.dumps(key)))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_review_frame_keeps_a_complete_change_page(self) -> None:
+        item = self.add("Open a published change", number=1)
+        _, page, status = self.linked_change_records(item)
+        with patch.object(change_review, "_commit"):
+            _ = change_review.set_row_kind(page.review_list, "C1", "See in action", page.production)
+        review = investigation.file(OWNER.id, "Find the cause", "Read the published change.", waiting_why="Work continues.")
+        _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
+        published = status.root / "change"
+        published.mkdir(parents=True)
+        _ = (published / change_page.MANIFEST).write_text(json.dumps({
+            "review_list": str(page.review_list), "production": str(page.production),
+            "rows": ["C1"], "token": "fixture",
+        }))
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const link=()=>row(1)?.querySelector('a[data-list-review-card]');
+ await until(link);
+ const card=await open(link());
+ check(card.querySelector('.review-box'),'The Studio Review card opens.');
+ const frame=dialog.querySelector('iframe');
+ const loaded=new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
+ frame.contentWindow.location.href='/change/changes.html';
+ await loaded;
+ const change=frame.contentDocument?.querySelector('#C1[data-change-card] h1');
+ check(dialog.open && frame.isConnected && getComputedStyle(frame).visibility==='visible' &&
+   change?.textContent==='Keep the List filters and scroll position' && change.getClientRects().length,
+   'The published change remains visible in the Review frame.');
+ check(row(1).querySelector('[data-record-link-notice]').hidden &&
+   document.querySelector('[data-review-refresh-error]').hidden,
+   'Studio shows no load failure for the published change.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_review_frame_keeps_a_static_snapshot(self) -> None:
+        review = investigation.file(OWNER.id, "Find the cause", "Read the snapshot.", waiting_why="Work continues.")
+        item = self.add("Open the linked Review", number=1)
+        _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
+        with self.studio_review_server() as origin:
+            _ = (self.root / "reviews" / "snapshot.html").write_bytes(
+                b'<!doctype html><title>Review snapshot</title>')
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const link=()=>row(1)?.querySelector('a[data-list-review-card]');
+ await until(link);
+ await open(link());
+ const frame=dialog.querySelector('iframe');
+ const loaded=new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
+ frame.contentWindow.location.href='/snapshot.html';
+ await loaded;
+ const doc=frame.contentDocument;
+ check(dialog.open && frame.isConnected && getComputedStyle(frame).visibility==='visible' &&
+   doc?.title==='Review snapshot' && doc.body?.lastElementChild?.matches('meta[data-studio-detail-complete]'),
+   'The static snapshot stays visible in the Review frame.');
+ check(row(1).querySelector('[data-record-link-notice]').hidden &&
+   document.querySelector('[data-review-refresh-error]').hidden,
+   'Studio shows no load failure for the static snapshot.');
+""")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_shows_the_missing_review_card(self) -> None:

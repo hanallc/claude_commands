@@ -4325,6 +4325,38 @@ class StopResumeTests(unittest.TestCase):
                 key=hold.continuation_key, recipient_kind=None, once_per_key=True)
         self.assertEqual(staff.by_id(row.id), replace(paused, paused=staff.Active()))
 
+    def test_resume_keeps_a_running_test_director_paused_until_its_profile_publishes(self) -> None:
+        parent = fixture_member("showrunner", name="i1716-fixture-parent")
+        row = fixture_member("unit", name="i1716-fixture-director", parent=parent.id,
+                             runtime_id=self.entry["session_id"],
+                             worktree=staff.PresentWorktree(remote.local_machine(), self.root))
+        paused = staff.pause(row.id, "Fixture pause.")
+        groups = self.root / "groups.json"
+        operation = "a" * 32
+        running = stop_resume.ClaudeUp(row.current_session, self.entry["pane_id"], "claude3")
+        with (patch.object(role_map, "is_role_map_host", return_value=True),
+              patch.object(role_map, "groups_file", return_value=groups),
+              patch.object(stop_resume, "running_on_account", return_value=running),
+              patch.object(stop_resume, "resume", side_effect=AssertionError("The director is running.")),
+              patch.object(restart_support, "send_message", return_value={"kind": "sent"}) as send_message,
+              patch.object(staff, "begin_resume", wraps=staff.begin_resume) as begin_resume,
+              patch.object(quota_state, "no_worker_mode", return_value=False), redirect_stdout(io.StringIO())):
+            self.assertTrue(moves.pin_member(row.id, "units", "claude3", test_pin=True,
+                                            paused_profile=moves.PausedProfilePin(operation, stage=True)))
+            with redirect_stderr(io.StringIO()) as error:
+                self.assertEqual(shutdown.main(["resume", row.name]), 1)
+            self.assertIn("paused profile move is pending", error.getvalue())
+            self.assertEqual(staff.by_id(row.id), paused)
+            begin_resume.assert_not_called()
+            send_message.assert_not_called()
+
+            self.assertTrue(moves.pin_member(row.id, "units", "claude3", test_pin=True,
+                                            paused_profile=moves.PausedProfilePin(operation, stage=False)))
+            self.assertEqual(shutdown.main(["resume", row.name]), 0)
+            begin_resume.assert_called_once_with(row.id, paused.paused)
+            send_message.assert_called_once()
+        self.assertEqual(staff.by_id(row.id), replace(paused, paused=staff.Active()))
+
     def test_resume_starts_a_stopped_paused_showrunner_in_its_own_pane(self) -> None:
         _ = subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True)
         document = self.root / "production.md"
@@ -9603,6 +9635,21 @@ class StopResumeTests(unittest.TestCase):
                     self.assertIn("fixture staff read failed", failed.reason)
                     outcome, = [entry for entry in entries if entry["kind"] == "failed"]
                     self.assertEqual(outcome["reason"], failed.reason)
+
+    def test_account_move_without_launch_evidence_accepts_a_named_worker(self) -> None:
+        parent = fixture_member("showrunner", name="move-parent")
+        worker = fixture_worker("move-worker", parent.id)
+        _ = staff.set_worker_role(worker.id, staff.KnownWorkerRole("impl"))
+        _ = staff.set_home(worker.id, staff.SessionHome(self.root / ".claude3"))
+        _ = write_registry(models_registry.registry_path(), {
+            "roles": {f"worker.{worker.id}": "claude:opus:high"}, "claude.agents": {"opus": "high"},
+        }, base_text="[test_fixture]\n")
+        up = stop_resume.ClaudeUp(worker.current_session, "worker-pane", "claude4")
+        with (patch.object(pane_record, "publication_for_session", return_value=None),
+              patch.object(stop_resume, "running_on_account", return_value=sessions.SessionNotLive()),
+              patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(worker.current_session)),
+              patch.object(stop_resume, "resume", return_value=up)):
+            self.assertEqual(stop_resume.move_sessions([worker.id], "claude4", why="move"), [up])
 
     def test_batch_logs_a_worker_refused_by_the_role_check(self) -> None:
         parent = fixture_member("showrunner", name="move-parent")
