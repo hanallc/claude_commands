@@ -708,14 +708,21 @@ class ProductionResumeTests(StaffTestCase):
     def test_resume_replays_a_legacy_pilot_group_receipt(self) -> None:
         self.assert_resume_publishes_the_staged_profile(legacy_group=True)
 
-    def assert_resume_publishes_the_staged_profile(self, *, legacy_group: bool) -> None:
+    def test_resume_uses_the_receipts_registry_for_a_cli_move_in_the_pilot(self) -> None:
+        self.assert_resume_publishes_the_staged_profile(legacy_group=False, alternate_registry=True)
+
+    def test_resume_finishes_publication_on_the_receipts_host(self) -> None:
+        self.assert_resume_publishes_the_staged_profile(legacy_group=False, remote_receipt=True)
+
+    def assert_resume_publishes_the_staged_profile(self, *, legacy_group: bool, alternate_registry: bool = False,
+                                                  remote_receipt: bool = False) -> None:
         from datetime import datetime, timezone
 
         from scripts.accounts import accounts, moves, role_map
         from scripts.accounts.test_moves import ProfileWorkerGroupTests
         from scripts.agents import member_launch
         from scripts.agents.test_set_model import set_up_pane_move
-        from scripts.lib import models_registry
+        from scripts.lib import machines, models_registry
 
         fixture = set_up_pane_move(self, self.root / "move-templates")
         member = fixture.worker("i1716-fixture-paused-publication", live=False)
@@ -725,8 +732,9 @@ class ProductionResumeTests(StaffTestCase):
         _ = staff.set_hold(member.id, staff.Paused(at, "", "Fixture pause."))
         role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude2", "Fixture account.", at))
         self.assertTrue(moves.pin_member(member.id, "showrunners", "claude1", test_pin=True))
-        scope = moves.ProfileMoveScope("impl") if legacy_group else moves.ProfileMoveScope("worker", member.id)
-        if legacy_group:
+        scope = (moves.ProfileMoveScope("impl") if legacy_group else
+                 moves.ProfileMoveScope("worker", member.name if alternate_registry else member.id))
+        if legacy_group or alternate_registry:
             _ = cast(object, self.enterContext(patch.dict(os.environ, {moves.PROFILE_PILOT_REGISTRY_ENV: str(registry)})))
         target = moves.ProfileMoveTarget("opus", "medium", "claude2")
         request = "paused-profile-resume-fixture"
@@ -738,8 +746,14 @@ class ProductionResumeTests(StaffTestCase):
             with self.assertRaisesRegex(OSError, "Fixture interruption"):
                 _ = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target, pilot=legacy_group)
         self.assertEqual(registry.read_bytes(), before)
-        operation = moves.paused_profile_operation(member.id, "showrunners")
-        self.assertTrue(operation)
+        marker = moves.paused_profile_publication(member.id, "showrunners")
+        assert marker is not None
+        self.assertIs(marker.action, moves.MemberPinAction.PROFILE if legacy_group else moves.MemberPinAction.MOVE)
+        self.assertEqual(marker.registry_host, role_map.ROLE_MAP_HOST)
+        if alternate_registry:
+            saved = moves.profile_submission_for_request(request)
+            assert saved is not None
+            self.assertIs(saved.pilot, True)
         if legacy_group:
             (receipt,) = (moves.store_file().parent / "profile-move-requests").glob("*.json")
             data = cast(dict[str, object], json.loads(receipt.read_text()))
@@ -750,13 +764,35 @@ class ProductionResumeTests(StaffTestCase):
             assert saved is not None
             self.assertIsNone(saved.pilot)
 
+        receipt_store = moves.store_file()
+        other_registry = self.root / "other-models.conf"
+        _ = other_registry.write_bytes(before)
+        peer = "registry-fixture"
+
         def start(_identity: str, **_options: object) -> stop_resume.ClaudeUp:
-            launch = member_launch.configured_launch(member.id)
-            self.assertEqual((launch.account.label, launch.effort), ("claude2", "medium"))
             self.assertEqual(moves.paused_profile_operation(member.id, "showrunners"), "")
+            self.assertNotEqual(registry.read_bytes(), before)
+            if not alternate_registry:
+                launch = member_launch.configured_launch(member.id)
+                self.assertEqual((launch.account.label, launch.effort), ("claude2", "medium"))
             return stop_resume.ClaudeUp(member.current_session, "w1:p0", "claude2")
 
-        with (patch.object(stop_resume, "member_machine", return_value=remote.local_machine()),
+        def authority(arguments: tuple[str, ...], **_options: object) -> str:
+            with (patch.object(role_map, "is_role_map_host", return_value=True),
+                  redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(accounts.main(list(arguments)), 0)
+            return output.getvalue()
+
+        def run_on_peer(host: str, *arguments: str) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(host, peer)
+            self.assertEqual(arguments, ("resume-paused-profile", member.id, "showrunners", marker.operation))
+            with (patch.object(moves, "store_file", return_value=receipt_store),
+                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+                status = accounts.main(list(arguments))
+            return subprocess.CompletedProcess(arguments, status, output.getvalue(), errors.getvalue())
+
+        with (ExitStack() as stack,
+              patch.object(stop_resume, "member_machine", return_value=remote.local_machine()),
               patch.object(shutdown, "unit_machine_is_local", return_value=True),
               patch.object(herdr, "reboot_lock", side_effect=ExitStack),
               patch.object(shutdown, "_paused_resume_needs_message", return_value=False),
@@ -765,30 +801,75 @@ class ProductionResumeTests(StaffTestCase):
               patch.object(shutdown, "_message", return_value={"kind": "accepted"}),
               patch.object(shutdown_record, "remove_started"), redirect_stdout(io.StringIO()),
               redirect_stderr(io.StringIO()) as errors):
-            other_registry = self.root / "other-models.conf"
-            _ = other_registry.write_bytes(before)
-            with patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(other_registry)}):
+            if alternate_registry:
+                _ = cast(object, stack.enter_context(patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(other_registry)})))
+            if remote_receipt:
+                groups = role_map.groups_file()
+                data = cast(dict[str, object], json.loads(groups.read_text()))
+                pins = cast(dict[str, dict[str, object]], data["paused_profile_pins"])
+                pins[member.id]["registry_host"] = peer
+                _ = groups.write_text(json.dumps(data))
+                _ = stack.enter_context(patch.object(role_map, "is_role_map_host", return_value=False))
+                _ = stack.enter_context(patch.object(machines, "this_machine", return_value="member-fixture"))
+                _ = stack.enter_context(patch.object(role_map, "ssh_role_map", side_effect=authority))
+                _ = stack.enter_context(patch.object(moves, "store_file", return_value=self.root / "member-host/moves.jsonl"))
+                routed = stack.enter_context(patch.object(accounts, "run_profile_on_registry_host", side_effect=run_on_peer))
+                self.assertIsNone(moves.profile_submission_for_request(request))
+                routed.side_effect = None
+                routed.return_value = subprocess.CompletedProcess([], 255, "", "The registry host is unavailable.")
                 self.assertEqual(shutdown.main(["resume", member.name]), 1, errors.getvalue())
-            if not legacy_group:
-                with (patch.object(role_map, "is_role_map_host", return_value=False),
-                      patch.object(role_map, "ssh_role_map", return_value=operation) as remote_pin,
-                      patch.object(moves, "store_file", return_value=self.root / "member-host/moves.jsonl")):
-                    self.assertEqual(shutdown.main(["resume", member.name]), 1, errors.getvalue())
-                remote_pin.assert_called_once_with(("member-pin-read", member.id, "showrunners",
-                                                    "test-role", "paused-profile"))
-            resume.assert_not_called()
-            current = staff.by_id(member.id)
-            assert current is not None
-            self.assertIsInstance(current.paused, staff.Paused)
-            self.assertEqual(registry.read_bytes(), before)
-            self.assertEqual(other_registry.read_bytes(), before)
-            self.assertEqual(moves.paused_profile_operation(member.id, "showrunners"), operation)
-            self.assertEqual(errors.getvalue().count(moves.PAUSED_PROFILE_PUBLICATION_PENDING), 1 if legacy_group else 2)
+                resume.assert_not_called()
+                self.assertIn("The registry host is unavailable.", errors.getvalue())
+                current = staff.by_id(member.id)
+                assert current is not None
+                self.assertIsInstance(current.paused, staff.Paused)
+                routed.side_effect = run_on_peer
             self.assertEqual(shutdown.main(["resume", member.name]), 0, errors.getvalue())
+            self.assertEqual(other_registry.read_bytes(), before)
         resume.assert_called_once()
         current = staff.by_id(member.id)
         assert current is not None
         self.assertIsInstance(current.paused, staff.Active)
+
+    def test_queued_profile_waits_when_quota_drops_at_the_launch_check(self) -> None:
+        from datetime import datetime, timezone
+
+        from scripts.accounts import accounts, moves, next_moves, role_map
+        from scripts.accounts.test_moves import ProfileWorkerGroupTests
+        from scripts.agents.test_set_model import set_up_pane_move
+
+        fixture = set_up_pane_move(self, self.root / "move-templates")
+        worker = fixture.worker("i1716-fixture-queued-launch-check")
+        fixture.dispatch(worker, status="active")
+        registry = ProfileWorkerGroupTests.profile_registry(fixture, "claude")
+        fixture.account_home("claude2").mkdir(exist_ok=True)
+        now = datetime.now(timezone.utc)
+        _ = staff.set_home(worker.id, staff.SessionHome(fixture.account_home("claude1")))
+        choice = accounts.PickReason("claude2", accounts.NoWindow(), accounts.NoWindow(), "ready", has_room=True)
+        entry = next_moves.ProfileNextMove("queued-quota-fixture", registry, moves.ProfileMoveScope("worker", worker.id),
+            moves.ProfileMoveTarget("opus", "medium", "claude2"), "claude", next_moves.TargetReset(now), now)
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(showrunners="claude2"), "codex2")
+        refusal = accounts.MoveRefused("claude2 is out of usage", quota=True)
+
+        def run_local(request: next_moves.ProfileNextMove) -> subprocess.CompletedProcess[str]:
+            command = ["run-queued-profile", request.controller_request]
+            with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+                status = accounts.main(command)
+            return subprocess.CompletedProcess(command, status, output.getvalue(), errors.getvalue())
+
+        with (patch.object(next_moves, "next_moves_file", return_value=fixture.root / "next_moves.json"),
+              patch.object(accounts, "read_authoritative_role_map", return_value=routes),
+              patch.object(accounts, "_profile_reset_usage_ready", return_value=True),
+              patch.object(accounts, "profile_account_capacity",
+                           return_value=accounts.ProfileAccountCapacity("claude2", (choice,))),
+              patch.object(accounts, "check_move_target", return_value=refusal) as launch_check,
+              patch.object(accounts, "_run_queued_profile_move", side_effect=run_local),
+              patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), moves.PROFILE_PILOT_REGISTRY_ENV: str(registry)})):
+            next_moves.add_profile_next_move(entry)
+            self.assertEqual(accounts.run_queued_profile_moves(now), ["worker: claude2 is out of usage"])
+            launch_check.assert_called_once()
+            self.assertEqual(next_moves.read_profile_next_moves(), (replace(entry, reason=refusal.reason),))
+            self.assertIsNone(moves.profile_submission_for_request(entry.controller_request))
 
     def test_resume_recovers_a_saved_continuation_before_the_active_path(self) -> None:
         director = local_unit("selected", fixture_member("showrunner", name="production").id)

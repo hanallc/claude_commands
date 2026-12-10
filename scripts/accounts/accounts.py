@@ -444,6 +444,10 @@ class AccountsError(ValueError):
         self.source: ObservedStateCause | NoObservedStateCause = source
 
 
+class ProfileQuotaUnavailable(AccountsError):
+    """The destination lost quota before launch."""
+
+
 class GroupMoveBusy(AccountsError):
     def __init__(self) -> None:
         super().__init__(moves.GROUP_MOVE_BUSY_REASON)
@@ -2126,6 +2130,37 @@ def apply_move(preview_id: str, request_id: str, *, scope: moves.ProfileMoveScop
                                  family=family, pilot=pilot, admission=admission)
 
 
+def replay_paused_profile(member: staff.StaffId, group: role_map.Role,
+                          publication: moves.PausedProfilePublication) -> bool:
+    """Finish the staged publication from the receipt on this host."""
+    saved = next((receipt for receipt in moves.profile_submissions()
+                  if receipt.operation_id == publication.operation and not receipt.result), None)
+    if saved is None:
+        return False
+    scope, target = saved.request_target()
+    registry = Path(saved.registry) if saved.registry else models_registry.registry_path().resolve()
+    pilot = (publication.action is moves.MemberPinAction.PROFILE if publication.action is not None
+             else saved.pilot if saved.pilot is not None else moves.is_profile_pilot_registry(registry))
+    if not saved.registry and not moves.is_profile_pilot_registry(registry):
+        raise ValueError(moves.PAUSED_PROFILE_PUBLICATION_PENDING)
+    keys = ("MODELS_CONFIG_FILE", moves.PROFILE_PILOT_REGISTRY_ENV)
+    previous = {key: os.environ.get(key) for key in keys}
+    try:
+        os.environ["MODELS_CONFIG_FILE"] = str(registry)
+        if pilot:
+            os.environ[moves.PROFILE_PILOT_REGISTRY_ENV] = str(registry)
+        _ = apply_move(saved.preview_id, saved.request_id, scope=scope, target=target, pilot=pilot)
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                _ = os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+    if moves.paused_profile_operation(member, group):
+        raise ValueError(moves.PAUSED_PROFILE_PUBLICATION_PENDING)
+    return True
+
+
 def queued_profile_due(entry: next_moves.ProfileNextMove, now: datetime, rows: Iterable[StatusRow],
                        *, stale_after: timedelta) -> bool:
     trigger = entry.trigger
@@ -2200,6 +2235,9 @@ def _apply_queued_profile_move(entry: next_moves.ProfileNextMove) -> bool:
     try:
         result = apply_move(preview_id, request, scope=entry.scope, target=entry.target,
                             family=entry.family, pilot=True, admission=next_moves.profile_queue_admission(entry))
+    except ProfileQuotaUnavailable as error:
+        print(str(error), file=sys.stderr)
+        return False
     except ValueError as error:
         if saved is not None or str(error) != "the preview is stale or belongs to a different request":
             raise
@@ -2218,12 +2256,15 @@ def _apply_queued_profile_move(entry: next_moves.ProfileNextMove) -> bool:
 def _run_queued_profile_move(entry: next_moves.ProfileNextMove) -> subprocess.CompletedProcess[str]:
     if entry.registry_host == role_map.ROLE_MAP_HOST:
         return _run_profile_with_registry(entry)
+    return run_profile_on_registry_host(entry.registry_host, "next-profile-run", entry.controller_request)
+
+
+def run_profile_on_registry_host(host: str, *arguments: str) -> subprocess.CompletedProcess[str]:
     seconds = conf.read("accounts").whole("role_map_timeout_seconds")
-    command = "~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py " + shlex.join(
-        ("next-profile-run", entry.id))
+    command = "~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py " + shlex.join(arguments)
     return subprocess.run(
         ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={seconds}", "-o", f"ServerAliveInterval={seconds}",
-         "-o", "ServerAliveCountMax=1", entry.registry_host, command],
+         "-o", "ServerAliveCountMax=1", host, command],
         stdin=subprocess.DEVNULL, text=True, capture_output=True, check=False)
 
 
@@ -2232,7 +2273,7 @@ def _run_profile_with_registry(entry: next_moves.ProfileNextMove) -> subprocess.
     environment = {**os.environ, "MODELS_CONFIG_FILE": str(entry.registry),
                    moves.PROFILE_PILOT_REGISTRY_ENV: str(entry.registry)}
     return subprocess.run(
-        [sys.executable, str(SCRIPTS / "accounts/accounts.py"), "run-queued-profile", entry.id],
+        [sys.executable, str(SCRIPTS / "accounts/accounts.py"), "run-queued-profile", entry.controller_request],
         env=environment, text=True, capture_output=True, check=False)
 
 
@@ -2249,13 +2290,13 @@ def _queued_profile_completed(entry: next_moves.ProfileNextMove) -> bool:
 
 
 def _complete_queued_profiles(entries: tuple[next_moves.ProfileNextMove, ...]) -> list[str]:
-    completed = {entry.id for entry in entries if _queued_profile_completed(entry)}
+    completed = {entry.controller_request for entry in entries if _queued_profile_completed(entry)}
     if not completed:
         return []
     lines: list[str] = []
     with next_moves.next_moves_lock():
         for entry in next_moves.read_profile_next_moves():
-            if entry.id in completed:
+            if entry.controller_request in completed:
                 next_moves.update_profile_next_move(entry, replace(entry, outcome="completed", reason=""))
                 _queued_profile_receipt(entry).unlink(missing_ok=True)
                 lines.append(f"{entry.scope.role}: ran profile move to {entry.target.account}")
@@ -2289,16 +2330,16 @@ def run_queued_profile_moves(now: datetime, *, dry_run: bool = False, detached: 
         return lines
     account_config = read_account_settings(account_config)
     stale_after = timedelta(minutes=account_config.whole("usage_stale_minutes"))
-    admitted = {entry.id for entry in entries if next_moves.profile_move_admitted(entry)}
-    pending = [entry for entry in entries if entry.id not in admitted]
+    admitted = {entry.controller_request for entry in entries if next_moves.profile_move_admitted(entry)}
+    pending = [entry for entry in entries if entry.controller_request not in admitted]
     rows: tuple[StatusRow, ...] = ()
     if any(isinstance(entry.trigger, next_moves.ProfilePercent) for entry in pending):
         rows = read_status(source=StoredUsageOnly(), include_upcoming_move_lines=False, account_config=account_config).rows
-    due = tuple(entry.id for entry in entries if entry.id in admitted
+    due = tuple(entry.controller_request for entry in entries if entry.controller_request in admitted
                 or queued_profile_due(entry, now, rows, stale_after=stale_after))
     if dry_run:
         return [f"{entry.scope.role}: would run profile move to {entry.target.account}" for entry in entries
-                if entry.id in due]
+                if entry.controller_request in due]
     if not due:
         return lines
     if detached:
@@ -2321,7 +2362,7 @@ def _run_due_profile_moves(identities: tuple[str, ...]) -> list[str]:
         if locked is file_lock.LockResult.BUSY:
             return []
         for identity in identities:
-            entry = next((entry for entry in next_moves.read_profile_next_moves() if entry.id == identity), None)
+            entry = next_moves.find_profile_next_move(next_moves.read_profile_next_moves(), identity)
             if entry is None or _queued_profile_completed(entry):
                 continue
             try:
@@ -2330,7 +2371,7 @@ def _run_due_profile_moves(identities: tuple[str, ...]) -> list[str]:
                 result = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr=str(error))
             reason = result.stderr.strip()
             with next_moves.next_moves_lock():
-                current = next((item for item in next_moves.read_profile_next_moves() if item.id == entry.id), None)
+                current = next_moves.find_profile_next_move(next_moves.read_profile_next_moves(), entry.controller_request)
                 if current is None:
                     continue
                 if result.returncode == 0:
@@ -2355,12 +2396,12 @@ def check_profile_switch_account(family: member_launch.Family, label: str) -> Ac
         selected = check_codex_target(label, accounts_home() / ".codex", repair=False)
         blocked = _codex_target_credit_block(selected.label, now)
         if isinstance(blocked, CreditsOffTarget):
-            raise AccountsError(f"{label}: credits are off")
+            raise ProfileQuotaUnavailable(f"{label}: credits are off")
         return CodexWorkersAccount(selected.label, selected.home)
     _ = numbered_account_label(label, "claude")
     ready = check_move_target(label, now, repair=False)
     if isinstance(ready, MoveRefused):
-        raise AccountsError(ready.reason)
+        raise (ProfileQuotaUnavailable if ready.quota else AccountsError)(ready.reason)
     return ready.destination
 
 
@@ -3408,7 +3449,16 @@ def profile_account_capacity(tool: member_launch.Family, model: str, model_famil
 def scheduled_profile_destination(label: str, family: member_launch.Family) -> str:
     """Use the account queue's destination checks without a quota check."""
     _ = numbered_account_label(label, family)
-    validate_workers_move_target(label)
+    if family == "claude":
+        home = claude_workers_account(label).dir
+        try:
+            directory = stat.S_ISDIR(home.lstat().st_mode)
+        except FileNotFoundError:
+            directory = False
+        if not directory:
+            raise AccountsError(f"accounts: {label} has no usable account directory")
+    else:
+        validate_workers_move_target(label)
     return label
 
 
@@ -4296,6 +4346,7 @@ def set_role(role: str, label: str) -> None:
 @dataclass(frozen=True)
 class MoveRefused:
     reason: str
+    quota: bool = field(default=False, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -4843,7 +4894,8 @@ def claude_move_usage_refusal(label: str, reading: FreshReading, now: datetime) 
         return TargetCanWork()
     reset = (block.reset.at.astimezone(user_zone()).strftime("%a %-I:%M %p")
              if isinstance(block.reset, KnownReset) else "unknown")
-    return MoveRefused(f"accounts: {label} is out of usage ({block.window_name} {block.left:g}% left, resets {reset})")
+    return MoveRefused(f"accounts: {label} is out of usage ({block.window_name} {block.left:g}% left, resets {reset})",
+                       quota=True)
 
 
 def check_move_target(target: str, now: datetime, *, repair: bool = True, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> MoveTargetReady | MoveRefused:
@@ -4861,7 +4913,7 @@ def check_move_target(target: str, now: datetime, *, repair: bool = True, accoun
         if isinstance(usage, MoveRefused):
             chosen = pick("claude", now, exclude=frozenset({destination.label}), keep=NoKeep(), account_config=account_config)
             room = f"{chosen.label} has room" if isinstance(chosen, PickedAccount) else no_room_line("claude", chosen)
-            return MoveRefused(f"{usage.reason}; {room}")
+            return replace(usage, reason=f"{usage.reason}; {room}")
         return MoveTargetReady(destination, ())
     windows = ((reading.weekly, reading.five_hour) if isinstance(reading, StaleReading) else ())
     times = [window.at for window in windows if isinstance(window, ReadingWindow)]
@@ -10145,6 +10197,12 @@ def _member_pin_command(arguments: list[str]) -> int:
         case ["member-pin-read", identity, "units" | "showrunners" | "producers" | "workers" as group,
               "test-role", "paused-profile"] if moves.development_move_member(identity):
             print(moves.paused_profile_operation(staff.StaffId(identity), group))
+        case ["member-pin-read", identity, "units" | "showrunners" | "producers" | "workers" as group,
+              "test-role", "paused-profile-route"] if moves.development_move_member(identity):
+            pending = moves.paused_profile_publication(staff.StaffId(identity), group)
+            if pending is not None:
+                print(json.dumps({"operation": pending.operation, "registry_host": pending.registry_host,
+                                  "action": pending.action.value if pending.action is not None else None}))
         case ["member-pin-write", identity, "units" | "showrunners" | "producers" | "workers" as group, label, *mode] if mode in ([], ["rollback"]):
             action = moves.MemberPinAction.ROLLBACK if mode else moves.MemberPinAction.MOVE
             _ = moves.pin_member(staff.StaffId(identity), group, label, action=action, test_pin=False)
@@ -10161,9 +10219,10 @@ def _member_pin_command(arguments: list[str]) -> int:
                 print("changed")
         case ["member-pin-write", identity, "units" | "showrunners" | "producers" | "workers" as group, label,
               "test-role", "paused-profile", "move" | "profile" as action, "stage" | "publish" as phase,
-              operation] if moves.development_move_member(identity):
+              operation, *host] if len(host) <= 1 and moves.development_move_member(identity):
             if not moves.pin_member(staff.StaffId(identity), group, label, action=moves.MemberPinAction(action),
-                                    paused_profile=moves.PausedProfilePin(operation, phase == "stage"), test_pin=True):
+                                    paused_profile=moves.PausedProfilePin(operation, phase == "stage", next(iter(host), "")),
+                                    test_pin=True):
                 print("changed")
         case ["member-pin-write", "test-role", "units" | "showrunners" | "producers" as group, "expire" | "expire-stale" as verb,
               selection_id, *members]:
@@ -10250,8 +10309,10 @@ def _run_one_queued_profile(argv: list[str]) -> int:
         return 2
     entry = None
     try:
-        entry = next((entry for entry in next_moves.read_profile_next_moves() if entry.id == argv[1]), None)
-        if entry is None or entry.registry_host != next_moves.profile_registry_host():
+        host = next_moves.profile_registry_host()
+        entry = next_moves.find_profile_next_move(
+            (candidate for candidate in next_moves.read_profile_next_moves() if candidate.registry_host == host), argv[1])
+        if entry is None:
             return 1
         if argv[0] == "next-profile-run":
             result = _run_profile_with_registry(entry)
@@ -10272,9 +10333,36 @@ def _run_one_queued_profile(argv: list[str]) -> int:
         return 1
 
 
+def _resume_paused_profile(argv: list[str]) -> int:
+    from scripts.production import staff
+
+    match argv:
+        case [identity, "units" | "showrunners" | "producers" as group, operation]:
+            member = staff.StaffId(identity)
+            pending = moves.paused_profile_publication(member, group)
+            if pending is None:
+                return 0
+            if pending.operation == operation:
+                row = staff.initial_snapshot().by_id(member)
+                if (row is not None and moves.is_test_profile_member(row, row.kind)
+                        and replay_paused_profile(member, group, pending)):
+                    return 0
+        case _:
+            pass
+    raise ValueError(moves.PAUSED_PROFILE_PUBLICATION_PENDING)
+
+
 @role_map.role_map_command
 def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS,
          move_initiator: moves.MoveInitiator = moves.MoveInitiator.HAND) -> int:
+    if argv[:1] == ["resume-paused-profile"]:
+        from scripts.production import staff
+
+        try:
+            return _resume_paused_profile(argv[1:])
+        except (OSError, ValueError, staff.StaffRefused, subprocess.TimeoutExpired) as error:
+            print(str(error), file=sys.stderr)
+            return 1
     if argv[:1] in (["next-profile-read"], ["next-profile-write"], ["next-profile-cancel"], ["next-profile-admit"]):
         return _profile_queue_command(argv)
     if argv[:1] == ["run-queued-profiles"]:

@@ -4071,7 +4071,7 @@ function renderQueuedProfiles(){
    if(entry.started){
     if(!entry.reason) row.append('Move started.');
    }else{
-    cancel.type='button';cancel.textContent='Cancel move';cancel.dataset.cancelProfileNext=entry.id;
+    cancel.type='button';cancel.textContent='Cancel move';cancel.dataset.cancelProfileNext=entry.cancel_id ?? entry.id;
     row.append(cancel);
    }
   }

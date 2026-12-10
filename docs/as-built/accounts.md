@@ -1387,10 +1387,10 @@ The `profile_publication.peer_timeout_seconds` setting limits that read to five 
 **Save** checks the same request if the move or schedule result is unavailable.
 After an immediate family switch, the next pilot form waits for fresh data and shows the current profile.
 Move results stay pending until the controller can verify the destination or record a final result.
-**Resume** uses a local receipt to finish publishing the profile and account pin in the active registry.
+**Resume** finishes publication on the host that saved the receipt.
+It uses the registry in the receipt and the action in the staged pin.
 It finishes publication before it clears the pause or sends the continuation.
-If the receipt is on another workstation or the move uses another registry, the member stays paused.
-Retry the move from its registry host before resuming the member.
+If the host or receipt is unavailable, the member stays paused.
 
 The queue saves the registry host and path with each scheduled profile move.
 The registry host uses the same controller as **Now** when the move is due.
@@ -1398,10 +1398,12 @@ The refusal watcher starts the `accounts-queued-profile-moves` systemd user serv
 If `systemd-run` is unavailable, the watcher starts a detached process.
 For a reset trigger, the controller waits for a quota reading from after the reset before it checks capacity.
 A lack of capacity or a busy staff row leaves the move pending for retry.
-If the destination account is removed before the move starts, the queue ends the move and reports the reason.
+This includes quota loss at the launch check.
+If the destination account or its Claude home is absent before the move starts, the queue ends the move and reports the reason.
 **Queued profile moves** shows the pending reason or final refusal. **Cancel move** is available before the controller accepts the request.
-The queue log preserves invalid profile rows, including rows with duplicate IDs.
-The runner continues to process valid rows. An account move retains its ID if a profile move uses the same ID.
+The queue runs and cancels each scope separately when profile requests share an ID.
+The queue log preserves invalid rows and repeated rows for the same ID and scope.
+An account move retains its ID if a profile move uses the same ID.
 
 ## Token end dates
 

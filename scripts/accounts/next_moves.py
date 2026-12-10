@@ -9,7 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
-from collections.abc import Generator
+from collections.abc import Generator, Iterable
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -346,6 +346,7 @@ class ProfileNextMove:
     outcome: Literal["", "completed", "cancelled", "refused"] = ""
     reason: str = ""
     registry_host: str = role_map.ROLE_MAP_HOST
+    scoped_receipt: bool = True
 
     def __post_init__(self) -> None:
         _check_move_input(0, self.added_at)
@@ -358,7 +359,8 @@ class ProfileNextMove:
 
     @property
     def controller_request(self) -> str:
-        return moves.queued_profile_request_id(self.registry, self.id)
+        return moves.queued_profile_request_id(
+            self.registry, self.id, scope=self.scope if self.scoped_receipt else None, host=self.registry_host)
 
 
 def encode_profile_next_move(entry: ProfileNextMove) -> dict[str, object]:
@@ -366,7 +368,7 @@ def encode_profile_next_move(entry: ProfileNextMove) -> dict[str, object]:
     when = ({"reset": trigger.at.isoformat()} if isinstance(trigger, TargetReset) else
             {"source": trigger.source, "percent": trigger.percent, "measure": trigger.measure.value})
     return dict(group="profile-moves", kind="profile", id=entry.id, registry=str(entry.registry),
-                registry_host=entry.registry_host, role=entry.scope.role,
+                registry_host=entry.registry_host, scoped_receipt=entry.scoped_receipt, role=entry.scope.role,
                 member=entry.scope.member, to=entry.target.account, family=entry.family,
                 model=entry.target.model, effort=entry.target.effort, when=when,
                 added_at=entry.added_at.isoformat(), started=entry.started, outcome=entry.outcome, reason=entry.reason)
@@ -386,10 +388,13 @@ def _decode_profile_next_move(fields: dict[str, object]) -> ProfileNextMove:
     outcome = word("outcome")
     if not isinstance(started, bool) or outcome not in ("", "completed", "cancelled", "refused"):
         raise NextMoveError("Invalid queued profile state.")
+    scoped_receipt = fields.get("scoped_receipt", False)
+    if not isinstance(scoped_receipt, bool):
+        raise NextMoveError("Invalid queued profile move receipt.")
     return ProfileNextMove(word("id"), Path(word("registry")), moves.ProfileMoveScope(word("role"), word("member")),
                            moves.ProfileMoveTarget(word("model"), word("effort"), word("to")), family,
                            parse_profile_trigger(fields.get("when")), datetime.fromisoformat(word("added_at")),
-                           started, outcome, word("reason"), word("registry_host", role_map.ROLE_MAP_HOST))
+                           started, outcome, word("reason"), word("registry_host", role_map.ROLE_MAP_HOST), scoped_receipt)
 
 
 def decode_profile_next_move(text: str) -> ProfileNextMove:
@@ -523,12 +528,18 @@ def _decode_next_moves(text: str) -> DecodedNextMoves:
             ids.add(entry.id)
             entries.append(entry)
         profiles: list[ProfileNextMove] = []
+        scopes: set[tuple[str, moves.ProfileMoveScope]] = set()
+        requests: set[str] = set()
         for profile, fields in profile_rows:
-            if profile.id in ids:
+            key = profile.id, profile.scope
+            if profile.id in ids or key in scopes:
                 unknown_groups.setdefault("profile-moves", []).append(
                     {"group": "profile-moves", "kind": "duplicate-profile", "entry": fields})
                 continue
-            ids.add(profile.id)
+            if profile.controller_request in requests:
+                profile = replace(profile, scoped_receipt=True)
+            scopes.add(key)
+            requests.add(profile.controller_request)
             profiles.append(profile)
         return DecodedNextMoves(tuple(entries), unknown_groups, tuple(profiles))
     except (ValueError, TypeError, OverflowError) as error:
@@ -627,9 +638,10 @@ def write_next_moves(entries: tuple[NextMove, ...], *, profiles: tuple[ProfileNe
 
 
 def matches_profile_next_move(saved: ProfileNextMove, entry: ProfileNextMove) -> bool:
-    if saved.id != entry.id:
+    if (saved.id, saved.scope) != (entry.id, entry.scope):
         return False
-    if replace(saved, added_at=entry.added_at, started=False, outcome="", reason="") != entry:
+    if replace(saved, added_at=entry.added_at, started=False, outcome="", reason="",
+               scoped_receipt=entry.scoped_receipt) != entry:
         raise NextMoveError("This request ID belongs to another move.")
     if saved.outcome in ("refused", "cancelled"):
         raise NextMoveError(saved.reason or "The queued move was cancelled.")
@@ -683,6 +695,13 @@ def add_profile_next_move(entry: ProfileNextMove) -> None:
         write_next_moves(current.entries, profiles=(*current.profiles, entry))
 
 
+def find_profile_next_move(entries: Iterable[ProfileNextMove], identity: str) -> ProfileNextMove | None:
+    """Find a queue entry by receipt key or by an unambiguous old ID."""
+    matches = [entry for entry in entries if identity in (entry.controller_request, entry.id)]
+    exact = next((entry for entry in matches if entry.controller_request == identity), None)
+    return exact if exact is not None else matches[0] if len(matches) == 1 else None
+
+
 def cancel_profile_next_move(registry: Path, request_id: str, *, registry_host: str = role_map.ROLE_MAP_HOST) -> None:
     """Cancel one profile move before the controller starts it."""
     if not registry.is_absolute() or not re.fullmatch(r"[A-Za-z0-9-]{1,64}", request_id):
@@ -691,19 +710,20 @@ def cancel_profile_next_move(registry: Path, request_id: str, *, registry_host: 
         _send_profile_queue_edit("next-profile-cancel", str(registry), request_id, registry_host)
         return
     with next_moves_lock():
-        for saved in read_profile_next_moves():
-            if (saved.registry_host, saved.registry, saved.id) == (registry_host, registry, request_id):
-                if profile_move_admitted(saved):
-                    raise NextMoveError("The queued move has started.")
-                update_profile_next_move(saved, replace(saved, outcome="cancelled"))
-                return
+        saved = find_profile_next_move(
+            (entry for entry in read_profile_next_moves()
+             if (entry.registry_host, entry.registry) == (registry_host, registry)), request_id)
+        if saved is not None:
+            if profile_move_admitted(saved):
+                raise NextMoveError("The queued move has started.")
+            update_profile_next_move(saved, replace(saved, outcome="cancelled"))
 
 
 @contextmanager
 def profile_queue_admission(entry: ProfileNextMove) -> Generator[None]:
     """Keep cancellation and the controller's first receipt in order."""
     if entry.registry_host != role_map.ROLE_MAP_HOST:
-        _send_profile_queue_edit("next-profile-admit", entry.id, entry.registry_host)
+        _send_profile_queue_edit("next-profile-admit", entry.controller_request, entry.registry_host)
         yield
         return
     with next_moves_lock():
@@ -715,11 +735,13 @@ def profile_queue_admission(entry: ProfileNextMove) -> Generator[None]:
 def admit_remote_profile_next_move(request_id: str, registry_host: str) -> None:
     """Record admission on the queue host before the remote controller runs."""
     with next_moves_lock():
-        for saved in read_profile_next_moves():
-            if saved.id == request_id and saved.registry_host == registry_host != role_map.ROLE_MAP_HOST:
-                if not saved.started:
-                    update_profile_next_move(saved, replace(saved, started=True))
-                return
+        saved = find_profile_next_move(
+            (entry for entry in read_profile_next_moves() if entry.registry_host == registry_host != role_map.ROLE_MAP_HOST),
+            request_id)
+        if saved is not None:
+            if not saved.started:
+                update_profile_next_move(saved, replace(saved, started=True))
+            return
     raise NextMoveError("The queued move was cancelled or changed.")
 
 

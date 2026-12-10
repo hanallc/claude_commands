@@ -109,17 +109,47 @@ _PAUSED_PROFILE_PINS = "paused_profile_pins"
 PAUSED_PROFILE_PUBLICATION_PENDING = "The paused profile move is pending. Retry the move before resuming the member."
 
 
+@dataclass(frozen=True)
+class PausedProfilePublication:
+    operation: str
+    action: MemberPinAction | None = None
+    registry_host: str = ""
+
+    def __post_init__(self) -> None:
+        if (not re.fullmatch(r"[a-f0-9]{32}", self.operation)
+                or self.registry_host and not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", self.registry_host)):
+            raise ValueError(PAUSED_PROFILE_PUBLICATION_PENDING)
+
+
+def paused_profile_publication(member: staff.StaffId, group: role_map.Role) -> PausedProfilePublication | None:
+    """Read the receipt location and the action of a staged profile pin."""
+    if not role_map.is_role_map_host():
+        arguments = ("member-pin-read", member, group, "test-role")
+        try:
+            data = role_map.ssh_role_map((*arguments, "paused-profile-route")).strip()
+        except role_map.RemoteCommandRefused as error:
+            if not development_pin_command_unsupported(error):
+                raise
+            operation = paused_profile_operation(member, group)
+            return PausedProfilePublication(operation) if operation else None
+        return _decode_paused_profile_publication(_json_object(cast(object, json.loads(data)))) if data else None
+    path = role_map.groups_file()
+    pending = _member_pins(path, _member_pin_document(path), _PAUSED_PROFILE_PINS).get(member)
+    return _decode_paused_profile_publication(_json_object(pending)) if pending is not None else None
+
+
+def _decode_paused_profile_publication(fields: dict[str, object]) -> PausedProfilePublication:
+    operation, action, host = fields.get("operation"), fields.get("action"), fields.get("registry_host", "")
+    if not isinstance(operation, str) or not isinstance(host, str) or action not in (None, "move", "profile"):
+        raise ValueError(PAUSED_PROFILE_PUBLICATION_PENDING)
+    return PausedProfilePublication(operation, MemberPinAction(action) if isinstance(action, str) else None, host)
+
+
 def paused_profile_operation(member: staff.StaffId, group: role_map.Role) -> str:
     """Read the operation for a staged profile pin."""
     if role_map.is_role_map_host():
-        path = role_map.groups_file()
-        pending = _member_pins(path, _member_pin_document(path), _PAUSED_PROFILE_PINS).get(member)
-        if pending is None:
-            return ""
-        operation = _json_object(pending).get("operation")
-        if isinstance(operation, str):
-            return operation
-        raise ValueError(PAUSED_PROFILE_PUBLICATION_PENDING)
+        publication = paused_profile_publication(member, group)
+        return publication.operation if publication is not None else ""
     try:
         return role_map.ssh_role_map(("member-pin-read", member, group, "test-role", "paused-profile")).strip()
     except role_map.RemoteCommandRefused as error:
@@ -234,10 +264,10 @@ def member_pin(staff_id: staff.StaffId, group: role_map.Role, *,
 class PausedProfilePin:
     operation: str
     stage: bool
+    registry_host: str | None = None
 
     def __post_init__(self) -> None:
-        if not re.fullmatch(r"[a-f0-9]{32}", self.operation):
-            raise ValueError("Invalid paused profile move.")
+        _ = PausedProfilePublication(self.operation, registry_host=self.registry_host or "")
 
 
 def pin_member(staff_id: staff.StaffId, group: role_map.Role, target: str, *, test_pin: bool,
@@ -254,9 +284,14 @@ def pin_member(staff_id: staff.StaffId, group: role_map.Role, target: str, *, te
         arguments = ("member-pin-write", staff_id, group, label)
         if paused_profile is not None:
             phase = "stage" if paused_profile.stage else "publish"
-            return role_map.ssh_role_map(
-                (*arguments, "test-role", "paused-profile", action.value, phase, paused_profile.operation)
-            ).strip() != "changed"
+            request = (*arguments, "test-role", "paused-profile", action.value, phase, paused_profile.operation)
+            if paused_profile.stage:
+                try:
+                    return role_map.ssh_role_map((*request, machines.this_machine())).strip() != "changed"
+                except role_map.RemoteCommandRefused as error:
+                    if not development_pin_command_unsupported(error):
+                        raise
+            return role_map.ssh_role_map(request).strip() != "changed"
         if test_pin:
             try:
                 response = role_map.ssh_role_map((*arguments, "test-role", action.value, expected_revision)).strip()
@@ -329,9 +364,12 @@ def _stage_or_publish_paused_pin(path: Path, document: dict[str, object], member
         return False
     requested = {"operation": paused.operation, "group": group, "label": label, "action": action.value}
     saved = pending.get(member)
-    if saved is not None and saved != requested:
+    if saved is not None and any(_json_object(saved).get(key) != value for key, value in requested.items()):
         raise ValueError("The member has a different paused profile move.")
     if paused.stage:
+        if saved is not None:
+            return True
+        requested["registry_host"] = role_map.ROLE_MAP_HOST if paused.registry_host is None else paused.registry_host
         pending[member] = requested
         document[_PAUSED_PROFILE_PINS] = pending
         write_text_atomic(path, json.dumps(document, sort_keys=True) + "\n")
@@ -999,8 +1037,10 @@ def _profile_submission_path(request_id: str) -> Path:
     return store_file().parent / "profile-move-requests" / f"{key}.json"
 
 
-def queued_profile_request_id(registry: Path, entry_id: str) -> str:
-    identity = json.dumps(("queued profile move", str(registry), entry_id))
+def queued_profile_request_id(registry: Path, entry_id: str, *, scope: ProfileMoveScope | None = None,
+                              host: str = "") -> str:
+    key = ("queued profile move", str(registry), entry_id)
+    identity = json.dumps(key if scope is None else (*key, host, scope.role, scope.member))
     return sha256(identity.encode()).hexdigest()
 
 

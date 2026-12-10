@@ -64,7 +64,7 @@ from typing import Literal, TypedDict, NamedTuple, NotRequired, cast
 from uuid import uuid4
 from urllib.parse import unquote, urlsplit
 
-from scripts.accounts import accounts, moves, role_map
+from scripts.accounts import accounts, moves, next_moves, role_map
 from scripts.build_hold import override_guard
 from scripts.buildlog import repository as build_repository
 from scripts.herdr import herdr_types
@@ -74,7 +74,6 @@ from scripts.build_queue import admission_records
 from scripts.copies import copies
 from scripts.direct import progress_history, recorder_state
 from scripts.herdr import herdr, pane_launch, worker_panes
-from scripts.lib import models_registry
 from scripts.lib import process_group, process_start, conf, berth_board, git_exclude, git_files, git_merge_tree, unit_runs, build_folders, waiting_rows
 from scripts.lib.file_lock import exclusive
 from scripts.lib.conf import UseConfiguredValue
@@ -674,21 +673,20 @@ def _remote_keep_workers_check(identity: str, session: str) -> int:
 
 def _finish_paused_profile_publication(row: staff.StaffRow) -> None:
     group = moves.member_group(row)
-    operation = moves.paused_profile_operation(row.id, group)
-    if not operation:
+    pending = moves.paused_profile_publication(row.id, group)
+    if pending is None:
         return
-    saved = next((receipt for receipt in moves.profile_submissions()
-                  if receipt.operation_id == operation and not receipt.result), None)
-    if saved is None:
-        raise ValueError(moves.PAUSED_PROFILE_PUBLICATION_PENDING)
-    registry = models_registry.registry_path().resolve()
-    pilot = moves.is_profile_pilot_registry(registry)
-    if (saved.registry and Path(saved.registry).resolve() != registry
-            or not saved.registry and not pilot
-            or saved.pilot is not None and saved.pilot != pilot):
-        raise ValueError(moves.PAUSED_PROFILE_PUBLICATION_PENDING)
-    scope, target = saved.request_target()
-    _ = set_model.apply_move(saved.preview_id, saved.request_id, scope=scope, target=target, pilot=pilot)
+    here = next_moves.profile_registry_host()
+    host = pending.registry_host
+    if not host or host == here:
+        if accounts.replay_paused_profile(row.id, group, pending):
+            return
+        if host:
+            raise ValueError(moves.PAUSED_PROFILE_PUBLICATION_PENDING)
+        host = other_machine()
+    result = accounts.run_profile_on_registry_host(host, "resume-paused-profile", row.id, group, pending.operation)
+    if result.returncode:
+        raise ValueError(result.stderr.strip() or moves.PAUSED_PROFILE_PUBLICATION_PENDING)
     if moves.paused_profile_operation(row.id, group):
         raise ValueError(moves.PAUSED_PROFILE_PUBLICATION_PENDING)
 
@@ -735,6 +733,15 @@ def _lifecycle(options: CommandLine) -> int:
                 if forwarded is not None:
                     code = max(code, forwarded)
                     continue
+            if (not isinstance(row.worktree, staff.RemovedWorktree)
+                    and (isinstance(row.paused, staff.Paused) or isinstance(row.resume_pending, staff.ResumePending))
+                    and moves.is_test_profile_member(row, row.kind)):
+                try:
+                    _finish_paused_profile_publication(row)
+                except (OSError, ValueError, staff.StaffRefused, subprocess.TimeoutExpired) as error:
+                    print(f"{row.name}: {error}", file=sys.stderr)
+                    code = max(code, 1)
+                    continue
             with ExitStack() as operation:
                 try:
                     _ = operation.enter_context(staff.row_operation(str(row.id)))
@@ -758,7 +765,8 @@ def _lifecycle(options: CommandLine) -> int:
                 if ((isinstance(row.paused, staff.Paused) or isinstance(row.resume_pending, staff.ResumePending))
                         and moves.is_test_profile_member(row, row.kind)):
                     try:
-                        _finish_paused_profile_publication(row)
+                        if moves.paused_profile_operation(row.id, moves.member_group(row)):
+                            raise ValueError(moves.PAUSED_PROFILE_PUBLICATION_PENDING)
                     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
                         print(f"{row.name}: {error}", file=sys.stderr)
                         code = max(code, 1)

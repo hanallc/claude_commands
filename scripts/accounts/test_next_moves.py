@@ -21,9 +21,9 @@ from unittest.mock import ANY, patch
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.accounts import accounts, moves, next_moves, refusal_watch, refusals, role_map, test_refusal_watch as watch_tests
 from scripts.lib.conf import UseConfiguredValue
-from scripts.lib import conf, machines
+from scripts.lib import conf, conf_fixture, machines
 from scripts.lib.fixture_test_support import set_up_fixture
-from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lint import memory_test_support
 from scripts.whoami import agent_accounts, run_out, usage_store
 from scripts.whoami import quota_alert, quota_alert_test_support
 from scripts.whoami.account_test_support import create_claude_account
@@ -37,11 +37,29 @@ class NextMovesTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        _ = cast(object, self.enterContext(scratch_account_home(self.home, {}, clear=True)))
+        templates = self.home / "templates"
+        templates.mkdir()
+        settings = conf_fixture.TEST_CONFIG_DEFAULTS["accounts.conf"]
+        whole_keys = ("usage_stale_minutes", "role_map_timeout_seconds", "hold_default_minutes", "half_point_pace_minutes",
+                      "rate.lookback_minutes", "move_status_count", "transcript_chunk_bytes", "refusal_reset_wait_minutes")
+        limits = {key: "# whole: 1..\n" for key in whole_keys}
+        settings += "hold_default_minutes=40\nhalf_point_pace_minutes=30\nrate.lookback_minutes=60\n"
+        settings += "move_status_count=10\ntranscript_chunk_bytes=65536\nrefusal_reset_wait_minutes=20\n"
+        _ = (templates / "accounts.conf").write_text("".join(
+            limits.get(line.partition("=")[0], "") + line + "\n" for line in settings.splitlines()), encoding="utf-8")
+        with patch.object(memory_test_support, "_CONFIG_ROOT", templates):
+            _ = cast(object, self.enterContext(scratch_account_home(self.home, {}, clear=True)))
+        self.assertEqual(conf.read("accounts").whole("usage_stale_minutes"), 10)
         _ = self.enterContext(patch.object(quota_alert, "STATE", self.home / "quota_alert.json"))
         _ = self.enterContext(patch.object(role_map, "is_role_map_host", return_value=True))
         _ = self.enterContext(patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected ssh")))
         _ = self.enterContext(patch.object(run_out, "READINGS_LOG", self.home / "pace.jsonl"))
+
+    def update_accounts_settings(self, overrides: str) -> None:
+        path = conf.path("accounts")
+        lines = conf_fixture.config_lines(path.name, path.read_text(), overrides=overrides,
+                                          settings=conf.settings, decimal=conf.decimal, explicit=True)
+        _ = path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     @contextmanager
     def watch_fixture(self) -> Generator[watch_tests.RefusalWatchTests]:
@@ -150,7 +168,9 @@ class NextMovesTests(unittest.TestCase):
         self.assertIn("skipped entries for unknown groups 'profile-moves'", notes.getvalue())
         old_profile = next_moves.encode_profile_next_move(entry)
         self.assertEqual(old_profile.pop("registry_host"), role_map.ROLE_MAP_HOST)
-        self.assertEqual(next_moves.decode_profile_next_move(json.dumps([old_profile])), entry)
+        self.assertIs(old_profile.pop("scoped_receipt"), True)
+        self.assertEqual(next_moves.decode_profile_next_move(json.dumps([old_profile])),
+                         replace(entry, scoped_receipt=False))
         restarted = self.home / "restart" / "next_moves.json"
         restarted.parent.mkdir()
         _ = restarted.write_bytes(saved)
@@ -189,7 +209,7 @@ class NextMovesTests(unittest.TestCase):
         account = next_moves.ClaudeGroupMove("account", "units", 0, 0, "claude2", NOW)
         profile = self.profile_entry(next_moves.TargetReset(NOW))
         current = next_moves.encode_profile_next_move(profile)
-        duplicate = next_moves.encode_profile_next_move(replace(profile, scope=moves.ProfileMoveScope("producer")))
+        duplicate = next_moves.encode_profile_next_move(replace(profile, target=replace(profile.target, effort="low")))
         collision = next_moves.encode_profile_next_move(replace(profile, id=account.id))
         account_row = cast(list[dict[str, object]], json.loads(next_moves.encode_next_moves((account,))))[0]
         path = next_moves.next_moves_file()
@@ -208,6 +228,36 @@ class NextMovesTests(unittest.TestCase):
                 stored = cast(list[dict[str, object]], json.loads(path.read_text()))
                 self.assertEqual([row["entry"] for row in stored if row.get("kind") == "duplicate-profile"],
                                  [collision, duplicate])
+
+    def test_same_profile_id_runs_and_cancels_each_scope_separately(self) -> None:
+        first = self.profile_entry(next_moves.TargetReset(NOW))
+        second = replace(first, scope=moves.ProfileMoveScope("producer"))
+        next_moves.add_profile_next_move(first)
+        next_moves.add_profile_next_move(second)
+        next_moves.add_profile_next_move(first)
+        self.assertEqual(next_moves.read_profile_next_moves(), (first, second))
+        self.assertNotEqual(first.controller_request, second.controller_request)
+
+        def run(entry: next_moves.ProfileNextMove) -> CompletedProcess[str]:
+            if entry == first:
+                next_moves.cancel_profile_next_move(second.registry, second.controller_request)
+            return CompletedProcess([], 0, "", "")
+
+        with patch.object(accounts, "_run_queued_profile_move", side_effect=run) as controller:
+            self.assertEqual(self.run_profile_queue(NOW), ["unit: ran profile move to codex2"])
+            controller.assert_called_once_with(first)
+        self.assertEqual(next_moves.read_profile_next_moves(include_finished=True),
+                         (replace(first, outcome="completed"), replace(second, outcome="cancelled")))
+
+        another = replace(first, id="another-fixture")
+        other_scope = replace(another, scope=second.scope)
+        next_moves.add_profile_next_move(another)
+        next_moves.add_profile_next_move(other_scope)
+        with patch.object(accounts, "_run_queued_profile_move",
+                          return_value=CompletedProcess([], 0, "", "")) as controller:
+            self.assertEqual(self.run_profile_queue(NOW), ["unit: ran profile move to codex2",
+                                                           "producer: ran profile move to codex2"])
+            self.assertEqual([call.args[0] for call in controller.call_args_list], [another, other_scope])
 
     def test_profile_receipt_resumes_after_the_percent_trigger_clears(self) -> None:
         entry = self.profile_entry(next_moves.ProfilePercent("claude1", 5, next_moves.QuotaMeasure.ALL_MODELS))
@@ -333,6 +383,41 @@ class NextMovesTests(unittest.TestCase):
         (record,) = next_moves.read_profile_next_moves(include_finished=True)
         self.assertEqual(record.outcome, "refused")
         self.assertIn("codex2", record.reason)
+
+    def test_removed_claude_home_ends_the_queued_move_with_its_note_intact(self) -> None:
+        from scripts.lib import models_registry
+        from scripts.whoami import note_file
+
+        label = "claude2"
+        notes = note_file.notes_dir()
+        notes.mkdir(parents=True)
+        _ = (notes / note_file.note_name(label)).write_text("---\nlogin: fixture-removed@example.invalid\n---\n")
+        account = accounts.claude_workers_account(label)
+        account.dir.mkdir()
+        _ = account.dir.rename(self.home / "removed-home")
+        self.assertEqual(accounts.claude_workers_account(label), account)
+        entry = replace(self.profile_entry(next_moves.TargetReset(NOW)), family="claude",
+                        target=moves.ProfileMoveTarget("opus", "high", label))
+        next_moves.add_profile_next_move(entry)
+        settings = models_registry.LaunchSettings("claude", "opus", "high", "")
+        snapshot = models_registry.ReadOnlyProfileSnapshot(entry.registry, "", (), frozen_catalog=True)
+
+        def run_local(request: next_moves.ProfileNextMove) -> CompletedProcess[str]:
+            command = ["run-queued-profile", request.controller_request]
+            with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+                status = accounts.main(command)
+            return CompletedProcess(command, status, output.getvalue(), errors.getvalue())
+
+        with (patch.object(moves, "is_profile_pilot_registry", return_value=True),
+              patch.object(models_registry, "preview_snapshot", return_value=snapshot),
+              patch.object(models_registry, "requested_model", return_value=settings),
+              patch.object(accounts, "_profile_reset_usage_ready") as reset,
+              patch.object(accounts, "_run_queued_profile_move", side_effect=run_local)):
+            self.assertEqual(self.run_profile_queue(NOW),
+                             ["unit: accounts: claude2 has no usable account directory"])
+            reset.assert_not_called()
+        (record,) = next_moves.read_profile_next_moves(include_finished=True)
+        self.assertEqual((record.outcome, record.reason), ("refused", "accounts: claude2 has no usable account directory"))
 
     def test_remote_profile_edits_go_to_the_queue_host(self) -> None:
         entry = replace(self.profile_entry(next_moves.TargetReset(NOW)), registry_host="registry-fixture")
@@ -653,7 +738,7 @@ class NextMovesTests(unittest.TestCase):
     def test_fallback_hold_uses_the_selected_account_and_keeps_its_clock(self) -> None:
         with self.watch_fixture() as fixture:
             pace_minutes = 30
-            _ = write_config_fixture(conf.path("accounts"), f"half_point_pace_minutes={pace_minutes}\n")
+            self.update_accounts_settings(f"half_point_pace_minutes={pace_minutes}\n")
             hold_minutes = math.ceil(pace_minutes / 2)
             _ = fixture.groups()
             fixture.reading("main@example.invalid", 0)
@@ -1049,11 +1134,10 @@ class NextMovesTests(unittest.TestCase):
                 _ = next_moves.decode_next_moves(document)
 
     def test_half_point_duration_keeps_the_callers_settings_after_a_live_change(self) -> None:
-        path = conf.path("accounts")
         default = 48
-        _ = write_config_fixture(path, f"hold_default_minutes={default}\n")
+        self.update_accounts_settings(f"hold_default_minutes={default}\n")
         account_config = conf.read("accounts")
-        _ = write_config_fixture(path, "hold_default_minutes=99\n")
+        self.update_accounts_settings("hold_default_minutes=99\n")
         with (patch.object(next_moves, "account_pace", return_value=next_moves.NoUsablePace()),
               patch.object(conf, "read", side_effect=AssertionError("hold read the configuration again"))):
             resolved = next_moves.resolve_hold(next_moves.HalfPointHold(), "claude1", NOW,
@@ -1062,7 +1146,7 @@ class NextMovesTests(unittest.TestCase):
 
     def test_half_point_hold_reads_current_settings_for_the_named_request(self) -> None:
         default = 48
-        _ = write_config_fixture(conf.path("accounts"), f"hold_default_minutes={default}\n")
+        self.update_accounts_settings(f"hold_default_minutes={default}\n")
         with (patch.object(conf, "read", wraps=conf.read) as reads,
               patch.object(next_moves, "account_pace", return_value=next_moves.NoUsablePace())):
             resolved = next_moves.resolve_hold(next_moves.HalfPointHold(), "claude1", NOW,
@@ -1087,7 +1171,7 @@ class NextMovesTests(unittest.TestCase):
         lookback = 45
         pace_minutes = 41
         config = conf.path("accounts")
-        _ = write_config_fixture(config, f"rate.lookback_minutes={lookback}\nhalf_point_pace_minutes={pace_minutes}\n")
+        self.update_accounts_settings(f"rate.lookback_minutes={lookback}\nhalf_point_pace_minutes={pace_minutes}\n")
         account_config = conf.read(config)
         ages = range(lookback, -1, -15)
         for recent in (1.0, 0.7):
@@ -1108,7 +1192,7 @@ class NextMovesTests(unittest.TestCase):
         """Nate: "you should use the last hour just as we do on the accounts page - it's obvious"."""
         default = 48
         lookback = 60
-        _ = write_config_fixture(conf.path("accounts"), f"hold_default_minutes={default}\nrate.lookback_minutes={lookback}\n")
+        self.update_accounts_settings(f"hold_default_minutes={default}\nrate.lookback_minutes={lookback}\n")
         status = self.save_weekly_pace_reading(60, NOW + timedelta(days=1))
         with patch.object(accounts, "account_statuses", return_value=[status]):
             self.assertEqual(next_moves.resolve_hold(next_moves.HalfPointHold(), "claude1", NOW),
@@ -1122,7 +1206,7 @@ class NextMovesTests(unittest.TestCase):
 
     def test_half_point_hold_uses_the_page_rate_across_a_weekly_reset(self) -> None:
         lookback, pace_minutes, default = 60, 42, 48
-        _ = write_config_fixture(conf.path("accounts"), f"rate.lookback_minutes={lookback}\n"
+        self.update_accounts_settings(f"rate.lookback_minutes={lookback}\n"
                                  + f"half_point_pace_minutes={pace_minutes}\nhold_default_minutes={default}\n")
         settings = conf.read("accounts")
         reset = NOW + timedelta(weeks=1, minutes=-6)
@@ -1143,7 +1227,7 @@ class NextMovesTests(unittest.TestCase):
 
     def test_half_point_hold_uses_the_default_for_zero_usage_across_a_reset(self) -> None:
         lookback, default = 60, 48
-        _ = write_config_fixture(conf.path("accounts"), f"rate.lookback_minutes={lookback}\nhold_default_minutes={default}\n")
+        self.update_accounts_settings(f"rate.lookback_minutes={lookback}\nhold_default_minutes={default}\n")
         settings = conf.read("accounts")
         reset = NOW + timedelta(weeks=1, minutes=-6)
         status = self.save_weekly_pace_reading(60, reset)
