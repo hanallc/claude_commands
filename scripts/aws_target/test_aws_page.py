@@ -27,8 +27,31 @@ from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, StepJob
 from scripts.lib import conf, conf_reads
-from scripts.review_links import page_frame, record_table
 from scripts.review_links.browser_test_support import Chrome, chrome_page_dom
+
+
+def check_aws_page_in_browser(page: Path, query: str, checks: str, window_size: tuple[int, int]) -> None:
+    probe = """<script>
+(async () => {
+  const result = document.createElement("p");
+  result.id = "table-checks";
+  document.body.appendChild(result);
+  function check(condition, description) { if (!condition) throw new Error(description); }
+  try {
+""" + checks + """
+    result.textContent = "passed";
+  } catch (error) {
+    result.textContent = String(error);
+  }
+})();
+</script>"""
+    _ = page.write_text(page.read_text().replace('</body>', probe + '</body>', 1))
+    result = chrome_page_dom('google-chrome', page.as_uri() + query, window_size,
+                             arguments=('--no-first-run', '--host-resolver-rules=MAP * ~NOTFOUND'))
+    result.check_returncode()
+    marker = re.search(r'<p id="table-checks">(.*?)</p>', result.stdout)
+    assert marker is not None, 'The browser must finish the table checks.'
+    assert unescape(marker[1]) == 'passed', unescape(marker[1])
 
 
 class AwsPageQuotaHelpTests(ledger_test_support.CostFixture):
@@ -845,30 +868,11 @@ class AwsCombinedTableTests(PageCostFixture):
 
     def run_browser_checks(self, query: str, checks: str, *, blocked: bool = False,
                            quota_history: tuple[dict[str, object], ...] = (), no_offer: str = '',
-                           extra_regions: tuple[str, ...] = ()) -> None:
+                           extra_regions: tuple[str, ...] = (),
+                           window_size: tuple[int, int] = (760, 1000)) -> None:
         page = self.fixture_page(blocked=blocked, quota_history=quota_history, no_offer=no_offer,
                                  extra_regions=extra_regions)
-        probe = """<script>
-(async () => {
-  const result = document.createElement("p");
-  result.id = "table-checks";
-  document.body.appendChild(result);
-  function check(condition, description) { if (!condition) throw new Error(description); }
-  try {
-""" + checks + """
-    result.textContent = "passed";
-  } catch (error) {
-    result.textContent = String(error);
-  }
-})();
-</script>"""
-        _ = page.write_text(page.read_text().replace('</body>', probe + '</body>', 1))
-        result = chrome_page_dom('google-chrome', page.as_uri() + query, (760, 1000),
-                                 arguments=('--no-first-run', '--host-resolver-rules=MAP * ~NOTFOUND'))
-        result.check_returncode()
-        marker = re.search(r'<p id="table-checks">(.*?)</p>', result.stdout)
-        assert marker is not None, 'The browser must finish the table checks.'
-        self.assertEqual(unescape(marker[1]), 'passed')
+        check_aws_page_in_browser(page, query, checks, window_size)
 
     def test_a_column_header_sorts_the_price_rows_and_a_second_click_reverses_them(self) -> None:
         self.run_browser_checks('?show=spot', """
@@ -943,8 +947,9 @@ class AwsCombinedTableTests(PageCostFixture):
         self.run_browser_checks('', """
     const sizes = () => [...document.querySelectorAll("#hours details tbody tr")].map(row => row.cells[0].textContent);
     check(sizes().includes("c7a.4xlarge") && sizes().includes("m7a.8xlarge"), "Both active sizes show");
+    document.getElementById("region-toggle").click();
     const east = document.querySelector("#regions [data-region='us-east-1']");
-    document.querySelector("#regions .all:last-child").click();
+    document.querySelector("#region-actions button:last-child").click();
     document.querySelector("#regions [data-region='us-east-2']").click();
     check(sizes().join() === "m7a.8xlarge", "The hidden region's size row is absent");
     const cells = [...document.querySelector("#hours details tbody tr").cells];
@@ -974,7 +979,8 @@ class AwsCombinedTableTests(PageCostFixture):
     check(Number.isFinite(latest_attempt_at)
           && message().includes(`Latest attempt: ${launchTime.format(latest_attempt_at * 1000)}.`),
           "Latest attempt appears in the refused state");
-    document.querySelector("#regions .all:last-child").click();
+    document.getElementById("region-toggle").click();
+    document.querySelector("#region-actions button:last-child").click();
     check(block.dataset.kind === "refused", "Region filters leave launch state intact");
     const next = JSON.stringify({...data, launch_state: {kind: "working", last_good_at: first_at + 1,
       latest_attempt_at: first_at + 61}});
@@ -1066,13 +1072,24 @@ class AwsCombinedTableTests(PageCostFixture):
     def test_empty_price_table_names_the_region_filter_and_restores_all(self) -> None:
         self.run_browser_checks("", """
     const click = selector => document.querySelector(selector).click();
-    click("#regions button:last-child");
+    const toggle = document.querySelector("#region-toggle");
+    const popup = document.querySelector("#regions");
+    const summary = () => document.querySelector("#region-summary").textContent;
+    const count = () => document.querySelector("#region-count").textContent;
+    const open = () => !popup.hidden && toggle.getAttribute("aria-expanded") === "true";
+    check(popup.hidden && summary() === "All 4 regions", "The region button summarizes the default choice");
+    toggle.click();
+    check(open() && count() === "4 of 4 chosen", "The button opens the region popup with the count");
+    click("#region-actions button:last-child");
+    check(open() && summary() === "0 of 4 regions" && count() === "0 of 4 chosen",
+          "None updates the count and keeps the popup open");
     const table = () => document.querySelector("#price-table table");
     const empty = () => table().querySelector("[data-empty-result]");
     const message = () => empty().querySelector('[role="status"]').textContent;
     check(message() === "No item matches Regions: none.",
           "The empty table names the region filter");
     click("#show [data-measure='quota']");
+    check(popup.hidden && toggle.getAttribute("aria-expanded") === "false", "Outside clicks close the region popup");
     click("#runs-chips [data-scope='both']");
     check(message().includes("Show:") && message().includes("Runs: Both"),
           "The empty Standard table names the Show and Runs filters");
@@ -1084,13 +1101,129 @@ class AwsCombinedTableTests(PageCostFixture):
     check(!table().querySelector("[data-empty-result]") && table().tBodies[0].rows.length === 3,
           "Show all items restores the price rows");
     check(document.activeElement === document.querySelector("#geographies button"),
-          "Show all items focuses the first geography chip");
+          "Show all items focuses the first filter");
     check(localStorage.getItem("aws-prices-regions") === null, "Show all items clears the saved selection");
     const params = new URLSearchParams(location.search);
     check([...params.keys()].sort().join() === "runs,show,types", "The URL has no region selection");
     check(params.get("show") === "spot,cost,quota", "Show all items restores all Show choices");
     check(params.get("types") === "standard", "Show all items restores Standard types");
     check(params.get("runs") === "gate", "Show all items restores the Gates run scope");
+    toggle.click();
+    const region = popup.querySelector("[data-region='us-east-1']");
+    region.focus();
+    region.click();
+    check(summary() === "3 of 4 regions" && count() === "3 of 4 chosen", "A region chip updates the count");
+    region.dispatchEvent(new KeyboardEvent("keydown", {key: "Escape", bubbles: true}));
+    check(popup.hidden && document.activeElement === toggle, "Escape closes the popup and focuses the region button");
+    toggle.click();
+    click("#region-actions button:first-child");
+    check(summary() === "All 4 regions" && table().tBodies[0].rows.length === 3,
+          "All in the popup restores the regions");
+    region.focus();
+    const none = document.querySelector("#region-actions button:last-child");
+    none.focus();
+    check(open() && document.activeElement === none, "The popup stays open as focus moves inside it");
+    const outside = document.querySelector("#types button");
+    outside.focus();
+    check(popup.hidden && toggle.getAttribute("aria-expanded") === "false" && document.activeElement === outside,
+          "Focus moving outside closes the popup and stays on the next control");
+""")
+
+    def test_region_popup_scrolls_the_chips_and_keeps_the_footer_in_view(self) -> None:
+        self.run_browser_checks("", """
+    const payload = document.getElementById("aws-gate-time-data");
+    const refreshed = JSON.parse(payload.textContent);
+    refreshed.regions.push("us-west-2", "eu-central-1", "eu-north-1", "eu-south-1", "eu-south-2", "eu-west-2",
+      "eu-west-3", "ap-northeast-1", "ap-northeast-2", "ap-northeast-3", "ap-south-1",
+      "ap-southeast-1", "ap-southeast-2", "ca-central-1", "sa-east-1");
+    payload.textContent = JSON.stringify(refreshed);
+    window.fetch = async () => ({ok: true, text: async () => document.documentElement.outerHTML});
+    await loadAws();
+    measurePageActions();
+    const header = document.querySelector(".page-top .page-title");
+    const anchor = document.querySelector("nav.regions .filter-row");
+    const rect = element => element.getBoundingClientRect();
+    const viewportBottom = document.documentElement.clientHeight;
+    const targetTop = (viewportBottom - rect(anchor).height + rect(header).bottom / 2) / 2;
+    scrollBy(0, rect(anchor).top - targetTop);
+    const below = viewportBottom - rect(anchor).bottom;
+    check(rect(anchor).top > below && rect(anchor).top - rect(header).bottom < below,
+          "Only the space below the anchor is larger when the frozen header is excluded");
+    document.getElementById("region-toggle").click();
+    const popup = document.getElementById("regions");
+    const chips = document.getElementById("region-chips");
+    const footer = document.querySelector(".region-footer");
+    const last = chips.lastElementChild;
+    const bottom = element => rect(element).bottom;
+    const footerBottom = bottom(footer);
+    check(rect(popup).top >= bottom(anchor) && bottom(popup) <= viewportBottom,
+          "The popup fits below the anchor in the short viewport");
+    for (const control of popup.querySelectorAll("h3, #region-count, #region-actions button")) {
+      const box = rect(control);
+      const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+      check(box.top >= bottom(header) && box.bottom <= viewportBottom && control.contains(hit),
+            `${control.textContent} is visible below the frozen header`);
+    }
+    check(chips.scrollHeight > chips.clientHeight && bottom(last) > bottom(chips),
+          "The last chip starts below the scroll area");
+    check(chips.scrollWidth === chips.clientWidth, "The chips fit without horizontal scrolling");
+    chips.scrollTop = chips.scrollHeight;
+    check(chips.scrollTop > 0 && bottom(last) <= bottom(chips) + 1 && bottom(footer) === footerBottom,
+          "Scrolling reaches the last chip while the footer stays in place");
+""", window_size=(390, 330))
+
+    def test_region_chips_show_an_outside_focus_ring_in_both_selection_states(self) -> None:
+        self.run_browser_checks("", """
+    document.getElementById("region-toggle").click();
+    const chips = document.getElementById("region-chips");
+    const first = chips.firstElementChild;
+    const last = chips.lastElementChild;
+    last.click();
+    const checkRing = (chip, selected) => {
+      chip.focus();
+      check(chip.matches(":focus-visible") && chip.getAttribute("aria-pressed") === selected,
+            `The chip has keyboard focus with aria-pressed=${selected}`);
+      const style = getComputedStyle(chip);
+      const offset = parseFloat(style.outlineOffset);
+      const width = parseFloat(style.outlineWidth);
+      const ring = offset + width;
+      check(style.outlineStyle === "solid" && width >= 2 && offset > 0 &&
+            style.outlineColor === getComputedStyle(document.body).color,
+            "Keyboard focus uses the page text color outside the chip");
+      const box = chip.getBoundingClientRect();
+      const clip = chips.getBoundingClientRect();
+      check(box.left - ring >= clip.left && box.right + ring <= clip.right &&
+            box.top - ring >= clip.top && box.bottom + ring <= clip.bottom,
+            "The chip scroll area shows the full focus ring");
+    };
+    for (const theme of ["light", "dark", "contrast"]) {
+      document.documentElement.dataset.theme = theme;
+      checkRing(first, "true");
+      checkRing(last, "false");
+    }
+""", window_size=(1400, 1100))
+
+    def test_region_refresh_keeps_focus_in_the_open_popup(self) -> None:
+        self.run_browser_checks("", """
+    const toggle = document.getElementById("region-toggle");
+    const popup = document.getElementById("regions");
+    const region = () => popup.querySelector("[data-region='us-east-1']");
+    const payload = document.getElementById("aws-gate-time-data");
+    const refreshed = JSON.parse(payload.textContent);
+    const refresh = async regions => {
+      payload.textContent = JSON.stringify({...refreshed, regions});
+      window.fetch = async () => ({ok: true, text: async () => document.documentElement.outerHTML});
+      await loadAws();
+    };
+    toggle.click();
+    const original = region();
+    original.focus();
+    await refresh([...refreshed.regions, "us-west-2"]);
+    check(!popup.hidden && !original.isConnected && document.activeElement === region(),
+          "Refresh focuses the replacement for the same region");
+    await refresh(refreshed.regions.filter(name => name !== "us-east-1"));
+    check(!popup.hidden && toggle.getAttribute("aria-expanded") === "true" && document.activeElement === popup,
+          "Refresh focuses the open popup when the region disappears");
 """)
 
     def test_default_table_marks_and_shared_filters(self) -> None:
@@ -1135,6 +1268,7 @@ class AwsCombinedTableTests(PageCostFixture):
     check(gate().textContent !== merge, "Runs chips change the Gate values");
     check(document.querySelector("#filter [data-scope='test-affected']").getAttribute("aria-pressed") === "true",
           "Runs chips update Cost per run");
+    document.getElementById("region-toggle").click();
     click("#regions [data-region='us-east-1']");
     check(table().tBodies[0].rows.length === 2 && spot().classList.contains("cheapest"), "Marks use the filtered regions");
     check(!placementRows().some(row => row.cells[0].textContent === "us-east-1"), "The region filter applies to placement scores");
@@ -1225,6 +1359,7 @@ class AwsCombinedTableTests(PageCostFixture):
     check(request("eu-west-1") === "8|32|open|2 hours", "Age uses the update time without a creation time");
     check([1, 2, 4].every(index => getComputedStyle(cells("us-east-2")[index]).textAlign === "right"),
           "Quota, wanted, and request age align right");
+    document.getElementById("region-toggle").click();
     const grantRegion = document.querySelector("#regions [data-region='us-east-2']");
     grantRegion.click();
     check(summary.textContent === "G and VT quota (32 vCPUs): 2 open", "A hidden row still counts");
@@ -1253,7 +1388,8 @@ class AwsCombinedTableTests(PageCostFixture):
           "All three request cells show that history is missing");
     const note = document.querySelector("#quota-request-note");
     check(!note.hidden && note.textContent === "The snapshot has no quota request history.", "One history note");
-    document.querySelector("#regions .all:last-child").click();
+    document.getElementById("region-toggle").click();
+    document.querySelector("#region-actions button:last-child").click();
     check(summary.textContent === prefix + "request history not measured yet",
           "The summary omits the grant count when no grant is visible");
 """)
@@ -1265,6 +1401,7 @@ class AwsCombinedTableTests(PageCostFixture):
     check(requests.some(cell => cell.textContent === "not measured"), "A missing history cell says not measured");
     check(requests.some(cell => cell.textContent === "—"), "An empty history has a record");
     check(note.hidden && note.textContent === "", "Mixed history has no whole-snapshot note");
+    document.getElementById("region-toggle").click();
     document.querySelector("#regions [data-region='us-east-1']").click();
     check(!note.hidden && note.textContent === "The snapshot has no quota request history.",
           "The note appears when all visible rows lack history");
@@ -1304,6 +1441,7 @@ class AwsCombinedTableTests(PageCostFixture):
     const answer = () => section.querySelector("p").textContent;
     const details = () => section.querySelector("details");
     const cells = row => [...row.cells].map(cell => cell.textContent).join("|");
+    document.getElementById("region-toggle").click();
     const toggleRegion = region => document.querySelector(`#regions [data-region='${region}']`).click();
     check(answer() === "Yes. AWS billed 4.2 hours more than our records, in 2 rows.", "Sum marked higher bills");
     const reported = answer().match(/billed ([0-9.]+) hours more than our records, in ([0-9]+) rows/);
@@ -1354,6 +1492,7 @@ class AwsCombinedTableTests(PageCostFixture):
           "Each difference rounds after subtraction");
     check(answer() === "Yes. AWS billed 0.4 hours more than our records, in 2 rows.",
           "The answer sums the displayed differences");
+    document.getElementById("region-toggle").click();
     document.querySelector("#regions [data-region='us-east-2']").click();
     check(answer() === "Yes. AWS billed 0.2 hours more than our records, in 1 row.",
           "The filtered row still matches the answer");
@@ -1380,7 +1519,7 @@ class AwsCombinedTableTests(PageCostFixture):
     check(document.querySelector("#regions [data-region='us-west-2']"), "The filter includes the unbilled region");
     const chips = id => [...document.querySelectorAll(`#${id} button`)].map(chip => chip.textContent);
     check(chips("geographies").join() === "us,eu", "Geography shows only the configured geographies");
-    check(chips("regions").join() === "all,us-east-1,us-east-2,us-west-2,eu-north-1,eu-west-1,none",
+    check(chips("region-chips").join() === "us-east-1,us-east-2,us-west-2,eu-north-1,eu-west-1",
           "The filter includes a configured region without a check and excludes an unconfigured region with a check");
 """, extra_regions=('us-west-2', 'eu-north-1'))
 
@@ -1753,6 +1892,7 @@ class AwsPageGateTimePriceTests(ledger_test_support.CostFixture):
         self.assertEqual(comparison_row[3:5], (small_runs.rows[0][2], small_runs.rows[0][4]))
         self.assertEqual(comparison_row[7:], ('10.0', '0.1000', '0.0059 or more'))
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the AWS refresh check")
     def test_page_refresh_redraws_prices_regions_and_saved_quota_requests(self) -> None:
         now = ledger_test_support.instant('2026-01-15T12:00:00Z')
         self.configure_gate('spot_candidate_regions=us-east-2 us-west-2')
@@ -1760,104 +1900,51 @@ class AwsPageGateTimePriceTests(ledger_test_support.CostFixture):
                                   (('us-east-2', '0.0100'),), 'rows')
         after = replace(before, rows=(('us-east-2', '0.0900'), ('test-new-region', 'no current price')))
         with mock.patch.object(aws_page, 'gate_time_price_table', side_effect=(before, after)):
-            first = aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings).read_text()
+            first = aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings)
             request = quota_requests.OpenQuotaRequest('us-east-2', 'L-FIXTURE', 'Fixture Spot',
                 '32', 'PENDING', '', '')
             quota_requests.save(self.state, {request.quota: (request,)}, now + 1, complete=True)
             self.configure_gate('spot_candidate_regions=us-east-2 test-new-region')
-            second = aws_page.publish(self.state, now + 1, self.root / 'page', settings_path=self.settings).read_text()
-        script = first.rsplit('<script>', 1)[1].split('</script>', 1)[0].replace(page_frame.REFRESH_SCRIPT, '')
-        fixture = r'''
-const assert = require("node:assert/strict");
-const ids = new Map();
-class Element {
-  children = [];
-  dataset = {};
-  classList = {add() {}, toggle() {}};
-  style = {};
-  textContent = "";
-  append(...children) { this.children.push(...children); }
-  appendChild(child) { this.append(child); return child; }
-  replaceChildren(...children) { this.children = children; }
-  createTHead() { return this.appendChild(new Element()); }
-  createTBody() { return this.appendChild(new Element()); }
-  insertRow() { return this.appendChild(new Element()); }
-  querySelector(selector) { return selector === "p" ? this.children[0] ?? null : null; }
-  setAttribute() {}
-  addEventListener() {}
-}
-const launchState = new Element();
-launchState.append(new Element());
-ids.set("launch-state", launchState);
-const regions = new Element();
-regions.hidden = true;
-ids.set("regions", regions);
-ids.set("region-chips", regions.appendChild(new Element()));
-function parse(html) {
-  return {getElementById(id) {
-    if (id === "quota-requests") {
-      const content = html.split('<div id="quota-requests">')[1].split('\n  <details id="quota-help">')[0];
-      return {innerHTML: content.trimEnd().slice(0, -"</div>".length)};
-    }
-    const start = '<script id="' + id + '" type="application/json">';
-    return {textContent: html.split(start)[1].split("</script>")[0]};
-  }};
-}
-ids.set("quota-requests", parse(first).getElementById("quota-requests"));
-const document = {
-  getElementById(id) {
-    if (id.endsWith("-data")) return parse(first).getElementById(id);
-    if (!ids.has(id)) ids.set(id, new Element());
-    return ids.get(id);
-  },
-  createElement: () => new Element(),
-  createElementNS: () => new Element(),
-  querySelectorAll: () => [],
-};
-const location = {pathname: "/", search: ""};
-const submitted = [];
-const fetch = async (path, options) => {
-  if (path === location.pathname) return {ok: true, text: async () => second};
-  if (options.method !== "POST") return {ok: true, json: async () => ({token: "fixture"})};
-  const {amounts} = JSON.parse(options.body.get("amounts"));
-  submitted.push(amounts);
-  return {ok: true, json: async () => ({amounts})};
-};
-class DOMParser { parseFromString(html) { return parse(html); } }
-function addEventListener() {}
-let reload;
-function createPageRefresh(load) { reload = load; }
-function words(node) {
-  return typeof node === "string" ? node : [node.textContent, ...node.children.map(words)].join(" ");
-}
-'''
-        check = r'''
-(async () => {
-  const table = ids.get("gate-time-price");
-  assert.match(words(table), /0\.0100/);
-  assert.match(ids.get("quota-requests").innerHTML, /No saved quota requests/);
-  editAmounts();
-  amountDrafts.set("us-east-2", "32");
-  amountDrafts.set("us-west-2", "0");
-  await saveAmounts();
-  assert.match(ids.get("amount-status").textContent, /us-west-2/);
-  const result = await reload();
-  assert.equal(result.readAt, data.read_at);
-  assert.doesNotMatch(words(table), /0\.0100/);
-  assert.match(words(table), /0\.0900/);
-  assert.match(words(table), /test-new-region/);
-  assert.match(words(ids.get("regions")), /test-new-region/);
-  assert.match(ids.get("quota-requests").innerHTML, /Fixture Spot.*PENDING/);
-  assert.doesNotMatch(words(ids.get("regions")), /us-west-2/);
-  assert.doesNotMatch(ids.get("amount-status").textContent, /us-west-2/);
-  await saveAmounts();
-  assert.deepEqual(submitted, [{standard: {"us-east-2": 32}, gpu: {}}]);
-})().catch(error => { console.error(error); process.exitCode = 1; });
-'''
-        node = shutil.which('node') or str(next(Path('/nix/store').glob('*nodejs*/bin/node')))
-        source = f'const first = {json.dumps(first)};\nconst second = {json.dumps(second)};\n' + fixture + record_table.EMPTY_RESULT_SCRIPT + script + check
-        result = subprocess.run([node, '-'], input=source, capture_output=True, text=True, timeout=20, check=False)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            second = aws_page.publish(self.state, now + 1, self.root / 'next-page',
+                                      settings_path=self.settings).read_text()
+        payload = json.dumps(second).replace('<', r'\u003c')
+        check_aws_page_in_browser(first, '', """
+    const second = """ + payload + """;
+    const submitted = [];
+    window.fetch = async (path, options) => {
+      if (path === location.pathname) return {ok: true, text: async () => second};
+      if (options.method !== "POST") return {ok: true, json: async () => ({token: "fixture"})};
+      const {amounts} = JSON.parse(options.body.get("amounts"));
+      submitted.push(amounts);
+      return {ok: true, json: async () => ({amounts})};
+    };
+    const table = document.getElementById("gate-time-price");
+    const requests = document.getElementById("quota-requests");
+    const status = document.getElementById("amount-status");
+    check(table.textContent.includes("0.0100"), "The first price is visible");
+    check(requests.textContent.includes("No saved quota requests"), "The first page has no requests");
+    document.getElementById("region-toggle").click();
+    editAmounts();
+    amountDrafts.set("us-east-2", "32");
+    amountDrafts.set("us-west-2", "0");
+    await saveAmounts();
+    check(status.textContent.includes("us-west-2"), "The invalid amount names the region");
+
+    const result = await loadAws();
+    check(result.readAt === data.read_at, "The refresh reports the new read time");
+    check(!table.textContent.includes("0.0100") && table.textContent.includes("0.0900")
+          && table.textContent.includes("test-new-region"), "The price table shows the new data");
+    const regions = document.getElementById("regions");
+    const chips = document.getElementById("region-chips");
+    check(!regions.hidden && chips.querySelector("[data-region='test-new-region']")
+          && !chips.querySelector("[data-region='us-west-2']"), "The open popup shows the new regions");
+    check(requests.textContent.includes("Fixture Spot") && requests.textContent.includes("PENDING"),
+          "The open quota request appears");
+    check(!status.textContent.includes("us-west-2"), "The old validation message clears");
+    await saveAmounts();
+    check(JSON.stringify(submitted) === JSON.stringify([{standard: {"us-east-2": 32}, gpu: {}}]),
+          "Save sends the remaining region's amount");
+""", (760, 1000))
 
 
 class AwsWaitingQuotaTests(ledger_test_support.CostFixture):

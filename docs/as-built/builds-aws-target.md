@@ -1098,8 +1098,9 @@ The card uses the regional snapshot's `requested_types` list to classify missing
 A requested type with no offer in a current regional snapshot shows `Not sold here`.
 If the current regional snapshot has no request record for a type, the card says `price not read yet`.
 The user approved the combined table on 2026-11-18.
-1. The sticky filter area shows Geography, Regions, Show, Types, Rows, and Runs in that order.
-   Geography shows one chip per configured geography. Regions includes the `all` and `none` chips.
+1. The first row of the sticky filter area shows Geography, Regions, and Types.
+   The second row shows Show, Rows, and Runs.
+   Geography shows one chip per configured geography.
    Show starts with Spot price, Cost per gate, and Quota on.
    Each Show chip toggles its columns.
    Types selects Standard or GPU, with Standard on the first view.
@@ -1157,10 +1158,15 @@ When the filters hide every price row, the table names the filters.
 It names Runs only when the price table has run-cost columns.
 **Show all items** restores all regions and the default Show, Types and Runs choices.
 It focuses the first geography chip.
-1. A chip for each region toggles it. `All` shows every region again.
-   The chips show the groups `us`, `eu`, `ap`, `ca` and `sa` in that order, each A to Z; a region outside them comes last.
-   `aws_page.region_filter_key` sets the order; the user asked for it on 2026-11-15 through sdlc and builds.
-   `None` at the end clears every region, so one click then shows only that region; the user asked for it on 2026-11-15 through builds.
+1. The Regions button shows the selection count and opens a popup with a chip for each region.
+   Each chip toggles its region.
+   Use Escape or click outside to close the popup.
+   The popup also closes when focus leaves the button and popup.
+   In a short window, scroll the chips to reach more regions.
+   The footer shows the selection count.
+   **All** selects every region. **None** clears the selection.
+   `aws_page.region_filter_key` sorts the chips by group in the order `us`, `eu`, `ap`, `ca`, and `sa`.
+   It sorts each group from A to Z and puts other groups last.
    With no region chosen, the empty price table names Regions when the snapshot has price rows.
    Other tables with rows can still say `No region chosen.`
    A reload with no region saved shows every region.
