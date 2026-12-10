@@ -278,6 +278,53 @@ class MergeRecordTests(unittest.TestCase):
         self.assertTrue(change_review.record_entry("Ask the item's team for check steps. You see: x", hidden=False))
         self.assertFalse(change_review.record_entry("Nothing to check. You see: x", hidden=False))
 
+    def _two_recorded_merges(self) -> tuple[str, str]:
+        """One merge with a Visible line (L12) and one with none (L13)."""
+        seen_source, seen = self.unit_merge("work for List 12\n\nChange-Review: Clear numbers | Open the page | Plain numbers",
+                                            phase="l12")
+        _ = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, seen_source, f"{seen}^1", seen, "main", phase="l12")
+        plain_source, plain = self.unit_merge("work for List 13", phase="l13")
+        _ = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, plain_source, f"{plain}^1", plain, "main", phase="l13")
+        return seen, plain
+
+    def _row(self, item: str, merge: str, row: str) -> change_review.WrittenReviewRow:
+        return change_review.WrittenReviewRow(self.root / "list.md", f"| {row} | words | item {item} | {merge[:8]} |")
+
+    def test_the_entry_rehearsal_names_each_missing_entry_and_writes_nothing(self) -> None:
+        """List 2649: a record with a Visible line gets an open row; the other goes to Reviewed."""
+        seen, plain = self._two_recorded_merges()
+        with (mock.patch.object(change_review, "entry_keys", return_value=set()),
+              mock.patch.object(change_review, "list_ready_rows") as add):
+            lines = merge_records.add_entries(self.repo, self.root, "2000-01-01", write=False, branch="main")
+        add.assert_not_called()
+        self.assertEqual([line.split("\t")[:3] for line in lines[:-1]],
+                         [["open", "L12", seen[:10]], ["reviewed", "L13", plain[:10]]])
+        self.assertEqual(lines[-1], "2 entry(s) not added: would add 1 open row(s) and 1 Reviewed row(s) "
+                                    + f"({merge_records.EARLIER_VERDICT})")
+
+    def test_the_entry_write_closes_only_the_rows_with_no_visible_line(self) -> None:
+        seen, plain = self._two_recorded_merges()
+        written = [self._row("L12", seen, "C1"), self._row("L13", plain, "C2")]
+        with (mock.patch.object(change_review, "entry_keys", return_value=set()),
+              mock.patch.object(change_review, "list_ready_rows", return_value=written) as add,
+              mock.patch.object(change_review, "record_verdict") as verdict):
+            lines = merge_records.add_entries(self.repo, self.root, "2000-01-01", write=True, branch="main")
+        selection = cast(change_review.AddBeforePush, add.call_args.kwargs["selection"])
+        self.assertEqual(selection.merges, (seen, plain))
+        verdict.assert_called_once_with(self.root / "list.md", "C2", merge_records.EARLIER_VERDICT,
+                                        change_review.now().date(), self.root)
+        self.assertEqual(lines[-1], "2 entry(s) not added: added 1 open row(s) and 1 Reviewed row(s) "
+                                    + f"({merge_records.EARLIER_VERDICT})")
+
+    def test_a_second_entry_run_adds_no_row(self) -> None:
+        seen, plain = self._two_recorded_merges()
+        have = {("L12", seen[:8]), ("L13", plain[:8])}
+        with (mock.patch.object(change_review, "entry_keys", return_value=have),
+              mock.patch.object(change_review, "list_ready_rows") as add):
+            lines = merge_records.add_entries(self.repo, self.root, "2000-01-01", write=True, branch="main")
+        add.assert_not_called()
+        self.assertEqual(lines, [f"0 entry(s) not added: added 0 open row(s) and 0 Reviewed row(s) ({merge_records.EARLIER_VERDICT})"])
+
     def test_a_confirmed_hidden_entry_closes_as_reviewed(self) -> None:
         source, merge = self.unit_merge("runner work\n\nChange-Review: none — test runner only", phase="l14")
         _ = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main", phase="l14")

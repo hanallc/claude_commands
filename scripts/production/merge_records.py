@@ -510,6 +510,56 @@ def backfill_report(rows: Sequence[Backfill], *, write: bool) -> list[str]:
     return lines
 
 
+# List 2649 form (b): nate's verdict for a backfilled entry whose merge gave no Visible line.
+EARLIER_VERDICT = "before Dec 10, no check"
+
+
+@dataclass(frozen=True)
+class EntryAdd:
+    """One saved record with no entry on its item. open: it has Visible lines, so its row stays in To review."""
+
+    record: DeliveryRecord
+    open: bool
+
+
+def entries_to_add(repo: Path, since: str, *, branch: str = "origin/main",
+                   saved: Sequence[DeliveryRecord] | None = None) -> list[EntryAdd]:
+    """List 2649: each record of a delivery to main since a date whose item has no entry for that merge."""
+    on_main = [delivery.commit for delivery in deliveries(repo, since, branch)]
+    # deliveries reads main newest first; the rows go on the list oldest first, as add_changes adds them.
+    order = {sha: place for place, sha in enumerate(reversed(on_main))}
+    have = change_review.entry_keys()
+    found = [record for record in (records() if saved is None else saved)
+             if record.merge in order and not _added(record, have)]
+    return [EntryAdd(record, bool(record.review_lines)) for record in sorted(found, key=lambda record: order[record.merge])]
+
+
+def add_entries(repo: Path, production: Path, since: str, *, write: bool,
+                branch: str = "origin/main") -> list[str]:
+    """List 2649: add the entry of each record with none; without write this is the rehearsal and changes nothing.
+
+    A record with Visible lines gets an open row. Each other row goes to Reviewed with EARLIER_VERDICT.
+    """
+    pending = entries_to_add(repo, since, branch=branch)
+    lines = [f"{'open' if row.open else 'reviewed'}\t{row.record.item}\t{row.record.merge[:10]}\t{row.record.summary()}"
+             for row in pending]
+    opened = sum(1 for row in pending if row.open)
+    if write and pending:
+        merges = tuple(dict.fromkeys(row.record.merge for row in pending))
+        written = change_review.list_ready_rows(repo, production, "main",
+                                                selection=change_review.AddBeforePush(merges))
+        closed = [row.record for row in pending if not row.open]
+        day = change_review.now().date()
+        for row in written:
+            if any(f"item {record.item}" in row.markdown and record.merge[:change_review.SHORT] in row.markdown
+                   for record in closed):
+                _ = change_review.record_verdict(row.list_path, change_review.row_id(row.markdown), EARLIER_VERDICT, day, production)
+    verb = "added" if write else "would add"
+    lines.append(f"{len(pending)} entry(s) not added: {verb} {opened} open row(s) and {len(pending) - opened} "
+                 + f"Reviewed row(s) ({EARLIER_VERDICT})")
+    return lines
+
+
 def record_missing(repo: Path, missing: Sequence[Delivery]) -> list[Delivery]:
     """The pre-push writer: record each delivery that names its List item; return the ones that name none.
 
@@ -595,6 +645,11 @@ def main(argv: list[str]) -> int:
     _ = filling.add_argument("--since", required=True)
     _ = filling.add_argument("--write", action="store_true")
     _ = filling.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[2])
+    entering = commands.add_parser("add-entries", help="List 2649: rehearse, or with --write add, each missing entry")
+    _ = entering.add_argument("--since", required=True)
+    _ = entering.add_argument("--production", required=True, help="the showrunner whose list gets the rows")
+    _ = entering.add_argument("--write", action="store_true")
+    _ = entering.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[2])
     hidden = commands.add_parser("no-visible-change")
     _ = hidden.add_argument("--source", required=True)
     _ = hidden.add_argument("--item", required=True)
@@ -617,6 +672,11 @@ def main(argv: list[str]) -> int:
             writing = cast(bool, options.write)
             print("\n".join(backfill_report(backfill(cast(Path, options.repo), cast(str, options.since), write=writing),
                                              write=writing)))
+            return 0
+        if command == "add-entries":
+            _ = _git(cast(Path, options.repo), "fetch", "-q", "origin", "main")
+            print("\n".join(add_entries(cast(Path, options.repo), change_review.production_doc(cast(str, options.production)),
+                                         cast(str, options.since), write=cast(bool, options.write))))
             return 0
         if command == "pre-push":
             updates = sys.stdin.read().splitlines()
