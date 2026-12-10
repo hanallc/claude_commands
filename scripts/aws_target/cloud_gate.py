@@ -1085,7 +1085,7 @@ class GateWorker:
                           service='s3api', timeout_s=timeout)
 
     def _upload_launch_inputs(self, folder: Path, request: dict[str, object], deployment: dict[str, object],
-                              source_deadline: GateLaunchDeadline | NoSourcePack) -> None:
+                              source_deadline: Callable[[], GateLaunchDeadline] | NoSourcePack) -> None:
         """Upload launch inputs in parallel while the source pack waits for its lock."""
         bucket = ledger.text(deployment, 'bucket')
         attempt = ledger.text(request, 'attempt')
@@ -1106,13 +1106,14 @@ class GateWorker:
             with self._launch_access(request, deployment):
                 self._put_launch_input(bucket, key, path, self.api.timeout_s)
 
-        def upload_pack(deadline: GateLaunchDeadline) -> None:
+        def upload_pack(read_deadline: Callable[[], GateLaunchDeadline]) -> None:
             path = gate_source.archive_path(folder, request)
             key = gate_source.object_key(request)
             rate = settings().number('source_upload_min_mib_per_s')
             timeout = max(self.api.timeout_s, path.stat().st_size / MIB / rate)
             state = target_config.build_targets_state_root()
             state.mkdir(parents=True, exist_ok=True)
+            deadline = read_deadline()
             now = self.clock()
             refusal = 'The gate request expired before the source pack upload'
             if not deadline.allows(now):
@@ -1123,13 +1124,13 @@ class GateWorker:
                 if access is LockResult.BUSY:
                     raise ValueError(refusal)
                 with self._launch_access(request, deployment):
-                    if not deadline.allows(self.clock()):
+                    if not read_deadline().allows(self.clock()):
                         raise ValueError(refusal)
                     self._put_launch_input(bucket, key, path, timeout)
 
-        with ThreadPoolExecutor(max_workers=len(uploads) + isinstance(source_deadline, GateLaunchDeadline)) as pool:
+        with ThreadPoolExecutor(max_workers=len(uploads) + callable(source_deadline)) as pool:
             writes = [pool.submit(upload_input, key, path) for key, path in uploads]
-            if isinstance(source_deadline, GateLaunchDeadline):
+            if callable(source_deadline):
                 writes.insert(0, pool.submit(upload_pack, source_deadline))
         for write in writes:
             write.result()
@@ -1739,36 +1740,7 @@ class GateWorker:
         next_variant = ledger.instant(launch, 'variant') if launch else 0
         current_variants = set(allowed)
         candidates = tuple(variant for variant in variants[next_variant:] if variant in current_variants and pin.admits(variant))
-        readings = self.live_spot_prices(candidates)
-        live_prices = [price for reading in readings if reading.used for price in reading.prices]
-        history_mode = CPU_TRIAL_MODE if self.cpu_trial_type else mode
-        deferred_cooldowns: list[GateLaunchVariant] = []
-        eligible = self.rank_variants(candidates, history_mode, live_prices, request_expiry=expires,
-                                      live_policy=offer_policy, deferred_cooldowns=deferred_cooldowns)
-        if not eligible:
-            self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
-            if self.clock() >= expires:
-                return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
-            return CloudDeclined('No gate variant has a live Spot offer within the cap and available capacity')
-        # Preserve sent indices and keep cooled variants for the next retry.
-        variants = (*variants[:next_variant], *eligible, *deferred_cooldowns)
-        launch_end = next_variant + len(eligible)
-        launch.update(variant=next_variant, variants=[asdict(row) for row in variants],
-                      spot_price_reads=[dict(region=row.region, seconds=row.seconds, used=row.used) for row in readings])
-        saved_order = {key: launch[key] for key in ('variants', 'spot_price_reads', 'unauthorized_types') if key in launch}
         unauthorized = list(cast(list[str], launch.get('unauthorized_types', [])))
-        self.price_read_evidence = ledger.rows(launch, 'spot_price_reads') if 'spot_price_reads' in launch else ()
-        regional_rows = {ledger.text(row, 'region'): row for row in ledger.rows(deployment, 'regions')}
-        offer_prices = {(row.region, row.instance_type, row.zone): row.usd_per_hour for row in live_prices}
-        index = ledger.instant(launch, 'variant') if launch else 0
-        unreachable: set[str] = set()
-        refused_pools = {
-            ledger.SpotQuotaPool(ledger.text(row, 'region'), ledger.spot_quota_class(ledger.text(row, 'instance_type')))
-            for row in (ledger.GateSpendingReader(self.book.directory).read_launch_history().records if resuming else ())
-            if row.get('attempt') == attempt and row.get('result') == 'refused'
-            and row.get('error_code') in run_cost.QUOTA_REFUSALS
-        }
-        fresh_assignment = request.get('placement_claim') is not None
 
         @cache
         def startup_seconds() -> float | GateStartupUnmeasured:
@@ -1797,21 +1769,51 @@ class GateWorker:
             return GateLaunchBudget(GateLaunchDeadline(expires, latest), budget.seconds, budget.history_factor)
 
         if upload_current_files and not resuming:
-            # A later variant can still fit after the first variant's deadline.
-            deadlines = [launch_budget(ledger.gate_vcpus(row.instance_type, values)
-                                       or CPU_TRIAL_VCPUS.get(row.instance_type, 0)).deadline.latest_launch
-                         for row in variants[index:launch_end]
-                         if row.instance_type not in unauthorized and self.clock() < expires]
-            deadline = GateLaunchDeadline(expires, max(deadlines, default=float('-inf')))
-            if not deadline.allows(self.clock()):
+            vcpu_counts = {ledger.gate_vcpus(row.instance_type, values) or CPU_TRIAL_VCPUS.get(row.instance_type, 0)
+                           for row in candidates if row.instance_type not in unauthorized}
+
+            def source_deadline() -> GateLaunchDeadline:
+                deadlines = (launch_budget(vcpus).deadline.latest_launch for vcpus in vcpu_counts)
+                return GateLaunchDeadline(expires, max(deadlines, default=float('-inf')))
+
+            if not source_deadline().allows(self.clock()):
                 self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
                 record_lifetime_stop(request, 'launch refused')
                 return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
-            self._upload_launch_inputs(folder, request, deployment, deadline)
+            self._upload_launch_inputs(folder, request, deployment, source_deadline)
+
+        readings = self.live_spot_prices(candidates)
+        live_prices = [price for reading in readings if reading.used for price in reading.prices]
+        history_mode = CPU_TRIAL_MODE if self.cpu_trial_type else mode
+        deferred_cooldowns: list[GateLaunchVariant] = []
+        eligible = self.rank_variants(candidates, history_mode, live_prices, request_expiry=expires,
+                                      live_policy=offer_policy, deferred_cooldowns=deferred_cooldowns)
+        if not eligible:
+            self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
+            if self.clock() >= expires:
+                return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
+            return CloudDeclined('No gate variant has a live Spot offer within the cap and available capacity')
+        # Preserve sent indices and keep cooled variants for the next retry.
+        variants = (*variants[:next_variant], *eligible, *deferred_cooldowns)
+        launch_end = next_variant + len(eligible)
+        launch.update(variant=next_variant, variants=[asdict(row) for row in variants],
+                      spot_price_reads=[dict(region=row.region, seconds=row.seconds, used=row.used) for row in readings])
         save(path, launch)
+        saved_order = {key: launch[key] for key in ('variants', 'spot_price_reads', 'unauthorized_types') if key in launch}
+        self.price_read_evidence = ledger.rows(launch, 'spot_price_reads')
+        regional_rows = {ledger.text(row, 'region'): row for row in ledger.rows(deployment, 'regions')}
+        offer_prices = {(row.region, row.instance_type, row.zone): row.usd_per_hour for row in live_prices}
+        unreachable: set[str] = set()
+        refused_pools = {
+            ledger.SpotQuotaPool(ledger.text(row, 'region'), ledger.spot_quota_class(ledger.text(row, 'instance_type')))
+            for row in (ledger.GateSpendingReader(self.book.directory).read_launch_history().records if resuming else ())
+            if row.get('attempt') == attempt and row.get('result') == 'refused'
+            and row.get('error_code') in run_cost.QUOTA_REFUSALS
+        }
+        fresh_assignment = request.get('placement_claim') is not None
 
         skipped_for_time = False
-        for offset in range(index, launch_end):
+        for offset in range(next_variant, launch_end):
             earlier_call_may_have_launched = False
             variant = variants[offset]
             pool = ledger.SpotQuotaPool(variant.region, ledger.spot_quota_class(variant.instance_type))

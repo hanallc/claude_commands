@@ -2604,9 +2604,40 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
               mock.patch.object(gate, 'read_time_limit', return_value=gate_record.GateTimeLimit(80, 2.0))):
             outcome = worker.execute(self.folder, self.request, self.deployment)
 
-        self.assertTrue(any('put-object' in call and 'source/attempt.pack' in call for call in self.fake.commands))
-        self.assertEqual(outcome, {'status': 'fallback', 'reason': 'The gate request expired before launch'})
+        self.assertFalse(any('put-object' in call and 'source/attempt.pack' in call for call in self.fake.commands))
+        self.assertEqual(outcome, {'status': 'fallback', 'reason': 'The gate request expired before the source pack upload'})
         self.assertEqual(self.fake.launches, [])
+
+    def test_pack_launch_uses_a_zone_that_becomes_affordable_during_the_wait(self) -> None:
+        self.current_files_fixture()
+        self.configure_gate('machines=m7a.8xlarge cpu 32')
+        self.configure_targets('cap.claude-aws.claude_commands=0.80')
+        self.deployment['regions'] = list(ledger.rows(self.deployment, 'regions')[:1])
+        cloud_gate.save(self.state / 'gate-deployment.json', self.deployment)
+        prices: list[dict[str, object]] = [
+            dict(InstanceType='m7a.8xlarge', AvailabilityZone=zone, SpotPrice=price,
+                 Timestamp=datetime.fromtimestamp(self.now, UTC).isoformat())
+            for zone, price in (('a', '0.20'), ('b', '1.00'))]
+        self.fake.spot_history['us-east-2'] = prices
+        self.fake.refusals = ['InsufficientInstanceCapacity']
+
+        @contextmanager
+        def wait_for_pack(_path: Path, _seconds: float) -> Generator[LockResult]:
+            self.advance(30)
+            prices[1].update(SpotPrice='0.30', Timestamp=datetime.fromtimestamp(self.now, UTC).isoformat())
+            yield LockResult.ACQUIRED
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 30, execute=self.fake), self.book,
+            self.settings, self.folder / 'reservation', clock=lambda: self.now, pause=self.advance)
+        with mock.patch.object(cloud_gate, 'exclusive_within', side_effect=wait_for_pack):
+            outcome = worker.execute(self.folder, self.request, self.deployment)
+
+        self.assertEqual(outcome['status'], 'complete')
+        self.assertEqual([ledger.rows(launch, 'NetworkInterfaces')[0]['SubnetId'] for launch in self.fake.launches],
+                         ['fixture-a', 'fixture-b'])
+        pack = next(i for i, call in enumerate(self.fake.commands) if 'put-object' in call and 'source/attempt.pack' in call)
+        read, = (i for i, call in enumerate(self.fake.commands) if 'describe-spot-price-history' in call)
+        self.assertLess(pack, read)
 
     def test_current_files_launch_refuses_while_teardown_has_the_lock(self) -> None:
         from scripts.aws_target.controller_lock import account_stack_lock
