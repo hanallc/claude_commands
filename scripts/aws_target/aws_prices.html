@@ -609,7 +609,11 @@ function drawMachineSizes() {
     const line = body.insertRow();
     const size = element("th", row.size);
     size.scope = "row";
-    if (row.latest_test_all) size.append(element("span", "gate now", "latest"));
+    if (row.next_gate) {
+      const mark = element("span", "gate now", "latest");
+      mark.title = "First choice for the next gate at saved Spot prices";
+      size.append(mark);
+    }
     line.append(size);
     row.groups.forEach((group, index) => {
       const runs = element("td", String(group.runs), "n run-group");

@@ -1610,10 +1610,38 @@ class AwsPageGateTimePriceTests(ledger_test_support.CostFixture):
         ])
         self.assertIn('class="evidence enough" title="2 test all runs. 2 are needed to judge this size."', rows[0])
         self.assertIn('class="evidence" title="1 test all runs. 2 are needed to judge this size."', rows[1])
-        self.assertIn('class="latest">gate now</span>', rows[0])
-        self.assertNotIn('gate now', rows[1])
         self.assertIn('title="7 days: 18 min">9m 00s', rows[0])
         self.assertIn('title="7 days: $0.11">$0.0540', rows[0])
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the gate mark check")
+    def test_gate_now_marks_the_next_size_after_a_capacity_refusal(self) -> None:
+        now = ledger_test_support.instant('2026-01-15T12:00:00Z')
+        region, zone = 'us-east-2', 'us-east-2a'
+        small, large = 'c7a.4xlarge', 'c7a.8xlarge'
+        self.configure_targets('enabled.claude-aws=on\nlanes.claude-aws.claude_commands=1\n')
+        self.configure_gate(f'machines={machine_entries((large, small))}\n')
+        cloud_gate.save(self.state / 'gate-deployment.json', {
+            'regions': [{'region': region, 'subnets': [{'id': 'subnet-fixture', 'zone': zone}]}],
+        })
+        ledger.write_spot_prices(self.state, [
+            ledger.RegionalSpotPrice(region, zone, small, Decimal('.05'), now),
+            ledger.RegionalSpotPrice(region, zone, large, Decimal('.06'), now),
+        ])
+        row = {'region': region, 'availability_zone': zone, 'instance_type': small, 'mode': 'gate'}
+        cloud_gate.append_launch(self.state, {**row, 'attempt': 'last', 'time': now - 300, 'result': 'launched'},
+                                 gate_job=StepJob('test-all'))
+        cloud_gate.append_launch(self.state, {**row, 'attempt': 'last', 'time': now - 60,
+                                 'result': 'finished', 'gate_s': 240}, gate_job=GATE_JOB_NOT_RECORDED)
+        cloud_gate.append_launch(self.state, {**row, 'attempt': 'refusal', 'time': now - 1, 'result': 'refused',
+                                 'error_code': 'InsufficientInstanceCapacity'}, gate_job=GATE_JOB_NOT_RECORDED)
+
+        page = aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings)
+        check_aws_page_in_browser(page, '', """
+    const marks = [...document.querySelectorAll("#machine-sizes tbody .latest")];
+    check(marks.length === 1 && marks[0].textContent === "gate now", "One row has the gate mark");
+    check(marks[0].parentElement.firstChild.textContent === "c7a.8xlarge",
+          "The next gate uses the size without a capacity pause");
+""", (1400, 1000))
 
     def test_page_compares_the_lowest_run_cost_for_each_size_in_each_region(self) -> None:
         now = ledger_test_support.instant('2026-01-15T12:00:00Z')

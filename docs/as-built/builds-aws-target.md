@@ -1065,6 +1065,10 @@ Yesterday shows the AWS bill so far when its bill has not settled, split by usag
 Yesterday names the highest daily limit of that day from the git history of `aws_target.conf` (List 1042).
 Month to date is the sum of the day cards of the month; the monthly limit counts the amounts inside and outside the daily limit.
 `spend.read_spend` and `spend.month_spend` give these numbers; the buildlog report reads the same functions, so both show the same values. Read the spend on the console AWS page; the `/aws_spend` command was removed on 2026-11-16.
+The Machine sizes table marks the first choice for the next gate with **gate now**.
+The publisher applies the gate placement rules to saved Spot prices.
+The gate uses fresh Spot prices when it launches.
+The mark is absent when the gate is disabled or the saved prices give no eligible offer.
 The day is the UTC day.
 The hourly buildlog run collects AWS readings and publishes the page.
 `/tune`, main synchronization, publish setup and promotion start the AWS page reader when they change its configuration.
