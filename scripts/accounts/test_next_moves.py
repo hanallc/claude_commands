@@ -524,7 +524,7 @@ class NextMovesTests(unittest.TestCase):
         self.assertEqual(record.outcome, "refused")
         self.assertIn("codex2", record.reason)
 
-    def test_profile_launch_retries_a_claude_note_read_error_after_the_destination_check(self) -> None:
+    def test_profile_launch_retries_claude_note_read_errors_at_each_check(self) -> None:
         from scripts.lib import models_registry
 
         original = self.profile_entry(next_moves.TargetReset(NOW))
@@ -537,11 +537,20 @@ class NextMovesTests(unittest.TestCase):
         note = note_file.note_path(entry.target.account)
         note.parent.mkdir(parents=True)
         _ = note.write_text("---\nlogin: fixture@example.invalid\n---\n", encoding="utf-8")
+        directory = accounts.account_dir(entry.target.account)
+        directory.mkdir()
+        _ = agent_accounts.claude_config_file(directory).write_text(
+            json.dumps({"oauthAccount": {"emailAddress": "fixture@example.invalid"}}), encoding="utf-8")
         read = Path.read_text
+        fail_at = 0
+        note_reads = 0
 
         def cannot_read_note(path: Path, *args: str, **kwargs: str) -> str:
+            nonlocal note_reads
             if path == note:
-                raise OSError("Fixture account note read failed.")
+                note_reads += 1
+                if note_reads == fail_at:
+                    raise OSError("Fixture account note read failed.")
             return read(path, *args, **kwargs)
 
         def apply(*_args: object, **_kwargs: object) -> None:
@@ -565,12 +574,15 @@ class NextMovesTests(unittest.TestCase):
               patch.object(accounts, "preview_move", return_value=preview),
               patch.object(accounts, "apply_move", side_effect=apply) as launch,
               patch.object(accounts, "check_claude_launch_credit"),
-              patch.object(accounts, "move_target_sign_in") as sign_in,
+              patch.object(accounts, "_move_target_login_end", side_effect=AssertionError("Unexpected token read.")),
               patch.object(accounts, "_run_queued_profile_move", side_effect=run_local)):
-            self.assertEqual(self.run_profile_queue(NOW), [f"unit: {reason}"])
-            launch.assert_called_once()
-            sign_in.assert_not_called()
-        self.assertEqual(next_moves.read_profile_next_moves(), (replace(entry, reason=reason),))
+            for fail_at in (1, 2):
+                with self.subTest(fail_at=fail_at):
+                    note_reads = 0
+                    self.assertEqual(self.run_profile_queue(NOW), [f"unit: {reason}"])
+                    self.assertEqual(note_reads, fail_at)
+                    self.assertEqual(next_moves.read_profile_next_moves(), (replace(entry, reason=reason),))
+            self.assertEqual(launch.call_count, 2)
 
     def test_remote_profile_edits_go_to_the_queue_host(self) -> None:
         entry = replace(self.profile_entry(next_moves.TargetReset(NOW)), registry_host="registry-fixture")

@@ -2406,7 +2406,7 @@ def check_profile_switch_account(family: member_launch.Family, label: str) -> Ac
             raise ProfileQuotaUnavailable(f"{label}: credits are off")
         return CodexWorkersAccount(selected.label, selected.home)
     _ = numbered_account_label(label, "claude")
-    ready = check_move_target(label, now, repair=False)
+    ready = check_move_target(label, now, repair=False, profile_move=True)
     if isinstance(ready, MoveTargetNoteReadFailed):
         raise AccountNoteReadFailed(ready.reason)
     if isinstance(ready, MoveRefused):
@@ -4873,15 +4873,27 @@ def _move_target_login_end(directory: Path) -> agent_accounts.LoginEndKnown | ag
         return agent_accounts.LoginEndUnknown()
 
 
-def move_target_sign_in(destination: NamedAccount, now: datetime) -> agent_accounts.NumberedAccount | MoveRefused:
+def move_target_sign_in(destination: NamedAccount, now: datetime, *,
+                        profile_move: bool = False) -> agent_accounts.NumberedAccount | MoveRefused:
     """Check the local identity and the available token's expiry."""
     checked = _check_move_target_directory(destination)
     if isinstance(checked, MoveRefused):
         return checked
     refusal = _move_target_sign_in_refusal(destination)
-    identity = account_identity(destination.dir)
-    if not isinstance(identity, agent_accounts.NumberedAccount) or identity.label != destination.label:
-        return refusal
+    if profile_move:
+        expected = _account_note(destination.label)
+        if isinstance(expected, UnreadableAccountNote) and expected.read_failed:
+            return MoveTargetNoteReadFailed(expected.problem.partition("\n")[0])
+        if not isinstance(expected, ExpectedAccountLogin):
+            return refusal
+        login = agent_accounts.claude_on_disk(destination.dir).email
+        if login is None or login.casefold() != expected.login.casefold():
+            return refusal
+        identity = agent_accounts.NumberedAccount(destination.label, destination.dir, login)
+    else:
+        identity = account_identity(destination.dir)
+        if not isinstance(identity, agent_accounts.NumberedAccount) or identity.label != destination.label:
+            return refusal
     try:
         login_end = _move_target_login_end(destination.dir)
     except (agent_accounts.ClaudeCredentialsUnavailable, ValueError):
@@ -4904,13 +4916,14 @@ def claude_move_usage_refusal(label: str, reading: FreshReading, now: datetime) 
                        quota=True)
 
 
-def check_move_target(target: str, now: datetime, *, repair: bool = True, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> MoveTargetReady | MoveRefused:
+def check_move_target(target: str, now: datetime, *, repair: bool = True, profile_move: bool = False,
+                      account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> MoveTargetReady | MoveRefused:
     """Check the destination without changing a group or starting a shutdown."""
     account_config = read_account_settings(account_config)
     destination = _move_target(target, now, repair=repair)
     if isinstance(destination, MoveRefused):
         return destination
-    identity = move_target_sign_in(destination, now)
+    identity = move_target_sign_in(destination, now, profile_move=profile_move)
     if isinstance(identity, MoveRefused):
         return identity
     reading = refusals.stored_reading("claude", identity.login, now)
