@@ -1849,8 +1849,9 @@ placement_once
                 assert isinstance(request.local, wire.LocalAdmissionContext)
                 self.assertEqual(request.local.argv, request.constraints.command)
                 self.assertFalse((tools.root / "build").exists())
-                self.assertTrue(all(isinstance(request, wire.BuildHistoryRequest) for request in self.requests),
-                    self.requests)
+                # verify.sh also asks the queue for the producer's pin (List 2602).
+                self.assertTrue(all(isinstance(request, (wire.BuildHistoryRequest, wire.MachinePinRequest))
+                                    for request in self.requests), self.requests)
                 print(f"verify {arguments[0]} startup to its first placement request: {elapsed:.3f} s")
         self.assertTrue(tools.cargo_events())
         self.assertTrue(all(event["args"][0] == "metadata" or "--version" in event["args"]

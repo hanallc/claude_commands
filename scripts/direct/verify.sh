@@ -5963,9 +5963,9 @@ run_lint_judgment() {
 judge_formatted_mac_fix() {
     # The fix pass judged the Mac copy before natedev formatted the returned files.
     # The failed Mac lint step of this run proves the macOS need to the queue.
+    # Each Mac step of a Linux-only package gets its natedev follow-up in run_step.
     local STEP_FORCE_MAC=1 LINT_MAC_FIX=0
-    lint_compile_judgment || return $?
-    STEP_FORCE_MAC=0 run_natedev_followup lint_compile_judgment
+    lint_compile_judgment
 }
 
 lint_compile_judgment() {

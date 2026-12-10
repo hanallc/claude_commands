@@ -3175,13 +3175,13 @@ def row_line_name(row: records.Waiter) -> str:
     return codec.wait_line_name(row.get("unit", ""), row.get("session_name", ""), row.get("folder", ""), what)
 
 
-@cache
 def _staff_member(reference: str) -> staff.StaffRow | None:
     """The staff row that a staff id, a current session id or one exact name gives (List 2602)."""
     row = staff.local_snapshot().resolve_member_reference(reference)
     return row if isinstance(row, staff.StaffRow) else None
 
 
+@cache
 def loaded_git_revision(source_root: Path) -> str:
     """Read the source revision once per process."""
     try:
