@@ -17,13 +17,13 @@ from dataclasses import dataclass
 from enum import Enum
 from importlib import import_module
 from pathlib import Path
-from typing import NamedTuple, NotRequired, TypedDict, cast, override
+from typing import NamedTuple, TypedDict, cast, override
 
 
 from scripts.lib.atomic_file import write_bytes_atomic
 
 from scripts.lib import conf as tunables
-from scripts.lib.showrunner_state import state_root
+from scripts.lib.showrunner_state import Showrunner as Showrunner, state_root
 from scripts.message import session_send
 
 NOTIFIER_STATE_DIR = Path(os.environ.get("NOTIFIER_STATE_DIR") or Path.home() / ".local/state/notifier")
@@ -36,32 +36,16 @@ PARENT_FILE = "parent"
 from scripts.lib.user_zone import user_zone_name  # noqa: E402
 from scripts.message.sessions import SessionRecord, messaging_socket_exists  # noqa: E402
 from scripts.lib.session_paths import sessions_directory as sessions_directory
-from scripts.production import staff  # noqa: E402
+from scripts.production import duty_alert, staff  # noqa: E402
 from scripts.agents import remote  # noqa: E402
 
 RULES = "Read the Nested showrunners rules in ~/.claude/commands/showrunner/produce.md."
 
 
-class Showrunner(TypedDict):
-    """A staff showrunner with its timer and current session data."""
-
-    # The current staff name. Empty while the session is not running.
-    session: str
-    # Where a message reaches it now. Empty while it is not running.
-    socket: str
-    address: NotRequired[str]
-    # The production name comes from the showrunner staff row.
-    name: str
-    # The user's zone setting. A production doc's own User zone line is no longer read.
-    zone: str
-    # The production doc. The staff rows whose parent is this showrunner are its units.
-    doc: str
-
-
 class ShowrunnerSettings(TypedDict):
     threshold_percent: float
     stall_minutes: float
-    faults_to: str
+    faults_to: staff.Duty
     always: list[str]
 
 
@@ -152,13 +136,8 @@ def showrunner_rows(record: staff.StaffSnapshot) -> list[staff.StaffRow]:
 
 
 def owner_for(reference: str, record: staff.StaffSnapshot | None = None) -> staff.StaffRow:
-    """Resolve a staff id or production label through the staff file."""
-    record = record if record is not None else staff.snapshot()
-    found = next((row for row in showrunner_rows(record)
-                  if row.id == reference or row.name == reference), None)
-    if found is None:
-        raise ValueError(f"{reference}: no showrunner staff row")
-    return found
+    """Find the showrunner row for a staff ID or production name."""
+    return staff.showrunner_owner(reference, record)
 
 
 def timer_name(reference: str, record: staff.StaffSnapshot | None = None) -> str:
@@ -193,7 +172,8 @@ def load_settings_from(source: Path | str) -> ShowrunnerSettings:
     return ShowrunnerSettings(
         threshold_percent=settings.number("threshold_percent"),
         stall_minutes=settings.number("stall_minutes"),
-        faults_to=settings.text("faults_to"), always=settings.values("always")["always"].split())
+        faults_to=duty_alert.parse("faults_to", settings.text("faults_to")),
+        always=settings.values("always")["always"].split())
 
 
 def socket_for(target: str, *, deadline: float = math.inf) -> str | None:
@@ -362,37 +342,6 @@ def registered_showrunners(
                 failures.append(failure)
             print(failure.diagnostic, file=sys.stderr)
     return ShowrunnerDiscovery(found, tuple(failures))
-
-
-def running_for_wrap(child: Showrunner, membership: staff.StaffSnapshot) -> bool:
-    """Check current native liveness for a registered child."""
-    if child["socket"]:
-        return True
-    address = child.get("address", "")
-    if not address.startswith("staff:"):
-        return False
-    owner = staff.resolve_owner(membership, staff.StaffId(address.removeprefix("staff:")))
-    if not isinstance(owner, staff.StaffOwner):
-        return False
-    if staff.worktree_host(owner.host) != staff.worktree_host(remote.local_machine()):
-        from scripts.message import roster
-
-        peer = roster.peer_roster(os.environ, roster.peer_authority(membership))
-        if any(staff.worktree_host(entry.machine) == staff.worktree_host(owner.host)
-               and (entry.thread == roster.CodexThread(owner.native_session) if owner.family == "codex"
-                    else entry.session == roster.ClaudeSession(owner.native_session)) for entry in peer.entries):
-            return True
-        if peer.problems:
-            raise OSError(peer.problems[0])
-        return False
-    if owner.family == "claude":
-        return False
-    from scripts.herdr import herdr
-
-    observed = herdr.read_conversation(owner.native_session, "codex")
-    if isinstance(observed, herdr.UnknownConversation):
-        raise OSError(observed.reason)
-    return isinstance(observed, herdr.LiveConversation)
 
 
 def production_of(session_id: str, state_dir: Path | None = None, *,

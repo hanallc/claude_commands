@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from scripts.direct import pass_record as pass_recorder
 from scripts.lib.conf_fixture import write_session_retries_fixture
-from scripts.lib.fixture_test_support import set_up_fixture
+from scripts.lib.fixture_test_support import FixtureConfiguration, set_up_fixture
 from scripts.lint.memory_test_support import copy_config_file_fixture, config_environment, write_config_fixture
 
 import sys
@@ -36,7 +36,7 @@ import tempfile
 import time
 import unittest
 import urllib.request
-from contextlib import AbstractContextManager, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import FrozenInstanceError, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from collections.abc import Callable, Generator, Iterator
@@ -59,7 +59,7 @@ from scripts.production.staff_test_support import (
     StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker, isolated_staff_file, private_publication_peer,
 )
 from scripts.agents import stop_resume
-from scripts.agents import remote, stop_results
+from scripts.agents import remote, restart, stop_results
 from scripts.agents.test_support import write_machine_config
 from scripts.accounts import pane_moves
 from scripts.message import codex_daemon, process_table, sessions
@@ -183,9 +183,17 @@ class PaneMoveFixture(Protocol):
     stop: Callable[[staff.StaffRow, herdr.Herdr], bool]
     panes: Callable[[], list[herdr.PaneIdentity]]
     prompt: Callable[..., None]
+    launch_directories: list[Path]
 
-    def add(self, row: staff.StaffRow, pane: str, *, family: Literal["claude", "codex"] = "claude",
-            live: bool = True) -> None: ...
+    def process_starts(self) -> AbstractContextManager[None]: ...
+
+    def run(self, *arguments: str, deadline: float = ...) -> str: ...
+
+    def end_agent(self, pane: str) -> None: ...
+
+    def add(self, row: staff.StaffRow, pane: str, *, live: bool = True,
+            family: Literal["claude", "codex"] = "claude", terminal: str = "",
+            label: str = "", workspace: str = "w1", tab: str = "w1:t1") -> None: ...
 
 
 def pane_move_fixture() -> PaneMoveFixture:
@@ -294,8 +302,7 @@ class AccountsConfigurationTests(unittest.TestCase):
             with patch.dict(os.environ, {"CONF_DIR": temporary}):
                 account_config = conf.read("accounts")
                 configured = account_config.values()
-                typed_parsers = {agent_accounts.CLAUDE_CREDIT_USE_KEY: agent_accounts.parse_claude_credit_accounts,
-                                 "codex_workers.move_to_claude": conf.on_off}
+                typed_parsers = {agent_accounts.CLAUDE_CREDIT_USE_KEY: agent_accounts.parse_claude_credit_accounts}
                 readers: dict[str, set[str]] = {key: {"value"} for key in typed_parsers}
                 sources = [*(root / "scripts/accounts").glob("*.py"), *(root / "scripts/whoami").glob("*.py")]
                 for source in sources:
@@ -357,7 +364,6 @@ class AccountsConfigurationTests(unittest.TestCase):
 class LaunchWarningTests(unittest.TestCase):
     warnings = (
         "herdr agents:w16:p6BC: pane is starting",
-        "herdr pid 165: pane is starting",
         "herdr agents:w16:p6BC tab w16:t4: pane evidence is unknown: two foreground processes; row placement retained",
         "anomaly: worker-1: pane evidence is incomplete; absence is unproved; correct the evidence and retry",
     )
@@ -418,7 +424,9 @@ class LaunchWarningTests(unittest.TestCase):
         self.assertEqual(cast(object, json.loads(self.record.read_text())), {"day": "2026-11-25", "warnings": {
             "ROW_PANE_STARTING": {"first_line": first, "first_seen": self.start.isoformat(),
                                   "last_seen": later.isoformat(), "read_count": 2, "reported": True},
-            "CODEX_PANE_STARTING": {"first_line": unrelated, "first_seen": self.start.isoformat(),
+            "ROW_PANE_EVIDENCE_UNKNOWN": {
+                                   "first_line": "herdr agents:w16:p6BC: pane evidence is unknown; row placement retained",
+                                   "first_seen": self.start.isoformat(),
                                     "last_seen": self.start.isoformat(), "read_count": 1, "reported": True},
         }})
         _ = self.read(midnight, second)
@@ -431,6 +439,17 @@ class LaunchWarningTests(unittest.TestCase):
         line = self.warnings[0] + "; pane retained"
         self.assertEqual(self.read(self.start, line), (*self.account_notes, f"accounts: read warning; {line}"))
         self.assertEqual(self.reports, [])
+
+    def test_retired_codex_warning_does_not_discard_the_other_saved_warnings(self) -> None:
+        stamp = self.start.isoformat()
+        entry = {"first_seen": stamp, "last_seen": stamp, "read_count": 1, "reported": False}
+        _ = self.record.write_text(json.dumps({"day": "2026-11-25", "warnings": {
+            "CODEX_PANE_STARTING": {**entry, "first_line": "herdr pid 165: pane is starting"},
+            "ROW_PANE_STARTING": {**entry, "first_line": self.warnings[0]},
+        }}))
+        self.assertEqual(self.read(self.start), self.account_notes)
+        self.assertEqual([report.kind for report in self.reports], [accounts.LaunchWarningKind.ROW_PANE_STARTING])
+        self.assertNotIn("CODEX_PANE_STARTING", self.record.read_text())
 
     def test_brain_gets_the_first_line_of_each_kind_per_pst_day(self) -> None:
         other = self.warnings[0].replace("p6BC", "p6BD")
@@ -455,7 +474,7 @@ class LaunchWarningTests(unittest.TestCase):
         self.assertEqual(errors.getvalue().splitlines(),
                          ["accounts: launch warnings: could not report to brain: fixture offline second line"])
         self.fail_report = False
-        _ = self.read(self.start + timedelta(seconds=1), line.replace("165", "166"))
+        _ = self.read(self.start + timedelta(seconds=1), line.replace("p6BC", "p6BD"))
         _ = self.read(self.start + timedelta(seconds=2), line)
         self.assertEqual(len(self.reports), 2)
         self.assertEqual(self.reports[0], self.reports[1])
@@ -516,7 +535,7 @@ class LaunchWarningTests(unittest.TestCase):
 
     def test_example_drops_the_free_reason_and_unvalidated_location(self) -> None:
         email = "fixture@example.invalid"
-        line = self.warnings[2].replace("two foreground processes", f"unknown login {email}")
+        line = self.warnings[1].replace("two foreground processes", f"unknown login {email}")
         _ = self.read(self.start, line)
         example = "herdr agents:w16:p6BC: pane evidence is unknown; row placement retained"
         self.assertIn(example, self.record.read_text())
@@ -568,7 +587,7 @@ class LaunchWarningTests(unittest.TestCase):
                 self.assertEqual(self.read(self.start, self.warnings[1]), self.account_notes)
                 saved, = set(self.record.parent.glob("launch_warnings.json.*.corrupt")) - previous
                 self.assertEqual(saved.read_text(), contents)
-                self.assertEqual([report.kind for report in self.reports], [accounts.LaunchWarningKind.CODEX_PANE_STARTING])
+                self.assertEqual([report.kind for report in self.reports], [accounts.LaunchWarningKind.ROW_PANE_EVIDENCE_UNKNOWN])
 
     def test_capture_before_midnight_keeps_its_day_after_the_lock_wait(self) -> None:
         captured = self.start + timedelta(minutes=3, seconds=59)
@@ -598,7 +617,7 @@ class LaunchWarningTests(unittest.TestCase):
         self.assertIn("first seen 2026-11-25 23:59:59 PST", self.reports[0].text)
 
     def test_unknown_pane_warning_with_no_tab_is_hidden(self) -> None:
-        line = self.warnings[2].replace("tab w16:t4:", "tab :")
+        line = self.warnings[1].replace("tab w16:t4:", "tab :")
         self.assertEqual(self.read(self.start, line), self.account_notes)
         self.assertEqual(self.reports[0].kind, accounts.LaunchWarningKind.ROW_PANE_EVIDENCE_UNKNOWN)
         self.assertIn("example: herdr agents:w16:p6BC: pane evidence is unknown; row placement retained;",
@@ -675,7 +694,7 @@ class LaunchWarningTests(unittest.TestCase):
         self.assertIn('"reported": true', self.record.read_text())
 
     def test_unknown_pane_warning_with_no_pane_id_is_hidden(self) -> None:
-        line = self.warnings[2].replace("agents:w16:p6BC tab", "agents: tab")
+        line = self.warnings[1].replace("agents:w16:p6BC tab", "agents: tab")
         self.assertEqual(self.read(self.start, line), self.account_notes)
         self.assertEqual(self.reports[0].kind, accounts.LaunchWarningKind.ROW_PANE_EVIDENCE_UNKNOWN)
         self.assertIn("example: pane evidence is unknown; row placement retained;", self.reports[0].text)
@@ -774,6 +793,20 @@ class McpConfigurationFixture(TypedDict):
 
 
 @final
+class ConsoleWorkersMoveTests(unittest.TestCase):
+    def test_refusal_appends_to_the_move_log(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        log = root / "move.log"
+        _ = log.write_text("Move requested\n", encoding="utf-8")
+        with patch.object(quota_alert, "move_workers_now", side_effect=accounts.AccountsError("Move refused")) as move:
+            code = quota_alert.main(["console-group-move", "--log", str(log), "--requester", "", "workers", "codex2"])
+
+        self.assertEqual(code, 1)
+        self.assertEqual(log.read_text(encoding="utf-8"), "Move requested\nMove refused\n")
+        move.assert_called_once_with("codex2", initiator="nate: console page")
+
+
+@final
 class AccountsTests(unittest.TestCase):
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
@@ -841,6 +874,44 @@ class AccountsTests(unittest.TestCase):
         return self.live.get(config_dir, agent_accounts.Report(
             "Claude", problem="Account unavailable (claude auth status failed)",
         ))
+
+    def test_reset_refresh_reads_only_the_destination_even_with_a_recent_prereset_reading(self) -> None:
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        reset = now - timedelta(seconds=30)
+        before = reset - timedelta(seconds=30)
+        next_reset = now + timedelta(days=7)
+        destinations = (("claude2", "target@example.invalid"), ("claude3", "other@example.invalid"))
+        for label, login in destinations:
+            self.login_directory(label, login)
+        usage_store.write({login: {"weekly": usage_store.StoredWindow(left=0, at=before.isoformat(), resets=reset.isoformat())}
+                           for _, login in destinations})
+        target = self.home / ".claude2"
+        self.live[target] = agent_accounts.Report("Claude", email="target@example.invalid",
+            quotas=[agent_accounts.Quota("Weekly", 10, next_reset)])
+        reading = accounts.read_status(source=accounts.RefreshResetUsage("claude2", reset, False),
+                                      include_upcoming_move_lines=False)
+        self.live_reads.assert_called_once_with(target)
+        self.codex_reads.assert_not_called()
+        row = next(row for row in reading.rows if row.label == "claude2")
+        self.assertEqual((row.weekly_left_percent, row.resets_at), (90, next_reset))
+
+    def test_reset_refresh_accepts_current_weekly_and_fable_readings_without_reset_times(self) -> None:
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        reset = now - timedelta(seconds=30)
+        login = "target@example.invalid"
+        self.login_directory("claude2", login)
+        weekly = usage_store.StoredWindow(left=80, at=now.isoformat(), resets="")
+        fable = usage_store.StoredWindow(left=90, at=now.isoformat(), resets="")
+        usage_store.write({login: {"weekly": weekly, "weekly_fable": fable}})
+        reading = accounts.read_status(source=accounts.RefreshResetUsage("claude2", reset, True),
+                                      include_upcoming_move_lines=False)
+        row = next(row for row in reading.rows if row.label == "claude2")
+        self.assertEqual(row.weekly_left_percent, 80)
+        self.assertEqual(row.fable_left_percent, 90)
+        self.assertIsInstance(row.resets_at, accounts.StatusUnavailable)
+        self.assertEqual(row.fable_observation_time, accounts.FableObservationTime(now, note_file.NoResetKnown()))
+        self.live_reads.assert_not_called()
+        self.codex_reads.assert_not_called()
 
     def test_mac_weekly_status_returns_saved_readings_for_exact_logins(self) -> None:
         login = "fixture@example.invalid"
@@ -9803,14 +9874,44 @@ NO_PICK_EXCLUSIONS: frozenset[str] = frozenset()
 NO_PICK_KEEP = accounts.NoKeep()
 
 
+def write_pane_move_staff_settings(config: Path, *, system_root: Path | None = None) -> dict[str, str]:
+    """Write private settings for the staff fixture before it starts."""
+    _ = (config / "staff.conf").write_text(
+        "# range: 0.01..60\noperation_lock_seconds=5\n"
+        + "# range: 0.01..60\nremote_seconds=5\n"
+        + f"producer_workspace=producers\nproducer_folder_root={config / 'docs'}\n", encoding="utf-8")
+    _ = (config / "build_folders.conf").write_text(
+        f"roots.build={config / 'build'}\nroots.session={config / 'sessions'}\n"
+        + f"roots.system={system_root or config}\nroots.workspace={config / 'worktrees'}\n"
+        + "# whole: 1..\nnames.suffix_length=8\n"
+        + "names.suffix_characters=abcdefghijklmnopqrstuvwxyz0123456789\n"
+        + "patterns.legacy-unique={purpose}{suffix}\n"
+        + "# range: 0..\nlocks.probe_wait_seconds=0.25\n"
+        + "# range: 0.001..\nlocks.probe_retry_seconds=0.005\n", encoding="utf-8")
+    return {"CONF_DIR": str(config), "MODELS_CONFIG_FILE": ""}
+
+
+PANE_WORKER_MOVE_CONFIG = FixtureConfiguration((
+    ("accounts.conf", b"# whole: 1..\nrole_map_timeout_seconds=20\n"
+                      + b"# whole: 1..\nremote_group_registration_expiry_seconds=600\n"
+                      + b"# range: 0..\nrole_map_busy_retry_seconds=0\n"
+                      + b"# whole: 1..\ntranscript_chunk_bytes=65536\n"
+                      + b"# whole: 1..\ngroup_stop_drain_seconds=60\n"
+                      + b"# whole: 1..\nusage_stale_minutes=10\n"
+                      + b"codex_credit_accounts=none\n"),
+    ("statusline.conf", b""),
+))
+
+
 @final
 class PaneWorkerMoveTests(unittest.TestCase):
     """Move native workers with isolated staff, accounts, processes, and panes."""
 
-    def __init__(self, methodName: str = "runTest") -> None:
+    def __init__(self, methodName: str = "runTest", *, configuration: FixtureConfiguration = PANE_WORKER_MOVE_CONFIG) -> None:
         from scripts.agents import restart
 
         super().__init__(methodName)
+        self.configuration = configuration
         self.fixture = StaffTestCase()
         self.root = Path()
         self.world = pane_move_fixture()
@@ -9835,8 +9936,9 @@ class PaneWorkerMoveTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
-        from scripts.production.staff_test_support import StaffTestCase
+        from scripts.production import staff_test_support
 
+        _ = self.enterContext(patch.object(staff_test_support, "config_environment", write_pane_move_staff_settings))
         self.fixture = set_up_fixture(self.addCleanup, StaffTestCase())
         self.root = self.fixture.root
         from scripts.agents import restart
@@ -9853,18 +9955,27 @@ class PaneWorkerMoveTests(unittest.TestCase):
                                       json.dumps({unit_runs.OWNER_FIELD: self.owner_id}))
         self.world.add(self.owner, "w1:p0")
         config = self.root / "conf"
-        config.mkdir()
+        self.configuration.copy_to(config)
+        system_root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="move-", dir="/tmp")))
+        _ = write_pane_move_staff_settings(config, system_root=system_root)
+        _ = (config / "detached_runs.conf").write_text("# whole: 1..\nprocess_check_seconds=5\n", encoding="utf-8")
+        _ = (config / "postmaster.conf").write_text(
+            "# range: 0..\nwait_seconds=3\n"
+            + "# range: 0..\nclaim_grace_seconds=15\n"
+            + "# range: 0..\nheartbeat_max_age_seconds=2\n"
+            + "# range: 0.001..\npoll_seconds=0.05\n", encoding="utf-8")
         write_session_retries_fixture(config)
-        _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/accounts.conf",
-                                     config / "accounts.conf")
-        for name in ("detached_runs.conf", "postmaster.conf", "staff.conf"):
-            _ = write_config_fixture(config / name)
         _ = (config / "direct.conf").write_text("# range: 0.1..0.9\nworker_split_ratio=0.667\n"
                                                + "# whole: 1..\nunit_compact_above_tokens=43000\n"
                                                + "# range: 1..1800\nworker_compact_seconds=300\n"
                                                + "# range: 0.01..600\nworker_publish_lock_seconds=15\n"
                                                + "# range: 1..600\npane_agent_start_seconds=90\n")
-        _ = (config / "shutdown.conf").write_text("# whole: 1..300\nstop_grace_seconds=2\n# whole: 1..300\nkill_grace_seconds=5\n# whole: 1..300\nmove_stop_margin_seconds=10\n")
+        _ = (config / "shutdown.conf").write_text(
+            "# whole: 1..300\nstop_grace_seconds=2\n"
+            + "# whole: 1..300\nkill_grace_seconds=5\n"
+            + "# whole: 1..300\nmove_stop_margin_seconds=10\n"
+            + "# range: 0..300\nstart_seconds=20\n"
+            + "# range: 0..300\nstay_seconds=10\n", encoding="utf-8")
         _ = write_registry(config / "models.conf")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "CONF_DIR": str(config), "MODELS_CONFIG_PUBLISH": "0",
@@ -10483,8 +10594,6 @@ class PaneWorkerMoveTests(unittest.TestCase):
 
         row = self.worker("w74", live=False)
         self.dispatch(row)
-        _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/shutdown.conf",
-                                     self.root / "conf/shutdown.conf")
         pane_record.write(self.world.session, pane_record.launch("w1:p1", str(row.current_session), str(self.root),
             {"CLAUDE_CONFIG_DIR": str(self.root / ".claude1")}, ["claude", "-n", row.name]))
         result_path = self.run_dir / f"detached_runs/{row.name}.json"
@@ -10705,6 +10814,40 @@ class PaneWorkerMoveTests(unittest.TestCase):
         self.assertEqual((self.run_dir / "progress_history_state.json").read_bytes(), before)
 
 
+class PaneWorkerMoveLaunchTests(unittest.TestCase):
+    def test_group_account_move_keeps_saved_document_job_settings(self) -> None:
+        for role in ("designer", "reviewer"):
+            with self.subTest(role=role), ExitStack() as scope:
+                fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests())
+                name = f"i1716-00e4a339-6-{role}-move"
+                identity = staff.native_id(fixture_runtime_id(name))
+                claim = staff.DesignWorkerClaim(identity, role)
+                row = staff.ensure_worker(identity, name, fixture.owner.id, design_claim=claim)
+                fixture.world.add(row, "w1:p1", family="claude", live=True)
+                dispatch_role = "astra-designer" if role == "designer" else "astra-reviewer"
+                fixture.dispatch(row, role=dispatch_role)
+                _ = write_registry(fixture.root / "conf/models.conf", {
+                    "roles": {"worker.implement.model": "codex:gpt-test:high", f"{role}.model": "codex:gpt-test:high"},
+                    "design_roles.claude": {role: "opus:high"},
+                }, update=True)
+                source = {"CLAUDE_CONFIG_DIR": str(fixture.root / ".claude1")}
+                saved = ["--model", "sonnet", "--effort", "medium"]
+                # The i1716- name takes the test-role continuation check; this test covers launch settings only.
+                with (patch.object(restart, "session_launch", return_value=("claude", source, saved)),
+                      patch.object(pane_moves, "_continue_pass", return_value=True)):
+                    result = fixture.move("claude2")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                (family, arguments, environment), = fixture.world.requests
+                self.assertEqual(family, "claude")
+                self.assertEqual(arguments[arguments.index("--resume") + 1], row.current_session)
+                self.assertEqual(arguments[arguments.index("--model") + 1], "sonnet")
+                self.assertEqual(arguments[arguments.index("--effort") + 1], "medium")
+                self.assertEqual(environment["CLAUDE_CONFIG_DIR"], str(fixture.root / ".claude2"))
+                moved = staff.by_id(row.id)
+                assert moved is not None
+                self.assertEqual(moved.role, staff.KnownWorkerRole(dispatch_role))
+                self.assertEqual((moved.current_session, moved.design_claim), (row.current_session, claim))
+
 
 class PickerTests(unittest.TestCase):
     home: Path = Path()
@@ -10895,8 +11038,9 @@ class PickerTests(unittest.TestCase):
             "why": "manual", "scope": "group", "window": "unknown", "cause": "by hand"}
         moves.append_move(request)
         stamp = self.now.isoformat()
-        moves.append_routing(moves.RoutedToClaude(kind="routed to claude", at=stamp, tool="codex",
-            fallback_at=stamp, owner="codex1", cause="credits off", why="credits off", moved=["direct", "fix"]))
+        with moves.store_file().open("a", encoding="utf-8") as output:
+            _ = output.write(json.dumps(dict(kind="routed to claude", at=stamp, tool="codex",
+                fallback_at=stamp, owner="codex1", cause="credits off", why="credits off", moved=["direct", "fix"])) + "\n")
         with patch.object(accounts, "datetime", PickerTime):
             text = accounts.status_report(detail=True)
         self.assertIn("by hand", text)
@@ -10907,13 +11051,17 @@ class PickerTests(unittest.TestCase):
         self.assertIn("direct", routing)
         self.assertIn("— open", routing)
         self.assertNotIn("routed to claude", text.split("Codex work routing:", 1)[0])
-        moves.append_routing(moves.RoutedBack(kind="routed back", at=stamp, tool="codex",
-            fallback_at=stamp, owner="codex1", restored=["direct"], kept=["fix"]))
         failed_at = (self.now + timedelta(minutes=1)).isoformat()
-        moves.append_routing(moves.RoutedToClaude(kind="routed to claude", at=failed_at, tool="codex",
-            fallback_at=failed_at, owner="unknown", cause="refusal", why="Codex refused work for quota", moved=["direct"]))
-        moves.append_routing(moves.RoutingNotRestored(kind="routing not restored", at=failed_at, tool="codex",
-            fallback_at=failed_at, owner="unknown", outcome="failed", restored=[], kept=[], failed=["worker (unreadable)"]))
+        with moves.store_file().open("a", encoding="utf-8") as output:
+            for row in (
+                dict(kind="routed back", at=stamp, tool="codex", fallback_at=stamp, owner="codex1",
+                     restored=["direct"], kept=["fix"]),
+                dict(kind="routed to claude", at=failed_at, tool="codex", fallback_at=failed_at, owner="unknown",
+                     cause="refusal", why="Codex refused work for quota", moved=["direct"]),
+                dict(kind="routing not restored", at=failed_at, tool="codex", fallback_at=failed_at, owner="unknown",
+                     outcome="failed", restored=[], kept=[], failed=["worker (unreadable)"]),
+            ):
+                _ = output.write(json.dumps(row) + "\n")
         with patch.object(accounts, "datetime", PickerTime):
             routing = accounts.status_report(detail=True).split("Codex work routing:", 1)[1]
         self.assertEqual(routing.count("routed to claude"), 2)
@@ -10927,8 +11075,10 @@ class PickerTests(unittest.TestCase):
     def test_status_detail_shows_scheduled_claude_routing_as_auto(self) -> None:
         self.codex("default", "worker@example.invalid")
         stamp = self.now.isoformat()
-        moves.append_routing(moves.RoutedToClaude(kind="routed to claude", at=stamp, tool="codex",
-            fallback_at=stamp, owner="codex1", cause="auto", why="auto: workers-once", moved=["direct"]))
+        path = moves.store_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text(json.dumps(dict(kind="routed to claude", at=stamp, tool="codex",
+            fallback_at=stamp, owner="codex1", cause="auto", why="auto: workers-once", moved=["direct"])) + "\n")
         with patch.object(accounts, "datetime", PickerTime):
             text = accounts.status_report(detail=True)
         routing = text.split("Codex work routing:", 1)[1]
