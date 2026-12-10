@@ -1330,6 +1330,9 @@ A filing failure holds the undecided checkpoints before publication.
 The group records a return separately from a delivery.
 
 Resend the same batch to resume its saved group.
+After each group gate or publication attempt, the runner loads the installed code and resumes the saved group.
+The runner reuses the saved gate result unless the base or gate policy changed.
+It retains the merge lock across this reload.
 A resumed publication checks origin before it retries a push.
 An accepted push resumes at promotion or completion.
 A search limit resumes from the saved position when main and the base are the same.

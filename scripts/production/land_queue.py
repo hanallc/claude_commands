@@ -8,6 +8,7 @@ import json
 import re
 import secrets
 import shlex
+import signal
 import sys
 from collections.abc import Callable, Collection, Generator, Iterable, Mapping
 from contextlib import contextmanager
@@ -1222,32 +1223,36 @@ def take_next(*, retry_filing: RetryFiling | None = None) -> str:
     return claim.group_id if claim is not None else ""
 
 
-def _run_claim(group_id: str) -> int:
+def run_claim(group_id: str, *, inherited_merge_fd: int | None = None, daily_limit_words: str = "") -> int:
+    """Run the saved group, including after the runner reloads its code."""
     from scripts.production import checkpoint_gate, merge_checkpoint, merge_group_record
 
     group = None
     requests: tuple[merge_checkpoint.MergeRequest, ...] = ()
     refused = False
     try:
-        with _reconciled():
-            group = merge_group_record.load(group_id)
-            claim = _saved_claim(group)
-        requests = merge_checkpoint.batch_requests(claim.batch, claim.destination, "")
-        requests = tuple(request if request.commit == member.row.commit else request._replace(commit=member.row.commit)
-                         for request, member in zip(requests, group.members, strict=True))
-        production = requests[0].production
-        if (production.name, production.merge_branch) != (group.pinned.production, group.pinned.merge_branch):
-            raise Refusal(f"The destination branch of {group_id} changed.")
-        with (merge_checkpoint.checkpoint_stop_signal(), merge_lock(production.checkout, production.name),
-              land_runs.landing([request.commit for request in requests],
-                                [f"{request.unit.name} {request.phase}" for request in requests], group_id=group_id)):
-            group = merge_group_record.load(group_id)
-            if group.hold is not None and group.hold.reason is merge_group_record.HoldReason.SEARCH_LIMIT:
-                if not _resume_requested(group):
+        with merge_checkpoint.checkpoint_stop_signal():
+            if inherited_merge_fd is not None:
+                _ = signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+            with _reconciled():
+                group = merge_group_record.load(group_id)
+                claim = _saved_claim(group)
+            requests = merge_checkpoint.batch_requests(claim.batch, claim.destination, daily_limit_words)
+            requests = tuple(request if request.commit == member.row.commit else request._replace(commit=member.row.commit)
+                             for request, member in zip(requests, group.members, strict=True))
+            production = requests[0].production
+            if (production.name, production.merge_branch) != (group.pinned.production, group.pinned.merge_branch):
+                raise Refusal(f"The destination branch of {group_id} changed.")
+            with (merge_lock(production.checkout, production.name, inherited_fd=inherited_merge_fd),
+                  land_runs.landing([request.commit for request in requests],
+                                    [f"{request.unit.name} {request.phase}" for request in requests], group_id=group_id)):
+                group = merge_group_record.load(group_id)
+                if (group.hold is not None and group.hold.reason is merge_group_record.HoldReason.SEARCH_LIMIT
+                        and not _resume_requested(group)):
                     raise Refusal(f"Request resume-group {group_id} before you run the group again.")
-            if group.step is merge_group_record.Step.DONE:
-                return int(bool(group.counts.sent_back or group.counts.pending))
-            return merge_checkpoint.run_batch(requests, group_id=group_id)
+                if group.step is merge_group_record.Step.DONE:
+                    return int(bool(group.counts.sent_back or group.counts.pending))
+                return merge_checkpoint.run_batch(requests, group_id=group_id)
     except merge_checkpoint.BatchStopped:
         return merge_checkpoint.finish_stopped_batch(requests, group_id=group_id)
     except (Refusal, CheckpointRefusal, ValueError, staff.StaffRefused, staff.StaffUnreadable) as error:
@@ -1398,7 +1403,7 @@ def main(argv: list[str] | None = None) -> int:
             case "resume-group":
                 resume_group(args.group_id)
             case "run-group":
-                return _run_claim(args.group_id)
+                return run_claim(args.group_id)
             case _:
                 print(listing())
     except (Refusal, CheckpointRefusal, OSError, ValueError, KeyError, TypeError) as error:
