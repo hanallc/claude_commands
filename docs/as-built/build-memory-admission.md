@@ -814,6 +814,8 @@ A waiting row with several candidates shows each candidate's reason in its note 
 The feed reads the published placement evidence and uses the local memory decision only for a candidate with the `local` provider.
 When natedev must wait for an AWS answer, the row shows that wait as the reason for natedev.
 For example, the row shows `natedev: memory pressure · mac: busy` when both conditions apply.
+A wait for free memory on natedev is the row reason, for example `natedev: needs 15.2 GiB of memory; 9.5 GiB is free`. The candidate note then leaves out natedev, so the row says memory one time (List 2603).
+A follower behind that step reads `which waits for memory on natedev`.
 When a current Mac assignment blocks a candidate with an overlapping scope, the candidate names the run that holds the assignment.
 The reason marks cleanup when the submitting owner has ended or the final report shows pending cleanup.
 The queue sends the same reason to `PlacementWait` and the waiting row, including rows with only a Mac candidate.
@@ -3395,7 +3397,7 @@ Otherwise, the next admission pass publishes the order and place numbers.
 The move makes an admission pass due at once.
 The next pass updates the wait reasons.
 A follower shows the Cargo folder wait when its blocker receives a grant and both steps share the folder.
-If the reply omits the reason for a blocker in place one, the caller uses “free memory”.
+If the reply omits the reason for a blocker in place one, the caller uses “memory on natedev”.
 No adaptive controller, fixed admission limit, order window, CI growth promise, or test-phase estimate worker remains.
 
 ### Progress memory profiles

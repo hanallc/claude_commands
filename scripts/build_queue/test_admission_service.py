@@ -9921,7 +9921,7 @@ class RoomAndSlotTests(unittest.TestCase):
         for hold, client_reason in (
             ("pressure", "memory pressure"),
             ("spacing", "another step just started; the queue waits a few seconds between starts"),
-            ("memory", "free memory"),
+            ("memory", "memory on natedev"),
             ("expired", "estimate expired"),
             ("unreadable", "memory reading unavailable"),
         ):
