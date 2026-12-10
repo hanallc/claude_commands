@@ -74,21 +74,27 @@ else:
             _ = target.write_text(script, encoding="utf-8")
             target.chmod(0o755)
 
-    def callbacks(self) -> list[TimerCallback]:
+    def callbacks(self, *, include_scan: bool = False) -> list[TimerCallback]:
         log = (self.root / "producer-timers").read_text(encoding="utf-8")
         callbacks: list[TimerCallback] = []
         for line in log.splitlines():
             args = cast(list[str], json.loads(line))
-            if args[0] == "systemd-run" and "release-producer-batch" in args:
+            actions = {"release-producer-batch", "_recover-director-groups"}
+            if include_scan:
+                actions.add("_scan-director-groups")
+            action = next((arg for arg in args if arg in actions), "")
+            if args[0] == "systemd-run" and action:
                 unit = next(arg.removeprefix("--unit=") for arg in args if arg.startswith("--unit="))
-                callbacks.append(TimerCallback(args, unit, args[args.index("release-producer-batch"):]))
+                callbacks.append(TimerCallback(args, unit, args[args.index(action):]))
         return callbacks
 
     def stop(self, callback: TimerCallback) -> None:
         (self.root / f"{callback.unit}.timer").unlink(missing_ok=True)
 
-    def active_callbacks(self) -> list[TimerCallback]:
-        return [callback for callback in self.callbacks() if (self.root / f"{callback.unit}.timer").is_file()]
+    def active_callbacks(self, *, include_scan: bool = False) -> list[TimerCallback]:
+        active = {callback.unit: callback for callback in self.callbacks(include_scan=include_scan)
+                  if (self.root / f"{callback.unit}.timer").is_file()}
+        return list(active.values())
 
 
 def write_legacy_hold(path: Path, at: float, *, report_for: str = "") -> tuple[str, str]:
@@ -165,6 +171,69 @@ class ProducerBatchTests(unittest.TestCase):
         batch = self.reserve(FIRST_AT + 80)
         assert isinstance(batch, review_hold.ProducerBatch)
         self.assertEqual(batch.messages, (message,))
+
+    def director_config(self, limit: int) -> None:
+        _ = write_config_fixture(self.root / "config" / "send.conf",
+                                 f"producer_batch_minutes=1\nsession_batch_minutes=1\ndirector_batch_bytes={limit}")
+
+    def test_a_director_group_takes_an_exact_fit_and_refuses_one_byte_more(self) -> None:
+        key = review_hold.BatchRecipientKey.director("director-session")
+        first = review_hold.ReviewMessage("unit · build", FIRST_AT, "First report.", "session:a")
+        second = review_hold.ReviewMessage("ünit · résumé 完了", FIRST_AT + 1, "Grüße — 完了", "session:b")
+        size = review_hold.director_batch_notice_bytes((first, second))
+        self.director_config(size)
+        _ = review_hold.keep_producer_message(key, first, urgent=False, wait=review_hold.BatchWait.DIRECTOR)
+        self.director_config(size - 1)
+        with self.assertRaises(review_hold.DirectorGroupFull):
+            _ = review_hold.keep_producer_message(key, second, urgent=False, wait=review_hold.BatchWait.DIRECTOR)
+        self.assertFalse(review_hold.director_batch_fits(key, second))
+        self.director_config(size)
+        self.assertTrue(review_hold.director_batch_fits(key, second))
+        _ = review_hold.keep_producer_message(key, second, urgent=False, wait=review_hold.BatchWait.DIRECTOR)
+        with review_hold.pause_lock(staff.StaffId(key.value)):
+            batch = review_hold.reserve_producer_batch(key, FIRST_AT + 2, force=True)
+        assert isinstance(batch, review_hold.ReservedMessageBatch)
+        self.assertEqual(batch.messages, (first, second))
+
+    def test_an_old_oversized_reservation_releases_every_entry(self) -> None:
+        key = review_hold.BatchRecipientKey.director("director-session")
+        messages = tuple(review_hold.ReviewMessage(f"unit {index} · ü", FIRST_AT + index, f"Report {index}.")
+                         for index in range(3))
+        self.director_config(1048576)
+        for message in messages:
+            _ = review_hold.keep_producer_message(key, message, urgent=False, wait=review_hold.BatchWait.DIRECTOR)
+        with review_hold.pause_lock(staff.StaffId(key.value)):
+            batch = review_hold.reserve_producer_batch(key, FIRST_AT + 3, force=True)
+        self.director_config(64)
+        with review_hold.pause_lock(staff.StaffId(key.value)):
+            again = review_hold.reserve_producer_batch(key, FIRST_AT + 4, force=True)
+        self.assertEqual(again, batch)
+        assert isinstance(again, review_hold.ReservedMessageBatch)
+        text = review_hold.director_batch_text(again.messages)
+        for message in messages:
+            self.assertEqual(text.count(message.sender), 1)
+            self.assertEqual(text.count(message.text), 1)
+
+    def test_a_changed_reservation_gets_a_section_of_its_saved_entries_and_keeps_urgent_text(self) -> None:
+        first = review_hold.ReviewMessage("Lee · test", FIRST_AT, "First report.", "session:lee")
+        second = review_hold.ReviewMessage("Pat · build", FIRST_AT + 1, review_hold.URGENT_PREFIX + "Fix now.", "codex:pat")
+        third = review_hold.ReviewMessage("Kim · ops", FIRST_AT + 2, "Third report.", "session:kim")
+        before = review_hold.ReservedMessageBatch("a" * 32, (first, second))
+        first_notice = review_hold.file_release(BATCH_KEY, before, FIRST_AT + 60)
+        self.assertIn("2 held messages", first_notice)
+        after = review_hold.ReservedMessageBatch("b" * 32, (first, second, third), urgent_id=second.message_id)
+        notice = review_hold.file_release(BATCH_KEY, after, FIRST_AT + 120)
+        saved = review_hold.held_file(BATCH_KEY).read_text(encoding="utf-8")
+        header = notice.rsplit('under "', 1)[1].removesuffix('".')
+        section = saved.partition(header)[2]
+        self.assertEqual(section.count("First report."), 1)
+        self.assertEqual(section.count("Third report."), 1)
+        self.assertNotIn("Fix now.", section)
+        self.assertEqual(saved.count("Released at"), 2)
+        self.assertIn(review_hold.URGENT_PREFIX + "Fix now.", notice)
+        self.assertIn("2 held messages in", notice)
+        self.assertEqual(review_hold.file_release(BATCH_KEY, after, FIRST_AT + 180), notice)
+        self.assertEqual(review_hold.held_file(BATCH_KEY).read_text(encoding="utf-8"), saved)
 
     def test_release_retry_keeps_one_section_and_preserves_sender_details(self) -> None:
         first = review_hold.ReviewMessage("Lee · test", FIRST_AT, "First report.\nMore detail.", "session:lee")
@@ -282,6 +351,16 @@ class ProducerBatchTests(unittest.TestCase):
                 else:
                     launch.assert_not_called()
 
+
+
+class DirectorBatchNoticeSizeTests(unittest.TestCase):
+    def test_the_size_counts_the_delivery_lines_and_multibyte_text(self) -> None:
+        message = review_hold.ReviewMessage("ünit · résumé", FIRST_AT, "Grüße — 完了", "native")
+        text = review_hold.director_batch_text((message,))
+        size = review_hold.director_batch_notice_bytes((message,))
+
+        self.assertGreater(size, len(text.encode("utf-8")) + len(review_hold.DIRECTOR_BATCH_ENVELOPE))
+        self.assertGreater(len(text.encode("utf-8")), len(text))
 
 if __name__ == "__main__":
     _ = unittest.main()

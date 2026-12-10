@@ -7,6 +7,7 @@ except FileNotFoundError:
     pass
 
 import json
+import os
 import sys
 from typing import cast
 
@@ -21,16 +22,33 @@ def main() -> None:
     if not isinstance(session, str) or not session:
         return
     try:
+        review_hold.arm_director_group_scan()
+    except OSError as error:
+        print(f"director group: {error}", file=sys.stderr)
+    try:
         record = staff.local_snapshot()
     except staff.StaffAbsent:
         record = staff.StaffSnapshot(())
     review_hold_delivery.release_saved_review(record, session)
     row = record.by_current_session(session)
-    if row is not None and row.kind in ("unit", "showrunner") and any(
-            owner == row.id and conversation != session
-            for conversation, owner in review_hold.saved_director_batch_owners().items()):
-        review_hold.start_director_batch_release(session)
+    if payload.get("source") != "compact" and row is not None and row.kind in ("unit", "showrunner"):
+        scan = review_hold.scan_director_batches()
+        try:
+            if scan.unreadable or scan.directory_error is not None or scan.conversations_for(row.id, session):
+                review_hold.start_director_batch_release(row.id)
+        except OSError as error:
+            print(f"director group: {error}", file=sys.stderr)
     key = review_hold_delivery.key_in(record, session)
+    if (isinstance(key, review_hold_delivery.NoProducerBatchKey)
+            and payload.get("source") == "clear" and payload.get("native_family") != "codex"):
+        from scripts.hooks import staff_session_identity
+
+        try:
+            handoff = staff_session_identity.prove(payload, os.environ)
+            if handoff.old_id != handoff.new_id:
+                key = review_hold_delivery.key_in(record, str(handoff.old_id))
+        except (OSError, ValueError, staff.StaffRefused, staff.StaffNotFound):
+            pass
     if isinstance(key, review_hold.BatchRecipientKey):
         review_hold.deliver_at_session_start(key)
 
