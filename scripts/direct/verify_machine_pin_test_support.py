@@ -1,18 +1,21 @@
 """Tests give verify.sh a producer's machine permission in place of the removed flags (List 2602).
 
 verify.sh refuses --mac, --local and --target. A test that needs a pinned run writes the old flag in its
-words; this module moves it into VERIFY_MACHINE_PIN, the answer that verify.sh reads from the queue.
-An empty VERIFY_MACHINE_PIN keeps a test from asking the live queue.
+words; this module moves it into FIXTURE_MACHINE_PIN in the test's environment. verify.sh asks the queue;
+the fixture queue answers with this value (admission_test_support). verify.sh itself reads no pin variable.
+A shell test that copies the parser functions adds FIXTURE_PIN_READER in place of the queue question.
 """
 from __future__ import annotations
 
 from collections.abc import Sequence
 
-PIN_ENVIRONMENT = "VERIFY_MACHINE_PIN"
+PIN_ENVIRONMENT = "FIXTURE_MACHINE_PIN"
 FIXTURE_PRODUCER = "fixture producer"
 _MACHINES = {"--mac": "mac", "--local": "natedev"}
 # The verify.sh functions that a shell test copies to read routing words and the run's pin.
-PARSER_FUNCTIONS = ("verify_option_takes_value", "read_machine_pin", "apply_machine_pin", "parse_routing_arguments")
+PARSER_FUNCTIONS = ("verify_option_takes_value", "apply_machine_pin", "parse_routing_arguments")
+# A shell test's answer in place of the queue question: the pin that the test set.
+FIXTURE_PIN_READER = f'\nread_machine_pin() {{ MACHINE_PIN=${{{PIN_ENVIRONMENT}-}}; }}\n'
 # The refusal of --env or --fetch in a run that no producer pinned to the Mac.
 ENV_NEEDS_MAC_PIN = "--env and --fetch need a run that a producer pinned to the Mac (admission_client.py allow-machine)."
 

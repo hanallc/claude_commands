@@ -255,17 +255,20 @@ command_help() {
 }
 
 # List 2602: a producer's permission pins this run; the queue answers once for each verify call.
-# Output: machine, producer and reason, separated by tabs, or nothing.
+# MACHINE_PIN: machine, producer and reason, separated by tabs, or nothing. Only the queue sets it.
+MACHINE_PIN="" MACHINE_PIN_READ=0
 read_machine_pin() {
-    "$VERIFY_START_DIR/../lib/py" "$VERIFY_START_DIR/../build_queue/admission_client.py" machine-pin 2>/dev/null || true
+    if (( MACHINE_PIN_READ )); then return 0; fi
+    MACHINE_PIN=$("$VERIFY_START_DIR/../lib/py" "$VERIFY_START_DIR/../build_queue/admission_client.py" machine-pin 2>/dev/null || true)
+    MACHINE_PIN_READ=1
 }
 
 # Set the run's machine from the producer's permission.
 apply_machine_pin() {
-    if [[ -z ${VERIFY_MACHINE_PIN+set} ]]; then VERIFY_MACHINE_PIN=$(read_machine_pin); fi
-    [[ -n "$VERIFY_MACHINE_PIN" ]] || return 0
+    read_machine_pin
+    [[ -n "$MACHINE_PIN" ]] || return 0
     local machine producer words
-    IFS=$'\t' read -r machine producer words <<< "$VERIFY_MACHINE_PIN"
+    IFS=$'\t' read -r machine producer words <<< "$MACHINE_PIN"
     case "$machine" in
         mac) MAC_ONLY=1 MAC_REASON="producer $producer: $words" ;;
         natedev) LOCAL_ONLY=1 LOCAL_REASON="producer $producer: $words" ;;
@@ -521,8 +524,8 @@ read_gpu_test_options() {
     done
     # List 2602: the producer's pin names the machine; parse_routing_arguments reuses this answer.
     if [[ -n "$GPU_TEST_MODE" ]]; then
-        if [[ -z ${VERIFY_MACHINE_PIN+set} ]]; then VERIFY_MACHINE_PIN=$(read_machine_pin); fi
-        GPU_TEST_PIN=${VERIFY_MACHINE_PIN%%$'\t'*}
+        read_machine_pin
+        GPU_TEST_PIN=${MACHINE_PIN%%$'\t'*}
     fi
     if [[ "$verb" == final && "$saved" == 0 && -z "$GPU_TEST_PIN" ]]; then GPU_TEST_PIN=natedev; fi
 }

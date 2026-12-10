@@ -78,7 +78,7 @@ A permitted request that asks for nothing keeps only the candidates on the permi
 An unused permission ends at its `--until` time.
 The service log names the producer each time a run takes a permission.
 A direct Codex call gets no permission. A detached Codex run uses the staff row in its run record.
-`verify.sh` asks the queue for the caller's waiting permission. Tests set `VERIFY_MACHINE_PIN` in its place.
+`verify.sh` asks the queue for the caller's waiting permission. No variable sets the pin. A fixture queue answers a test with the test's `FIXTURE_MACHINE_PIN`.
 A Mac pin makes a Mac-only run. A natedev pin makes a local run with the reason `producer <name>: <reason>`.
 A pin to another machine pins the movable steps to that machine.
 `verify.sh` refuses `--mac`, `--local` and `--target` with one line: "You may not ask for a machine; only a producer can authorize a named machine."

@@ -23,7 +23,8 @@ from scripts.direct import verify_mac_offload_test_support
 from scripts.direct.verify_mac_offload_test_support import (
     CARGO_STUB, VERIFY, VerifyMacOffloadFixture, install_fixed_cargo,
 )
-from scripts.direct.verify_machine_pin_test_support import ENV_NEEDS_MAC_PIN, FIXTURE_PRODUCER, PARSER_FUNCTIONS, machine_pin
+from scripts.direct.verify_machine_pin_test_support import (ENV_NEEDS_MAC_PIN, FIXTURE_PIN_READER, FIXTURE_PRODUCER,
+                                                            PARSER_FUNCTIONS, PIN_ENVIRONMENT, machine_pin)
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.process_supervisor import ManagedProcess
 from scripts.lib.shell_test_support import shell_functions
@@ -96,12 +97,12 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
         assert git is not None
         output = self.root / "parser-results"
         output.mkdir(exist_ok=True)
-        commands = ["set -u", shell_functions(VERIFY, *PARSER_FUNCTIONS)]
+        commands = ["set -u", shell_functions(VERIFY, *PARSER_FUNCTIONS) + FIXTURE_PIN_READER]
         for index, case in enumerate(cases):
             arguments, pin = machine_pin(case)
             commands.append(
                 f"( CMD={shlex.quote(arguments[0])}; VERIFY_CALL_ENVIRONMENT=(); "
-                + f"VERIFY_MACHINE_PIN={shlex.quote(pin['VERIFY_MACHINE_PIN'])}; "
+                + f"{PIN_ENVIRONMENT}={shlex.quote(pin[PIN_ENVIRONMENT])}; "
                 + f"parse_routing_arguments {shlex.join(arguments[1:])} ) "
                 + f">{shlex.quote(str(output / f'{index}.out'))} "
                 + f"2>{shlex.quote(str(output / f'{index}.err'))}; "

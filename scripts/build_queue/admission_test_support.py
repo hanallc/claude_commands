@@ -21,6 +21,7 @@ import select
 from selectors import EVENT_READ, EVENT_WRITE
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -154,6 +155,22 @@ class ObservedAdmissionServer(service.AdmissionServer):
     def close(self) -> None:
         with self.wake_lock:
             super().close()
+
+    @override
+    def _machine_pin(self, connection: service.Connection | service.NoConnection) -> wire.MachinePin:
+        """A test's verify call gets the pin of its FIXTURE_MACHINE_PIN; verify.sh reads no pin variable (List 2602)."""
+        from scripts.direct.verify_machine_pin_test_support import PIN_ENVIRONMENT
+
+        if isinstance(connection, service.Connection):
+            pid = struct.unpack("3i", connection.socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+            prefix = f"{PIN_ENVIRONMENT}=".encode()
+            with suppress(OSError):
+                for entry in (Path("/proc") / str(pid) / "environ").read_bytes().split(b"\0"):
+                    if entry.startswith(prefix):
+                        machine, _, rest = entry[len(prefix):].decode().partition("\t")
+                        producer, _, words = rest.partition("\t")
+                        return wire.MachinePin(machine, producer, words)
+        return super()._machine_pin(connection)
 
     def wake_loop(self) -> None:
         with self.wake_lock:

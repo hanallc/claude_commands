@@ -27,14 +27,14 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE
-from scripts.direct.verify_machine_pin_test_support import PARSER_FUNCTIONS, machine_pin
+from scripts.direct.verify_machine_pin_test_support import FIXTURE_PIN_READER, PARSER_FUNCTIONS, machine_pin
 
 from scripts.direct.step_selection import Pinned, ROUTED
 
 
 class RoutingRuleTests(unittest.TestCase):
     def test_each_machine_flag_is_refused_with_one_line(self) -> None:
-        parser = shell_functions(Path(__file__).with_name("verify.sh"), *PARSER_FUNCTIONS)
+        parser = shell_functions(Path(__file__).with_name("verify.sh"), *PARSER_FUNCTIONS) + FIXTURE_PIN_READER
         with tempfile.TemporaryDirectory() as directory:
             for flag in ("--target", "--mac", "--local"):
                 with self.subTest(flag=flag):
@@ -46,7 +46,7 @@ class RoutingRuleTests(unittest.TestCase):
                     self.assertEqual(result.stderr, f"verify.sh: {flag} refused: {NAMED_MACHINES_RULE}\n")
 
     def test_outside_daily_limit_needs_a_value_and_the_hana_gpu_target(self) -> None:
-        parser = shell_functions(Path(__file__).with_name("verify.sh"), *PARSER_FUNCTIONS)
+        parser = shell_functions(Path(__file__).with_name("verify.sh"), *PARSER_FUNCTIONS) + FIXTURE_PIN_READER
         script = parser + '\nCMD=test\nparse_routing_arguments "$@"\nprintf "%s|" "${GPU_RUN_FLAGS[@]}" "${ARGS[@]}"'
         cases = (
             (("--outside-daily-limit",), 2, "--outside-daily-limit needs a value."),
@@ -101,11 +101,11 @@ printf '%s\n' "${ARGS[@]}"
                     self.assertIsInstance(writing, build_targets.NatedevOnly)
 
         # List 2602: a producer's pin replaces the removed flags; each pin sets the same route for each command.
-        parser = shell_functions(Path(__file__).with_name("verify.sh"), *PARSER_FUNCTIONS) + r'''
+        parser = shell_functions(Path(__file__).with_name("verify.sh"), *PARSER_FUNCTIONS) + FIXTURE_PIN_READER + r'''
 VERIFY_CALL_ENVIRONMENT=()
 for CMD in check test doc lint example build final; do
     for machine in linux mac natedev; do
-        VERIFY_MACHINE_PIN="$machine"$'\t''bob'$'\t''proof'
+        FIXTURE_MACHINE_PIN="$machine"$'\t''bob'$'\t''proof'
         parse_routing_arguments sample
         printf '%s %s %s %s %s\n' "$CMD" "$machine" "$PINNED_TARGET" "$MAC_ONLY" "$LOCAL_ONLY"
     done

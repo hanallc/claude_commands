@@ -36,8 +36,6 @@ def verify_test_environment() -> dict[str, str]:
     environment.update(testing_folders.run_environment())
     environment["LANG"] = environment["LC_ALL"] = "C"
     environment["CLAUDE_SESSION_NAME"] = FIXTURE_OWNER
-    # List 2602: no producer pins a fixture run, so verify.sh never asks the live queue. A test that pins sets its own.
-    environment["VERIFY_MACHINE_PIN"] = ""
     return environment
 
 

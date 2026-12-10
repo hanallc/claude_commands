@@ -13,7 +13,7 @@ from scripts.lib.helper_tree_test_support import verify_test_environment
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE
-from scripts.direct.verify_machine_pin_test_support import PARSER_FUNCTIONS, machine_pin
+from scripts.direct.verify_machine_pin_test_support import FIXTURE_PIN_READER, PARSER_FUNCTIONS, PIN_ENVIRONMENT, machine_pin
 
 # parse_routing_arguments reads the producer's pin through these functions (List 2602).
 
@@ -71,7 +71,7 @@ class VerifyArgumentParserTests(unittest.TestCase):
                     self.assertIn("has no Cargo.toml", result.stderr)
 
     def test_parser_takes_the_producer_pin_and_refuses_each_machine_flag(self) -> None:
-        script = shell_functions(Path(__file__).with_name("verify.sh"), *PARSER_FUNCTIONS) + '''
+        script = shell_functions(Path(__file__).with_name("verify.sh"), *PARSER_FUNCTIONS) + FIXTURE_PIN_READER + '''
 CMD=test
 VERIFY_CALL_ENVIRONMENT=()
 parse_routing_arguments "$@"
@@ -102,7 +102,7 @@ printf '%s\\n' "$MAC_ONLY" "$MAC_REASON" "$LOCAL_ONLY" "$NO_CACHE" "$PINNED_TARG
                     self.assertEqual(refused.stderr, f"verify.sh: {flag} refused: {NAMED_MACHINES_RULE}\n")
 
     def test_routing_parser_uses_the_shared_value_declaration(self) -> None:
-        parser = shell_functions(Path(__file__).with_name("verify.sh"), *PARSER_FUNCTIONS)
+        parser = shell_functions(Path(__file__).with_name("verify.sh"), *PARSER_FUNCTIONS) + FIXTURE_PIN_READER
         # The removed machine flags still take a value, so a saved command parses; verify.sh refuses them.
         refused_options = {"--target", "--mac", "--local"}
         routing_options = {
@@ -138,7 +138,7 @@ printf '%s\n' "${ARGS[@]}"
                     pin = f"{machine}\tfixture producer\tproof" if machine else ""
                     result = subprocess.run(
                         ["bash", "--noprofile", "--norc", "-c", script, "verify-parser", *words],
-                        env={**environment, "VERIFY_MACHINE_PIN": pin}, cwd=directory, capture_output=True, text=True,
+                        env={**environment, PIN_ENVIRONMENT: pin}, cwd=directory, capture_output=True, text=True,
                         check=False, timeout=TEST_HANG_GUARD_SECS,
                     )
                     self.assertEqual(result.returncode, 0, result.stderr)
@@ -163,7 +163,7 @@ printf '%s\n' "${ARGS[@]}"
                 "gpu_test_filter=group(=gpu) | group(/^gpu-/)\ngpu_test_targets=mac natedev hana-gpu\n")
             script = test_verify_mac_arguments.NextestArgumentTests.compose_script(root,
                 "verify_option_takes_value", "read_gpu_test_options", "read_gpu_test_config",
-                "parse_command_arguments") + r'''
+                "parse_command_arguments") + FIXTURE_PIN_READER + r'''
 VERIFY_START_DIR=$1
 CMD=$2
 shift 2
