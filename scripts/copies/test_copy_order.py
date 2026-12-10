@@ -856,6 +856,7 @@ placement_once
         gate = self.root / "gate.py"
         _ = gate.write_text(GATE_COMMAND)
         verify = str(CHECKOUT / "scripts/direct/verify.sh")
+        environment.update(machine_pin(("--local", "fixture"))[1])
         with locked_environment({**os.environ, **environment}, self.queue.loop_access):
             gate_process = self.start((sys.executable, str(gate), "--tests-only"))
             gate_copy = Path(self.next_step(gate_process)["cwd"])
@@ -864,7 +865,7 @@ placement_once
             _ = self.queue.run_pass()
             first_request = len(self.requests)
             first_reply = len(self.replies)
-            step = self.start(pinned_command(("bash", verify, "check", "sample", "--local", "fixture")))
+            step = self.start(("bash", verify, "check", "sample"))
             wait_until(lambda: step.poll() is not None or any(memory_pressure_wait(reply)
                        or isinstance(reply, wire.LocalPlacementGranted) for reply in self.replies[first_reply:]),
                        self.root, processes=(step,))
@@ -1162,7 +1163,8 @@ placement_once
             capacity_command = ("env", f"PYTHONPATH={CHECKOUT}", sys.executable, str(capacity_caller), str(endpoint), str(caller),
                                 source_key, str(tools.root))
             caller_environment = {**os.environ, "NUMBERED_COPY_TEST_CALLER": str(caller), "UNIT_RUN_DIR": str(board),
-                                  "VERIFY_SCRIPT": verify, "TMPDIR": str(temporary)}
+                                  "VERIFY_SCRIPT": verify, "TMPDIR": str(temporary),
+                                  **machine_pin(("--local", "fixture"))[1]}
             if variant == "capacity":
                 process = subprocess.Popen(capacity_command,
                     cwd=tools.root, env=caller_environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -1174,7 +1176,7 @@ placement_once
                 command = ("bash", "-c", remote + " && " + local)
                 options = ()
             else:
-                command = pinned_command(("bash", verify, "test", "sample", "--local", "fixture", "--no-cache"))
+                command = ("bash", verify, "test", "sample", "--no-cache")
                 options = ()
                 if variant == "env":
                     command = ("env", "MODE=ci", *command)
@@ -1317,7 +1319,8 @@ placement_once
             ''').strip()
         _ = cargo.write_text(cargo.read_text().replace('if arguments[:2] == ["nextest", "run"]:', pause))
         tree = copies.git(tools.root, "rev-parse", "HEAD^{tree}").decode().strip()
-        verify_command = pinned_command(("bash", str(CHECKOUT / "scripts/direct/verify.sh"), "test", "sample", "--local", "fixture"))
+        verify_command = ("bash", str(CHECKOUT / "scripts/direct/verify.sh"), "test", "sample")
+        environment.update(machine_pin(("--local", "fixture"))[1])
         with (mock.patch.dict(os.environ, environment),
               socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener):
             listener.bind(str(endpoint))
@@ -1432,7 +1435,7 @@ placement_once
         verify = str(CHECKOUT / "scripts/direct/verify.sh")
         asset = "target/doc/sample/index.html"
         with mock.patch.dict(os.environ, environment):
-            process = self.start(("bash", "-c", 'exec bash "$1" doc sample --local fixture', "verify-doc", verify),
+            process = self.start(("bash", "-c", 'exec bash "$1" doc sample', "verify-doc", verify),
                                  "--publish", asset)
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, 0, output + errors)
@@ -1449,8 +1452,9 @@ placement_once
         tools = self.verify_source()
         environment = self.verify_run_environment(tools)
         environment["UNIT_DETACHED_RUN"] = "1"
+        environment.update(machine_pin(("--local", "fixture"))[1])
         verify = str(CHECKOUT / "scripts/direct/verify.sh")
-        command = 'printf "edited\\n" > "$2" && exec bash "$1" doc sample --local fixture'
+        command = 'printf "edited\\n" > "$2" && exec bash "$1" doc sample'
         for edited in ("src/lib.rs", "src/untracked.rs"):
             with self.subTest(edited=edited), mock.patch.dict(os.environ, environment):
                 process = self.start(("bash", "-c", command, "verify-doc", verify, edited))
@@ -1466,10 +1470,11 @@ placement_once
         tools = self.verify_source()
         environment = self.verify_run_environment(tools)
         environment["UNIT_DETACHED_RUN"] = "1"
+        environment.update(machine_pin(("--local", "fixture"))[1])
         applied = "pub fn applied() {}\n"
         _ = (tools.root / "src/lib.rs").write_text(applied)
         verify = str(CHECKOUT / "scripts/direct/verify.sh")
-        command = 'touch target/ignored && exec bash "$1" doc sample --local fixture'
+        command = 'touch target/ignored && exec bash "$1" doc sample'
         with mock.patch.dict(os.environ, environment):
             process = self.start(("bash", "-c", command, "verify-doc", verify),
                                  "--apply-uncommitted", str(tools.root))
@@ -1485,9 +1490,10 @@ placement_once
         tools = self.verify_source()
         environment = self.verify_run_environment(tools)
         environment["UNIT_DETACHED_RUN"] = "1"
+        environment.update(machine_pin(("--local", "fixture"))[1])
         verify = str(CHECKOUT / "scripts/direct/verify.sh")
         command = ('git update-index --assume-unchanged -- src/lib.rs && '
-                   + 'printf "edited\\n" > src/lib.rs && exec bash "$1" doc sample --local fixture')
+                   + 'printf "edited\\n" > src/lib.rs && exec bash "$1" doc sample')
         with mock.patch.dict(os.environ, environment):
             process = self.start(("bash", "-c", command, "verify-doc", verify))
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
@@ -1502,6 +1508,7 @@ placement_once
         tools = self.verify_source()
         environment = self.verify_run_environment(tools)
         environment["UNIT_DETACHED_RUN"] = "1"
+        environment.update(machine_pin(("--local", "fixture"))[1])
         cargo = tools.bin_directory / "cargo"
         heading = 'if arguments[:2] == ["nextest", "--version"]:'
         program = cargo.read_text()
@@ -1515,7 +1522,7 @@ placement_once
 
         verify = str(CHECKOUT / "scripts/direct/verify.sh")
         with mock.patch.dict(os.environ, environment):
-            process = self.start(("bash", "-c", 'exec bash "$1" doc sample --local fixture', "verify-doc", verify))
+            process = self.start(("bash", "-c", 'exec bash "$1" doc sample', "verify-doc", verify))
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, 77, output + errors)
         self.assertIn("verify.sh: the prepared copy changed during the build. No doc pass was recorded.",
@@ -1693,12 +1700,13 @@ placement_once
                     continue
                 observed = self.root / f"remote-{scenario}.json"
                 ready = self.root / f"remote-{scenario}-ready"
-                words = pinned_command(("bash", str(verify), "check", "sample", "--target", "mac"))
-                case_environment = {**environment, "VERIFY_MAC_RUNNER": str(parser_runner),
+                words = ("bash", str(verify), "check", "sample")
+                case_environment = {**environment, **machine_pin(("--target", "mac"))[1],
+                                    "VERIFY_MAC_RUNNER": str(parser_runner),
                                     "TEST_REMOTE_SOURCE": str(observed), "COPY_ORDER_CHECK": str(started),
                                     "TEST_RUNNER_MAC": "passed", "TEST_RUNNER_STATUS": "0"}
                 if scenario == "retry":
-                    words = ("bash", str(verify), "check", "sample")
+                    case_environment.update(machine_pin(())[1])
                     startup = self.root / f"{scenario}-verify-startup.sh"
                     commands = [
                         f'if [[ "$0" == {shlex.quote(str(verify))} && "$PWD" == "${{COPIES_STEP_SOURCE:-}}" ]]; then',
