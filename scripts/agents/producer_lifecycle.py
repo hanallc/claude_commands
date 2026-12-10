@@ -7,6 +7,7 @@ import re
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import datetime, timezone
+from enum import Enum
 from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -174,6 +175,14 @@ def add(name: str, *, job: str = "") -> int:
         return 0
 
 
+def _forget_producer_creation(row: staff.StaffRow) -> None:
+    for name in dict.fromkeys((row.name, _document_folder(row).name)):
+        path = producer_creation.record_path(name)
+        with staff.slot_operation("producer-first-" + name, name):
+            if producer_creation.read_record(path).get("staff") == row.id:
+                path.unlink(missing_ok=True)
+
+
 def _protect_morty(row: staff.StaffRow) -> None:
     if row.name.casefold() == "morty":
         raise ValueError("morty: keep the List producer")
@@ -285,6 +294,15 @@ def _clear_retirement_state(identity: staff.StaffId) -> None:
         _path(operation, identity).unlink(missing_ok=True)
 
 
+def _complete_retirement_cleanup(row: staff.StaffRow, receipt: Path) -> None:
+    pane_record.forget_retired_producer(row)
+    _forget_producer_creation(row)
+    staff.forget_retired_producer_state(row)
+    _clear_retirement_state(row.id)
+    receipt.unlink(missing_ok=True)
+    print(f"{row.name}: retired")
+
+
 def _retirement_completion_path(row: staff.StaffRow) -> Path:
     references = "@".join(sha256(value.encode()).hexdigest() for value in (row.name, row.current_session, row.id))
     return pane_record.record_directory() / f".producer-retired-{references}"
@@ -310,9 +328,7 @@ def finish_removed(reference: str, record: staff.StaffSnapshot) -> bool:
     if not matches:
         return False
     row, receipt = next(iter(matches.values()))
-    _clear_retirement_state(row.id)
-    receipt.unlink(missing_ok=True)
-    print(f"{row.name}: retired")
+    _complete_retirement_cleanup(row, receipt)
     return True
 
 
@@ -368,27 +384,26 @@ def retire(reference: str, *, to: str | None, duty_to: str | None = None) -> int
             if staff.hand_over_retirement_duties(record, row, duty_to, list_to=to):
                 row = replace(row, duties=())
                 record = staff.authority_snapshot()
-            if not requires_handoff(row):
+            if row.awaits_legacy_removal:
                 _machinery_stop(row)
-                return _finish_retirement(row)
-            return _retire(row, record, path, to)
+                _record_and_remove_producer(row)
+            elif _retire(row, record, path, to) is RetirementOutcome.HANDOFF_REQUESTED:
+                return 0
+    _complete_retirement_cleanup(row, _retirement_completion_path(row))
+    return 0
 
 
 def requires_handoff(row: staff.StaffRow) -> bool:
-    """Check if retirement must transfer the producer's List items."""
-    return not row.awaits_legacy_removal
+    """Check if retirement needs a handoff document."""
+    return not row.awaits_legacy_removal and not isinstance(row.clone_of, staff.ProducerClone)
 
 
-def _finish_retirement(row: staff.StaffRow) -> int:
+def _record_and_remove_producer(row: staff.StaffRow) -> None:
     path = _path("retire", row.id)
     _write(path, {**_read(path), "completed_row": row.to_json()})
     completion = _retirement_completion_path(row)
     _write(completion, {"completed_row": row.to_json()})
     _ = staff.retire(row.id)
-    _clear_retirement_state(row.id)
-    completion.unlink(missing_ok=True)
-    print(f"{row.name}: retired")
-    return 0
 
 
 def _require_live_destination(row: staff.StaffRow) -> None:
@@ -413,7 +428,12 @@ def _receipt_item_ids(saved: Mapping[str, object], field: str) -> list[str]:
     return cast(list[str], values)
 
 
-def _retire(row: staff.StaffRow, record: staff.StaffSnapshot, path: Path, to: str | None) -> int:
+class RetirementOutcome(Enum):
+    HANDOFF_REQUESTED = "handoff requested"
+    ROW_REMOVED = "row removed"
+
+
+def _retire(row: staff.StaffRow, record: staff.StaffSnapshot, path: Path, to: str | None) -> RetirementOutcome:
     # The list and the question records load the review pages; only a retirement reads them.
     from scripts.production import the_list, update_registration
 
@@ -438,10 +458,10 @@ def _retire(row: staff.StaffRow, record: staff.StaffSnapshot, path: Path, to: st
     if to or destination.id != keeper.id:
         _require_live_destination(destination)
     handoff = _document_folder(row) / "handoff.md"
-    if not saved and not handoff.is_file():
+    if requires_handoff(row) and not saved and not handoff.is_file():
         _request_handoff(row, handoff)
         print(f"{row.name}: run agents retire again after {handoff} exists.")
-        return 0
+        return RetirementOutcome.HANDOFF_REQUESTED
     if not saved:
         saved = {"destination": destination.id, "session": row.current_session,
                  "pending": [], "notified": [], "notice": uuid4().hex}
@@ -462,4 +482,5 @@ def _retire(row: staff.StaffRow, record: staff.StaffSnapshot, path: Path, to: st
         saved["pending"] = pending[index + 1:]
         _write(path, saved)
     with the_list.require_no_open_producer_items(keeper.id, row.id):
-        return _finish_retirement(row)
+        _record_and_remove_producer(row)
+    return RetirementOutcome.ROW_REMOVED

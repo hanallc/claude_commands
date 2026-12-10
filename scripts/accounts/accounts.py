@@ -3746,7 +3746,6 @@ def placement(group: ClaudeGroup, now: datetime, *, exclude: frozenset[str] = _N
 def group_family(group: ClaudeGroup) -> refusals.ModelFamily | refusals.UnknownFamily:
     """Read the group's model family from the staff model setting in the model registry.
 
-    Producers use producer_defaults.model; showrunners and unit directors use [production.claude].
     An unreadable setting gives an unknown family.
     """
     families = group_model_families(group)
@@ -3769,7 +3768,7 @@ def group_model_families(group: ClaudeGroup) -> frozenset[refusals.ModelFamily |
         if section != "roles" or not key.startswith(role + ".") or not key.endswith(".model"):
             continue
         try:
-            profile = models_registry.parse_role_profile(value)
+            profile = models_registry.parse_role_profiles(value)[0]
         except ValueError:
             families.add(refusals.UNKNOWN_FAMILY)
         else:

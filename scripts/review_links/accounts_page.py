@@ -2229,7 +2229,10 @@ def _role_profiles(registry: str, revision: int | NextJobProfileRevision) -> str
     for role in DOCUMENT_ROLES:
         setting = models_registry.role_setting(snapshot, role, "", "model")
         if isinstance(setting, models_registry.RoleSettingValue):
-            profile, source = setting.value, f"roles.{setting.key}"
+            profile = models_registry.parse_role_profiles(setting.value)[0].value()
+            section, key = registry_rows.role_write_address(registry_rows.parse_role_key(setting.key), role_first=True,
+                approved=registry_rows.approved_role_form(registry))
+            source = f"{section}.{key}"
         else:
             family = settings.get(("assignments", "design_roles"), "codex")
             section = f"design_roles.{family}"
@@ -2949,6 +2952,7 @@ const moveDialog=document.querySelector('[data-move-dialog]'), moveForm=moveDial
 const moveChoices=moveForm.querySelector('[data-move-choices]'), moveWhen=moveForm.querySelector('[data-move-when]');
 const moveError=moveForm.querySelector('[data-move-error]'), moveReset=moveForm.querySelector('[data-move-reset]');
 const moveHint=moveForm.querySelector('[data-move-hint]');
+const moveUnavailable=moveForm.querySelector('[data-move-unavailable]');
 const moveSubmit=moveForm.querySelector('[data-move-submit]'), moveCancel=moveForm.querySelector('[data-move-cancel]');
 const movePercent=moveForm.elements.namedItem('percent');
 const servedMoveForm=view.hasAttribute('data-accounts-move-endpoint');
@@ -3356,6 +3360,12 @@ function moveAccountName(label,color){
 }
 function moveClearLabel(){
  return moveAccountButton?.hasAttribute('data-move-auto') ? 'auto' : 'No next move';
+}
+function moveChoiceFocus(){
+ return moveChoices.querySelector(':checked') ?? moveChoices.querySelector('input:not(:disabled)');
+}
+function updateMoveSave(){
+ moveSubmit.disabled=!moveUnavailable.hidden || !moveChoices.querySelector(':checked');
 }
 function moveChoice([label,left,color,tone,fable,fableTone],target,disabled=false){
  const choice=document.createElement('label'), radio=document.createElement('input');
@@ -3847,7 +3857,7 @@ function moveProfileSource(source){
   showrunner:'Showrunner default',worker:'Worker default','worker.impl':'Implementer default',
   'worker.test':'Tester default','worker.fix':'Repair worker default','worker.review':'Reviewer default',
   designer:'Designer default',reviewer:'Reviewer default','worker.implement':'Implementer default',
-  'roles.designer':'Designer default','roles.reviewer':'Reviewer default',
+  'roles.designer':'Designer default','roles.reviewer':'Reviewer default','roles.design_reviewer':'Reviewer default',
   'design_roles.codex.designer':'Designer default','design_roles.codex.reviewer':'Reviewer default'};
  if(Object.hasOwn(defaults,source)) return defaults[source];
  return /^(producer|showrunner|unit|worker)\./.test(source) ? 'Member override' : 'Role default';
@@ -4147,11 +4157,10 @@ function showAccountMove(){
   field.hidden=unavailable;field.disabled=field.hidden;
  }
  moveForm.querySelector('[data-move-instructions]').hidden=unavailable;
- moveForm.querySelector('[data-move-unavailable]').hidden=!unavailable;
+ moveUnavailable.hidden=!unavailable;
  moveWhen.querySelector('input[name=measure][value=all-models]').disabled=false;
  const fable=moveForm.querySelector('input[name=measure][value=fable]');
  fable.closest('label').hidden=fable.disabled=group==='workers';
- moveSubmit.disabled=unavailable;
  if(!unavailable){
   const chosen=pilotEntry?.account ?? selectedTarget;
   const rows=choices.map(choice=>moveChoice(choice,chosen));
@@ -4166,6 +4175,8 @@ function showAccountMove(){
   moveForm.elements.namedItem('measure').value=draft?.measure ?? measure;
   moveTargets=targets;moveSaved={target:selectedTarget ?? '',reset,resetText,percent};
  }
+ if(pilotEntry) moveSubmit.disabled=unavailable;
+ else updateMoveSave();
  moveError.hidden=true;
  moveWhenChoice('percent').checked=true;
  updateMoveWhen();
@@ -4200,7 +4211,7 @@ function openMoveDialog(button){
  }else showAccountMove();
  moveDialog.showModal();positionMoveDialog();
  const focus=pilotEntry ? (pilotFields.hidden ? moveCancel : pilotModel) :
-  moveChoices.querySelector(':checked') ?? moveCancel;
+  moveChoiceFocus() ?? moveCancel;
  focus.focus({preventScroll:true});
  updates.abandon();
 }
@@ -4366,6 +4377,7 @@ moveChoices.addEventListener('change',()=>{
   }
  }
  updateMoveWhen();
+ if(!pilotEntry) updateMoveSave();
 });
 pilotEffort?.addEventListener('change',()=>{
  pilotEntry.account=moveChoices.querySelector(':checked:not(:disabled)')?.value;
@@ -4413,8 +4425,9 @@ moveDialog.addEventListener('cancel',event=>{event.preventDefault();closeMoveDia
 moveDialog.addEventListener('keydown',event=>{
  if(event.key==='Escape'){event.preventDefault();closeMoveDialog();return;}
  if(event.key!=='Tab') return;
+ const choice=pilotEntry ? null : moveChoiceFocus();
  const stops=[...moveForm.querySelectorAll('input:not(:disabled),button:not(:disabled),select:not(:disabled),summary,[tabindex="0"]')]
-  .filter(control=>!control.closest('[hidden]') && (control.type!=='radio' || control.checked));
+  .filter(control=>!control.closest('[hidden]') && (control.type!=='radio' || control.checked || control===choice));
  if(!stops.length){event.preventDefault();return;}
  const at=stops.indexOf(document.activeElement), step=event.shiftKey ? -1 : 1;
  if(at<0 || at+step<0 || at+step===stops.length){
@@ -4505,8 +4518,9 @@ async function submitMoveDialog(){
  }
  const {moveGroup:group,nextTarget:savedTarget}=moveAccountButton.dataset;
  const {target,when,percent,measure}=Object.fromEntries(new FormData(moveForm));
+ if(target===undefined) return;
  const now=Boolean(target) && when==='now';
- if(target===undefined || (!target && !savedTarget)){closeMoveDialog();return;}
+ if(!target && !savedTarget){closeMoveDialog();return;}
  if(target && when==='percent' && !movePercent.validity.valid){
   showMoveFailure(false,false,movePercent);return;
  }
