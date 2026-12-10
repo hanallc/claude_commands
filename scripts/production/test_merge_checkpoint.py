@@ -30,17 +30,19 @@ from zoneinfo import ZoneInfo
 
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT_FLAG, OutsideDailyLimit,
                                            command_daily_limit)
+from scripts.build_queue import admission_client, admission_records, ci_cargo_front
 from scripts.build_queue.admission_test_support import caller_admission
-from scripts.production import merge_checkpoint
+from scripts.production import land_queue, merge_checkpoint
 from scripts.direct import phase_reservation
 from scripts.worktree import worktrees
 from scripts.production import showrunners
 from scripts.production import production_doc
 
-from scripts.lib import build_folders, conf_fixture, finished_output, main_publish, scratch
+from scripts.lib import build_folders, conf_fixture, main_publish, output_sweep_request, scratch
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 
+from scripts.production.change_review_test_support import fixture_list_items
 from scripts.production.merge_checkpoint_test_support import (
     DELIVERS, REAL_MERGE_TESTS, STARTED, STUB, TRIAL, MergeCheckpointFixture, configure_test_environment,
 )
@@ -152,6 +154,17 @@ class PromotionEditConflictTests(unittest.TestCase):
 
 
 class CheckpointTestFolderTests(unittest.TestCase):
+    def _cargo_example_environment(self, checkout: Path, package: Path) -> dict[str, str]:
+        metadata = json.dumps({"packages": [{"manifest_path": str(package / "Cargo.toml"),
+                                            "targets": [{"name": "demo", "kind": ["example"],
+                                                         "src_path": str(package / "examples/demo.rs")}]}]})
+        cargo = checkout / "cargo"
+        _ = cargo.write_text("#!/bin/sh\n"
+                             + '[ "$*" = "metadata --no-deps --format-version 1" ] || exit 1\n'
+                             + f"printf '%s\\n' {shlex.quote(metadata)}\n")
+        cargo.chmod(0o755)
+        return {"PATH": str(checkout) + os.pathsep + os.environ["PATH"]}
+
     def test_package_step_uses_the_manifest_name_and_package_folder(self) -> None:
         with tempfile.TemporaryDirectory(dir=os.environ["ZONE_STATE"]) as temporary:
             checkout = Path(temporary)
@@ -166,19 +179,24 @@ class CheckpointTestFolderTests(unittest.TestCase):
             self.assertEqual(steps[0].command[-2:], ["test", "aws-routing-proof"])
             self.assertEqual(steps[0].folder, package)
 
-    def test_example_step_uses_the_manifest_name_and_checkout_folder(self) -> None:
+    def test_example_step_uses_the_manifest_name_and_package_folder(self) -> None:
         with tempfile.TemporaryDirectory(dir=os.environ["ZONE_STATE"]) as temporary:
             checkout = Path(temporary)
             package = checkout / "crates/proof_crate"
-            package.mkdir(parents=True)
-            _ = (package / "Cargo.toml").write_text('[package]\nname = "aws-routing-proof"\nversion = "0.1.0"\n')
+            (package / "src").mkdir(parents=True)
+            (package / "src/lib.rs").touch()
+            (package / "examples").mkdir()
+            _ = (package / "examples/demo.rs").write_text("fn main() {}\n")
+            _ = (package / "Cargo.toml").write_text('[package]\nname = "aws-routing-proof"\nversion = "0.1.0"\n'
+                                                    + '[[example]]\nname = "demo"\npath = "examples/demo.rs"\n')
             production = production_doc.ProductionDocument(checkout / "production.md", "fixture", "merge", checkout,
                                                   checkout / "production.log", ZoneInfo("UTC"))
-            steps = checkpoint_gate.test_steps(production, ("crates/proof_crate/examples/demo.rs",), ())
+            with mock.patch.dict(os.environ, self._cargo_example_environment(checkout, package)):
+                steps = checkpoint_gate.test_steps(production, ("crates/proof_crate/examples/demo.rs",), ())
             self.assertEqual(len(steps), 2)
             self.assertEqual(steps[1].label, "example aws-routing-proof/demo")
             self.assertEqual(steps[1].command[-4:], ["example", "aws-routing-proof", "--name", "demo"])
-            self.assertEqual(steps[1].folder, checkout)
+            self.assertEqual(steps[1].folder, package)
 
     def test_package_commands_use_the_workspace_and_retries_use_the_package_folder(self) -> None:
         for workspace in (False, True):
@@ -194,6 +212,8 @@ class CheckpointTestFolderTests(unittest.TestCase):
                     _ = (package / "Cargo.toml").write_text('[package]\nname = "proof_crate"\nversion = "0.1.0"\n')
                     if workspace:
                         _ = (checkout / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/proof_crate"]\n')
+                        (package / "src").mkdir()
+                        (package / "src/lib.rs").touch()
                     verify = checkout / "verify.sh"
                     _ = verify.write_text(
                         f"#!{sys.executable}\nfrom pathlib import Path\nimport sys\n"
@@ -206,7 +226,10 @@ class CheckpointTestFolderTests(unittest.TestCase):
                                                           checkout / "production.log", ZoneInfo("UTC"))
                     log = checkout / "test.log"
                     merge_tests = ((sys.executable, "-c", "from pathlib import Path; print(f'merge={Path.cwd()}')"),)
-                    with mock.patch.dict(os.environ, {"MERGE_CHECKPOINT_VERIFY": str(verify)}):
+                    environment = {"MERGE_CHECKPOINT_VERIFY": str(verify)}
+                    if workspace:
+                        environment.update(self._cargo_example_environment(checkout, package))
+                    with mock.patch.dict(os.environ, environment):
                         _ = checkpoint_gate.run_checkpoint_test_steps(
                             production, (relative,), merge_tests, frozenset({"proof_crate"}), frozenset(), log,
                             merge_head="fixture-merge")
@@ -220,7 +243,7 @@ class CheckpointTestFolderTests(unittest.TestCase):
                     if retry:
                         self.assertIn("package_proof_crate_RERUN_EXIT=0", output)
                     if workspace:
-                        self.assertIn(f"example={checkout}\n", output)
+                        self.assertIn(f"example={package.resolve()}\n", output)
                     self.assertIn(f"merge={checkout}\n", output)
 
 
@@ -269,10 +292,26 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         production = production_doc.ProductionDocument(
             self.doc, "example", "main", self.promote, self.doc, ZoneInfo("UTC"))
         with (mock.patch.dict(os.environ, self.env, clear=True),
-              mock.patch.object(finished_output, "submit_unused_folder_sweep") as submit):
+              mock.patch.object(output_sweep_request, "submit_unused_folder_sweep") as submit):
             self.assertEqual(merge_checkpoint.push_git(production, tip), tip)
         self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), tip)
         submit.assert_called_once_with(self.promote)
+
+    def test_unnumbered_checkpoint_merge_keeps_the_item_for_ci(self) -> None:
+        fixture_list_items(self.env, 2467)
+        checkpoint = self.checkpoint(
+            subject="Checkpoint work\n\nChange-Review: none — fixture\nChange-Review-Item: L2467")
+        result = self.run_checkpoint(checkpoint, phase="2")
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        merge = self.git("rev-parse", "refs/heads/production", cwd=self.origin)
+        self.assertEqual(self.git("rev-parse", f"{merge}^2", cwd=self.origin), checkpoint)
+        with mock.patch.dict(os.environ, {
+            "GITHUB_SHA": merge, "GITHUB_ACTIONS": "true", "HISTORY_DIR": str(self.root / "runner-history"),
+            admission_client.ITEM_ENV: "", admission_client.ITEM_SOURCE_ENV: "",
+        }):
+            item = ci_cargo_front.ci_job_item(["cargo", "test"], str(self.origin))
+        self.assertEqual(item, admission_records.ItemRecord("L2467", "SUBMITTED"))
+        self.assertIn("Change-Review-Item: L2467", self.git("show", "-s", "--format=%B", merge, cwd=self.origin))
 
     def test_checkpoint_protects_enrolled_live_files_before_publication(self) -> None:
         for path, content, allowed, merge_on_main in (
@@ -651,9 +690,8 @@ done
                                   result.process.stdout)
                 else:
                     self.assertEqual(result.process.returncode, 0, result.process.stderr + result.process.stdout)
-                    test_line = ("test: ok — as-built has no package tests" if missing_main else
-                                 "test: skipped — docs-only")
-                    self.assertIn(test_line, result.process.stdout)
+                    # The main change is docs/main.md, so every changed path is a document.
+                    self.assertIn("test: skipped — docs-only", result.process.stdout)
                     tree = self.git("ls-tree", "-r", "--name-only", "HEAD")
                     self.assertIn("docs/as-built/alpha.md", tree)
                     self.assertNotIn("docs/plans/alpha.md", tree)
@@ -950,8 +988,17 @@ if "-E" not in args:
                     beta_tip = self.git("rev-parse", "HEAD", cwd=self.other)
                     flags = ("--started", STARTED, "--review-trial", TRIAL, "--delivers", DELIVERS)
                     batch = self.root / "batch.txt"
-                    _ = batch.write_text(shlex.join(["beta", "2", beta_tip, *flags]) + "\n"
-                                         + shlex.join(["alpha", "2", checkpoint, *flags]) + "\n")
+                    self.env["GATE_STATE_DIR"] = str(self.root / "gate-state")
+                    lines: list[str] = []
+                    with mock.patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+                        for unit, commit in (("beta", beta_tip), ("alpha", checkpoint)):
+                            label = f"{unit} 2"
+                            invocation = shlex.join((unit, "2", commit, *flags))
+                            land_queue.add(label, invocation=invocation, destination="sdlc", branch=repo_branch,
+                                           policy="all")
+                            land_queue.approve(label, commit, by="producer")
+                            lines.append(invocation)
+                    _ = batch.write_text("\n".join(lines) + "\n", encoding="utf-8")
                     result = self.invoke(["--production", "sdlc", "--batch", str(batch)])
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     landed = self.git("rev-parse", repo_branch, cwd=self.origin)
@@ -1041,7 +1088,8 @@ if "-E" not in args:
                 showrunner = self.showrunner_state()
                 if failure in ("gate-base-fetch", "gate-base-ref"):
                     arguments = (("fetch", "--no-prune", "--no-write-fetch-head", "origin",
-                                  "+refs/heads/production:refs/remotes/origin/production")
+                                  "+refs/heads/production:refs/remotes/origin/production",
+                                  "+refs/heads/main:refs/remotes/origin/main")
                                  if failure == "gate-base-fetch" else ("rev-parse", "refs/remotes/origin/production"))
                     original_git = merge_checkpoint.git
 
@@ -1663,18 +1711,39 @@ raise SystemExit(1)
         self.assertFalse(any(".venv" in arg for arg in all_args))
         self.assertIn("test: ok", result.process.stdout)
 
+    def test_a_markdown_path_that_a_test_names_keeps_the_tests(self) -> None:
+        self.production_doc()
+        first = self.run_checkpoint(self.checkpoint("scripts/test_words.py", 'WORDS = "docs/words.md"\n'))
+        self.assertEqual(first.process.returncode, 0, first.process.stdout + first.process.stderr)
+        checkpoint = self.checkpoint("docs/words.md", "# Words\n")
+
+        result = self.run_checkpoint(checkpoint)
+
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        self.assertNotIn("test: skipped — docs-only", result.process.stdout)
+
+    def test_markdown_outside_docs_keeps_the_tests(self) -> None:
+        self.production_doc()
+        checkpoint = self.checkpoint("commands/alpha.md", "# Command\n")
+
+        result = self.run_checkpoint(checkpoint)
+
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        self.assertNotIn("test: skipped — docs-only", result.process.stdout)
+
     def test_docs_only_checkpoint_pushes_and_promotes_without_tests(self) -> None:
         self.promotions = str(self.promote)
         self.production_doc()
         _ = self.checkpoint("docs/plans/alpha.md", "# Plan\n")
-        checkpoint = self.checkpoint("docs/as-built/alpha.md", "# As built\n")
+        _ = self.checkpoint("docs/as-built/alpha.md", "# As built\n")
+        checkpoint = self.checkpoint("docs/accounts.md", "# Accounts\n")
         main = self.push_main_change("scripts/main.py", "VALUE = 1\n")
 
         result = self.run_checkpoint(checkpoint)
 
         output = result.process.stdout
         self.assertEqual(result.process.returncode, 0, output + result.process.stderr)
-        self.assertEqual(output.count("test: skipped — docs-only (2 paths under docs/plans, docs/as-built)"), 1)
+        self.assertEqual(output.count("test: skipped — docs-only (3 Markdown paths no test names)"), 1)
         self.assertEqual(self.events("checkpoint-test"), [])
         self.assertEqual(self.events("verify.sh"), [])
         self.assertIn("tests skipped for docs-only checkpoint", self.log.read_text())

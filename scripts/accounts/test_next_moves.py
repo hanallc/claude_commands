@@ -11,19 +11,47 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import math
 import os
+import shlex
+import subprocess
 from pathlib import Path
+from subprocess import CompletedProcess
 from typing import cast, override
 from unittest.mock import ANY, patch
 
-from scripts.accounts.home_test_support import scratch_account_home
-from scripts.accounts import accounts, next_moves, refusal_watch, refusals, role_map, test_refusal_watch as watch_tests
+from scripts.accounts import accounts, moves, next_moves, refusal_watch, refusals, role_map, test_refusal_watch as watch_tests
+from scripts.accounts.home_test_support import clear_notes_directory_cache
+from scripts.herdr.missing_binary import MISSING_HERDR_BIN
+from scripts.lib import conf, conf_fixture, machines
 from scripts.lib.conf import UseConfiguredValue
-from scripts.lib import conf
-from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lib.fixture_test_support import set_up_fixture
+from scripts.production.showrunner_registry_test_support import scratch_showrunner_registry
 from scripts.whoami import agent_accounts, run_out, usage_store
-from scripts.whoami import quota_alert
+from scripts.whoami import quota_alert, quota_alert_test_support
+from scripts.whoami.account_test_support import create_claude_account
 
 NOW = datetime(2026, 10, 17, tzinfo=timezone.utc)
+ACCOUNT_SETTINGS = """\
+# whole: 1..
+usage_stale_minutes=10
+# whole: 1..
+role_map_timeout_seconds=20
+# whole: 1..
+hold_default_minutes=40
+# whole: 1..
+half_point_pace_minutes=30
+# whole: 1..
+rate.lookback_minutes=60
+# whole: 1..
+rate.last_rise_reach_minutes=180
+# whole: 1..
+move_status_count=10
+# whole: 1..
+transcript_chunk_bytes=65536
+# whole: 1..
+refusal_reset_wait_minutes=20
+codex_credit_accounts=none
+notes_directory=~/notes
+"""
 
 
 class NextMovesTests(unittest.TestCase):
@@ -32,11 +60,27 @@ class NextMovesTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        _ = cast(object, self.enterContext(scratch_account_home(self.home, {}, clear=True)))
+        config = self.home / "config"
+        config.mkdir()
+        _ = (config / "accounts.conf").write_text(ACCOUNT_SETTINGS, encoding="utf-8")
+        conf_fixture.write_session_retries_fixture(config)
+        _ = (config / "user_zone.conf").write_text("zone=UTC\n", encoding="utf-8")
+        clear_notes_directory_cache()
+        self.addCleanup(clear_notes_directory_cache)
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {
+            "HOME": str(self.home), "CONF_DIR": str(config), "HERDR_BIN": MISSING_HERDR_BIN,
+        }, clear=True)))
+        _ = cast(object, self.enterContext(scratch_showrunner_registry(self.home)))
         _ = self.enterContext(patch.object(quota_alert, "STATE", self.home / "quota_alert.json"))
         _ = self.enterContext(patch.object(role_map, "is_role_map_host", return_value=True))
         _ = self.enterContext(patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected ssh")))
         _ = self.enterContext(patch.object(run_out, "READINGS_LOG", self.home / "pace.jsonl"))
+
+    def update_accounts_settings(self, overrides: str) -> None:
+        path = conf.path("accounts")
+        lines = conf_fixture.config_lines(path.name, path.read_text(), overrides=overrides,
+                                          settings=conf.settings, decimal=conf.decimal, explicit=True)
+        _ = path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     @contextmanager
     def watch_fixture(self) -> Generator[watch_tests.RefusalWatchTests]:
@@ -67,6 +111,250 @@ class NextMovesTests(unittest.TestCase):
         self.assertFalse(next_moves.has_same_family_move(queue, "workers", "codex"))
         self.assertTrue(next_moves.has_same_family_move((claude, codex, switch), "workers", "codex"))
 
+    def profile_entry(self, trigger: next_moves.ProfilePercent | next_moves.TargetReset) -> next_moves.ProfileNextMove:
+        registry = self.home / "pilot.conf"
+        registry.touch()
+        return next_moves.ProfileNextMove("profile-fixture", registry, moves.ProfileMoveScope("unit"),
+                                          moves.ProfileMoveTarget("sol", "high", "codex2"), "codex", trigger, NOW)
+
+    def run_profile_queue(self, now: datetime) -> list[str]:
+        settings = self.home / "accounts.conf"
+        _ = settings.write_text("# whole: 1..\nusage_stale_minutes=20\n", encoding="utf-8")
+        return accounts.run_queued_profile_moves(now, account_config=conf.read(settings))
+
+    def test_profile_percent_uses_the_saved_measure_and_runs_at_the_threshold(self) -> None:
+        reset = NOW + timedelta(days=1)
+        row = accounts.StatusRow("claude1", "claude", str(self.home / ".claude1"), "fixture@example.invalid",
+                                 (), 9, reset, 0, "", False, NOW, agent_accounts.UsageReadOutcome.OK, NOW,
+                                 fable_left_percent=3, fable_observation_time=accounts.FableObservationTime(NOW, reset))
+        for measure in (next_moves.QuotaMeasure.ALL_MODELS, next_moves.QuotaMeasure.FABLE):
+            with self.subTest(measure=measure):
+                entry = replace(self.profile_entry(next_moves.ProfilePercent("claude1", 5, measure)), id=measure.value)
+                next_moves.add_profile_next_move(entry)
+                fresh = accounts.StatusReading((row,), (), (), timezone.utc, NOW)
+                with (patch.object(accounts, "read_status", return_value=fresh) as status,
+                      patch.object(accounts, "_run_queued_profile_move", return_value=CompletedProcess([], 0, "", "")) as run):
+                    _ = self.run_profile_queue(NOW)
+                    if measure is next_moves.QuotaMeasure.ALL_MODELS:
+                        run.assert_not_called()
+                        self.assertEqual(next_moves.read_profile_next_moves(), (entry,))
+                        status.return_value = replace(fresh, rows=(replace(row, weekly_left_percent=5),))
+                        _ = self.run_profile_queue(NOW)
+                    run.assert_called_once_with(entry)
+                self.assertEqual(next_moves.read_profile_next_moves(), ())
+
+    def test_profile_reset_runs_at_the_destination_reset(self) -> None:
+        at = NOW + timedelta(minutes=15)
+        entry = self.profile_entry(next_moves.TargetReset(at))
+        next_moves.add_profile_next_move(entry)
+        with patch.object(accounts, "_run_queued_profile_move", return_value=CompletedProcess([], 0, "", "")) as run:
+            _ = self.run_profile_queue(NOW)
+            run.assert_not_called()
+            _ = self.run_profile_queue(at)
+            run.assert_called_once_with(entry)
+        self.assertEqual(next_moves.read_profile_next_moves(), ())
+
+    def test_profile_percent_refuses_fable_from_codex(self) -> None:
+        with self.assertRaisesRegex(next_moves.NextMoveError, "requires a Claude source"):
+            _ = next_moves.ProfilePercent("codex1", 5, next_moves.QuotaMeasure.FABLE)
+
+    def test_cancel_profile_move_keeps_the_account_entries(self) -> None:
+        account = next_moves.ClaudeGroupMove("account", "units", 0, 0, "claude2", NOW)
+        entry = self.profile_entry(next_moves.TargetReset(NOW))
+        with next_moves.next_moves_lock():
+            next_moves.write_next_moves((account,))
+        next_moves.add_profile_next_move(entry)
+        next_moves.cancel_profile_next_move(entry.registry, entry.id)
+        self.assertEqual(next_moves.read_profile_next_moves(), ())
+        self.assertEqual(next_moves.read_next_moves(), (account,))
+
+    def test_profile_queue_survives_reload_and_legacy_edits(self) -> None:
+        entry = self.profile_entry(next_moves.TargetReset(NOW))
+        next_moves.add_profile_next_move(entry)
+
+        def run_profile(entry: next_moves.ProfileNextMove) -> CompletedProcess[str]:
+            with moves.claim_profile_submission(entry.controller_request, "inputs", "preview-id", "{}",
+                                                admission=next_moves.profile_queue_admission(entry)):
+                self.assertEqual(next_moves.read_profile_next_moves(), (entry,))
+            return CompletedProcess([], 1, "", "")
+
+        with patch.object(accounts, "_run_queued_profile_move", side_effect=run_profile):
+            _ = self.run_profile_queue(NOW)
+        saved = next_moves.next_moves_file().read_bytes()
+        # Main treats a group it does not know as an opaque record.
+        legacy_fields = next_moves.encode_profile_next_move(entry)
+        self.assertEqual(legacy_fields.pop("kind"), "profile")
+        with redirect_stderr(io.StringIO()) as notes:
+            self.assertEqual(next_moves.decode_next_moves(json.dumps([legacy_fields])), ())
+        self.assertIn("skipped entries for unknown groups 'profile-moves'", notes.getvalue())
+        old_profile = next_moves.encode_profile_next_move(entry)
+        self.assertEqual(old_profile.pop("registry_host"), role_map.ROLE_MAP_HOST)
+        self.assertEqual(next_moves.decode_profile_next_move(json.dumps([old_profile])), entry)
+        restarted = self.home / "restart" / "next_moves.json"
+        restarted.parent.mkdir()
+        _ = restarted.write_bytes(saved)
+        account = next_moves.ClaudeGroupMove("account", "units", 0, 0, "claude2", NOW)
+        with patch.object(next_moves, "next_moves_file", return_value=restarted):
+            with next_moves.next_moves_lock():
+                next_moves.write_next_moves((account,))
+            self.assertEqual(next_moves.read_profile_next_moves(), (entry,))
+            with self.assertRaisesRegex(next_moves.NextMoveError, "has started"):
+                next_moves.cancel_profile_next_move(entry.registry, entry.id)
+            with patch.object(accounts, "_run_queued_profile_move", return_value=CompletedProcess([], 0, "", "")) as run:
+                _ = self.run_profile_queue(NOW - timedelta(minutes=1))
+                run.assert_called_once_with(entry)
+            self.assertEqual(next_moves.read_profile_next_moves(), ())
+            self.assertEqual(next_moves.read_next_moves(), (account,))
+
+    def test_profile_receipt_resumes_after_the_percent_trigger_clears(self) -> None:
+        entry = self.profile_entry(next_moves.ProfilePercent("claude1", 5, next_moves.QuotaMeasure.ALL_MODELS))
+        next_moves.add_profile_next_move(entry)
+        with moves.claim_profile_submission(entry.controller_request, "inputs", "preview-id", "{}",
+                                            admission=next_moves.profile_queue_admission(entry)):
+            pass
+        self.assertEqual(next_moves.read_profile_next_moves(), (entry,))
+        self.assertEqual(next_moves.profile_next_move_status(), (replace(entry, started=True),))
+        with self.assertRaisesRegex(next_moves.NextMoveError, "has started"):
+            next_moves.cancel_profile_next_move(entry.registry, entry.id)
+        with (patch.object(accounts, "read_status", side_effect=AssertionError("The receipt needs no quota.")),
+              patch.object(accounts, "_run_queued_profile_move", return_value=CompletedProcess([], 0, "", "")) as run):
+            self.assertEqual(self.run_profile_queue(NOW), ["unit: ran profile move to codex2"])
+            run.assert_called_once_with(entry)
+
+    def test_profile_admission_locks_queue_before_move_claim(self) -> None:
+        entry = self.profile_entry(next_moves.TargetReset(NOW))
+        next_moves.add_profile_next_move(entry)
+        queue_lock = next_moves.next_moves_lock
+        claim_lock = moves.claim_lock
+        events: list[str] = []
+
+        @contextmanager
+        def queue() -> Generator[None]:
+            events.append("queue")
+            with queue_lock():
+                yield
+
+        @contextmanager
+        def claim() -> Generator[None]:
+            events.append("claim")
+            with claim_lock():
+                yield
+
+        with (patch.object(next_moves, "next_moves_lock", queue), patch.object(moves, "claim_lock", claim),
+              moves.claim_profile_submission(entry.controller_request, "inputs", "preview-id", "{}",
+                                             admission=next_moves.profile_queue_admission(entry))):
+            self.assertEqual(events, ["queue", "claim"])
+        self.assertEqual(events, ["queue", "claim", "claim"])
+
+    def test_profile_queue_cancels_before_admission_and_records_a_refusal(self) -> None:
+        entry = self.profile_entry(next_moves.TargetReset(NOW))
+        next_moves.add_profile_next_move(entry)
+
+        def cancel_before_admission(request: next_moves.ProfileNextMove) -> CompletedProcess[str]:
+            self.assertEqual(request, entry)
+            next_moves.cancel_profile_next_move(request.registry, request.id)
+            with self.assertRaisesRegex(next_moves.NextMoveError, "cancelled"):
+                with next_moves.profile_queue_admission(request):
+                    self.fail("The cancelled controller obtained admission.")
+            return CompletedProcess([], 3, "", "The move was cancelled.")
+
+        with patch.object(accounts, "_run_queued_profile_move", side_effect=cancel_before_admission):
+            self.assertEqual(self.run_profile_queue(NOW), [])
+        refused = replace(entry, id="refused-profile")
+        next_moves.add_profile_next_move(refused)
+        with patch.object(accounts, "_run_queued_profile_move",
+                          return_value=CompletedProcess([], 3, "", "No account capacity.")) as controller:
+            self.assertEqual(self.run_profile_queue(NOW), ["unit: No account capacity."])
+            self.assertEqual(self.run_profile_queue(NOW), [])
+            controller.assert_called_once_with(refused)
+        records = next_moves.read_profile_next_moves(include_finished=True)
+        self.assertEqual(records, (replace(entry, outcome="cancelled"),
+                                   replace(refused, outcome="refused", reason="No account capacity.")))
+
+    def test_remote_profile_edits_go_to_the_queue_host(self) -> None:
+        entry = replace(self.profile_entry(next_moves.TargetReset(NOW)), registry_host="registry-fixture")
+
+        def ssh(arguments: tuple[str, ...]) -> str:
+            with (patch.object(role_map, "is_role_map_host", return_value=True),
+                  patch.object(Path, "is_file", side_effect=AssertionError("The registry is on the other host.")),
+                  redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(accounts.main(list(arguments)), 0)
+            return output.getvalue()
+
+        with (patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(role_map, "ssh_role_map", side_effect=ssh) as remote):
+            next_moves.add_profile_next_move(entry)
+            self.assertEqual(next_moves.profile_next_move_status(), (entry,))
+            next_moves.cancel_profile_next_move(entry.registry, entry.id, registry_host=entry.registry_host)
+        self.assertEqual([call.args[0][0] for call in remote.call_args_list],
+                         ["next-profile-write", "next-profile-read", "next-profile-cancel"])
+        self.assertEqual(next_moves.read_profile_next_moves(include_finished=True), (replace(entry, outcome="cancelled"),))
+
+    def test_remote_profile_runs_on_its_registry_host_and_reuses_its_admission(self) -> None:
+        entry = replace(self.profile_entry(next_moves.ProfilePercent("claude1", 5, next_moves.QuotaMeasure.ALL_MODELS)),
+                        registry_host="registry-fixture")
+        row = accounts.StatusRow("claude1", "claude", str(self.home / ".claude1"), "", (), 5, NOW + timedelta(days=1),
+                                 0, "", False, NOW, agent_accounts.UsageReadOutcome.OK, NOW)
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, NOW)
+        authority_store = moves.store_file()
+        registry_store = self.home / "registry-host" / "moves.jsonl"
+        remote_results: list[bool] = []
+        settings = self.home / "accounts.conf"
+        _ = settings.write_text("# whole: 1..\nrole_map_timeout_seconds=5\n# whole: 1..\nusage_stale_minutes=20\n",
+                                encoding="utf-8")
+        config = conf.read(settings)
+
+        def ssh(arguments: tuple[str, ...]) -> str:
+            with (patch.object(role_map, "is_role_map_host", return_value=True),
+                  patch.object(moves, "store_file", return_value=authority_store),
+                  redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(accounts.main(list(arguments)), 0)
+            return output.getvalue()
+
+        def apply(request: next_moves.ProfileNextMove) -> bool:
+            self.assertEqual(request.registry_host, entry.registry_host)
+            self.assertEqual(os.environ[moves.PROFILE_PILOT_REGISTRY_ENV], str(entry.registry))
+            self.assertEqual(os.environ["MODELS_CONFIG_FILE"], str(entry.registry))
+            with moves.claim_profile_submission(
+                    request.controller_request, "inputs", "preview-id", "{}",
+                    admission=next_moves.profile_queue_admission(request)):
+                admitted, = next_moves.read_profile_next_moves()
+                self.assertTrue(admitted.started)
+                remote_results.append(request.started)
+            return request.started
+
+        def run(command: list[str], *, env: dict[str, str] | None = None, **_options: object) -> CompletedProcess[str]:
+            with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+                if command[0] == "ssh":
+                    self.assertEqual(command[-2], entry.registry_host)
+                    with (patch.object(role_map, "is_role_map_host", return_value=False),
+                          patch.object(machines, "this_machine", return_value=entry.registry_host),
+                          patch.object(moves, "store_file", return_value=registry_store)):
+                        status = accounts.main(shlex.split(command[-1])[2:])
+                else:
+                    assert env is not None
+                    with patch.dict(os.environ, env):
+                        status = accounts.main(command[2:])
+            return CompletedProcess(command, status, output.getvalue(), errors.getvalue())
+
+        with (patch.object(role_map, "ssh_role_map", side_effect=ssh),
+              patch.object(accounts, "read_status", return_value=reading) as status,
+              patch.object(accounts, "_apply_queued_profile_move", side_effect=apply),
+              patch.object(subprocess, "run", side_effect=run),
+              patch.object(conf, "read", return_value=config)):
+            next_moves.add_profile_next_move(entry)
+            _ = accounts.run_queued_profile_moves(NOW, account_config=config)
+            self.assertEqual(remote_results, [False])
+            self.assertIsNone(moves.profile_submission_for_request(entry.controller_request))
+            with self.assertRaisesRegex(next_moves.NextMoveError, "has started"):
+                next_moves.cancel_profile_next_move(entry.registry, entry.id, registry_host=entry.registry_host)
+            status.side_effect = AssertionError("An admitted move does not need a quota reading.")
+            self.assertEqual(accounts.run_queued_profile_moves(NOW, account_config=config),
+                             ["unit: ran profile move to codex2"])
+        self.assertEqual(remote_results, [False, True])
+        self.assertEqual(next_moves.read_profile_next_moves(include_finished=True),
+                         (replace(entry, started=True, outcome="completed"),))
+
     def test_legacy_log_defaults_to_all_models_and_fable_round_trips(self) -> None:
         legacy = {"id": "old", "group": "units", "at_percent": 7, "to": "claude2", "added_at": NOW.isoformat()}
         old, = next_moves.decode_next_moves(json.dumps([legacy]))
@@ -77,6 +365,21 @@ class NextMovesTests(unittest.TestCase):
         self.assertEqual(next_moves.read_next_moves(), (fable,))
         with self.assertRaisesRegex(next_moves.NextMoveError, "measure must be"):
             _ = next_moves.decode_next_moves(json.dumps([{**legacy, "measure": "weekly"}]))
+
+    def test_worker_choices_keep_the_saved_worker_target_format(self) -> None:
+        legacy = {"id": "legacy", "group": "workers", "at_percent": 7, "to": "claude", "added_at": NOW.isoformat()}
+        path = next_moves.next_moves_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text(json.dumps([legacy]), encoding="utf-8")
+        old, = next_moves.read_next_moves()
+        self.assertEqual(old, next_moves.WorkersMove("legacy", 7, next_moves.WorkersToClaude(), NOW))
+
+        claude = next_moves.add_next_move("workers", 2.5, "claude2")
+        codex = next_moves.set_first_next_move("workers", 1, "codex2")
+        self.assertEqual(next_moves.read_next_moves(), (codex, claude))
+        self.assertEqual(claude, next_moves.WorkersMove(claude.id, 2.5,
+            next_moves.WorkersToClaude(next_moves.ClaudeWorkersTarget("claude2")), claude.added_at))
+        self.assertEqual(codex, next_moves.WorkersMove(codex.id, 1, next_moves.CodexWorkersTarget("codex2"), codex.added_at))
 
     def test_signed_zero_formats_as_zero_for_both_measures(self) -> None:
         signed_zero = float("-0")
@@ -112,6 +415,8 @@ class NextMovesTests(unittest.TestCase):
     def test_workers_keep_their_existing_target_form(self) -> None:
         with self.assertRaisesRegex(next_moves.NextMoveError, "workers entries cannot use --else"):
             _ = next_moves.add_next_move("workers", 1, "codex2", fallback_targets=("claude4",))
+        with self.assertRaisesRegex(next_moves.NextMoveError, "workers entries cannot use a Fable measure"):
+            _ = next_moves.add_next_move("workers", 1, "claude2", measure=next_moves.QuotaMeasure.FABLE)
         self.assertEqual(next_moves.read_next_moves(), ())
 
     def test_cli_add_and_mac_forward_keep_the_ordered_fallback(self) -> None:
@@ -285,7 +590,7 @@ class NextMovesTests(unittest.TestCase):
     def test_fallback_hold_uses_the_selected_account_and_keeps_its_clock(self) -> None:
         with self.watch_fixture() as fixture:
             pace_minutes = 30
-            _ = write_config_fixture(conf.path("accounts"), f"half_point_pace_minutes={pace_minutes}\n")
+            self.update_accounts_settings(f"half_point_pace_minutes={pace_minutes}\n")
             hold_minutes = math.ceil(pace_minutes / 2)
             _ = fixture.groups()
             fixture.reading("main@example.invalid", 0)
@@ -681,11 +986,10 @@ class NextMovesTests(unittest.TestCase):
                 _ = next_moves.decode_next_moves(document)
 
     def test_half_point_duration_keeps_the_callers_settings_after_a_live_change(self) -> None:
-        path = conf.path("accounts")
         default = 48
-        _ = write_config_fixture(path, f"hold_default_minutes={default}\n")
+        self.update_accounts_settings(f"hold_default_minutes={default}\n")
         account_config = conf.read("accounts")
-        _ = write_config_fixture(path, "hold_default_minutes=99\n")
+        self.update_accounts_settings("hold_default_minutes=99\n")
         with (patch.object(next_moves, "account_pace", return_value=next_moves.NoUsablePace()),
               patch.object(conf, "read", side_effect=AssertionError("hold read the configuration again"))):
             resolved = next_moves.resolve_hold(next_moves.HalfPointHold(), "claude1", NOW,
@@ -694,7 +998,7 @@ class NextMovesTests(unittest.TestCase):
 
     def test_half_point_hold_reads_current_settings_for_the_named_request(self) -> None:
         default = 48
-        _ = write_config_fixture(conf.path("accounts"), f"hold_default_minutes={default}\n")
+        self.update_accounts_settings(f"hold_default_minutes={default}\n")
         with (patch.object(conf, "read", wraps=conf.read) as reads,
               patch.object(next_moves, "account_pace", return_value=next_moves.NoUsablePace())):
             resolved = next_moves.resolve_hold(next_moves.HalfPointHold(), "claude1", NOW,
@@ -719,7 +1023,7 @@ class NextMovesTests(unittest.TestCase):
         lookback = 45
         pace_minutes = 41
         config = conf.path("accounts")
-        _ = write_config_fixture(config, f"rate.lookback_minutes={lookback}\nhalf_point_pace_minutes={pace_minutes}\n")
+        self.update_accounts_settings(f"rate.lookback_minutes={lookback}\nhalf_point_pace_minutes={pace_minutes}\n")
         account_config = conf.read(config)
         ages = range(lookback, -1, -15)
         for recent in (1.0, 0.7):
@@ -740,7 +1044,7 @@ class NextMovesTests(unittest.TestCase):
         """Nate: "you should use the last hour just as we do on the accounts page - it's obvious"."""
         default = 48
         lookback = 60
-        _ = write_config_fixture(conf.path("accounts"), f"hold_default_minutes={default}\nrate.lookback_minutes={lookback}\n")
+        self.update_accounts_settings(f"hold_default_minutes={default}\nrate.lookback_minutes={lookback}\n")
         status = self.save_weekly_pace_reading(60, NOW + timedelta(days=1))
         with patch.object(accounts, "account_statuses", return_value=[status]):
             self.assertEqual(next_moves.resolve_hold(next_moves.HalfPointHold(), "claude1", NOW),
@@ -754,7 +1058,7 @@ class NextMovesTests(unittest.TestCase):
 
     def test_half_point_hold_uses_the_page_rate_across_a_weekly_reset(self) -> None:
         lookback, pace_minutes, default = 60, 42, 48
-        _ = write_config_fixture(conf.path("accounts"), f"rate.lookback_minutes={lookback}\n"
+        self.update_accounts_settings(f"rate.lookback_minutes={lookback}\n"
                                  + f"half_point_pace_minutes={pace_minutes}\nhold_default_minutes={default}\n")
         settings = conf.read("accounts")
         reset = NOW + timedelta(weeks=1, minutes=-6)
@@ -775,7 +1079,7 @@ class NextMovesTests(unittest.TestCase):
 
     def test_half_point_hold_uses_the_default_for_zero_usage_across_a_reset(self) -> None:
         lookback, default = 60, 48
-        _ = write_config_fixture(conf.path("accounts"), f"rate.lookback_minutes={lookback}\nhold_default_minutes={default}\n")
+        self.update_accounts_settings(f"rate.lookback_minutes={lookback}\nhold_default_minutes={default}\n")
         settings = conf.read("accounts")
         reset = NOW + timedelta(weeks=1, minutes=-6)
         status = self.save_weekly_pace_reading(60, reset)
@@ -790,3 +1094,37 @@ class NextMovesTests(unittest.TestCase):
             hold = next_moves.resolve_hold(next_moves.HalfPointHold(), "claude1", NOW, account_config=settings)
         self.assertEqual(rate, run_out.NoUsageRate())
         self.assertEqual(hold, next_moves.ResolvedHold(default, next_moves.NoUsablePace()))
+
+
+class WorkersNextMoveTests(unittest.TestCase):
+    def test_workers_move_to_a_chosen_claude_account_at_the_saved_percent(self) -> None:
+        _ = self.enterContext(patch.object(role_map, "is_role_map_host", return_value=True))
+        _ = self.enterContext(patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected ssh")))
+        fixture = set_up_fixture(self.addCleanup, quota_alert_test_support.CodexZeroEpisodeFixture())
+        _ = (fixture.root / ".claude.json").write_text("{}", encoding="utf-8")
+        create_claude_account("claude2", "fixture-claude@example.invalid")
+        entry = next_moves.set_first_next_move("workers", 1, "claude2")
+
+        with patch.dict(os.environ, {"QUOTA_TEST_ROLE": "", "MODELS_CONFIG_PUBLISH": "0"}):
+            _ = quota_alert.run_workers_next_moves(fixture.readings(fixture.now, left=2), fixture.now)
+            self.assertEqual(next_moves.read_next_moves(), (entry,))
+            self.assertEqual(quota_alert.registry_assignments()["direct"], "codex")
+            self.assertEqual(moves.read_moves(), [])
+
+            _ = quota_alert.run_workers_next_moves(fixture.readings(fixture.now, left=1), fixture.now)
+            self.assertEqual(next_moves.read_next_moves(), ())
+            self.assertEqual(quota_alert.registry_assignments()["direct"], "claude")
+            self.assertEqual(role_map.read_role_map().workers_claude,
+                             role_map.NamedWorkersClaudeAccount("claude2", quota_alert.OPERATOR_CLAUDE_ROUTE_END))
+
+            _ = quota_alert.run_workers_next_moves(fixture.readings(fixture.now, left=1), fixture.now)
+
+        request, confirmation = moves.read_moves()
+        assert request["kind"] == "requested"
+        assert confirmation["kind"] == "confirmed"
+        self.assertEqual((request["tool"], request["subject"], request["from"], request["to"]),
+                         ("claude", "workers", "codex1", "claude2"))
+        self.assertEqual((request.get("request_id"), request.get("cause"), request["why"]),
+                         (entry.id, "by hand", f"nate: queued workers move {entry.id}"))
+        self.assertEqual(confirmation["move_id"], request["move_id"])
+        fixture.swap.assert_not_called()
