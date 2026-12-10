@@ -82,8 +82,20 @@ The newest saved reading must be at most 15 minutes old.
 The weekly balance used for the forecast must come from the current weekly window.
 An in-use Claude account qualifies when its remaining weekly quota is at or below the threshold and the forecast falls before its weekly reset.
 The quota check sends at most one expiry push per account per weekly period.
-Both pushes use the same scheduled move coverage rule.
+Both pushes stay silent when each Claude group on the account has a queued move to a target with capacity.
+The capacity check applies to moves set at 0% and uses only target evidence.
+The check includes producers, showrunners, and units.
+The low quota push requires units or showrunners on the account.
+The low quota check reads the current role selections after it runs due moves.
+It excludes roles that now select a different account.
 Role history removes consumed entries from coverage.
+Both pushes stay silent when the move queue is unreadable.
+The check reports unavailable role history and leaves recovery to the move runner.
+It uses the target's login end time and quota from the usage store.
+A target with an expired login or an applicable unresolved refusal does not cover the move.
+A passed target reset counts as a full window.
+The check starts no live quota read and changes no move.
+When a target cannot accept the role, the push names the target and gives the reason.
 The phone push title names the account, its roles, and the estimated time, for example `claude1 (units) runs out Mon 18:59`.
 The roles use the Accounts page names and order.
 The title shows the time alone for today and the weekday and time for later days.
@@ -260,10 +272,8 @@ Claude groups can share an account.
 Codex producers use the workers account.
 Claude producers use the producers account when it has a selection.
 They use the showrunners account until the first producers selection.
-Until the 6b publication, `[producer_defaults] model` selects the producer default.
-After publication, `[roles] producer.model` selects the producer default.
-When an account move starts a Claude session, it uses the role window from `[compact_windows]` until publication.
-After publication, it uses the role's `.compact_window` setting in `[roles]`.
+The `producer` key in `[roles]` selects the producer default.
+When an account move starts a Claude session, it uses the role window from `[compact_windows]`.
 The Roles table shows each role's compaction point in whole thousands of tokens.
 The tooltip shows the exact window and compaction point.
 The pencil opens the max context editor.
@@ -327,10 +337,8 @@ Recorded provider refusals block a destination until the refusal resolves.
 A refusal for one model family blocks only work of that family.
 When the family is not known, any unresolved family refusal blocks the destination.
 `group_family()` reads a group's family from the staff model setting in `config/models.conf`.
-Until the 6b publication, it reads `[producer_defaults] model` for producers.
-It reads `[production.claude] director` for units and `[production.claude] showrunner` for showrunners.
-After publication, it reads `producer.model`, `unit.model`, and `showrunner.model` in `[roles]`.
-A named model row in `[roles]` uses `role.instance.model`.
+It reads `producer`, `unit`, and `showrunner` in `[roles]`.
+A named model row in `[roles]` uses `role.instance`.
 An unreadable setting gives an unknown family.
 Fable work needs room in the all-model weekly window and the Fable weekly window.
 This rule also applies to a group that launches Fable and other models.
@@ -608,29 +616,23 @@ The Mac forwards edits instead of maintaining a second queue.
 
 Without a queued workers move, a quota refusal can select another Codex account when the workers account cannot work.
 Credit policy determines whether an exhausted account can continue.
-Worker assignment fallback to Claude remains separate from the selected Codex account.
-`codex_workers.move_to_claude` in `config/accounts.conf` controls that fallback.
-The shipped value and the absent default are `off`.
-Set the key to `on` to restore the previous automatic fallback for live roles.
-With `off`, the quota pass keeps the saved family and follows the no-worker mode rules below.
-Routing returns only when the selected Codex account can work and its refusal has resolved.
-An owned workers refusal checks `codex_can_work` before it selects another account or routes work to Claude.
+The quota policy can move workers to another Codex account.
+An operator can change the worker family and account now or queue the move.
+The move journal records either operator action as a move by hand.
+An owned workers refusal checks `codex_can_work` before it selects another Codex account.
 Remaining allowance or a positive balance with credits on keeps the current account working.
-Login faults and refusals from other homes never route workers to Claude or start no-worker mode.
-The existing login fault notice stays unchanged.
+Login faults and refusals from other homes cannot start no-worker mode.
 No-worker mode requires exhaustion on the workers account and no alternate account from `accounts.pick`, except at weekly zero with credits off, where a failed move counts as no room.
 Unknown capacity cannot confirm exhaustion.
 The flag starts only on the workers-role host, `role_map.ROLE_MAP_HOST`.
-The refusal handler sets this flag independently of the first `NoRoomMove` entry and the Claude assignment switch.
+The refusal handler sets this flag independently of the first `NoRoomMove` entry.
 On the refusal path, a failed move does not start no-worker mode while another account has allowance or permitted credits. On the credits-off zero path, a failed move counts as no room and can start the mode.
 The saved flag triggers one broadcast to showrunners and unit directors on both machines.
 `config/accounts.conf` supplies `no_worker_mode_on` and `no_worker_mode_off`; `quota-alert` identifies the sender.
 Each producer that `no_worker_mode_fyi` names (`morty dwight`) gets one copy of each notice through `send.py`.
 The copy begins `FYI, no action:`; producers direct no workers.
 The ON notice directs directors to write code, run tests, and do reviews without assigning workers.
-Successful Codex recovery clears the flag and broadcasts OFF after the workers account and assignment restoration succeed.
-Recovery also clears the flag when no Claude assignment fallback was saved.
-An unfinished Claude switch or failed restoration retains the flag until recovery can finish.
+Codex recovery clears the flag after the workers account can accept work.
 The state context saves each flag change and releases the lock before it starts a separate broadcast unit.
 When the flag goes on after a refusal, the same step starts `scripts/production/worker_capacity.py stop` as a second transient unit.
 That command uses pane proof to stop the Codex workers of local parents.
@@ -704,12 +706,12 @@ The cleanup records completion only when the worker cleanup returns zero.
 A later quota pass retries a failed cleanup.
 It ends a recorded pass as `canceled`, even when the worker's pane is already closed.
 It closes the pane of a stopped worker when the close checks permit. Claude workers are not touched.
-Each affected director gets one stop report. A worker that is not proved stopped, or a pass that is not canceled, also goes to `faults_to`.
+Each affected director gets one stop report.
+The duty in `faults_to` receives alerts when a worker stop or pass cancellation remains unconfirmed.
 A live detached run without the stopped account's `CODEX_HOME` can continue. The report names its result file and its log.
 Its result goes to the director: `send.deliver_worker_text` sends the text for a stopped or closed worker to the holder and starts no worker.
 No command starts workers when the flag goes off; the next assign of a director starts its worker.
 
-The credits setting of the hold owner releases a credits-off hold: when `codex_credit_accounts` names the owner again, routing can return before the hold time.
 An unresolved refusal does not block the return when credits are on for the selected account and a reading taken after the refusal shows a credit balance.
 This rule is local to the return; `accounts.pick` and the next-move target check still treat that account as refused.
 The start uses `systemd-run --user --collect --quiet --no-block` with the user manager's environment.
@@ -722,7 +724,7 @@ The flag survives state reloads and suppresses repeated ON notices during the sa
 `agent-notes.timer` starts `agent-notes.service` 30 seconds after the preceding service finishes, with one-second timer accuracy.
 `scripts/maintenance/agent_notes_job.py` runs its quota part after the notes part.
 `config/agent_notes.conf` sets the quota and notes intervals to 120 seconds.
-Normal recovery takes about two to three minutes plus reading, restoration, and broadcast time.
+Normal recovery takes about two to three minutes plus reading and broadcast time.
 This interval is not a fixed reset-to-notice deadline; stale readings, failed moves, or interrupted jobs can delay OFF.
 Pane workers move under their dispatch lock with fresh pane evidence.
 A worker whose source account is the target returns `already on <target>` with exit 0; the move closes and starts nothing.
@@ -1199,12 +1201,13 @@ It does not wait for the detached counts fetch.
 Local session counts still use current local registry evidence.
 The [console Accounts page](review-links.md#accounts-page) defines the display and refresh behavior.
 
-Accounts distinguishes four pane launch warnings in status diagnostics.
+Pane scans keep proved startup quiet within the configured start limit.
+Worker panes use `direct.pane_agent_start_seconds`.
+Other panes use `shutdown.start_seconds`.
+When Codex still has no session identity at the limit, the scan reports unknown pane evidence and retains placement.
 
-- A row pane is starting.
-- A Codex pane is starting.
-- The row pane evidence is unknown.
-- The worker pane evidence is incomplete.
+Accounts records unknown row pane evidence and incomplete worker pane evidence from status diagnostics.
+It also recognizes the earlier row startup message.
 
 These warnings do not appear in Accounts Problems.
 `~/.local/state/accounts/launch_warnings.json` records the first example, first and last capture times, and read count for each warning kind.
@@ -1241,6 +1244,7 @@ A key that arrives through committed settings becomes shared unless the fixed li
 Unknown keys on one machine therefore do not block promotion on another machine.
 
 `NoticeHistory` stores `pending` or `accepted` per machine and key in `settings.local-key-notices.json`.
+`settings.conf` names the duty for local settings notices in `local_key_notice_to`.
 The filter records a pending notice but sends nothing.
 The normal refresh sends the notice later to the destination in `config/settings.conf`.
 Only the machine and key name enter the notice; the setting value stays local.
@@ -1348,6 +1352,44 @@ While a move waits for the quota check, the card and row show the same wait mess
 The page keeps the card closed across refreshes.
 When the move ends, the dialog replaces progress with the result and enables **Clear**.
 The card expires after `accounts_moves_shown_after_end_minutes`, which defaults to 10 minutes.
+
+### Profile pilot
+
+The pilot view at `?view=move-form` uses the same dialog for profile changes and account moves.
+The Role profiles card lists the configured role defaults and test members.
+The Accounts table and the matching Role profiles line open the same pilot form after the pilot data loads.
+Next opens the existing account form immediately for groups outside the pilot.
+Each test member has its own Move control.
+The listener enables role default changes when `ACCOUNTS_PROFILE_PILOT_REGISTRY` names its active registry.
+The installed registry cannot serve as the pilot registry.
+A role change applies the new default to test members that inherit it.
+A member change saves a named row in `config/models.conf` through the registry resolver.
+Remove deletes the named row and uses the inherited profile.
+Named designer and reviewer changes supply the profile for the next job.
+
+The family, model, and effort identify the destination profile.
+The Accounts picker lists account capacity for the chosen model and selects the destination.
+An editable role default can list account capacity when the test roster is empty.
+The list includes the picker's fallback when it selects one without fresh readings.
+Fable rows show the percent left in the Fable weekly window.
+The profile preview binds the member IDs, registry revision and destination.
+Accounts saves the original request and result in `profile-move-requests` beside the move journal.
+The publication record lets another listener recover the original request.
+The setting `profile_publication.peer_timeout_seconds` limits that read to 5 seconds by default.
+Move results show pending status until the controller can prove the destination or save a terminal result.
+
+When a Claude group profile stays the same, Save sends the existing account move request.
+Save can move now, schedule a move at a percent or reset, or clear the first scheduled move.
+The form lists the group's test members in the current family.
+A Codex pilot group uses Now and sends the scoped account request.
+The queue schedules moves to Codex accounts only for the aggregate workers group.
+A family, model, or effort change shows only Now and sends a profile move request.
+Restoring the original profile restores the previous account and timing choices.
+Member moves and worker role moves keep their exact scope and use Now.
+For a scoped account move, the controller selects test members in the destination family, including members with profile overrides.
+The preview shows the destination account and the profile each member keeps.
+The form checks for account changes in the preview. Save uses the same preview.
+The aggregate workers line uses the existing account controls.
 
 ## Token end dates
 

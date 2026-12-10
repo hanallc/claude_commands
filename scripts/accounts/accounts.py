@@ -28,7 +28,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from collections import Counter
 from contextvars import Context, ContextVar
 from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
-from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from enum import Enum, auto
@@ -2103,24 +2103,229 @@ def profile_preview_account(routes: RoleMap, family: member_launch.Family, group
 
 class ProfileMoveController(Protocol):
     def preview_move(self, scope: moves.ProfileMoveScope, target: moves.ProfileMoveTarget,
-                     request_id: str) -> moves.ModelPreview: ...
+                     request_id: str, *, pilot: bool = False, scheduled: bool = False) -> moves.ModelPreview: ...
 
     def apply_move(self, preview_id: str, request_id: str, *, scope: moves.ProfileMoveScope,
-                   target: moves.ProfileMoveTarget, form: bool = False, family: str = "") -> moves.ProfileMoveResult: ...
+                   target: moves.ProfileMoveTarget, digest: bool = False, family: str = "",
+                   pilot: bool = False, admission: AbstractContextManager[None] | None = None) -> moves.ProfileMoveResult: ...
 
 
 def preview_move(scope: moves.ProfileMoveScope, target: moves.ProfileMoveTarget,
-                 request_id: str) -> moves.ModelPreview:
+                 request_id: str, *, pilot: bool = False, scheduled: bool = False) -> moves.ModelPreview:
     """Use the operator profile controller for an Accounts preview."""
     controller = cast(ProfileMoveController, cast(object, import_module("scripts.agents.set_model")))
-    return controller.preview_move(scope, target, request_id)
+    return controller.preview_move(scope, target, request_id, pilot=pilot, scheduled=scheduled)
 
 
 def apply_move(preview_id: str, request_id: str, *, scope: moves.ProfileMoveScope,
-               target: moves.ProfileMoveTarget, form: bool = False, family: str = "") -> moves.ProfileMoveResult:
+               target: moves.ProfileMoveTarget, digest: bool = False, family: str = "",
+               pilot: bool = False, admission: AbstractContextManager[None] | None = None) -> moves.ProfileMoveResult:
     """Submit the same bound request as the operator interface."""
     controller = cast(ProfileMoveController, cast(object, import_module("scripts.agents.set_model")))
-    return controller.apply_move(preview_id, request_id, scope=scope, target=target, form=form, family=family)
+    return controller.apply_move(preview_id, request_id, scope=scope, target=target, digest=digest,
+                                 family=family, pilot=pilot, admission=admission)
+
+
+def queued_profile_due(entry: next_moves.ProfileNextMove, now: datetime, rows: Iterable[StatusRow],
+                       *, stale_after: timedelta) -> bool:
+    trigger = entry.trigger
+    if isinstance(trigger, next_moves.TargetReset):
+        return now >= trigger.at
+    row = next((row for row in rows if row.label == trigger.source), None)
+    if row is None:
+        return False
+    if trigger.measure is next_moves.QuotaMeasure.FABLE:
+        observation = row.fable_observation_time
+        return (isinstance(observation, FableObservationTime) and timedelta(0) <= now - observation.at <= stale_after
+                and isinstance(observation.reset, datetime) and now < observation.reset
+                and isinstance(row.fable_left_percent, (int, float)) and row.fable_left_percent <= trigger.percent)
+    return (isinstance(row.read_at, datetime) and timedelta(0) <= now - row.read_at <= stale_after
+            and isinstance(row.resets_at, datetime) and now < row.resets_at
+            and isinstance(row.weekly_left_percent, (int, float)) and row.weekly_left_percent <= trigger.percent)
+
+
+def profile_account_reset(row: StatusRow, now: datetime) -> datetime | None:
+    """Find the next saved weekly reset for a profile destination."""
+    reset = row.resets_at if isinstance(row.resets_at, datetime) else row.stored_weekly_reset
+    return reset if isinstance(reset, datetime) and now < reset else None
+
+
+def _profile_reset_usage_ready(entry: next_moves.ProfileNextMove, reset: datetime, *, fable: bool) -> bool:
+    reading = read_status(source=RefreshResetUsage(entry.target.account, reset, fable), include_upcoming_move_lines=False)
+    row = next((row for row in reading.rows if row.label == entry.target.account), None)
+    if (row is None or not isinstance(row.read_at, datetime) or row.read_at < reset
+            or not isinstance(row.weekly_left_percent, (int, float))):
+        return False
+    weekly_reset = row.resets_at if isinstance(row.resets_at, datetime) else row.stored_weekly_reset
+    if isinstance(weekly_reset, datetime) and weekly_reset <= reading.checked_at:
+        return False
+    if not fable:
+        return True
+    window = row.fable_observation_time
+    return (isinstance(window, FableObservationTime) and window.at >= reset
+            and (not isinstance(window.reset, datetime) or window.reset > reading.checked_at)
+            and isinstance(row.fable_left_percent, (int, float)))
+
+
+def _apply_queued_profile_move(entry: next_moves.ProfileNextMove) -> bool:
+    """Resume a recorded submission or make a fresh preview at the trigger."""
+    if not moves.is_profile_pilot_registry(entry.registry):
+        raise ValueError("Use the configured pilot registry to run this move.")
+    request = entry.controller_request
+    saved = moves.profile_submission_for_request(request)
+    if saved is None:
+        configuration = models_registry.preview_snapshot()
+        settings = models_registry.requested_model(entry.target.model, entry.target.effort, configuration)
+        known = refusals.registry_families(models_registry.parse_registry(configuration.text))
+        if isinstance(entry.trigger, next_moves.TargetReset):
+            fable = settings.kind == "claude" and refusals.model_family(settings.model, known) == refusals.FABLE_FAMILY
+            if not _profile_reset_usage_ready(entry, entry.trigger.at, fable=fable):
+                print(f"{entry.target.account}: waiting for quota after the reset", file=sys.stderr)
+                return False
+        capacity = profile_account_capacity(settings.kind, settings.model, known, datetime.now(timezone.utc))
+        if not any(choice.label == entry.target.account for choice in capacity.choices):
+            raise ValueError(f"{entry.target.account}: no capacity for {settings.model}")
+        preview = preview_move(entry.scope, entry.target, request, pilot=True)
+        if not preview["eligible"] or preview["profile"]["family"] != entry.family:
+            raise ValueError(preview["reason"] or "The queued profile is unavailable.")
+        preview_id = preview["preview_id"]
+    else:
+        preview_id = saved.preview_id
+    _ = apply_move(preview_id, request, scope=entry.scope, target=entry.target,
+                   family=entry.family, pilot=True, admission=next_moves.profile_queue_admission(entry))
+    saved = moves.profile_submission_for_request(request)
+    return saved is not None and bool(saved.result)
+
+
+def _run_queued_profile_move(entry: next_moves.ProfileNextMove) -> subprocess.CompletedProcess[str]:
+    if entry.registry_host == role_map.ROLE_MAP_HOST:
+        return _run_profile_with_registry(entry)
+    seconds = conf.read("accounts").whole("role_map_timeout_seconds")
+    command = "~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py " + shlex.join(
+        ("next-profile-run", entry.id))
+    return subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={seconds}", "-o", f"ServerAliveInterval={seconds}",
+         "-o", "ServerAliveCountMax=1", entry.registry_host, command],
+        stdin=subprocess.DEVNULL, text=True, capture_output=True, check=False)
+
+
+def _run_profile_with_registry(entry: next_moves.ProfileNextMove) -> subprocess.CompletedProcess[str]:
+    # The child selects the pilot registry without changing the watcher's configuration.
+    environment = {**os.environ, "MODELS_CONFIG_FILE": str(entry.registry),
+                   moves.PROFILE_PILOT_REGISTRY_ENV: str(entry.registry)}
+    return subprocess.run(
+        [sys.executable, str(SCRIPTS / "accounts/accounts.py"), "run-queued-profile", entry.id],
+        env=environment, text=True, capture_output=True, check=False)
+
+
+def _queued_profile_receipt(entry: next_moves.ProfileNextMove) -> Path:
+    return next_moves.next_moves_file().with_suffix(".profile-receipts") / entry.controller_request
+
+
+def _queued_profile_completed(entry: next_moves.ProfileNextMove) -> bool:
+    if entry.registry_host == role_map.ROLE_MAP_HOST:
+        receipt = moves.profile_submission_for_request(entry.controller_request)
+        if receipt is not None and receipt.result:
+            return True
+    return _queued_profile_receipt(entry).is_file()
+
+
+def _complete_queued_profiles(entries: tuple[next_moves.ProfileNextMove, ...]) -> list[str]:
+    completed = {entry.id for entry in entries if _queued_profile_completed(entry)}
+    if not completed:
+        return []
+    lines: list[str] = []
+    with next_moves.next_moves_lock():
+        for entry in next_moves.read_profile_next_moves():
+            if entry.id in completed:
+                next_moves.update_profile_next_move(entry, replace(entry, outcome="completed"))
+                _queued_profile_receipt(entry).unlink(missing_ok=True)
+                lines.append(f"{entry.scope.role}: ran profile move to {entry.target.account}")
+    return lines
+
+
+def _launch_queued_profile_moves(identities: tuple[str, ...]) -> None:
+    command = [sys.executable, str(SCRIPTS / "accounts/accounts.py"), "run-queued-profiles", *identities]
+    if shutil.which("systemd-run") is None:
+        _ = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        return
+    unit = "accounts-queued-profile-moves"
+    if subprocess.run(["systemctl", "--user", "is-active", "--quiet", unit], check=False).returncode == 0:
+        return
+    started = subprocess.run(["systemd-run", "--user", "--collect", "--quiet", f"--unit={unit}", *command],
+                             capture_output=True, text=True, check=False)
+    if started.returncode:
+        raise OSError(started.stderr.strip() or f"systemd-run exited with status {started.returncode}")
+
+
+def run_queued_profile_moves(now: datetime, *, dry_run: bool = False, detached: bool = False,
+                             account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS
+                             ) -> list[str]:
+    """Check receipts and select due profile entries."""
+    entries = next_moves.read_profile_next_moves()
+    lines = [] if dry_run else _complete_queued_profiles(entries)
+    if lines:
+        entries = next_moves.read_profile_next_moves()
+    if not entries:
+        return lines
+    account_config = read_account_settings(account_config)
+    stale_after = timedelta(minutes=account_config.whole("usage_stale_minutes"))
+    admitted = {entry.id for entry in entries if next_moves.profile_move_admitted(entry)}
+    pending = [entry for entry in entries if entry.id not in admitted]
+    rows: tuple[StatusRow, ...] = ()
+    if any(isinstance(entry.trigger, next_moves.ProfilePercent) for entry in pending):
+        rows = read_status(source=StoredUsageOnly(), include_upcoming_move_lines=False, account_config=account_config).rows
+    due = tuple(entry.id for entry in entries if entry.id in admitted
+                or queued_profile_due(entry, now, rows, stale_after=stale_after))
+    if dry_run:
+        return [f"{entry.scope.role}: would run profile move to {entry.target.account}" for entry in entries
+                if entry.id in due]
+    if not due:
+        return lines
+    if detached:
+        try:
+            _launch_queued_profile_moves(due)
+        except OSError as error:
+            lines.append(f"Profile move queue: {error}")
+        return lines
+    lines.extend(_run_due_profile_moves(due))
+    lines.extend(_complete_queued_profiles(entries))
+    return lines
+
+
+def _run_due_profile_moves(identities: tuple[str, ...]) -> list[str]:
+    """Run the selected moves with one worker on the queue host."""
+    if not role_map.is_role_map_host():
+        return []
+    lines: list[str] = []
+    with next_moves.profile_moves_run_lock() as locked:
+        if locked is file_lock.LockResult.BUSY:
+            return []
+        for identity in identities:
+            entry = next((entry for entry in next_moves.read_profile_next_moves() if entry.id == identity), None)
+            if entry is None or _queued_profile_completed(entry):
+                continue
+            try:
+                result = _run_queued_profile_move(entry)
+            except OSError as error:
+                lines.append(f"{entry.scope.role}: {error}")
+                continue
+            reason = result.stderr.strip()
+            with next_moves.next_moves_lock():
+                current = next((item for item in next_moves.read_profile_next_moves() if item.id == entry.id), None)
+                if current is None:
+                    continue
+                if result.returncode == 0:
+                    if not _queued_profile_completed(current):
+                        receipt = _queued_profile_receipt(current)
+                        receipt.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                        receipt.touch(mode=0o600, exist_ok=True)
+                    continue
+                if result.returncode == 3 and not next_moves.profile_move_admitted(current):
+                    next_moves.update_profile_next_move(current, replace(current, outcome="refused", reason=reason))
+            lines.append(f"{entry.scope.role}: {reason or 'The profile move is pending.'}")
+    return lines
 
 
 def check_profile_switch_account(family: member_launch.Family, label: str) -> AccountSelection:
@@ -2767,25 +2972,28 @@ class LegacyHomeLaunch:
 
 
 @role_map.role_map_command
-def account_for_unscoped_launch(environment: Mapping[str, str], *, workers: bool = False) -> ClaudeLaunchAccount | LegacyHomeLaunch:
+def account_for_unscoped_launch(environment: Mapping[str, str], *, workers: bool = False,
+                                prepare: bool = True) -> ClaudeLaunchAccount | LegacyHomeLaunch:
     """Use a named workers route, else retain the caller or showrunners choice."""
     if workers:
         target = read_role_map().workers_claude
         if isinstance(target, role_map.NamedWorkersClaudeAccount) and datetime.now(timezone.utc) < target.until:
             selected = claude_workers_account(target.label)
-            _ = prepare_claude_launch(target.label, resume=True)
+            if prepare:
+                _ = prepare_claude_launch(target.label, resume=True)
             return selected
     configured = environment.get("CLAUDE_CONFIG_DIR", "")
     if not configured:
         if account.claude_account(main_config_dir()) is not None:
             return LegacyHomeLaunch()
-        return account_for_group_launch("showrunner", resume=False)
+        return account_for_group_launch("showrunner", resume=False, prepare=prepare)
     identity = account_identity(agent_accounts.ClaudeConfigHome(
         Path(configured).expanduser(), agent_accounts.ClaudeConfigLayout.EXPLICIT))
     if not isinstance(identity, agent_accounts.NumberedAccount):
         raise AccountsError("accounts: caller has no numbered Claude account")
     directory = claude_account_dir(identity.label)
-    _ = prepare_claude_launch(identity.label, resume=False)
+    if prepare:
+        _ = prepare_claude_launch(identity.label, resume=False)
     return NamedAccount(identity.label, directory)
 
 
@@ -2987,6 +3195,8 @@ class PickReason:
     weekly: ReadingWindow | NoWindow
     five_hour: ReadingWindow | NoWindow
     status: str
+    has_room: bool = False
+    fable: ReadingWindow | NoWindow = field(default_factory=NoWindow)
 
 
 @dataclass(frozen=True)
@@ -3133,7 +3343,7 @@ def pick(tool: Literal["claude", "codex"], now: datetime, *, exclude: frozenset[
             available.append(PickedAccount(label, directory, reading.weekly.left, reading.weekly.reset))
             if tool == "codex" and _codex_reading_can_work(reading, now, agent_accounts.CreditsOff()):
                 allowance_available.add(label)
-        reasons.append(PickReason(label, weekly, five, reason))
+        reasons.append(PickReason(label, weekly, five, reason, bool(available and available[-1].label == label), fable))
     if not any_fresh:
         default_label = home_account_label(tool) if tool == "codex" else (fallback[0].label if fallback else "")
         preferred = keep.label if isinstance(keep, KeepAccount) else default_label
@@ -3158,6 +3368,29 @@ def pick(tool: Literal["claude", "codex"], now: datetime, *, exclude: frozenset[
                 -item.weekly_left, item.label)
     chosen = min(available, key=order)
     return replace(chosen, reasons=tuple(replace(reason, status="picked") if reason.label == chosen.label else reason for reason in reasons))
+
+
+@dataclass(frozen=True)
+class ProfileAccountCapacity:
+    picked: str
+    choices: tuple[PickReason, ...]
+
+
+def profile_account_capacity(tool: member_launch.Family, model: str, model_families: frozenset[str],
+                             now: datetime) -> ProfileAccountCapacity:
+    """List ready accounts and keep the account that the picker selects."""
+    family = refusals.model_family(model, model_families) if tool == "claude" else refusals.UNKNOWN_FAMILY
+    result = pick(tool, now, family=family)
+    picked = result.label if isinstance(result, PickedAccount) else ""
+    choices = tuple(reason for reason in result.reasons if reason.has_room or reason.label == picked)
+    return ProfileAccountCapacity(picked, choices)
+
+
+def scheduled_profile_destination(label: str, family: member_launch.Family) -> str:
+    """Use the account queue's destination checks without a quota check."""
+    _ = numbered_account_label(label, family)
+    validate_workers_move_target(label)
+    return label
 
 
 def codex_destination_uses_credits(chosen: PickedAccount, now: datetime) -> bool:
@@ -3513,7 +3746,6 @@ def placement(group: ClaudeGroup, now: datetime, *, exclude: frozenset[str] = _N
 def group_family(group: ClaudeGroup) -> refusals.ModelFamily | refusals.UnknownFamily:
     """Read the group's model family from the staff model setting in the model registry.
 
-    Producers use producer_defaults.model; showrunners and unit directors use [production.claude].
     An unreadable setting gives an unknown family.
     """
     families = group_model_families(group)
@@ -3536,7 +3768,7 @@ def group_model_families(group: ClaudeGroup) -> frozenset[refusals.ModelFamily |
         if section != "roles" or not key.startswith(role + ".") or not key.endswith(".model"):
             continue
         try:
-            profile = models_registry.parse_role_profile(value)
+            profile = models_registry.parse_role_profiles(value)[0]
         except ValueError:
             families.add(refusals.UNKNOWN_FAMILY)
         else:
@@ -5772,7 +6004,16 @@ class StoredUsageOnly:
     """Observe saved usage and roles without starting processes or networking."""
 
 
-UsageSource = RefreshStaleUsage | StoredUsageOnly
+@dataclass(frozen=True)
+class RefreshResetUsage:
+    """Refresh the destination if its quota predates the reset."""
+
+    label: str
+    reset: datetime
+    fable: bool
+
+
+UsageSource = RefreshStaleUsage | StoredUsageOnly | RefreshResetUsage
 REFRESH_STALE_USAGE = RefreshStaleUsage()
 
 
@@ -5785,13 +6026,32 @@ def _stored_usage(
     stored = usage_store.load()
     if isinstance(source, StoredUsageOnly):
         return stored
+
+    def needs_refresh(label: str, usage: usage_store.StoredUsage | None) -> bool:
+        if isinstance(source, RefreshResetUsage):
+            if label != source.label:
+                return False
+            read = _read_at(usage)
+            if read is None or read < source.reset:
+                return True
+            weekly = usage.get("weekly") if usage is not None else None
+            if weekly is None or not _is_current(weekly, now):
+                return True
+            if source.fable:
+                window = usage.get("weekly_fable") if usage is not None else None
+                observed = _stored_time(window["at"]) if window is not None else None
+                if window is None or observed is None or observed < source.reset or not _is_current(window, now):
+                    return True
+        return _is_stale(usage, now, account_config=account_config)
+
     stale = [
         status.config_dir for status in statuses
-        if status.login and _is_stale(stored.get(usage_store.key("Claude", status.login)), now, account_config=account_config)
+        if status.login and needs_refresh(status.label, stored.get(usage_store.key("Claude", status.login)))
     ]
     stale_codex = [status.home for status in codex
-                   if status.login and (_is_stale(stored.get(usage_store.key("Codex", status.login)), now, account_config=account_config)
-                       or _credit_reading(stored.get(usage_store.key("Codex", status.login),
+                   if status.login and (needs_refresh(status.label, stored.get(usage_store.key("Codex", status.login)))
+                       or isinstance(source, RefreshStaleUsage)
+                       and _credit_reading(stored.get(usage_store.key("Codex", status.login),
                            usage_store.StoredUsage()), now, account_config=account_config).in_use == "stale")]
     if stale or stale_codex:
         with ThreadPoolExecutor() as pool:
@@ -6105,6 +6365,11 @@ class UpcomingMoves:
 
 
 @dataclass(frozen=True)
+class LocalSessionsNotObserved:
+    """This status reading has no local session observation."""
+
+
+@dataclass(frozen=True)
 class StatusReading:
     rows: tuple[StatusRow, ...]
     notes: tuple[str, ...]
@@ -6119,6 +6384,7 @@ class StatusReading:
     live_claude_accounts: frozenset[tuple[str, str]] = frozenset()
     # The notes that ask nate for a step by hand, such as a login. Other notes are faults.
     hand_steps: tuple[str, ...] = ()
+    local_sessions: LocalRoleSessions | LocalSessionsNotObserved = field(default_factory=LocalSessionsNotObserved)
 
 
 @dataclass(frozen=True)
@@ -6367,9 +6633,9 @@ class BoardColumn(TypedDict):
 
 
 class BoardGroup(TypedDict):
-    """A Claude group that this account line serves; the console Accounts page sets its next move."""
+    """The group whose next move this account line can set."""
     account: str
-    group: ClaudeGroup
+    group: role_map.Role
 
 
 class BoardRow(TypedDict):
@@ -6769,7 +7035,7 @@ def _account_board_rows(row: StatusRow, reading: StatusReading, *, account_confi
         if role in row.inherited_roles:
             cells["roles"].append(_span(" (inherited)"))
         line = BoardRow(cells=cells)
-        if row.tool == "claude" and role in row.selected_roles and role in CLAUDE_GROUPS:
+        if role in row.selected_roles and (role == "workers" or (row.tool == "claude" and role in CLAUDE_GROUPS)):
             line["group"] = BoardGroup(account=row.label, group=role)
         lines.append(line)
     return lines
@@ -6806,19 +7072,18 @@ class BoardNextMoveTarget:
 
 def account_board_next_move(
     row: BoardRow, first: FirstNextMoveEntries | NextMovesUnavailable,
-) -> BoardNextMoveTarget | NextMovesUnavailable | Literal["unselected", "none", "auto"]:
+) -> BoardNextMoveTarget | NextMovesUnavailable | Literal["unselected", "none"]:
     """Find the next move state shared by rendering and sorting."""
     editable = row.get("group")
-    role = "".join(span["text"] for span in row["cells"]["roles"])
-    if editable is None and role != "workers ✓":
+    if editable is None:
         return "unselected"
     if isinstance(first, NextMovesUnavailable):
         return first
-    group = editable["group"] if editable else "workers"
+    group = editable["group"]
     if entry := first.entries.get(group):
         return BoardNextMoveTarget(next_moves.target_label(entry),
                                    entry.at_reset if isinstance(entry, next_moves.ClaudeGroupMove) else next_moves.NO_TARGET_RESET)
-    return "none" if editable else "auto"
+    return "none"
 
 
 def account_board_sort_orders(reading: StatusReading, board: Board) -> dict[str, list[AccountRowPlacement]]:
@@ -7676,8 +7941,13 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
         usage_rows.append(row)
         for problem in _read_failure_problem(row, zone, status.startup if isinstance(status, CodexStatus) else NO_STARTUP_FAILURE, now=now, account_config=account_config):
             _observe_status_problem(_usage_problem_identity(problem, row, status))
+    workers_claude_label = ""
     try:
         groups = group_accounts()
+        workers_claude = read_role_map().workers_claude
+        if (isinstance(workers_claude, role_map.NamedWorkersClaudeAccount) and now < workers_claude.until
+                and any(status.label == workers_claude.label for status in statuses)):
+            workers_claude_label = workers_claude.label
     except AccountsError as error:
         if isinstance(source, RefreshStaleUsage):
             raise
@@ -7695,11 +7965,13 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
     group_directories = _claude_role_directories(groups, report_problem=report_role_problem)
     all_statuses: list[AccountStatus | CodexStatus] = [*statuses, *codex]
     rows = tuple(
-        replace(row, roles=(status.role,) if status.role in (CODEX_ROLE, "spare") else (),
+        replace(row, roles=(("spare" if workers_claude_label else status.role),)
+                if status.role in (CODEX_ROLE, "spare") else (),
                 limit_reset_count=_codex_limit_reset_count(status.label))
         if isinstance(status, CodexStatus)
         else replace(row, roles=tuple(group for group, directory in group_directories.items()
-                                      if status.config_dir == directory))
+                                      if status.config_dir == directory)
+                     + (("workers",) if status.label == workers_claude_label else ()))
         for row, status in zip(usage_rows, all_statuses, strict=True)
     )
     local_sessions = _read_local_role_sessions(groups, include_models=include_models,
@@ -7756,7 +8028,8 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
             *_move_status_lines(moves.account_moves(journal), zone, account_config=account_config), *_routing_status_lines(journal, zone))
     return StatusReading(rows, tuple(notes), detail_lines, zone, now, tuple(represented_stderr), session_inputs,
                          claude_registry_unreadable=counts.claude_registry_unreadable,
-                         live_claude_accounts=local_sessions.live_claude_accounts, hand_steps=hand_steps)
+                         live_claude_accounts=local_sessions.live_claude_accounts, hand_steps=hand_steps,
+                         local_sessions=local_sessions)
 
 
 @dataclass
@@ -7867,7 +8140,6 @@ class DiagnosticStream(io.StringIO):
 
 class LaunchWarningKind(Enum):
     ROW_PANE_STARTING = (r"herdr (?P<location>[^:\s]+:\S+): pane is starting", "pane is starting")
-    CODEX_PANE_STARTING = (r"herdr (?P<location>pid [0-9]+): pane is starting", "pane is starting")
     ROW_PANE_EVIDENCE_UNKNOWN = (
         r"herdr (?P<location>[^:\s]+:\S*) tab \S*: pane evidence is unknown: .*; row placement retained",
         "pane evidence is unknown; row placement retained",
@@ -7882,7 +8154,7 @@ class LaunchWarningKind(Enum):
         self.message = message
 
     def example(self, location: str) -> str:
-        if re.fullmatch(r"(?:[A-Za-z0-9_.-]+:w[0-9]+:p[A-Za-z0-9]+|pid [0-9]+)", location):
+        if re.fullmatch(r"[A-Za-z0-9_.-]+:w[0-9]+:p[A-Za-z0-9]+", location):
             return f"herdr {location}: {self.message}"
         return self.message
 
@@ -8011,6 +8283,9 @@ def _load_launch_warning_record(path: Path, day: date) -> LaunchWarningRecord:
         if not isinstance(warnings, dict):
             raise ValueError("expected launch warnings for the day")
         for name, value in cast(dict[str, object], warnings).items():
+            if name == "CODEX_PANE_STARTING":
+                sanitized = True
+                continue
             kind = LaunchWarningKind[name]
             if not isinstance(value, dict):
                 raise ValueError("expected a launch warning observation")
@@ -8264,6 +8539,12 @@ def status_report(*, detail: bool = False, source: UsageSource = REFRESH_STALE_U
 
 
 @dataclass(frozen=True)
+class DocumentJobSession:
+    role: Literal["designer", "reviewer"]
+    name: str
+
+
+@dataclass(frozen=True)
 class LocalRoleSessions:
     """One local observation supplies counts and detail output."""
 
@@ -8280,7 +8561,31 @@ class LocalRoleSessions:
     live_claude_accounts: frozenset[tuple[str, str]] = frozenset()
     running_since: dict[Path, datetime] = field(default_factory=dict)
     native_account_problems: tuple[str, ...] = ()
+    document_workers: dict[str, DocumentJobSession] = field(default_factory=dict)
     live_code_mode_sessions: frozenset[tuple[Path, str]] = frozenset()
+
+
+def _observed_document_jobs(membership: staff.StaffSnapshot, identities: set[str]) -> dict[str, DocumentJobSession]:
+    from scripts.production import staff
+
+    jobs: dict[str, DocumentJobSession] = {}
+    for identity in identities:
+        active = staff.resolve_document_job(membership, identity)
+        if not isinstance(active, staff.ActiveDocumentJob) or active.owner.row.kind != "worker":
+            continue
+        from scripts.astra import astra_work
+
+        job_id = active.binding.job_id
+        try:
+            # The pending record also locates reviews stored outside the standard job folder.
+            pending = astra_work.job_folder(job_id).parent / "pending" / job_id
+            folder = Path(pending.read_text(encoding="utf-8").strip())
+            job = astra_work.read_document_job(folder)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if job.id == job_id and isinstance(job.outcome, astra_work.JobStillRunning):
+            jobs[identity] = DocumentJobSession(active.binding.role, active.owner.row.name)
+    return jobs
 
 
 def _model_fields(value: object) -> dict[str, object]:
@@ -9032,10 +9337,13 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
             if (include_models and (not test_producer or isinstance(activity, session_state.LiveActivity))
                     and isinstance(model := model_reader.codex(directory, member.current_session), ObservedSessionModel)):
                 models[directory, member.current_session] = model
+    worker_ids = {identity for (_, role), states in counts.items() if role == "workers" for identity in states}
+    document_workers = _observed_document_jobs(membership, worker_ids)
     return LocalRoleSessions(counts, members, tuple(str(path) for path in sorted(inputs)),
                              tuple(session_lines), (), bool(registry.unreadable), frozenset(live), models, names,
                              frozenset(running_claude_folders), live_claude_accounts, running_since,
-                             tuple(native_account_problems), live_code_mode_sessions=frozenset(live_code_mode_sessions))
+                             native_account_problems=tuple(native_account_problems), document_workers=document_workers,
+                             live_code_mode_sessions=frozenset(live_code_mode_sessions))
 
 
 def _count_role_sessions(rows: tuple[StatusRow, ...], observed: LocalRoleSessions) -> tuple[tuple[StatusRow, ...], tuple[str, ...]]:
@@ -9641,9 +9949,22 @@ def validate_next_move_target(entry: next_moves.NextMove) -> None:
         for target in (entry.to, *entry.fallback_targets):
             _ = claude_account_dir(target)
     elif isinstance(entry.to, next_moves.CodexWorkersTarget):
-        _ = check_codex_target(entry.to.label, accounts_home() / ".codex", repair=False)
+        validate_workers_move_target(entry.to.label)
     elif isinstance(entry.to.account, next_moves.ClaudeWorkersTarget):
-        _ = claude_workers_account(entry.to.account.label)
+        validate_workers_move_target(entry.to.account.label)
+
+
+def validate_workers_move_target(label: str) -> None:
+    """Check a numbered workers destination without changing its folder."""
+    if _label_is(label, "codex"):
+        _ = check_codex_target(label, accounts_home() / ".codex", repair=False)
+    else:
+        _ = claude_workers_account(label)
+
+
+def has_move_target(label: str, family: Literal["claude", "codex"]) -> bool:
+    """Check if the account has a numbered label and a readable login note."""
+    return _label_is(label, family) and isinstance(_account_note(label), ExpectedAccountLogin)
 
 
 def _completion_plan_for_current_selection() -> str:
@@ -9720,6 +10041,10 @@ def _move_back(batch_id: str, account_config: conf.ConfigRead) -> int:
 
 class ConsoleMoveLauncher(Protocol):
     def __call__(self, arguments: list[str], task: str, *, program: Path, initiator: moves.MoveInitiator) -> Path: ...
+
+
+class ConsoleWorkersMove(Protocol):
+    def __call__(self, target: str, *, initiator: str) -> None: ...
 
 
 _GROUP_MOVE_COMMANDS = ("completion-plan-read", "stop-move", "group-completion-paused",
@@ -9822,9 +10147,15 @@ def _member_pin_command(arguments: list[str]) -> int:
             requested = moves.MemberMoveRequest(operation, revision, label, driver)
             print(moves.admit_authority_member_move(member, moves.AccountSelectionAdmission(group), requested, source))
         case ["member-pin-write", identity, "units" | "showrunners" | "producers" | "workers" as group, label,
-              "test-role", "move" | "rollback" as action, revision] if moves.development_move_member(identity):
+              "test-role", "move" | "rollback" | "profile" as action, revision] if moves.development_move_member(identity):
             if not moves.pin_member(staff.StaffId(identity), group, label, action=moves.MemberPinAction(action),
                                     expected_revision=revision, test_pin=True):
+                print("changed")
+        case ["member-pin-write", identity, "units" | "showrunners" | "producers" | "workers" as group, label,
+              "test-role", "paused-profile", "move" | "profile" as action, "stage" | "publish" as phase,
+              operation] if moves.development_move_member(identity):
+            if not moves.pin_member(staff.StaffId(identity), group, label, action=moves.MemberPinAction(action),
+                                    paused_profile=moves.PausedProfilePin(operation, phase == "stage"), test_pin=True):
                 print("changed")
         case ["member-pin-write", "test-role", "units" | "showrunners" | "producers" as group, "expire" | "expire-stale" as verb,
               selection_id, *members]:
@@ -9880,9 +10211,67 @@ def shared_recovery_move(row: staff.StaffRow) -> moves.PendingMoveRequest | move
         moves.LatestMoveRequest(operation, target, explicit_group_scope=True, source_account=source))
 
 
+def _profile_queue_command(argv: list[str]) -> int:
+    if not role_map.is_role_map_host():
+        return 2
+    try:
+        if argv == ["next-profile-read"]:
+            print(json.dumps([next_moves.encode_profile_next_move(entry) for entry in next_moves.profile_next_move_status()]))
+        elif argv[0] == "next-profile-write" and len(argv) == 2:
+            next_moves.add_profile_next_move(next_moves.decode_profile_next_move(argv[1]))
+        elif argv[0] == "next-profile-cancel" and len(argv) in (3, 4):
+            host = argv[3] if len(argv) == 4 else role_map.ROLE_MAP_HOST
+            next_moves.cancel_profile_next_move(Path(argv[1]), argv[2], registry_host=host)
+        elif argv[0] == "next-profile-admit" and len(argv) == 3:
+            next_moves.admit_remote_profile_next_move(argv[1], argv[2])
+        else:
+            raise next_moves.NextMoveError("Select one queued profile move.")
+    except ValueError as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    except OSError as error:
+        print(str(error), file=sys.stderr)
+        return 255
+    return 0
+
+
+def _run_one_queued_profile(argv: list[str]) -> int:
+    from scripts.production import staff
+
+    if len(argv) != 2:
+        return 2
+    entry = None
+    try:
+        entry = next((entry for entry in next_moves.read_profile_next_moves() if entry.id == argv[1]), None)
+        if entry is None or entry.registry_host != next_moves.profile_registry_host():
+            return 1
+        if argv[0] == "next-profile-run":
+            result = _run_profile_with_registry(entry)
+            print(result.stdout, end="")
+            print(result.stderr, end="", file=sys.stderr)
+            return result.returncode
+        return 0 if _apply_queued_profile_move(entry) else 1
+    except (ValueError, staff.StaffRefused) as error:
+        print(str(error), file=sys.stderr)
+        if entry is not None and not entry.started and moves.profile_submission_for_request(entry.controller_request) is None:
+            return 3
+        return 1
+    except OSError as error:
+        print(str(error), file=sys.stderr)
+        return 1
+
+
 @role_map.role_map_command
 def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS,
          move_initiator: moves.MoveInitiator = moves.MoveInitiator.HAND) -> int:
+    if argv[:1] in (["next-profile-read"], ["next-profile-write"], ["next-profile-cancel"], ["next-profile-admit"]):
+        return _profile_queue_command(argv)
+    if argv[:1] == ["run-queued-profiles"]:
+        for line in _run_due_profile_moves(tuple(argv[1:])):
+            print(line)
+        return 0
+    if argv[:1] in (["run-queued-profile"], ["next-profile-run"]):
+        return _run_one_queued_profile(argv)
     if argv[:1] == ["member-move-claim"]:
         from scripts.production import staff
 
@@ -10024,11 +10413,13 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
                     raise AccountsError("accounts: next-write requires one entry")
                 entry = entries[0]
                 if options.replace_first:
-                    if not isinstance(entry, next_moves.ClaudeGroupMove):
-                        raise AccountsError("accounts: --replace-first requires a Claude group")
-                    _ = claude_account_dir(entry.to)
-                    entry = next_moves.set_first_next_move(entry.group, entry.at_percent, entry.to, measure=entry.measure,
-                                                           at_reset=entry.at_reset)
+                    if isinstance(entry, next_moves.ClaudeGroupMove):
+                        _ = claude_account_dir(entry.to)
+                        entry = next_moves.set_first_next_move(entry.group, entry.at_percent, entry.to,
+                                                               measure=entry.measure, at_reset=entry.at_reset)
+                    else:
+                        validate_next_move_target(entry)
+                        entry = next_moves.set_first_next_move("workers", entry.at_percent, next_moves.target_label(entry))
                 else:
                     validate_next_move_target(entry)
                     next_moves.insert_next_move(entry, options.insertion)
@@ -10109,10 +10500,10 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
                 raise AccountsError("accounts: --bare requires claude or codex without an account label")
             return exec_account(options.label, options.claude_args, probe=options.probe, account_config=account_config) or 0
         if options.action == "console-group-move":
-            group = cast(ClaudeGroup, options.group)
+            group, label = options.group, options.label
             with (options.move_log.open("a", encoding="utf-8") as output,
                   redirect_stdout(output), redirect_stderr(output)):
-                return main(["move", group, options.label], account_config=account_config,
+                return main(["move", group, label], account_config=account_config,
                             move_initiator=moves.MoveInitiator.CONSOLE)
         if options.action == "move":
             if options.session == "workers":

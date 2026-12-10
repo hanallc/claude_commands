@@ -6,11 +6,14 @@ import argparse
 import json
 import os
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import Future
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from threading import Thread
 from typing import Literal, Never, TypedDict, cast, override
 
+from scripts.accounts import role_map
 from scripts.agents import remote
 from scripts.agents.inventory import CheckoutState, Host, InvalidInventory, Inventory, inventory, parse_inventory
 from scripts.herdr import herdr
@@ -121,21 +124,76 @@ def _peer_kept_workers(output: str) -> dict[str, list[str]]:
     return result
 
 
+@dataclass(frozen=True)
+class PeerStatusAuthority:
+    membership: staff.StaffSnapshot
+    accounts: role_map.RoleMap
+
+    def encode(self) -> str:
+        return json.dumps({
+            "staff": self.membership.encode(),
+            "role_map": role_map.encode_role_map(self.accounts),
+        })
+
+
+@dataclass(frozen=True)
+class ReadStatusAuthority:
+    """Read staff and roles from their authorities during status."""
+
+
+def peer_status_authority() -> PeerStatusAuthority | ReadStatusAuthority:
+    """Supply staff and roles from the production staff owner."""
+    if not staff.provides_peer_authority():
+        return ReadStatusAuthority()
+    try:
+        roles = role_map.read_role_map()
+    except role_map.RoleMapUnavailable:
+        return ReadStatusAuthority()
+    return PeerStatusAuthority(staff.authority_snapshot(), roles)
+
+
+def decode_peer_status_authority(text: str) -> PeerStatusAuthority | ReadStatusAuthority:
+    """Decode the peer's staff and roles together."""
+    try:
+        value = cast(object, json.loads(text))
+        if not isinstance(value, dict):
+            return ReadStatusAuthority()
+        document = cast(dict[str, object], value)
+        membership, roles = document.get("staff"), document.get("role_map")
+        if not isinstance(membership, str) or not isinstance(roles, str):
+            return ReadStatusAuthority()
+        accounts = role_map.decode_role_map_strict(roles)
+        record = staff.decode_authority_snapshot(membership)
+    except (OSError, ValueError, RecursionError):
+        return ReadStatusAuthority()
+    return PeerStatusAuthority(record, accounts)
+
+
+@contextmanager
+def status_authority(reading: PeerStatusAuthority | ReadStatusAuthority) -> Generator[None]:
+    """Use the supplied staff and roles for this status command."""
+    with ExitStack() as scope:
+        if isinstance(reading, PeerStatusAuthority):
+            _ = scope.enter_context(staff.supplied_snapshot(reading.membership))
+            _ = scope.enter_context(role_map.supplied_role_map(reading.accounts))
+        yield
+
+
 def _status(selected: Account, here: bool) -> list[tuple[MachineStatusReport, dict[str, list[str]]]]:
     if here:
-        reading: staff.PeerStatusAuthority | staff.ReadStatusAuthority = staff.ReadStatusAuthority()
+        reading: PeerStatusAuthority | ReadStatusAuthority = ReadStatusAuthority()
         stdin = sys.stdin
         if stdin is not None and os.environ.get(remote.STATUS_STAFF_STDIN) == "1" and not staff.is_owner():
             try:
-                reading = staff.decode_peer_status_authority(stdin.read())
+                reading = decode_peer_status_authority(stdin.read())
             except (OSError, UnicodeError):
                 pass
-        with staff.status_authority(reading):
+        with status_authority(reading):
             return [_local_inventory(selected.login)]
 
     arguments = ["status", selected.login, "--json", "--here"]
-    view = staff.peer_status_authority()
-    payload = view.encode() if isinstance(view, staff.PeerStatusAuthority) else ""
+    view = peer_status_authority()
+    payload = view.encode() if isinstance(view, PeerStatusAuthority) else ""
     peer: Future[tuple[int, str]] = Future()
     cancellation = remote.RemoteCallCancellation()
 
@@ -147,7 +205,7 @@ def _status(selected: Account, here: bool) -> list[tuple[MachineStatusReport, di
         else:
             peer.set_result(result)
 
-    with staff.status_authority(view):
+    with status_authority(view):
         # A local failure must let the command exit before the peer replies.
         Thread(target=read_peer, daemon=True).start()
         try:
