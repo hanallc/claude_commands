@@ -547,19 +547,20 @@ New escalate holds retain their registered template and values.
   At silence release, Pushover reads the session and account from the old saved text and renders the current push.
   Pushover drops an old push with one log entry if the saved text lacks either value.
 - `nixos.gpu_stopped`: sender `gpu`, need `decision` (priority 0 without an in-window `--due`), values `xid`, `meaning`, and `time` as `HH:MM <zone>` in the user's zone; wording lives in `push_catalog.py`. `scripts/notify/gpu_xid.py` owns the code-to-meaning table and CLI: `gpu_xid.py <code>` prints the meaning and exits 0; an unknown code exits 2.
-- `nightly.unassigned` shows `Nightly check failed: no fix assigned` when a failed check reaches its assignment deadline.
+- `nightly.unassigned` shows `Nightly check failed: no fix assigned` when the scheduled `main` type check fails and remains unassigned at its deadline.
   The text gives the assignment window, the type result, and the tests result.
-  `nightly.incomplete` shows `Nightly check did not finish` as soon as the gate reports an incomplete result.
-  The text gives the type result and says that the tests did not finish.
-  Both texts use sender `nightly`, need `note`, and one key `nightly-result:<id>` for each result.
+  The tests result says `not part of this check`.
+  The push uses sender `nightly`, need `note`, and the key `nightly-result:<id>`.
+  The gate reports failed or incomplete full nightly results to the production owner.
   `nightly.not_run` shows `Nightly check did not run`, the reason, and the next scheduled run in the user's time zone.
+  This push applies to a `main` run that gives no result.
   It uses sender `nightly`, need `note`, and key `nightly-result`.
   The gate sends `nightly.not_run` with an empty action.
   `ActionTemplate(omit_when_empty=True)` omits the action line when its value is empty.
   The timer keeps the `github-warmup` action line when GitHub credentials are cold.
   Silence keeps the newest push for each key and delivers it when silence ends.
-  The gate reads `nightly_result_push=on` and `nightly_result_modules=8` from `gate.conf` at use.
-  `off` disables all nightly pushes. The module limit controls how many failed modules the result names.
+  The gate reads `nightly_result_push` from `gate.conf` at use. The default is `on`.
+  `off` disables nightly pushes.
   The timer script handles notifications for failures before `gate.py` starts.
 - `auto_mode.refused` has need `decision`. Auto mode refuses commands; the session continues its other work.
   Title: `{sender}: {session} {noun} refused`. The first body line is `Session: {session}`.

@@ -695,7 +695,7 @@ class MergeGateLedgerTests(MergeGateFixture):
                 if case == "legacy":
                     state.mkdir(parents=True)
                     gate.save_nightly_red(state, gate.NightlyRedResult("legacy", "main", "trial-tree",
-                        (now - timedelta(days=1)).isoformat(), ("types/basedpyright",), "failed", "not part of this check",
+                        (now - timedelta(days=1)).isoformat(), ("types/basedpyright",), "failed", "passed",
                         delivery=gate.LegacyNightlyPushIneligible()))
                 else:
                     run = gate.GateRun((passed if case == "success" else failed,), 0, 0)
