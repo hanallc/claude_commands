@@ -749,7 +749,7 @@ def _broadcast_worker_mode(active: bool, *, stop_on_entry: bool) -> bool:
             recipient = duty_alert.recipient(duty, members)
             member = members.by_id(recipient.staff_id)
             if not test_role or member is not None and development_roles.is_test_role(member.name):
-                _ = _start_detached(f"no-worker mode FYI to {recipient.address}", "message/send.py", _fyi(recipient, active))
+                _ = _start_detached(f"no-worker mode FYI to {recipient.address}", _fyi(recipient, active))
     except (OSError, ValueError) as error:
         print(f"quota-alert: no-worker mode FYI failed: {' '.join(str(error).split())}")
     if active and stop_on_entry:
