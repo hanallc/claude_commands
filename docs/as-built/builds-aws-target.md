@@ -696,15 +696,13 @@ If the result is missing or names another attempt, the controller treats the box
 
 ### Current files for a gate run
 
-A gate deploy omits `source_tool_paths` from `gate-deployment.json`.
-A new gate with this deployment record clones the public repository from `clone_url` on GitHub.
-For an ordinary gate, the guest fetches an incremental bundle if the candidate has commits beyond `origin/main`.
-The guest loads the configured packages from the saved Nixpkgs revision.
-Revert this change to restore form C when Nate approves List 187.
+Gate deployment checks the pinned Linux tool paths in the Nix binary cache.
+It records the verified paths in `source_tool_paths` in `gate-deployment.json`.
+New gates use a source pack when the deployment has these paths.
+Older deployments without the paths use `clone_url` and an incremental bundle for commits beyond `origin/main`.
 Keep the repository public until an AWS gate proof passes.
 Keep `clone_url` until that proof passes.
 
-With form C, gate setup checks the pinned Linux tool paths in the Nix binary cache and records them in `source_tool_paths`.
 The controller packs the candidate commit and the captured `origin/main` commit with the objects in their trees.
 The pack contains no older commits or objects found only in older trees.
 The scaler uploads the pack once to the home bucket alongside the request and guest program.
