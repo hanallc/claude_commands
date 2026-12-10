@@ -27,7 +27,10 @@ from scripts.production.delivery_store import MergeRecordRefused as MergeRecordR
 from scripts.production.delivery_store import NoVisibleChange as NoVisibleChange
 from scripts.production.delivery_store import load, record_path, records_for_merge, save
 from scripts.production.delivery_store import records as records
-_PHASE_ITEM = re.compile(r"^(?!l10n)l([1-9][0-9]*)(?![0-9])", re.IGNORECASE)  # l10n is localization, not List 10
+from scripts.production.item_refs import phase_item as phase_item
+from scripts.production.item_refs import ItemConflict
+from scripts.production.item_refs import resolve_items as resolve_items
+
 PUBLISHED = "origin/main"
 CONFIG_FOLDER = "config/"
 _UNIT_MERGE = re.compile(r"^Merge \S+ (?:phase )?\S+(?: shrink| as-built)? \([0-9a-f]{7,40}\) into \S+$")
@@ -96,32 +99,17 @@ def _commits(repo: Path, source: str, base: str, merge: str = "") -> list[tuple[
     return rows
 
 
-def phase_item(phase: str) -> str:
-    """The List item a phase id names, such as l2607 or L2607p2; empty when it names none."""
-    match = _PHASE_ITEM.match(phase.strip())
-    return f"L{match[1]}" if match else ""
-
-
 class DeliveryItemConflict(MergeRecordRefused):
     """The request item disagrees with the delivery metadata."""
 
 
-def resolve_items(phase: str, messages: Sequence[str], subjects: Sequence[str], *,
-                  list_item: str | None = None, commit: str = "", merge_message: str = "") -> tuple[str, ...]:
-    """Use the request item only when the delivery metadata names no item."""
-    phase_name = phase_item(phase)
-    saved = tuple(sorted(change_review.named_work_items((merge_message,), ()))) if merge_message else ()
-    if phase_name:
-        inferred = (phase_name,)
-    else:
-        inferred = (tuple(sorted(change_review.named_work_items(messages, ()))) or saved
-                    or tuple(sorted(change_review.named_work_items((), subjects))))
-    if list_item:
-        for named in (saved, inferred):
-            if named and list_item not in named:
-                raise DeliveryItemConflict(f"{commit[:10]} names {', '.join(named)}, but --list-item is {list_item}; "
-                                           + "send it again with one item")
-    return inferred or ((list_item,) if list_item else ())
+def _delivery_resolve(phase: str, messages: Sequence[str], subjects: Sequence[str], *, list_item: str | None,
+                      commit: str, merge_message: str) -> tuple[str, ...]:
+    try:
+        return resolve_items(phase, messages, subjects, list_item=list_item, commit=commit,
+                             merge_message=merge_message)
+    except ItemConflict as error:
+        raise DeliveryItemConflict(str(error)) from error
 
 
 def refusal(kind: DeliveryKind, source: str) -> str:
@@ -191,8 +179,8 @@ def delivery_items(repo: Path, kind: DeliveryKind, source: str, base: str, *, ph
                    subject: str = "", list_item: str | None = None) -> tuple[str, ...]:
     """The List items of a delivery; refuse before the merge when it names none."""
     incoming = _incoming(repo, source, base)
-    items = resolve_items(phase, [message for _, _, message in incoming], [subject, *(row[1] for row in incoming)],
-                          list_item=list_item, commit=source, merge_message=subject)
+    items = _delivery_resolve(phase, [message for _, _, message in incoming], [subject, *(row[1] for row in incoming)],
+                              list_item=list_item, commit=source, merge_message=subject)
     if not items:
         raise MergeRecordRefused(refusal(kind, source))
     return _require_listed(kind, source, items)
@@ -213,8 +201,8 @@ def _plan_delivery(repo: Path, kind: DeliveryKind, source: str, base: str, merge
     kept = {record.item: record for record in records_for_merge(merge) if record.source == source}
     incoming = _incoming(repo, source, base, merge)
     messages = [message for _, _, message in incoming]
-    items = resolve_items(phase, messages, [subject, *(row[1] for row in incoming)], list_item=list_item,
-                          commit=source, merge_message=subject)
+    items = _delivery_resolve(phase, messages, [subject, *(row[1] for row in incoming)], list_item=list_item,
+                              commit=source, merge_message=subject)
     if not items and not kept:
         raise MergeRecordRefused(refusal(kind, source))
     missing = tuple(item for item in items if item not in kept)
