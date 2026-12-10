@@ -4763,17 +4763,17 @@ function installCardTransport(view){
         previous = cache.get()
         self.assertIs(previous.members, members)
         entered, release, completed = threading.Event(), threading.Event(), threading.Event()
-        original = review_page.build_snapshot
+        original = review_page.prepare_review_questions
 
-        def rebuild(root: Path, *, prepared: review_page.PreparedReviewQuestions) -> review_page.ReviewSnapshot:
+        def prepare(root: Path, *, question_queue: review_items.QuestionQueueCache) -> review_page.PreparedReviewQuestions:
             entered.set()
             if not release.wait(TEST_HANG_GUARD_SECS):
                 raise TimeoutError('The test did not release the snapshot build.')
-            fresh = original(root, prepared=prepared)
+            fresh = original(root, question_queue=question_queue)
             completed.set()
             return fresh
 
-        with patch.object(review_page, 'build_snapshot', side_effect=rebuild):
+        with patch.object(review_page, 'prepare_review_questions', side_effect=prepare):
             cache.invalidate()
             self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
             try:

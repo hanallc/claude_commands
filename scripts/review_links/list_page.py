@@ -2854,13 +2854,14 @@ def _has_all_review_details(item: the_list.ListItem, reviews: ReviewRecords) -> 
 
 def read_linked_reviews(root: Path, *, members: staff.StaffSnapshot, sources: list[Path] | None = None,
                         history_scope: record_store.HistoryScope = record_store.HistoryScope.ALL,
-                        keys: frozenset[str] | None = None
+                        keys: frozenset[str] | None = None,
+                        kinds: tuple[review_items.ReviewType, ...] = review_items.REVIEW_TYPES
                         ) -> list[review_items.ReviewItem]:
     """Read the Review records without assigning IDs to legacy questions."""
     if keys is not None:
         stamps = sources if isinstance(sources, review_items.ReviewSourceStamps) else review_items.LinkedReviewSourceStamps()
         return review_page.read_requested_list_reviews(root, keys, members, user_zone(), stamps, history_scope)
-    return review_items.read(root, members=members, sources=sources, history_scope=history_scope)
+    return review_items.read(root, members=members, sources=sources, history_scope=history_scope, kinds=kinds)
 
 
 def review_sources_current(stamps: Mapping[Path, record_store.FileStamp]) -> bool:
@@ -2968,9 +2969,15 @@ def linked_review_rows(root: Path, members: staff.StaffSnapshot, records: Immedi
     """Give each List item the Review copies it links to."""
     def read(keys: frozenset[str]) -> Iterable[review_items.ReviewItem]:
         if disk_cache is not None:
-            return disk_cache.read(root, members, keys=keys, sources=sources)
+            yield from disk_cache.read(root, members, keys=keys, sources=sources)
+            return
         reads = sources if sources is not None else review_items.LinkedReviewSourceStamps()
-        return read_linked_reviews(root, members=members, sources=reads, keys=keys)
+        question_keys = frozenset(key for key in keys if key.startswith('question/'))
+        if question_keys:
+            yield from read_linked_reviews(root, members=members, sources=reads, keys=question_keys)
+        if keys - question_keys:
+            kinds = tuple(kind for kind in review_items.REVIEW_TYPES if kind not in review_items.QUESTION_TYPES)
+            yield from read_linked_reviews(root, members=members, sources=reads, kinds=kinds)
 
     published: ReviewRecords = {} if records is LinkedReviewRead.FROM_DISK else records
     mode = review_page.ListReviewReadMode.FILL_MISSING

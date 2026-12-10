@@ -1694,22 +1694,15 @@ class ReviewSnapshotCache:
             except (OSError, ValueError, update_registration.RegistrationFailure):
                 raise OSError("Cannot start Review links because the reply proof move failed.") from None
         elif (self.root/change_page.CONSOLE_FOLDER/change_browser.MANIFEST).exists():
-            self.prepare_initial_snapshot()
+            self._initialization_requested = True
+            try:
+                with self.staff_scope():
+                    self._snapshot = self._build_from_stores()
+            except Exception as error:
+                logging.getLogger(__name__).warning('Review snapshot: %s', error)
         self._thread = threading.Thread(target=self._update,name='review-snapshot',daemon=True)
         if self.start_worker:
             self.start()
-
-    def prepare_initial_snapshot(self) -> None:
-        """Publish the first snapshot before the server accepts requests."""
-        self._initialization_requested = True
-        try:
-            if not (self.root/change_page.CONSOLE_FOLDER/change_browser.MANIFEST).exists():
-                _ = change_page.console_folder(self.root)
-            with self.staff_scope():
-                self._snapshot = (self._timed_build('startup', self._build_from_stores)
-                                  if self.initialize_on_start else self._build_from_stores())
-        except Exception as error:
-            logging.getLogger(__name__).warning('Review snapshot: %s', error)
 
     def start(self) -> None:
         if self.initialize_on_start and isinstance(self._snapshot, SnapshotUnavailable):

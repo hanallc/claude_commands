@@ -496,9 +496,9 @@ The browser keeps the scroll place across the reload. The address keeps the open
 Accounts and List read their rendered page at `page_refresh_seconds` intervals.
 Review checks the snapshot version at that interval.
 It requests the compact index only when the version changes.
-Live startup prepares Question history and publishes the first Review snapshot before the server accepts requests.
-The Review worker prepares Questions before it builds a replacement snapshot.
-Studio reads only the requested keys when a List link is missing from the snapshot.
+The server starts the Review worker at startup. The worker prepares Question history before it builds a snapshot.
+Review requests use the published snapshot. They do not start the full Question scan.
+Studio reads only the requested Question keys when links are missing from the snapshot.
 Review rejects a snapshot with a read time earlier than the newest one it has seen.
 On machines that read staff over SSH, GET, HEAD, News polls, and background Review builds share a staff snapshot.
 The server reuses this snapshot for `staff_snapshot_seconds`.
