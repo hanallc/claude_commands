@@ -10527,7 +10527,7 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
                 _ = next_moves.add_next_move(options.group, options.percent, options.label,
                                              options.hold_mode, fallback_targets=tuple(options.fallback_targets),
                                              insertion=options.insertion, measure=options.measure)
-                print(next_moves.list_next_moves() if role_map.is_role_map_host()
+                print(next_moves.list_next_moves(include_set_aside=False) if role_map.is_role_map_host()
                       else f"added {options.group} account move")
             elif options.next_action == "remove":
                 group = options.next_remove_group

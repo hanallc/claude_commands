@@ -269,6 +269,21 @@ class NextMovesTests(unittest.TestCase):
         self.assertEqual(listed.splitlines()[-1], warning.getvalue().strip())
         self.assertEqual(next_moves.list_next_moves(), listed)
 
+    def test_next_add_leaves_set_aside_warnings_for_the_list(self) -> None:
+        path = next_moves.next_moves_file()
+        path.parent.mkdir(parents=True)
+        _ = path.write_text(json.dumps([{"kind": "profile", "id": "invalid-profile"}]), encoding="utf-8")
+        note = note_file.note_path("claude2")
+        note.parent.mkdir(parents=True)
+        _ = note.write_text("---\nlogin: fixture@example.invalid\n---\n", encoding="utf-8")
+
+        with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(accounts.main(["next", "add", "units", "25", "claude2"]), 0)
+        self.assertEqual(output.getvalue().strip(), "units 1: at 25% → claude2")
+        self.assertEqual(errors.getvalue(), "")
+        self.assertFalse(path.with_suffix(".profile-notices").exists())
+        self.assertIn("next: set aside profile row ", next_moves.list_next_moves())
+
     def test_duplicate_profile_rows_do_not_block_account_or_profile_moves(self) -> None:
         account = next_moves.ClaudeGroupMove("account", "units", 0, 0, "claude2", NOW)
         profile = self.profile_entry(next_moves.TargetReset(NOW))

@@ -12,6 +12,7 @@ import tempfile
 from collections import Counter
 from collections.abc import Generator, Iterable
 from contextlib import AbstractContextManager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
@@ -604,14 +605,14 @@ def _read_next_move_queue() -> DecodedNextMoves:
     return _decode_next_moves(text)
 
 
-def _report_next_move_anomalies(decoded: DecodedNextMoves) -> None:
-    _warn_unknown_groups(group for group in decoded.unknown_groups if group != "profile-moves")
-    _warn_set_aside_profiles(decoded.unknown_groups.get("profile-moves", []))
+_adding_next_move = ContextVar("adding_next_move", default=False)
 
 
 def read_next_moves() -> tuple[NextMove, ...]:
     decoded = _read_next_move_queue()
-    _report_next_move_anomalies(decoded)
+    _warn_unknown_groups(group for group in decoded.unknown_groups if group != "profile-moves")
+    if not _adding_next_move.get():
+        _warn_set_aside_profiles(decoded.unknown_groups.get("profile-moves", []))
     return decoded.entries
 
 
@@ -807,6 +808,7 @@ def update_profile_next_move(entry: ProfileNextMove, replacement: ProfileNextMov
 def insert_next_move(entry: NextMove, insertion: AppendToGroup | InsertAt = APPEND_TO_GROUP) -> None:
     """Insert a validated machine entry, resolving positions under both edit locks."""
     watcher = cast(NextMoveEdit, cast(object, import_module("scripts.accounts.refusal_watch")))
+    token = _adding_next_move.set(True)
     try:
         with watcher.editing_next_moves() as edit:
             entries = list(read_next_moves())
@@ -824,6 +826,8 @@ def insert_next_move(entry: NextMove, insertion: AppendToGroup | InsertAt = APPE
             edit.commit(tuple(entries))
     except OSError as error:
         raise NextMoveError(f"next: cannot add entry: {error}") from error
+    finally:
+        _adding_next_move.reset(token)
 
 
 def new_next_move(group: NextMoveGroup, at_percent: float, to: str, hold_minutes: float | HoldMode = 0, *,
@@ -1056,11 +1060,11 @@ def _with_watch_state_notice(text: str, holds: dict[str, StartedHold] | WatchSta
     return text
 
 
-def list_next_moves() -> str:
+def list_next_moves(*, include_set_aside: bool = True) -> str:
     if role_map.is_role_map_host():
         queue = _read_next_move_queue()
         _warn_unknown_groups(group for group in queue.unknown_groups if group != "profile-moves")
-        rows = queue.unknown_groups.get("profile-moves", [])
+        rows = queue.unknown_groups.get("profile-moves", []) if include_set_aside else []
         return "\n".join([render_next_moves(queue.entries),
                           *(_set_aside_profile_notice(_set_aside_profile_key(row)) for row in rows)])
     try:
