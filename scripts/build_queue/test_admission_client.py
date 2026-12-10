@@ -5118,6 +5118,22 @@ class ReloadCommandTests(unittest.TestCase):
         self.assertRegex(second, r"^The service reloaded in \d+\.\d s \(revision \S+\)\.$")
         self.assertEqual(third, "Waiting runs: 19 before, 19 after. Running runs: 26 before, 26 after.")
 
+    def test_reload_waits_for_the_new_service_to_answer(self) -> None:
+        _ = self.enterContext(mock.patch.object(staff, "local_snapshot",
+                                                return_value=staff.StaffSnapshot((self.PRODUCER,))))
+        views = [self.reading(19, 26), wire.AdmissionUnavailable("no answer in 0.5 s"), self.reading(18, 26)]
+        viewed = self.enterContext(mock.patch.object(client, "view", side_effect=views))
+        sleep = self.enterContext(mock.patch.object(client.CLOCK, "sleep"))
+        _ = self.enterContext(mock.patch.object(client, "reload_service", return_value=wire.Ok()))
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "bob-session"}), redirect_stdout(output):
+            status = client.main(["reload", "--words", "load main"])
+        self.assertEqual(status, 0)
+        self.assertEqual(viewed.call_count, 3)
+        sleep.assert_called_once_with(records.read_memory_config().query_timeout_seconds)
+        self.assertEqual(output.getvalue().splitlines()[-1],
+                         "Waiting runs: 19 before, 18 after. Running runs: 26 before, 26 after.")
+
     def test_reload_prints_the_refusal_and_exits_2(self) -> None:
         refusal = wire.Refused(service.RELOAD_REFUSAL)
         status, output, errors = self.run_reload(refusal, "AWS reads stuck")
