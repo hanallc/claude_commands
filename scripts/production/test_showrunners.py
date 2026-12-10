@@ -806,19 +806,20 @@ class ShowrunnerRegistryTests(ShowrunnerFixture):
             del os.environ["CONF_DIR"]
             self.assertEqual(showrunners.load_settings()["stall_minutes"], 12)
 
-    def test_settings_read_exact_staff_recipient_ids(self) -> None:
+    def test_settings_read_the_fault_duty_and_standing_staff_ids(self) -> None:
         row = fixture_member("showrunner", name="director")
         _ = self.config.write_text("# range: 0..100\nthreshold_percent=2\n"
                                    + "# range: 0..\nstall_minutes=5\n"
-                                   + f"faults_to={row.id}\nalways={row.id}\n")
+                                   + f"faults_to=showrunner-faults\nalways={row.id}\n")
         settings = showrunners.load_settings_from(self.config)
         self.assertEqual(settings["always"], [str(row.id)])
-        self.assertEqual(settings["faults_to"], str(row.id))
+        self.assertIs(settings["faults_to"], staff.Duty.SHOWRUNNER_FAULTS)
 
     def test_settings_ignore_the_removed_repeat_interval(self) -> None:
         settings = ("# range: 0..100\nthreshold_percent=2\n"
-                    + "# range: 0..\nstall_minutes=5\nfaults_to=fixture\nalways=\n")
-        expected = showrunners.ShowrunnerSettings(threshold_percent=2, stall_minutes=5, faults_to="fixture", always=[])
+                    + "# range: 0..\nstall_minutes=5\nfaults_to=showrunner-faults\nalways=\n")
+        expected = showrunners.ShowrunnerSettings(threshold_percent=2, stall_minutes=5,
+                                                 faults_to=staff.Duty.SHOWRUNNER_FAULTS, always=[])
         for extra in ("", "# range: 0..\nrepeat_minutes=30\n", "# range: 0..\nrepeat_minutes=invalid\n"):
             with self.subTest(extra=extra):
                 _ = self.config.write_text(settings + extra)
