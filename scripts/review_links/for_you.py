@@ -482,9 +482,9 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
         except (OSError, ValueError) as error:
             reason = update_registration.studio_filing_reason(error, reading=True)
             unavailable.append(UnavailableSource("Studio", "The question link could not be read."))
-        title, reason = _refusal_card_text(question.item)
-        rows.append(ForYouRow(key, "action", title, "", "", "",
-                              names.get(question.asker, question.asker), reason,
+        card_title, card_words = _refusal_card_text(question.item)
+        rows.append(ForYouRow(key, "action", card_title, "", "", "",
+                              names.get(question.asker, question.asker), card_words,
                               "", question.item["since"], "open", "automatic", "",
                               requester_reference=question.asker, question_href=href, refusal_episode=episode,
                               filing_failures=0 if href else refused_actions.filing_failures(question, sources=sources),
