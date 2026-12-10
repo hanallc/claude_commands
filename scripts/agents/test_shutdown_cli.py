@@ -43,6 +43,7 @@ from scripts.herdr import herdr, pane_launch, worker_panes
 from scripts.herdr.herdr import HerdrPlace
 from scripts.herdr import test_worker_panes
 from scripts.herdr.test_worker_panes import PaneWorld
+from scripts.lib import folder_publication
 from scripts.lib import (
     atomic_file, build_folder_lock, build_folders, build_copies, build_copies_test_support, conf, conf_fixture, git_files,
     merged_branch, models_registry, origin_deletion, process_group, process_start, scratch, unit_runs,
@@ -211,6 +212,19 @@ class AgentsUsageTests(unittest.TestCase):
                 status = int(str(error.code))
         return status, output.getvalue(), errors.getvalue()
 
+    def test_duty_list_shows_unknown_duties_after_known_duties(self) -> None:
+        identity = StaffId("s00000000001")
+        row = staff.StaffRow(identity, "producer", "fixture", staff.StaffRoot(), current_session=identity,
+                             unknown_duties=("future-duty", "another-future-duty"))
+        with mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((row,))):
+            status, output, errors = self.invoke(["duty", "list"])
+        self.assertEqual((status, errors), (0, ""))
+        self.assertEqual(output.splitlines(), [
+            *(f"{duty}: no holder" for duty in staff.Duty),
+            f"future-duty: fixture ({identity}) (unknown to this copy)",
+            f"another-future-duty: fixture ({identity}) (unknown to this copy)",
+        ])
+
     def test_no_arguments_print_the_help_usage_and_exit_zero(self) -> None:
         empty = self.invoke([])
         self.assertEqual(empty[0], 0)
@@ -223,7 +237,7 @@ class AgentsUsageTests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertEqual(errors, "")
         self.assertEqual([line.split()[1] for line in output.splitlines()[1:]],
-                         ["help", "status", "pause", "exit", "pause", "resume", "resume", "resume", "clone", "retire", "rename", "move",
+                         ["help", "status", "pause", "exit", "pause", "resume", "resume", "resume", "clone", "retire", "duty", "duty", "rename", "move",
                           "reboot", "restart", "stop", "remove-stray", "transfer", "add-producer", "set-model"])
         self.assertIn("resume NAME", output)
         self.assertIn("pause NAME [--finish-step] [--keep-workers] --why TEXT", output)
@@ -233,7 +247,8 @@ class AgentsUsageTests(unittest.TestCase):
         self.assertIn("transfer NAME\n", output)
         self.assertIn("add-producer NAME [--job TEXT]", output)
         self.assertIn("set-model ROLE [MODEL [EFFORT]]", output)
-        self.assertIn("retire NAME [--to PRODUCER]", output)
+        self.assertIn("retire NAME [--to PRODUCER] [--duty-to STAFF]", output)
+        self.assertIn("duty move DUTY --to STAFF", output)
         self.assertIn("reboot [--dry-run]", output)
         self.assertIn("stop SESSION", output)
         self.assertIn("remove-stray NAME SESSION", output)
@@ -1080,6 +1095,55 @@ class ShutdownRepositoryFixture(unittest.TestCase):
 
 
 class RetireUnitTests(ShutdownRepositoryFixture):
+    def test_unit_retirement_hands_over_its_duty_before_cleanup_and_retries(self) -> None:
+        record = staff.snapshot()
+        unit = record.by_id(self.unit_staff_id)
+        assert unit is not None
+        parent = record.parent_of(unit)
+        assert parent is not None
+        duty = staff.Duty.SCRATCH_FOLDER_CLEANER
+        _ = staff.move_duty(duty, unit.id)
+        before = self.staff.staff_file.read_bytes()
+        code, output = self.retire()
+        self.assertNotEqual(code, 0, output)
+        self.assertIn(duty.value, output)
+        self.assertIn(f"showrunner {parent.name} ({parent.id})", output)
+        self.assertIn(f"agents retire {unit.id} --duty-to {parent.id}", output)
+        self.assertEqual(self.staff.staff_file.read_bytes(), before)
+        self.assertEqual(self.stops(), [])
+        with mock.patch.object(shutdown, "retirement_retire", side_effect=OSError("fixture interrupted retirement")):
+            code, output = self.retire("--duty-to", parent.id)
+        self.assertNotEqual(code, 0, output)
+        self.assertIn("fixture interrupted retirement", output)
+        self.assertEqual(staff.by_id(unit.id), unit)
+        holder = replace(parent, duties=(duty,))
+        self.assertEqual(staff.duty_holder(staff.snapshot(), duty), holder)
+        with mock.patch.object(shutdown, "retirement_production_of", return_value=read_production(holder)):
+            code, output = self.retire()
+        self.assertEqual(code, 0, output)
+        self.assertIsNone(staff.by_id(unit.id))
+        self.assertEqual(staff.duty_holder(staff.snapshot(), duty), holder)
+
+    def test_showrunner_retirement_requires_and_moves_its_duty(self) -> None:
+        document = self.root / "old-show.md"
+        _ = document.write_text("# Old show\n", encoding="utf-8")
+        row = fixture_member("showrunner", name="old-show", doc=staff.LiveDoc("natedev", document))
+        producer = fixture_member("producer", name="cleaner")
+        duty = staff.Duty.SCRATCH_FOLDER_CLEANER
+        _ = staff.move_duty(duty, row.id)
+        before = self.staff.staff_file.read_bytes()
+        code, output = self.retire(reference=row.id)
+        self.assertNotEqual(code, 0, output)
+        self.assertIn(duty.value, output)
+        self.assertIn(f"producer {producer.name} ({producer.id})", output)
+        self.assertIn(f"agents retire {row.id} --duty-to {producer.id}", output)
+        self.assertEqual(self.staff.staff_file.read_bytes(), before)
+        self.assertEqual(self.stops(), [])
+        code, output = self.retire("--duty-to", producer.name, reference=row.id)
+        self.assertEqual(code, 0, output)
+        self.assertIsNone(staff.by_id(row.id))
+        self.assertEqual(staff.duty_holder(staff.snapshot(), duty), replace(producer, duties=(duty,)))
+
     remote_protection_document: Path | None = None
     @cached_property
     def pane_world(self) -> PaneWorld:
@@ -1766,7 +1830,7 @@ class RetireUnitTests(ShutdownRepositoryFixture):
 
     def assert_slot_held(self, path: Path) -> None:
         """Read the lock after the fixture acquires its lease."""
-        with mock.patch.object(build_folders, "_probe_timing",
+        with mock.patch.object(folder_publication, "probe_timing",
                                return_value=build_folder_lock.ProbeTiming(0, 0.001)):
             self.assertEqual(build_folders.build_folder_state(path), "held")
 

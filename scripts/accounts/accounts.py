@@ -2767,25 +2767,28 @@ class LegacyHomeLaunch:
 
 
 @role_map.role_map_command
-def account_for_unscoped_launch(environment: Mapping[str, str], *, workers: bool = False) -> ClaudeLaunchAccount | LegacyHomeLaunch:
+def account_for_unscoped_launch(environment: Mapping[str, str], *, workers: bool = False,
+                                prepare: bool = True) -> ClaudeLaunchAccount | LegacyHomeLaunch:
     """Use a named workers route, else retain the caller or showrunners choice."""
     if workers:
         target = read_role_map().workers_claude
         if isinstance(target, role_map.NamedWorkersClaudeAccount) and datetime.now(timezone.utc) < target.until:
             selected = claude_workers_account(target.label)
-            _ = prepare_claude_launch(target.label, resume=True)
+            if prepare:
+                _ = prepare_claude_launch(target.label, resume=True)
             return selected
     configured = environment.get("CLAUDE_CONFIG_DIR", "")
     if not configured:
         if account.claude_account(main_config_dir()) is not None:
             return LegacyHomeLaunch()
-        return account_for_group_launch("showrunner", resume=False)
+        return account_for_group_launch("showrunner", resume=False, prepare=prepare)
     identity = account_identity(agent_accounts.ClaudeConfigHome(
         Path(configured).expanduser(), agent_accounts.ClaudeConfigLayout.EXPLICIT))
     if not isinstance(identity, agent_accounts.NumberedAccount):
         raise AccountsError("accounts: caller has no numbered Claude account")
     directory = claude_account_dir(identity.label)
-    _ = prepare_claude_launch(identity.label, resume=False)
+    if prepare:
+        _ = prepare_claude_launch(identity.label, resume=False)
     return NamedAccount(identity.label, directory)
 
 
@@ -3513,7 +3516,6 @@ def placement(group: ClaudeGroup, now: datetime, *, exclude: frozenset[str] = _N
 def group_family(group: ClaudeGroup) -> refusals.ModelFamily | refusals.UnknownFamily:
     """Read the group's model family from the staff model setting in the model registry.
 
-    Producers use producer_defaults.model; showrunners and unit directors use [production.claude].
     An unreadable setting gives an unknown family.
     """
     families = group_model_families(group)
@@ -3536,7 +3538,7 @@ def group_model_families(group: ClaudeGroup) -> frozenset[refusals.ModelFamily |
         if section != "roles" or not key.startswith(role + ".") or not key.endswith(".model"):
             continue
         try:
-            profile = models_registry.parse_role_profile(value)
+            profile = models_registry.parse_role_profiles(value)[0]
         except ValueError:
             families.add(refusals.UNKNOWN_FAMILY)
         else:
@@ -6366,9 +6368,9 @@ class BoardColumn(TypedDict):
 
 
 class BoardGroup(TypedDict):
-    """A Claude group that this account line serves; the console Accounts page sets its next move."""
+    """The group whose next move this account line can set."""
     account: str
-    group: ClaudeGroup
+    group: role_map.Role
 
 
 class BoardRow(TypedDict):
@@ -6768,7 +6770,7 @@ def _account_board_rows(row: StatusRow, reading: StatusReading, *, account_confi
         if role in row.inherited_roles:
             cells["roles"].append(_span(" (inherited)"))
         line = BoardRow(cells=cells)
-        if row.tool == "claude" and role in row.selected_roles and role in CLAUDE_GROUPS:
+        if role in row.selected_roles and (role == "workers" or (row.tool == "claude" and role in CLAUDE_GROUPS)):
             line["group"] = BoardGroup(account=row.label, group=role)
         lines.append(line)
     return lines
@@ -6805,19 +6807,18 @@ class BoardNextMoveTarget:
 
 def account_board_next_move(
     row: BoardRow, first: FirstNextMoveEntries | NextMovesUnavailable,
-) -> BoardNextMoveTarget | NextMovesUnavailable | Literal["unselected", "none", "auto"]:
+) -> BoardNextMoveTarget | NextMovesUnavailable | Literal["unselected", "none"]:
     """Find the next move state shared by rendering and sorting."""
     editable = row.get("group")
-    role = "".join(span["text"] for span in row["cells"]["roles"])
-    if editable is None and role != "workers ✓":
+    if editable is None:
         return "unselected"
     if isinstance(first, NextMovesUnavailable):
         return first
-    group = editable["group"] if editable else "workers"
+    group = editable["group"]
     if entry := first.entries.get(group):
         return BoardNextMoveTarget(next_moves.target_label(entry),
                                    entry.at_reset if isinstance(entry, next_moves.ClaudeGroupMove) else next_moves.NO_TARGET_RESET)
-    return "none" if editable else "auto"
+    return "none"
 
 
 def account_board_sort_orders(reading: StatusReading, board: Board) -> dict[str, list[AccountRowPlacement]]:
@@ -7675,8 +7676,13 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
         usage_rows.append(row)
         for problem in _read_failure_problem(row, zone, status.startup if isinstance(status, CodexStatus) else NO_STARTUP_FAILURE, now=now, account_config=account_config):
             _observe_status_problem(_usage_problem_identity(problem, row, status))
+    workers_claude_label = ""
     try:
         groups = group_accounts()
+        workers_claude = read_role_map().workers_claude
+        if (isinstance(workers_claude, role_map.NamedWorkersClaudeAccount) and now < workers_claude.until
+                and any(status.label == workers_claude.label for status in statuses)):
+            workers_claude_label = workers_claude.label
     except AccountsError as error:
         if isinstance(source, RefreshStaleUsage):
             raise
@@ -7694,11 +7700,13 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
     group_directories = _claude_role_directories(groups, report_problem=report_role_problem)
     all_statuses: list[AccountStatus | CodexStatus] = [*statuses, *codex]
     rows = tuple(
-        replace(row, roles=(status.role,) if status.role in (CODEX_ROLE, "spare") else (),
+        replace(row, roles=(("spare" if workers_claude_label else status.role),)
+                if status.role in (CODEX_ROLE, "spare") else (),
                 limit_reset_count=_codex_limit_reset_count(status.label))
         if isinstance(status, CodexStatus)
         else replace(row, roles=tuple(group for group, directory in group_directories.items()
-                                      if status.config_dir == directory))
+                                      if status.config_dir == directory)
+                     + (("workers",) if status.label == workers_claude_label else ()))
         for row, status in zip(usage_rows, all_statuses, strict=True)
     )
     local_sessions = _read_local_role_sessions(groups, include_models=include_models,
@@ -7866,7 +7874,6 @@ class DiagnosticStream(io.StringIO):
 
 class LaunchWarningKind(Enum):
     ROW_PANE_STARTING = (r"herdr (?P<location>[^:\s]+:\S+): pane is starting", "pane is starting")
-    CODEX_PANE_STARTING = (r"herdr (?P<location>pid [0-9]+): pane is starting", "pane is starting")
     ROW_PANE_EVIDENCE_UNKNOWN = (
         r"herdr (?P<location>[^:\s]+:\S*) tab \S*: pane evidence is unknown: .*; row placement retained",
         "pane evidence is unknown; row placement retained",
@@ -7881,7 +7888,7 @@ class LaunchWarningKind(Enum):
         self.message = message
 
     def example(self, location: str) -> str:
-        if re.fullmatch(r"(?:[A-Za-z0-9_.-]+:w[0-9]+:p[A-Za-z0-9]+|pid [0-9]+)", location):
+        if re.fullmatch(r"[A-Za-z0-9_.-]+:w[0-9]+:p[A-Za-z0-9]+", location):
             return f"herdr {location}: {self.message}"
         return self.message
 
@@ -8010,6 +8017,9 @@ def _load_launch_warning_record(path: Path, day: date) -> LaunchWarningRecord:
         if not isinstance(warnings, dict):
             raise ValueError("expected launch warnings for the day")
         for name, value in cast(dict[str, object], warnings).items():
+            if name == "CODEX_PANE_STARTING":
+                sanitized = True
+                continue
             kind = LaunchWarningKind[name]
             if not isinstance(value, dict):
                 raise ValueError("expected a launch warning observation")
@@ -9630,9 +9640,22 @@ def validate_next_move_target(entry: next_moves.NextMove) -> None:
         for target in (entry.to, *entry.fallback_targets):
             _ = claude_account_dir(target)
     elif isinstance(entry.to, next_moves.CodexWorkersTarget):
-        _ = check_codex_target(entry.to.label, accounts_home() / ".codex", repair=False)
+        validate_workers_move_target(entry.to.label)
     elif isinstance(entry.to.account, next_moves.ClaudeWorkersTarget):
-        _ = claude_workers_account(entry.to.account.label)
+        validate_workers_move_target(entry.to.account.label)
+
+
+def validate_workers_move_target(label: str) -> None:
+    """Check a numbered workers destination without changing its folder."""
+    if _label_is(label, "codex"):
+        _ = check_codex_target(label, accounts_home() / ".codex", repair=False)
+    else:
+        _ = claude_workers_account(label)
+
+
+def has_move_target(label: str, family: Literal["claude", "codex"]) -> bool:
+    """Check if the account has a numbered label and a readable login note."""
+    return _label_is(label, family) and isinstance(_account_note(label), ExpectedAccountLogin)
 
 
 def _completion_plan_for_current_selection() -> str:
@@ -10013,11 +10036,13 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
                     raise AccountsError("accounts: next-write requires one entry")
                 entry = entries[0]
                 if options.replace_first:
-                    if not isinstance(entry, next_moves.ClaudeGroupMove):
-                        raise AccountsError("accounts: --replace-first requires a Claude group")
-                    _ = claude_account_dir(entry.to)
-                    entry = next_moves.set_first_next_move(entry.group, entry.at_percent, entry.to, measure=entry.measure,
-                                                           at_reset=entry.at_reset)
+                    if isinstance(entry, next_moves.ClaudeGroupMove):
+                        _ = claude_account_dir(entry.to)
+                        entry = next_moves.set_first_next_move(entry.group, entry.at_percent, entry.to,
+                                                               measure=entry.measure, at_reset=entry.at_reset)
+                    else:
+                        validate_next_move_target(entry)
+                        entry = next_moves.set_first_next_move("workers", entry.at_percent, next_moves.target_label(entry))
                 else:
                     validate_next_move_target(entry)
                     next_moves.insert_next_move(entry, options.insertion)
@@ -10098,10 +10123,10 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
                 raise AccountsError("accounts: --bare requires claude or codex without an account label")
             return exec_account(options.label, options.claude_args, probe=options.probe, account_config=account_config) or 0
         if options.action == "console-group-move":
-            group = cast(ClaudeGroup, options.group)
+            group, label = options.group, options.label
             with (options.move_log.open("a", encoding="utf-8") as output,
                   redirect_stdout(output), redirect_stderr(output)):
-                return main(["move", group, options.label], account_config=account_config,
+                return main(["move", group, label], account_config=account_config,
                             move_initiator=moves.MoveInitiator.CONSOLE)
         if options.action == "move":
             if options.session == "workers":

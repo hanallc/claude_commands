@@ -15,6 +15,12 @@ from unittest.mock import patch
 from scripts.lint.memory_test_support import copy_config_file_fixture
 from scripts.settings import local_key_notices as notices
 from scripts.message import session_send
+from scripts.production import staff
+from scripts.production.staff_test_support import duty_holder_fixture
+
+
+HOLDER = duty_holder_fixture(staff.Duty.SETTINGS_KEY_NOTICES)
+OTHER_HOLDER = duty_holder_fixture(staff.Duty.BACKUP_ALERTS, "changed-holder")
 
 
 class LocalKeyNoticeTests(unittest.TestCase):
@@ -32,7 +38,8 @@ class LocalKeyNoticeTests(unittest.TestCase):
         for name in ("postmaster", "codex_daemon"):
             source = Path(__file__).resolve().parents[2] / "config" / f"{name}.conf"
             _ = copy_config_file_fixture(source, config / source.name)
-        _ = (config / "settings.conf").write_text("local_key_notice_to=fixture-destination\n")
+        _ = (config / "settings.conf").write_text("local_key_notice_to=settings-key-notices\n")
+        _ = self.enterContext(staff.supplied_snapshot(staff.StaffSnapshot((HOLDER, OTHER_HOLDER))))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"HOME": str(self.root), "CONF_DIR": str(config),
                              "XDG_STATE_HOME": str(self.root / "state")})))
 
@@ -52,7 +59,7 @@ class LocalKeyNoticeTests(unittest.TestCase):
             notices.deliver(self.root, "fixture")
         arguments = cast(list[str], send.call_args.args[0])
         self.assertEqual(arguments[:2], [str(self.root / "scripts/lib/py"), str(self.root / "scripts/message/send.py")])
-        self.assertEqual(arguments[arguments.index("--to") + 1], "fixture-destination")
+        self.assertEqual(arguments[arguments.index("--to") + 1], f"staff:{HOLDER.id}")
         from scripts.lib import conf
         self.assertEqual(send.call_args.kwargs["timeout"], conf.read("send").number("delivery_timeout")
                          + 2 * conf.read("send").number("kill_grace")
@@ -63,12 +70,12 @@ class LocalKeyNoticeTests(unittest.TestCase):
                          + 2 * conf.read("send").number("waits_review_seconds")
                          + 2 * conf.read("codex_daemon").number("timeout_seconds"))
         self.assertEqual(notices.read_history(self.ledger), {"fixture": {"firstKey": "accepted"}})
-        _ = (self.root / "config/settings.conf").write_text("local_key_notice_to=changed-destination\n")
+        _ = (self.root / "config/settings.conf").write_text("local_key_notice_to=backup-alerts\n")
         notices.record(self.root, "fixture", ["firstKey", "secondKey"])
         with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1, "QUEUED: fixture\n")) as send:
             notices.deliver(self.root, "fixture")
         send.assert_called_once()
-        self.assertEqual(send.call_args.args[0][3], "changed-destination")
+        self.assertEqual(send.call_args.args[0][3], f"staff:{OTHER_HOLDER.id}")
         with patch("subprocess.run", side_effect=AssertionError("all notices accepted")), \
                 patch.object(notices, "save_history", side_effect=AssertionError("no write")):
             notices.deliver(self.root, "fixture")

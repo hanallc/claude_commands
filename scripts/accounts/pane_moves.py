@@ -102,7 +102,7 @@ def _own_policy(move: WorkerMove, role: staff.WorkerRole) -> worker_panes.Launch
             raise ValueError(saved.value)
         return saved
     family = "codex" if move.family == "codex" else "claude" if move.family == "claude" else "assigned"
-    policy = worker_panes.launch_policy(role, family)
+    policy = worker_panes.launch_policy(role, family, member=move.row)
     try:
         kind, _, arguments = restart.session_launch(str(move.row.current_session), move.row.name)
     except OSError:

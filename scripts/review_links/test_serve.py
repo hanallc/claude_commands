@@ -40,7 +40,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from functools import partial
-from http.client import HTTPConnection, RemoteDisconnected, parse_headers
+from http.client import HTTPConnection, IncompleteRead, RemoteDisconnected, parse_headers
 from io import BytesIO, StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -485,6 +485,12 @@ class ReviewLinksServerTests(unittest.TestCase):
         thread.start()
         self.addCleanup(thread.join, 5)
         self.addCleanup(server.shutdown)
+
+    @override
+    def tearDown(self) -> None:
+        # Finish writes before test cleanups restore the state folders.
+        self.server.shutdown()
+        self.finish_background_writes()
 
     def review_fixture(self, *, changes: int = 0, feature_project: bool = False,
                        list_keeper: bool = True) -> test_review_page.ReviewPageTests:
@@ -2072,19 +2078,22 @@ addEventListener('DOMContentLoaded', async () => {
     def test_browser_settings_retries_sync_and_reports_uncertainty(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
         sync_folder = atomic_file.sync_folder
-        failures = 2
+        settings_syncs = 0
 
         def sync(folder: Path) -> None:
-            nonlocal failures
-            if failures:
-                failures -= 1
-                raise OSError("Directory sync failed.")
+            nonlocal settings_syncs
+            if folder == self.server.store_folder:
+                settings_syncs += 1
+                if settings_syncs <= 2:
+                    raise OSError("Directory sync failed.")
             sync_folder(folder)
 
         browser = shared_chrome(self)
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(atomic_file, "sync_folder", side_effect=sync) as sync_mock):
+              patch.object(atomic_file, "sync_folder", side_effect=sync)):
             browser.navigate(f"http://127.0.0.1:{self.port}{settings_page.PAGE_PATH}")
+            # A page capture can save while the Settings test runs.
+            _ = self.server.page_captures.start(live_capture(), limit=FIXTURE_CAPTURE_LIMIT)
             result = browser.command("Runtime.evaluate", {"awaitPromise": True, "expression": r"""
 (async()=>{
  const form=document.getElementById('undo-time'),error=document.getElementById('settings-error');
@@ -2122,7 +2131,7 @@ addEventListener('DOMContentLoaded', async () => {
 })();
 """}, browser.session)
             self.assertNotIn("exceptionDetails", result, result)
-            self.assertEqual(sync_mock.call_count, 3)
+            self.assertEqual(settings_syncs, 3)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Settings browser test.")
     def test_browser_settings_can_undo_an_unconfirmed_save_until_expiry(self) -> None:
@@ -6390,7 +6399,8 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(confirmed.status, 200)
         self.assertEqual(json.loads(confirmed.body)["id"], first.id)
         self.assertEqual(investigation.records(request.recipient_id), [first])
-        retry.assert_called_once_with(*send.call_args.args, **send.call_args.kwargs)
+        first_delivery = next(call for call in send.call_args_list if call.kwargs.get("purpose") != "alert")
+        retry.assert_called_once_with(*first_delivery.args, **first_delivery.kwargs)
 
     def test_new_item_releases_the_claim_when_screenshot_save_fails(self) -> None:
         _, _, request = self.page_bug_fixture(screenshot=True)
@@ -7310,8 +7320,9 @@ addEventListener('DOMContentLoaded', async () => {
         producer = fixture_member("producer", name="dwight")
         _ = fixture_member("producer", name="morty")
         _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
+        _ = staff.move_duty(staff.Duty.UNROUTED_ALERTS, case.fixture.showrunner_id)
         _ = write_config_fixture(conf.path("review_links"),
-                                 "delivery_tries=3\ndelivery_pause_seconds=0\nunrouted_alert_recipient=page-owner\n")
+                                 "delivery_tries=3\ndelivery_pause_seconds=0\nunrouted_alert_recipient=unrouted-alerts\n")
         draft = "s1-" + uuid4().hex
         body = json.dumps({"token": self.server.new_item_token, "kind": "scheduled", "page": "list",
                            "page_recipient": "producer", "request_id": draft, "recipient_id": producer.id,
@@ -8291,6 +8302,7 @@ addEventListener('DOMContentLoaded', async () => {
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
             detail = self.request(f"{studio_page.PAGE_PATH}?{query}")
         self.assertEqual(detail.status, 200, detail.body)
+        self.assertTrue(detail.body.endswith(list_page.STUDIO_DETAIL_END.encode()), detail.body[-100:])
         return detail
 
     def studio_mark_read_fields(self, keeper: staff.StaffId, item: the_list.ListItem) -> dict[str, str]:
@@ -8981,7 +8993,7 @@ addEventListener('DOMContentLoaded', async () => {
                     review_page.ReviewSnapshot,'render',return_value=b'Review') as render:
                 reply = self.request('/console/review.html'+query)
                 self.assertEqual(reply.status, 200)
-                self.assertEqual(reply.body, b'Review')
+                self.assertEqual(reply.body, page_frame.complete_detail(b'Review'))
                 render.assert_called_once_with(show=show)
 
     def test_review_initial_html_falls_back_to_open_for_unavailable_show(self) -> None:
@@ -10799,6 +10811,51 @@ addEventListener('DOMContentLoaded', async () => {
         bug, = investigation.records(morty.id)
         self.assertEqual((report['outcome'], report['bug']), ('refused', self.review_bug_link(bug)))
 
+    def test_hold_refusal_finishes_its_bug_write_before_cleanup(self) -> None:
+        morty, case, cache = self.review_save_bug_fixture()
+        _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=30\n')
+        form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep these verdict words.')
+        attempt = secrets.token_hex(16)
+        headers = {send_hold.HOLD_HEADER: '1', 'Content-Type': 'application/x-www-form-urlencoded',
+                   review_page.SAVE_ATTEMPT_HEADER: attempt}
+        started, release, finished = threading.Event(), threading.Event(), threading.Event()
+        handler = cast(type[serve.ReviewLinksHandler], self.server.RequestHandlerClass)
+        file_failure = handler.file_review_failure
+        stop_if_idle = self.server.send_holds.stop_if_idle
+        stop_results: list[bool] = []
+
+        def delayed_failure(active: serve.ReviewLinksHandler, reason: str, fields: dict[str, list[str]],
+                            failure_attempt: str) -> None:
+            started.set()
+            try:
+                self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+                file_failure(active, reason, fields, failure_attempt)
+            finally:
+                finished.set()
+
+        def try_to_stop() -> bool:
+            idle = stop_if_idle()
+            stop_results.append(idle)
+            release.set()
+            return idle
+
+        with (patch.object(self.server.review_attempts, '_persist_pending', side_effect=OSError('Receipt write failed.')),
+              patch.object(handler, 'file_review_failure', delayed_failure)):
+            try:
+                status, marker, _ = self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers)
+                self.assertEqual((status, marker), (503, 'refused'))
+                self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+                with patch.object(self.server.send_holds, 'stop_if_idle', try_to_stop):
+                    self.finish_background_writes()
+                self.assertFalse(stop_results[0], 'Cleanup accepted a hold with a Bug write in progress.')
+                self.assertTrue(finished.is_set())
+            finally:
+                release.set()
+                if started.is_set():
+                    self.assertTrue(finished.wait(TEST_HANG_GUARD_SECS))
+        bug, = investigation.records(morty.id)
+        self.assertIn('The server could not record the hold.', bug.question)
+
     def test_review_hold_release_write_failure_records_a_refusal_before_replay(self) -> None:
         morty, case, cache = self.review_save_bug_fixture()
         _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=30\n')
@@ -11222,7 +11279,8 @@ addEventListener('DOMContentLoaded', async () => {
         message_keys: set[object] = set()
 
         def fail_delivery(*_args: object, **_kwargs: object) -> None:
-            message_keys.add(_kwargs.get('key'))
+            if _kwargs.get('purpose') != 'alert':
+                message_keys.add(_kwargs.get('key'))
             if not reports:
                 reports.append(self.review_save_report(form, attempt, 'The held reply was lost.'))
             raise OSError('The owner is offline.')
@@ -11696,8 +11754,8 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIn("Use the wide layout.", exchange.answer.text)
 
 
-    def filed_studio_team_question(self) -> tuple[test_review_page.ReviewPageTests, str, list_page.ListRecord]:
-        case = self.review_fixture()
+    def filed_studio_team_question(self, *, changes: int = 0) -> tuple[test_review_page.ReviewPageTests, str, list_page.ListRecord]:
+        case = self.review_fixture(changes=changes)
         key = case.question()
         members = staff.snapshot()
         source = review_page.build_snapshot(case.root).records[key].source
@@ -11762,6 +11820,7 @@ addEventListener('DOMContentLoaded', async () => {
                     path, = parse_qs(saved.query)["at.studio"]
                     response = self.request(path)
                     self.assertEqual(response.status, 200, response.body[-1000:])
+                    self.assertTrue(response.body.endswith(list_page.STUDIO_DETAIL_END.encode()), response.body[-100:])
                     settings = re.search(rb'<div data-card-settings hidden>([^<]+)</div>', response.body)
                     assert settings is not None
                     self.assertEqual(json.loads(html.unescape(settings[1].decode()))["entry"]["key"], key)
@@ -11779,6 +11838,7 @@ addEventListener('DOMContentLoaded', async () => {
         response = self.request(fragment)
         self.assertEqual(self.request(legacy).body, response.body)
         self.assertEqual(response.status, 200, response.body)
+        self.assertTrue(response.body.endswith(list_page.STUDIO_DETAIL_END.encode()), response.body[-100:])
         for part in (b'Both layouts fit the list.', b'Use the compact layout.', b'Use the wide layout.',
                      b'so readers can see the controls.', b'Your words', b'>Answer</button>',
                      b'>Ask question</button>', b'data-later-toggle>Later'):
@@ -11802,6 +11862,77 @@ addEventListener('DOMContentLoaded', async () => {
         assert isinstance(exchange.answer, list_exchange.ExchangeAnswer)
         self.assertEqual(exchange.answer.text, "Use the wide layout.")
         self.assertEqual(self.request(fragment).status, 404)
+
+    def test_studio_card_bad_query_marks_the_complete_error(self) -> None:
+        reply = self.request(list_page.STUDIO_CARD_PATH + "?body=one&unknown=two")
+        self.assertEqual(reply.status, 400)
+        self.assertEqual(reply.body, page_frame.complete_detail(b"Open the card from Studio."))
+
+    def test_detail_write_failures_log_each_started_response_once(self) -> None:
+        case, question, row = self.filed_studio_team_question(changes=1)
+        change = "page-owner/C1"
+        linked = the_list.add(row.keeper, "Check the linked change", owner=the_list.UnassignedOwner.NATE,
+                              source="nate", changes={})
+        change_review.save_item_link(case.fixture.review_list, "C1", linked.id, case.fixture.production)
+        _ = the_list.link(row.keeper, linked.id, (change,), source="nate")
+        linked_item = f"{row.keeper}/{linked.id}"
+        routes = (
+            (review_page.card_url(change), change),
+            (review_page.card_url(question, studio_question=True), question),
+            (review_page.PAGE_PATH + "?" + urlencode({"body": change, "version": "1"}), change),
+            (list_page.STUDIO_CARD_PATH + "?" + urlencode({"body": change}), change),
+            (list_page.STUDIO_CARD_PATH + "?" + urlencode({"body": question, "item": row.key}), question),
+            (review_page.PAGE_PATH + "?" + urlencode(
+                {"body": question, "view": "studio-inline", "item": row.key}), question),
+            (studio_page.PAGE_PATH + "?" + urlencode({"detail": "1", "item": row.key}), row.key),
+            (studio_page.PAGE_PATH + "?" + urlencode({"change-card": change, "item": linked_item}), change),
+        )
+        attempts: list[tuple[int, int]] = []
+        send = serve.ReviewLinksHandler.send_encoded_response
+        value_errors = (
+            (review_page.card_url(change) + "&write-error=value", change),
+            (review_page.PAGE_PATH + "?version=1", review_page.PAGE_PATH + "?version"),
+            (review_page.PAGE_PATH + "?index=1", review_page.PAGE_PATH + "?index"),
+            (review_page.PAGE_PATH, review_page.PAGE_PATH),
+        )
+        value_error_paths = {path for path, _ in value_errors}
+
+        def disconnect(handler: serve.ReviewLinksHandler, status: int, content: bytes, media: str,
+                       headers: dict[str, str], prepared: bytes, *, cache_gzip: bool = False) -> None:
+            attempts.append((status, len(content)))
+            write = handler.wfile.write
+
+            def write_headers(data: bytes) -> int:
+                if data.startswith(b"HTTP/"):
+                    return write(data)
+                if handler.path in value_error_paths:
+                    raise ValueError("The fixture disconnected.")
+                raise BrokenPipeError("The fixture disconnected.")
+
+            with patch.object(handler.wfile, "write", write_headers):
+                send(handler, status, content, media, headers, prepared, cache_gzip=cache_gzip)
+
+        with (patch.object(self.server, "root", case.root),
+              patch.object(serve, "tailscale_ip", return_value="127.0.0.1")):
+            for path, key in (*routes, *value_errors):
+                with self.subTest(path=path):
+                    attempts.clear()
+                    errors = io.StringIO()
+                    with (patch.object(serve.ReviewLinksHandler, "send_encoded_response", disconnect),
+                          redirect_stderr(errors),
+                          closing(HTTPConnection("127.0.0.1", self.port, timeout=TEST_HANG_GUARD_SECS)) as connection):
+                        connection.request("GET", path)
+                        response = connection.getresponse()
+                        self.assertEqual(response.status, 200, errors.getvalue())
+                        size = int(response.getheader("Content-Length", "0"))
+                        self.assertGreater(size, 0)
+                        with self.assertRaises(IncompleteRead) as failure:
+                            _ = response.read()
+                        self.assertEqual(failure.exception.partial, b"")
+                    self.assertEqual(attempts, [(200, size)])
+                    self.assertEqual(errors.getvalue().count("The fixture disconnected."), 1)
+                    self.assertRegex(errors.getvalue(), re.escape(f"Detail write failed for {key}: render ")
+                                     + r"\d+\.\d{3}" + re.escape(f" s, body {size} bytes: The fixture disconnected."))
 
     def assert_studio_question_message(self, send: Mock, row: list_page.ListRecord, words: str) -> None:
         send.assert_called_once()
@@ -16170,7 +16301,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                                         headers=encoding)
             self.assertEqual(response.status, 200)
             self.assertEqual(response.headers.get("content-encoding"), "gzip")
-            self.assertEqual(gzip.decompress(response.body), footer.encode())
+            self.assertEqual(gzip.decompress(response.body), page_frame.complete_detail(footer.encode()))
             counts.assert_called_once()
 
     def add_list_filter_items(self) -> staff.StaffId:
@@ -16411,7 +16542,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             self.assertEqual(fresh.status, 200)
             self.assertEqual(read.call_count, 2)
             self.assertNotEqual(fresh.body, cold.body)
-        self.assertEqual(fresh.body, list_page.render_review_updates(case.root, staff.snapshot(), disk).encode())
+        expected = list_page.render_review_updates(case.root, staff.snapshot(), disk).encode()
+        self.assertEqual(fresh.body, page_frame.complete_detail(expected))
 
     def test_studio_checks_published_review_sources_before_reusing_links(self) -> None:
         case = self.review_fixture(changes=1)
@@ -16623,9 +16755,9 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
     def test_studio_stamps_the_routing_config_before_reading_it(self) -> None:
         path = conf.path('review_links')
         key = 'unrouted_alert_recipient'
-        _ = write_config_fixture(path, f'{key}=old-owner\n')
+        _ = write_config_fixture(path, f'{key}=unrouted-alerts\n')
         replacement = path.with_name('replacement.conf')
-        _ = replacement.write_text(path.read_text().replace('old-owner', 'new-owner'))
+        _ = replacement.write_text(path.read_text().replace('unrouted-alerts', 'unit-anomalies'))
         sources = review_items.LinkedReviewSourceStamps()
         read = conf.read
 
@@ -16635,9 +16767,9 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             return settings
 
         with patch.object(conf, 'read', side_effect=replace_after_read):
-            self.assertEqual(change_routing.routing_setting('review_links', key, sources=sources), 'old-owner')
+            self.assertEqual(change_routing.routing_setting('review_links', key, sources=sources), 'unrouted-alerts')
         self.assertFalse(list_page.review_sources_current(sources.before_read))
-        self.assertEqual(change_routing.routing_setting('review_links', key), 'new-owner')
+        self.assertEqual(change_routing.routing_setting('review_links', key), 'unit-anomalies')
 
     @staticmethod
     def studio_history_git(root: Path, *words: str) -> str:
@@ -19104,7 +19236,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                   "scope": {"profile_key": "reviewer.i1716-fixture"}, "target": {"remove_override": True}}
         body = json.dumps(fields)
         registry = Path(os.environ["MODELS_CONFIG_FILE"])
-        _ = write_registry(registry, {"roles": {"reviewer.layout.model": "codex:astra:xhigh"}}, update=True)
+        _ = write_registry(registry, {"roles": {"design_reviewer.layout": "codex:astra:xhigh"}}, update=True)
         original = registry.read_bytes()
         with patch.object(console, "accounts_move") as move:
             for source, payload, expected in (
@@ -19184,17 +19316,17 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Accounts browser test.")
     def test_served_accounts_form_submits_a_named_profile(self) -> None:
         from scripts.accounts import accounts
-        from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
         from scripts.lib.test_models_registry import write_registry
         from scripts.review_links.test_accounts_page import sort_reading
 
         name = f"i1716-{uuid4().hex[:12]}-5-review"
         key = f"reviewer.{name}"
+        stored_key = "design_reviewer." + key.removeprefix("reviewer.")
         config = Path(os.environ["CONF_DIR"])
         self.accounts_form_config(config)
         registry = config / "models.conf"
-        _ = write_registry(registry, {"roles": {f"{key}.model": "codex:astra:xhigh"}},
-                           base_text=MODEL_CONFIG_FIXTURE + APPROVED_MODEL_PROFILES)
+        _ = write_registry(registry, {"roles": {stored_key: "codex:astra:xhigh"}},
+                           base_text=MODEL_CONFIG_FIXTURE)
         browser = shared_chrome(self)
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(accounts, "read_status", return_value=sort_reading()),
@@ -19226,7 +19358,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
 })();
 """.replace("PROFILE_KEY", json.dumps(key))}, browser.session)
             self.assertNotIn("exceptionDetails", result, result)
-        self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"][f"{key}.model"],
+        self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"][stored_key],
                          "codex:astra:medium")
 
     def test_accounts_http_recovers_the_published_profile_on_a_second_listener(self) -> None:
@@ -19234,7 +19366,6 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         from scripts.agents import restart, set_model
         from scripts.herdr import herdr
         from scripts.herdr.test_worker_panes import PaneWorld
-        from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
         from scripts.lib.fixture_test_support import set_up_fixture
         from scripts.lib.rerun_test_support import ScriptRepositoryTestCase
         from scripts.lib.test_models_registry import write_registry
@@ -19248,8 +19379,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         old, new = "claude:opus:high", "claude:opus:medium"
         config = Path(os.environ["CONF_DIR"])
         self.accounts_form_config(config)
-        _ = write_registry(registry, {"roles": {f"unit.{name}.model": old}},
-                           base_text=MODEL_CONFIG_FIXTURE + APPROVED_MODEL_PROFILES)
+        _ = write_registry(registry, {"roles": {f"unit.{name}": old}},
+                           base_text=MODEL_CONFIG_FIXTURE)
         _ = shutil.copyfile(config / "cli.conf", registry.with_name("cli.conf"))
         publication.seed()
         reader_root = self.root.parent / "peer-console"
@@ -19395,16 +19526,16 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Accounts browser test.")
     def test_served_accounts_form_retries_named_removal_after_failed_receipt_write(self) -> None:
         from scripts.accounts import accounts
-        from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
         from scripts.lib.test_models_registry import write_registry
         from scripts.review_links.test_accounts_page import sort_reading
 
         key = f"reviewer.i1716-{uuid4().hex[:12]}-5-remove"
+        stored_key = "design_reviewer." + key.removeprefix("reviewer.")
         config = Path(os.environ["CONF_DIR"])
         self.accounts_form_config(config)
         registry = config / "models.conf"
-        _ = write_registry(registry, {"roles": {"reviewer.model": "codex:astra:medium", f"{key}.model": "codex:astra:xhigh"}},
-                           base_text=MODEL_CONFIG_FIXTURE + APPROVED_MODEL_PROFILES)
+        _ = write_registry(registry, {"roles": {"design_reviewer": "codex:astra:medium", stored_key: "codex:astra:xhigh"}},
+                           base_text=MODEL_CONFIG_FIXTURE)
         browser = shared_chrome(self)
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(accounts, "read_status", return_value=sort_reading()),
@@ -19417,7 +19548,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             with patch.object(moves, "finish_profile_submission", side_effect=OSError("The receipt write failed.")):
                 status, pending = self.accounts_move_post(request)
             self.assertEqual((status, pending["state"]), (200, "pending"), pending)
-            self.assertNotIn(f"{key}.model", models_registry.parse_registry(registry.read_text())["roles"])
+            self.assertNotIn(stored_key, models_registry.parse_registry(registry.read_text())["roles"])
             browser.navigate(url)
             with patch.object(accounts, "preview_move", side_effect=AssertionError("The retry requested another preview.")):
                 result = browser.command("Runtime.evaluate", {"awaitPromise": True, "expression": r"""
@@ -19449,7 +19580,6 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
     def test_served_accounts_form_retries_pending_removal_after_reload(self) -> None:
         from scripts.accounts import accounts, role_map
         from scripts.agents import set_model
-        from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
         from scripts.lib.test_models_registry import write_registry
         from scripts.review_links.test_accounts_page import status_row
 
@@ -19457,9 +19587,9 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.accounts_form_config(config)
         registry = config / "models.conf"
         name = f"i1716-{uuid4().hex[:12]}-5-remove"
-        key = f"unit.{name}.model"
-        _ = write_registry(registry, {"roles": {"unit.model": "claude:opus:medium", key: "claude:opus:high"}},
-                           base_text=MODEL_CONFIG_FIXTURE + APPROVED_MODEL_PROFILES)
+        key = f"unit.{name}"
+        _ = write_registry(registry, {"roles": {"unit": "claude:opus:medium", key: "claude:opus:high"}},
+                           base_text=MODEL_CONFIG_FIXTURE)
         browser = shared_chrome(self)
         reading = accounts.StatusReading((status_row("claude1"),), (), (), timezone.utc, datetime.now(timezone.utc))
         routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1"), "codex2")
@@ -19515,7 +19645,6 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         from collections import Counter
         from scripts.accounts import accounts, next_moves, role_map
         from scripts.agents import member_launch, shutdown
-        from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
         from scripts.lib.test_models_registry import write_registry
         from scripts.review_links.test_accounts_page import status_row
 
@@ -19531,13 +19660,14 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         _ = staff.set_worker_role(worker.id, staff.KnownWorkerRole("review"))
         _ = staff.set_hold(director.id, staff.Paused(datetime.now(timezone.utc).isoformat(), "", "Fixture pause."))
         _ = staff.set_home(director.id, staff.SessionHome(self.root / ".claude1"))
-        director_key, worker_key = f"unit.{director.name}.model", f"worker.{worker.id}.model"
+        director_key, worker_key = f"unit.{director.name}", f"worker.{worker.id}"
         job_name = prefix + "-idle"
         job_key = f"reviewer.{job_name}"
-        job_model_key = f"{job_key}.model"
+        job_model_key = f"design_reviewer.{job_name}"
         registry = self.root / "models.conf"
-        _ = write_registry(registry, {"roles": {worker_key: "codex:sol:medium", job_model_key: "claude:opus:medium"}},
-                           base_text=MODEL_CONFIG_FIXTURE + APPROVED_MODEL_PROFILES)
+        _ = write_registry(registry, {"roles": {
+            "worker": "codex:sol:high", worker_key: "codex:sol:medium", job_model_key: "claude:opus:medium",
+        }}, base_text=MODEL_CONFIG_FIXTURE)
         reading = accounts.StatusReading((status_row("claude1"), status_row("claude2"),
             replace(status_row("codex2"), tool="codex")), (), (), timezone.utc, datetime.now(timezone.utc))
         schedule = next_moves.ClaudeGroupMove(prefix, "units", 10, 0, "claude2", reading.checked_at)
@@ -19564,7 +19694,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
 
             profile = {"profile": "claude:fable:medium"}
             stale = self.accounts_move_preview(member_scope, profile)
-            _ = write_registry(registry, {"roles": {"unit.model": "claude:opus:high"}}, update=True)
+            _ = write_registry(registry, {"roles": {"unit": "claude:opus:high"}}, update=True)
             before = registry.read_bytes(), Path(os.environ["STAFF_FILE"]).read_bytes()
             for fields, reason in (
                 (stale, "preview is stale"),
@@ -19633,9 +19763,9 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             status, saved_remove = self.accounts_move_post(remove)
             self.assertEqual((status, saved_remove["state"]), (200, "saved"), saved_remove)
             [removed] = cast(list[dict[str, object]], saved_remove["members"])
-            self.assertEqual((removed["source"], removed["desired_profile"]), ("unit.model", "claude:opus:high"))
+            self.assertEqual((removed["source"], removed["desired_profile"]), ("unit", "claude:opus:high"))
             self.assertNotIn(director_key, roles())
-            _ = write_registry(registry, {"roles": {"unit.model": "claude:opus:medium"}}, update=True)
+            _ = write_registry(registry, {"roles": {"unit": "claude:opus:medium"}}, update=True)
             self.assertEqual(self.accounts_move_post(remove), (200, saved_remove))
             folder = moves.store_file().parent / "profile-move-requests"
             _ = (folder / "corrupt.json").write_text("{", encoding="utf-8")
@@ -19668,11 +19798,13 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
         from scripts.accounts.test_moves import ProfileWorkerGroupTests, WorkerGroupAdmissionTests
         from scripts.agents import restart
+        from scripts.herdr.test_worker_panes import PaneWorld
         from scripts.lib.fixture_test_support import set_up_fixture
         from scripts.review_links.test_accounts_page import status_row
 
         fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
-        _ = self.enterContext(fixture.world.process_starts())
+        world = cast(PaneWorld, cast(object, fixture.world))
+        _ = self.enterContext(world.process_starts())
         prefix = f"i1716-{uuid4().hex[:12]}-5"
         worker = fixture.worker(prefix + "-worker")
         fixture.dispatch(worker)
@@ -19766,13 +19898,15 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         from scripts.accounts.test_moves import ProfileWorkerGroupTests, WorkerGroupAdmissionTests
         from scripts.agents import restart, set_model
         from scripts.herdr import herdr
+        from scripts.herdr.test_worker_panes import PaneWorld
         from scripts.lib.fixture_test_support import set_up_fixture
         from scripts.message import codex_daemon
         from scripts.production import session_staff, unit_lookup
         from scripts.review_links.test_accounts_page import status_row
 
         fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
-        _ = self.enterContext(fixture.world.process_starts())
+        world = cast(PaneWorld, cast(object, fixture.world))
+        _ = self.enterContext(world.process_starts())
         prefix = f"i1716-{uuid4().hex[:12]}-5"
         worker = fixture.worker(prefix + "-worker")
         fixture.dispatch(worker)
@@ -22163,12 +22297,12 @@ class ServerStartupTests(unittest.TestCase):
             self.assertTrue(finish_studio.wait(TEST_HANG_GUARD_SECS))
             return b"Private Studio"
 
-        def observe_send(hold_id: str) -> None:
+        def observe_send(hold_id: str) -> bool:
             if action == "replay":
                 replay_started.set()
                 self.assertTrue(studio_started.wait(TEST_HANG_GUARD_SECS))
             expiry_checked.set()
-            send(hold_id)
+            return send(hold_id)
 
         def expire(hold_id: str) -> None:
             # Run the timer callback as if it already started when Undo canceled the timer.

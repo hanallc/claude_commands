@@ -18,6 +18,7 @@ from scripts.alerts import switch
 from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.message import send_result, send_budget, session_send
+from scripts.production import duty_alert
 
 NoticeStatus = Literal["pending", "accepted"]
 NoticeHistory = dict[str, dict[str, NoticeStatus]]
@@ -77,18 +78,18 @@ def deliver(root: Path, machine: str) -> None:
         pending = [key for key, status in notices.items() if status == "pending"]
     if not pending:
         return
-    destination = conf.read("settings").text("local_key_notice_to")
     # A switched-off alert counts as accepted, so it never sends later.
-    allowed = switch.allowed(LOCAL_KEY_ALERT)
+    destination = (duty_alert.configured(conf.read("settings"), "local_key_notice_to")
+                   if switch.allowed(LOCAL_KEY_ALERT) else None)
     for key in pending:
         identity = hashlib.sha256(json.dumps([machine, key]).encode()).hexdigest()
-        command = session_send.send_argv("--to", destination, "--from", "settings", "--key", "settings-local:" + identity,
-                   "--repeat-minutes", str(timedelta.max.days * 1440),
-                   "--text", f"Settings key {key} is local on {machine}.", python_interpreter=root / "scripts/lib/py",
-                   urgent=False)
-        accepted = not allowed
+        accepted = destination is None
         try:
-            if allowed:
+            if destination is not None:
+                command = session_send.send_argv("--to", destination.address, "--from", "settings",
+                           "--key", "settings-local:" + identity, "--repeat-minutes", str(timedelta.max.days * 1440),
+                           "--text", destination.message(f"Settings key {key} is local on {machine}."),
+                           python_interpreter=root / "scripts/lib/py", urgent=False)
                 sent = subprocess.run(command, input="", text=True, capture_output=True,
                                       check=False, timeout=send_budget.seconds())
                 outcome = send_result.send_outcome(sent.returncode, sent.stdout)

@@ -25,7 +25,9 @@ def _usage() -> str:
   agents resume PRODUCER --resend-opening-prompt
   agents resume --production SHOWRUNNER
   agents clone NAME NEW_NAME
-  agents retire NAME [--to PRODUCER]
+  agents retire NAME [--to PRODUCER] [--duty-to STAFF]
+  agents duty list
+  agents duty move DUTY --to STAFF
   agents rename OLD NEW [--to-doc PATH] [--to-branch NAME]
   agents move SESSION_OR_GROUP ACCOUNT [--dry-run] [--why TEXT]
   agents reboot [--dry-run]
@@ -129,6 +131,9 @@ class CommandLine(argparse.Namespace):
     batch: str = ""
     account: str | None = None
     to: str | None = None
+    duty_to: str | None = None
+    duty_action: str = ""
+    duty: str = ""
     why: str = "resumed by name"
     all: bool = False
     dry_run: bool = False
@@ -863,6 +868,13 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     command = commands.add_parser("retire")
     _ = command.add_argument("session")
     _ = command.add_argument("--to")
+    _ = command.add_argument("--duty-to", metavar="STAFF")
+    command = commands.add_parser("duty")
+    duty_commands = command.add_subparsers(dest="duty_action", required=True)
+    _ = duty_commands.add_parser("list", help="Show the holder of each duty.")
+    command = duty_commands.add_parser("move", help="Assign a duty to a staff member.")
+    _ = command.add_argument("duty", metavar="DUTY", choices=tuple(staff.Duty))
+    _ = command.add_argument("--to", required=True, metavar="STAFF", dest="target")
     command = commands.add_parser("rename")
     _ = command.add_argument("old")
     _ = command.add_argument("new")
@@ -951,7 +963,7 @@ def _retire_member(options: CommandLine) -> int:
     record = staff.initial_snapshot()
     if (producer_lifecycle.pending_admission(options.session)
             or producer_lifecycle.lookup(options.session, record) is not None):
-        return producer_lifecycle.retire(options.session, to=options.to)
+        return producer_lifecycle.retire(options.session, to=options.to, duty_to=options.duty_to)
     if "/" not in options.session and not any(options.session in (row.name, row.id, row.current_session)
                for row in record.all_rows) and producer_lifecycle.finish_removed(options.session, record):
         return 0
@@ -967,8 +979,8 @@ def _retire_member(options: CommandLine) -> int:
                 matches.extend(f"unit {record.qualified_name(row)} ({row.id})" for row in units)
                 raise ValueError(f"{member.name}: several staff rows match: {', '.join(matches)}. Use a staff ID.")
     if member is not None and member.kind == "showrunner":
-        return retire_showrunner(member)
-    return retire_named_unit(options.session)
+        return retire_showrunner(member, duty_to=options.duty_to)
+    return retire_named_unit(options.session, duty_to=options.duty_to)
 
 
 def _stop_session(options: CommandLine) -> int:
@@ -1147,6 +1159,21 @@ def main(argv: list[str] | None = None) -> int:
             return _rename_command(options)
         if options.command == "retire":
             return _retire_member(options)
+        if options.command == "duty":
+            if options.duty_action == "list":
+                record = staff.snapshot()
+                for duty in staff.Duty:
+                    holder = staff.duty_holder(record, duty)
+                    name = f"{holder.name} ({holder.id})" if isinstance(holder, staff.StaffRow) else "no holder"
+                    print(f"{duty}: {name}")
+                for holder in record.all_rows:
+                    for unknown_duty in holder.unknown_duties:
+                        print(f"{unknown_duty}: {holder.name} ({holder.id}) (unknown to this copy)")
+                return 0
+            duty = staff.Duty(options.duty)
+            previous, destination = staff.move_duty(duty, options.target)
+            print(f"{duty}: {previous} -> {destination}")
+            return 0
         if options.command in ("pause", "exit", "resume"):
             return _lifecycle(options)
         return _stop_session(options)
@@ -3642,7 +3669,7 @@ def showrunner_retirement_machine(row: staff.StaffRow) -> str:
     return machine
 
 
-def retire_showrunner_here(row: staff.StaffRow) -> int:
+def retire_showrunner_here(row: staff.StaffRow, *, duty_to: str | None = None) -> int:
     machine = showrunner_retirement_machine(row)
     if not unit_machine_is_local(machine):
         raise ValueError(f"{row.name}: the showrunner belongs to {machine}")
@@ -3653,6 +3680,9 @@ def retire_showrunner_here(row: staff.StaffRow) -> int:
             if current.to_json() != row.to_json():
                 raise staff.StaffRefused(f"{row.name}: the showrunner changed before retirement")
             staff.require_showrunner_retirable(row, authority.rows)
+            if staff.hand_over_retirement_duties(authority, row, duty_to):
+                row = replace(row, duties=())
+                authority = staff.authority_snapshot()
             workers = authority.find(kind="worker", parent=row.id)
             record = authority
             with retirement_member_locks(row, record):
@@ -3784,16 +3814,18 @@ def finish_showrunner_retirement(saved: PendingShowrunnerCleanup | CompletedShow
     return True
 
 
-def retire_showrunner(row: staff.StaffRow) -> int:
+def retire_showrunner(row: staff.StaffRow, *, duty_to: str | None = None) -> int:
     try:
         record = staff.authority_snapshot()
         if record.by_id(row.id) is not None:
             staff.require_showrunner_retirable(row, record.rows)
         machine = showrunner_retirement_machine(row)
         if unit_machine_is_local(machine):
-            return retire_showrunner_here(row)
+            return retire_showrunner_here(row, duty_to=duty_to)
         require_showrunner_retirement_route(machine)
         with staff.slot_operation(row.id, row.name):
+            if staff.hand_over_retirement_duties(record, row, duty_to):
+                row = replace(row, duties=())
             save_showrunner_retirement(ForwardedShowrunnerRetirement(row))
             code = request_remote_showrunner_retirement(row.id, machine, ["_retire-showrunner"],
                                                         stdin=json.dumps(row.to_json()))
@@ -3978,7 +4010,7 @@ def retirement_completion_for_reference(name: str, record: staff.StaffSnapshot) 
     return None
 
 
-def retire_named_unit(name: str) -> int:
+def retire_named_unit(name: str, *, duty_to: str | None = None) -> int:
     def apply() -> int:
         try:
             try:
@@ -4012,6 +4044,9 @@ def retire_named_unit(name: str) -> int:
                 print(f"{identity}: staff record is absent")
                 return 0
             try:
+                if staff.hand_over_retirement_duties(record, row, duty_to):
+                    row = replace(row, duties=())
+                    record = staff.authority_snapshot()
                 unit = retirement_find_unit(unit_production_name(row, record), str(row.id), record=record)
                 return retirement_retire(unit, settings=settings, record=record)
             except RetirementDeferred as error:

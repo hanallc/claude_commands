@@ -1832,19 +1832,22 @@ def send_anomalies(lines: tuple[str, ...]) -> None:
     """Send one notice; a delivery failure does not change the table result."""
     if not lines:
         return
+    from scripts.production import duty_alert
+
     try:
         settings = conf.read("production")
-        target = settings.text("unit_anomalies_to")
         repeat_minutes = settings.number("units_anomaly_repeat_minutes")
+        target = duty_alert.configured(settings, "unit_anomalies_to")
         message = "\n".join(lines)
         key = "unit-anomalies:" + hashlib.sha256(message.encode("utf-8")).hexdigest()[:12]
-        done = subprocess.run(session_send.send_argv("--to", target, "--from", "unit_phases.py", "--text", message,
+        done = subprocess.run(session_send.send_argv("--to", target.address, "--from", "unit_phases.py",
+                               "--text", target.message(message),
                                "--key", key, "--repeat-minutes", f"{repeat_minutes:g}",
                                send_script=showrunners.SEND, urgent=False),
                               capture_output=True, text=True, check=False)
         if done.returncode:
             detail = " ".join(failure_detail(done).splitlines())
-            print(f"anomaly: could not send unit anomalies to {target}: {detail}")
+            print(f"anomaly: could not send unit anomalies to {target.address}: {detail}")
     except (OSError, conf.Unusable) as error:
         print(f"anomaly: could not send unit anomalies: {' '.join(str(error).splitlines())}")
 

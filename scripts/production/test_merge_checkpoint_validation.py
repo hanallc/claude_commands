@@ -223,11 +223,12 @@ with (state / "validation-locks").open("a") as output:
             assert isinstance(member.parent, staff.ReportsTo)
             production = member.parent.id
         self.assertRegex(review.read_text(encoding="utf-8").splitlines()[-1],
-                         rf"^\| C8 \| The grid fades gently \| \d{{4}}-\d\d-\d\d \d\d:\d\d · {merged} \| not yet \| Run `hana` in a natedev terminal\. You see: The grid lines fade out farther away \| {production} \| {producer} \| 012345abcdef \|  \|$")
+                         rf"^\| C8 \| The grid fades gently \| \d{{4}}-\d\d-\d\d \d\d:\d\d · {merged} \| not yet \| Run `hana` in a natedev terminal\. You see: The grid lines fade out farther away \| {production} \| {producer} \| 012345abcdef \| L1 \|$")
         self.assertIn("change review: ok — 1 row(s) added", result.process.stdout)
         self.assertNotIn("change review: drift", result.process.stdout)
         self.assertEqual(self.git("status", "--porcelain"), "")
     def test_a_production_without_a_list_writes_no_rows(self) -> None:
+        self.production_doc(with_change_review=False)
         for message in ("checkpoint(alpha): grid fades\n\nChange-Review: none — the merge script",
                         "Show waiting and starting session states\n\n"
                         + "Change-Review: Sessions show waiting | Read the session list | The state reads waiting | image 012345abcdef"):

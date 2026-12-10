@@ -262,12 +262,15 @@ LEDGER_ALERT = 44
 def alert(breaks: Sequence[Break]) -> None:
     if not switch.allowed(LEDGER_ALERT):
         return
+    from scripts.production import duty_alert
+
     first = breaks[0]
     where = f"{first.file} line {first.line}" if first.file else f"line {first.line}"
     text = (f"prompt record: the daily chain check found {len(breaks)} breaks. First: {where}, {first.reason}. "
             "A break means a record line changed or went away. Read: scripts/lib/prompt_ledger.py check.")
-    command = session_send.send_argv("--to", conf.read("prompt_ledger").text("alert_to"),
-                                     "--from", "prompt-ledger", "--text", text, urgent=False)
+    recipient = duty_alert.configured(conf.read("prompt_ledger"), "alert_to")
+    command = session_send.send_argv("--to", recipient.address, "--from", "prompt-ledger",
+                                     "--text", recipient.message(text), urgent=False)
     _ = subprocess.run(command, stdin=subprocess.DEVNULL, check=False, timeout=60)
 
 
@@ -280,7 +283,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     for item in breaks:
         print(f"{item.file or '-'}:{item.line}: {item.reason}")
     if action == "daily" and breaks:
-        alert(breaks)
+        try:
+            alert(breaks)
+        except (OSError, conf.Unusable, subprocess.SubprocessError) as error:
+            print(f"prompt-ledger: {error}", file=sys.stderr)
     if action == "check" and not breaks:
         print("The chain is whole.")
     return 1 if breaks else 0

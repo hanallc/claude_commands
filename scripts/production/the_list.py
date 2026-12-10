@@ -8270,6 +8270,11 @@ def link_published_change(destination: investigation.ListDestination, key: str) 
         _ = _change(destination.keeper, identity, edit, ReviewLinksChanged("Linked reviews", keys), "change review")
 
 
+def unlink_published_change(destination: investigation.ListDestination, key: str) -> None:
+    """List 2607 point 7: a withdrawn change leaves its work item and keeps the item state."""
+    _ = _unlink_reviews(destination.keeper, f"L{destination.number}", (key,), source="change review", open_only=False)
+
+
 def change_item_records() -> dict[str, ScannedListRow]:
     """Read each List number once and reject duplicate numbers."""
     result: dict[str, ScannedListRow] = {}
@@ -8427,18 +8432,27 @@ def reserve_change_backfill_numbers(keeper: staff.StaffId, count: int, occupied:
     return numbers
 
 
-def change_backfill_routes(owners: Iterable[staff.StaffId], keeper: staff.StaffId,
-                           members: staff.StaffSnapshot) -> dict[staff.StaffId, ReportRoute]:
+class _PreparedChangeBackfillItem(TypedDict):
+    identity: str
+    created: str
+    text: str
+
+
+def change_backfill_item_builders(owners: Iterable[staff.StaffId], keeper: staff.StaffId,
+                                  members: staff.StaffSnapshot
+                                  ) -> dict[staff.StaffId, Callable[[int, str, str, str, str], _PreparedChangeBackfillItem]]:
+    """Check each route before reserving List numbers."""
     routes = {owner: report_route(owner, members) for owner in owners}
     if any(route.keeper != keeper for route in routes.values()):
         raise ListError("The List keeper changed during backfill.")
     _require_active_producers((route.producer for route in routes.values()), members)
-    return routes
+    return {owner: partial(_prepare_change_backfill_item, owner=owner, route=route) for owner, route in routes.items()}
 
 
-def prepare_change_backfill_item(number: int, title: str, owner: staff.StaffId, key: str, kind: ItemType,
-                                 source: str, route: ReportRoute) -> ListItem:
-    return replace(_change_item(number, title, owner, key, source, kind, route), unread_since=NoTimestamp.UNSET)
+def _prepare_change_backfill_item(number: int, title: str, key: str, kind: str, source: str, *,
+                                  owner: staff.StaffId, route: ReportRoute) -> _PreparedChangeBackfillItem:
+    item = replace(_change_item(number, title, owner, key, source, ItemType(kind), route), unread_since=NoTimestamp.UNSET)
+    return {"identity": item.id, "created": _time_text(item.opened), "text": change_backfill_item_text(item)}
 
 
 def change_backfill_item_text(item: ListItem) -> str:
@@ -8452,10 +8466,6 @@ def change_backfill_item_path(keeper: staff.StaffId, identity: str) -> Path:
     if path.is_symlink():
         raise ListError(f"{path}: expected a regular List item")
     return path
-
-
-def change_backfill_item_created(item: ListItem) -> str:
-    return _time_text(item.opened)
 
 
 @dataclass(frozen=True)
@@ -8495,6 +8505,47 @@ def change_backfill_reverse_text(row: ScannedListRow, keys: Sequence[str], sourc
             for key in keys)
     _validate_review_keys(reviews)
     return _replace_list_fields(after, note, {"reviews": json.dumps(reviews, ensure_ascii=False)}).encode()
+
+
+@dataclass(frozen=True)
+class ChangeBackfillRecord:
+    """Give Review the fields and operations for one saved List item."""
+
+    row: ScannedListRow
+
+    @property
+    def destination(self) -> investigation.ListDestination:
+        return self.row.destination
+
+    @property
+    def keeper(self) -> staff.StaffId:
+        return self.row.keeper
+
+    @property
+    def reviews(self) -> tuple[str, ...]:
+        return self.row.item.reviews
+
+    @property
+    def created(self) -> str:
+        return _time_text(self.row.item.opened)
+
+    def link_stamp(self, key: str) -> ChangeBackfillLinkStamp:
+        return change_backfill_link_stamp(self.row.item, key)
+
+    def reverse_text(self, keys: Sequence[str], source: str, *, restore: bool) -> bytes:
+        return change_backfill_reverse_text(self.row, keys, source, restore=restore)
+
+
+@dataclass(frozen=True)
+class ChangeBackfillRecords:
+    items: Mapping[str, ChangeBackfillRecord]
+
+    def referenced_numbers(self) -> set[int]:
+        return change_backfill_referenced_numbers(record.row for record in self.items.values())
+
+
+def change_backfill_records() -> ChangeBackfillRecords:
+    return ChangeBackfillRecords({identity: ChangeBackfillRecord(row) for identity, row in change_item_records().items()})
 
 
 def _picture_referenced_numbers() -> set[int]:

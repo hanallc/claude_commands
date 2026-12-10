@@ -13,6 +13,7 @@ from typing import cast
 from scripts.alerts import switch
 from scripts.lib import atomic_file, conf, file_lock
 from scripts.message import send_result, session_send
+from scripts.production import duty_alert, staff
 
 
 def send_message(recipient: str, sender: str, message: str) -> None:
@@ -48,7 +49,7 @@ UNROUTED_ALERT = 42
 
 
 def notify(root: Path, listing: str, row: dict[str, str], reason: str, candidates: tuple[str, ...], *,
-           still_unrouted: Callable[[], bool], instruction: str = "") -> None:
+           still_unrouted: Callable[[], bool | staff.StaffSnapshot], instruction: str = "") -> None:
     """Try one alert without waiting for another render's lock. A switched-off alert sends nothing."""
     if not switch.allowed(UNROUTED_ALERT):
         return
@@ -59,7 +60,7 @@ def notify(root: Path, listing: str, row: dict[str, str], reason: str, candidate
 
 
 def _notify(root: Path, listing: str, row: dict[str, str], reason: str, candidates: tuple[str, ...],
-            still_unrouted: Callable[[], bool], instruction: str) -> None:
+            still_unrouted: Callable[[], bool | staff.StaffSnapshot], instruction: str) -> None:
     key = hashlib.sha256(json.dumps([listing, row["#"], reason]).encode()).hexdigest()
     folder = root / ".review-link-unrouted"
     folder.mkdir(parents=True, exist_ok=True)
@@ -83,7 +84,8 @@ def _notify(root: Path, listing: str, row: dict[str, str], reason: str, candidat
         last = saved.get("last_try")
         if isinstance(last, (int, float)) and now - last < pause.value:
             return
-        if not still_unrouted():
+        route = still_unrouted()
+        if route is False:
             return
         atomic_file.write_text_atomic(path, json.dumps({"last_try": now, "sent": False}) + "\n")
         message = "\n".join(("Change review routing needs attention", f"List: {listing}", f"Row: {row['#']}",
@@ -91,8 +93,8 @@ def _notify(root: Path, listing: str, row: dict[str, str], reason: str, candidat
                               "Candidates: " + ", ".join(candidates)))
         if instruction:
             message += "\n" + instruction
-        recipient = settings.origin("unrouted_alert_recipient", str)
-        if isinstance(recipient, conf.UnavailableValue):
-            raise conf.Unusable(recipient.reason)
-        send_message(recipient.value, Path(__file__).stem, message)
+        record = route if isinstance(route, staff.StaffSnapshot) else None
+        with conf.diagnostics(report=False):
+            recipient = duty_alert.configured(settings, "unrouted_alert_recipient", record)
+        send_message(recipient.address, Path(__file__).stem, recipient.message(message))
         atomic_file.write_text_atomic(path, json.dumps({"last_try": now, "sent": True}) + "\n")

@@ -21,7 +21,6 @@ from typing import cast, final, override
 from collections.abc import Generator, Sequence
 from unittest import mock
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope
-from scripts.aws_target.gate_pin import NO_PIN, GatePin
 from scripts.buildlog import index
 from scripts.build_queue import admission_client as client, admission_protocol as wire, admission_records, placement
 from scripts.build_queue.admission_test_support import only_admitted
@@ -386,13 +385,11 @@ class MergeGateSuitesTests(GateSuitesFixture):
                 def route(repo: Path, *, mode: gate.SuiteMode, full: bool,
                           module_time_limit_s: float, selected: gate.AllModules | gate.TreeSelection,
                           gate_job: StepJob | GateJobNotRecorded, type_dirs: Sequence[str],
-                          assignment: placement.PlacementAssignment, daily_limit: DailyLimitScope,
-                          pin: GatePin) -> gate.GateRun | str:
+                          assignment: placement.PlacementAssignment, daily_limit: DailyLimitScope) -> gate.GateRun | str:
                     # Only a type check run asks the AWS box for the type check.
                     self.assertEqual(type_dirs, ())
                     self.assertEqual(assignment, aws.assignment)
                     self.assertEqual(daily_limit, COUNTED_IN_DAILY_LIMIT)
-                    self.assertEqual(pin, NO_PIN)
                     self.assertEqual(gate_job, StepJob("test-affected"))
                     self.assertEqual(repo, self.checkout)
                     self.assertEqual(mode, gate.SuiteMode.TARGETED)

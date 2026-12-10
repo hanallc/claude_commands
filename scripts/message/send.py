@@ -9677,11 +9677,12 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
 
 
 def repeat_notice_owner(sender: str) -> str:
-    """Follow staff parents to the sender's showrunner."""
+    """Use the sender's showrunner or the owner notice duty."""
     membership = staff.snapshot()
     member = resolve_staff_recipient(sender, membership)
     if isinstance(member, NoStaffRecipient) or isinstance(member, staff.StaffRow) and member.kind in ("producer", "session"):
-        return rca.owner_address("")
+        holder = staff.require_duty_holder(membership, staff.Duty.MESSAGE_OWNER_NOTICES)
+        return f"{STAFF_PREFIX}{holder.id}"
     if isinstance(member, RecipientLookupFailed):
         usage_error(member.reason)
     visited: set[staff.StaffId] = set()
@@ -9704,7 +9705,12 @@ def deliver_repeat_notice(state: repeat_guard.SenderState, notice: repeat_guard.
     text = (f"Message flood from {state.sender} on {state.host}: {notice.copies} copies to "
             + f"{notice.receivers} sessions, first {first}, last {last}.\n"
             + f"Text: {notice.text}\nRepeated copies are held; distinct texts still arrive. Find the sender's cause.")
-    arguments = [sys.executable, str(Path(__file__).resolve()), "--to", repeat_notice_owner(state.sender), "--from", repeat_guard.NOTICE_SENDER,
+    try:
+        owner = repeat_notice_owner(state.sender)
+    except (conf.Unusable, staff.StaffRefused) as error:
+        print(f"repeat notice {notice.kind}: {error}", file=sys.stderr)
+        return "failed"
+    arguments = [sys.executable, str(Path(__file__).resolve()), "--to", owner, "--from", repeat_guard.NOTICE_SENDER,
                  "--text", text]
     arguments += ["--key", "repeat:" + notice.id + ":" + notice.kind, "--repeat-minutes", "0"]
     code, out, err = run(arguments, "", limits.notice_timeout_seconds)
@@ -9727,8 +9733,11 @@ def attempt_repeat_notice(state: repeat_guard.SenderState, notice: repeat_guard.
     request = json.dumps({"state": asdict(state), "id": notice.id, "kind": notice.kind, "limits": asdict(limits)})
     code, out, err = run([sys.executable, str(Path(__file__).resolve()), "repeat-notice-attempt"],
                          request, limits.notice_timeout_seconds)
-    if code == 0 and out.strip() in ("delivered", "queued", "failed", "unknown"):
-        return cast(repeat_guard.NoticeOutcome, out.strip())
+    outcome = out.strip()
+    if code == 0 and outcome in ("delivered", "queued", "failed", "unknown"):
+        if outcome in ("failed", "unknown") and (diagnostic := one_line(err)):
+            repeat_guard.warn(f"notice attempt for {state.sender}: {diagnostic}")
+        return outcome
     repeat_guard.warn("notice attempt: " + one_line(err or out or "interrupted"))
     return "unknown"
 

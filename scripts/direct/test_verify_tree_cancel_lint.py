@@ -310,6 +310,9 @@ if stage == os.environ.get("TEST_BLOCK_STAGE", "test"):''')
         self.assert_resources_held()
         self.edit_source()
         _ = self.assert_cancelled(process, "lint")
+        # Verify can report its status before its helpers exit.
+        for group in self.started_groups:
+            self.wait_for_group_exit(group)
         judgments = [args for args in self.cargo_calls() if args[:1] == ["clippy"] and "--fix" not in args]
         self.assertEqual(len(judgments), 1, "cancelled call restarted clippy")
 
