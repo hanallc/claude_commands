@@ -1873,6 +1873,9 @@ class GateWorker:
                 return CloudDeclined(NO_GATE_RUN_TIME_VARIANT)
             vcpu_counts = {ledger.gate_vcpus(row.instance_type, values) or CPU_TRIAL_VCPUS.get(row.instance_type, 0)
                            for row in eligibility.variants if row.instance_type not in unauthorized}
+            if not vcpu_counts:
+                self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
+                return CloudDeclined('No candidate gate variant remains')
             shortest_run_s = shortest_split_s = float('inf')
             for vcpus in vcpu_counts:
                 if self.clock() >= expires:
@@ -1897,7 +1900,7 @@ class GateWorker:
                 latest = expires - reserve_s - shortest_run_s
                 return GateLaunchDeadline(expires, latest)
 
-            if not vcpu_counts or self.clock() >= expires or not source_deadline().allows(self.clock()):
+            if self.clock() >= expires or not source_deadline().allows(self.clock()):
                 self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
                 record_lifetime_stop(request, 'launch refused')
                 return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)

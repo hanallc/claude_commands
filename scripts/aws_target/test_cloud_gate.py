@@ -2777,6 +2777,22 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         booking, = self.book.read_snapshot().gate_reservations
         self.assertIsInstance(booking.state, ledger.GateAbsent)
 
+    def test_pack_upload_reports_no_remaining_variant_without_a_lifetime_stop(self) -> None:
+        self.current_files_fixture()
+        self.request['retry_launch'] = {'variant': 1, 'variants': [
+            dict(region='us-east-2', instance_type='m7a.8xlarge', subnet_id='fixture-a', zone='a')]}
+        cloud_gate.save(self.folder / 'request.json', self.request)
+
+        with mock.patch.object(limit_stops, 'record') as stop:
+            outcome = self.execute()
+
+        self.assertEqual(outcome, {'status': 'fallback', 'reason': 'No candidate gate variant remains'})
+        stop.assert_not_called()
+        self.assertFalse(any('put-object' in call for call in self.fake.commands))
+        self.assertEqual(self.fake.launches, [])
+        booking, = self.book.read_snapshot().gate_reservations
+        self.assertIsInstance(booking.state, ledger.GateAbsent)
+
     def test_pack_launch_uses_the_result_margin_set_during_the_upload(self) -> None:
         self.current_files_fixture()
         self.configure_gate('result_margin_s=60')
