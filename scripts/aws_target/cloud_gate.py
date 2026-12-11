@@ -33,7 +33,8 @@ from typing import Final, Literal, cast, final, get_args
 from scripts.aws_target import (admin_secrets, gate_box, gate_dispatch, gate_source, ledger, machines, run_cost,
     s3_presign)
 from scripts.aws_target.aws_cli import aws_error_code
-from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock
+from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable
+from scripts.aws_target.controller_lock import control_lock
 from scripts.aws_target.config import (AwsOn, SpotPolicy, account_settings_path, cloud_gate_launch_switch,
     cloud_gate_off_reason, default_gate_types, gate_spot_policy, read_settings, trial_spot_policy)
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, daily_limit_scope

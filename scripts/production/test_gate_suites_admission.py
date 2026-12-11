@@ -20,6 +20,7 @@ from typing import cast, final, override
 from contextlib import redirect_stdout, redirect_stderr
 from unittest import mock
 from scripts.production import gate
+from scripts.build_queue.step_estimator import read_measures
 from scripts.lib import build_folders
 from scripts.production.gate_modules import GateRefused
 from scripts.build_queue import queue_place as queue, admission_client as client, admission_protocol as wire, admission_service as service
@@ -752,7 +753,7 @@ class MergeGateRecordedPeakTests(ServiceGateFixture):
         job, = observed.gate.jobs
         self.assertEqual((job.returncode, job.killed_for, job.peak_mib), (0, "", 8192.0))
         self.assertEqual(observed.gate.peak_memory_mib, 8216.0)
-        self.assertEqual(gate.read_measures(self.state / "runner/module_peak_mib.json"),
+        self.assertEqual(read_measures(self.state / "runner/module_peak_mib.json"),
                          {"hooks/test_first.py": 8192.0})
         self.assertRegex(observed.report, r"(?m)^Gate tests: .*peak memory: 8\.023 GiB \(sampled memory\); full suite: --full$")
         self.assert_gate_released()
@@ -769,7 +770,7 @@ class MergeGateRecordedPeakTests(ServiceGateFixture):
         self.assertEqual(observed.sampled_before_reservation, set())
         self.assertEqual(max(map(len, observed.concurrent_starts)), 1)
         self.assertEqual(len(observed.gate.jobs), self.module_count)
-        self.assertEqual(gate.read_measures(self.state / "runner" / "module_peak_mib.json"),
+        self.assertEqual(read_measures(self.state / "runner" / "module_peak_mib.json"),
                          {"lib/test_first.py": 12.0, "lib/test_second.py": 12.0})
 
     @gate_suites("lib")
@@ -798,9 +799,9 @@ class MergeGateRecordedPeakTests(ServiceGateFixture):
         observed = self.observe_gate({"types/basedpyright": 5500.0}, type_dirs=("scripts",))
         self.assertTrue(observed.gate.passed, observed.report)
         self.assertEqual(observed.reservations_mib, {"types/test_first.py": 120.0, "types/basedpyright": 6600.0})
-        self.assertEqual(gate.read_measures(self.state / "runner/module_peak_mib.json"),
+        self.assertEqual(read_measures(self.state / "runner/module_peak_mib.json"),
                          {"types/test_first.py": 12.0})
-        self.assertEqual(gate.read_measures(self.state / "runner/types_peak_mib.json"), {"scripts": 5500.0})
+        self.assertEqual(read_measures(self.state / "runner/types_peak_mib.json"), {"scripts": 5500.0})
         self.assertIn("module: types/test_first.py", observed.report)
 
 

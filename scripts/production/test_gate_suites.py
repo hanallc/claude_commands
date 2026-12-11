@@ -29,6 +29,7 @@ from scripts.lib.release_waiter import LocalReleaseEvents
 from scripts.build_queue.admission_test_support import AdmissionFixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import affected_modules, checkpoint_gate, gate
+from scripts.build_queue.step_estimator import read_measures
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.copies import copies
 from scripts.copies.copies_test_support import copy_fixture_snapshot
@@ -940,7 +941,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
         path = self.state / "module_seconds.json"
         content = json.dumps({"hooks/test_first.py": 100.0, "direct/test_first.py": 1.0})
         self.write(path, content)
-        machine = gate.WholeMachine(gate.read_measures(path))
+        machine = gate.WholeMachine(read_measures(path))
         with (mock.patch.dict(os.environ, self.environment),
               mock.patch.object(os, "cpu_count", return_value=1),
               mock.patch.object(gate, "save_measures", side_effect=AssertionError("measure write")),
@@ -1358,7 +1359,7 @@ patch.object(gate, "shared_cpu_pool", side_effect=AssertionError("child requeste
         self.assertRegex(report, r"(?m)^types: OK \d+\.\d+s$")
         self.assertIn("basedpyright: OK", report)
         self.assertEqual(len([call for call in self.calls() if call["tool"] == "basedpyright"]), 1)
-        self.assertIn("types/test_x.py", gate.read_measures(self.state / "runner/module_seconds.json"))
+        self.assertIn("types/test_x.py", read_measures(self.state / "runner/module_seconds.json"))
 
     def test_a_test_file_directly_under_scripts_is_refused_before_jobs_start(self) -> None:
         self.write(self.checkout / "scripts/test_x.py", SUITE_MODULE)

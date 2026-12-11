@@ -390,7 +390,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                           mock.patch.object(gate, "test_run_folder", return_value=nullcontext()),
                           mock.patch.object(gate.scratch, "copy_lock", return_value=nullcontext()),
                           mock.patch.object(gate, "gate_recovery", return_value=nullcontext()),
-                          mock.patch.object(gate.copies, "source_owner", return_value=""),
+                          mock.patch.object(copies, "source_owner", return_value=""),
                           mock.patch.object(gate, "run_named_modules", return_value=outcome) as run):
                         assert gate.main() == 0
                     run.assert_called_once_with(Path.cwd(), [{module!r}], gate.SuiteMode.TARGETED)
@@ -697,7 +697,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                       mock.patch.object(first_step, "admitted_run") as admit,
                       mock.patch.object(gate.scratch, "copy_lock", return_value=nullcontext()),
                       mock.patch.object(gate, "gate_recovery", return_value=nullcontext()),
-                      mock.patch.object(gate.copies, "source_owner", return_value=""),
+                      mock.patch.object(copies, "source_owner", return_value=""),
                       mock.patch.object(gate, "run_suites") as local,
                       mock.patch.object(cloud_gate_run, "working_tree", return_value=("tree", set())),
                       mock.patch.object(cloud_gate_run, "route", return_value=result) as aws,
@@ -726,7 +726,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 with (mock.patch.object(first_step, "admitted_run") as admit,
                       mock.patch.object(gate.scratch, "copy_lock", return_value=nullcontext()),
                       mock.patch.object(gate, "gate_recovery", return_value=nullcontext()),
-                      mock.patch.object(gate.copies, "source_owner", return_value=""),
+                      mock.patch.object(copies, "source_owner", return_value=""),
                       mock.patch.object(gate, "run_suites", return_value=result) as local,
                       mock.patch.object(cloud_gate_run, "working_tree", return_value=("tree", set())),
                       mock.patch.object(cloud_gate_run, "route") as aws):

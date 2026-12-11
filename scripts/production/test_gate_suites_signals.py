@@ -738,7 +738,7 @@ gate.run_gate_suites = terminate_nightly
                 preamble = dedent(f"""\
                     from contextlib import contextmanager, suppress
 
-                    standing = gate.copies.standing
+                    standing = copies.standing
                     send_process_group = gate.process_group.send_process_group
 
                     def record_forwarded_stop(pid, signum):
@@ -768,7 +768,7 @@ gate.run_gate_suites = terminate_nightly
                                             os.kill(pid, signal.SIGKILL)
                                         os.waitpid(pid, 0)
 
-                    gate.copies.standing = watch_child_reap
+                    copies.standing = watch_child_reap
                     gate.process_group.send_process_group = record_forwarded_stop
                     gate._sweep_nightly_build_folders = lambda: None
                     """)

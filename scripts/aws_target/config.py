@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
-from typing import Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Literal, TypeVar, cast
 from collections.abc import Callable
 import json
 from zoneinfo import ZoneInfo
@@ -12,7 +12,8 @@ from zoneinfo import ZoneInfo
 from scripts.aws_target import machines
 from scripts.lib import conf
 from scripts.build_targets import target_config
-from scripts.production import duty_alert, staff
+if TYPE_CHECKING:
+    from scripts.production import staff
 
 
 @dataclass(frozen=True)
@@ -278,6 +279,7 @@ def read_settings(path: Path | conf.ConfigRead) -> SpendingSettings:
     if watch_days < lookback_days:
         raise SpendingConfigurationUnavailable(
             'cost_explorer_watch_days must be at least cost_explorer_lookback_days', tuple(limits))
+    from scripts.production import duty_alert
     try:
         cost_duty = duty_alert.parse("cost_explorer_change_recipient", live_text("cost_explorer_change_recipient"))
         notice_duty = duty_alert.parse("notification_recipient", live_text("notification_recipient"))

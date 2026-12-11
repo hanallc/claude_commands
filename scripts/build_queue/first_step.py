@@ -22,7 +22,7 @@ from scripts.buildlog import store, treekey
 from scripts.direct.step_selection import Pinned
 from scripts.lib import build_folders, conf
 from scripts.lib.build_copies import CopyQueuePosition
-from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, StepJob
+from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, FirstStepRefused as FirstStepRefused, StepJob
 from scripts.build_queue.admission_wire import (
     DEFAULT_ADMISSION_SOCKET, KnownPlacementStatus, ParentGateTargets, read_assignment,
 )
@@ -57,14 +57,6 @@ def _gate_pin_module() -> _GatePinModule:
     # gate_pin reaches this module through run_cost and copies, so a static import makes a cycle.
     # The Hana guest runs this module without gate_pin.py, so only a pin command loads it.
     return cast(_GatePinModule, cast(object, import_module('scripts.aws_target.gate_pin')))
-
-
-class FirstStepRefused(RuntimeError):
-    """The command did not receive permission to take a copy."""
-
-    def __init__(self, reason: str, exit_code: int = 2) -> None:
-        super().__init__(reason)
-        self.exit_code: int = exit_code
 
 
 @dataclass(frozen=True)

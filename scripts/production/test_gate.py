@@ -58,6 +58,7 @@ from scripts.lib.socket_test_support import short_socket_address_examples
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import change_review, gate, promotion, staff
+from scripts.build_queue.step_estimator import read_measures
 from scripts.production.gate_modules import GateRefused, discover_test_modules
 from scripts.production.test_change_review import ProducerFixture
 from scripts.production.staff_test_support import (
@@ -2071,7 +2072,7 @@ gate.run_gate_suites = fail_suites
                                for folder in (nested.parent, nested.parent.parent)
                                for failed in ((), ("FixtureTest.test_gate_fixture",))])
         self.assertTrue(all(call["cwd"] == str(self.checkout) for call in launches))
-        timings = gate.read_measures(self.state / "runner" / "module_seconds.json")
+        timings = read_measures(self.state / "runner" / "module_seconds.json")
         self.assertEqual(set(timings), {"hooks/test_first.py", "hooks/tests/test_first.py"})
         self.assertEqual(self.pass_records()[0]["suites"], ["hooks"])
 
@@ -2635,7 +2636,7 @@ class NightlyCheckoutTests(MergeGateFixture):
 
             showrunners.NOTIFIER_STATE_DIR = Path(os.environ["NOTIFIER_STATE_DIR"])
             showrunners.SHOWRUNNER_STATE_DIR = Path(os.environ["SHOWRUNNER_STATE_DIR"])
-            standing = gate.copies.standing
+            standing = copies.standing
             tell = nightly_run.tell_not_run
 
             def observe_notice(branch, production, reason):
@@ -2648,7 +2649,7 @@ class NightlyCheckoutTests(MergeGateFixture):
                     gate.checked_git(clone, "reset", "--hard", {base!r})
                     yield clone
 
-            gate.copies.standing = change_head_after_copy
+            copies.standing = change_head_after_copy
             nightly_run.tell_not_run = observe_notice
             gate._sweep_nightly_build_folders = lambda: print("Fixture build folder sweep")
             """)
