@@ -30,7 +30,10 @@ from scripts.aws_target import cloud_gate, cloud_gate_run, gate_dispatch, ledger
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT_FLAG, DailyLimitScope
 from scripts.aws_target.gate_pin import NO_PIN, UNPINNED, Pinned, gate_pin
 from scripts.aws_target.ledger_test_support import account_fixture_path
+from scripts.build_hold import build_hold
+from scripts.build_hold.build_hold_test_support import fixture_hold_words
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
+from scripts.build_hold.shared_state_defaults import ssh_hold_target
 from scripts.build_queue import admission_protocol as wire, admission_records as records, admission_service as service, placement
 from scripts.build_queue import admission_client as client, mac_run, queue_snapshot
 from scripts.build_queue import admission_wire as status_wire
@@ -8243,6 +8246,64 @@ class MacOrderTests(unittest.TestCase):
 
 
 NatedevCause = records.HeadCause | records.WaitReason | wire.CloudSlotWait | wire.PlacementEvidenceWait | wire.PlacementResourceWait
+
+
+class NamedTargetHoldTests(unittest.TestCase):
+    def hold(self, target: str, *, keep: tuple[build_hold.ProcessIdentity, ...] = ()) -> Path:
+        with ssh_hold_target(target):
+            directory = build_hold.holder_directory()
+            identity = build_hold.HolderIdentity("hold-fixture", "hold fixture")
+            _ = build_hold.write_hold(directory, identity, "inspect target", build_hold.NoReleaseEta(),
+                                      datetime.now(UTC), keep, words=fixture_hold_words())
+            return build_hold.holder_path(directory, identity.key)
+
+    def test_a_named_hold_keeps_a_waiter_in_place_until_release(self) -> None:
+        for target in ("mac", "mac-linux"):
+            with self.subTest(target=target), PlacementFixture() as fixture:
+                request = (placement_request(fixture) if target == "mac"
+                           else mac_linux_and_natedev_request(fixture, natedev=False))
+                request = replace(request, constraints=replace(request.constraints, selection=placement.PinnedHost(target)))
+                path = self.hold(target)
+                _ = publish_candidate(fixture, request)
+                wait, = fixture.connect(request).replies()
+                assert isinstance(wait, wire.PlacementWait), wait
+                self.assertEqual(wait.position, 1)
+                self.assertEqual(wait.wait, wire.PlacementResourceWait(
+                    target, placement.TARGET_HELD, placement.ResourceHolderUnit("hold fixture")))
+                self.assertNotIn(request.episode, fixture.server.current_assignments)
+                path.unlink()
+                _ = fixture.run_pass()
+                granted = assignment_for(fixture, request)
+                self.assertEqual(granted.since, request.since)
+                self.assertEqual(granted.destination.target, target)
+
+    def test_a_named_hold_checks_an_offer_again_before_launch(self) -> None:
+        for target in ("mac", "mac-linux"):
+            with self.subTest(target=target), PlacementFixture() as fixture:
+                request = (placement_request(fixture) if target == "mac"
+                           else mac_linux_and_natedev_request(fixture, natedev=False))
+                _ = publish_candidate(fixture, request)
+                assignment = assignment_for(fixture, request)
+                if target == "mac":
+                    claim = adopt_assignment(fixture, request, assignment)
+                    consume = consume_permission("named-hold", assignment, claim)
+                else:
+                    gate_process = guest_gate(fixture, assignment)
+                    destination = assignment.destination
+                    claim = placement.ProviderClaimReference(destination.provider, destination.target, destination.scope,
+                        mac_test.MAC_LINUX_CLAIM_ID_PREFIX + "fixture", assignment.episode, assignment.attempt)
+                    holder = placement.ClaimHolderIdentity(assignment.owner.host, gate_process.pid, gate_process.start_time)
+                    consume = wire.ConsumePermission("named-hold", assignment, claim, holder, guest_proof_required=True)
+                path = self.hold(target)
+                with mock.patch.object(mac_run, "claim_held", return_value=True):
+                    refused, = fixture.server.handle_request(consume)
+                    assert isinstance(refused, wire.DispatchStatus), refused
+                    self.assertEqual(refused.permission, placement.NoLaunchPermission(placement.TARGET_HELD))
+                    path.unlink()
+                    kept = build_hold.ProcessIdentity(request.owner.pid, request.owner.start_time)
+                    _ = self.hold(target, keep=(kept,))
+                    started, = fixture.server.handle_request(replace(consume, request_id="named-hold-keep"))
+                    self.assertIsInstance(started, wire.FirstAuthorization)
 
 
 class NatedevOnlyHoldTests(unittest.TestCase):

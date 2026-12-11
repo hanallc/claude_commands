@@ -60,6 +60,7 @@ from scripts.buildlog import aws_costs, charts, cost_actions, index, mac_idle, m
 from scripts.buildlog.store import host_name, root
 from scripts.build_queue import progress_profile as progress
 from scripts.build_queue import remote_use, rustc_cpu
+from scripts.build_queue import scheduled_runs
 from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue import cloud_progress, limits_view, person_actions, placement, program_memory_feed, queue_snapshot
 from scripts.build_targets import build_targets, targets
@@ -356,6 +357,7 @@ def page_document(interval_seconds: float) -> str:
             .replace("__BUILDS_PAGE_ACTIONS__", actions).replace("__BUILDS_PAGE_DIALOGS__", dialogs)
             .replace("__BUILD_LIMIT_ICONS__", json.dumps(build_limit_icons()))
             .replace("__RUNNING_TABLE_RULE__", json.dumps(RUNNING_TABLE_RULE))
+            .replace("__SCHEDULED_RUN_LOG_PATH__", json.dumps(scheduled_runs.LOG_PATH))
             .replace("__MEMORY_FEED_INTERVAL_SECONDS__", json.dumps(interval_seconds)))
     # The Kill send uses the console held send, so the page needs heldFetch even with no New item dialog.
     held_send = f'<script>{page_frame.HELD_SEND_SCRIPT}</script>'
@@ -2382,11 +2384,14 @@ class ReportFile:
 
 
 def report_file(report: ReportSections | charts.IndexUnavailable,
-                costs: aws_costs.AwsCosts | None = None) -> ReportFile:
+                costs: aws_costs.AwsCosts | None = None,
+                schedule: scheduled_runs.Timeline | scheduled_runs.TimelineUnavailable | None = None) -> ReportFile:
     payload = codec.snapshot_value(report)
     assert isinstance(payload, dict)
     if costs is not None:
         payload["aws_costs"] = costs
+    if schedule is not None:
+        payload["scheduled_runs"] = schedule
     text = json.dumps(payload, separators=(",", ":"))
     return ReportFile(text, hashlib.sha256(text.encode()).hexdigest()[:REPORT_VERSION_LENGTH])
 
@@ -4001,25 +4006,25 @@ def tool_group_children(path: Path) -> list[Path]:
         return []
 
 
-def read_lane_settings() -> dict[str, dict[str, limits_view.LaneSetting]]:
-    """Reuse the cell map until the live file changes."""
+def read_lane_table_settings() -> limits_view.LaneTableSettings:
+    """Reuse the switches and quotas until the live file changes."""
     path = conf.path(limits_view.LANE_SETTINGS_DOCUMENT)
     stamp = conf.file_stamp(path)
     if isinstance(stamp, conf.ConfigurationStamp):
         try:
-            return configured_lane_settings(path, stamp)
+            return configured_lane_table_settings(path, stamp)
         except conf.Unusable:
             pass
-    return {}
+    return limits_view.LaneTableSettings()
 
 
 @lru_cache(maxsize=1)
-def configured_lane_settings(path: Path, stamp: conf.ConfigurationStamp) -> dict[str, dict[str, limits_view.LaneSetting]]:
+def configured_lane_table_settings(path: Path, stamp: conf.ConfigurationStamp) -> limits_view.LaneTableSettings:
     """Build the map from the stamped version of the live file."""
     config = conf.read(path, load=conf.read_bytes)
     if config.stamp != stamp or not isinstance(config.settings, dict):
         raise conf.Unusable("The lane settings file is unavailable or changed during the read.")
-    return limits_view.lane_settings(config)
+    return limits_view.lane_table_settings(config)
 
 
 def direct_test_time_limit_seconds() -> float | None:
@@ -5937,12 +5942,12 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     }
     if limit_source is not None:
         lane_read_at = time.time()
-        settings = read_lane_settings()
+        settings = read_lane_table_settings()
         page["build_limits"] = limits_view.build_limits(parsed, snapshots, visible_waits, limit_cloud_names,
             {session: identity.owner_text for session, identity in labels.items()}, limit_source(parsed), zone, mac=mac,
             facts=machine_facts.read_facts(machine_facts.state_path()), cap_bytes=None if missing else ram["cap_bytes"],
             hana_gpu_running=any(row.get("assignment_target") == "hana-gpu" for row in work_rows),
-            settings=settings, lane_read_at=lane_read_at)
+            settings=settings.edits, lane_read_at=lane_read_at, table_settings=settings)
     shown_move_ids = {row["move"].row_id for row in waiting_rows if "move" in row}
     if (any(move_members[row_id].movable for row_id in shown_move_ids)
             and matched_move_ids == move_members.keys()
@@ -6018,6 +6023,11 @@ def main(argv: Sequence[str]) -> int:
     refresh_request = configuration.output_folder / REPORT_REFRESH_REQUEST
     last_refresh_request = ""
     next_report_at = 0.0
+    schedule = scheduled_runs.ScheduledRuns()
+    timeline: scheduled_runs.Timeline | scheduled_runs.TimelineUnavailable | None = None
+    timeline_refresh = None
+    report_sections: ReportSections | charts.IndexUnavailable = charts.IndexUnavailable("Report is not ready.")
+    report_costs: aws_costs.AwsCosts | None = None
     limit_refresh = limits_view.LimitsRefresh(configuration.report_refresh_seconds, configuration.token_dump_seconds)
     mac_refresh = limits_view.MacRefresh(configuration.interval_seconds)
 
@@ -6043,15 +6053,33 @@ def main(argv: Sequence[str]) -> int:
             requested = refresh_request.read_text(encoding="utf-8")
         except FileNotFoundError:
             requested = ""
-        if now >= next_report_at or requested != last_refresh_request:
-            report = report_file(report_reading(configuration.history_days),
-                                 aws_costs.read_saved_costs(int(time.time())))
+        refresh_report = now >= next_report_at or requested != last_refresh_request
+        if refresh_report:
+            report_sections = report_reading(configuration.history_days)
+            report_costs = aws_costs.read_saved_costs(int(time.time()))
+            last_refresh_request = requested
+            next_report_at = now + configuration.report_refresh_seconds
+        try:
+            if refresh_report:
+                if args.once:
+                    timeline = schedule.refresh(datetime.now(UTC))
+                elif timeline_refresh is None:
+                    timeline_refresh = scheduled_runs.start_refresh(schedule, datetime.now(UTC))
+            if timeline_refresh is not None and timeline_refresh.done():
+                timeline = timeline_refresh.result()
+                timeline_refresh = None
+                refresh_report = True
+        except Exception as error:
+            print(f"Scheduled runs: {error}", file=sys.stderr)
+            timeline = {"error": "Scheduled runs are unavailable."}
+            timeline_refresh = None
+            refresh_report = True
+        if refresh_report:
+            report = report_file(report_sections, report_costs, timeline)
             if report.version != report_version:
                 # The report goes first, so memory.json never names a report that is not written.
                 write_text_atomic(configuration.output_folder / REPORT_NAME, report.text, new_file_mode=0o644)
                 report_version = report.version
-            last_refresh_request = requested
-            next_report_at = now + configuration.report_refresh_seconds
         try:
             if now >= next_mac_at:
                 queue_view.refresh_mac_builds()

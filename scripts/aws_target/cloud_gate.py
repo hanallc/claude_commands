@@ -7,7 +7,7 @@ except FileNotFoundError:
 
 import argparse
 from collections import Counter
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext, suppress
 from copy import copy
@@ -55,7 +55,8 @@ from scripts.production.gate_modules import GateRefused
 from scripts.test_times import gate_record
 from scripts.production import gate_routes
 from scripts.aws_target.gate_availability import (CPU_TRIAL_VCPUS as CPU_TRIAL_VCPUS,
-    gate_quota_capacity as gate_quota_capacity, read as read, settings as settings)
+    GateQuotaCapacity as GateQuotaCapacity, gate_quota_capacity as gate_quota_capacity, read as read,
+    settings as settings)
 
 from scripts.aws_target.controller_lock import ledger_writer
 
@@ -828,6 +829,8 @@ class GateWorker:
         self.spot: remote_use.SpotRetry | remote_use.NoSpotRetry = remote_use.NoSpotRetry()
         self.kept_modules: int = 0
         self.price_read_evidence: tuple[dict[str, object], ...] = ()
+        self.dropped_offer_evidence: dict[tuple[str, str, str], dict[str, object]] = {}
+        self.launch_unknown: dict[str, object] | None = None
         self._cli_timing: _GateAttemptCliTimings | _NoGateCliTiming = _NoGateCliTiming()
 
     def regional_api(self, region: str) -> AwsCli:
@@ -1260,8 +1263,8 @@ class GateWorker:
                 'region': ledger.text(launch, 'region'), 'availability_zone': ledger.text(launch, 'zone'),
                 'result': run_cost.SPOT_INTERRUPTED_RESULT, 'error_code': code, 'reason': code,
                 **saved_pin(request).fields()}
-            if 'spot_price_reads' in launch:
-                row['spot_price_reads'] = launch['spot_price_reads']
+            if readings := saved_spot_price_reads(launch):
+                row['spot_price_reads'] = readings
             self.append_launch_event(request, row)
         except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
             with suppress(OSError):
@@ -1352,14 +1355,16 @@ class GateWorker:
                       live_prices: Sequence[ledger.RegionalSpotPrice] = (), *,
                       outside_daily_limit: bool = False,
                       request_expiry: int | None = None,
+                      gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED,
                       live_policy: SpotPolicy | None = None,
                       deferred_spot_variants: list[GateLaunchVariant] | None = None,
                       launch_placements: dict[GateLaunchVariant, dict[str, object]] | None = None,
+                      dropped_offers: dict[tuple[str, str, str], dict[str, object]] | None = None,
                       placement: run_cost.GatePlacement | None = None) -> list[GateLaunchVariant]:
         """Prefer available capacity, then a type with few runs, then the lowest Spot USD per hour, then the type order.
 
-        A type with fewer than min_runs_per_instance_type finished runs of this kind in run_cost_days comes first, so
-        each type gets run evidence. A run outside the daily limit keeps the price order.
+        Live offers use the configured price cap. Other full runs prefer types with too few finished full runs.
+        Named runs and runs outside the daily limit keep the price order.
         Skip variants with a latest expiry or a median box time above max_gate_minutes.
         Without a placement from the controller, read it from the launch history."""
         values = settings()
@@ -1373,25 +1378,27 @@ class GateWorker:
         if placement is None:
             with self._cli_timing.step('read_launch_history'):
                 reader = ledger.GateSpendingReader(self.book.directory)
-                source = (reader.read_launch_history() if request_expiry is None else
-                          reader.read_ranking_launch_history(request_expiry, self.clock))
-            placement = read_gate_placement(source, variants, mode, values, policy, self.api.region, self.clock())
+                journal = (reader.read_launch_history() if request_expiry is None else
+                           reader.read_ranking_launch_history(request_expiry, self.clock))
+            placement = read_gate_placement(journal, variants, mode, values, policy, self.api.region, self.clock())
         now = self.clock()
         # A saved placement can be older than the request, so an ended pause no longer counts.
-        pauses = {pair: pause for pair, pause in placement.capacity_pauses.items() if pause.ends_at > now}
-        eligible: list[GateLaunchVariant] = []
-        for variant in placement.eligible(variants):
-            if (variant.region, variant.zone) not in placement.interrupted_zones:
-                eligible.append(variant)
-            elif deferred_spot_variants is not None:
-                deferred_spot_variants.append(variant)
+        placement = replace(placement, capacity_pauses={pair: pause for pair, pause in placement.capacity_pauses.items()
+                                                        if pause.ends_at > now})
+        pauses = placement.capacity_pauses
         offered = {(variant.instance_type, variant.region) for variant in variants}
-        for size, region in sorted(placement.expired_types & offered):
+        eligibility = run_cost.GateVariantEligibility(
+            placement.eligible(variants),
+            {key: seconds for key, seconds in placement.slow_box_seconds.items() if key in offered},
+            placement.expired_types & offered)
+        if deferred_spot_variants is not None:
+            deferred_spot_variants.extend(variant for variant in eligibility.variants
+                if (variant.region, variant.zone) in placement.interrupted_zones)
+        for size, region in sorted(eligibility.expired_types):
             print(f'Cloud gate skips {size} in {region}: its latest run expired without a final result.', flush=True)
-        for (size, region), box in sorted(placement.slow_box_seconds.items()):
-            if (size, region) in offered:
-                print(f'Cloud gate skips {size} in {region}: its median gate time {run_cost.median_run_time([box])} '
-                      + f'is above max_gate_minutes={cap}.', flush=True)
+        for (size, region), box in sorted(eligibility.slow_box_seconds.items()):
+            print(f'Cloud gate skips {size} in {region}: its median gate time {run_cost.median_run_time([box])} '
+                  + f'is above max_gate_minutes={cap}.', flush=True)
         try:
             snapshot = self.book.read_open_gate_evidence()
         except ledger.LedgerUnavailable:
@@ -1401,30 +1408,17 @@ class GateWorker:
         if live_policy is not None:
             live = {(row.region, row.instance_type, row.zone): row.usd_per_hour for row in live_prices}
             prices = run_cost.deployed_gate_prices(variants, live)
-            ranked = machines.ranked_offers(prices, live_policy.types, live_policy.cap,
-                instance_type=lambda variant: variant.instance_type, price=prices.__getitem__)
-            allowed = set(eligible)
-            ready: list[GateLaunchVariant] = []
-            paused: list[GateLaunchVariant] = []
-            skipped: dict[ledger.GateCapacityPair, dict[str, object]] = {}
+            ranked = rank_live_gate_offers(variants, prices, live_policy, eligibility, placement, quotas, values,
+                                           launch_placements=launch_placements, dropped_offers=dropped_offers)
             for variant in ranked:
-                if variant not in allowed or quotas.fit(variant, values).full:
-                    continue
-                pair = variant.region, variant.instance_type, variant.zone
-                pause = pauses.get(pair)
-                if launch_placements is not None:
-                    launch_placements[variant] = {'cheapest_zone': ranked[0].zone,
-                        'skipped_capacity_pauses': [] if pause else list(skipped.values())}
-                if pause is not None:
+                if (variant.region, variant.instance_type, variant.zone) in pauses:
                     print(f'Cloud gate tries {variant.instance_type} in {variant.zone} last during the capacity pause.',
                           flush=True)
-                    skipped[pair] = {'region': variant.region, 'instance_type': variant.instance_type,
-                        'availability_zone': variant.zone, 'pause_seconds': pause.seconds, 'pause_ends_at': pause.ends_at}
-                    paused.append(variant)
-                else:
-                    ready.append(variant)
-            return ready + paused
-        min_runs = 0 if outside_daily_limit else values.whole('min_runs_per_instance_type')
+            return ranked
+        eligible = [variant for variant in eligibility.variants
+                    if (variant.region, variant.zone) not in placement.interrupted_zones]
+        full_run = run_cost.is_full_gate_step(gate_job.step) if isinstance(gate_job, StepJob) else mode == 'gate'
+        min_runs = values.whole('min_runs_per_instance_type') if full_run and not outside_daily_limit else 0
         type_runs = Counter(placement.finished_runs)
         def capacity_order(variant: GateLaunchVariant) -> tuple[bool, bool, bool, bool]:
             key = (variant.region, variant.instance_type, variant.zone)
@@ -1441,7 +1435,7 @@ class GateWorker:
         ranked = ([variant for _, variant in sorted(enumerate(eligible), key=order)] if prices
                   else sorted(eligible, key=capacity_order))
         if ranked and type_runs[first := ranked[0].instance_type] < min_runs:
-            print(f'Cloud gate places this run on {first}: it has {type_runs[first]} finished {mode} runs '
+            print(f'Cloud gate places this run on {first}: it has {type_runs[first]} finished test all runs '
                   + f'in run_cost_days; min_runs_per_instance_type={min_runs}.', flush=True)
         return ranked
 
@@ -1503,6 +1497,8 @@ class GateWorker:
         path = folder / 'launch.json'
         resuming = path.exists()
         launch: dict[str, object] = read(path) if resuming else {}
+        self.price_read_evidence = saved_spot_price_reads(launch)
+        self.dropped_offer_evidence = saved_dropped_offers(launch)
         if 'arguments' in launch:
             arguments = ledger.mapping(launch['arguments'])
             # Keep the marker the dispatch journal uses. Remove user data from old records.
@@ -1546,13 +1542,18 @@ class GateWorker:
             return decline_without_launch(CloudDeclined(f'No deployed gate subnet matches {pin.words()}', 'aws_closed'))
         if not resuming and 'retry_launch' in request:
             launch = ledger.mapping(request['retry_launch'])
+            self.dropped_offer_evidence = saved_dropped_offers(launch)
         if 'variants' in launch:
             variants = [GateLaunchVariant(ledger.text(row, 'region'), ledger.text(row, 'instance_type'),
                 ledger.text(row, 'subnet_id'), ledger.text(row, 'zone')) for row in ledger.rows(launch, 'variants')]
         next_variant = ledger.instant(launch, 'variant') if launch else 0
         current_variants = set(allowed)
         candidates = tuple(variant for variant in variants[next_variant:] if variant in current_variants and pin.admits(variant))
+        for variant in candidates:
+            _ = self.dropped_offer_evidence.pop((variant.region, variant.instance_type, variant.zone), None)
         readings = self.live_spot_prices(candidates)
+        self.price_read_evidence = tuple({'region': row.region, 'seconds': row.seconds, 'used': row.used}
+                                         for row in readings)
         live_prices = [price for reading in readings if reading.used for price in reading.prices]
         history_mode = CPU_TRIAL_MODE if self.cpu_trial_type else mode
         deferred_spot_variants: list[GateLaunchVariant] = []
@@ -1560,6 +1561,7 @@ class GateWorker:
         saved_placement = request.get(GATE_PLACEMENT)
         eligible = self.rank_variants(candidates, history_mode, live_prices, request_expiry=expires,
             live_policy=offer_policy, deferred_spot_variants=deferred_spot_variants, launch_placements=launch_placements,
+            dropped_offers=self.dropped_offer_evidence,
             placement=None if saved_placement is None else run_cost.GatePlacement.from_payload(ledger.mapping(saved_placement)))
         if not eligible:
             if self.clock() >= expires:
@@ -1569,15 +1571,17 @@ class GateWorker:
         # Preserve sent indices and keep cooled variants for the next retry.
         variants = (*variants[:next_variant], *eligible, *deferred_spot_variants)
         launch_end = next_variant + len(eligible)
-        launch.update(variant=next_variant, variants=[asdict(row) for row in variants],
-                      spot_price_reads=[dict(region=row.region, seconds=row.seconds, used=row.used) for row in readings])
-        save(path, launch)
+        launch.update(variants=[asdict(row) for row in variants], spot_price_reads=self.price_read_evidence)
         saved_order = {key: launch[key] for key in ('variants', 'spot_price_reads', 'unauthorized_types') if key in launch}
+
+        def launch_order(offset: int) -> dict[str, object]:
+            return {**saved_order, 'variant': offset, 'dropped_offers': list(self.dropped_offer_evidence.values())}
+
+        launch.update(launch_order(next_variant))
+        save(path, launch)
         unauthorized = list(cast(list[str], launch.get('unauthorized_types', [])))
-        self.price_read_evidence = ledger.rows(launch, 'spot_price_reads') if 'spot_price_reads' in launch else ()
         regional_rows = {ledger.text(row, 'region'): row for row in ledger.rows(deployment, 'regions')}
         offer_prices = {(row.region, row.instance_type, row.zone): row.usd_per_hour for row in live_prices}
-        index = ledger.instant(launch, 'variant') if launch else 0
         unreachable: set[str] = set()
         refused_pools = {
             ledger.SpotQuotaPool(ledger.text(row, 'region'), ledger.spot_quota_class(ledger.text(row, 'instance_type')))
@@ -1602,6 +1606,12 @@ class GateWorker:
             targeted = (request.get('deadline_part') is True
                         or mode == gate_routes.SuiteMode.TARGETED.value and not request.get('full', False))
             return gate_record.read_time_limit(vcpus, cast(list[str], request['modules']), vcpus, targeted)
+
+        def record_deadline(offers: Sequence[GateLaunchVariant]) -> None:
+            for offer in offers:
+                key = (offer.region, offer.instance_type, offer.zone)
+                _ = self.dropped_offer_evidence.setdefault(key, {'region': offer.region,
+                    'instance_type': offer.instance_type, 'zone': offer.zone, 'reason': 'launch_deadline'})
 
         modules = cast(list[str], request.get('modules', []))
         can_split = len(modules) > 1 and not request.get('deadline_part') and not request.get('retry_launch')
@@ -1633,7 +1643,7 @@ class GateWorker:
             offer_refused = False
             fallback_logged = False
             launch_refusal: CloudDeclined | None = None
-            ranked_variants = ((choice, False) for choice in range(index, launch_end))
+            ranked_variants = ((choice, False) for choice in range(next_variant, launch_end))
             for offset, use_history_only in chain(ranked_variants, fallback_variants):
                 if use_history_only and split is not None:
                     break
@@ -1642,8 +1652,19 @@ class GateWorker:
                 earlier_call_may_have_launched = False
                 variant = variants[offset]
                 pool = ledger.SpotQuotaPool(variant.region, ledger.spot_quota_class(variant.instance_type))
-                if variant.instance_type in unauthorized or variant.region in unreachable or pool in refused_pools:
+                offer_key = (variant.region, variant.instance_type, variant.zone)
+                offer: dict[str, object] = {'region': variant.region, 'instance_type': variant.instance_type,
+                                            'zone': variant.zone}
+                if variant.instance_type in unauthorized:
+                    self.dropped_offer_evidence[offer_key] = {**offer, 'reason': 'UnauthorizedOperation'}
                     continue
+                if variant.region in unreachable:
+                    self.dropped_offer_evidence[offer_key] = {**offer, 'reason': 'endpoint_unreachable'}
+                    continue
+                if pool in refused_pools:
+                    self.dropped_offer_evidence[offer_key] = {**offer, 'reason': 'quota'}
+                    continue
+                _ = self.dropped_offer_evidence.pop(offer_key, None)
                 regional = regional_rows[variant.region]
                 cpu_image = (regional.get('cpu_image') if not paired
                              and deployment.get('cpu_gate_packages') == list(values.words('packages')) else None)
@@ -1663,6 +1684,7 @@ class GateWorker:
                 vcpus = ledger.gate_vcpus(size, values) or CPU_TRIAL_VCPUS.get(size, 0)
                 if self.clock() >= expires:
                     skipped_for_time = True
+                    record_deadline(variants[offset:launch_end] if not use_history_only else (variant,))
                     break
                 if use_history_only and not fallback_logged:
                     print('The slow-box estimate exceeds the launch budget. Use the previous admission check.', flush=True)
@@ -1672,6 +1694,7 @@ class GateWorker:
                 slow = slow_history(vcpus) if use_slow_history and self.clock() < expires else {}
                 if self.clock() >= expires:
                     skipped_for_time = True
+                    record_deadline(variants[offset:launch_end] if not use_history_only else (variant,))
                     break
                 seconds = budget.seconds if isinstance(budget, gate_record.GateTimeLimit) else 0.0
                 latest_launch = float('inf')
@@ -1691,6 +1714,7 @@ class GateWorker:
                         reserve_s += startup
                     latest_launch = expires - reserve_s - expected_run_s
                     if self.clock() > latest_launch:
+                        record_deadline((variant,))
                         skipped_for_time = True
                         split = defer_launch(offset, vcpus, times, reserve_s, split,
                                              use_history_only=use_history_only, has_slow_estimate=bool(slow))
@@ -1741,7 +1765,7 @@ class GateWorker:
                     arguments['ImageId'] = ledger.text(regional, 'cpu_image')
                 elif regional.get('image'):
                     arguments['ImageId'] = ledger.text(regional, 'image')
-                launch = {**saved_order, 'variant': offset, 'region': self.box_region, 'zone': zone, 'gate_time_limit_s': seconds,
+                launch = {**launch_order(offset), 'region': self.box_region, 'zone': zone, 'gate_time_limit_s': seconds,
                           'gate_time_limit_factor': factor, 'source_commit': links['commit'], 'source_tree': links['tree'],
                           'arguments': {'ClientToken': arguments['ClientToken'], 'InstanceType': size},
                           **launch_placements[variant]}
@@ -1765,6 +1789,7 @@ class GateWorker:
                                         if not self.book.requires_gate_history():
                                             launch_booking.close_gate(attempt, int(self.clock()))
                                         hold.close()
+                                        record_deadline(variants[offset:launch_end])
                                         record_lifetime_stop(request, 'launch refused')
                                         return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
                                     launch_json = json.dumps(arguments)
@@ -1796,9 +1821,12 @@ class GateWorker:
                                     return permission
                                 if launch_booking is not None:
                                     if fresh_assignment:
+                                        checked_at = int(self.clock())
                                         reason = launch_booking.check_launch_booking(self.settings_path, attempt,
-                                            int(self.clock()), close_before=lambda: self.can_close_unsent_booking(expires))
+                                            checked_at, close_before=lambda: self.can_close_unsent_booking(expires))
                                         if reason:
+                                            if checked_at >= expires:
+                                                record_deadline(variants[offset:launch_end])
                                             return CloudDeclined(reason)
                                     hold.close()
                                 _ = self.book.require_gate_launchable(attempt)
@@ -1810,6 +1838,7 @@ class GateWorker:
                                 sent_at = self.clock()
                                 if sent_at > latest_launch:
                                     if earlier_call_may_have_launched:
+                                        self.launch_unknown = offer
                                         record_lifetime_stop(request, 'launch refused')
                                         return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
                                     break
@@ -1861,11 +1890,13 @@ class GateWorker:
                         raise
                     reason = str(error)
                     code = launch_error_code(reason)
+                    if capacity_error(reason) or definite_refusal(reason) or not_sent(reason):
+                        self.dropped_offer_evidence[offer_key] = {
+                            **offer, 'reason': 'endpoint_unreachable' if not_sent(reason) else code}
                     if capacity_error(reason):
                         if code in run_cost.QUOTA_REFUSALS:
                             refused_pools.add(pool)
-                        launch = {**saved_order, 'variant': offset + 1}
-                        save(path, launch)
+                        save(path, launch_order(offset + 1))
                         continue
                     remaining = variants[offset + 1:launch_end] if not use_history_only else ()
                     deferred = (variants[choice] for choice, _ in fallback_variants
@@ -1874,29 +1905,28 @@ class GateWorker:
                         # No box exists, so the next region can launch; this region's other variants would fail the same way.
                         print(f'Cloud gate skips {self.box_region}: {code or reason}', flush=True)
                         unreachable.add(self.box_region)
-                        launch = {**saved_order, 'variant': offset + 1}
-                        save(path, launch)
+                        save(path, launch_order(offset + 1))
                         continue
                     if code == 'UnauthorizedOperation':
                         # The stack policy names its types, so another type can still launch.
                         unauthorized.append(size)
                         saved_order['unauthorized_types'] = unauthorized
                         if any(row.instance_type not in unauthorized for row in remaining):
-                            launch = {**saved_order, 'variant': offset + 1}
-                            save(path, launch)
+                            save(path, launch_order(offset + 1))
                             continue
                     if not definite_refusal(reason):
                         raise
                     launch_refusal = CloudDeclined(f'{size} in {zone}: {code}', 'aws_closed')
-                    save(path, {**saved_order, 'variant': offset + 1})
+                    save(path, launch_order(offset + 1))
                 else:
                     # The time check stopped the send. Clear the launch marker before the next variant.
+                    record_deadline((variant,))
                     skipped_for_time = True
                     split = defer_launch(offset, vcpus, times, reserve_s, split,
                                          use_history_only=use_history_only, has_slow_estimate=bool(slow))
                     # Keep the original cursor for a time-only second pass.
-                    cursor = index if with_headroom and not offer_refused else offset + 1
-                    save(path, {**saved_order, 'variant': cursor})
+                    cursor = next_variant if with_headroom and not offer_refused else offset + 1
+                    save(path, launch_order(cursor))
             if with_headroom and skipped_for_time and split is None and not offer_refused and self.clock() < expires:
                 return None
             self.settle_unlaunched(folder, request, booking.owner, client_token=prepared_token)
@@ -1963,6 +1993,9 @@ class GateWorker:
                 outcome_path: Path | None = None) -> dict[str, object]:
         timing = _GateAttemptCliTimings(self.book, request, self.clock)
         self.spot = request_spot_retry(request)
+        self.price_read_evidence = ()
+        self.dropped_offer_evidence.clear()
+        self.launch_unknown = None
         api, apis = self.api, self.apis
         self._cli_timing = timing
         self.api = timing.timed_api(api)
@@ -1971,8 +2004,13 @@ class GateWorker:
             with ledger_writer(self.book.directory):
                 outcome = self._execute(folder, request, deployment)
                 if outcome_path is not None:
-                    # The caller reads these samples when it records a fallback.
-                    save(outcome_path, {**outcome, **timing.cost_ledger_fields()})
+                    saved = {**outcome, **timing.cost_ledger_fields()}
+                    if outcome.get('status') != 'complete':
+                        saved.update(spot_price_reads=self.price_read_evidence,
+                                     dropped_offers=list(self.dropped_offer_evidence.values()))
+                        if self.launch_unknown is not None:
+                            saved['launch_unknown'] = self.launch_unknown
+                    save(outcome_path, saved)
                 return outcome
         finally:
             self.api, self.apis = api, apis
@@ -2320,11 +2358,97 @@ LOST_BOXES = 'lost_boxes'
 GATE_PLACEMENT = 'gate_placement'
 
 
+def rank_live_gate_offers(
+    variants: Sequence[GateLaunchVariant], prices: Mapping[GateLaunchVariant, Decimal],
+    offer_policy: SpotPolicy, eligibility: run_cost.GateVariantEligibility,
+    placement_history: run_cost.PlacementRunHistory | run_cost.GatePlacement, quotas: GateQuotaCapacity, values: conf.ConfigRead, *,
+    launch_placements: dict[GateLaunchVariant, dict[str, object]] | None = None,
+    dropped_offers: dict[tuple[str, str, str], dict[str, object]] | None = None,
+) -> list[GateLaunchVariant]:
+    """Rank priced offers within the cap. Put offers in a capacity pause last."""
+    ranked = machines.ranked_offers(prices, offer_policy.types, offer_policy.cap,
+        instance_type=lambda variant: variant.instance_type, price=prices.__getitem__)
+    pauses = placement_history.capacity_pauses
+    quota_fit = {variant for variant in eligibility.variants if variant in prices
+                 and (variant.region, variant.zone) not in placement_history.interrupted_zones
+                 and not quotas.fit(variant, values).full}
+    if dropped_offers is not None:
+        ranked_keys = {(row.region, row.instance_type, row.zone) for row in ranked if row in quota_fit}
+        for variant in variants:
+            region, size, zone = variant.region, variant.instance_type, variant.zone
+            key = (region, size, zone)
+            if key in ranked_keys or key in dropped_offers:
+                continue
+            if (size, region) in eligibility.expired_types:
+                reason = 'expired_run'
+            elif (size, region) in eligibility.slow_box_seconds:
+                reason = 'slow_median'
+            elif (region, zone) in placement_history.interrupted_zones:
+                reason = 'interrupted_zone'
+            elif variant not in prices:
+                reason = 'no_live_price'
+            elif variant not in quota_fit:
+                reason = 'quota'
+            elif size not in offer_policy.types:
+                reason = 'type_disabled'
+            else:
+                reason = 'price_cap'
+            reading: dict[str, object] = {'region': region, 'instance_type': size, 'zone': zone, 'reason': reason}
+            if key in pauses:
+                reading['capacity_cooldown'] = True
+            dropped_offers[key] = reading
+    ready: list[GateLaunchVariant] = []
+    paused: list[GateLaunchVariant] = []
+    skipped: dict[ledger.GateCapacityPair, dict[str, object]] = {}
+    for variant in ranked:
+        if variant not in quota_fit:
+            continue
+        pair = variant.region, variant.instance_type, variant.zone
+        pause = pauses.get(pair)
+        if launch_placements is not None:
+            launch_placements[variant] = {'cheapest_zone': ranked[0].zone,
+                'skipped_capacity_pauses': [] if pause else list(skipped.values())}
+        if pause is not None:
+            skipped[pair] = {'region': variant.region, 'instance_type': variant.instance_type,
+                'availability_zone': variant.zone, 'pause_seconds': pause.seconds, 'pause_ends_at': pause.ends_at}
+            paused.append(variant)
+        else:
+            ready.append(variant)
+    return ready + paused
+
+
+def saved_spot_price_reads(launch: dict[str, object]) -> tuple[dict[str, object], ...]:
+    with suppress(ledger.LedgerUnavailable):
+        readings = ledger.rows(launch, 'spot_price_reads')
+        for row in readings:
+            _ = ledger.text(row, 'region')
+            seconds = row.get('seconds')
+            if (not isinstance(seconds, (int, float)) or isinstance(seconds, bool)
+                    or not 0 <= seconds < float('inf') or not isinstance(row.get('used'), bool)):
+                return ()
+        return readings
+    return ()
+
+
+def saved_dropped_offers(launch: dict[str, object]) -> dict[tuple[str, str, str], dict[str, object]]:
+    rows = launch.get('dropped_offers')
+    offers: dict[tuple[str, str, str], dict[str, object]] = {}
+    if isinstance(rows, list):
+        for value in cast(list[object], rows):
+            with suppress(ledger.LedgerUnavailable):
+                row = ledger.mapping(value)
+                if ledger.text(row, 'reason').strip():
+                    key = (ledger.text(row, 'region'), ledger.text(row, 'instance_type'), ledger.text(row, 'zone'))
+                    offers[key] = row
+    return offers
+
+
 def read_gate_placement(history: ledger.GateLaunchHistory, variants: Sequence[GateLaunchVariant], mode: str,
                         values: conf.ConfigRead, policy: conf.ConfigRead, home: str, now: float) -> run_cost.GatePlacement:
     """Read the placement facts of one run kind from the launch history."""
     placement = run_cost.read_placement_run_history(history, now, values, policy, home)
-    return run_cost.gate_placement(placement, variants, mode, max_gate_minutes=values.whole('max_gate_minutes'))
+    timing = run_cost.read_gate_timing(history, now, policy)
+    return run_cost.gate_placement(placement, timing, variants, mode, max_gate_minutes=values.whole('max_gate_minutes'))
 
 
 def controller_placement(directory: Path, deployment: dict[str, object], mode: str, settings_path: Path,
@@ -2426,14 +2550,29 @@ def main() -> int:
     _ = group.add_argument('--worker', type=Path)
     _ = group.add_argument('--cleanup', type=Path)
     _ = group.add_argument('--reconcile', action='store_true')
-    _ = parser.add_argument('--directory', required=True, type=Path)
+    _ = group.add_argument('--check-request', nargs=2, metavar=('JOURNAL', 'CLAIM_ID'),
+                           help='print the state of the saved request holder')
+    _ = parser.add_argument('--directory', type=Path)
     _ = parser.add_argument('--sidecar', type=Path, help='required with --worker and --cleanup')
-    _ = parser.add_argument('--settings', type=Path, default=account_settings_path())
+    _ = parser.add_argument('--settings', type=Path)
     _ = parser.add_argument('--placement-journal', type=Path)
     _ = parser.add_argument('--cleanup-submission', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
-    directory = cast(Path, args.directory)
-    settings_path = cast(Path, args.settings)
+    check = cast(list[str] | None, args.check_request)
+    if check is not None:
+        # The request check is a controller step, so its module loads only here.
+        from scripts.aws_target.gate_request import AwsGateRequestWait, CloudCompleted, check_aws_gate_request
+        record_path, claim_id = check
+        try:
+            _, outcome = check_aws_gate_request(AwsGateRequestWait(claim_id, Path(record_path)))
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            parser.error(str(error))
+        print('result ready' if isinstance(outcome, CloudCompleted) else outcome)
+        return 0
+    directory = cast(Path | None, args.directory)
+    if directory is None:
+        parser.error('the following arguments are required: --directory')
+    settings_path = cast(Path | None, args.settings) or account_settings_path()
     sidecar = cast(Path | None, args.sidecar)
     reconcile = cast(bool, args.reconcile)
     if sidecar is None and not reconcile:

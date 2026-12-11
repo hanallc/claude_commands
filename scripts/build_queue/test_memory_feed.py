@@ -17,6 +17,7 @@ import re
 import sqlite3
 from collections import Counter
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future
 from contextlib import closing, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
@@ -50,9 +51,10 @@ from scripts.buildlog import aws_costs, charts, cost_actions, costs, index, mach
 from scripts.buildlog.mac_idle_test_support import UNRECORDED_WORDS, write_idle_alert, write_idle_config, write_live_mac_state
 from scripts.build_queue import admission_client, admission_protocol as wire, cloud_progress, memory_feed, person_actions, step_estimator, progress_profile, queue_lines, queue_view, queue_snapshot, target_availability
 from scripts.build_queue.admission_wire import ReservedCloudSlot
-from scripts.build_queue import kill_action, memory_trace, rustc_cpu
+from scripts.build_queue import kill_action, memory_trace, rustc_cpu, scheduled_runs
 from scripts.build_queue.memory_files import PAGE_NAME, PAGE_SOURCE
 from scripts.build_queue.test_program_memory_feed import TRACE_POLICY
+from scripts.build_queue.test_scheduled_runs import READ_AT, SYNC, TimerFixture
 from scripts.build_queue.test_queue_view import cloud_reading
 from scripts.build_queue.queue_wait import NoNamedStep, recorded_step
 from scripts.build_queue.test_target_availability import MAC, NATEDEV, snapshot
@@ -100,6 +102,7 @@ class _MergeFeedRows(TypedDict):
 REQUEST_TOKEN_DUMP = memory_feed.request_token_dump
 STEVIE_OUTPUT = memory_feed.stevie_output
 STEVE_JOURNAL = memory_feed.steve_journal
+SCHEDULE_REFRESH = scheduled_runs.ScheduledRuns.refresh
 FIXTURE_GUEST_REPORT_SECONDS = 2
 FIXTURE_GUEST_START_LIMIT = mac_linux.TRANSFER_ALLOWANCE_SECONDS + FIXTURE_GUEST_REPORT_SECONDS
 FIXTURE_GUEST_CPU_NOT_REPORTED = CpuNotReported()
@@ -1302,6 +1305,17 @@ class MemoryFeedTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(queue_view, "mac_reading_path", return_value=self.root / "mac-builds.json"))
         _ = self.enterContext(mock.patch.object(queue_view, "refresh_mac_builds"))
         _ = self.enterContext(mock.patch.object(target_availability, "read_snapshots", return_value=()))
+        _ = self.enterContext(mock.patch.object(scheduled_runs.ScheduledRuns, "refresh",
+                                               return_value={"read_at": READ_AT.timestamp(), "zone": "UTC", "jobs": []}))
+        _ = self.enterContext(mock.patch.object(scheduled_runs, "start_refresh",
+                                               side_effect=self.finished_schedule_refresh))
+
+    @staticmethod
+    def finished_schedule_refresh(reader: scheduled_runs.ScheduledRuns,
+                                  now: datetime) -> Future[scheduled_runs.Timeline]:
+        future: Future[scheduled_runs.Timeline] = Future()
+        future.set_result(reader.refresh(now))
+        return future
 
     def test_unplaced_mac_runs_appear_on_the_page_and_send_one_message(self) -> None:
         from scripts.buildlog import mac_idle
@@ -4923,6 +4937,12 @@ const refresh = createPageRefresh(tick);
     def check_report_refresh(self, request_refresh: bool, expected: list[int]) -> None:
         fixed_costs = aws_costs.empty_costs(AWS_COST_TIME)
         report_calls_per_cycle: list[int] = []
+        scheduled_calls_per_cycle: list[int] = []
+        timeline: scheduled_runs.Timeline = {"read_at": READ_AT.timestamp(), "zone": "UTC", "jobs": [{
+            "timer": f"{SYNC}.timer", "name": "Claude sync", "description": "Sync Claude.",
+            "schedule": "Every 15 minutes on natedev", "next_run": 0,
+            "day": {"count": 0, "failed": 0, "marks": ""}, "week": {"count": 0, "failed": 0, "marks": ""},
+        }]}
 
         def request() -> None:
             if request_refresh:
@@ -4939,6 +4959,7 @@ const refresh = createPageRefresh(tick);
         with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(captured_reading())) as queue,
               mock.patch.object(charts, "page_data", return_value=report_fixture()) as provider,
               mock.patch.object(aws_costs, "read_saved_costs", return_value=fixed_costs),
+              mock.patch.object(scheduled_runs.ScheduledRuns, "refresh", return_value=timeline) as scheduled,
               # Each cycle reads the clock for the loop, token dump, Mac source, and limits source.
               mock.patch.object(time, "monotonic", side_effect=(
                   0.0, 0.0, 0.0, 0.0,
@@ -4949,6 +4970,7 @@ const refresh = createPageRefresh(tick);
               mock.patch.object(memory_feed, "write_text_atomic", wraps=atomic_file.write_text_atomic) as write):
             def view(_folder: Path) -> queue_snapshot.PublishedView:
                 report_calls_per_cycle.append(provider.call_count)
+                scheduled_calls_per_cycle.append(scheduled.call_count)
                 return fixture_published_view(captured_reading())
 
             queue.side_effect = view
@@ -4957,6 +4979,7 @@ const refresh = createPageRefresh(tick);
         self.assertEqual(queue.call_count, 3)
         self.assertEqual(clock.call_count, 12)
         self.assertEqual(report_calls_per_cycle, expected)
+        self.assertEqual(scheduled_calls_per_cycle, expected)
         self.assertEqual(provider.call_args_list, [mock.call(7, n=3), mock.call(7, n=3)])
         # The second report read has the same text, so only the first one writes report.json.
         written = [cast(Path, call.args[0]).name for call in write.call_args_list]
@@ -4965,9 +4988,98 @@ const refresh = createPageRefresh(tick);
         report_text = (self.output / memory_feed.REPORT_NAME).read_text()
         page = cast(dict[str, object], json.loads((self.output / "memory.json").read_text()))
         self.assertNotIn("report", page)
-        expected_report = memory_feed.report_file(memory_feed.report_reading(7), fixed_costs)
+        self.assertNotIn("scheduled_runs", page)
+        report_data = cast(dict[str, object], json.loads(report_text))
+        self.assertEqual(report_data["scheduled_runs"], timeline)
+        expected_report = memory_feed.report_file(memory_feed.report_reading(7), fixed_costs, timeline)
         self.assertEqual(page["report_version"], expected_report.version)
         self.assertEqual(report_text, expected_report.text)
+
+    def test_the_live_feed_publishes_while_the_scheduled_history_read_is_pending(self) -> None:
+        timeline: scheduled_runs.Timeline = {"read_at": READ_AT.timestamp(), "zone": "UTC", "jobs": []}
+        pending: Future[scheduled_runs.Timeline] = Future()
+        report_path = self.output / memory_feed.REPORT_NAME
+
+        def advance(_seconds: float) -> None:
+            if pending.done():
+                raise FeedStopped
+            page = cast(dict[str, object], json.loads((self.output / "memory.json").read_text()))
+            report = cast(dict[str, object], json.loads(report_path.read_text()))
+            self.assertIs(page["ok"], True)
+            self.assertNotIn("scheduled_runs", report)
+            pending.set_result(timeline)
+
+        with (mock.patch.object(queue_snapshot, "read_view_snapshot",
+                                return_value=fixture_published_view(captured_reading())),
+              mock.patch.object(scheduled_runs, "start_refresh", return_value=pending) as refresh,
+              mock.patch.object(time, "sleep", side_effect=advance),
+              self.assertRaises(FeedStopped)):
+            _ = memory_feed.main([])
+
+        refresh.assert_called_once()
+        report = cast(dict[str, object], json.loads(report_path.read_text()))
+        self.assertEqual(report["scheduled_runs"], timeline)
+
+    def test_a_failed_scheduled_refresh_publishes_the_card_error_and_keeps_the_feed_live(self) -> None:
+        pending: Future[scheduled_runs.Timeline] = Future()
+
+        def advance(_seconds: float) -> None:
+            if pending.done():
+                raise FeedStopped
+            pending.set_exception(TypeError("malformed scheduled history"))
+
+        with (mock.patch.object(queue_snapshot, "read_view_snapshot",
+                                return_value=fixture_published_view(captured_reading())) as queue,
+              mock.patch.object(scheduled_runs, "start_refresh", return_value=pending),
+              mock.patch.object(time, "sleep", side_effect=advance),
+              self.assertRaises(FeedStopped)):
+            _ = memory_feed.main([])
+
+        self.assertEqual(queue.call_count, 2)
+        page = cast(dict[str, object], json.loads((self.output / "memory.json").read_text()))
+        self.assertIs(page["ok"], True)
+        report = cast(dict[str, object], json.loads((self.output / memory_feed.REPORT_NAME).read_text()))
+        self.assertEqual(report["scheduled_runs"], {"error": "Scheduled runs are unavailable."})
+
+    def test_scheduled_runs_excludes_the_director_group_scan_and_recovery_timers(self) -> None:
+        _ = write_config_fixture(self.root / "machines.conf")
+        scan = "director-group-scan-linux"
+        recovery = (
+            "director-group-recovery-linux-bf892bd02fbddc3b19ec1c94",
+            "director-group-recovery-linux-32ab9393aefa17b666bb98bc",
+            "director-group-recovery-linux-a32c5015001b5525cd8f1790",
+            "director-group-recovery-linux-0b383fef32c01eb9e0de9c6f",
+            "director-group-recovery-linux-e2f66caaee5c7f68cbaf7e28",
+            "director-group-recovery-linux-582ff163bb6e67d144a7373b",
+        )
+        fixture = TimerFixture((SYNC, scan, *recovery))
+        with mock.patch.object(subprocess, "run", side_effect=fixture.run):
+            timers = scheduled_runs.read_timers()
+
+        self.assertEqual(timers.missing, [])
+        timer, = timers.known
+        self.assertEqual((timer.name, timer.service), (f"{SYNC}.timer", f"{SYNC}.service"))
+        self.assertFalse(any(scan in argument for command in fixture.commands for argument in command))
+
+    def test_a_scheduled_systemctl_timeout_publishes_the_card_error(self) -> None:
+        settings = memory_feed.read_configuration()
+        command = ("systemctl", "--user", "list-timers", "--all", "--output=json", "--no-pager")
+
+        def hung_timer_list(args: tuple[str, ...], *, timeout: int, **_options: object) -> None:
+            self.assertEqual(args, command)
+            self.assertEqual(timeout, settings.report_refresh_seconds)
+            raise subprocess.TimeoutExpired(args, timeout)
+
+        run = mock.Mock(side_effect=hung_timer_list)
+        with (mock.patch.object(queue_snapshot, "read_view_snapshot",
+                                return_value=fixture_published_view(captured_reading())),
+              mock.patch.object(scheduled_runs.ScheduledRuns, "refresh", new=SCHEDULE_REFRESH),
+              mock.patch.object(scheduled_runs, "subprocess", mock.Mock(wraps=subprocess, run=run))):
+            self.assertEqual(memory_feed.main(["--once"]), 0)
+
+        run.assert_called_once()
+        report = cast(dict[str, object], json.loads((self.output / memory_feed.REPORT_NAME).read_text()))
+        self.assertEqual(report["scheduled_runs"], {"error": "Scheduled runs are unavailable."})
 
     def test_mac_readings_follow_the_configured_refresh_window(self) -> None:
         for interval, expected in ((30, [710001, 710001, 710002]), (60, [710001, 710001, 710001])):
@@ -5905,6 +6017,8 @@ const refresh = createPageRefresh(tick);
                         getattr(memory_feed, sys.argv[2]).InstalledSchemaRevision)
                     with (mock.patch.object(memory_feed.program_memory_feed, 'configured_feed', return_value=None),
                           mock.patch.object(memory_feed.queue_view, 'refresh_mac_builds'),
+                          mock.patch.object(memory_feed.scheduled_runs.ScheduledRuns, 'refresh',
+                            return_value={'read_at': 200001, 'zone': 'UTC', 'jobs': []}),
                           mock.patch.object(memory_feed, 'STEVE_DUMP_COMMAND', (str(memory_feed.PROC / 'missing-steve'),)),
                           mock.patch.object(memory_feed, 'steve_journal', return_value=''),
                           mock.patch.object(memory_feed, 'report_reading',
@@ -7348,11 +7462,15 @@ const refresh = createPageRefresh(tick);
                     + f"; room {room:.1f} GiB{shortfall}")
 
     def lane_limits_page(self, *, gpu_slots: str = "3", mac_rules_unavailable: bool = False,
-                         aws_gpu_running: bool = False) -> memory_feed.MemoryPage:
+                         aws_gpu_running: bool = False, target_switches: bool = False) -> memory_feed.MemoryPage:
         names = ("claude_commands", "hana", "cargo-liner", "bevy_brp", "nateroids", "obsidian_knife")
         settings = conf.path("build_targets")
         original = settings.read_bytes() if settings.exists() else None
-        _ = settings.write_text("lanes.natedev.cargo-liner=0\nlanes.natedev.claude_commands=1\n"
+        switches = ("enabled.hana-gpu=on\nenabled.natedev=on\nenabled.mac=on\nenabled.mac-linux=off\n"
+                    + "enabled.claude-aws=on\nlanes.mac-linux.claude_commands=1\nlanes.hana-gpu.hana=4\n"
+                    + "# whole: 0..1\nlanes.mac.hana=1\n"
+                    if target_switches else "")
+        _ = settings.write_text(switches + "lanes.natedev.cargo-liner=0\nlanes.natedev.claude_commands=1\n"
             + "lanes.natedev.hana=1\nlanes.natedev.bevy_brp=99\n"
             + f"lanes.natedev.hana.gpu_tests={gpu_slots}\nlanes.claude-aws.claude_commands=8\n"
             + "lanes.hana-gpu.hana.gpu_tests=4\nlanes.natedev.nateroids.mac=5\n")
@@ -7426,6 +7544,8 @@ const refresh = createPageRefresh(tick);
                         "bevy_brp": ("lanes.natedev.bevy_brp", "99", "0", None),
                         "hana": ("lanes.natedev.hana", "1", "0", None),
                         "hana GPU tests": ("lanes.natedev.hana.gpu_tests", "3", "0", None)},
+            "mac": {},
+            "mac_linux": {},
             "aws": {"claude_commands": ("lanes.claude-aws.claude_commands", "8", "0", None),
                     "hana GPU tests": ("lanes.hana-gpu.hana.gpu_tests", "4", "0", None)},
         })
@@ -7449,19 +7569,22 @@ const refresh = createPageRefresh(tick);
             self.addCleanup(path.write_bytes, path.read_bytes())
         else:
             self.addCleanup(path.unlink, missing_ok=True)
-        _ = write_config_fixture(path, "lanes.natedev.hana.gpu_tests=4\n")
-        with (mock.patch.object(limits_view, "lane_settings", wraps=limits_view.lane_settings) as make_map,
+        _ = write_config_fixture(path, "enabled.natedev=off\nlanes.natedev.hana.gpu_tests=4\n")
+        with (mock.patch.object(limits_view, "lane_table_settings", wraps=limits_view.lane_table_settings) as make_map,
               mock.patch.object(conf, "read", wraps=conf.read) as read):
-            first = memory_feed.read_lane_settings()
-            self.assertIs(memory_feed.read_lane_settings(), first)
+            first = memory_feed.read_lane_table_settings()
+            self.assertIs(memory_feed.read_lane_table_settings(), first)
+            self.assertEqual(first.switches["natedev"].value, "off")
+            self.assertEqual(first.quotas["natedev"][limits_view.HANA_GPU_TESTS], "4")
             make_map.assert_called_once()
             read.assert_called_once()
-            _ = write_config_fixture(path, "lanes.natedev.hana.gpu_tests=3\n")
-            second = memory_feed.read_lane_settings()
-            self.assertEqual(second["natedev"][limits_view.HANA_GPU_TESTS].value, "3")
+            _ = write_config_fixture(path, "enabled.natedev=on\nlanes.natedev.hana.gpu_tests=3\n")
+            second = memory_feed.read_lane_table_settings()
+            self.assertEqual(second.switches["natedev"].value, "on")
+            self.assertEqual(second.edits["natedev"][limits_view.HANA_GPU_TESTS].value, "3")
             self.assertEqual(make_map.call_count, 2)
             path.unlink()
-            self.assertEqual(memory_feed.read_lane_settings(), {})
+            self.assertEqual(memory_feed.read_lane_table_settings(), limits_view.LaneTableSettings())
 
     def test_build_limits_disables_an_invalid_live_value(self) -> None:
         limits = self.lane_limits_page(gpu_slots="-1").get("build_limits")
@@ -7808,11 +7931,11 @@ const refresh = createPageRefresh(tick);
                                                       "fixture-producer", commit))
         base = "1" * 40
         if queued:
-            for member in members[:changes]:
-                land_queue.add(f"{member.row.unit} 1", invocation=f"{member.line} --started __STARTED__",
-                               destination="sdlc", branch="main", policy="full", item=member.item,
-                               approved_by=member.approved_by)
-            with mock.patch.object(merge_checkpoint, "validate_queued_checkpoint", return_value=None):
+            with mock.patch.object(merge_checkpoint, "validate_queued_checkpoint", return_value=()):
+                for member in members[:changes]:
+                    land_queue.add(f"{member.row.unit} 1", invocation=f"{member.line} --started __STARTED__",
+                                   destination="sdlc", branch="main", policy="full", item=member.item,
+                                   approved_by=member.approved_by)
                 claim = land_queue.claim_group()
             assert claim is not None
             return merge_group_record.load(claim.group_id).update(main_commit=base, base_commit=base)
@@ -7870,8 +7993,10 @@ const refresh = createPageRefresh(tick);
             keeper = self._fixture_list_keeper()
             _ = the_list.add(keeper.id, "A change", owner=keeper.id, source="test", number=2467, changes={})
             _ = the_list.add(keeper.id, "Another item", owner=keeper.id, source="test", number=2470, changes={})
-            _ = land_queue.add("delta 1", invocation=f"delta 1 {'d' * 40} --started __STARTED__",
-                               destination="sdlc", branch="main", policy="all", item=f"{keeper.id}/L2467")
+            # A row saved before List 2467 one source, with no items.
+            with mock.patch.object(merge_checkpoint, "validate_queued_checkpoint", return_value=()):
+                _ = land_queue.add("delta 1", invocation=f"delta 1 {'d' * 40} --started __STARTED__",
+                                   destination="sdlc", branch="main", policy="all", item=f"{keeper.id}/L2467")
             land_queue.hold_rows(["delta 1"], [land_queue.ListDestination(keeper.id, 2467)])
             group, active = self.running_bisect_fixture()
             reading, _ = self.running_bisect_reading(group, active)
@@ -7901,8 +8026,10 @@ const refresh = createPageRefresh(tick);
             for unit, letter, reference in (("alpha", "a", f"{producer.id}/{item.id}"),
                                             ("beta", "b", ""), ("gamma", "c", "")):
                 commit = letter * 40
-                land_queue.add(f"{unit} 1", invocation=f"{unit} 1 {commit} --started __STARTED__",
-                               destination="sdlc", branch="main", policy="all", item=reference)
+                # Rows saved before List 2467 one source, with no items.
+                with mock.patch.object(merge_checkpoint, "validate_queued_checkpoint", return_value=()):
+                    land_queue.add(f"{unit} 1", invocation=f"{unit} 1 {commit} --started __STARTED__",
+                                   destination="sdlc", branch="main", policy="all", item=reference)
             land_queue.hold_rows(["gamma 1"], [land_queue.ListDestination(producer.id, item.number)])
             page = self.feed_json(reservation_reading())
 
@@ -7965,9 +8092,9 @@ const refresh = createPageRefresh(tick);
 
     def test_a_builds_refresh_does_not_save_a_queue_disposition(self) -> None:
         commit = "a" * 40
-        land_queue.add("alpha 1", invocation=f"alpha 1 {commit} --started __STARTED__",
-                       destination="sdlc", branch="main", policy="all", item="L2467", approved_by="fixture-producer")
-        with mock.patch.object(merge_checkpoint, "validate_queued_checkpoint", return_value=None):
+        with mock.patch.object(merge_checkpoint, "validate_queued_checkpoint", return_value=()):
+            land_queue.add("alpha 1", invocation=f"alpha 1 {commit} --started __STARTED__",
+                           destination="sdlc", branch="main", policy="all", item="L2467", approved_by="fixture-producer")
             claim = land_queue.claim_group()
         assert claim is not None
         group = merge_group_record.load(claim.group_id)
@@ -10510,6 +10637,7 @@ def write_browser_fixture(folder: Path) -> None:
             base, explanation=replace(base.explanation, room=missing_room))
         pages: dict[str, object] = {}
         pages["lane_limits"] = json.loads(memory_feed.page_json(fixture.lane_limits_page()))
+        pages["lane_target_switches"] = json.loads(memory_feed.page_json(fixture.lane_limits_page(target_switches=True)))
         pages["lane_limits_gpu_active"] = json.loads(memory_feed.page_json(
             fixture.lane_limits_page(gpu_slots="0", aws_gpu_running=True)))
         pages["lane_limits_mac_unavailable"] = json.loads(memory_feed.page_json(
