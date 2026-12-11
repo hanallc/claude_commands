@@ -168,6 +168,9 @@ The job reads the current settings on each pass.
 Use `scripts/lib/waits.py` to read wait limits from `waits.conf`.
 Choose a kind or a size from the file.
 Use a key in the `# own` group only when its comment explains the separate limit.
+`wait_memory_limit_kb` is the most memory of one wait process, Pss plus swap.
+A tool that only waits for another process to end replaces itself with `scripts/lib/wait.sh` (exec).
+`scripts/lib/test_wait_shell.py` fails when the wait file uses more than this limit or starts python.
 
 ## design_roles.conf
 
