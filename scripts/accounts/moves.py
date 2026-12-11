@@ -543,7 +543,7 @@ def keep_member_move_claim_fresh(member: staff.StaffId, claim: MemberMoveClaim) 
 
     def touch_claim() -> bool:
         try:
-            with _claim_lock_until_available():
+            with saved_move_state(), claim_lock():
                 current = _read_member_move_claims(path).admitted
                 if (end.is_set() or not isinstance(current, MemberMoveClaim)
                         or (current.request, current.generation) != (claim.request, claim.generation)):
@@ -749,7 +749,7 @@ def admit_authority_member_move(member: staff.StaffId, admission: AccountSelecti
 
 def bind_authority_member_move(member: staff.StaffId, claim: MemberMoveClaim, generation: int) -> MemberMoveClaim:
     """Save the peer generation with the local claim before the stop."""
-    with claim_lock():
+    with saved_move_state(), claim_lock():
         claims = read_member_move_claims(member)
         if claims.admitted != claim:
             raise ValueError("the member move changed before authority admission")
@@ -763,7 +763,7 @@ def finish_authority_member_move(member: staff.StaffId, operation: str, generati
     if not role_map.is_role_map_host():
         result = role_map.ssh_role_map(("member-move-claim", "finish", member, operation, str(generation))).strip()
         return result == "finished"
-    with claim_lock():
+    with saved_move_state(), claim_lock():
         receipt = _read_stop_document(_authority_member_receipt(member, operation))
         claims = read_member_move_claims(member)
         claim = claims.admitted
@@ -819,13 +819,13 @@ def admit_member_move(member: staff.StaffId, request: MemberMoveRequest, checked
     """Admit a checked request or renew a recovered claim."""
     if (isinstance(admission, AccountSelectionAdmission) and role_map.is_role_map_host()
             and (not isinstance(previous, MemberMoveClaim) or previous.request != request)):
-        with _member_selection_lock() as path, claim_lock():
+        with _member_selection_lock() as path, saved_move_state(), claim_lock():
             current = _pin_selection(path, _member_pin_document(path), admission.group)
             claims = read_member_move_claims(member)
             if claims.admitted != previous or _pin_revision(current) != checked_revision:
                 return NoAdmittedMemberMove.NONE
             return _admit_member_move(member, claims, request, checked_revision, source_account)
-    with claim_lock():
+    with saved_move_state(), claim_lock():
         claims = read_member_move_claims(member)
         if claims.admitted != previous:
             return NoAdmittedMemberMove.NONE
@@ -851,7 +851,7 @@ def _admit_member_move(member: staff.StaffId, claims: MemberMoveClaims, request:
 
 def replace_admitted_member_move_request(member: staff.StaffId, claim: MemberMoveClaim, request: MemberMoveRequest) -> None:
     """Replace the request on the expected admitted claim."""
-    with claim_lock():
+    with saved_move_state(), claim_lock():
         claims = read_member_move_claims(member)
         if claims.admitted != claim:
             raise ValueError("the deferred profile switch claim changed")
@@ -860,7 +860,7 @@ def replace_admitted_member_move_request(member: staff.StaffId, claim: MemberMov
 
 def record_member_move_continuation(member: staff.StaffId, claim: MemberMoveClaim, prompt: str) -> MemberMoveClaim:
     """Save the exact prompt that recovery must check before sending."""
-    with claim_lock():
+    with saved_move_state(), claim_lock():
         claims = read_member_move_claims(member)
         if claims.admitted != claim or isinstance(claim.continuation, WorkerContinuationIntent):
             raise ValueError("The worker move changed before continuation.")
@@ -881,7 +881,7 @@ def mark_member_move_continued(member: staff.StaffId, claim: MemberMoveClaim) ->
 
 def _record_continuation_delivery(member: staff.StaffId, claim: MemberMoveClaim,
                                   delivery: ContinuationDelivery) -> MemberMoveClaim:
-    with claim_lock():
+    with saved_move_state(), claim_lock():
         claims = read_member_move_claims(member)
         if (claims.admitted != claim or not isinstance(claim.continuation, WorkerContinuationIntent)
                 or claim.continuation.delivery is ContinuationDelivery.CONFIRMED):
@@ -893,7 +893,7 @@ def _record_continuation_delivery(member: staff.StaffId, claim: MemberMoveClaim,
 
 def finish_member_move(member: staff.StaffId, claim: MemberMoveClaim) -> bool:
     """Clear the admitted operation after an account check proves the outcome."""
-    with claim_lock():
+    with saved_move_state(), claim_lock():
         claims = read_member_move_claims(member)
         current = claims.admitted
         if (not isinstance(current, MemberMoveClaim) or (current.request, current.generation) != (claim.request, claim.generation)
@@ -906,7 +906,7 @@ def finish_member_move(member: staff.StaffId, claim: MemberMoveClaim) -> bool:
 
 def finish_profile_switch_group(requests: dict[staff.StaffId, MemberMoveRequest]) -> None:
     """Release the completed switches in one claim lock."""
-    with claim_lock():
+    with saved_move_state(), claim_lock():
         finished: dict[staff.StaffId, MemberMoveClaims] = {}
         for member, request in requests.items():
             claims = read_member_move_claims(member)
@@ -922,7 +922,7 @@ def finish_profile_switch_group(requests: dict[staff.StaffId, MemberMoveRequest]
 
 def discard_pending_member_move(member: staff.StaffId, operation: str) -> None:
     """Clear one pending request after a check finds no work to move."""
-    with claim_lock():
+    with saved_move_state(), claim_lock():
         claims = read_member_move_claims(member)
         if isinstance(claims.pending, MemberMoveRequest) and claims.pending.operation == operation:
             _write_member_move_claims(member, replace(claims, pending=NoPendingMemberMove.NONE, retained_identity=""))
@@ -1211,24 +1211,21 @@ def claim_profile_submission(request_id: str, inputs: str, preview_id: str, prev
                 raise ValueError("the profile move request is in progress")
             saved = replace(saved, owner=own_claim_owner())
             _write_profile_submission(saved)
-    try:
-        with profile_move_claim_renewals():
-            yield saved
-    finally:
-        if saved.owner is not None:
-            with ExitStack() as cleanup:
-                try:
-                    cleanup.enter_context(claim_lock())
-                except TimeoutError:
-                    cleanup.enter_context(_claim_lock_until_available())
-                current = read_profile_submission(request_id, inputs, saved.preview_id)
-                if current is not None and current.owner == saved.owner:
-                    _write_profile_submission(replace(current, owner=None))
+    with saved_move_state():
+        try:
+            with profile_move_claim_renewals():
+                yield saved
+        finally:
+            if saved.owner is not None:
+                with claim_lock():
+                    current = read_profile_submission(request_id, inputs, saved.preview_id)
+                    if current is not None and current.owner == saved.owner:
+                        _write_profile_submission(replace(current, owner=None))
 
 
 def finish_profile_submission(submission: ProfileSubmission, result: str) -> None:
     """Save the terminal result before returning the reply."""
-    with claim_lock():
+    with saved_move_state(), claim_lock():
         current = read_profile_submission(submission.request_id, submission.inputs, submission.preview_id)
         if current != submission or submission.owner is None:
             raise ValueError("the profile move no longer owns this request")
@@ -1237,7 +1234,7 @@ def finish_profile_submission(submission: ProfileSubmission, result: str) -> Non
 
 def record_profile_submission_progress(submission: ProfileSubmission, progress: str) -> ProfileSubmission:
     """Save completed members while the submission still owns the request."""
-    with claim_lock():
+    with saved_move_state(), claim_lock():
         current = read_profile_submission(submission.request_id, submission.inputs, submission.preview_id)
         if current != submission or submission.owner is None:
             raise ValueError("the profile move no longer owns this request")
@@ -2081,7 +2078,7 @@ class GroupAdmissionFence:
 
 def save_group_member_admission(batch_id: str, reference: str, identity: str, target: str) -> bool:
     """Save the recovery account while the batch owns the request."""
-    with claim_lock():
+    with saved_move_state(), claim_lock():
         saved = read_latest_request(identity)
         if not isinstance(saved, LatestMoveRequest) or saved.request_id != batch_id:
             return False
@@ -2116,7 +2113,7 @@ def admit_group_member(fence: GroupAdmissionFence, target: str, *, workers_pool:
 
 def _admit_group_member(fence: GroupAdmissionFence, target: str, *, recovering_only: bool = False
                         ) -> MemberMoveClaim | NoAdmittedMemberMove:
-    with claim_lock():
+    with saved_move_state(), claim_lock():
         saved = read_latest_request(fence.identity)
         if not isinstance(saved, LatestMoveRequest) or (saved.request_id, saved.generation) != (fence.operation, fence.generation):
             return NoAdmittedMemberMove.NONE
@@ -2246,7 +2243,7 @@ def native_group_claim_lease(identity: str) -> AdmittedMoveClaimLease | NoAdmitt
 
 def reserve_group_resume(member: staff.StaffId, claim: MemberMoveClaim) -> MemberMoveClaim:
     """Fence the start against a hand move that took the group claim."""
-    with claim_lock():
+    with saved_move_state(), claim_lock():
         claims = read_member_move_claims(member)
         if claims.admitted != claim:
             raise GroupAdmissionClosed("The group move no longer owns this request.")
@@ -2257,7 +2254,7 @@ def reserve_group_resume(member: staff.StaffId, claim: MemberMoveClaim) -> Membe
 
 def supersede_group_member_move(member: staff.StaffId, identity: str) -> MemberMoveRequest | NoPendingMemberMove:
     """Keep the group request for Retry and release its admitted claim."""
-    with claim_lock():
+    with saved_move_state(), claim_lock():
         try:
             claims = read_member_move_claims(member)
             claim = claims.admitted
@@ -2671,7 +2668,7 @@ def _preserve_group_recovery(batch_id: str, recovery: dict[str, str], *, preserv
     retained: set[str] = set()
     if not recovery:
         return retained
-    with claim_lock():
+    with saved_move_state(), claim_lock():
         for identity, target in recovery.items():
             saved = _read_move_request(latest_request_path(identity))
             if isinstance(saved, PendingMoveRequest) and saved.request.request_id == batch_id:
@@ -3058,22 +3055,30 @@ def _claim_lock_descriptor() -> Generator[int]:
         os.close(descriptor)
 
 
+_move_state_saved = ContextVar("move_state_saved", default=False)
+
+
 @contextmanager
-def _claim_lock_until_available() -> Generator[None]:
-    """Complete lease renewal or release a saved owner after lock contention."""
-    with _claim_lock_descriptor() as descriptor:
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
+def saved_move_state() -> Generator[None]:
+    """Wait through claim lock contention for an operation with saved state."""
+    token = _move_state_saved.set(True)
+    try:
         yield
+    finally:
+        _move_state_saved.reset(token)
 
 
 @contextmanager
 def claim_lock() -> Generator[None]:
     """Make each read, check and write of the latest-request files one atomic step."""
-    limit = waits.read(waits.WaitKind.LOCK)
-    timing = build_folder_lock.ProbeTiming(limit.seconds, file_lock.LOCK_RETRY_SECONDS)
     with _claim_lock_descriptor() as descriptor:
-        if not build_folder_lock.take_lock(descriptor, fcntl.LOCK_EX, timing):
-            raise TimeoutError(limit.limit_message("the move claim lock"))
+        if _move_state_saved.get():
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+        else:
+            limit = waits.read(waits.WaitKind.LOCK)
+            timing = build_folder_lock.ProbeTiming(limit.seconds, file_lock.LOCK_RETRY_SECONDS)
+            if not build_folder_lock.take_lock(descriptor, fcntl.LOCK_EX, timing):
+                raise TimeoutError(limit.limit_message("the move claim lock"))
         yield
 
 
@@ -3481,7 +3486,7 @@ def hand_move_is_queued(identity: str, request_id: str) -> bool:
 
 
 def end_hand_move(identity: str, request_id: str) -> None:
-    with claim_lock():
+    with saved_move_state(), claim_lock():
         _end_hand_move(identity, request_id)
 
 
@@ -3583,7 +3588,7 @@ def transfer_profile_move_request(source: str, destination: str) -> None:
     """Move the pending request to the proved native owner without replacing a newer request."""
     if source == destination:
         return
-    with claim_lock():
+    with saved_move_state(), claim_lock():
         path = latest_request_path(source)
         fields = _read_stop_document(path)
         if not fields:
@@ -3612,7 +3617,7 @@ def check_group_admission_fence(fence: GroupAdmissionFence) -> None:
 
 def record_move_source(native_session: str, request_id: str, source_account: str, *, test_role: bool = False) -> bool:
     """Save the source if this request still owns the move."""
-    with claim_lock():
+    with saved_move_state(), claim_lock():
         saved = _read_move_request(latest_request_path(native_session))
         if not isinstance(saved, PendingMoveRequest) or saved.request.request_id != request_id:
             return False
@@ -3658,7 +3663,7 @@ def remove_latest_request(native_session: str, request_id: str) -> None:
     A user command that stops its wait for a held row removes its claim without the row lock.
     The request id check under `claim_lock` keeps a newer request in place.
     """
-    with claim_lock():
+    with saved_move_state(), claim_lock():
         _remove_latest_request(native_session, request_id)
 
 
@@ -3673,7 +3678,7 @@ def set_claim_owner(native_session: str, request_id: str, owner: ClaimOwner | No
 
     The detached child takes the claim of its parent. A user command at its end keeps a plain request for a retry.
     """
-    with claim_lock():
+    with saved_move_state(), claim_lock():
         saved = _read_move_request(latest_request_path(native_session))
         queued = _hand_queue(native_session)
         if owner is not None and request_id in queued and queued[request_id] != owner:

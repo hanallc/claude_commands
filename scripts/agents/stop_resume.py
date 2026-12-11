@@ -2271,7 +2271,7 @@ def _stop(session: str, kind: str = "", *,
             if isinstance(attempt, MoveStopAttempt):
                 attempt.record_admission()
             if isinstance(attempt, MoveStopAttempt) and isinstance(attempt.claim, moves.MemberMoveClaim):
-                with moves.claim_lock():
+                with moves.saved_move_state(), moves.claim_lock():
                     member = staff.StaffId(attempt.target.member.reference)
                     if moves.read_member_move_claims(member).admitted != attempt.claim:
                         return moves.MoveSuperseded(identity)
@@ -4866,6 +4866,7 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
             if isinstance(intent, moves.SelectedGroupMove):
                 _ = scope.enter_context(accounts.keep_group_batch_registered(intent.group, batch.request_id))
             _begin_move_progress(batch, record, entries, cause, why)
+            _ = scope.enter_context(moves.saved_move_state())
             for session, refusal in batch.results.items():
                 _write_move_progress(batch, session, refusal)
             eligible = [session for session in selected if session not in batch.results]
