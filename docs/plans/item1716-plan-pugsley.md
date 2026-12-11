@@ -166,9 +166,9 @@ Stopped by nate's order of 08:49 PST. Its `/quota_refresh` part is in Phase 6e.
 
 **As built:** on branch `pugsley-ip` (`cbf269d2d2`) from main `3a76760255`, familyplan's go. An ended pass with status `interrupted` frees its idle pane the same way as a canceled pass; a pane that is not idle stays kept. This replaces the panedone2 rule that held the pane for a late stage DONE. `worker.py list` shows `worker DONE` while a pass waits for the worker's DONE line.
 
-### Phase 7c — A document job keeps its own launch profile  · status: todo
+### Phase 7c — A document job keeps its own launch profile  · status: done
 
-familyplan's order (19:21 HKT Dec 11, found by morticia, List 2450). A Claude document job launched from a registered unit checkout takes the unit director's model and effort. `member_launch.launch_member` resolves the director by checkout path when the job has no staff row, and `accounts._exec_program` puts the director's arguments before the job's. A job with no staff row keeps its own profile. Add a test that launches a job from a unit checkout and checks the effective profile. No other live role changes.
+**As built:** on branch `pugsley-dj` (`e6dca56831`) from main `e6d6428293`, familyplan's order (List 2450). `member_launch.launch_member` returns `LaunchWithoutStaff` for a launch with no staff row whose environment carries `DOCUMENT_JOB`, so a document job keeps its own model and effort. A plain launch from a unit checkout still resolves to the unit. The key has one definition, `member_launch.DOCUMENT_JOB_ENV`; `astra_work.JOB_ENV` reads it.
 
 ### Phase 6a — `/default_models` writes for the role tables  · status: done
 
