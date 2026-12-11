@@ -11969,8 +11969,9 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertTrue(response.body.endswith(list_page.STUDIO_DETAIL_END.encode()), response.body[-100:])
         for part in (b'Both layouts fit the list.', b'Use the compact layout.', b'Use the wide layout.',
                      b'so readers can see the controls.', b'Your words', b'>Answer</button>',
-                     b'>Ask question</button>', b'data-later-toggle>Later'):
+                     b'>Ask question</button>'):
             self.assertIn(part, response.body)
+        self.assertNotIn(b'data-later-toggle', response.body)
         self.assertNotIn(b'<dialog', response.body)
         self.assertEqual(self.request(fragment.replace(row.item.id, "L999")).status, 404)
         revision = re.search(rb'name="revision" value="([^"]+)"', response.body)
@@ -21853,6 +21854,10 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             status, _ = self.post(path, urlencode(form), origin=origin,
                                   headers={send_hold.REPLAY_HEADER: "1", send_hold.REPLAY_PROOF_HEADER: "wrong"})
             self.assertEqual(status, 409)
+            other_page = {"page": "settings", "key": "github_unlock_days", "value": "7", "token": self.server.new_item_token}
+            status, body = self.post(path, urlencode(other_page), origin=origin, headers=headers)
+            self.assertEqual(status, 400, body)
+            self.assertIn(b"Use Undo on the Builds page.", body)
             for undo in (True, False):
                 hold = send_hold.new_hold_id()
                 status, body = self.post(path, urlencode(form), origin=origin,
