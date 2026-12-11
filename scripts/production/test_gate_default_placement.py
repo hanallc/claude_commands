@@ -447,7 +447,6 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 calls: list[str] = []
                 prepared = arguments == ['--affected']
                 environment = {'BUILDLOG_GATE_TARGETS': 'natedev,mac-linux,aws'}
-                expected_targets = ('natedev', 'mac-linux', 'aws')
                 if prepared:
                     environment['BUILDLOG_PREPARED_COPY'] = str(Path.cwd())
 
@@ -455,7 +454,8 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 def admit(command: Sequence[str], source: Path, *, targets: placement.GateTargets) -> Generator[first_step.FirstStepAdmission]:
                     self.assertEqual(list(command), ['gate.py', *arguments])
                     self.assertEqual(source, Path.cwd())
-                    self.assertEqual(targets, placement.GateTargets(expected_targets, (), caller_supplied=True))
+                    self.assertEqual(targets, placement.GateTargets(
+                        ('natedev', 'mac-linux'), (('aws', gate.DIRECT_GATE_TARGETS_ONLY),), caller_supplied=True))
                     calls.append('admit')
                     try:
                         yield inherited_admission(placed('natedev'))
@@ -913,13 +913,13 @@ class GateDefaultPlacementTests(unittest.TestCase):
                   mock.patch.object(gate, 'gate_state_dir', return_value=repo),
                   mock.patch.object(gate, 'push_nightly_result') as publish,
                   mock.patch.object(first_step, 'gate_targets',
-                                    return_value=placement.GateTargets(('mac-linux', 'natedev'), ())),
+                                    return_value=placement.GateTargets(('mac-linux', 'aws', 'natedev'), ())),
                   mock.patch.object(first_step, 'admitted_run', return_value=nullcontext(admitted)) as admit,
                   mock.patch.object(gate, 'current_gate_placement', side_effect=[gate.NO_GATE_ASSIGNMENT, assignment]),
                   mock.patch.object(gate, 'run_gate_suites', return_value=gate.GateRun((), 0, 0, tests_reused=True)) as run):
                 self.assertEqual(gate.nightly(args, clone), 0)
             admit.assert_called_once_with(command, clone, targets=placement.GateTargets(
-                ('mac-linux', 'natedev'), ()))
+                ('mac-linux', 'natedev'), (('aws', gate.DIRECT_GATE_TARGETS_ONLY),)))
             self.assertEqual(run.call_args.args[0], clone)
             self.assertEqual(run.call_args.kwargs['target'], gate.MacLinuxAssignment(assignment.assignment))
             publish.assert_not_called()

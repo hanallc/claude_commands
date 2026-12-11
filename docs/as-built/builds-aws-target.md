@@ -467,8 +467,9 @@ The list can include other regions that the account policy permits.
 The gate ranks deployed types and public zones by the Spot USD per hour before launch.
 Equal prices retain the configured region, type, and zone order.
 Capacity refusals and unsupported types select the next variant.
-A direct gate uses natedev or `mac-linux`.
-The prepared copy wrapper can pass an AWS assignment to the gate.
+A hand test or type check submits its commit through the prepared copy wrapper.
+The queue can assign the prepared gate to AWS.
+An unprepared checkpoint or nightly gate uses natedev or `mac-linux`.
 The queue offers AWS only when both the registry and the scaler settings enable it.
 The live registry has no AWS scaler entry.
 
