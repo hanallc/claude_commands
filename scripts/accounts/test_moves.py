@@ -18,7 +18,7 @@ import time
 import unittest
 from collections.abc import Callable, Generator, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -175,6 +175,34 @@ class GroupMoveLockTests(unittest.TestCase):
                     _ = queued.result(timeout=5)
         self.assertIs(moves.read_member_move_claims(member).pending, moves.NoPendingMemberMove.NONE)
         self.assertEqual(moves.queue_member_move(member, request).pending, request)
+
+    def test_profile_retry_claims_the_request_after_contended_cleanup(self) -> None:
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "waits.conf", "lock.seconds=1\n")
+        request = "profile-retry"
+        operation = uuid4().hex
+        claimed = threading.Event()
+        interrupted = threading.Event()
+
+        def interrupt() -> None:
+            with moves.claim_profile_submission(request, "inputs", "preview", "{}", operation_id=operation):
+                claimed.set()
+                self.assertTrue(interrupted.wait(5))
+                raise RuntimeError("The move interrupted before saving its result.")
+
+        with ThreadPoolExecutor(1) as pool:
+            attempt = pool.submit(interrupt)
+            try:
+                self.assertTrue(claimed.wait(5))
+                with moves.claim_lock():
+                    interrupted.set()
+                    with suppress(TimeoutError):
+                        _ = attempt.exception(timeout=2)
+            finally:
+                interrupted.set()
+            failure = attempt.exception(timeout=5)
+        with moves.claim_profile_submission(request, "inputs", "preview", "{}") as retry:
+            self.assertEqual(retry.operation_id, operation)
+        self.assertIsInstance(failure, RuntimeError)
 
     def wait_for_record(self) -> moves.MoveProgress:
         for _ in range(500):
@@ -2214,11 +2242,12 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
                 self.exercise_worker_restart(fixture, module, boundary)
 
     def test_worker_move_renews_its_claim_and_stops_renewing_on_exit(self) -> None:
-        for fail_first in (False, True):
-            with self.subTest(fail_first=fail_first), ExitStack() as scope:
-                self.check_worker_move_renewal(scope, fail_first=fail_first)
+        for condition in ("normal", "transient error", "lock contention"):
+            with self.subTest(condition=condition), ExitStack() as scope:
+                self.check_worker_move_renewal(scope, condition=condition)
 
-    def check_worker_move_renewal(self, scope: ExitStack, *, fail_first: bool) -> None:
+    def check_worker_move_renewal(self, scope: ExitStack, *,
+                                  condition: Literal["normal", "transient error", "lock contention"]) -> None:
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
 
         fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests())
@@ -2226,6 +2255,7 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
         fixture.dispatch(worker)
         with (fixture.root / "conf" / "shutdown.conf").open("a", encoding="utf-8") as settings:
             _ = settings.write("\n# range: 1..\nmoves.admitted_claim_lease_seconds=30\n")
+        _ = write_config_fixture(fixture.root / "conf/waits.conf", "lock.seconds=1\n")
 
         renewal: list[Callable[[], None]] = []
         intervals: list[float] = []
@@ -2233,6 +2263,7 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
         end = threading.Event()
         stamp = 1_700_000_000
         now = float(stamp)
+        fail_first = condition == "transient error"
         attempts = 2 if fail_first else 1
         utime = os.utime
         errors = io.StringIO()
@@ -2259,7 +2290,15 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
             os.utime(claim_file, (stamp, stamp))
             with (patch.object(time, "time", side_effect=lambda: now), patch.object(os, "utime", new=touch),
                   redirect_stderr(errors)):
-                for renew in renewal:
+                renew, = renewal
+                if condition == "lock contention":
+                    with ThreadPoolExecutor(1) as pool:
+                        with moves.claim_lock():
+                            running = pool.submit(renew)
+                            with suppress(TimeoutError):
+                                running.result(timeout=2)
+                        running.result(timeout=5)
+                else:
                     renew()
             stamps.append(claim_file.stat().st_mtime)
             raise SystemExit("Fixture exit during the stop.")

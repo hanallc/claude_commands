@@ -1684,6 +1684,10 @@ class LaunchSettingsTests(unittest.TestCase):
                                  "\n[claude.agents]\nopus=medium,high\n")
         self.assertEqual(self.settings("message_review", "reviewer"), ("claude", "opus", "medium", ""))
         legacy = "[assignments]\nproduction=claude\n\n[production.claude]\ndirector=opus:high\n"
+        command = [
+            "bash", "-c", 'source "$1" && _agents_resolve_print_in_family message_review.reviewer claude',
+            "settings-test", str(Path(__file__).resolve().parents[1] / "agents/models_config.sh"),
+        ]
         for form in ("[roles]\nunit=claude:opus:high\n", legacy,
                      legacy + "\n[message_review.claude]\nreviewer=opus:high\n"):
             with self.subTest(form=form):
@@ -1691,11 +1695,27 @@ class LaunchSettingsTests(unittest.TestCase):
                 self.assertEqual(self.settings("production", "director"), ("claude", "opus", "high", ""))
                 with self.assertRaisesRegex(ValueError, r"no \[assignments\] entry for 'message_review'"):
                     _ = self.settings("message_review", "reviewer")
-                result = subprocess.run([
-                    "bash", "-c", 'source "$1" && _agents_resolve_print_in_family message_review.reviewer claude',
-                    "settings-test", str(Path(__file__).resolve().parents[1] / "agents/models_config.sh"),
-                ], capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+                result = subprocess.run(command, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(result.returncode, 1, result.stdout)
+        for assignments, family, model in (
+            ("message_review=claude", "claude", "sonnet"),
+            ("message_review=codex\nmessage_review.reviewer=claude", "claude", "sonnet"),
+            ("message_review=codex", "codex", "gpt-test"),
+        ):
+            with self.subTest(assignments=assignments):
+                _ = self.path.write_text(
+                    f"[assignments]\n{assignments}\n\n[message_review.claude]\nreviewer=sonnet:high\n"
+                    + "\n[message_review.codex]\nreviewer=gpt-test:high\n"
+                    + "\n[claude.agents]\nsonnet=high\n\n[codex.agents]\ngpt-test=high\n")
+                result = subprocess.run(command, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                expected = f"task=message_review.reviewer family={family} agent={model} effort=high "
+                self.assertTrue(result.stdout.startswith(expected), result.stdout)
+        with self.subTest(assignments="legacy profile without effort"):
+            _ = self.path.write_text("[assignments]\nmessage_review=claude\n\n[message_review.claude]\nreviewer=sonnet\n"
+                                     + "\n[claude.agents]\nsonnet=high\n")
+            result = subprocess.run(command, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(result.returncode, 1, result.stdout)
 
     def test_message_reviewer_role_accepts_a_service_tier(self) -> None:
         rows = registry_rows.role_values("[roles]\nmessage_review.reviewer=claude:opus:medium\n"

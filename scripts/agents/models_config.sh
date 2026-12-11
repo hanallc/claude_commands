@@ -844,8 +844,7 @@ _agents_resolve_in_family() {
 _agents_resolve_in_family_from_table() {
     local task="$1" family="$2" function subtask section pair configured allowed_families
 
-    # Message review uses only the approved role profile.
-    [[ "$task" != message_review.reviewer ]] || return 1
+    [[ "$task" != message_review.reviewer || "${_models_approved_role_form:-0}" == 0 ]] || return 1
     function="${task%%.*}"
     subtask="${task#*.}"
     section="$function.$family"
@@ -1078,8 +1077,13 @@ _agents_resolve_print_in_family() {
 
 _agents_resolve_print_in_family_from_table() {
     local task="$1" family="$2"
-    AGENT_FAMILY="$family"
-    _agents_resolve_in_family "$task" "$family" || return 1
+    if [[ "$task" == message_review.reviewer && "${_models_approved_role_form:-0}" == 0 ]]; then
+        agents_resolve "$task" || return 1
+        [[ -n "$AGENT_EFFORT" ]] || return 1
+    else
+        AGENT_FAMILY="$family"
+        _agents_resolve_in_family "$task" "$family" || return 1
+    fi
     _agents_print_resolved "$task"
 }
 

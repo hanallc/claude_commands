@@ -543,7 +543,7 @@ def keep_member_move_claim_fresh(member: staff.StaffId, claim: MemberMoveClaim) 
 
     def touch_claim() -> bool:
         try:
-            with claim_lock():
+            with _claim_lock_until_available():
                 current = _read_member_move_claims(path).admitted
                 if (end.is_set() or not isinstance(current, MemberMoveClaim)
                         or (current.request, current.generation) != (claim.request, claim.generation)):
@@ -1216,7 +1216,11 @@ def claim_profile_submission(request_id: str, inputs: str, preview_id: str, prev
             yield saved
     finally:
         if saved.owner is not None:
-            with claim_lock():
+            with ExitStack() as cleanup:
+                try:
+                    cleanup.enter_context(claim_lock())
+                except TimeoutError:
+                    cleanup.enter_context(_claim_lock_until_available())
                 current = read_profile_submission(request_id, inputs, saved.preview_id)
                 if current is not None and current.owner == saved.owner:
                     _write_profile_submission(replace(current, owner=None))
@@ -3044,19 +3048,33 @@ def latest_request_path(native_session: str) -> Path:
 
 
 @contextmanager
-def claim_lock() -> Generator[None]:
-    """Make each read, check and write of the latest-request files one atomic step."""
+def _claim_lock_descriptor() -> Generator[int]:
     path = latest_request_path("").parent.with_name("latest-requests.lock")
-    limit = waits.read(waits.WaitKind.LOCK)
-    timing = build_folder_lock.ProbeTiming(limit.seconds, file_lock.LOCK_RETRY_SECONDS)
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def _claim_lock_until_available() -> Generator[None]:
+    """Complete lease renewal or release a saved owner after lock contention."""
+    with _claim_lock_descriptor() as descriptor:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+
+
+@contextmanager
+def claim_lock() -> Generator[None]:
+    """Make each read, check and write of the latest-request files one atomic step."""
+    limit = waits.read(waits.WaitKind.LOCK)
+    timing = build_folder_lock.ProbeTiming(limit.seconds, file_lock.LOCK_RETRY_SECONDS)
+    with _claim_lock_descriptor() as descriptor:
         if not build_folder_lock.take_lock(descriptor, fcntl.LOCK_EX, timing):
             raise TimeoutError(limit.limit_message("the move claim lock"))
         yield
-    finally:
-        os.close(descriptor)
 
 
 class GroupLockHolder(Enum):
