@@ -17,6 +17,7 @@ import re
 import sqlite3
 from collections import Counter
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future
 from contextlib import closing, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
@@ -50,9 +51,10 @@ from scripts.buildlog import aws_costs, charts, cost_actions, costs, index, mach
 from scripts.buildlog.mac_idle_test_support import UNRECORDED_WORDS, write_idle_alert, write_idle_config, write_live_mac_state
 from scripts.build_queue import admission_client, admission_protocol as wire, cloud_progress, memory_feed, person_actions, step_estimator, progress_profile, queue_lines, queue_view, queue_snapshot, target_availability
 from scripts.build_queue.admission_wire import ReservedCloudSlot
-from scripts.build_queue import kill_action, memory_trace, rustc_cpu
+from scripts.build_queue import kill_action, memory_trace, rustc_cpu, scheduled_runs
 from scripts.build_queue.memory_files import PAGE_NAME, PAGE_SOURCE
 from scripts.build_queue.test_program_memory_feed import TRACE_POLICY
+from scripts.build_queue.test_scheduled_runs import READ_AT, SYNC, TimerFixture
 from scripts.build_queue.test_queue_view import cloud_reading
 from scripts.build_queue.queue_wait import NoNamedStep, recorded_step
 from scripts.build_queue.test_target_availability import MAC, NATEDEV, snapshot
@@ -100,6 +102,7 @@ class _MergeFeedRows(TypedDict):
 REQUEST_TOKEN_DUMP = memory_feed.request_token_dump
 STEVIE_OUTPUT = memory_feed.stevie_output
 STEVE_JOURNAL = memory_feed.steve_journal
+SCHEDULE_REFRESH = scheduled_runs.ScheduledRuns.refresh
 FIXTURE_GUEST_REPORT_SECONDS = 2
 FIXTURE_GUEST_START_LIMIT = mac_linux.TRANSFER_ALLOWANCE_SECONDS + FIXTURE_GUEST_REPORT_SECONDS
 FIXTURE_GUEST_CPU_NOT_REPORTED = CpuNotReported()
@@ -1302,6 +1305,17 @@ class MemoryFeedTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(queue_view, "mac_reading_path", return_value=self.root / "mac-builds.json"))
         _ = self.enterContext(mock.patch.object(queue_view, "refresh_mac_builds"))
         _ = self.enterContext(mock.patch.object(target_availability, "read_snapshots", return_value=()))
+        _ = self.enterContext(mock.patch.object(scheduled_runs.ScheduledRuns, "refresh",
+                                               return_value={"read_at": READ_AT.timestamp(), "zone": "UTC", "jobs": []}))
+        _ = self.enterContext(mock.patch.object(scheduled_runs, "start_refresh",
+                                               side_effect=self.finished_schedule_refresh))
+
+    @staticmethod
+    def finished_schedule_refresh(reader: scheduled_runs.ScheduledRuns,
+                                  now: datetime) -> Future[scheduled_runs.Timeline]:
+        future: Future[scheduled_runs.Timeline] = Future()
+        future.set_result(reader.refresh(now))
+        return future
 
     def test_unplaced_mac_runs_appear_on_the_page_and_send_one_message(self) -> None:
         from scripts.buildlog import mac_idle
@@ -4925,6 +4939,12 @@ const refresh = createPageRefresh(tick);
     def check_report_refresh(self, request_refresh: bool, expected: list[int]) -> None:
         fixed_costs = aws_costs.empty_costs(AWS_COST_TIME)
         report_calls_per_cycle: list[int] = []
+        scheduled_calls_per_cycle: list[int] = []
+        timeline: scheduled_runs.Timeline = {"read_at": READ_AT.timestamp(), "zone": "UTC", "jobs": [{
+            "timer": f"{SYNC}.timer", "name": "Claude sync", "description": "Sync Claude.",
+            "schedule": "Every 15 minutes on natedev", "next_run": 0,
+            "day": {"count": 0, "failed": 0, "marks": ""}, "week": {"count": 0, "failed": 0, "marks": ""},
+        }]}
 
         def request() -> None:
             if request_refresh:
@@ -4941,6 +4961,7 @@ const refresh = createPageRefresh(tick);
         with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(captured_reading())) as queue,
               mock.patch.object(charts, "page_data", return_value=report_fixture()) as provider,
               mock.patch.object(aws_costs, "read_saved_costs", return_value=fixed_costs),
+              mock.patch.object(scheduled_runs.ScheduledRuns, "refresh", return_value=timeline) as scheduled,
               # Each cycle reads the clock for the loop, token dump, Mac source, and limits source.
               mock.patch.object(time, "monotonic", side_effect=(
                   0.0, 0.0, 0.0, 0.0,
@@ -4951,6 +4972,7 @@ const refresh = createPageRefresh(tick);
               mock.patch.object(memory_feed, "write_text_atomic", wraps=atomic_file.write_text_atomic) as write):
             def view(_folder: Path) -> queue_snapshot.PublishedView:
                 report_calls_per_cycle.append(provider.call_count)
+                scheduled_calls_per_cycle.append(scheduled.call_count)
                 return fixture_published_view(captured_reading())
 
             queue.side_effect = view
@@ -4959,6 +4981,7 @@ const refresh = createPageRefresh(tick);
         self.assertEqual(queue.call_count, 3)
         self.assertEqual(clock.call_count, 12)
         self.assertEqual(report_calls_per_cycle, expected)
+        self.assertEqual(scheduled_calls_per_cycle, expected)
         self.assertEqual(provider.call_args_list, [mock.call(7, n=3), mock.call(7, n=3)])
         # The second report read has the same text, so only the first one writes report.json.
         written = [cast(Path, call.args[0]).name for call in write.call_args_list]
@@ -4967,9 +4990,98 @@ const refresh = createPageRefresh(tick);
         report_text = (self.output / memory_feed.REPORT_NAME).read_text()
         page = cast(dict[str, object], json.loads((self.output / "memory.json").read_text()))
         self.assertNotIn("report", page)
-        expected_report = memory_feed.report_file(memory_feed.report_reading(7), fixed_costs)
+        self.assertNotIn("scheduled_runs", page)
+        report_data = cast(dict[str, object], json.loads(report_text))
+        self.assertEqual(report_data["scheduled_runs"], timeline)
+        expected_report = memory_feed.report_file(memory_feed.report_reading(7), fixed_costs, timeline)
         self.assertEqual(page["report_version"], expected_report.version)
         self.assertEqual(report_text, expected_report.text)
+
+    def test_the_live_feed_publishes_while_the_scheduled_history_read_is_pending(self) -> None:
+        timeline: scheduled_runs.Timeline = {"read_at": READ_AT.timestamp(), "zone": "UTC", "jobs": []}
+        pending: Future[scheduled_runs.Timeline] = Future()
+        report_path = self.output / memory_feed.REPORT_NAME
+
+        def advance(_seconds: float) -> None:
+            if pending.done():
+                raise FeedStopped
+            page = cast(dict[str, object], json.loads((self.output / "memory.json").read_text()))
+            report = cast(dict[str, object], json.loads(report_path.read_text()))
+            self.assertIs(page["ok"], True)
+            self.assertNotIn("scheduled_runs", report)
+            pending.set_result(timeline)
+
+        with (mock.patch.object(queue_snapshot, "read_view_snapshot",
+                                return_value=fixture_published_view(captured_reading())),
+              mock.patch.object(scheduled_runs, "start_refresh", return_value=pending) as refresh,
+              mock.patch.object(time, "sleep", side_effect=advance),
+              self.assertRaises(FeedStopped)):
+            _ = memory_feed.main([])
+
+        refresh.assert_called_once()
+        report = cast(dict[str, object], json.loads(report_path.read_text()))
+        self.assertEqual(report["scheduled_runs"], timeline)
+
+    def test_a_failed_scheduled_refresh_publishes_the_card_error_and_keeps_the_feed_live(self) -> None:
+        pending: Future[scheduled_runs.Timeline] = Future()
+
+        def advance(_seconds: float) -> None:
+            if pending.done():
+                raise FeedStopped
+            pending.set_exception(TypeError("malformed scheduled history"))
+
+        with (mock.patch.object(queue_snapshot, "read_view_snapshot",
+                                return_value=fixture_published_view(captured_reading())) as queue,
+              mock.patch.object(scheduled_runs, "start_refresh", return_value=pending),
+              mock.patch.object(time, "sleep", side_effect=advance),
+              self.assertRaises(FeedStopped)):
+            _ = memory_feed.main([])
+
+        self.assertEqual(queue.call_count, 2)
+        page = cast(dict[str, object], json.loads((self.output / "memory.json").read_text()))
+        self.assertIs(page["ok"], True)
+        report = cast(dict[str, object], json.loads((self.output / memory_feed.REPORT_NAME).read_text()))
+        self.assertEqual(report["scheduled_runs"], {"error": "Scheduled runs are unavailable."})
+
+    def test_scheduled_runs_excludes_the_director_group_scan_and_recovery_timers(self) -> None:
+        _ = write_config_fixture(self.root / "machines.conf")
+        scan = "director-group-scan-linux"
+        recovery = (
+            "director-group-recovery-linux-bf892bd02fbddc3b19ec1c94",
+            "director-group-recovery-linux-32ab9393aefa17b666bb98bc",
+            "director-group-recovery-linux-a32c5015001b5525cd8f1790",
+            "director-group-recovery-linux-0b383fef32c01eb9e0de9c6f",
+            "director-group-recovery-linux-e2f66caaee5c7f68cbaf7e28",
+            "director-group-recovery-linux-582ff163bb6e67d144a7373b",
+        )
+        fixture = TimerFixture((SYNC, scan, *recovery))
+        with mock.patch.object(subprocess, "run", side_effect=fixture.run):
+            timers = scheduled_runs.read_timers()
+
+        self.assertEqual(timers.missing, [])
+        timer, = timers.known
+        self.assertEqual((timer.name, timer.service), (f"{SYNC}.timer", f"{SYNC}.service"))
+        self.assertFalse(any(scan in argument for command in fixture.commands for argument in command))
+
+    def test_a_scheduled_systemctl_timeout_publishes_the_card_error(self) -> None:
+        settings = memory_feed.read_configuration()
+        command = ("systemctl", "--user", "list-timers", "--all", "--output=json", "--no-pager")
+
+        def hung_timer_list(args: tuple[str, ...], *, timeout: int, **_options: object) -> None:
+            self.assertEqual(args, command)
+            self.assertEqual(timeout, settings.report_refresh_seconds)
+            raise subprocess.TimeoutExpired(args, timeout)
+
+        run = mock.Mock(side_effect=hung_timer_list)
+        with (mock.patch.object(queue_snapshot, "read_view_snapshot",
+                                return_value=fixture_published_view(captured_reading())),
+              mock.patch.object(scheduled_runs.ScheduledRuns, "refresh", new=SCHEDULE_REFRESH),
+              mock.patch.object(scheduled_runs, "subprocess", mock.Mock(wraps=subprocess, run=run))):
+            self.assertEqual(memory_feed.main(["--once"]), 0)
+
+        run.assert_called_once()
+        report = cast(dict[str, object], json.loads((self.output / memory_feed.REPORT_NAME).read_text()))
+        self.assertEqual(report["scheduled_runs"], {"error": "Scheduled runs are unavailable."})
 
     def test_mac_readings_follow_the_configured_refresh_window(self) -> None:
         for interval, expected in ((30, [710001, 710001, 710002]), (60, [710001, 710001, 710001])):
@@ -5907,6 +6019,8 @@ const refresh = createPageRefresh(tick);
                         getattr(memory_feed, sys.argv[2]).InstalledSchemaRevision)
                     with (mock.patch.object(memory_feed.program_memory_feed, 'configured_feed', return_value=None),
                           mock.patch.object(memory_feed.queue_view, 'refresh_mac_builds'),
+                          mock.patch.object(memory_feed.scheduled_runs.ScheduledRuns, 'refresh',
+                            return_value={'read_at': 200001, 'zone': 'UTC', 'jobs': []}),
                           mock.patch.object(memory_feed, 'STEVE_DUMP_COMMAND', (str(memory_feed.PROC / 'missing-steve'),)),
                           mock.patch.object(memory_feed, 'steve_journal', return_value=''),
                           mock.patch.object(memory_feed, 'report_reading',

@@ -6917,10 +6917,11 @@ class AccountSessionDocument(TypedDict):
 
 @dataclass(frozen=True)
 class NamedSession:
-    """One local session of a role by its staff name; the Accounts page names paused and exited ones."""
+    """The local session's name, activity, and code mode."""
 
     name: str
     state: session_state.SessionState
+    in_code_mode: bool = False
 
 
 MODEL_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
@@ -9344,6 +9345,7 @@ class LocalRoleSessions:
     native_account_problems: tuple[str, ...] = ()
     staff_unreadable: bool = False
     document_workers: dict[str, DocumentJobSession] = field(default_factory=dict)
+    live_code_mode_sessions: frozenset[tuple[Path, str]] = frozenset()
 
 
 def _observed_document_jobs(membership: staff.StaffSnapshot, identities: set[str]) -> dict[str, DocumentJobSession]:
@@ -9736,8 +9738,9 @@ def _read_local_role_sessions(groups: GroupAccounts, *, include_workers: bool = 
 
 def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, include_models: bool,
                             model_reader: SessionModelReader, include_session_starts: bool = False) -> LocalRoleSessions:
+    from scripts.agents import code_mode
     from scripts.message import sessions
-    from scripts.herdr import pane_launch
+    from scripts.herdr import herdr, pane_launch
     from scripts.production import development_roles, session_staff, staff
 
     checked_at = datetime.now(timezone.utc)
@@ -9745,6 +9748,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
     counts: dict[tuple[Path, str], dict[str, session_state.SessionState]] = {}
     models: dict[tuple[Path, str], ObservedSessionModel] = {}
     names: dict[tuple[Path, str], str] = {}
+    live_code_mode_sessions: set[tuple[Path, str]] = set()
     running_since: dict[Path, datetime] = {}
     launches: dict[str, pane_launch.PaneLaunch] = {}
     session_lines: list[str] = []
@@ -9943,6 +9947,14 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
             counts.setdefault((directory, role), {})[identity] = state
             named_staff = owner or member_row
             record_name(directory, identity, (named_staff.name if named_staff else "") or session["name"])
+            if include_models:
+                try:
+                    environment = herdr.process_environment(session["pid"])
+                except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError):
+                    environment = (launch["environment"] if launch is not None
+                                   and pane_launch.reference_id(launch) == identity else {})
+                if isinstance(code_mode.resume_mode(named_staff, identity, environment, directory), staff.CodeMode):
+                    live_code_mode_sessions.add((directory, identity))
             if role == "workers":
                 claude_workers[identity] = directory
             else:
@@ -10117,7 +10129,8 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                              tuple(session_lines), (), bool(registry.unreadable), frozenset(live), models, names,
                              frozenset(running_claude_folders), live_claude_accounts, running_since,
                              native_account_problems=tuple(native_account_problems), staff_unreadable=staff_unreadable,
-                             document_workers=document_workers)
+                             document_workers=document_workers,
+                             live_code_mode_sessions=frozenset(live_code_mode_sessions))
 
 
 def _count_role_sessions(rows: tuple[StatusRow, ...], observed: LocalRoleSessions) -> tuple[tuple[StatusRow, ...], tuple[str, ...]]:
@@ -10143,7 +10156,7 @@ def _count_role_sessions(rows: tuple[StatusRow, ...], observed: LocalRoleSession
                     role_models[model] += 1
                 if name := observed.model_session_names.get(key):
                     model_names.setdefault(role, {}).setdefault(model, ModelSessionNames()).names.append(name)
-                    role_named.append(NamedSession(name, state))
+                    role_named.append(NamedSession(name, state, in_code_mode=key in observed.live_code_mode_sessions))
             models[role] = role_models
             if role_named:
                 named[role] = tuple(role_named)

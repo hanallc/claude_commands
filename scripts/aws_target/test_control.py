@@ -305,9 +305,10 @@ region_transfer_usd={"us-west-1":0.00015}
                 self.assertEqual(len(ledger.rows(document, 'regions')), len(self.regions))
                 self.assertTrue(all(row.read_at == self.clock.now for row in ledger.read_spot_prices(self.state)))
                 self.assertEqual(aws_target.snapshot_failures(document), ())
+                reason = 'timeout' if isinstance(failure, subprocess.TimeoutExpired) else 'QuotaHistoryUnavailable'
                 self.assertEqual(ledger.rows(document, 'quota_requests'), tuple(
-                    {'region': region, 'standard': {'state': 'read_failed', 'reason': 'QuotaHistoryUnavailable'},
-                     'gpu': {'state': 'read_failed', 'reason': 'QuotaHistoryUnavailable'}} for region in self.regions))
+                    {'region': region, 'standard': {'state': 'read_failed', 'reason': reason},
+                     'gpu': {'state': 'read_failed', 'reason': reason}} for region in self.regions))
 
     def test_snapshot_history_shares_one_deadline_across_quota_calls(self) -> None:
         credential = mock.Mock(spec=plan_identity.PlanCredentials, environment=mock.Mock(return_value={}))
