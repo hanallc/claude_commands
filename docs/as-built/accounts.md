@@ -1142,6 +1142,10 @@ The entry ID, hold mode, source account, selection ID, and percent must match.
 A hold without a saved target or measure matches only an all-models entry.
 The `measure` field in each Claude entry is `all-models` or `fable`.
 An older entry with no measure uses `all-models`.
+For a new percent move, the Accounts editor uses the configured `next_move_percent`.
+It selects Fable if the group launches Fable. Other groups start with all models.
+The percent choice for a saved reset move uses the same defaults.
+A saved percent move keeps its threshold and measure.
 Use `accounts.py next add <group> <percent> <account> --measure fable` for a Fable threshold.
 The text list shows the measure only for a Fable entry.
 A reset entry stores `at_reset`, an ISO 8601 time with a zone, and moves when the target's weekly quota resets.
@@ -1281,11 +1285,15 @@ These warnings do not appear in Accounts Problems.
 `~/.local/state/accounts/launch_warnings.json` records the first example, first and last capture times, and read count for each warning kind.
 An example includes the fixed warning text and a validated pane or process identifier when one is available.
 Each read counts each kind at most once.
-The first read of a new PST calendar day starts a new count and keeps pending reports.
+The first read of a new UTC day starts a new count.
+Existing reports keep their saved dates and delivery keys.
 The stream saves each warning under an fcntl lock as it captures it.
-A detached sender reports the first example of each kind to brain once per PST calendar day.
+A detached sender reports the first example of each kind to brain once per UTC day.
+Each report includes the kind's read count at send time.
+The report shows the first capture time in the user's configured zone with its zone label.
 Delivery or durable acceptance clears a pending report.
 The sender writes failures to `launch_warnings.log` next to the record.
+If a saved time cannot be formatted, the sender keeps that report pending and sends the other reports.
 A read moves a corrupt record to a file with a timestamp and a `.corrupt` suffix.
 
 Account notes use numbered filenames.

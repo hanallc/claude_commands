@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import chdir, closing, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, chdir, closing, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -1765,7 +1765,8 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
 
         started_move = ClaudeUp(unrelated.current_session, "private-move-pane", "claude2")
 
-        def start_private_move(move: pane_moves.WorkerMove, hold: worker_panes.WorkerLockHold, *, test_move: bool) -> ClaudeUp:
+        def start_private_move(move: pane_moves.WorkerMove, hold: worker_panes.WorkerLockHold,
+                               _claim_renewals: ExitStack, *, test_move: bool) -> ClaudeUp:
             self.assertTrue(test_move)
             self.assertEqual(move.row.id, unrelated.id)
             self.assertTrue(hold.owns(unrelated))
