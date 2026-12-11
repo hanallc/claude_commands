@@ -145,8 +145,11 @@ def gate_or_lock_keep(path: Path) -> WorktreeKeepReason | None:
 
 @contextmanager
 def hold_checkout_lock(path: Path) -> Generator[None]:
-    """Hold the lock beside the checkout through its removal; raise BlockingIOError when a process holds it."""
-    with build_folder_lock.hold_named_lock(path, path.parent, mode=fcntl.LOCK_EX, create=False,
+    """Hold the lock beside the checkout through its removal; raise BlockingIOError when a process holds it.
+
+    A checkout with no lock file gets one, so a process that opens the lock later waits for the removal.
+    """
+    with build_folder_lock.hold_named_lock(path, path.parent, mode=fcntl.LOCK_EX, create=True,
                                            busy=BlockingIOError(WorktreeKeepReason.LOCK_HELD.value),
                                            changed=BlockingIOError(WorktreeKeepReason.LOCK_HELD.value)):
         yield
