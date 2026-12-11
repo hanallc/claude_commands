@@ -2230,7 +2230,7 @@ frame.addEventListener('load',async()=>{
   if(scenario==='producer'){
    // Delay the animation past the time when the old timer removed the highlight.
    const style=doc.createElement('style');
-   style.textContent='.list-row[data-record-highlight]{animation-delay:1500ms}';
+   style.textContent='.list-table .list-row[data-record-highlight]{animation-delay:1500ms!important}';
    doc.head.append(style);
   }
   win.postMessage({clickListLink:number,pendingWords,tallBanner:scenario==='banner'},location.origin);await updated;await frames(win);

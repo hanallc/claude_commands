@@ -1570,24 +1570,23 @@ function scrollRecordRow(row){
 }
 function highlightRecordRow(row){
  row.dataset.recordHighlight='';
- const animation=row.getAnimations().find(animation=>animation.animationName==='record-highlight');
+ const isAnimating=()=>row.getAnimations().some(animation=>
+  animation.animationName==='record-highlight' && animation.playState!=='finished');
  const clear=()=>{
-  if(clearHighlight!==clear) return;
   clearHighlight=undefined;
   clearTimeout(timer);
   row.removeEventListener('animationend',onEnd);
+  row.removeEventListener('animationcancel',onEnd);
   row.removeAttribute('data-record-highlight');
  };
  const onEnd=event=>{
-  if(event.target===row && event.animationName==='record-highlight' && animation.playState==='finished') clear();
+  // A row that moves can cancel its animation and start another one.
+  if(event.target===row && event.animationName==='record-highlight' && !isAnimating()) clear();
  };
- const timer=animation ? undefined : setTimeout(clear,1200);
+ const timer=isAnimating() ? undefined : setTimeout(clear,1200);
  clearHighlight=clear;
- if(animation){
-  row.addEventListener('animationend',onEnd);
-  // Clear the highlight if the browser cancels the animation.
-  animation.finished.catch(clear);
- }
+ row.addEventListener('animationend',onEnd);
+ row.addEventListener('animationcancel',onEnd);
 }
 function jump(key,{pushPlace=true,focusTarget=true,keepMatchingFilters=false,preserveFilters=false,unresolved=false,
  keepItemOnMissing=options.keepItemOnMissingLink,revealInView=false}={}){
