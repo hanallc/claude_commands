@@ -884,14 +884,17 @@ Each Merge tests entry must be gate.py; if one is not, the run stops before any 
 5. The daily count of every check leaves out the charges of marked runs (source `gate:<attempt>`). The guard does the same for open runs.
 
 On a billed day, only matching Spot rows can supply the outside amount.
-The ledger matches the region and machine type, and caps that amount at the cost of the observed runtime.
-It sets aside billed hours for counted gates first. The monthly count uses the full bill.
+The ledger matches the region and machine type. It caps the outside share at the billed cost of the observed runtime.
+It sets aside hours for counted gates, builder compute, compute requests, and Hana compute before it allocates the outside share.
+When the bill lacks enough matching hours, the daily count can exclude only the outside share that the remaining hours support.
+The guard and the booking check use this cap. The monthly count uses the full bill.
 
 The Builds page reads the words from the run owner's command line.
 A marked cloud row adds "outside the daily limit" to its status, and its tooltip gives the words.
 Each AWS page spend card shows two amounts side by side, at the same size, also at zero.
 The first is the cost inside the daily limit, and the second, in the warning color, is the machine time outside it.
 On a day with marked runs, its note gives the count of runs inside and outside, and its tooltip gives the words.
+A billed day can show runs outside the daily limit and USD 0.00 outside when the bill supports no outside share.
 
 European deployment needs account and policy changes before the regional stacks can start.
 Enable `eu-south-1` and `eu-south-2` on the AWS Account page and wait until each status is `ENABLED`.
