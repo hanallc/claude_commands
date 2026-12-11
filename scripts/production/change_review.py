@@ -6085,7 +6085,7 @@ class ScanLimit:
     """
 
     stop_at: float
-    # The merges that this merge run published. The scan reads them after the time limit too (astra P1-2).
+    # The merges that this merge run published. The scan reads them first, and after the time limit too (astra P1-2).
     required: frozenset[str] = frozenset()
     read: int = 0
     recorded: int = 0
@@ -6320,6 +6320,9 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
                         merge_branch if isinstance(selection, ReadinessScan) else None)
     checkpoints = _recorded_checkpoints(record)
     recorded = {sha: (checkpoint.producer, checkpoint.unit) for sha, checkpoint in checkpoints.items()}
+    if limit is not None:
+        # The merges of this run come first, so the time limit can cut only older work (List 2607, astra P1-2).
+        merges = sorted(merges, key=lambda entry: entry.split("\t", 1)[0] not in limit.required)
     for entry in merges:
         merge, subject = entry.split("\t", 1)
         if limit is not None:

@@ -1309,7 +1309,8 @@ The delivery writer records these items and does not resolve again.
 A commit of another item that comes in through a row gets its change from the merge run scan, in the same run.
 A `checkpoint(...)` commit replaces only the review lines of ancestors on its own items.
 A carried ancestor that names another item keeps its line, and the line goes on the entry of that item.
-The scan starts no new merge after half the publication deadline, except a merge of its own run.
+The scan reads the merges of its own run first, then the older merges.
+The scan starts no new older merge after half the publication deadline.
 It reports the number of older merges that it left for the next merge run.
 Before the push, the group stops when a saved item has no delivery record.
 A row that main got through another delivery completes only after each of its saved items has a delivery record and an entry.

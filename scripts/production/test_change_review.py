@@ -2823,6 +2823,20 @@ class ReadyListTests(ProducerFixture):
         self.assertEqual([row["Change"] for row in change_review.pending(self.listing)], ["Newest"])
         self.assertEqual((limit.read, limit.left), (1, 2))
 
+    def test_a_scan_reads_the_merges_of_its_run_before_older_merges(self) -> None:
+        """List 2607 (morty): the limit can cut only older work, so the first read goes to the merge of this run."""
+        shot = self.root / "shot.png"
+        _ = shot.write_bytes(b"fixture image")
+        identity = image_store.register_change(shot)
+        merges = [self.merge_change(f"Change-Review: {name} | Read | {name} result | image {identity}",
+                                    branch=f"{name.lower()}-branch") for name in ("Oldest", "Middle", "Newest")]
+        self.promote()
+        limit = change_review.ScanLimit(0.0, frozenset({merges[-1]}))
+        with mock.patch.object(change_review.ScanLimit, "over", side_effect=[False, True, True]):
+            _ = change_review.list_ready_rows(self.repo, self.doc, "integration", limit=limit)
+        self.assertEqual([row["Change"] for row in change_review.pending(self.listing)], ["Newest"])
+        self.assertEqual((limit.read, limit.left), (1, 2))
+
     def test_list_ready_and_live_copy_images_page_ids_without_removing_the_sources(self) -> None:
         images = self.root / "links" / image_store.IMAGES_FOLDER
         single = self.root / "single.png"

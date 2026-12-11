@@ -497,7 +497,7 @@ Order: dwight, Dec 11 10:42 HKT, after morty's answer with nate's List 2607 word
 
 **Repair round 1** (dwight, Dec 11 12:09 HKT; astra review of 462191a3ee, /tmp/claude/astra/20261211T040241Z-649346/review.md). Each fix has a test that fails first.
 - P1-1: a `checkpoint(...)` commit replaces only the review lines of ancestors on its own items. A carried line goes on its own item's entry.
-- P1-2: the scan reads the merges of its own run after its time limit.
+- P1-2: the scan reads the merges of its own run first, and also after its time limit.
 - P1-3: the queue `--item` takes part in the add-time resolution and its conflict check.
 - P1-4: an item-named phase refuses a delivered commit whose own trailer names another item.
 - P1-5: a row with no Change-Review line, or a closing row outside its scope, returns alone. The group continues.
