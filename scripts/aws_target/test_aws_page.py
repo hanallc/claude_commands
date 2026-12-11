@@ -18,6 +18,7 @@ from typing import cast, override
 import unittest
 from unittest import mock
 
+from scripts.alerts import aws_reads
 from scripts.aws_target import (
     aws_page, aws_target, cloud_gate, console_help, ledger, ledger_test_support, machines, quota_requests, run_cost, spot_table,
     teardown,
@@ -25,9 +26,34 @@ from scripts.aws_target import (
 from scripts.aws_target import spend as aws_spend
 from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable
+from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, StepJob
 from scripts.lib import conf, conf_reads
-from scripts.review_links import page_frame, record_table
+from scripts.lib.file_lock import LockResult, exclusive
 from scripts.review_links.browser_test_support import Chrome, chrome_page_dom
+
+
+def check_aws_page_in_browser(page: Path, query: str, checks: str, window_size: tuple[int, int]) -> None:
+    probe = """<script>
+(async () => {
+  const result = document.createElement("p");
+  result.id = "table-checks";
+  document.body.appendChild(result);
+  function check(condition, description) { if (!condition) throw new Error(description); }
+  try {
+""" + checks + """
+    result.textContent = "passed";
+  } catch (error) {
+    result.textContent = String(error);
+  }
+})();
+</script>"""
+    _ = page.write_text(page.read_text().replace('</body>', probe + '</body>', 1))
+    result = chrome_page_dom('google-chrome', page.as_uri() + query, window_size,
+                             arguments=('--no-first-run', '--host-resolver-rules=MAP * ~NOTFOUND'))
+    result.check_returncode()
+    marker = re.search(r'<p id="table-checks">(.*?)</p>', result.stdout)
+    assert marker is not None, 'The browser must finish the table checks.'
+    assert unescape(marker[1]) == 'passed', unescape(marker[1])
 
 
 class AwsPageQuotaHelpTests(ledger_test_support.CostFixture):
@@ -75,8 +101,26 @@ class AwsPageQuotaHelpTests(ledger_test_support.CostFixture):
                 request = quota_requests.quota_request(status, Decimal(32), None, None)
                 self.assertEqual(aws_page.quota_request_columns(request, applied, 0), expected)
         reading = quota_requests.QuotaRequestReadFailed('fixture private diagnostic')
-        self.assertEqual(aws_page.quota_request_columns(reading, applied, 0),
-                         {'wanted': '—', 'request': 'not measured', 'age': '—', 'detail': 'request read failed'})
+        self.assertEqual(aws_page.quota_request_columns(reading, applied, 0), {
+            'wanted': '—', 'request': 'not measured', 'age': '—', 'detail': 'Quota request history read failed: other.',
+            'note': 'Quota request history read failed: other.',
+        })
+
+    def test_saved_quota_history_failures_show_the_cause(self) -> None:
+        applied = aws_page.AppliedQuotaUnavailable.NOT_MEASURED
+        for reading, cause in (
+            (quota_requests.QuotaRequestReadFailed('AccessDeniedException'),
+             'missing permission (servicequotas:ListRequestedServiceQuotaChangeHistoryByQuota)'),
+            (quota_requests.QuotaRequestReadFailed('missing permission (servicequotas:GetServiceQuota)'),
+             'missing permission (servicequotas:GetServiceQuota)'),
+            (quota_requests.QuotaRequestReadFailed('no credentials'), 'no credentials'),
+            (quota_requests.QuotaRequestReadFailed('timeout'), 'timeout'),
+            (quota_requests.QuotaRequestsNotMeasured('The AWS plan key is missing.'), 'no credentials'),
+            (quota_requests.QuotaRequestsNotMeasured('The quota request history deadline expired.'), 'timeout'),
+        ):
+            with self.subTest(reading=reading):
+                columns = aws_page.quota_request_columns(reading, applied, 0)
+                self.assertEqual(columns.get('detail'), f'Quota request history read failed: {cause}.')
 
     def test_future_quota_request_dates_have_unknown_age(self) -> None:
         now = ledger_test_support.instant('2026-01-15T12:00:00Z')
@@ -108,7 +152,13 @@ gpu_spot_quota_request_vcpus=32
 
 
 class AwsImageStorageTests(PageCostFixture):
-    def fixture_images(self, *, failing_regions: set[str] | None = None) -> tuple[int, AwsCli, list[tuple[str, ...]]]:
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        _ = self.enterContext(mock.patch.object(aws_reads, 'send_notice', return_value=True))
+
+    def fixture_images(self, *, failing_regions: set[str] | None = None,
+                       denied_snapshots: set[str] | None = None) -> tuple[int, AwsCli, list[tuple[str, ...]]]:
         now = ledger_test_support.instant('2026-02-02T12:00:00Z')
         if failing_regions is None:
             failing_regions = {'eu-west-1'}
@@ -150,6 +200,10 @@ class AwsImageStorageTests(PageCostFixture):
                     for _, image, name, created, _ in regional]}
             else:
                 self.assertEqual(operation, 'describe-snapshots')
+                if denied_snapshots is not None and region in denied_snapshots:
+                    return subprocess.CompletedProcess(arguments, 1, '',
+                        'An error occurred (UnauthorizedOperation) when calling the DescribeSnapshots operation: '
+                        + 'Fixture cannot perform ec2:DescribeSnapshots. Private diagnostic.')
                 snapshots = sorted(('snap-' + row[1], row[4]) for row in regional)
                 self.assertEqual(options, ('--owner-ids', 'self', '--snapshot-ids', *(name for name, _ in snapshots)))
                 reply = {'Snapshots': [{'SnapshotId': name, 'State': 'completed', 'StorageTier': 'standard',
@@ -242,7 +296,7 @@ class AwsImageStorageTests(PageCostFixture):
         failing = {'eu-west-1'}
         now, api, calls = self.fixture_images(failing_regions=failing)
         first = self.read_storage(now, api)
-        self.assertEqual(first['errors'], [{'region': 'eu-west-1', 'text': 'Image storage read failed.'}])
+        self.assertEqual(first['errors'], [{'region': 'eu-west-1', 'text': 'Image storage read failed: other.'}])
         self.assertEqual(len(calls), 6)
         calls.clear()
         failed = self.read_storage(now + 1, api)
@@ -257,6 +311,72 @@ class AwsImageStorageTests(PageCostFixture):
         calls.clear()
         _ = self.read_storage(now + 86400, api)
         self.assertEqual(sorted(call[4] for call in calls), ['us-east-2'] * 2 + ['us-west-2'] * 3)
+
+    def test_a_denied_snapshot_read_sends_one_notice_and_one_recovery(self) -> None:
+        denied = {'us-east-2'}
+        now, api, _ = self.fixture_images(failing_regions=set(), denied_snapshots=denied)
+        page_folder = self.root / 'page'
+        notices: list[tuple[str, str]] = []
+
+        def send(key: str, message: str, _settings: conf.ConfigRead) -> bool:
+            notices.append((key, message))
+            return True
+
+        with mock.patch.object(aws_reads, 'send_notice', side_effect=send):
+            page = aws_page.publish(self.state, now, page_folder, settings_path=self.settings, image_api=api).read_text()
+            self.assertIn('Image storage read failed: missing permission (ec2:DescribeSnapshots).', page)
+            self.assertNotIn('Private diagnostic', page)
+            self.assertEqual(len(notices), 1)
+            key, message = notices[0]
+            self.assertEqual(message,
+                'Image storage read in us-east-2 failed: missing permission (ec2:DescribeSnapshots).')
+            _ = aws_page.publish(self.state, now + 1, page_folder, settings_path=self.settings, image_api=api)
+        self.assertEqual(len(notices), 1)
+
+        # A new publisher uses the same saved outage.
+        restarted = AwsCli(api.profile, api.region, api.timeout_s, api.execute)
+        with mock.patch.object(aws_reads, 'send_notice', side_effect=send):
+            _ = aws_page.publish(self.state, now + 2, self.root / 'restart', settings_path=self.settings, image_api=restarted)
+            self.assertEqual(len(notices), 1)
+            denied.clear()
+            _ = aws_page.publish(self.state, now + 3, page_folder, settings_path=self.settings, image_api=restarted)
+            _ = aws_page.publish(self.state, now + 4, page_folder, settings_path=self.settings, image_api=restarted)
+        self.assertEqual(notices[1:], [(key + ':clear', 'Image storage read in us-east-2 works again.')])
+
+    def test_an_outage_in_all_eleven_regions_sends_one_notice_and_one_recovery(self) -> None:
+        regions = ('us-east-2', 'us-west-2', 'eu-north-1', 'eu-south-2', 'us-east-1', 'us-west-1',
+                   'eu-south-1', 'eu-west-1', 'eu-west-2', 'eu-west-3', 'eu-central-1')
+        failing: set[str] = set(regions)
+        now, api, _ = self.fixture_images(failing_regions=failing)
+        self.configure_gate('spot_candidate_regions=' + ' '.join(regions))
+        folder = self.root / 'page'
+        notices: list[str] = []
+
+        def send(_key: str, message: str, _settings: conf.ConfigRead) -> bool:
+            with exclusive(folder / '.aws-page.lock', wait=False) as access:
+                self.assertIs(access, LockResult.ACQUIRED)
+            notices.append(message)
+            return True
+
+        def publish(at: int, *, force: bool = False) -> None:
+            _ = aws_page.publish(self.state, at, folder, settings_path=self.settings,
+                                 image_api=api, force_image_read=force)
+
+        with mock.patch.object(aws_reads, 'send_notice', side_effect=send):
+            publish(now)
+            publish(now + 1)
+            self.assertEqual(len(notices), 1)
+            failing.clear()
+            publish(now + 2, force=True)
+            self.assertEqual(len(notices), 1)
+            publish(now + 3)
+            publish(now + 4)
+
+        failure, recovery = (notice.splitlines() for notice in notices)
+        self.assertEqual(failure[0], '11 AWS page reads failed.')
+        self.assertCountEqual(failure[1:], [f'Image storage read in {region} failed: other.' for region in regions])
+        self.assertEqual(recovery[0], '11 AWS page reads work again.')
+        self.assertCountEqual(recovery[1:], [f'Image storage read in {region} works again.' for region in regions])
 
     def test_image_costs_use_the_same_cents_for_each_period(self) -> None:
         _, api, _ = self.fixture_images(failing_regions=set())
@@ -363,6 +483,24 @@ document.body.dataset.imageTest = String(monthly && annual && errors &&
 
 class AwsGpuQuotaSummaryTests(PageCostFixture):
     now: int = ledger_test_support.instant('2026-01-15T12:00:00Z')
+
+    def test_snapshot_failure_marks_the_failed_read_and_leaves_later_reads_unmeasured(self) -> None:
+        region = 'us-east-1'
+        _ = (self.state / 'spot-prices.json').write_text(json.dumps({
+            'prices': [], 'regions': [], 'failures': [{
+                'region': region, 'at': self.now, 'read': 'Standard quota', 'error': 'AwsUnavailable',
+                'reason': 'An error occurred (AccessDeniedException) when calling the GetServiceQuota operation: private',
+            }],
+        }))
+        tables = spot_table.spot_tables(self.state, self.now, cloud_gate.settings(), settings_path=self.settings)
+        reads: dict[str, str | None] = {}
+        lines, status = aws_page.snapshot_notices(tables, {region}, reads)
+        detail = 'missing permission (servicequotas:GetServiceQuota)'
+        self.assertEqual(reads, {f'Spot price read in {region}': None, f'Standard quota read in {region}': detail})
+        self.assertEqual(status, {region: f'read failed: {detail}'})
+        line, = lines
+        self.assertIn(f'Standard quota read failed: {detail}.', line['text'])
+        self.assertNotIn('private', line['text'])
 
     def quota_summary(self, applied: dict[str, str], history: dict[str, dict[str, str]]) -> aws_page.GpuQuotaSummary:
         _ = (self.state / 'spot-prices.json').write_text(json.dumps({
@@ -610,7 +748,7 @@ class AwsPageSpendCardTests(unittest.TestCase):
         self.assertEqual([(row['label'], row['usd'], row['kind']) for row in tile.get('breakdown', [])], [
             ('Used', '$1.50', ''), ('Fixed', '$0.50', ''), ('Hana storage', '$0.20', 'sub'),
             ('Booked rest of running machines', '$0.25', ''), ('Total', '$2.25', 'total')])
-        self.assertEqual(tile['note'], 'UTC 2026-11-30, estimate of the $10.00 daily limit. 4 gate runs.')
+        self.assertEqual(tile['note'], 'UTC 2026-11-30, estimate of the $10.00 daily limit. 4 runs.')
         self.assertNotIn('title', tile)
 
     def test_outside_runs_count_machine_time_only_and_keep_nate_words(self) -> None:
@@ -622,7 +760,7 @@ class AwsPageSpendCardTests(unittest.TestCase):
         self.assertEqual((tile['usd'], tile.get('outside')),
                          ('$0.75', {'usd': '$1.75', 'label': 'outside the daily limit'}))
         self.assertEqual([row['usd'] for row in tile.get('breakdown', [])], ['$0.25', '$0.50', '$0.00', '$0.00', '$0.75'])
-        self.assertEqual(tile['note'], 'UTC 2026-11-30, estimate of the $10.00 daily limit. 2 gate runs inside the limit,'
+        self.assertEqual(tile['note'], 'UTC 2026-11-30, estimate of the $10.00 daily limit. 2 runs inside the limit,'
                                        + ' 2 outside.')
         self.assertEqual(tile.get('title'), 'Outside the daily limit: run the ten box trials; compare the box types')
 
@@ -641,7 +779,7 @@ class AwsPageSpendCardTests(unittest.TestCase):
         self.assertEqual((tile['usd'], [row['usd'] for row in tile.get('breakdown', [])]),
                          ('$37.62', ['$35.83', '$1.79', '$0.00', '$0.00', '$37.62']))
         self.assertEqual(tile['note'], 'UTC 2026-11-30, AWS bill so far (it can still change), of the $70.00 daily limit'
-                                       + ' (the highest limit that day). 967 gate runs.')
+                                       + ' (the highest limit that day). 967 runs.')
         # Today keeps the estimate of the same day.
         self.assertEqual(aws_page.day_tile('Today', '2026-11-30', spend)['usd'], '$64.65')
         self.assertEqual([aws_spend.highest_daily_limit(changes, Decimal(20), day) for day in
@@ -827,7 +965,8 @@ class AwsCombinedTableTests(PageCostFixture):
         events: list[dict[str, object]] = []
         for mode, times in (('gate', (3600, 360)), ('test-affected', (600, 1800))):
             for index, (size, seconds) in enumerate(zip(standard, times, strict=True)):
-                run = {'attempt': f'{mode}-{index}', 'instance_type': size, 'mode': mode, 'region': regions[0]}
+                run = {'attempt': f'{mode}-{index}', 'instance_type': size, 'mode': mode, 'region': regions[0],
+                       'gate_job': {'step': 'test-all' if mode == 'gate' else mode}}
                 events.extend(({**run, 'time': now - 60 - seconds, 'result': 'launched'},
                                {**run, 'time': now - 60, 'result': 'finished', 'gate_s': seconds - 60}))
         if blocked:
@@ -843,30 +982,11 @@ class AwsCombinedTableTests(PageCostFixture):
 
     def run_browser_checks(self, query: str, checks: str, *, blocked: bool = False,
                            quota_history: tuple[dict[str, object], ...] = (), no_offer: str = '',
-                           extra_regions: tuple[str, ...] = ()) -> None:
+                           extra_regions: tuple[str, ...] = (),
+                           window_size: tuple[int, int] = (760, 1000)) -> None:
         page = self.fixture_page(blocked=blocked, quota_history=quota_history, no_offer=no_offer,
                                  extra_regions=extra_regions)
-        probe = """<script>
-(async () => {
-  const result = document.createElement("p");
-  result.id = "table-checks";
-  document.body.appendChild(result);
-  function check(condition, description) { if (!condition) throw new Error(description); }
-  try {
-""" + checks + """
-    result.textContent = "passed";
-  } catch (error) {
-    result.textContent = String(error);
-  }
-})();
-</script>"""
-        _ = page.write_text(page.read_text().replace('</body>', probe + '</body>', 1))
-        result = chrome_page_dom('google-chrome', page.as_uri() + query, (760, 1000),
-                                 arguments=('--no-first-run', '--host-resolver-rules=MAP * ~NOTFOUND'))
-        result.check_returncode()
-        marker = re.search(r'<p id="table-checks">(.*?)</p>', result.stdout)
-        assert marker is not None, 'The browser must finish the table checks.'
-        self.assertEqual(unescape(marker[1]), 'passed')
+        check_aws_page_in_browser(page, query, checks, window_size)
 
     def test_a_column_header_sorts_the_price_rows_and_a_second_click_reverses_them(self) -> None:
         self.run_browser_checks('?show=spot', """
@@ -941,8 +1061,9 @@ class AwsCombinedTableTests(PageCostFixture):
         self.run_browser_checks('', """
     const sizes = () => [...document.querySelectorAll("#hours details tbody tr")].map(row => row.cells[0].textContent);
     check(sizes().includes("c7a.4xlarge") && sizes().includes("m7a.8xlarge"), "Both active sizes show");
+    document.getElementById("region-toggle").click();
     const east = document.querySelector("#regions [data-region='us-east-1']");
-    document.querySelector("#regions .all:last-child").click();
+    document.querySelector("#region-actions button:last-child").click();
     document.querySelector("#regions [data-region='us-east-2']").click();
     check(sizes().join() === "m7a.8xlarge", "The hidden region's size row is absent");
     const cells = [...document.querySelector("#hours details tbody tr").cells];
@@ -972,7 +1093,8 @@ class AwsCombinedTableTests(PageCostFixture):
     check(Number.isFinite(latest_attempt_at)
           && message().includes(`Latest attempt: ${launchTime.format(latest_attempt_at * 1000)}.`),
           "Latest attempt appears in the refused state");
-    document.querySelector("#regions .all:last-child").click();
+    document.getElementById("region-toggle").click();
+    document.querySelector("#region-actions button:last-child").click();
     check(block.dataset.kind === "refused", "Region filters leave launch state intact");
     const next = JSON.stringify({...data, launch_state: {kind: "working", last_good_at: first_at + 1,
       latest_attempt_at: first_at + 61}});
@@ -1064,13 +1186,24 @@ class AwsCombinedTableTests(PageCostFixture):
     def test_empty_price_table_names_the_region_filter_and_restores_all(self) -> None:
         self.run_browser_checks("", """
     const click = selector => document.querySelector(selector).click();
-    click("#regions button:last-child");
+    const toggle = document.querySelector("#region-toggle");
+    const popup = document.querySelector("#regions");
+    const summary = () => document.querySelector("#region-summary").textContent;
+    const count = () => document.querySelector("#region-count").textContent;
+    const open = () => !popup.hidden && toggle.getAttribute("aria-expanded") === "true";
+    check(popup.hidden && summary() === "All 3 regions", "The region button summarizes the default choice");
+    toggle.click();
+    check(open() && count() === "3 of 3 chosen", "The button opens the region popup with the count");
+    click("#region-actions button:last-child");
+    check(open() && summary() === "0 of 3 regions" && count() === "0 of 3 chosen",
+          "None updates the count and keeps the popup open");
     const table = () => document.querySelector("#price-table table");
     const empty = () => table().querySelector("[data-empty-result]");
     const message = () => empty().querySelector('[role="status"]').textContent;
     check(message() === "No item matches Regions: none.",
           "The empty table names the region filter");
     click("#show [data-measure='quota']");
+    check(popup.hidden && toggle.getAttribute("aria-expanded") === "false", "Outside clicks close the region popup");
     click("#runs-chips [data-scope='both']");
     check(message().includes("Show:") && message().includes("Runs: Both"),
           "The empty Standard table names the Show and Runs filters");
@@ -1082,13 +1215,129 @@ class AwsCombinedTableTests(PageCostFixture):
     check(!table().querySelector("[data-empty-result]") && table().tBodies[0].rows.length === 3,
           "Show all items restores the price rows");
     check(document.activeElement === document.querySelector("#geographies button"),
-          "Show all items focuses the first geography chip");
+          "Show all items focuses the first filter");
     check(localStorage.getItem("aws-prices-regions") === null, "Show all items clears the saved selection");
     const params = new URLSearchParams(location.search);
     check([...params.keys()].sort().join() === "runs,show,types", "The URL has no region selection");
     check(params.get("show") === "spot,cost,quota", "Show all items restores all Show choices");
     check(params.get("types") === "standard", "Show all items restores Standard types");
     check(params.get("runs") === "gate", "Show all items restores the Gates run scope");
+    toggle.click();
+    const region = popup.querySelector("[data-region='us-east-1']");
+    region.focus();
+    region.click();
+    check(summary() === "2 of 3 regions" && count() === "2 of 3 chosen", "A region chip updates the count");
+    region.dispatchEvent(new KeyboardEvent("keydown", {key: "Escape", bubbles: true}));
+    check(popup.hidden && document.activeElement === toggle, "Escape closes the popup and focuses the region button");
+    toggle.click();
+    click("#region-actions button:first-child");
+    check(summary() === "All 3 regions" && table().tBodies[0].rows.length === 3,
+          "All in the popup restores the regions");
+    region.focus();
+    const none = document.querySelector("#region-actions button:last-child");
+    none.focus();
+    check(open() && document.activeElement === none, "The popup stays open as focus moves inside it");
+    const outside = document.querySelector("#types button");
+    outside.focus();
+    check(popup.hidden && toggle.getAttribute("aria-expanded") === "false" && document.activeElement === outside,
+          "Focus moving outside closes the popup and stays on the next control");
+""")
+
+    def test_region_popup_scrolls_the_chips_and_keeps_the_footer_in_view(self) -> None:
+        self.run_browser_checks("", """
+    const payload = document.getElementById("aws-gate-time-data");
+    const refreshed = JSON.parse(payload.textContent);
+    refreshed.regions.push("us-west-2", "eu-central-1", "eu-north-1", "eu-south-1", "eu-south-2", "eu-west-2",
+      "eu-west-3", "ap-northeast-1", "ap-northeast-2", "ap-northeast-3", "ap-south-1",
+      "ap-southeast-1", "ap-southeast-2", "ca-central-1", "sa-east-1");
+    payload.textContent = JSON.stringify(refreshed);
+    window.fetch = async () => ({ok: true, text: async () => document.documentElement.outerHTML});
+    await loadAws();
+    measurePageActions();
+    const header = document.querySelector(".page-top .page-title");
+    const anchor = document.querySelector("nav.regions .filter-row");
+    const rect = element => element.getBoundingClientRect();
+    const viewportBottom = document.documentElement.clientHeight;
+    const targetTop = (viewportBottom - rect(anchor).height + rect(header).bottom / 2) / 2;
+    scrollBy(0, rect(anchor).top - targetTop);
+    const below = viewportBottom - rect(anchor).bottom;
+    check(rect(anchor).top > below && rect(anchor).top - rect(header).bottom < below,
+          "Only the space below the anchor is larger when the frozen header is excluded");
+    document.getElementById("region-toggle").click();
+    const popup = document.getElementById("regions");
+    const chips = document.getElementById("region-chips");
+    const footer = document.querySelector(".region-footer");
+    const last = chips.lastElementChild;
+    const bottom = element => rect(element).bottom;
+    const footerBottom = bottom(footer);
+    check(rect(popup).top >= bottom(anchor) && bottom(popup) <= viewportBottom,
+          "The popup fits below the anchor in the short viewport");
+    for (const control of popup.querySelectorAll("h3, #region-count, #region-actions button")) {
+      const box = rect(control);
+      const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+      check(box.top >= bottom(header) && box.bottom <= viewportBottom && control.contains(hit),
+            `${control.textContent} is visible below the frozen header`);
+    }
+    check(chips.scrollHeight > chips.clientHeight && bottom(last) > bottom(chips),
+          "The last chip starts below the scroll area");
+    check(chips.scrollWidth === chips.clientWidth, "The chips fit without horizontal scrolling");
+    chips.scrollTop = chips.scrollHeight;
+    check(chips.scrollTop > 0 && bottom(last) <= bottom(chips) + 1 && bottom(footer) === footerBottom,
+          "Scrolling reaches the last chip while the footer stays in place");
+""", window_size=(390, 330))
+
+    def test_region_chips_show_an_outside_focus_ring_in_both_selection_states(self) -> None:
+        self.run_browser_checks("", """
+    document.getElementById("region-toggle").click();
+    const chips = document.getElementById("region-chips");
+    const first = chips.firstElementChild;
+    const last = chips.lastElementChild;
+    last.click();
+    const checkRing = (chip, selected) => {
+      chip.focus();
+      check(chip.matches(":focus-visible") && chip.getAttribute("aria-pressed") === selected,
+            `The chip has keyboard focus with aria-pressed=${selected}`);
+      const style = getComputedStyle(chip);
+      const offset = parseFloat(style.outlineOffset);
+      const width = parseFloat(style.outlineWidth);
+      const ring = offset + width;
+      check(style.outlineStyle === "solid" && width >= 2 && offset > 0 &&
+            style.outlineColor === getComputedStyle(document.body).color,
+            "Keyboard focus uses the page text color outside the chip");
+      const box = chip.getBoundingClientRect();
+      const clip = chips.getBoundingClientRect();
+      check(box.left - ring >= clip.left && box.right + ring <= clip.right &&
+            box.top - ring >= clip.top && box.bottom + ring <= clip.bottom,
+            "The chip scroll area shows the full focus ring");
+    };
+    for (const theme of ["light", "dark", "contrast"]) {
+      document.documentElement.dataset.theme = theme;
+      checkRing(first, "true");
+      checkRing(last, "false");
+    }
+""", window_size=(1400, 1100))
+
+    def test_region_refresh_keeps_focus_in_the_open_popup(self) -> None:
+        self.run_browser_checks("", """
+    const toggle = document.getElementById("region-toggle");
+    const popup = document.getElementById("regions");
+    const region = () => popup.querySelector("[data-region='us-east-1']");
+    const payload = document.getElementById("aws-gate-time-data");
+    const refreshed = JSON.parse(payload.textContent);
+    const refresh = async regions => {
+      payload.textContent = JSON.stringify({...refreshed, regions});
+      window.fetch = async () => ({ok: true, text: async () => document.documentElement.outerHTML});
+      await loadAws();
+    };
+    toggle.click();
+    const original = region();
+    original.focus();
+    await refresh([...refreshed.regions, "us-west-2"]);
+    check(!popup.hidden && !original.isConnected && document.activeElement === region(),
+          "Refresh focuses the replacement for the same region");
+    await refresh(refreshed.regions.filter(name => name !== "us-east-1"));
+    check(!popup.hidden && toggle.getAttribute("aria-expanded") === "true" && document.activeElement === popup,
+          "Refresh focuses the open popup when the region disappears");
 """)
 
     def test_default_table_marks_and_shared_filters(self) -> None:
@@ -1118,7 +1367,7 @@ class AwsCombinedTableTests(PageCostFixture):
           "One note for the legacy table");
     check(first.cells[1].className === "n edge region-quota" && first.cells[7].className === "n", "No quota marks");
     check(spot().textContent === "0.1000" && spot().classList.contains("cheapest"), "Lowest Spot price");
-    check(first.querySelector(".spot-status").textContent === "read failed", "Visible failed read");
+    check(first.querySelector(".spot-status").textContent === "read failed: other", "Visible failed read");
     check(table().tBodies[0].rows[1].querySelector(".spot-status").textContent === "old", "Visible old read");
     check(first.cells[8].classList.contains("dearest"), "Highest Spot price");
     check(table().tBodies[0].rows[1].cells[9].classList.contains("cheapest"), "Lowest Gate cost in another cell");
@@ -1133,6 +1382,7 @@ class AwsCombinedTableTests(PageCostFixture):
     check(gate().textContent !== merge, "Runs chips change the Gate values");
     check(document.querySelector("#filter [data-scope='test-affected']").getAttribute("aria-pressed") === "true",
           "Runs chips update Cost per run");
+    document.getElementById("region-toggle").click();
     click("#regions [data-region='us-east-1']");
     check(table().tBodies[0].rows.length === 2 && spot().classList.contains("cheapest"), "Marks use the filtered regions");
     check(!placementRows().some(row => row.cells[0].textContent === "us-east-1"), "The region filter applies to placement scores");
@@ -1223,6 +1473,7 @@ class AwsCombinedTableTests(PageCostFixture):
     check(request("eu-west-1") === "8|32|open|2 hours", "Age uses the update time without a creation time");
     check([1, 2, 4].every(index => getComputedStyle(cells("us-east-2")[index]).textAlign === "right"),
           "Quota, wanted, and request age align right");
+    document.getElementById("region-toggle").click();
     const grantRegion = document.querySelector("#regions [data-region='us-east-2']");
     grantRegion.click();
     check(summary.textContent === "G and VT quota (32 vCPUs): 2 open", "A hidden row still counts");
@@ -1251,7 +1502,8 @@ class AwsCombinedTableTests(PageCostFixture):
           "All three request cells show that history is missing");
     const note = document.querySelector("#quota-request-note");
     check(!note.hidden && note.textContent === "The snapshot has no quota request history.", "One history note");
-    document.querySelector("#regions .all:last-child").click();
+    document.getElementById("region-toggle").click();
+    document.querySelector("#region-actions button:last-child").click();
     check(summary.textContent === prefix + "request history not measured yet",
           "The summary omits the grant count when no grant is visible");
 """)
@@ -1263,6 +1515,7 @@ class AwsCombinedTableTests(PageCostFixture):
     check(requests.some(cell => cell.textContent === "not measured"), "A missing history cell says not measured");
     check(requests.some(cell => cell.textContent === "—"), "An empty history has a record");
     check(note.hidden && note.textContent === "", "Mixed history has no whole-snapshot note");
+    document.getElementById("region-toggle").click();
     document.querySelector("#regions [data-region='us-east-1']").click();
     check(!note.hidden && note.textContent === "The snapshot has no quota request history.",
           "The note appears when all visible rows lack history");
@@ -1302,6 +1555,7 @@ class AwsCombinedTableTests(PageCostFixture):
     const answer = () => section.querySelector("p").textContent;
     const details = () => section.querySelector("details");
     const cells = row => [...row.cells].map(cell => cell.textContent).join("|");
+    document.getElementById("region-toggle").click();
     const toggleRegion = region => document.querySelector(`#regions [data-region='${region}']`).click();
     check(answer() === "Yes. AWS billed 4.2 hours more than our records, in 2 rows.", "Sum marked higher bills");
     const reported = answer().match(/billed ([0-9.]+) hours more than our records, in ([0-9]+) rows/);
@@ -1352,6 +1606,7 @@ class AwsCombinedTableTests(PageCostFixture):
           "Each difference rounds after subtraction");
     check(answer() === "Yes. AWS billed 0.4 hours more than our records, in 2 rows.",
           "The answer sums the displayed differences");
+    document.getElementById("region-toggle").click();
     document.querySelector("#regions [data-region='us-east-2']").click();
     check(answer() === "Yes. AWS billed 0.2 hours more than our records, in 1 row.",
           "The filtered row still matches the answer");
@@ -1378,12 +1633,55 @@ class AwsCombinedTableTests(PageCostFixture):
     check(document.querySelector("#regions [data-region='us-west-2']"), "The filter includes the unbilled region");
     const chips = id => [...document.querySelectorAll(`#${id} button`)].map(chip => chip.textContent);
     check(chips("geographies").join() === "us,eu", "Geography shows only the configured geographies");
-    check(chips("regions").join() === "all,us-east-1,us-east-2,us-west-2,eu-north-1,eu-west-1,none",
+    check(chips("region-chips").join() === "us-east-1,us-east-2,us-west-2,eu-north-1,eu-west-1",
           "The filter includes a configured region without a check and excludes an unconfigured region with a check");
 """, extra_regions=('us-west-2', 'eu-north-1'))
 
 
 class AwsPagePlacementScoresTests(ledger_test_support.CostFixture):
+    def test_first_failed_zonal_read_shows_the_cause(self) -> None:
+        region = 'us-east-2'
+        request = ledger.SpotPlacementRequest(ledger.SpotPlacementScope.ZONE,
+            ledger.SpotPlacementTypeSet.GATE_32_VCPU, 8, ('m7a.8xlarge',), (region,))
+        failed = ledger.SpotPlacementFailure(request, 100, 'missing permission (ec2:GetSpotPlacementScores)')
+        table = aws_page.placement_score_table((region,), (failed,), 100)
+        self.assertEqual(table.rows, (
+            (region, 'Region', 'Missing', 'Missing', 'Missing'),
+            (region, 'Zones', 'Missing. Spot placement score read failed: missing permission (ec2:GetSpotPlacementScores).',
+             'Missing', 'Not sampled'),
+        ))
+
+    def test_multi_region_placement_request_sends_one_outage_and_one_recovery(self) -> None:
+        regions = ('us-west-2', 'us-east-2', 'eu-north-1')
+        request = ledger.SpotPlacementRequest(ledger.SpotPlacementScope.REGION,
+            ledger.SpotPlacementTypeSet.ALL_GATE_TYPES, 8, ('m7a.8xlarge',), regions)
+        failed = ledger.SpotPlacementFailure(request, 100, 'no credentials')
+        other_request = replace(request, regions=('us-east-2',))
+        other_sample = ledger.SpotPlacementSample(other_request, 101, ())
+        recovered = ledger.SpotPlacementSample(replace(request, regions=regions[::-1]), 102, ())
+        notices: list[tuple[str, str]] = []
+
+        def send(key: str, message: str, _settings: conf.ConfigRead) -> bool:
+            notices.append((key, message))
+            return True
+
+        def publish_reads(readings: tuple[ledger.SpotPlacementReading, ...]) -> None:
+            observed_reads: dict[str, str | None] = {}
+            _ = aws_page.placement_score_table(regions, readings, 102, observed_reads=observed_reads)
+            aws_reads.record(self.state, observed_reads)
+            aws_reads.deliver(self.state, conf.read(self.settings))
+
+        with mock.patch.object(aws_reads, 'send_notice', side_effect=send):
+            publish_reads((failed,))
+            publish_reads((failed, other_sample))
+            self.assertEqual(len(notices), 1)
+            publish_reads((failed, other_sample, recovered))
+            publish_reads((failed, other_sample, recovered))
+        failure, recovery = notices
+        name = 'Spot placement score read (region, all_gate_types, 8 boxes, m7a.8xlarge) in eu-north-1, us-east-2, us-west-2'
+        self.assertEqual(failure[1], f'{name} failed: no credentials.')
+        self.assertEqual(recovery, (f'{failure[0]}:clear', f'{name} works again.'))
+
     def test_page_shows_latest_median_count_and_missing_or_stale_scores(self) -> None:
         now = ledger_test_support.instant('2026-01-15T12:00:00Z')
         region, missing_region = 'us-east-2', 'eu-north-1'
@@ -1417,7 +1715,7 @@ class AwsPagePlacementScoresTests(ledger_test_support.CostFixture):
         self.assertEqual(scores['headers'], ['Region', 'Location', '32 vCPU (8 boxes)', 'All types (8 boxes)',
                                              'All types (20 boxes)'])
         rows = {tuple(row[:2]): row[2:] for row in scores['rows']}
-        refused = 'Missing (MaxConfigLimitExceededException)'
+        refused = 'Missing (MaxConfigLimitExceededException). Spot placement score read failed: other.'
         self.assertEqual(rows[region, 'Region'], ['9 / 7.5 / 2', 'Stale: 10 / 10 / 1', refused])
         self.assertEqual(rows[missing_region, 'Region'], ['Missing', 'Missing', refused])
         self.assertEqual(rows[region, 'use2-az1'], ['Stale: 5 / 5 / 1', 'Missing', 'Not sampled'])
@@ -1429,6 +1727,80 @@ class AwsPagePlacementScoresTests(ledger_test_support.CostFixture):
 
 
 class AwsPageGateTimePriceTests(ledger_test_support.CostFixture):
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the AWS table checks")
+    def test_machine_sizes_show_each_step_and_the_full_run_threshold(self) -> None:
+        now = ledger_test_support.instant('2026-01-15T12:00:00Z')
+        east, west = 'us-east-2', 'us-west-2'
+        small, large = 'c7a.4xlarge', 'c7a.8xlarge'
+        self.configure_gate(f'machines={machine_entries((large, small))}\nmin_runs_per_instance_type=2\n')
+        regions = [{'region': region, 'subnets': [{'id': region, 'zone': region + 'a'}]} for region in (east, west)]
+        cloud_gate.save(self.state / 'gate-deployment.json', {'regions': regions})
+        ledger.write_spot_prices(self.state, [
+            ledger.RegionalSpotPrice(east, east + 'a', small, Decimal('.72'), now),
+            ledger.RegionalSpotPrice(west, west + 'a', small, Decimal('.36'), now),
+        ])
+        for index, (size, step, seconds, finished) in enumerate((
+                (small, 'test-all', 420, now - 7 * 86400 + 1), (small, 'test-nightly', 660, now - 900),
+                (small, 'test-affected', 240, now - 800), (small, 'test-modules', 60, now - 600),
+                (large, 'test-all', 900, now - 1400), (large, 'test-modules', 30, now - 210),
+                (large, '', 60, now - 200), (large, 'test-all', 60, now - 7 * 86400 - 1))):
+            row = {'attempt': str(index), 'mode': 'gate', 'region': east, 'instance_type': size}
+            job = StepJob(step) if step else GATE_JOB_NOT_RECORDED
+            cloud_gate.append_launch(self.state, {**row, 'time': finished - seconds, 'result': 'launched'}, gate_job=job)
+            cloud_gate.append_launch(self.state, {**row, 'time': finished, 'result': 'finished', 'gate_s': seconds},
+                                     gate_job=GATE_JOB_NOT_RECORDED)
+
+        page = aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings)
+        result = chrome_page_dom('google-chrome', page.as_uri(), (1400, 1000),
+                                 arguments=('--no-first-run', '--host-resolver-rules=MAP * ~NOTFOUND'))
+        result.check_returncode()
+        dom = result.stdout
+        section = dom.split('<section id="machine-sizes"', 1)[1].split('</section>', 1)[0]
+        for label in ('Test all', 'Test affected', 'Test named', 'Total'):
+            self.assertIn(f'scope="colgroup">{label}</th>', section)
+        rows = [match[1] for match in re.finditer(r'<tr>(.*?)</tr>', section.split('<tbody>', 1)[1])]
+        self.assertEqual(len(rows), 2)
+        summary = [[unescape(re.sub('<[^>]+>', '', match[1])) for match in re.finditer(r'<td[^>]*>(.*?)</td>', row)]
+                   for row in rows]
+        self.assertEqual(summary, [
+            ['2', '9m 00s', '$0.0540', '1', '4m 00s', '$0.0240', '1', '1m 00s', '$0.0060', '4', '5m 30s', '$0.0330'],
+            ['1', '15m 00s', '—', '0', '—', '—', '1', '0m 30s', '—', '2', '7m 45s', '—'],
+        ])
+        self.assertIn('class="evidence enough" title="2 test all runs. 2 are needed to judge this size."', rows[0])
+        self.assertIn('class="evidence" title="1 test all runs. 2 are needed to judge this size."', rows[1])
+        self.assertIn('title="7 days: 18 min">9m 00s', rows[0])
+        self.assertIn('title="7 days: $0.11">$0.0540', rows[0])
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the gate mark check")
+    def test_gate_now_marks_the_next_size_after_a_capacity_refusal(self) -> None:
+        now = ledger_test_support.instant('2026-01-15T12:00:00Z')
+        region, zone = 'us-east-2', 'us-east-2a'
+        small, large = 'c7a.4xlarge', 'c7a.8xlarge'
+        self.configure_targets('enabled.claude-aws=on\nlanes.claude-aws.claude_commands=1\n')
+        self.configure_gate(f'machines={machine_entries((large, small))}\n')
+        cloud_gate.save(self.state / 'gate-deployment.json', {
+            'regions': [{'region': region, 'subnets': [{'id': 'subnet-fixture', 'zone': zone}]}],
+        })
+        ledger.write_spot_prices(self.state, [
+            ledger.RegionalSpotPrice(region, zone, small, Decimal('.05'), now),
+            ledger.RegionalSpotPrice(region, zone, large, Decimal('.06'), now),
+        ])
+        row = {'region': region, 'availability_zone': zone, 'instance_type': small, 'mode': 'gate'}
+        cloud_gate.append_launch(self.state, {**row, 'attempt': 'last', 'time': now - 300, 'result': 'launched'},
+                                 gate_job=StepJob('test-all'))
+        cloud_gate.append_launch(self.state, {**row, 'attempt': 'last', 'time': now - 60,
+                                 'result': 'finished', 'gate_s': 240}, gate_job=GATE_JOB_NOT_RECORDED)
+        cloud_gate.append_launch(self.state, {**row, 'attempt': 'refusal', 'time': now - 1, 'result': 'refused',
+                                 'error_code': 'InsufficientInstanceCapacity'}, gate_job=GATE_JOB_NOT_RECORDED)
+
+        page = aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings)
+        check_aws_page_in_browser(page, '', """
+    const marks = [...document.querySelectorAll("#machine-sizes tbody .latest")];
+    check(marks.length === 1 && marks[0].textContent === "gate now", "One row has the gate mark");
+    check(marks[0].parentElement.firstChild.textContent === "c7a.8xlarge",
+          "The next gate uses the size without a capacity pause");
+""", (1400, 1000))
+
     def test_page_compares_the_lowest_run_cost_for_each_size_in_each_region(self) -> None:
         now = ledger_test_support.instant('2026-01-15T12:00:00Z')
         east, west, north = 'us-east-2', 'us-west-2', 'eu-north-1'
@@ -1455,12 +1827,23 @@ class AwsPageGateTimePriceTests(ledger_test_support.CostFixture):
         _ = deployment.write_text(json.dumps({'instance_types': deployed_types, 'regions': deployed_regions}))
         history: list[dict[str, object]] = []
         prices: list[ledger.RegionalSpotPrice] = []
-        for size, rate, seconds in (('c7a.4xlarge', '0.6', 600), (slow_type, '0.6', 780),
-                                    ('c7a.8xlarge', '2.4', 360), ('m7a.8xlarge', '1.8', 300)):
-            base = {'attempt': size, 'instance_type': size, 'region': east, 'mode': 'gate'}
+        for size, rate, seconds, step in (('c7a.4xlarge', '0.6', 600, 'test-all'),
+                                         (slow_type, '0.6', 780, 'test-nightly'),
+                                         ('c7a.8xlarge', '2.4', 360, 'test-all'),
+                                         ('m7a.8xlarge', '1.8', 300, 'test-all')):
+            base = {'attempt': size, 'instance_type': size, 'region': east, 'mode': 'gate',
+                    'gate_job': {'step': step}}
             history.extend(({**base, 'result': 'launched', 'time': now - 1000},
                             {**base, 'result': 'finished', 'time': now - 1000 + seconds, 'gate_s': seconds - 60}))
             prices.append(ledger.RegionalSpotPrice(east, east + 'a', size, Decimal(rate), now))
+        full_history = tuple(history)
+        for attempt, size, seconds, job in (
+            ('named', slow_type, 90, {'step': 'test-modules'}),
+            ('old', 'c7a.4xlarge', 900, {'kind': 'GateJobNotRecorded'}),
+        ):
+            base = {'attempt': attempt, 'instance_type': size, 'region': east, 'mode': 'gate', 'gate_job': job}
+            history.extend(({**base, 'result': 'launched', 'time': now - 1600},
+                            {**base, 'result': 'finished', 'time': now - 1600 + seconds, 'gate_s': seconds - 60}))
         prices.extend((
             ledger.RegionalSpotPrice(east, east + 'b', 'c7a.4xlarge', Decimal('0.006'), now),
             ledger.RegionalSpotPrice(east, east + 'c', 'c7a.4xlarge', Decimal('0.72'), now),
@@ -1505,7 +1888,7 @@ class AwsPageGateTimePriceTests(ledger_test_support.CostFixture):
         prices_by_region = {row[0]: row[column] for row in gate_prices['rows']}
         end = datetime.fromtimestamp(now, UTC)
         days = conf.read(self.settings).whole('run_cost_days')
-        evidence = run_cost.run_evidence(history, end - timedelta(days=days), end, east)
+        evidence = run_cost.run_evidence(full_history, end - timedelta(days=days), end, east)
         pricing = run_cost.GateRunPricing.from_config(conf.read(config), evidence, east, ('gate',))
         for row in table['rows'][:2]:
             region = row[0]
@@ -1605,7 +1988,8 @@ class AwsPageGateTimePriceTests(ledger_test_support.CostFixture):
 
         with self.subTest(history='launch before the cutoff and finish inside it'):
             cutoff = now - days * 86400
-            crossing = {'attempt': 'cutoff', 'instance_type': size, 'region': east, 'mode': 'gate'}
+            crossing = {'attempt': 'cutoff', 'instance_type': size, 'region': east, 'mode': 'gate',
+                        'gate_job': {'step': 'test-nightly'}}
             recent = [{**row, 'time': now - 460, 'gate_s': 480}
                       if row['attempt'] == slow_type and row['result'] == 'finished' else row for row in history]
             ordered = sorted(recent, key=lambda row: int(str(row['time'])))
@@ -1663,13 +2047,15 @@ class AwsPageGateTimePriceTests(ledger_test_support.CostFixture):
         policy = conf.read(self.settings)
         start = now - 86400 * policy.whole('run_cost_days')
         rows: list[dict[str, object]] = []
-        for attempt, size, launched, duration, result in (
-            ('small-finished', small, start + 30, 900, 'finished'),
-            ('large-finished', large, now - 2300, 600, 'finished'),
-            ('small-expired', small, start - 60, 1170, run_cost.EXPIRED_RESULT),
+        for attempt, size, launched, duration, result, job_fields in (
+            ('small-finished', small, start + 30, 900, 'finished', {'gate_job': {'step': 'test-all'}}),
+            ('large-finished', large, now - 2300, 600, 'finished', {'gate_job': {'step': 'test-nightly'}}),
+            ('small-expired', small, start - 60, 1170, run_cost.EXPIRED_RESULT, {'gate_job': {'step': 'test-all'}}),
+            ('small-named', small, now - 1800, 120, 'finished', {'gate_job': {'step': 'test-modules'}}),
+            ('large-old', large, now - 1700, 900, 'finished', {}),
         ):
             launch: dict[str, object] = {'attempt': attempt, 'instance_type': size, 'region': region, 'mode': 'gate',
-                                        'time': launched, 'result': 'launched'}
+                                        'time': launched, 'result': 'launched', **job_fields}
             outcome = {**launch, 'time': launched + duration, 'result': result}
             if result == 'finished':
                 outcome['gate_s'] = duration - 60
@@ -1692,6 +2078,7 @@ class AwsPageGateTimePriceTests(ledger_test_support.CostFixture):
         self.assertEqual(comparison_row[3:5], (small_runs.rows[0][2], small_runs.rows[0][4]))
         self.assertEqual(comparison_row[7:], ('10.0', '0.1000', '0.0059 or more'))
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the AWS refresh check")
     def test_page_refresh_redraws_prices_regions_and_saved_quota_requests(self) -> None:
         now = ledger_test_support.instant('2026-01-15T12:00:00Z')
         self.configure_gate('spot_candidate_regions=us-east-2 us-west-2')
@@ -1699,100 +2086,62 @@ class AwsPageGateTimePriceTests(ledger_test_support.CostFixture):
                                   (('us-east-2', '0.0100'),), 'rows')
         after = replace(before, rows=(('us-east-2', '0.0900'), ('test-new-region', 'no current price')))
         with mock.patch.object(aws_page, 'gate_time_price_table', side_effect=(before, after)):
-            first = aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings).read_text()
+            first = aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings)
             request = quota_requests.OpenQuotaRequest('us-east-2', 'L-FIXTURE', 'Fixture Spot',
                 '32', 'PENDING', '', '')
             quota_requests.save(self.state, {request.quota: (request,)}, now + 1, complete=True)
             self.configure_gate('spot_candidate_regions=us-east-2 test-new-region')
-            second = aws_page.publish(self.state, now + 1, self.root / 'page', settings_path=self.settings).read_text()
-        script = first.rsplit('<script>', 1)[1].split('</script>', 1)[0].replace(page_frame.REFRESH_SCRIPT, '')
-        fixture = r'''
-const assert = require("node:assert/strict");
-const ids = new Map();
-class Element {
-  children = [];
-  dataset = {};
-  classList = {add() {}, toggle() {}};
-  style = {};
-  textContent = "";
-  append(...children) { this.children.push(...children); }
-  appendChild(child) { this.append(child); return child; }
-  replaceChildren(...children) { this.children = children; }
-  createTHead() { return this.appendChild(new Element()); }
-  createTBody() { return this.appendChild(new Element()); }
-  insertRow() { return this.appendChild(new Element()); }
-  querySelector(selector) { return selector === "p" ? this.children[0] ?? null : null; }
-  setAttribute() {}
-  addEventListener() {}
-}
-const launchState = new Element();
-launchState.append(new Element());
-ids.set("launch-state", launchState);
-function parse(html) {
-  return {getElementById(id) {
-    if (id === "quota-requests") {
-      const content = html.split('<div id="quota-requests">')[1].split('\n  <details id="quota-help">')[0];
-      return {innerHTML: content.trimEnd().slice(0, -"</div>".length)};
-    }
-    const start = '<script id="' + id + '" type="application/json">';
-    return {textContent: html.split(start)[1].split("</script>")[0]};
-  }};
-}
-ids.set("quota-requests", parse(first).getElementById("quota-requests"));
-const document = {
-  getElementById(id) {
-    if (id.endsWith("-data")) return parse(first).getElementById(id);
-    if (!ids.has(id)) ids.set(id, new Element());
-    return ids.get(id);
-  },
-  createElement: () => new Element(),
-  createElementNS: () => new Element(),
-  querySelectorAll: () => [],
-};
-const location = {pathname: "/", search: ""};
-const submitted = [];
-const fetch = async (path, options) => {
-  if (path === location.pathname) return {ok: true, text: async () => second};
-  if (options.method !== "POST") return {ok: true, json: async () => ({token: "fixture"})};
-  const {amounts} = JSON.parse(options.body.get("amounts"));
-  submitted.push(amounts);
-  return {ok: true, json: async () => ({amounts})};
-};
-class DOMParser { parseFromString(html) { return parse(html); } }
-function addEventListener() {}
-let reload;
-function createPageRefresh(load) { reload = load; }
-function words(node) {
-  return typeof node === "string" ? node : [node.textContent, ...node.children.map(words)].join(" ");
-}
-'''
-        check = r'''
-(async () => {
-  const table = ids.get("gate-time-price");
-  assert.match(words(table), /0\.0100/);
-  assert.match(ids.get("quota-requests").innerHTML, /No saved quota requests/);
-  editAmounts();
-  amountDrafts.set("us-east-2", "32");
-  amountDrafts.set("us-west-2", "0");
-  await saveAmounts();
-  assert.match(ids.get("amount-status").textContent, /us-west-2/);
-  const result = await reload();
-  assert.equal(result.readAt, data.read_at);
-  assert.doesNotMatch(words(table), /0\.0100/);
-  assert.match(words(table), /0\.0900/);
-  assert.match(words(table), /test-new-region/);
-  assert.match(words(ids.get("regions")), /test-new-region/);
-  assert.match(ids.get("quota-requests").innerHTML, /Fixture Spot.*PENDING/);
-  assert.doesNotMatch(words(ids.get("regions")), /us-west-2/);
-  assert.doesNotMatch(ids.get("amount-status").textContent, /us-west-2/);
-  await saveAmounts();
-  assert.deepEqual(submitted, [{standard: {"us-east-2": 32}, gpu: {}}]);
-})().catch(error => { console.error(error); process.exitCode = 1; });
-'''
-        node = shutil.which('node') or str(next(Path('/nix/store').glob('*nodejs*/bin/node')))
-        source = f'const first = {json.dumps(first)};\nconst second = {json.dumps(second)};\n' + fixture + record_table.EMPTY_RESULT_SCRIPT + script + check
-        result = subprocess.run([node, '-'], input=source, capture_output=True, text=True, timeout=20, check=False)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            second = aws_page.publish(self.state, now + 1, self.root / 'next-page',
+                                      settings_path=self.settings).read_text()
+        browser = Chrome(self.root)
+        self.addCleanup(browser.close)
+        session = browser.session
+        _ = browser.command('Network.enable', {}, session)
+        _ = browser.command('Network.setBlockedURLs', {'urls': ['http://*', 'https://*']}, session)
+        browser.navigate(first.as_uri())
+        expression = """
+(async second => {
+    function check(condition, message) { if (!condition) throw new Error(message); }
+    const submitted = [];
+    window.fetch = async (path, options) => {
+      if (path === location.pathname) return {ok: true, text: async () => second};
+      if (options.method !== "POST") return {ok: true, json: async () => ({token: "fixture"})};
+      const {amounts} = JSON.parse(options.body.get("amounts"));
+      submitted.push(amounts);
+      return {ok: true, json: async () => ({amounts})};
+    };
+    const table = document.getElementById("gate-time-price");
+    const requests = document.getElementById("quota-requests");
+    const status = document.getElementById("amount-status");
+    check(table.textContent.includes("0.0100"), "The first price is visible");
+    check(requests.textContent.includes("No saved quota requests"), "The first page has no requests");
+    document.getElementById("region-toggle").click();
+    editAmounts();
+    amountDrafts.set("us-east-2", "32");
+    amountDrafts.set("us-west-2", "0");
+    await saveAmounts();
+    check(status.textContent.includes("us-west-2"), "The invalid amount names the region");
+
+    const result = await loadAws();
+    check(result.readAt === data.read_at, "The refresh reports the new read time");
+    check(!table.textContent.includes("0.0100") && table.textContent.includes("0.0900")
+          && table.textContent.includes("test-new-region"), "The price table shows the new data");
+    const regions = document.getElementById("regions");
+    const chips = document.getElementById("region-chips");
+    check(!regions.hidden && chips.querySelector("[data-region='test-new-region']")
+          && !chips.querySelector("[data-region='us-west-2']"), "The open popup shows the new regions");
+    check(requests.textContent.includes("Fixture Spot") && requests.textContent.includes("PENDING"),
+          "The open quota request appears");
+    check(!status.textContent.includes("us-west-2"), "The old validation message clears");
+    await saveAmounts();
+    check(JSON.stringify(submitted) === JSON.stringify([{standard: {"us-east-2": 32}, gpu: {}}]),
+          "Save sends the remaining region's amount");
+    return true;
+})(""" + json.dumps(second) + ')'
+        result = browser.command('Runtime.evaluate', {'expression': expression, 'awaitPromise': True,
+                                                       'returnByValue': True}, session)
+        self.assertNotIn('exceptionDetails', result, result)
+        self.assertIs(cast(dict[str, object], result['result']).get('value'), True)
 
 
 class AwsWaitingQuotaTests(ledger_test_support.CostFixture):

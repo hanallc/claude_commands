@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
+from scripts.agents.member_launch import DOCUMENT_JOB_ENV as JOB_ENV
 from scripts.direct import recorder_state
 from scripts.lib import file_lock
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
@@ -25,7 +26,6 @@ from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 if TYPE_CHECKING:
     from scripts.production.staff import DocumentJobRole, NativeFamily
 
-JOB_ENV = "DOCUMENT_JOB"
 JOB_FILE = "document-job.json"
 
 

@@ -5873,6 +5873,7 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .list-composer{border:1px solid #4a4944;border-radius:10px;background:var(--card);overflow:visible}
 [data-feedback-form] .list-composer textarea{display:block;width:100%;min-height:92px;margin:0;padding:12px 14px;border:0;
  border-radius:10px 10px 0 0;background:transparent;font-size:15px;line-height:23px;outline:0}
+.list-composer .paste-image-previews{margin:0 14px 8px}
 .list-composer-bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:8px;border-top:1px solid var(--line);
  border-radius:0 0 10px 10px;background:light-dark(#f4f3f0,#1f1f1d)}
 .list-composer-bar .list-actions{margin:0;gap:8px}
@@ -7543,7 +7544,6 @@ async function loadStudioQuestion(item,card,view){
   if(card.dataset.loaded==='loading') delete card.dataset.loaded;
  }
 }
-const studioLaterRequests=new Map();
 function bindStudioQuestion(item,card,form,view){
  const questionKey=card.dataset.studioQuestionCard;
  const showNotice=text=>showActionFailure(card.querySelector('[data-send-status]'),text);
@@ -7551,26 +7551,9 @@ function bindStudioQuestion(item,card,form,view){
  const send=async(action,data,_label,button)=>{
   if(view.openItem!==item || cardSubmitBlocked(form,view.rowFading(item.dataset.key))) return;
   const key=item.dataset.key;
-  const draftKey=reviewFormKey(form),requestKey=JSON.stringify([key,draftKey]);
-  let laterRequest=studioLaterRequests.get(requestKey);
-  if(action==='later' && data.get('feedback').trim()){
-   const until=data.get('later'),preset=button?.dataset.laterPreset;
-   const fields=new URLSearchParams(data);
-   // Use the preset name to find its original deadline.
-   if(preset) fields.set('later',preset);
-   const intent=fields.toString();
-   if(laterRequest?.intent!==intent){
-    laterRequest={intent,id:heldFetch.newId(),until};
-    studioLaterRequests.set(requestKey,laterRequest);
-   }
-   data.set('later',laterRequest.until);
-   data.set('request',laterRequest.id);
-  }
-  const clearLaterRequest=()=>{
-   if(studioLaterRequests.get(requestKey)===laterRequest) studioLaterRequests.delete(requestKey);
-  };
+  const draftKey=reviewFormKey(form);
   const submittedDraft=rememberReviewDraft(form,true);
-  const closes=action==='answer' || action==='later';
+  const closes=action==='answer';
   const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();});
   const resultItem=view===tableView ? item : rowIn(content,key) ?? item;
   tableView.startAction(resultItem,{questionKey});
@@ -7590,15 +7573,13 @@ function bindStudioQuestion(item,card,form,view){
    sending:()=>setCardSubmitting(form,true),
    confirmedSave:result=>{
     saved=true;
-    if(closes) clearLaterRequest();
     confirmReviewDraft(draftKey,submittedDraft,confirmedReviewWords(data,result),form);
     if(action==='answer' && result.words_saved && parent!==window) parent.postMessage('for-you-completed',location.origin);
    },
    saved:()=>{},
-   refused:code=>{if(action==='later' && code==='parking-deadline-passed') clearLaterRequest();},
+   refused:()=>{},
    failed:refuse,unconfirmed:reason=>showNotice('Not saved: '+reason),
    undone:message=>{
-    if(action==='later') clearLaterRequest();
     showNotice(message);form.elements.feedback.focus({preventScroll:true});
    },
    displayFailed:()=>showNotice('Saved; the item could not refresh.'),

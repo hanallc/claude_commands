@@ -392,7 +392,8 @@ An unmarked probe keeps the existing path check and metadata creation.
 ## Original worktrees and landing
 
 `make_worktree.sh <repo-word> <unit> <short-name>` creates a worktree from the main checkout for the repo word.
-It refuses a new checkout if the same unit has a finished linked worktree.
+It checks the caller's staff name before it scans that unit for finished linked worktrees.
+It refuses a new checkout when the scan finds a finished worktree.
 A finished worktree has a HEAD on the local `origin/main` history, a clean Git status, and no untracked files.
 The guard checks the current user's processes for working directories in the worktree.
 On Linux, it treats a thread with `EACCES` or `EPERM` on its working directory as a privileged daemon.
@@ -412,9 +413,13 @@ The path hash uses SHA-256.
 `WorktreeRecord` holds version, path, branch, repository, base, merge branch, owner, and creation time.
 A failed record write removes the new tree and branch.
 
-The caller's staff row supplies its owner and merge branch.
-Without a staff row, the helper uses `origin/HEAD` and an empty owner.
-Without `origin/HEAD`, it records an empty merge branch, so a production merge does not end that tree.
+Both commands read the local staff record once.
+They use the working directory's staff row first.
+If the directory has no row, they use the session's staff owner.
+They refuse if neither lookup finds a row or the supplied unit differs from the owner's current name.
+The owner's row supplies the recorded owner and selects its production's merge branch.
+If that branch is unavailable, the commands use `origin/HEAD`.
+If `origin/HEAD` is also unavailable, the record has an empty merge branch.
 
 `landed(record)` returns `Landed` or `NotLanded(commits, paths)`.
 It accepts patch-equivalent commits, merge commits, and commits that change only `docs/plans/`.

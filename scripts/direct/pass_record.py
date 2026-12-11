@@ -1160,6 +1160,13 @@ class NewAssignment:
 
 
 @dataclass(frozen=True)
+class NewDispatchWithId(NewAssignment):
+    """Open a pass with the dispatch ID supplied by the caller."""
+
+    instance_id: uuid.UUID
+
+
+@dataclass(frozen=True)
 class DispatchSelection:
     slot: str
     phase_id: str
@@ -1192,6 +1199,27 @@ def validate_dispatch_selection(state: dict[str, object], selection: DispatchSel
             or string((current_phase or {}).get("instance_id")) != selection.phase_instance_id
             or dispatch_predecessor(pass_slots(state), slot) != selection.predecessor):
         raise DispatchSelectionChanged(f"Slot {slot} or phase {phase} changed during dispatch")
+    if isinstance(selection.action, NewDispatchWithId):
+        requested = str(selection.action.instance_id)
+        if _dispatch_id_recorded(state, requested):
+            raise DispatchSelectionChanged(f"Dispatch {requested} already has a recorded pass")
+
+
+def _dispatch_id_recorded(state: dict[str, object], instance_id: str) -> bool:
+    if (instance_id in retained_passes(state)
+            or any(passed.get("instance_id") == instance_id for passed in pass_slots(state).values())):
+        return True
+    if not (history := string(state.get("history_file"))):
+        return False
+    try:
+        with Path(history).open(encoding="utf-8") as stream:
+            for line in stream:
+                if instance_id in line and (event := json_object(line)) is not None and (
+                        event.get("event_type") == "pass_started" and event.get("pass_instance_id") == instance_id):
+                    return True
+    except FileNotFoundError:
+        return False
+    return False
 
 
 def start_pass(args: argparse.Namespace,
@@ -1283,6 +1311,8 @@ def start_pass(args: argparse.Namespace,
     refresh_main_identity(session_dir, state)
     freeze_director_profile(state, membership, worker)
     proposed: object = getattr(args, "new_pass_instance_id", None)
+    if isinstance(match, NewDispatchWithId):
+        proposed = match.instance_id
     instance_id = early_id or str(proposed if isinstance(proposed, uuid.UUID) else uuid.uuid4())
     current_pass: dict[str, object] = {
         **dispatch_fields,

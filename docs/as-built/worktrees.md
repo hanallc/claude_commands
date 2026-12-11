@@ -8,6 +8,12 @@ A make of a removed checkout with a saved record uses the recorded branch.
 If that local branch exists, the checkout starts at its current tip and keeps its work.
 A make from a fixed commit refuses a branch that moved after the saved make.
 
+The caller session's staff row decides the unit. A worker's row counts as its parent unit's row.
+`worktrees.py make` and `make_worktree.sh` refuse a unit name that is not the row's current name.
+They refuse a working directory inside the worktree of another staff row.
+A session with no staff row makes the typed unit, as before the staff check. The folder guard still accepts only a unit name from staff.
+A staff file that cannot be read refuses the make.
+
 A managed unit move requires a branch and records it from the destination checkout's HEAD.
 The move journal stores this requirement for recovery.
 If a managed move stops, resume it with the same `worktrees.py move` command.

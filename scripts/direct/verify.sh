@@ -2030,8 +2030,8 @@ workspace_taplo() {
     (
         # Explicit paths retain Taplo's include/exclude rules and omit untracked files.
         cd "$(git rev-parse --show-toplevel)" || return
-        local listing file pattern character index
-        local -a files=()
+        local listing file pattern character index file_status
+        local -a files=() patterns=()
         listing="$(mktemp)" || return
         if ! git ls-files -z -- '*.toml' > "$listing"; then
             rm -f "$listing"
@@ -2047,7 +2047,8 @@ workspace_taplo() {
                     *) pattern+="$character" ;;
                 esac
             done
-            files+=("$pattern")
+            files+=("$file")
+            patterns+=("$pattern")
         done < "$listing"
         rm -f "$listing"
         # No paths means a repository scan to Taplo, so skip the empty set.
@@ -2056,8 +2057,22 @@ workspace_taplo() {
         if [[ -n "${LINT_COPY_TREE:-}" && "${1:-}" != --check ]]; then
             cd "$LINT_COPY_TREE" || return
         fi
-        run taplo fmt "$@" -- "${files[@]}" || status=$?
+        run taplo fmt "$@" -- "${patterns[@]}" || status=$?
         if [[ "$status" != 0 && "${1:-}" == --check ]]; then
+            if (( status == 1 )); then
+                # Keep the workspace verdict if a diagnostic check stops early.
+                (
+                    for index in "${!patterns[@]}"; do
+                        file_status=0
+                        run taplo fmt "$@" -- "${patterns[index]}" >/dev/null 2>&1 || file_status=$?
+                        if (( file_status == 1 )); then
+                            file=${files[index]}
+                            printf 'verify.sh: %s: TOML is invalid or not properly formatted.\n' \
+                                "${file//$'\n'/\\n}" >&2
+                        fi
+                    done
+                ) || :
+            fi
             echo 'verify.sh: TOML check failed; files can be invalid or not properly formatted.' >&2
         fi
         return "$status"
@@ -4439,12 +4454,16 @@ route_test() {
             continue
         fi
         if [[ "${LINT_MAC_FIX:-0}" == 1 && "${LAST_TARGET_REASON:-}" != busy && "${LAST_TARGET_REASON:-}" != blocked
-                && "${LAST_TARGET_REASON:-}" != unreachable ]]; then
+                && "${LAST_TARGET_REASON:-}" != held && "${LAST_TARGET_REASON:-}" != unreachable ]]; then
             verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" cancel-placement --episode "$PLACEMENT_EPISODE" \
                 --pid "${PLACEMENT_OWNER_PID:-$$}" --reason "the Mac fix pass did not run" >/dev/null 2>&1 || true
             return "$LINT_LEFT_QUEUE_STATUS"
         fi
         last_decline=${LAST_TARGET_REASON:-}
+        if [[ "$last_decline" == held ]]; then
+            printf 'verify.sh: a hold on %s stopped the %s step; it runs again after the release.\n' \
+                "$STEP_ASSIGNED_TARGET" "$CMD" >&2
+        fi
         if (( admission == 10 )) && [[ "$STEP_ASSIGNED_PLATFORM" == macos \
                 && ( "$last_decline" == busy || "$last_decline" == blocked ) \
                 && "$wait_reason" != "$last_decline" ]]; then
@@ -4452,11 +4471,14 @@ route_test() {
             wait_reason=$last_decline
         fi
         # The queue can assign the Mac while another run takes its claim. A pinned run waits for its turn.
+        # A held target stopped the step; the step waits for the release like a busy target.
         if [[ -n "$PINNED_TARGET" && "${LAST_TARGET_REASON:-}" != source_changed && "${LAST_TARGET_REASON:-}" != busy
+                && "${LAST_TARGET_REASON:-}" != held
                 && ( "$PINNED_TARGET" != mac || "${LAST_TARGET_REASON:-}" != unreachable ) ]]; then
             pinned_target_refuse "${LAST_TARGET_REASON:-runner}"
         fi
-        if [[ "$MAC_ONLY" == 1 && "${LAST_TARGET_REASON:-}" != busy && "${LAST_TARGET_REASON:-}" != unreachable ]]; then
+        if [[ "$MAC_ONLY" == 1 && "${LAST_TARGET_REASON:-}" != busy && "${LAST_TARGET_REASON:-}" != held
+                && "${LAST_TARGET_REASON:-}" != unreachable ]]; then
             mac_only_refuse "${LAST_TARGET_REASON:-runner}"
         fi
         if [[ "$STEP_ASSIGNED_PLATFORM" == macos && "$last_decline" == busy \

@@ -79,7 +79,10 @@ Open Accounts with `?view=move-form` to use the profile pilot.
 Set `ACCOUNTS_PROFILE_PILOT_REGISTRY` to the absolute path of the pilot listener's registry to enable role default changes.
 Select **Next** in the Accounts table or **Move** on the matching Role profiles line.
 For a group of test members, both controls open the same form after the pilot data loads.
+An empty group in the pilot opens the same form with an empty member list.
+If the pilot data is unavailable, **Next** shows the read error and opens the account controls.
 If a group has a live member, **Next** opens the account form immediately.
+A request from the Role profiles line for that group applies only to test members.
 Select **Move** on a test member line to move that member.
 Search **Model** for a Claude or Codex model and select the effort.
 The form dims accounts that cannot run the selected model.
@@ -91,6 +94,8 @@ A profile move saves the family, model, effort, and destination account together
 Choose Now, the destination account's weekly reset, or a percent of the all models or Fable quota.
 For a scheduled move, the account list offers destinations that the account queue accepts.
 The queue checks capacity when the move is due.
+A temporary lack of capacity or a busy staff row keeps the move pending.
+If the account queue's checks refuse a destination before the move starts, the queue ends the move and reports the reason.
 After a destination reset, the queue refreshes that account's quota before it checks capacity.
 The move stays pending until a reading from after the reset is available.
 The reading can omit the next reset time. A reading for an expired window does not qualify.
@@ -106,15 +111,18 @@ The watcher skips the start if the service is active.
 If `systemd-run` is absent, the watcher starts a detached process.
 The next watcher pass reads the receipt and marks the move complete.
 Open **Queued profile moves** to see pending requests and terminal refusals after a restart.
+The row shows the reason when a move remains pending.
 Select **Cancel move** before the controller accepts the request.
 If the move or schedule result is unavailable, select **Save** to check the same request before you change the timing.
 For a same-family move, the controller verifies the destination account before it publishes the new profile.
 If publication is interrupted, the same request resumes from the verified account.
 A paused member stays paused while the controller publishes the profile and account pin.
-Resume waits for publication to finish before it clears the pause or sends the continuation.
-If publication is interrupted, retry the same move before you resume the member.
+**Resume** finishes publication when the receipt is on the local host and names the same registry.
+After publication, **Resume** starts the member with the new profile.
+If the receipt is missing, is on another host, or names a different registry, the member stays paused.
 If you restore the original profile, the form restores your account and timing choices.
 Review the test members and select **Save**.
+The role preview also lists live members of the selected role. The profile move applies to test members.
 For a scoped account move, each member keeps its own profile.
 Accounts marks a saved override on its member line and shows **Remove** on that line.
 A saved profile supplies settings for the next start.

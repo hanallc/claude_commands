@@ -398,6 +398,8 @@ class MergeCheckpointFixture(unittest.TestCase):
         private = copies_environment(root, repository="origin", configuration=self.root)
         self.env = {**fixture_git_environment(root.parent), **private, **interpreter_cache_environment(root.parent / "interpreter-cache"), "CONF_DIR": str(self.root), "REVIEW_LINKS_ROOT": str(self.root / "links"), "HOME": str(home), "STAFF_FILE": str(home / ".local/state/staff/staff.json"),
                     "GIT_CONFIG_SYSTEM": os.devnull,
+                    # Fixture bump gates stay in the test's own scope; GateScopeTests covers the real scope.
+                    "BUILDLOG_SCOPE": "0",
                     "MERGE_CHECKPOINT_STYLE_SYNC": str(self.bin / "style_sync.py"),
                     "MERGE_CHECKPOINT_STYLE_LEDGER": str(self.bin / "style_ledger.py"),
                     "PATH": str(self.bin) + os.pathsep + os.environ.get("PATH", ""),

@@ -27,12 +27,12 @@ from typing import ClassVar, cast, final, override
 import unittest
 from unittest.mock import patch
 
-from scripts.lib import build_folders, conf, zone
+from scripts.lib import build_folders, conf
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.production.merge_checkpoint_test_support import MergeCheckpointFixture
-from scripts.production import fast_track, merge_checkpoint
+from scripts.production import checkpoint_gate, fast_track, merge_checkpoint
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
@@ -492,17 +492,8 @@ owner.verify=verify
     def invoke_command(self, arguments: tuple[str, ...]) -> subprocess.CompletedProcess[str]:
         """Run the CLI with the fixture environment and real Git commands."""
         args = list(arguments)
-        run_process = cast(Callable[..., subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]],
-                           subprocess.run)
-
-        def run(command: list[str], **options: object) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
-            if command == [merge_checkpoint.PYTHON, str(merge_checkpoint.ZONE_SCRIPT), "drain"]:
-                zone_args = command[2:]
-                return invoke_cli(zone, lambda: zone.main(zone_args), zone_args, dict(os.environ), Path.cwd())
-            return run_process(command, **options)
-
         routed = self.git_shim.routed() if self.git_shim is not None else nullcontext()
-        with LauncherHangGuard("fast-track CLI").protect(), patch.object(subprocess, "run", run), routed:
+        with LauncherHangGuard("fast-track CLI").protect(), routed:
             return invoke_cli(fast_track, lambda: fast_track.main(args), args, self.env, self.unit)
 
     def fast_track(self, *paths: str) -> subprocess.CompletedProcess[str]:
@@ -587,7 +578,7 @@ owner.verify=verify
         self.assertNotEqual(tip, self.initial)
         self.assertEqual((self.unit / "scripts/sample/item.py").read_text(), MODULE)
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.promote), tip)
-        self.assertEqual(len(self.events("ssh")), 1)
+        self.assertEqual(self.events("ssh"), [])
         row, = self.records()
         self.assertEqual(row["commit"], tip)
 
@@ -798,7 +789,6 @@ owner.verify=verify
         self.assertEqual(self.records(), [])
         # Review discovery must not need a safe restore or a successful promotion.
         self.write(self.unit, "scripts/sample/item.py", "later local edit\n")
-        _ = (self.state / "mac-rc").write_text("1\n")
         pending = self.command("--pending", "--unit", "alpha")
         self.assertEqual(pending.returncode, 0, pending.stdout + pending.stderr)
         self.assertIn(tip, pending.stdout)
@@ -1230,7 +1220,7 @@ owner.verify=verify
         self.assertEqual((self.unit / "unrelated.txt").read_text(), "keep this edit\n")
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.unit), self.initial)
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.promote), tip)
-        self.assertEqual(len(self.events("ssh")), 1)
+        self.assertEqual(self.events("ssh"), [])
         tests = self.observations("test")
         self.assertEqual(self.observations("gate"), [{
             "kind": "gate", "cwd": tests[0]["cwd"], "modules": ["sample/test_item.py", "sample/test_item_extra.py"],
@@ -1500,13 +1490,14 @@ with gate.gate_recovery(repo):
     def test_reruns_after_restore_or_promotion_failure_do_not_push_twice(self) -> None:
         self.enable_promotion()
         self.change_module()
-        _ = (self.state / "mac-rc").write_text("1\n")
-        first = self.fast_track()
+        # The Mac pull cannot fail a promotion now (nate, Dec 11), so the fixture stops the promotion itself.
+        stop = checkpoint_gate.Stop("promote", "failed", "fixture promotion failure", "rerun")
+        with patch.object(merge_checkpoint, "promote_targets", side_effect=stop):
+            first = self.fast_track()
         self.assertEqual(first.returncode, 1, first.stdout + first.stderr)
         tip = self.git("rev-parse", "refs/heads/main", cwd=self.origin)
         self.assertNotEqual(tip, self.initial)
         self.assertEqual(len(self.records()), 1)
-        _ = (self.state / "mac-rc").write_text("0\n")
         for attempt in range(2):
             with self.subTest(attempt=attempt):
                 retry = self.fast_track()

@@ -4,9 +4,9 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, Unpack, cast
@@ -21,6 +21,7 @@ from scripts.production.merge_bisect import _Observation  # pyright: ignore[repo
 type _JsonValue = None | bool | int | float | str | list[_JsonValue] | dict[str, _JsonValue]
 
 _GROUP_ID = re.compile(r"g-[0-9]{8}T[0-9]{6}-[0-9a-f]{8}")
+_GROUP_ID_SECONDS = 60
 _DONE_LIMIT = 300
 
 
@@ -84,6 +85,8 @@ class Member:
     entry_receipts: tuple[str, ...] = ()
     completion_receipt: str = ""
     request_id: str = ""
+    # The List items saved on the queue row at add. A legacy row resolves them once at the group start.
+    items: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -272,8 +275,7 @@ def _progress(step: Step, subset_id: str, tip: str, row: Row | None, run: bisect
 
 def _initial_run(members: Sequence[Member], base: str, contains: Mapping[str, frozenset[str]]) -> bisect.Run:
     rows = tuple(dict.fromkeys(member.row.commit for member in members))
-    ordered, _ = bisect._ordered_rows(rows, contains)  # pyright: ignore[reportPrivateUsage]
-    return bisect.Run(bisect.Purpose.BISECT, base, ordered)
+    return bisect.Run(bisect.Purpose.BISECT, base, bisect.merge_order(rows, contains))
 
 
 def _saved_observation(subset_id: str, run: bisect.Run, plan: bisect.Plan, evidence: Sequence[Evidence],
@@ -317,6 +319,7 @@ class GroupRecord:
     active: tuple[Row, ...] = ()
     upstream_commit: str = ""
     plan_offset: int = 0
+    claim_sequence: int = 0
 
     def __post_init__(self) -> None:
         progress = self.progress
@@ -728,10 +731,14 @@ class GroupRecord:
             return replace(current, members=members)
         return self._save(reopen)
 
-    def complete_on_main(self, rows: frozenset[Row], main: str) -> GroupRecord:
-        """Save the merged outcomes for rows that another request published."""
+    def complete_on_main(self, rows: frozenset[Row], main: str,
+                         receipts: Mapping[Row, tuple[str, ...]] | None = None) -> GroupRecord:
+        """Save the merged outcomes, and the entry receipts, for rows that another request published."""
+        saved = receipts or {}
+
         def complete(current: GroupRecord) -> GroupRecord:
-            members = tuple(replace(member, outcome=bisect.Outcome.MERGED, published_tip=main)
+            members = tuple(replace(member, outcome=bisect.Outcome.MERGED, published_tip=main,
+                                    entry_receipts=saved.get(member.row, member.entry_receipts))
                             if member.row in rows else member for member in current.members)
             updated = replace(current, members=members,
                               active=tuple(row for row in current.active if row not in rows),
@@ -749,8 +756,11 @@ class GroupRecord:
         return self._save(complete)
 
     def resume_plan(self, main_commit: str, base_commit: str, scope: frozenset[str], *,
-                    upstream_commit: str = "") -> GroupRecord:
-        """Save the planner state for the verified main and base commits."""
+                    upstream_commit: str = "", unmerged: Collection[str] = ()) -> GroupRecord:
+        """Save the planner state for the verified main and base commits.
+
+        unmerged names the pending row commits that do not merge on the base by themselves; they go back at once.
+        """
         if self.plan is None:
             raise ValueError("The group has no planner state.")
         pending = self._keep_pending_gate(self.plan)
@@ -758,7 +768,8 @@ class GroupRecord:
             plan = replace(pending, main_commit=main_commit, base_commit=base_commit, scope=scope)
         elif (pending.hold is bisect.Hold.SEARCH_LIMIT and self.hold is not None
               and self.hold.reason is HoldReason.SEARCH_LIMIT):
-            plan = bisect.resume_search(replace(pending, scope=scope), base_commit, main_commit)
+            plan = bisect.resume_search(bisect.return_unmerged(replace(pending, scope=scope), base_commit, unmerged),
+                                        base_commit, main_commit)
         else:
             durable = {member.row.commit for member in self.members if member.outcome is not bisect.Outcome.PENDING}
             decided = tuple(decision for decision in pending.decided if pending.row_commits[decision.row] in durable)
@@ -768,7 +779,7 @@ class GroupRecord:
                 pending = replace(pending, parts=(rows[:midpoint], rows[midpoint:]) if len(rows) > 1 else (),
                                   candidates=rows if len(rows) == 1 else ())
             pending = replace(pending, decided=decided)
-            plan = bisect.main_moved(pending, main_commit, scope, base_commit=base_commit)
+            plan = bisect.main_moved(pending, main_commit, scope, base_commit=base_commit, unmerged=unmerged)
         step = Step.GATING if isinstance(bisect.next_action(plan), bisect.Run) else Step.PLANNING
         def resume(current: GroupRecord) -> GroupRecord:
             returns = tuple(entry for entry in current.returns if entry.row != current.row or entry.receipt)
@@ -778,21 +789,37 @@ class GroupRecord:
 
         return self._save(resume)
 
-    def _with_member_inputs(self, inputs: Mapping[Row, tuple[str, str]]) -> GroupRecord:
-        members = tuple(replace(member, line=inputs[member.row][0], item=inputs[member.row][1])
-                        if member.outcome is bisect.Outcome.PENDING else member for member in self.members)
-        return replace(self, members=members)
+    def _with_member_inputs(self, inputs: Mapping[Row, tuple[str, str]], resolve: Collection[Row]) -> GroupRecord:
+        members: list[Member] = []
+        for member in self.members:
+            if member.outcome is bisect.Outcome.PENDING:
+                line, item = inputs[member.row]
+                # Only a row of a group that has not started can change its List items. The group resolves them again.
+                if member.row in resolve:
+                    member = replace(member, items=())
+                member = replace(member, line=line, item=item)
+            members.append(member)
+        return replace(self, members=tuple(members))
 
-    def update_member_inputs(self, inputs: Mapping[Row, tuple[str, str]]) -> GroupRecord:
-        """Save new invocations and item references for pending rows."""
-        return self._save(lambda current: current._with_member_inputs(inputs))
+    def save_member_items(self, items: Mapping[Row, Member]) -> GroupRecord:
+        """Save the resolved List items of pending members before any merge uses them."""
+        return self._save(lambda current: replace(current, members=tuple(
+            replace(member, items=items[member.row].items) if member.row in items else member
+            for member in current.members)))
+
+    def update_member_inputs(self, inputs: Mapping[Row, tuple[str, str]], *, resolve: Collection[Row] = ()) -> GroupRecord:
+        """Save new invocations for pending rows. The rows in resolve lose their saved List items."""
+        return self._save(lambda current: current._with_member_inputs(inputs, resolve))
 
     def restart_gate(self, inputs: Pinned, member_inputs: Mapping[Row, tuple[str, str]], scope: frozenset[str], *,
-                     upstream_commit: str) -> GroupRecord:
-        """Keep past receipts and start new gate evidence for the changed inputs."""
+                     upstream_commit: str, resolve: Collection[Row] = (), unmerged: Collection[str] = ()) -> GroupRecord:
+        """Keep past receipts and start new gate evidence for the changed inputs.
+
+        unmerged names the pending row commits that do not merge on the new base by themselves; they go back at once.
+        """
         def restart(current: GroupRecord) -> GroupRecord:
             current._require_failure_items(final=True)
-            members = current._with_member_inputs(member_inputs).members
+            members = current._with_member_inputs(member_inputs, resolve).members
             pending = {member.row.commit for member in members if member.outcome is bisect.Outcome.PENDING}
             plan = current.plan
             restarted = replace(current, plan_offset=current.run_count)
@@ -809,7 +836,8 @@ class GroupRecord:
                                   search_stop=plan.subset_run_limit, recheck_tree=None)
                 renewed = replace(renewed, main_commit=inputs.main_commit, base_commit=inputs.start_tip,
                                   ledger=restarted._planner_ledger(renewed, current.ledger))
-                plan = bisect.main_moved(renewed, inputs.main_commit, scope, base_commit=inputs.start_tip)
+                plan = bisect.main_moved(renewed, inputs.main_commit, scope, base_commit=inputs.start_tip,
+                                         unmerged=unmerged)
             pinned = replace(current.pinned, gate_policy=inputs.gate_policy, main_commit=inputs.main_commit)
             return replace(restarted, members=members, pinned=pinned, base_commit=inputs.start_tip, scope=scope,
                            progress=Step.PLANNING, upstream_commit=upstream_commit, plan=plan, hold=None)
@@ -932,17 +960,49 @@ def create(members: Sequence[Member], pinned: Pinned, *, contains: dict[str, fro
         raise ValueError("Each group member needs a distinct row.")
     if any(member.approved_by and member.approved_commit != member.row.commit for member in members):
         raise ValueError("A group member's go must name its exact commit.")
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-    group_id = f"g-{stamp}-{rows[0].commit[:8].lower()}"
-    path = _path(group_id)
+    sequence = _next_claim_sequence()
+    started = datetime.now(timezone.utc).replace(microsecond=0)
+    # A group that ends in its first second leaves its ID. A new claim of the same first row takes the next free second.
+    for offset in range(_GROUP_ID_SECONDS):
+        group_id = f"g-{started + timedelta(seconds=offset):%Y%m%dT%H%M%S}-{rows[0].commit[:8].lower()}"
+        path = _path(group_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with file_lock.exclusive(path.with_suffix(".lock")):
+            if path.exists() or (path.parent / "done" / path.name).exists():
+                continue
+            record = GroupRecord(group_id, tuple(members), pinned, pinned.start_tip, upstream_commit=upstream_commit,
+                                 contains=contains, scope=frozenset() if scope is None else scope,
+                                 claim_sequence=sequence)
+            _write(path, record)
+            return record
+    raise FileExistsError(f"Groups of {rows[0].commit[:10]} exist for each second from {started:%Y%m%dT%H%M%S}.")
+
+
+def active() -> dict[str, GroupRecord]:
+    """Read the active group records in claim order.
+
+    A record from before the claim sequence has sequence 0 and goes first, in ID order.
+    """
+    records: list[GroupRecord] = []
+    for path in sorted((state_dir() / "groups").glob("g-*.json")):
+        try:
+            records.append(load(path.stem))
+        except FileNotFoundError:
+            continue
+    return {record.group_id: record for record in sorted(records, key=lambda record: record.claim_sequence)}
+
+
+def _next_claim_sequence() -> int:
+    """Take the next claim number. The ID time can be ahead of the clock, so it cannot give the claim order."""
+    path = state_dir() / "groups" / "claim_sequence"
     path.parent.mkdir(parents=True, exist_ok=True)
     with file_lock.exclusive(path.with_suffix(".lock")):
-        if path.exists() or (path.parent / "done" / path.name).exists():
-            raise FileExistsError(f"Group {group_id} already exists.")
-        record = GroupRecord(group_id, tuple(members), pinned, pinned.start_tip, upstream_commit=upstream_commit,
-                             contains=contains, scope=frozenset() if scope is None else scope)
-        _write(path, record)
-    return record
+        try:
+            sequence = int(path.read_text(encoding="utf-8")) + 1
+        except FileNotFoundError:
+            sequence = 1
+        write_text_atomic(path, f"{sequence}\n")
+    return sequence
 
 
 def load(group_id: str) -> GroupRecord:
@@ -990,6 +1050,7 @@ class _MemberJSON(TypedDict):
     entry_receipts: list[str]
     completion_receipt: str
     request_id: NotRequired[str]
+    items: NotRequired[list[str]]
 
 
 class _PinnedJSON(TypedDict):
@@ -1039,6 +1100,7 @@ class _ConflictJSON(TypedDict):
     base_commit: str
     row_commits: list[str]
     row: str
+    alone: NotRequired[bool]
 
 
 class _FailureKeyJSON(TypedDict):
@@ -1103,6 +1165,7 @@ class _GroupJSON(TypedDict):
     run_count: int
     upstream_commit: NotRequired[str]
     plan_offset: NotRequired[int]
+    claim_sequence: NotRequired[int]
     _revision: int
     plan: bisect.PlanJSON | None
     evidence: list[_EvidenceJSON]
@@ -1128,7 +1191,8 @@ def _failure_key(data: _FailureKeyJSON) -> FailureKey:
 def _member(data: _MemberJSON) -> Member:
     return Member(Row(*data["row"]), data["line"], data["item"], data["title"], data["approved_by"],
                   data["approved_commit"], bisect.Outcome(data["outcome"]), data["published_tip"], tuple(data["failures"]),
-                  data["log"], tuple(data["entry_receipts"]), data["completion_receipt"], data.get("request_id", ""))
+                  data["log"], tuple(data["entry_receipts"]), data["completion_receipt"], data.get("request_id", ""),
+                  tuple(data.get("items", [])))
 
 
 def _command_json(command: bisect.CommandId) -> _CommandJSON:
@@ -1239,13 +1303,15 @@ def _read(path: Path) -> GroupRecord:
         failure_items=tuple(FailureItem(_failure_key(item["key"]), item["receipt"]) for item in data["failure_items"]),
         required_failure_items=tuple(_failure_key(key) for key in data["required_failure_items"]),
         contains=contains,
-        conflicts=tuple(bisect.MergeConflict(conflict["base_commit"], tuple(conflict["row_commits"]), conflict["row"])
+        conflicts=tuple(bisect.MergeConflict(conflict["base_commit"], tuple(conflict["row_commits"]), conflict["row"],
+                                             conflict.get("alone", False))
                         for conflict in data["conflicts"]),
         scope=frozenset(data["scope"]),
         returns=tuple(_return_entry(entry) for entry in data["returns"]),
         active=tuple(Row(*row) for row in data["active"]),
         upstream_commit=data.get("upstream_commit", ""),
         plan_offset=data.get("plan_offset", 0),
+        claim_sequence=data.get("claim_sequence", 0),
     )
     if plan is not None and record.plan_offset:
         ledger = record._planner_ledger(plan, record.ledger)  # pyright: ignore[reportPrivateUsage]

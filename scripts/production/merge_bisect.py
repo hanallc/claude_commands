@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from math import comb
@@ -103,9 +103,12 @@ class GateResult:
 
 @dataclass(frozen=True)
 class MergeConflict:
+    """A row that does not merge. A row with alone set does not merge on the run base by itself."""
+
     base_commit: str
     row_commits: tuple[str, ...]
     row: str
+    alone: bool = False
 
 
 @dataclass(frozen=True)
@@ -198,6 +201,7 @@ SUBSET_CANDIDATE_LIMIT = 64
 
 
 class _Stage(StrEnum):
+    WHOLE = "whole"
     MAIN = "main"
     BISECT = "bisect"
     CONFIRM_TIP = "confirm-tip"
@@ -285,6 +289,11 @@ def _ordered_rows(rows: tuple[str, ...], contains: Mapping[str, frozenset[str]])
     return tuple(ordered), MappingProxyType(ancestors)
 
 
+def merge_order(rows: tuple[str, ...], contains: Mapping[str, frozenset[str]]) -> tuple[str, ...]:
+    """The order in which the group gate merges its rows: each row after the rows it contains, else in the given order."""
+    return _ordered_rows(rows, contains)[0]
+
+
 def _split(rows: tuple[str, ...]) -> tuple[tuple[str, ...], ...]:
     middle = (len(rows) + 1) // 2
     return rows[:middle], rows[middle:]
@@ -356,7 +365,13 @@ def _record(plan: Plan, run: Run, result: GateResult | MergeConflict, *, reused:
     if isinstance(result, MergeConflict):
         if _key(plan, run) != (result.base_commit, result.row_commits) or result.row not in run.rows:
             raise ValueError("The conflict does not match the run.")
-        return replace(plan, conflicts=(*plan.conflicts, result))
+        plan = replace(plan, conflicts=(*plan.conflicts, result))
+        if not result.alone:
+            return plan
+        # The row goes back to its owner at once. The other pending rows run again as one whole run.
+        plan = _record_decision(plan, RowResult(result.row, Outcome.NEEDS_REBASE, conflict=result))
+        return replace(plan, stage=_Stage.WHOLE, parts=(), candidates=(), remaining=(),
+                       search=Search(runs_used=plan.search.runs_used))
     recorded = _record_gate(plan, run, result, reused=reused)
     if not result.complete and run.purpose is not Purpose.RECHECK:
         return replace(recorded, hold=Hold.HELD)
@@ -420,7 +435,7 @@ def published(plan: Plan, publish: Publish, tip: str) -> Plan:
     updated = replace(plan, base_commit=tip, action=None,
                       decided=(*plan.decided, *(RowResult(row, Outcome.MERGED) for row in publish.rows)))
     if plan.stage is not _Stage.BISECT:
-        if plan.stage is _Stage.MAIN:
+        if plan.stage in (_Stage.MAIN, _Stage.WHOLE):
             return _advance(replace(updated, stage=_Stage.RECHECK))
         updated = _restart_round(updated)
     return _advance(updated)
@@ -435,18 +450,47 @@ def _closed_rows(plan: Plan) -> frozenset[str]:
                      if decision.outcome in (Outcome.SENT_BACK, Outcome.HELD_WITH_ANCESTOR))
 
 
-def main_moved(plan: Plan, main_commit: str, scope: frozenset[str], *, base_commit: str | None = None) -> Plan:
-    """Keep past gate evidence and check the new pinned main first."""
+def return_unmerged(plan: Plan, base_commit: str, unmerged: Collection[str]) -> Plan:
+    """Send back each pending row whose commit is in unmerged: it does not merge on base_commit by itself."""
+    for row in plan.rows:
+        if row in _pending(plan) and plan.row_commits[row] in unmerged:
+            conflict = MergeConflict(base_commit, (plan.row_commits[row],), row, alone=True)
+            plan = _record_decision(replace(plan, conflicts=(*plan.conflicts, conflict)),
+                                    RowResult(row, Outcome.NEEDS_REBASE, conflict=conflict))
+    return plan
+
+
+def main_moved(plan: Plan, main_commit: str, scope: frozenset[str], *, base_commit: str | None = None,
+               unmerged: Collection[str] = ()) -> Plan:
+    """Keep past gate evidence and check the new pinned main first.
+
+    unmerged names the commits of pending rows that do not merge on the new base by themselves. Each such row
+    goes back at once, before any gate runs (List 2467: a main check has no rows, so it finds no conflict).
+    """
     if base_commit is None:
         base_commit = plan.base_commit if main_commit == plan.main_commit else main_commit
     base = base_commit
-    pending = tuple(row for row in plan.rows if row in _pending(plan))
-    moved = (base, main_commit) != (plan.base_commit, plan.main_commit)
+    plan = return_unmerged(plan, base, unmerged)
     pinned_rows = (frozenset(decision.row for decision in plan.decided if decision.outcome is Outcome.MERGED)
                    if main_commit != plan.main_commit else plan.pinned_rows)
+    if not _pending(plan):
+        return replace(plan, main_commit=main_commit, base_commit=base, scope=scope, hold=None, action=None,
+                       pinned_rows=pinned_rows, recheck_tree=None)
+    pending = tuple(row for row in plan.rows if row in _pending(plan))
+    moved = (base, main_commit) != (plan.base_commit, plan.main_commit)
     if moved:
-        parts = _split(pending) if len(pending) > 1 else ()
-        candidates = pending if len(pending) == 1 else ()
+        # A row that failed alone on any tree is a candidate, and the split parts stay, so a main that moves often
+        # cannot hold a row in the group for ever (group 7, Dec 11).
+        failed_alone = {observation.run.rows[0] for observation in plan.gates
+                        if len(observation.run.rows) == 1 and not observation.gate.green}
+        candidates = _with(tuple(row for row in plan.candidates if row in pending),
+                           tuple(row for row in pending if row in failed_alone))
+        rest = tuple(row for row in pending if row not in candidates)
+        parts = tuple(part for part in (tuple(row for row in part if row in rest) for part in plan.parts) if part)
+        unsplit = tuple(row for row in rest if not any(row in part for part in parts))
+        parts = (*parts, unsplit) if unsplit else parts
+        if len(parts) == 1 and len(parts[0]) == 1:
+            candidates, parts = (*candidates, *parts[0]), ()
     else:
         parts, candidates = plan.parts, plan.candidates
     return _advance(replace(plan, main_commit=main_commit, base_commit=base, scope=scope, hold=None,
@@ -553,6 +597,10 @@ def _gate(plan: Plan, history: _History, run: Run, *, confirm: bool = False) -> 
     return run
 
 
+def _with(candidates: tuple[str, ...], rows: tuple[str, ...]) -> tuple[str, ...]:
+    return (*candidates, *(row for row in rows if row not in candidates))
+
+
 def _offer(plan: Plan, run: Run, observation: _Observation) -> Plan:
     if (run.base_commit != plan.base_commit or not observation.gate.green
             or (observation.gate.selected and not any(entry.run_id == observation.run_id for entry in plan.ledger))
@@ -627,7 +675,8 @@ def _decision(plan: Plan, history: _History, row: str, main_run: Run, isolated: 
 def _record_decision(plan: Plan, decision: RowResult) -> Plan:
     descendants = tuple(RowResult(row, Outcome.HELD_WITH_ANCESTOR, with_rows=(decision.row,))
                         for row in plan.rows if row in _pending(plan) and decision.row in plan.contains[row]
-                        and decision.outcome is Outcome.SENT_BACK)
+                        and (decision.outcome is Outcome.SENT_BACK
+                             or decision.conflict is not None and decision.conflict.alone))
     return replace(plan, decided=(*plan.decided, decision, *descendants))
 
 
@@ -665,6 +714,18 @@ def _advance(plan: Plan) -> Plan:
     while True:
         pending = _pending(plan)
         match plan.stage:
+            case _Stage.WHOLE:
+                rows = tuple(row for row in plan.rows if row in pending)
+                if not rows:
+                    return plan
+                run = _run(plan, Purpose.BISECT, rows)
+                gate = _gate(plan, history, run)
+                if isinstance(gate, Run):
+                    return replace(plan, action=gate)
+                if isinstance(gate, _Observation) and gate.gate.green and history.executed(gate):
+                    return _offer(plan, run, gate)
+                plan = replace(plan, stage=_Stage.MAIN, parts=_split(rows) if len(rows) > 1 else (),
+                               candidates=rows if len(rows) == 1 else ())
             case _Stage.MAIN:
                 run = Run(Purpose.MAIN, plan.main_commit, ())
                 gate = _gate(plan, history, run, confirm=True)
@@ -674,6 +735,10 @@ def _advance(plan: Plan) -> Plan:
                     return replace(plan, hold=Hold.HELD)
                 if not gate.gate.green:
                     return replace(plan, hold=Hold.MAIN_RED)
+                if plan.candidates and plan.parts:
+                    # A row that failed alone before a main move is checked on the new main first.
+                    plan = replace(plan, stage=_Stage.CONFIRM_MAIN, remaining=plan.candidates)
+                    continue
                 plan = replace(plan, stage=_Stage.BISECT)
             case _Stage.BISECT:
                 if not plan.parts:
@@ -693,7 +758,7 @@ def _advance(plan: Plan) -> Plan:
                 if len(rows) > 1:
                     plan = replace(plan, parts=(*_split(rows), *rest))
                 else:
-                    plan = replace(plan, parts=tuple(rest), candidates=(*plan.candidates, *rows))
+                    plan = replace(plan, parts=tuple(rest), candidates=_with(plan.candidates, rows))
             case _Stage.CONFIRM_TIP:
                 if not plan.remaining:
                     candidates = plan.candidates
@@ -733,7 +798,8 @@ def _advance(plan: Plan) -> Plan:
                     return _offer(plan, run, gate)
             case _Stage.CONFIRM_MAIN:
                 if not plan.remaining:
-                    plan = replace(plan, stage=_Stage.RECHECK)
+                    plan = replace(plan, stage=_Stage.BISECT if plan.parts else _Stage.RECHECK,
+                                   candidates=tuple(row for row in plan.candidates if row in pending))
                     continue
                 row, *rest = plan.remaining
                 if row not in pending:
@@ -856,6 +922,7 @@ class _ConflictJSON(TypedDict):
     base_commit: str
     row_commits: list[str]
     row: str
+    alone: NotRequired[bool]
 
 
 class _LedgerJSON(TypedDict):
@@ -965,11 +1032,15 @@ def _read_run(data: _RunJSON) -> Run:
 
 
 def _conflict_json(conflict: MergeConflict) -> _ConflictJSON:
-    return {"base_commit": conflict.base_commit, "row_commits": list(conflict.row_commits), "row": conflict.row}
+    data: _ConflictJSON = {"base_commit": conflict.base_commit, "row_commits": list(conflict.row_commits),
+                           "row": conflict.row}
+    if conflict.alone:
+        data["alone"] = True
+    return data
 
 
 def _conflict(data: _ConflictJSON) -> MergeConflict:
-    return MergeConflict(data["base_commit"], tuple(data["row_commits"]), data["row"])
+    return MergeConflict(data["base_commit"], tuple(data["row_commits"]), data["row"], data.get("alone", False))
 
 
 def _ledger_json(entry: LedgerEntry) -> _LedgerJSON:

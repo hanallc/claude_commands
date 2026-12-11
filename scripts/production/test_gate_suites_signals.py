@@ -215,6 +215,31 @@ class MergeGateSignalsTests(GateSuitesFixture):
         recovery.folders.append(str(folder))
         return folder
 
+    def test_recovery_saves_the_token_removal_before_returning_it(self) -> None:
+        self.supply_jobserver(b"")
+        fifo = Path(self.environment["BUILDLOG_JOBSERVER_FIFO"])
+        status = fifo.stat()
+        token = gate.HeldGateToken(str(fifo), status.st_dev, status.st_ino, b"Q".hex())
+        path = self.state / "dead-token-owner.json"
+        recovery = gate.GateRecovery(path, str(self.checkout), 5_000_001, "dead", tokens=[token])
+        recovery.save()
+        save = gate.GateRecovery.save
+
+        def fail_token_save(record: gate.GateRecovery) -> None:
+            if not record.tokens:
+                raise OSError("cannot save the token removal")
+            save(record)
+
+        with (mock.patch.dict(os.environ, self.environment, clear=True),
+              mock.patch.object(gate, "process_start", return_value=Gone())):
+            with (mock.patch.object(gate.GateRecovery, "save", new=fail_token_save),
+                  self.assertRaisesRegex(OSError, "cannot save the token removal")):
+                gate.recover_gate_record(path)
+            self.assertEqual(self.jobserver_tokens(), b"")
+            gate.recover_gate_record(path)
+            gate.recover_gate_record(path)
+        self.assertEqual(self.jobserver_tokens(), b"Q")
+
     def test_recovery_kills_a_term_ignoring_member_after_its_leader_ends(self) -> None:
         self.supply_jobserver(b"Q")
         source = """import subprocess, sys

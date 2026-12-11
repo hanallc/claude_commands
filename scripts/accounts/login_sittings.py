@@ -213,9 +213,7 @@ def login_dates(rows: object, machine: str) -> tuple[LoginEnd, ...]:
 
 
 def local_dates(machine: str) -> tuple[LoginEnd, ...]:
-    """Use the same stored rows as the accounts status command."""
-    reading = accounts.read_status(source=accounts.StoredUsageOnly())
-    return _status_dates(reading, machine)
+    return tuple(LoginEnd(machine, date.label, date.at) for date in accounts.read_stored_claude_login_dates())
 
 
 def _status_dates(reading: accounts.StatusReading, machine: str) -> tuple[LoginEnd, ...]:

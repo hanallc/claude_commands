@@ -7,6 +7,7 @@ import inspect
 import json
 import os
 import select
+import shlex
 import shutil
 import subprocess
 import sys
@@ -16,6 +17,7 @@ from collections.abc import Callable, Generator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 from typing import BinaryIO, Literal, TextIO, TypedDict, cast, final, override
 from unittest.mock import patch
@@ -50,6 +52,22 @@ def setUpModule() -> None:
 
 def fail_worker_after_prompt() -> None:
     raise SystemExit(1)
+
+
+def record_worker_assignments(test: unittest.TestCase) -> list[Callable[[], subprocess.CompletedProcess[str]]]:
+    """Save the worker commands so a test can retry the same pass ID."""
+    recorded: list[Callable[[], subprocess.CompletedProcess[str]]] = []
+    original = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
+
+    def run(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+        if (len(command) > 2 and command[2] == "assign"
+                and Path(command[1]).resolve() == ROOT / "scripts/production/worker.py"):
+            env = cast(dict[str, str], options["env"])
+            recorded.append(partial(original, command.copy(), env=env.copy(), capture_output=True, text=True))
+        return original(command, **options)
+
+    _ = test.enterContext(patch.object(subprocess, "run", side_effect=run))
+    return recorded
 
 
 class RepairState(TypedDict):
@@ -735,6 +753,7 @@ with ExitStack() as cleanup:
                     self.assertEqual((reply.read_bytes(), reply.stat().st_mtime_ns), saved)
 
     def test_review_stage_two_uses_its_own_done_line_and_reuses_both_receipts(self) -> None:
+        commands = record_worker_assignments(self)
         summary = self.phase / "review_summary_1.txt"
         summary.parent.mkdir(parents=True)
         write_text_atomic(summary, "The previous full report.\n")
@@ -771,14 +790,14 @@ with ExitStack() as cleanup:
         saved = summary.read_bytes(), (self.phase / "review_status_1").read_bytes()
         notices = self.fixture.agent.notices.copy()
         self.fixture.agent.notice_failures = 1
-        settled = self.launch_review()
+        settled = commands[0]()
         self.assertEqual(settled.returncode, 0, settled.stdout + settled.stderr)
         self.assertEqual(self.fixture.agent.notice_failures, 1)
         self.assertEqual((self.phase / "review_status_1").read_bytes(), saved[1])
         self.assertEqual(summary.read_bytes(), saved[0])
         self.assertEqual(self.fixture.agent.submitted, [first, second])
         self.assertEqual(self.fixture.agent.notices, notices)
-        repeated = self.launch_review()
+        repeated = commands[0]()
         self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
         self.assertEqual(self.fixture.agent.submitted, [first, second])
         self.assertEqual(self.fixture.agent.notices, notices)
@@ -786,6 +805,7 @@ with ExitStack() as cleanup:
         self.assertEqual(self.fixture.prompt.read_bytes(), prompt)
 
     def test_review_stage_two_retry_waits_for_the_submitted_turn_without_another_prompt(self) -> None:
+        commands = record_worker_assignments(self)
         first = self.launch_review()
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         write_text_atomic(self.ready, "ready\n")
@@ -793,7 +813,7 @@ with ExitStack() as cleanup:
         self.assertEqual(self.fixture.finish("review", turn_end.EventKind.STAGE_READY), turn_end.TurnOutcome.SUBMITTED)
         submitted = self.fixture.agent.submitted.copy()
         self.assertEqual(len(submitted), 2)
-        repeated = self.launch_review()
+        repeated = commands[0]()
         self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
         self.assertEqual(self.fixture.agent.submitted, submitted)
         self.assertEqual(self.fixture.agent.waited, [])
@@ -1434,7 +1454,39 @@ class AssignLauncherTests(HookAssignmentFixture):
                 self.assertEqual(len(self.native.fixture.world.launches), launches + 1)
 
 
+    def test_restore_retries_the_recorded_pass_before_the_first_prompt(self) -> None:
+        opened = self.native.opened("impl")
+        with patch.object(progress_history, "save_dispatch_delivery", side_effect=SystemExit(worker.ExitCode.UNCERTAIN)):
+            failed = self.launch("implement", "--to", "impl")
+        self.assertEqual(failed.returncode, worker.ExitCode.UNCERTAIN, failed.stdout + failed.stderr)
+        self.assertEqual(self.turn_starts, 0)
+        passed = worker_panes.worker_pass(opened.row, self.session_dir)
+        self.assertNotIn("delivery", passed)
+        parent = self.native.fixture.parent
+        director = herdr.TabSession("director-pane", "unit", "workspace", str(parent.current_session))
+        world = self.native.fixture.world
+        with (patch.object(world, "tab_sessions", return_value=[director]),
+              patch.object(world, "prompt") as instruction):
+            self.assertIs(worker.restore(parent.id, only=frozenset({opened.row.id})), worker.ExitCode.OK)
+        instruction.assert_called_once()
+        message = cast(str, instruction.call_args.args[1])
+        command = shlex.split(message.split("Run this saved command from your session shell: ", 1)[1])
+        self.assertEqual(command[:2], ["bash", str(ASSIGN)])
+        self.write_phase_prompt("7", "Assignment core", "Implement a different change.")
+        resumed = invoke_assignment(command[2:], os.environ.copy())
+        self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+        self.assertEqual(self.turn_starts, 1)
+        self.assertIn(f"DONE {passed['instance_id']}\n", self.turn_inputs[0])
+        saved_prompt = Path(pass_record.assignment_delivery_prompt(self.turn_inputs[0]))
+        self.assertIn("Implement the assigned change.", saved_prompt.read_text())
+        self.assertEqual(worker_panes.worker_pass(opened.row, self.session_dir)["instance_id"], passed["instance_id"])
+        self.assertIs(self.native.finish("impl"), turn_end.TurnOutcome.DONE)
+        repeated = invoke_assignment(command[2:], os.environ.copy())
+        self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
+        self.assertEqual(self.turn_starts, 1)
+
     def test_incomplete_dispatch_rerun_keeps_its_pass_and_only_waits(self) -> None:
+        commands = record_worker_assignments(self)
         self.native.agent.without_done = True
         first = self.launch()
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
@@ -1449,7 +1501,7 @@ class AssignLauncherTests(HookAssignmentFixture):
         self.native.fixture.world.locations[pane]["agent_status"] = "working"
         self.native.agent.without_done = False
         self.native.agent.finish_after = 1
-        repeated = self.launch()
+        repeated = commands[0]()
         self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
         self.native.agent.complete(pane)
         self.assertEqual(self.native.finish("impl"), turn_end.TurnOutcome.DONE)
@@ -1461,6 +1513,7 @@ class AssignLauncherTests(HookAssignmentFixture):
         self.assertEqual(sum(event.get("event_type") == "pass_started" for event in self.events()), 1)
 
     def test_unnamed_assignment_finishes_the_selected_workers_pass_and_artifacts(self) -> None:
+        commands = record_worker_assignments(self)
         opened = self.native.opened("impl2")
         dispatch = progress_history.begin_dispatch(self.session_dir, slot="impl2", phase="7", role="impl",
             worker_name="impl2", worker_id=opened.row.id, launcher_command=["previous-launcher"],
@@ -1474,7 +1527,7 @@ class AssignLauncherTests(HookAssignmentFixture):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         submitted = self.native.agent.submitted.copy()
         self.native.fixture.world.locations[submitted[0][0]]["agent_status"] = "working"
-        repeated = invoke_assignment(arguments, os.environ.copy())
+        repeated = commands[0]()
         self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
         self.assertEqual(self.native.agent.submitted, submitted)
         self.assertEqual(self.native.finish("impl2"), turn_end.TurnOutcome.DONE)
@@ -1953,15 +2006,19 @@ class AssignLauncherTests(HookAssignmentFixture):
         _ = self.successful("implement", "--phase", "as-built")
         _ = self.successful("implement", "--phase", "as-built")
 
-        self.assertEqual(self.turn_starts, 1)
+        self.assertEqual(self.turn_starts, 2)
         after = read_object(state_path)
         self.assertEqual(recorder_state.open_phases(after), [])
         self.assertEqual(after["phase"], before["phase"])
         self.assertEqual([event for event in self.events() if str(event["event_type"]).startswith("phase_")], phase_events)
-        started, = [event for event in self.events() if event["event_type"] == "pass_started"]
-        finished, = [event for event in self.events() if event["event_type"] == "pass_finished"]
-        self.assertEqual((started["phase_id"], started["phase_instance_id"]), ("as-built", ""))
-        self.assertEqual((finished["pass_instance_id"], finished["status"]), (started["pass_instance_id"], "completed"))
+        started = [event for event in self.events() if event["event_type"] == "pass_started"]
+        finished = [event for event in self.events() if event["event_type"] == "pass_finished"]
+        self.assertEqual([(event["phase_id"], event["phase_instance_id"]) for event in started],
+                         [("as-built", ""), ("as-built", "")])
+        first_id, second_id = (event["pass_instance_id"] for event in started)
+        self.assertNotEqual(first_id, second_id)
+        self.assertEqual([(event["pass_instance_id"], event["status"]) for event in finished],
+                         [(first_id, "completed"), (second_id, "completed")])
         directory = self.session_dir / "phases/as-built"
         self.assertEqual((directory / "impl_status").read_text(), "done\n")
         self.assertFalse((directory / "phase_baseline").exists())
@@ -2098,7 +2155,7 @@ class AssignLauncherTests(HookAssignmentFixture):
         self.assertIn("fixture", summary.read_text())
         self.assertEqual((summary.parent / f"{name}_status_contract_1").read_text(), "done\n")
 
-    def test_style_assignment_is_prepared_and_captured_through_assign_on_retry(self) -> None:
+    def test_identical_style_assignments_prepare_a_new_diff(self) -> None:
         self.prepare_style_project()
         _ = (self.project / "new.rs").write_text("fn first() {}\n")
         outcomes = ["Error", "Findings"]
@@ -2121,10 +2178,10 @@ class AssignLauncherTests(HookAssignmentFixture):
         name, record = next(iter(self.assignment_records().items()))
         before = prepared[0].read_bytes()
         _ = (self.project / "new.rs").write_text("fn second() {}\n")
-        _ = self.successful("review", "--to", name, "--pass", "2", "--style-since", "HEAD")
+        _ = self.successful("review", "--lens", "contract", "--style-since", "HEAD")
         self.assertEqual(read_object(phase / "style_review_state.json")["state"], "complete")
         self.assertIn("Style review: Findings", (phase / "phase_style_review.md").read_text())
-        self.assertIn("fixture finding", (phase / f"{name}_summary_2.txt").read_text())
+        self.assertIn("fixture finding", (phase / f"{name}_summary_contract_1.txt").read_text())
         self.assertNotEqual(prepared[0].parent, prepared[1].parent)
         self.assertEqual(prepared[0].read_bytes(), before)
         self.assertIn("+fn second", prepared[1].read_text())
@@ -2228,8 +2285,9 @@ class AssignLauncherTests(HookAssignmentFixture):
         output = Path(str(passed["prompt_file"]))
         original = output.read_bytes(), output.stat().st_ino
 
-        retry = self.launch("implement", "--to", "impl")
-        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        duplicate = self.launch("implement", "--to", "impl")
+        self.assertEqual(duplicate.returncode, worker.ExitCode.BUSY, duplicate.stdout + duplicate.stderr)
+        self.assertEqual(len(duplicate.stderr.splitlines()), 1)
         self.assertEqual(worker_panes.worker_pass(row, self.session_dir)["prompt_file"], str(output))
 
         self.native.fixture.world.locations[pane]["agent_status"] = "idle"
@@ -2241,6 +2299,7 @@ class AssignLauncherTests(HookAssignmentFixture):
         self.assertEqual(worker_panes.worker_pass(row, self.session_dir)["instance_id"], passed["instance_id"])
 
     def test_scratch_cleanup_keeps_only_prompts_that_a_dispatch_can_retry(self) -> None:
+        commands = record_worker_assignments(self)
         self.native.agent.finish_after = 100
         first = self.launch("implement", "--to", "impl")
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
@@ -2255,12 +2314,13 @@ class AssignLauncherTests(HookAssignmentFixture):
         remove_run_scratch.remove_assignment_prompts(self.session_dir)
         self.assertFalse(stale.exists())
         self.assertEqual(prompt.read_bytes(), saved)
-        retry = self.launch("implement", "--to", "impl")
+        retry = commands[0]()
         self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
         self.assertEqual(len(self.native.agent.submitted), 1)
         self.assertEqual(worker_panes.worker_pass(row, self.session_dir)["prompt_file"], str(prompt))
 
     def test_busy_launch_preserves_the_completed_slot_status(self) -> None:
+        commands = record_worker_assignments(self)
         _ = self.successful()
         status = self.session_dir / "phases/7/impl_status"
         self.assertEqual(status.read_text(), "done\n")
@@ -2364,7 +2424,7 @@ class AssignLauncherTests(HookAssignmentFixture):
                      "--prompt", str(self.prompt), "--paths", str(self.paths), "--session-dir", str(self.session_dir)]
         for case in ("idle alternate", "repeat on the alternate"):
             with self.subTest(state=case):
-                result = invoke_assignment(arguments, os.environ.copy())
+                result = invoke_assignment(arguments, os.environ.copy()) if case == "idle alternate" else commands[-1]()
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(self.turn_starts, 3)
                 self.assertEqual(self.native.agent.submitted[-1][0], alternate.pane)
@@ -2400,6 +2460,7 @@ class AssignLauncherTests(HookAssignmentFixture):
         self.assertNotIn("launcher_pid", next(iter(self.assignment_records().values())))
 
     def test_confirmed_retry_keeps_running_status_after_a_delayed_launch_failure(self) -> None:
+        commands = record_worker_assignments(self)
         opened = self.native.opened()
         self.native.agent.error = "agent_prompt_stalled"
         failed = self.launch()
@@ -2409,7 +2470,8 @@ class AssignLauncherTests(HookAssignmentFixture):
         passed = worker_panes.worker_pass(opened.row, self.session_dir)
         self.assertEqual(passed["status"], "active")
         self.native.agent.error = ""
-        _ = self.successful()
+        retry = commands[0]()
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
         self.assertEqual(self.turn_starts, 1)
         confirmed = worker_panes.worker_pass(opened.row, self.session_dir)
         self.assertEqual(confirmed["instance_id"], passed["instance_id"])
@@ -2485,6 +2547,7 @@ class AssignLauncherTests(HookAssignmentFixture):
         self.assert_retry_saves_remapped_status_path("refused")
 
     def assert_retry_saves_remapped_status_path(self, pass_status: Literal["active", "refused"]) -> None:
+        commands = record_worker_assignments(self)
         opened = self.native.opened("impl2")
         arguments = ["--role", "implement", "--cwd", str(self.project), "--phase", "7",
                      "--prompt", str(self.prompt), "--paths", str(self.paths), "--session-dir", str(self.session_dir)]
@@ -2501,7 +2564,7 @@ class AssignLauncherTests(HookAssignmentFixture):
         passed["status"] = pass_status
         write_text_atomic(state_path, json.dumps(state))
         write_text_atomic(status, "running\n")
-        retried = invoke_assignment(arguments, os.environ.copy())
+        retried = commands[0]()
         self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
         saved = worker_panes.worker_pass(opened.row, self.session_dir)
         self.assertEqual(saved["instance_id"], passed["instance_id"])
