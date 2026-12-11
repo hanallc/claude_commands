@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from typing import cast
+from typing import Literal, cast
 import unittest
 from unittest import mock
 
@@ -109,3 +109,67 @@ class BumpGateTests(unittest.TestCase):
             for argv in notices:
                 self.assertIn("Bump gate blocked: unit; tip tip; test: No enabled build target can run this Claude gate.",
                               argv[argv.index("--text") + 1])
+
+
+class RetryPlacementTests(unittest.TestCase):
+    """List 2467: a bump gate that ran no tests because placement failed can run once more."""
+
+    def blocked_record(self, root: Path, detail: str) -> Path:
+        record = bump_record(root)
+        record.update(result="blocked", detail=f"test: merge test 1 {detail}. Gate status 79. Log x",
+                      delivered_to=["unit", "showrunner"], pid=7, proc_start="1")
+        path = root / "bump-gate.json"
+        checkpoint_gate.save_record(path, record)
+        return path
+
+    def retry(self, path: Path) -> tuple[int, mock.MagicMock]:
+        from scripts.production import merge_checkpoint
+
+        item = copies.submitted_item("L2467")
+        with (mock.patch.object(merge_checkpoint, "resolved_job_item", return_value=item),
+              mock.patch.object(merge_checkpoint, "launch_gate", return_value="") as launch):
+            return bump_gate.retry_placement(path), launch
+
+    def test_a_placement_fault_starts_the_gate_once_more_in_a_new_scope(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = self.blocked_record(root, checkpoint_gate.PLACEMENT_FAULT)
+            code, launch = self.retry(path)
+            self.assertEqual(code, 0)
+            launch.assert_called_once()
+            launched_path, record, merge_head, checkout, environment = cast(
+                tuple[Path, checkpoint_gate.BumpGateRecord, str, Path, dict[str, str]], launch.call_args.args)
+            self.assertEqual((launched_path, merge_head, checkout), (path, "tip", root))
+            self.assertEqual((record["result"], record["detail"], record["delivered_to"], record["pid"],
+                              record.get("placement_retry")), ("pending", "", [], 0, True))
+            for key, value in copies.item_environment(copies.submitted_item("L2467")).items():
+                self.assertEqual(environment[key], value)
+
+    def test_a_second_placement_fault_starts_no_run(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = self.blocked_record(root, checkpoint_gate.PLACEMENT_FAULT)
+            record = checkpoint_gate.read_record(path)
+            record["placement_retry"] = True
+            checkpoint_gate.save_record(path, record)
+            code, launch = self.retry(path)
+            self.assertEqual(code, 2)
+            launch.assert_not_called()
+            self.assertEqual(checkpoint_gate.read_record(path)["result"], "blocked")
+
+    def test_a_gate_with_a_test_result_starts_no_run(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cases: tuple[tuple[Literal["blocked", "red", "green"], str], ...] = (
+                ("blocked", "could not start"), ("red", checkpoint_gate.PLACEMENT_FAULT),
+                ("green", checkpoint_gate.PLACEMENT_FAULT))
+            for result, detail in cases:
+                with self.subTest(result=result):
+                    path = self.blocked_record(root, detail)
+                    record = checkpoint_gate.read_record(path)
+                    record["result"] = result
+                    checkpoint_gate.save_record(path, record)
+                    code, launch = self.retry(path)
+                    self.assertEqual(code, 2)
+                    launch.assert_not_called()
+                    self.assertEqual(checkpoint_gate.read_record(path)["result"], result)

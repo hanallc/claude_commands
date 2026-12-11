@@ -188,6 +188,8 @@ Require the worker to return that receipt and the pushed tip.
 Read the gate result from buildlog `gate_runs` by the tip commit, not from a log.
 Adopt an existing supervisor after restart; do not start a second gate for its tip.
 Keep the urgent order active until its required gate passes.
+A gate blocked with "could not complete placement" ran no tests.
+Start it once more with `bump_gate.py --record <step record> --retry-placement`.
 </MergeBumps>
 
 ## Builds and promotion

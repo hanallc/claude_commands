@@ -308,6 +308,9 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   Completion and delivery compare the current tip, pid, and process start under `checkpoint_gate.record_lock`.
   A replaced runner cannot publish a result or deliver a notice.
   Red results reach the unit and showrunner; green results reach the showrunner.
+  A gate blocked by a placement fault ran no tests.
+  `bump_gate.py --record <step record> --retry-placement` starts it once more in a new `builds.slice` scope.
+  The command refuses any other result, and a second placement fault.
   Delivery resolves current sessions from the recorded fixed owner and unit ids.
   Each successful recipient is saved, and a failed send gets one retry.
   `MERGE_CHECKPOINT_SEND` selects the sender for tests.

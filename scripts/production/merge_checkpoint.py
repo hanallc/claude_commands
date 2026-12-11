@@ -1632,6 +1632,11 @@ def _merge_job_item(list_item: str | None, checkout: Path, commit: str, owner: s
         raise checkpoint_gate.Stop("test", "blocked", str(error), "Resubmit the checkpoint with --list-item.") from error
 
 
+def resolved_job_item(checkout: Path, commit: str, owner: staff.StaffId) -> ItemRecord:
+    """The item of a gate job when only the commit is known: its trailers decide."""
+    return _merge_job_item(None, checkout, commit, owner)
+
+
 def _checkpoint_item(request: MergeRequest) -> ItemRecord:
     """The item of the gate jobs: the request item, else the first item that the queue row saved (astra P2-6)."""
     list_item = request.list_item or (request.items[0] if request.items else None)
@@ -2539,6 +2544,33 @@ def gate_scope(merge_head: str) -> GateScope:
     return GateScope(unit, prefix)
 
 
+def launch_gate(path: Path, record: checkpoint_gate.BumpGateRecord, merge_head: str, checkout: Path,
+                environment: Mapping[str, str]) -> str:
+    """Save the record and start its gate in a new scope. Return the start failure, else "".
+
+    The caller holds the record lock.
+    """
+    checkpoint_gate.save_record(path, record)
+    with Path(record["log"]).open("a", encoding="utf-8") as output:
+        try:
+            scope = gate_scope(merge_head)
+            process = subprocess.Popen(
+                [*scope.prefix, PYTHON, str(Path(__file__).with_name("bump_gate.py").resolve()), "--record", str(path)],
+                cwd=checkout, stdin=subprocess.DEVNULL,
+                stdout=output, stderr=subprocess.STDOUT, start_new_session=True, env=scope.environment(environment),
+            )
+            record["scope"] = scope.unit
+            record["pid"] = process.pid
+            record["proc_start"] = sessions.process_start(process.pid) or ""
+            checkpoint_gate.save_record(path, record)
+            return ""
+        except OSError as error:
+            record["result"] = "red"
+            record["detail"] = f"start failed: {error}"
+            checkpoint_gate.save_record(path, record)
+            return record["detail"]
+
+
 def start_gate(request: MergeRequest, paths: tuple[str, ...], merge_head: str, tip: str) -> None:
     """Record and launch at most one gate for this tip, without delivering notices."""
     path = production_checkpoint_step_record(request.production, merge_head, "bump-gate")
@@ -2576,25 +2608,7 @@ def start_gate(request: MergeRequest, paths: tuple[str, ...], merge_head: str, t
                         return
         if not resume_delivery:
             environment = {**os.environ, **copies.item_environment(_checkpoint_item(request))}
-            checkpoint_gate.save_record(path, record)
-            with log.open("a", encoding="utf-8") as output:
-                try:
-                    scope = gate_scope(merge_head)
-                    process = subprocess.Popen(
-                        [*scope.prefix,
-                         PYTHON, str(Path(__file__).with_name("bump_gate.py").resolve()), "--record", str(path)],
-                        cwd=request.production.checkout, stdin=subprocess.DEVNULL,
-                        stdout=output, stderr=subprocess.STDOUT, start_new_session=True, env=scope.environment(environment),
-                    )
-                    record["scope"] = scope.unit
-                    record["pid"] = process.pid
-                    record["proc_start"] = sessions.process_start(process.pid) or ""
-                    checkpoint_gate.save_record(path, record)
-                except OSError as error:
-                    launch_failure = f"start failed: {error}"
-                    record["result"] = "red"
-                    record["detail"] = launch_failure
-                    checkpoint_gate.save_record(path, record)
+            launch_failure = launch_gate(path, record, merge_head, request.production.checkout, environment)
     if resume_delivery or launch_failure:
         if launch_failure:
             with Path(record["log"]).open("a", encoding="utf-8") as output:
@@ -3658,7 +3672,7 @@ def run_batch_probes(red: BatchRed, commits: Sequence[str]) -> tuple[subprocess.
             return results
     except (build_folders.CommandPublicationRefused, build_folders.PublicationNameHeld,
             build_folders.BuildFolderClaimHeld, build_folders.CopySourceBusy) as error:
-        detail = f"batch module probe could not complete placement. Gate status {GATE_PRELAUNCH_REFUSED_STATUS}. {error}"
+        detail = f"batch module probe {checkpoint_gate.PLACEMENT_FAULT}. Gate status {GATE_PRELAUNCH_REFUSED_STATUS}. {error}"
         raise checkpoint_gate.Stop("test", "blocked", detail, f"Check the gate placement in {red.log}.") from error
     except (copies.CopyError, scratch.ScratchError) as error:
         raise checkpoint_gate.Stop("batch probe", "held", str(error), str(error)) from error

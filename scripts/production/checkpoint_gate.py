@@ -598,7 +598,7 @@ def stop_test_without_result(step: CheckpointTestStep, result: subprocess.Comple
         raise Stop("test", "blocked", f"{step.label} waits for launch settlement with gate status {result.returncode}. Log {log}",
                    f"Check the launch settlement in {log}.")
     if result.returncode in (GATE_MACHINE_FAILURE_STATUS, GATE_PRELAUNCH_REFUSED_STATUS):
-        raise Stop("test", "blocked", f"{step.label} could not complete placement. Gate status {result.returncode}. Log {log}",
+        raise Stop("test", "blocked", f"{step.label} {PLACEMENT_FAULT}. Gate status {result.returncode}. Log {log}",
                    f"Check the gate placement in {log}.")
     if merge_head and result.returncode in (copies.COPY_ERROR_STATUS, 127):
         raise Stop("test", "blocked", f"{step.label} could not start. Copy status {result.returncode}. Log {log}",
@@ -946,6 +946,10 @@ def test_passed(result: subprocess.CompletedProcess[str]) -> bool:
     return result.returncode == 0
 
 
+# The detail of a gate that ran no tests because placement failed; such a bump gate can run once more.
+PLACEMENT_FAULT = "could not complete placement"
+
+
 class BumpGateRecord(TypedDict):
     """The gate plan and its process or completed result, owned by one merge."""
 
@@ -971,6 +975,8 @@ class BumpGateRecord(TypedDict):
     proc_start: str
     # The transient unit under builds.slice that holds the gate; older records have none.
     scope: NotRequired[str]
+    # True after the one run again that a placement fault allows.
+    placement_retry: NotRequired[bool]
     result: Literal["pending", "green", "red", "blocked"]
     detail: str
     log: str
