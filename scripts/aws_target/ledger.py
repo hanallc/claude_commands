@@ -5998,8 +5998,10 @@ class _GateCapacityHistory:
 
 _JOURNAL_BLOCK_BYTES = 1 << 20
 _GATE_INDEX_SEGMENT_BYTES = 4 << 20
+_JOURNAL_DIGEST_BYTES = sha256().digest_size
 _CAPACITY_FIELDS = ('time', 'result', 'attempt', 'error_code', 'region', 'instance_type', 'availability_zone',
                     'launched_at')
+type _IndexedJournalRow = tuple[int, bytes, dict[str, object]]
 
 
 def _journal_lines(stream: BinaryIO, start: int, end: int) -> Iterator[tuple[int, bytes]]:
@@ -6032,15 +6034,15 @@ def _capacity_row(row: Mapping[str, object]) -> Mapping[str, object]:
 
 
 class _JournalRows(Sequence[Mapping[str, object]]):
-    """Read stripped launch rows from the journal by their byte offsets. Keep no rows in memory."""
+    """Read launch rows by byte offset and use their digests to detect changes."""
 
-
-    def __init__(self, path: Path, file: tuple[int, int], end: int, offsets: array[int],
+    def __init__(self, path: Path, file: tuple[int, int], end: int, offsets: array[int], digests: bytes,
                  tail: Mapping[str, object] | None = None) -> None:
         self._path: Path = path
         self._file: tuple[int, int] = file
         self._end: int = end
         self._offsets: array[int] = offsets
+        self._digests: bytes = digests
         # A last line with no newline can change when a writer repairs it. Keep that one row as read.
         self._tail: Mapping[str, object] | None = tail
 
@@ -6072,11 +6074,16 @@ class _JournalRows(Sequence[Mapping[str, object]]):
             return
         tail = len(self._offsets) - 1 if self._tail is not None else -1
         with self._open() as stream:
-            for position, (offset, line) in enumerate(_journal_lines(stream, self._offsets[first], self._end), first):
+            lines = _journal_lines(stream, self._offsets[first], self._end)
+            for position in range(first, len(self._offsets)):
                 if position == tail and self._tail is not None:
-                    yield offset, self._end, self._tail
-                    return
-                yield offset, offset + len(line), _LaunchRowView.from_row(_journal_row(line))
+                    yield self._offsets[position], self._end, self._tail
+                    break
+                found = next(lines, None)
+                if found is None:
+                    raise SpendingInputsChanged(f'{self._path.name} changed after the read')
+                offset, line = found
+                yield offset, offset + len(line), self._read_row(position, line)
 
     def rows_at(self, positions: Iterable[int]) -> Iterator[Mapping[str, object]]:
         """Read the rows at the positions, in the given order."""
@@ -6095,15 +6102,21 @@ class _JournalRows(Sequence[Mapping[str, object]]):
                 line = stream.read(end - start)
                 if len(line) != end - start:
                     raise SpendingInputsChanged(f'{self._path.name} changed after the read')
-                yield _LaunchRowView.from_row(_journal_row(line))
+                yield self._read_row(position, line)
+
+    def _read_row(self, position: int, line: bytes) -> Mapping[str, object]:
+        digest_at = position * _JOURNAL_DIGEST_BYTES
+        if sha256(line).digest() != self._digests[digest_at:digest_at + _JOURNAL_DIGEST_BYTES]:
+            raise SpendingInputsChanged(f'{self._path.name} changed after the read')
+        return _LaunchRowView.from_row(_journal_row(line))
 
     def appended(self, path: Path, file: tuple[int, int], end: int, offsets: array[int],
-                 tail: Mapping[str, object] | None = None) -> _JournalRows:
+                 digests: bytearray, tail: Mapping[str, object] | None = None) -> _JournalRows:
         if self._tail is not None or self._offsets and (path, file) != (self._path, self._file):
             raise SpendingInputsChanged(f'{path.name} changed during the spending check')
         joined = array('q', self._offsets)
         joined.extend(offsets)
-        return _JournalRows(path, file, end, joined, tail)
+        return _JournalRows(path, file, end, joined, self._digests + bytes(digests), tail)
 
     def _open(self) -> BinaryIO:
         stream = self._path.open('rb')
@@ -6139,7 +6152,7 @@ class _JournalLaunches(Mapping[str, Mapping[str, object]]):
         return key in self.positions
 
 
-_EMPTY_JOURNAL_ROWS = _JournalRows(Path(), (0, 0), 0, array('q'))
+_EMPTY_JOURNAL_ROWS = _JournalRows(Path(), (0, 0), 0, array('q'), b'')
 
 
 class _JournalAppend:
@@ -6152,14 +6165,14 @@ class _JournalAppend:
         self.last: tuple[int, bytes] = (-1, b'')
         self.tail: tuple[int, bytes] | None = None
 
-    def rows(self) -> Iterator[tuple[int, dict[str, object]]]:
+    def rows(self) -> Iterator[_IndexedJournalRow]:
         for offset, line in self._lines:
             self.length = offset + len(line) - self._start
             self.last = offset, line
             if not line.endswith(b'\n'):
                 self.tail = offset, line
                 return
-            yield offset, _journal_row(line)
+            yield offset, line, _journal_row(line)
 
     @property
     def ends_line(self) -> bool:
@@ -6222,19 +6235,21 @@ class GateLaunchHistory:
         return streaks
 
     def with_appended_rows(self, path: Path, file: tuple[int, int], end: int,
-                           rows: Iterable[tuple[int, dict[str, object]]], *, tail: bool = False) -> GateLaunchHistory:
+                           rows: Iterable[_IndexedJournalRow], *, tail: bool = False) -> GateLaunchHistory:
         """Index the new rows by their journal offsets and keep the original snapshot available."""
         launch_rows, counts = dict(self.index.rows), dict(self.index.counts)
         launches = dict(self.launches.positions)
         offsets = array('q')
+        digests = bytearray()
         by_time: list[tuple[float, int]] = []
         capacity_rows: list[tuple[float, int, Mapping[str, object]]] = []
         capacity = self._capacity
         if capacity is not None:
             capacity = replace(capacity, streaks=capacity.streaks.copy())
         last: dict[str, object] | None = None
-        for position, (offset, row) in enumerate(rows, len(self.records)):
+        for position, (offset, line, row) in enumerate(rows, len(self.records)):
             offsets.append(offset)
+            digests.extend(sha256(line).digest())
             last = row
             _add_launch(launch_rows, counts, row)
             try:
@@ -6252,7 +6267,7 @@ class GateLaunchHistory:
                 launches[attempt] = position
             if not isnan(at):
                 by_time.append((at, position))
-        records = self.records.appended(path, file, end, offsets,
+        records = self.records.appended(path, file, end, offsets, digests,
                                         _LaunchRowView.from_row(last) if tail and last is not None else None)
         return GateLaunchHistory(_LaunchIndex(MappingProxyType(launch_rows), MappingProxyType(counts)), records,
                                  _JournalLaunches(records, MappingProxyType(launches)),
@@ -6334,9 +6349,9 @@ class _GateJournalIndex:
             if position != version.size:
                 raise ValueError('Incomplete launch index')
 
-        offsets = (offset for offset, _ in _journal_lines(stream, 0, version.size))
+        journal = _journal_lines(stream, 0, version.size)
         return _EMPTY_GATE_HISTORY.with_appended_rows(path, (version.device, version.inode), version.size,
-                                                      zip(offsets, rows(), strict=True))
+            ((offset, line, row) for (offset, line), row in zip(journal, rows(), strict=True)))
 
     def save(self, mark: _GateJournalMark, start: int, rows: Iterable[tuple[int, int, Mapping[str, object]]]) -> None:
         """Save the rows from start to the mark in segments of bounded size."""
@@ -6623,8 +6638,8 @@ class GateSpendingReader:
                 raise SpendingInputsChanged(changed)
         if read.tail is not None:
             tail_offset, tail = read.tail
-            history = history.with_appended_rows(path, journal_file, version.size, ((tail_offset, _journal_row(tail)),),
-                                                 tail=True)
+            history = history.with_appended_rows(path, journal_file, version.size,
+                                                 ((tail_offset, tail, _journal_row(tail)),), tail=True)
         current = _CachedGateJournal(_SpendingFileRead(version, history),
                                     _GateJournalMark.from_last_line(version, *read.last), needs_publication=True)
         if publish and _publish_gate_journal(path, index_path, current, base, len(prior.records)):
