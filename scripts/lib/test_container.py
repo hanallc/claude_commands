@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
+from errno import ENODEV, ENOENT
 from pathlib import Path
 from pwd import getpwuid
 from secrets import token_hex
@@ -164,9 +165,11 @@ def _scope_events(group: str, unit: str) -> Path:
 def _scope_empty(events: Path) -> bool:
     try:
         lines = events.read_bytes().splitlines()
-    except FileNotFoundError:
-        # The kernel removes a scope only after its last process exits.
-        return True
+    except OSError as error:
+        # Scope removal can deactivate the file before the path disappears.
+        if error.errno in (ENODEV, ENOENT):
+            return True
+        raise
     if b"populated 0" in lines:
         return True
     if b"populated 1" in lines:
@@ -192,7 +195,13 @@ def stop_scope(unit: str, seconds: float, events: Path | None = None) -> None:
                             capture_output=True, text=True, check=False, timeout=seconds)
     if _scope_empty(events):
         return
-    with suppress(FileNotFoundError), events.open("rb") as source:
+    try:
+        source = events.open("rb")
+    except OSError as error:
+        if error.errno in (ENODEV, ENOENT):
+            return
+        raise
+    with source:
         poller = select.poll()
         poller.register(source, select.POLLPRI)
         while not _scope_empty(events):
@@ -309,6 +318,18 @@ class ContainerLaunch:
 
 @final
 class StateFolderCanary(unittest.TestCase):
+    def test_stop_scope_accepts_removal_during_the_events_read_or_open(self) -> None:
+        events = Path("fixture.scope/cgroup.events")
+        unit = f"{_SCOPE_PREFIX}{'0' * 32}.scope"
+        removed = OSError(ENODEV, "The scope was removed")
+        with patch.object(Path, "read_bytes", side_effect=removed), patch.object(subprocess, "run") as kill:
+            stop_scope(unit, 1, events)
+            kill.assert_not_called()
+        with (patch.object(Path, "read_bytes", return_value=b"populated 1\n"),
+              patch.object(Path, "open", side_effect=removed), patch.object(subprocess, "run") as kill):
+            stop_scope(unit, 1, events)
+            kill.assert_called_once()
+
     def test_refuse_an_alternate_that_names_a_whole_hidden_checkout(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
