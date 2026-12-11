@@ -5589,6 +5589,83 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 self.assertIsNone(re.search(rf'<[a-z][^>]*\s{attribute}\b', markup))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_move_now_disables_save_for_empty_weekly_quota_and_the_roles_model_family(self) -> None:
+        registry = Path(os.environ["MODELS_CONFIG_FILE"])
+        with registry.open("a", encoding="utf-8") as file:
+            _ = file.write("\n[roles]\nproducer=claude:fable:medium\nshowrunner=claude:fable:medium\nunit=claude:opus:high\n")
+        rows = (
+            replace(status_row("claude1"), roles=("producers", "showrunners", "units"),
+                    selected_roles=("producers", "showrunners", "units")),
+            replace(status_row("claude2"), weekly_left_percent=0, fable_left_percent=0),
+            replace(status_row("claude3"), fable_left_percent=0),
+            replace(status_row("claude4"), weekly_left_percent=0.4, fable_left_percent=0.4),
+        )
+        reading = accounts.StatusReading(rows, (), (), timezone.utc, AT,
+                                         first_next_moves=accounts.FirstNextMoveEntries())
+        with patch.object(accounts, "read_status", return_value=reading):
+            page = accounts_page.AccountsRender(accounts_page.page(), 0.5, 200).with_recent_times((0.5,)).decode()
+        setup = """<script>
+const realFetch=fetch;
+const posts=[];
+window.fetch=(path,options)=>options?.method==='POST'
+ ? (posts.push(options),Promise.resolve({ok:false,status:400,json:async()=>({
+  state:'capacity-refused',
+  reason:'claude4 has 0% left this week. The showrunners cannot move to it now.'
+ })})) : realFetch(path,options);
+</script>"""
+        probe = """<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const field=selector=>document.querySelector('[data-move-dialog] '+selector);
+ const target=name=>field('input[name=target][value='+name+']');
+ const timing=name=>field('input[name=when][value='+name+']');
+ const start=group=>document.querySelector('[data-next-button][data-move-group='+group+']').click();
+ const save=field('[data-move-submit]'),hint=field('[data-move-hint]');
+ const color=getComputedStyle(hint).color;
+ const blocked=(reason,label)=>{
+  check(save.disabled && hint.textContent===reason && getComputedStyle(hint).color!==color,label);
+ };
+ try{
+  start('showrunners');
+  target('claude2').click();timing('now').click();
+  blocked('claude2 has 0% left this week. The showrunners cannot move to it now.','weekly quota takes precedence');
+  save.click();check(posts.length===0,'a disabled Save sends no request');
+  timing('reset').click();
+  check(!save.disabled && hint.textContent.includes('resets.') && getComputedStyle(hint).color===color,
+   'the reset choice is available');
+  timing('percent').click();check(!save.disabled && hint.textContent.includes('% left'),'the percent choice is available');
+  timing('now').click();target('claude3').click();
+  blocked('claude3 has no Fable capacity left (0%). The showrunners run on Fable and cannot move to it now.',
+   'the showrunner profile selects Fable');
+  const positive=target('claude4');
+  positive.click();check(!save.disabled,'a target with capacity enables Save');
+  const meters=positive.closest('label');
+  check(meters.querySelector('.move-all').textContent==='0.4%' &&
+   meters.querySelector('.move-fable').textContent==='0.4%','both meters show positive balances below 1%');
+  save.click();await new Promise(resolve=>setTimeout(resolve,0));
+  blocked('claude4 has 0% left this week. The showrunners cannot move to it now.',
+   'a stale page shows the server refusal in the hint');
+  check(posts.length===1 && field('[data-move-error]').hidden,'the server refusal appears once');
+  save.click();check(posts.length===1,'Save does not repeat the refused request');
+  timing('reset').click();
+  check(!save.disabled && field('[data-move-error]').hidden && hint.textContent.includes('resets.'),
+   'changing timing clears the refusal for the same target');
+  timing('now').click();check(save.disabled,'the refusal applies when returning to Move now');
+  field('[data-move-cancel]').click();start('producers');
+  target('claude3').click();timing('now').click();
+  blocked('claude3 has no Fable capacity left (0%). The producers run on Fable and cannot move to it now.',
+   'the producer profile selects Fable');
+  field('[data-move-cancel]').click();start('units');
+  target('claude3').click();timing('now').click();
+  check(!save.disabled && hint.textContent==='Save moves the units to claude3 now.',
+   'an Opus role can use the remaining weekly quota');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        page = page.replace("<script>", setup + "<script>", 1).replace("</body>", probe + "</body>")
+        self.assertEqual(firefox_probe_results(page.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_new_percent_moves_use_the_role_model_and_saved_moves_keep_their_measure(self) -> None:
         registry = Path(os.environ["MODELS_CONFIG_FILE"])
         _ = registry.write_text(

@@ -4837,11 +4837,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         elif isinstance(result, accounts_page.ContextWindowSaved):
             window = 0 if result.window is models_registry.AutomaticWindow.AUTO else result.window
             self.json_response(200, {"state": "saved", "window": window, "notice": result.notice})
+        elif isinstance(result, accounts_page.MoveCapacityRefused):
+            self.accounts_post_failure(400, result.reason, {"state": "capacity-refused", "reason": result.reason})
         elif isinstance(result, (accounts_page.Refused, accounts_page.SaveFailed)):
             status = 400 if isinstance(result, accounts_page.Refused) else 503
             if action == move_fields:
                 self.accounts_post_failure(status, result.reason, {})
-            elif action in (save_fields, reset_fields, clear_fields, clear_moves_fields, context_fields):
+            elif action in (move_fields, save_fields, reset_fields, clear_fields, clear_moves_fields, context_fields):
                 self.accounts_post_failure(status, result.reason, {"reason": result.reason})
             else:
                 self.json_response(status, {"reason": result.reason})

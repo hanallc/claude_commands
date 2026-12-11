@@ -403,7 +403,7 @@ def staff_launch_settings(row: staff.StaffRow, record: staff.StaffSnapshot,
                     models_registry.role_setting(configuration, row.kind, "", "model"), models_registry.RoleSettingValue):
                 return models_registry.resolve_owned_profile(
                     models_registry.RoleDefaultOwner(f"{row.kind}.model", ""), configuration).settings
-            return _director_settings(row.kind, configuration)
+            return director_launch_settings(row.kind, configuration)
         if isinstance(row.role, staff.KnownWorkerRole):
             return models_registry.worker_launch_settings(row.role.value, worker_family, configuration=configuration)
         raise LaunchConfigurationRefused("the worker role is missing")
@@ -414,7 +414,7 @@ def director_launch(role: DirectorRole) -> ConfiguredLaunch:
     """Read the role settings for a director before staff admission."""
     try:
         configuration = models_registry.current_launch_snapshot()
-        settings = _director_settings(role, configuration)
+        settings = director_launch_settings(role, configuration)
         tier = settings.service_tier if registry_rows.approved_role_form(configuration.text) else ""
         return _launch_settings(settings, role_map.read_role_map(),
                                 "units" if role == "unit" else "showrunners", service_tier=tier)
@@ -469,8 +469,9 @@ def producer_launch(name: str, *,
         raise LaunchConfigurationRefused(f"{name}: {' '.join(str(error).splitlines())}") from error
 
 
-def _director_settings(role: DirectorRole, configuration: models_registry.LaunchModelConfiguration
-                       ) -> models_registry.LaunchSettings:
+def director_launch_settings(role: DirectorRole, configuration: models_registry.LaunchModelConfiguration
+                            ) -> models_registry.LaunchSettings:
+    """Resolve the settings for a director launch."""
     family = "assigned" if registry_rows.approved_role_form(configuration.text) else "claude"
     return models_registry.launch_settings("production", "director" if role == "unit" else "showrunner",
                                            family, configuration=configuration)

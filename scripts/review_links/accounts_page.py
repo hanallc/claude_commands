@@ -51,6 +51,11 @@ class MoveInProgress:
     """An active move blocks a new Move now request."""
 
 
+@dataclass(frozen=True)
+class MoveCapacityRefused(Refused):
+    """The target has an empty quota window for this role."""
+
+
 QUOTA_CLEAR_FILE = ".accounts-quota-cleared.json"
 
 
@@ -310,18 +315,23 @@ def move_group_now(group: str, target: str) -> Saved | Refused | SaveFailed | Mo
     """Start the accounts hand move outside the request."""
     from scripts.agents import stop_resume
 
-    if group not in ("units", "showrunners", "producers", "workers"):
+    move_group = moves.claude_move_group(group)
+    if move_group is None and group != "workers":
         return Refused("Choose units, showrunners, producers, or workers.")
     try:
-        if group == "workers":
+        if move_group is None:
             accounts.validate_workers_move_target(target)
+            directory = None
         else:
-            _ = accounts.claude_account_dir(target)
+            directory = accounts.claude_account_dir(target)
     except accounts.AccountsError as error:
         return Refused(str(error))
     try:
         if any(move.active for move in moves.read_move_progress()):
             return MoveInProgress()
+        if (move_group is not None and directory is not None
+                and (refusal := accounts.stored_hand_move_capacity_refusal(move_group, target, directory))):
+            return MoveCapacityRefused(refusal.reason)
         _ = next_moves.read_next_moves()
         program = Path(quota_alert.__file__) if group == "workers" else Path(accounts.__file__)
         _ = stop_resume.detach(["console-group-move", group, target], "move",
@@ -924,7 +934,7 @@ def _shown_weekly_left(row: accounts.StatusRow, current: run_out.Reading | run_o
 
 
 def _shown_fable_left(row: accounts.StatusRow, measured_left: float, inputs: accounts.AccountUsageRateInputs) -> int | float:
-    measured = round(measured_left)
+    measured = round(measured_left, 1) if 0 < measured_left < 1 else round(measured_left)
     observation = row.fable_observation_time
     if not isinstance(observation, accounts.FableObservationTime) or not isinstance(observation.reset, datetime):
         return measured
@@ -942,11 +952,12 @@ def _shown_fable_left(row: accounts.StatusRow, measured_left: float, inputs: acc
     return round(estimated, 1)
 
 
-def _left_spans(spans: list[accounts.BoardSpan], weekly_left: float | None) -> list[accounts.BoardSpan]:
+def _left_spans(spans: list[accounts.BoardSpan], weekly_left: float | None, positive_balance: bool) -> list[accounts.BoardSpan]:
     """Show the weekly percent left with one decimal place."""
     if weekly_left is None:
         return spans
-    first: accounts.BoardSpan = {**spans[0], "text": f"{weekly_left:.1f}%"}
+    text = f"{weekly_left:.1f}%"
+    first: accounts.BoardSpan = {**spans[0], "text": "<0.1%" if positive_balance and text == "0.0%" else text}
     return [first, *spans[1:]]
 
 
@@ -977,6 +988,10 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         line.get("group", {}).get("group") == accounts.CODEX_ROLE
         for lines in rows_by_account.values() for line in lines)
     targets: list[MoveTarget] = []
+    move_refusals: dict[str, dict[accounts.ClaudeGroup, str]] = {}
+    role_families = {group: accounts.hand_move_model_families(group) for group in accounts.CLAUDE_GROUPS} if any(
+        row.tool == "claude" and row.fable_left_percent == 0 and row.weekly_left_percent != 0
+        for row in reading.rows) else {}
     workers_targets: list[MoveTarget] = []
     scheduled_targets: list[MoveTarget] = []
     for label, lines in rows_by_account.items():
@@ -986,12 +1001,14 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         fable = row.fable_left_percent if row.tool == "claude" and isinstance(row.fable_left_percent, (int, float)) else None
         shown_fable = _shown_fable_left(row, fable, rate_inputs) if fable is not None else None
         fable_left = f"{shown_fable}%" if shown_fable is not None else "—"
+        if shown_fable == 0 and fable is not None and fable > 0:
+            fable_left = "<0.1%"
         fable_text = "" if row.tool == "codex" else DASH
         if fable is not None:
             fable_tone = "success" if fable > 0 else "error" if fable == 0 else "default"
             dim = (isinstance(row.weekly_left_percent, (int, float)) and row.weekly_left_percent <= fable_dim_left)
             fable_text = (f'<span class="{fable_tone} fable-dim" title="{FABLE_DIM_TITLE.format(limit=fable_dim_left)}">'
-                          if dim else f'<span class="{fable_tone}">') + f'{fable_left}</span>'
+                          if dim else f'<span class="{fable_tone}">') + f'{html.escape(fable_left)}</span>'
         reset_count = row.limit_reset_count if isinstance(row.limit_reset_count, int) else None
         reset_count_text = DASH if reset_count is None else str(reset_count)
         fable_count = row.fable_reset_count if row.tool == "claude" and isinstance(row.fable_reset_count, int) else None
@@ -1028,7 +1045,8 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
                 empty = run_out.weekly_run_out(forecast, reset, current, now)
         empty_text = _empty_cell(empty, reading.zone, now, tone=left_tone, title=empty_title)
         rate_text = f"{rate:.1f}{rate_unit}" if rate is not None else _forecast_dash("No usage rate is available.")
-        left_spans = _left_spans(cells["left"], weekly_left)
+        weekly_positive = isinstance(row.weekly_left_percent, (int, float)) and row.weekly_left_percent > 0
+        left_spans = _left_spans(cells["left"], weekly_left, weekly_positive)
         left = _spans(left_spans)
         if alert := alerts.get(label):
             left = _quota_button(label, alert) + left
@@ -1062,6 +1080,15 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             credit_sort if isinstance(credit_sort, (int, float)) else None,
             "enabled": 1 if credit_use else None,
         }
+        if row.tool == "claude":
+            empty_families: frozenset[refusals.ModelFamily] = frozenset({refusals.FABLE_FAMILY}) if fable == 0 else frozenset()
+            denied: dict[accounts.ClaudeGroup, str] = {
+                group: refusal.reason for group in accounts.CLAUDE_GROUPS
+                if (refusal := accounts.hand_move_capacity_refusal(group, label, row.weekly_left_percent == 0,
+                                                                   empty_families, role_families.get(group, frozenset())))
+            }
+            if denied:
+                move_refusals[label] = denied
         color = accounts.account_color(labels[label].get("color", ""))
         weekly_reset = row.resets_at if isinstance(row.resets_at, datetime) and row.resets_at > now else None
         workers_target = workers_picker and accounts.has_move_target(label, row.tool)
@@ -1110,6 +1137,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             labels_in_row_order.append(label)
     steps = "".join(f"<li>{html.escape(note.removeprefix('* '))}</li>" for note in reading.hand_steps)
     targets_json = html.escape(json.dumps(targets), quote=True)
+    refusals_json = html.escape(json.dumps(move_refusals), quote=True)
     workers_targets_json = html.escape(json.dumps(workers_targets), quote=True)
     scheduled_targets_json = html.escape(json.dumps(scheduled_targets), quote=True)
     first = reading.first_next_moves
@@ -1141,6 +1169,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
     return _split_card("Accounts", "accounts", "account", ACCOUNT_COLUMNS, rows, orders,
                        descending=descending,
                        attributes=(f' data-detail-columns="{ACCOUNT_DETAIL_COLUMNS}"'
+                                   + f' data-move-refusals="{refusals_json}"'
                                    + f' data-move-percent="{percent}" data-move-targets="{targets_json}"'
                                    + f' data-workers-targets="{workers_targets_json}" data-next-settings="{settings_json}"'
                                    + f' data-scheduled-targets="{scheduled_targets_json}"'
@@ -2598,6 +2627,7 @@ background:radial-gradient(circle,var(--accent) 0 3.2px,transparent 3.8px)}
 border-radius:6px;background:var(--bg);color:var(--ink);font:inherit;text-align:right}
 .move-when input::-webkit-inner-spin-button,.move-when input::-webkit-outer-spin-button{appearance:none}
 .move-hint{margin:0 0 12px;padding-top:10px;border-top:1px solid var(--line);color:var(--ink-2);line-height:1.45}
+.move-hint .error{color:var(--error)}
 .move-error{margin:0 0 12px;color:var(--error);overflow-wrap:anywhere}
 .move-actions{display:flex;align-items:center;gap:8px}
 .move-actions button{padding:5px 14px;border:1px solid var(--line);
@@ -2750,7 +2780,7 @@ MOVE_DIALOG = """<dialog class="move-dialog" aria-labelledby="move-title" data-m
 </div></div>
 </fieldset>
 {preview}
-<p class="move-hint" data-move-instructions><span data-move-hint></span></p>
+<p class="move-hint" data-move-instructions><span data-move-hint aria-live="polite"></span></p>
 <p class="move-error" role="alert" hidden data-move-error></p>
 <div class="move-actions">
 <button type="button" data-move-cancel>Cancel</button>
@@ -3090,6 +3120,7 @@ let moveDataReading=null;
 // The open dialog's targets and the group's saved choice.
 let moveButton=null, moveAccountButton=null, moveSaving=false, moveTargets=[];
 let moveSaved={target:'',reset:'',resetText:'',percent:''};
+let moveRefusals={};
 const pendingMoves=new Set();
 const pendingCreditChanges=new Set();
 let loginReading=false, loginReadError='';
@@ -3483,9 +3514,6 @@ function moveClearLabel(){
 function moveChoiceFocus(){
  return moveChoices.querySelector(':checked') ?? moveChoices.querySelector('input:not(:disabled)');
 }
-function updateMoveSave(){
- moveSubmit.disabled=!moveUnavailable.hidden || !moveChoices.querySelector(':checked');
-}
 function moveChoice([label,left,color,tone,fable,fableTone],target,disabled=false){
  const choice=document.createElement('label'), radio=document.createElement('input');
  choice.className='move-choice';radio.type='radio';radio.name='target';radio.value=label;
@@ -3525,6 +3553,12 @@ function updateMoveWhen(){
 }
 function updateMoveHint(){
  const label=moveChoices.querySelector(':checked')?.value;
+ const when=moveWhen.querySelector('[name=when]:checked')?.value;
+ const group=moveAccountButton.dataset.moveGroup;
+ const refusal=when==='now' && moveRefusals[label]?.[group];
+ moveHint.classList.toggle('error',Boolean(refusal));
+ moveSubmit.disabled=!moveUnavailable.hidden || label===undefined || Boolean(refusal);
+ if(refusal){moveHint.textContent=refusal;return;}
  if(label===undefined){moveHint.replaceChildren('Choose an account or '+moveClearLabel()+'.');return;}
  if(!label){
   moveHint.replaceChildren(moveAccountButton.hasAttribute('data-move-auto')
@@ -3532,10 +3566,9 @@ function updateMoveHint(){
   return;
  }
  const name=text=>moveAccountName(text,moveTargets.find(([account])=>account===text)?.[2] ?? '');
- const when=moveWhen.querySelector('input[name=when]:checked')?.value;
  const source=moveWhen.querySelector('[data-move-source]');
  const measure=moveForm.elements.namedItem('measure').value==='fable' ? 'Fable' : 'all models';
- moveHint.replaceChildren('Save moves the '+moveAccountButton.dataset.moveGroup+' to ',name(label),
+ moveHint.replaceChildren('Save moves the '+group+' to ',name(label),
   ...(when==='now' ? [' now.'] : when==='reset' ? [' when ',name(label),' resets.']
    : [' when ',moveAccountName(source.textContent,source.style.color),' has '+movePercent.value+'% left of '+measure+'.']));
 }
@@ -4019,6 +4052,7 @@ function moveMemberRow(member,state=''){
 }
 async function previewMove(){
  if(!pilotEntry || moveSaving) return;
+ moveHint.classList.remove('error');
  const sequence=++movePreviewRequest;
  moveDraft=null;movePreview.hidden=true;moveError.hidden=true;
  const selection=pilotSelection();
@@ -4249,6 +4283,7 @@ function showAccountMove(){
  const card=view.querySelector('[data-move-targets]');
  const {moveAccount:account,moveGroup:group,nextTarget:target,moveDefaultMeasure}=moveAccountButton.dataset;
  const settings=JSON.parse(card.dataset.nextSettings), unavailable=settings===null;
+ moveRefusals=JSON.parse(card.dataset.moveRefusals);
  const targets=pilotEntry ? pilotMoveTargets() :
   JSON.parse(group==='workers' ? card.dataset.workersTargets : card.dataset.moveTargets);
  const [percent,measure,reset,resetText,defaultTarget]=settings?.[group] ??
@@ -4295,8 +4330,6 @@ function showAccountMove(){
   moveForm.elements.namedItem('measure').value=draft?.measure ?? measure;
   moveTargets=targets;moveSaved={target:selectedTarget ?? '',reset,resetText,percent};
  }
- if(pilotEntry) moveSubmit.disabled=unavailable;
- else updateMoveSave();
  moveError.hidden=true;
  moveWhenChoice('percent').checked=true;
  updateMoveWhen();
@@ -4497,7 +4530,6 @@ moveChoices.addEventListener('change',()=>{
   }
  }
  updateMoveWhen();
- if(!pilotEntry) updateMoveSave();
 });
 pilotEffort?.addEventListener('change',()=>{
  pilotEntry.account=moveChoices.querySelector(':checked:not(:disabled)')?.value;
@@ -4556,7 +4588,7 @@ moveDialog.addEventListener('keydown',event=>{
 });
 function showMoveFailure(now,busy,focus,reason){
  moveError.textContent=busy ? 'Another move is in progress. Try again when it ends.'
-  : now ? 'The move did not start. Try again.' : reason || 'The settings were not saved. Try again.';
+  : reason || (now ? 'The move did not start. Try again.' : 'The settings were not saved. Try again.');
  moveError.hidden=false;positionMoveDialog();focus.focus({preventScroll:true});
 }
 async function submitSharedMove(){
@@ -4656,6 +4688,7 @@ async function submitMoveDialog(){
  for(const control of controls) control.disabled=true;
  let accepted=false;
  let busy=false;
+ let capacityRefused=false;
  let reason='';
  try{
   const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
@@ -4663,7 +4696,11 @@ async function submitMoveDialog(){
   const result=await response.json();
   busy=now && response.status===409 && result?.state==='move-in-progress';
   accepted=response.ok && result?.state==='saved';
-  if(!now && !response.ok && typeof result?.reason==='string') reason=result.reason;
+  if(!response.ok && (!now || response.status===400) && typeof result?.reason==='string'){
+   reason=result.reason;
+   capacityRefused=now && result.state==='capacity-refused';
+   if(capacityRefused) (moveRefusals[target] ??= {})[group]=reason;
+  }
  }catch{
   // Use the action's message for a failed request.
  }finally{
@@ -4671,6 +4708,7 @@ async function submitMoveDialog(){
   updateMoveWhen();
   moveSaving=false;moveForm.removeAttribute('aria-busy');
   if(accepted){closeMoveDialog();void updates.refresh(true);}
+  else if(capacityRefused){positionMoveDialog();moveWhenChoice('now').focus({preventScroll:true});}
   else showMoveFailure(now,busy,focused,reason);
  }
 }

@@ -1172,6 +1172,12 @@ The claim covers the selection change on natedev. The Mac member requests run af
 Each claim holder writes its name into the lock file: `the quota check` for the quota pass, `a move` for all others.
 A hand move refuses with **Another move is in progress. Try again when it ends.** when a move holds the claim, or a console or hand move of the group is active.
 When the quota check holds the claim and no move is active, the hand move waits with no time limit, then starts.
+For a console **Move now** request, the detached Mac command checks the latest local quota before it requests approval.
+The authority checks its quota after it claims the group.
+If the target has no quota for the group's model, the check refuses the move.
+The authority checks both new selections and reused selections.
+If the write reply times out, the Mac reads the move ID from the authority and reports that the move is unconfirmed.
+The Mac reports if the authority recorded the selection and records no refusal for the timeout.
 A lock file with no name gets ten more reads, 50 ms apart, before the hand move refuses.
 While it waits, its progress record has one request row in the `waiting` state with the holder's name.
 The Moves card shows **Now: Waits for the quota check to end.** for that row.
