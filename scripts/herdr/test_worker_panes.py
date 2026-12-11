@@ -53,6 +53,9 @@ from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 LAUNCH_PREPARED_AGENT = herdr.launch_prepared_agent
+# Fixture pids start at the Linux PID_MAX_LIMIT, above the macOS limit too, so no live process can have one.
+# A lower fixture pid can match a live process under load, and a read of its start then succeeds.
+FIXTURE_PID_BASE = 4_194_304
 type LaunchConfiguration = member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff
 
 
@@ -272,7 +275,7 @@ class PaneWorld(herdr.Herdr):
         return result
 
     def activate(self, identity: str, pane: str, family: Literal["claude", "codex"]) -> None:
-        pid = 998600 + len(self.processes)
+        pid = FIXTURE_PID_BASE + 600 + len(self.processes)
         native = herdr.EnvironmentThread(identity) if family == "claude" else herdr.PaneSessionReport(identity)
         environment = {"UNIT_RUN_DIR": run} if (run := os.environ.get("UNIT_RUN_DIR")) else {}
         self.processes[pid] = herdr.NativeAgentProcess(native, "fixture-generation", environment)
@@ -526,7 +529,7 @@ class PaneWorld(herdr.Herdr):
             self.process_reads.append(pane)
             if pane in self.unknown:
                 raise herdr_types.HerdrFailure(self.unknown[pane])
-            shell = self.shells.setdefault(pane, 998000 + len(self.shells))
+            shell = self.shells.setdefault(pane, FIXTURE_PID_BASE + len(self.shells))
             pid, name, argv = self.foreground.get(pane, (shell, "zsh", ["zsh"]))
             return {"process_info": {"shell_pid": shell, "foreground_process_group_id": pid,
                                       "foreground_processes": [{"pid": pid, "name": name, "argv": argv,
