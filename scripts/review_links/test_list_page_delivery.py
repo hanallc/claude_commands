@@ -2516,13 +2516,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                         self.studio_wait(f'Boolean({source_row}?.querySelector(".list-toggle"))')
                         _ = self.studio_evaluate(f'{source_row}.querySelector(".list-toggle").click()')
                         link = f"""recordDetails({source_row})?.querySelector('[data-list-linked-card]')"""
-                        # Find and activate the link in one step so a refresh cannot replace it between those actions.
-                        self.studio_wait(f"""(()=>{{
-                            const currentLink={link};
-                            if(!currentLink?.getClientRects().length) return false;
-                            currentLink.click();
-                            return true;
-                        }})()""")
+                        self.studio_wait(link)
+                        self.studio_click(link)
                     else:
                         self.open_studio_review_fixture(origin, "?show=closed")
                         self.studio_wait(f'Boolean({row}?.getClientRects().length)')
