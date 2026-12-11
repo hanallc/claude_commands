@@ -4807,6 +4807,41 @@ class LedgerTests(CostFixture):
         self.assertIsInstance(self.guard(now), ledger.SpendingRefused)
         self.assertEqual(self.notices, [first])
 
+    def test_scheduled_cost_explorer_reads_are_charged_once(self) -> None:
+        self.replace("cost_explorer_read_usd", "0.01")
+        self.replace("cost_explorer_interval_seconds", "3600")
+        self.inventory(self.start)
+        self.observe(self.start, "stopped")
+        now = self.start + 7200
+
+        def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(arguments, 0, json.dumps(account_reply(arguments)), '')
+
+        api = aws_target.AwsCli('fixture', 'us-east-2', 5, execute)
+        for at in (self.start, self.start + 3600):
+            account = aws_target.AccountRefresh(self.settings, self.state, clock=lambda: at)
+            _ = account.refresh_charges(api, at)
+        first = self.estimate(now)
+        self.book = ledger.CostLedger(self.state)
+        self.assertEqual(self.estimate(now), first)
+        self.assertEqual(first.monthly.usd, Decimal("0.02"))
+
+        self.observe(self.start + 1, 'terminated')
+        account = aws_target.AccountRefresh(self.settings, self.state, clock=lambda: now + 1)
+        _ = account.refresh_charges(api, now + 1)
+        self.costs({'daily_limit_usd': '.035'})
+        prior_day = datetime.fromtimestamp(self.start - 86400, UTC).date().isoformat()
+        self.write_complete_bill_fixture(ledger.ChargeRead(prior_day, self.start, self.start - 86400, self.start,
+            Decimal('30.85'), Decimal(0), Decimal(0),
+            (ledger.UsageTypeCost('USE1-APIRequest', Decimal('30.84'), Decimal(3084), 'Requests'),)))
+        reader = ledger.GateSpendingReader(self.state)
+        for at, expected in ((now, ''), (now + 1, 'daily_limit')):
+            with self.subTest(at=at):
+                offered = ledger.GateReservation('preview', at, at + 60, Decimal(0), Decimal(0), region='us-east-2')
+                self.assertEqual(self.book.gate_booking_refusal(self.book.read_snapshot(), self.settings, offered),
+                                 expected)
+                self.assertEqual(reader.gate_booking_refusal(reader.read_snapshot(), self.settings, offered), expected)
+
     def test_saved_cost_explorer_fees_are_charged_once(self) -> None:
         self.replace("cost_explorer_read_usd", "0.01")
         self.replace("cost_explorer_interval_seconds", "3600")

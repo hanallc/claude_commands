@@ -20,7 +20,7 @@ from typing import cast, final, override
 from unittest import mock
 
 from scripts.alerts import switch
-from scripts.aws_target import hana_placement
+from scripts.aws_target import hana_placement, launch_watch
 from scripts.build_targets import mac_linux, target_config, targets
 from scripts.build_queue import admission_protocol, admission_records, placement, queue_snapshot
 from scripts.build_targets.target_config import RegisteredTarget, Target
@@ -700,6 +700,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
     def test_cost_read_watch_reports_invalid_status(self) -> None:
         directory = target_config.ssh_target_state_directory("aws")
         with (mock.patch.object(machine_watch, "watch_machine"), mock.patch.object(mac_idle, "watch_once"),
+              mock.patch.object(launch_watch, "start", side_effect=(None, None, OSError("fixture"))) as start,
               redirect_stderr(io.StringIO()) as errors):
             machine_watch.watch_once(self.paths, START)
             self.assertEqual(errors.getvalue(), "")
@@ -709,6 +710,8 @@ class MachineWatchTests(NotificationGuardedTestCase):
             self.assertEqual(errors.getvalue(), "")
             _ = (directory / "cost-read-status.json").write_text('{"last_attempt_at":false}\n')
             machine_watch.watch_once(self.paths, START)
+        self.assertEqual(start.call_args_list, [mock.call(directory)] * 3)
+        self.assertIn("AWS launch watch failed: fixture", errors.getvalue())
         self.assertIn("AWS cost read check failed: cost read status is unavailable: last_attempt_at", errors.getvalue())
         self.assertEqual(self.commands, [])
 
