@@ -2,8 +2,8 @@
 
 Claude Code runs no prompt hook for words that nate types while a session works. They
 reach the conversation file only, which the List 922 guard keeps from agent writes.
-`record_queued` reads each conversation file from the offset of its last read and adds
-a queued line for each new prompt. `import_recent` runs once, at the first typed prompt
+`record_queued` checks each conversation file for newly delivered prompts after its last read.
+`import_recent` runs once, at the first typed prompt
 after deploy: it adds the prompts of the last days, so nate types no older words again.
 The import also sets the record start and the offset of each file.
 """
@@ -21,13 +21,13 @@ import os
 import pwd
 import subprocess
 import sys
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import BinaryIO, TypedDict, cast
 
 from scripts.lib import atomic_file, prompt_ledger, transcripts
-from scripts.production.nate_turns import NateWords, queued_turn, typed_turn
+from scripts.production.nate_turns import QueuedNateWords, TranscriptPrompt, transcript_prompts
 
 STATE_NAME = ".queued.json"
 IMPORT_LOCK_NAME = ".import.lock"
@@ -52,9 +52,9 @@ def _save(folder: Path, state: QueuedState) -> None:
     atomic_file.write_text_atomic(folder / STATE_NAME, json.dumps(state, sort_keys=True))
 
 
-# Only rows with one of these keys can hold a prompt; most rows are tool output and are not parsed.
+# Parse only rows that can hold a prompt or its delivery evidence.
 TYPED_MARKER = b'"promptSource"'
-QUEUED_MARKER = b'"queued_command"'
+QUEUE_MARKERS = (b'"queued_command"', b'"absorbed_mid_turn"')
 
 
 def _rows(lines: Iterable[bytes], markers: tuple[bytes, ...]) -> Iterator[object]:
@@ -78,7 +78,7 @@ def _complete_lines(stream: BinaryIO, end: int) -> Iterator[bytes]:
 
 
 def record_queued(path: Path) -> None:
-    """Add a queued line for each prompt nate typed while the session worked, from the offset of the last read.
+    """Record each queued prompt with new evidence that the model received it.
 
     Before the one import the record has no start, and this adds nothing.
     """
@@ -91,18 +91,27 @@ def record_queued(path: Path) -> None:
         if state is None:
             return
         start = datetime.fromisoformat(state["start"])
-        offset = state["offsets"].get(source.stem)
+        offset = state["offsets"].get(source.stem, -1)
         with source.open("rb") as stream:
             size = stream.seek(0, os.SEEK_END)
-            # A file new to the record is read from its start, and its rows before the start stay out.
-            # A known file is read from its offset: each row after it is new, whatever its time.
-            since = start if offset is None or offset > size else None
-            _ = stream.seek(0 if since else cast(int, offset))
-            for row in _rows(_complete_lines(stream, size), (QUEUED_MARKER,)):
-                for words in queued_turn(row):
-                    if since is None or words.time >= since:
-                        write(prompt_ledger.Entry(source.stem, words.text, words.time, "queued"))
-            state["offsets"][source.stem] = stream.tell()
+            since = start if not 0 <= offset <= size else None
+            if since is not None:
+                offset = 0
+            _ = stream.seek(offset)
+            queue_changed = False
+            for line in _complete_lines(stream, size):
+                if any(marker in line for marker in QUEUE_MARKERS):
+                    queue_changed = True
+            end = stream.tell()
+            if queue_changed:
+                # A queued attachment and its remove row can be on different sides of the offset.
+                _ = stream.seek(0)
+                rows = _rows(_complete_lines(stream, end), QUEUE_MARKERS)
+                for words in transcript_prompts(rows, all_ages=False):
+                    if (isinstance(words, QueuedNateWords) and stream.tell() > offset
+                            and (since is None or words.time >= since)):
+                        write(prompt_ledger.Entry(source.stem, words.full_text, words.time, "queued"))
+            state["offsets"][source.stem] = end
         _save(folder, state)
 
 
@@ -118,15 +127,13 @@ def _session_files(home: Path) -> list[Path]:
     return sorted({path.resolve() for path in home.glob(".claude*/projects/*/*.jsonl")})
 
 
-def _recent_words(path: Path, since: datetime) -> tuple[list[NateWords], int]:
+def _recent_words(path: Path, since: datetime) -> tuple[list[TranscriptPrompt], int]:
     """Read the typed and queued prompts since `since` from one file, and the offset of its last whole line."""
-    found: list[NateWords] = []
-    turns: tuple[Callable[[object], Iterator[NateWords]], ...] = (typed_turn, queued_turn)
     with path.open("rb") as stream:
         size = stream.seek(0, os.SEEK_END)
         _ = stream.seek(0)
-        for row in _rows(_complete_lines(stream, size), (TYPED_MARKER, QUEUED_MARKER)):
-            found.extend(words for turn in turns for words in turn(row) if words.time >= since)
+        rows = _rows(_complete_lines(stream, size), (TYPED_MARKER, *QUEUE_MARKERS))
+        found = [words for words in transcript_prompts(rows, all_ages=False) if words.time >= since]
         return found, stream.tell()
 
 
@@ -162,7 +169,7 @@ def _import(folder: Path, now: datetime, days: int) -> int:
             offsets[path.stem] = status.st_size
             continue
         found, offsets[path.stem] = _recent_words(path, since)
-        entries.extend(prompt_ledger.Entry(path.stem, words.text, words.time, "imported", now) for words in found)
+        entries.extend(prompt_ledger.Entry(path.stem, words.full_text, words.time, "imported", now) for words in found)
     with prompt_ledger.writing(folder) as write:
         if _state(folder) is not None:
             return 0

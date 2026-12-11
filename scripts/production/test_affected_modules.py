@@ -26,6 +26,7 @@ from weakref import ref
 
 from scripts.buildlog import index as buildlog_index
 from scripts.lib import conf, conf_reads
+from scripts.lib.python_startup.sitecustomize import STARTUP_FILES
 from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 from scripts.production import affected_modules as affected
 from scripts.production import source_facts
@@ -63,8 +64,7 @@ class ModuleInputKeyTests(unittest.TestCase):
         self.git("config", "user.name", "Fixture")
         self.git("config", "user.email", "fixture@example.invalid")
         for path in (
-            self.module, "scripts/lib/py", "scripts/lib/package_root.py",
-            "scripts/lib/python_startup/sitecustomize.py", "scripts/test_times/module_run.py",
+            self.module, *STARTUP_FILES, "scripts/test_times/module_run.py",
             "scripts/production/gate.py", "scripts/aws_target/gate_box.py", "data/read.txt", "data/listed/first.txt",
             "data/listed/nested/deep.txt", "data/unread.txt", "config/demo.conf",
         ):
@@ -163,12 +163,24 @@ class ModuleInputKeyTests(unittest.TestCase):
         reads = ["data/read.txt"]
         previous = self.key(reads)
         self.assertIsInstance(previous, affected.ModuleInputKey)
-        for path in ("data/read.txt", self.module, "scripts/lib/py",
-                     "scripts/lib/python_startup/sitecustomize.py", "scripts/test_times/module_run.py"):
+        for path in ("data/read.txt", self.module, "scripts/test_times/module_run.py"):
             with self.subTest(path=path):
                 self.write(path, "changed\n")
                 self.commit()
                 current = self.key(reads)
+                self.assertIsInstance(current, affected.ModuleInputKey)
+                self.assertNotEqual(current, previous)
+                previous = current
+
+    def test_each_startup_file_changes_the_module_input_key(self) -> None:
+        self.commit()
+        previous = self.key()
+        self.assertIsInstance(previous, affected.ModuleInputKey)
+        for path in STARTUP_FILES:
+            with self.subTest(path=path):
+                self.write(path, "changed\n")
+                self.commit()
+                current = self.key()
                 self.assertIsInstance(current, affected.ModuleInputKey)
                 self.assertNotEqual(current, previous)
                 previous = current
@@ -372,8 +384,8 @@ class AffectedModulesTests(unittest.TestCase):
                         processes: int = 1) -> None:
         self.write(".git/test-config/gate.conf", f"# text:\nlanding_branches={branches}\n"
                    + f"# text:\nscan_roots={scan_roots}\n"
-                   + f"# whole: 1..\naffected.extract.processes={processes}\n"
-                   + "# whole: 1..\naffected.record_max_age_hours=48\n")
+                   + f"# whole: 1..\naffected_tests.extract.processes={processes}\n"
+                   + "# whole: 1..\naffected_tests.record_max_age_hours=48\n")
 
     def add_test(self, path: str, text: str) -> None:
         self.write(f"scripts/{path}", text)
@@ -1329,7 +1341,7 @@ def shadow(root):
         self.write(".git/test-config/gate.conf", "# text:\nlanding_branches=main\n")
         result = affected.select_affected(self.repo, self.base, self.modules, set(), state_dir=self.cache_dir())
         assert isinstance(result, affected.FullSuite)
-        self.assertIn("affected.extract.processes='<missing>'", result.reason)
+        self.assertIn("affected_tests.extract.processes='<missing>'", result.reason)
         self.assertFalse(self.cache_file().exists())
 
     def add_extraction_sources(self, value: str) -> None:
