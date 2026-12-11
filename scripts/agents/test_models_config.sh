@@ -82,6 +82,44 @@ EOF
 )
 test_status_rejects_invalid_or_unresolved_active_roles
 
+test_status_rejects_invalid_launch_options() (
+    CONF_DIR="$TEST_DIR/invalid-launch-options"
+    export MODELS_CONFIG_TIER_ONLY=1
+    local function role option expected output failed=0
+    while IFS='|' read -r function role option expected; do
+        write_test_registry "$CONF_DIR/models.conf" --replace-section roles "roles/$role" "$option" \
+            || fail "cannot write the $function status fixture"
+        if output="$(bash "$SCRIPT_DIR/default_models.sh" "$function" 2>&1)"; then
+            echo "$function status accepted $option" >&2
+            failed=1
+        elif [[ "$output" != *"$expected"* ]]; then
+            echo "$function status gave the wrong error: $output" >&2
+            failed=1
+        fi
+    done <<'EOF'
+production|unit=claude:opus:high|production.options/claude_account.director=invalid|ERROR: [production.director] claude_account 'invalid' in [production.options] is not a launch account.
+direct|worker.test=codex:gpt-test:high|service_tiers/worker.test=invalid|ERROR: [direct.test] service tier 'invalid' is invalid.
+EOF
+    return "$failed"
+)
+
+test_production_status_displays_the_claude_alias() (
+    CONF_DIR="$TEST_DIR/director-alias"
+    export MODELS_CONFIG_TIER_ONLY=1
+    write_test_registry "$CONF_DIR/models.conf" --replace-section roles \
+        roles/unit=claude:opus:high claude.families/opus=claude-opus-fixture \
+        || fail "cannot write the director alias fixture"
+    local output
+    output="$(bash "$SCRIPT_DIR/default_models.sh" production)" || fail "production status failed"
+    [[ "$output" == *'task=production.director family=claude agent=opus effort=high active=yes'* ]] \
+        || fail "production status did not display the director alias: $output"
+)
+
+status_failures=0
+test_status_rejects_invalid_launch_options || status_failures=1
+test_production_status_displays_the_claude_alias || status_failures=1
+[[ "$status_failures" == 0 ]] || exit 1
+
 # Compare every semantic row so edits outside the requested target fail.
 assert_registry_matches() {
     diff -u <(registry_records < "$1") <(models_registry_text | registry_records)

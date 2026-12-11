@@ -281,7 +281,7 @@ def require_as_built_home(owner: staff.StaffRow | unit_runs.RunOwnerUnrecorded, 
 def prepare_run(args: Arguments, cwd: Path, prompt: Path, env: dict[str, str]) -> tuple[Path, str]:
     from scripts.direct import pass_record as pass_recorder
     from scripts.herdr import worker_panes
-    from scripts.lib import unit_runs
+    from scripts.lib import models_registry, unit_runs
     from scripts.production import staff
     from scripts.production import worker as staff_worker
 
@@ -317,6 +317,14 @@ def prepare_run(args: Arguments, cwd: Path, prompt: Path, env: dict[str, str]) -
         name = staff.WorkerName.parse(existing.name if existing is not None else named)
         role = "impl" if args.role == "implement" else cast(staff.WorkerRole, args.role)
         binding = worker_panes.bind_worker_launch(record, owner, name, role, configuration=configuration)
+        if isinstance(binding, worker_panes.StartRefused) and (args.model or args.effort):
+            try:
+                configuration = models_registry.launch_configuration(env)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                refuse(str(error))
+            env.update(configuration.environment(env))
+            args.launch_configuration = configuration
+            binding = worker_panes.bind_worker_launch(record, owner, name, role, configuration=configuration)
         if isinstance(binding, worker_panes.StartRefused):
             refuse(binding.detail)
         if isinstance(binding, worker_panes.WorkerLaunchBinding) and (held := binding.hold()):
@@ -754,8 +762,6 @@ def bind_assignment_worker(args: Arguments, record: staff.StaffSnapshot, parent:
             if args.launch_configuration is not None:
                 selected = worker_panes.bind_worker_launch(record, parent, target, role,
                     configuration=args.launch_configuration)
-                if isinstance(selected, worker_panes.StartRefused):
-                    return selected
                 if isinstance(selected, worker_panes.WorkerLaunchBinding) and (held := selected.hold()):
                     refuse(held.refusal())
             configuration = models_registry.launch_configuration(env)

@@ -1,18 +1,48 @@
 """Check native worker reuse and model settings across assignment retries."""
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from unittest.mock import patch
 
 from scripts.agents import codex_test_support as codex_fixture
 from scripts.direct import assign_launcher_test_support as launcher_fixture
 from scripts.direct.assign_launcher_test_support import read_object
 from scripts.lib.test_models_registry import write_registry
 from scripts.herdr import herdr, worker_panes
-from scripts.production import staff
+from scripts.production import hold_registry, staff
 
 setUpModule = codex_fixture.setUpModule
 
 
 class AssignReuseTests(launcher_fixture.FirstDispatchFixture):
+    def test_model_override_accepts_a_model_from_the_refreshed_catalog(self) -> None:
+        model = "gpt-9-sol"
+        _ = write_registry(self.registry, {"roles": {"worker.implement": f"codex:{model}:high"}}, update=True)
+        self.assertNotIn(f"{model}=high", self.registry.read_text())
+        config = self.home / "codex.toml"
+        cache = self.home / "models.json"
+        _ = config.write_text(f'model = "{model}"\n')
+        _ = cache.write_text(json.dumps({"models": [
+            {"slug": slug, "visibility": "list", "supported_reasoning_levels": [{"effort": "high"}]}
+            for slug in ("gpt-test", "gpt-kept-sol", model)
+        ]}))
+        now = datetime.now(timezone.utc)
+        hold = hold_registry.Hold("fixture", "claude", "Pause Claude workers.", self.prompt,
+                                  now.date(), now, now + timedelta(hours=1))
+        with (patch.dict(os.environ, {
+            "CODEX_CONFIG_FILE": str(config),
+            "CODEX_MODELS_CACHE_FILE": str(cache),
+            "CODEX_CATALOG_SYNC_STATE_FILE": str(self.home / "sync-state"),
+            "MODELS_CONFIG_PUBLISH": "0",
+            "MODELS_CONFIG_TIER_ONLY": "0",
+        }), patch.object(hold_registry, "in_force", return_value=(hold,))):
+            _ = self.successful("implement", "--model", f"{model}:high")
+        self.assertIn(f"{model}=high", self.registry.read_text())
+        command = self.native.fixture.world.requests[-1][1]
+        self.assertEqual(command[command.index("--model") + 1], model)
+
     def test_a_stopped_native_worker_recovers_the_same_thread_for_named_dispatch(self) -> None:
         self.first_assignment()
         name, original = next(iter(self.assignment_records().items()))

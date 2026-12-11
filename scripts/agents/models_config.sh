@@ -984,7 +984,7 @@ agents_list_function() {
 
 _agents_list_function_from_table() {
     local function="$1" active="" family line subtask pair model effort task
-    local row_family row_active tier word_field resolved_model catalog_model live_families=""
+    local row_family row_active tier word_field resolved_model live_families=""
     for task in "${_models_invalid_role_tasks[@]}"; do
         [[ "${task%%.*}" == "$function" ]] || continue
         _models_registry_command role-profile --task "$task" --registry "$MODELS_REGISTRY_PATH" || return 1
@@ -993,42 +993,37 @@ _agents_list_function_from_table() {
         _models_config_has_section "$function.$family" || continue
         while IFS= read -r line; do
             subtask="${line%%=*}"
+            task="$function.$subtask"
             row_family="$(_agents_active_family "$function" "$subtask")" || row_family=""
             [[ -n "$row_family" ]] || continue
             models_config_trim "${line#*=}" pair
+            row_active="no"
+            if [[ "$row_family" == "$family" ]]; then
+                row_active="yes"
+                live_families="$live_families $family"
+                if [[ "$function" != cli ]]; then
+                    _agents_resolve_pair "$task" "$family" "$pair" || return 1
+                    _agents_print_resolved "$task" "$row_active"
+                    continue
+                fi
+            fi
             model="${pair%%:*}"
-            catalog_model="$model"
             word_field=""
             if _models_registry_has_key "$family.families" "$model"; then
                 word_field=" word=$model"
                 if resolved_model="$(_agents_model_slug "$family" "$model" 2>&1)"; then
                     model="$resolved_model"
-                    [[ "$family" != codex ]] || catalog_model="$resolved_model"
                 else
-                    if [[ "$function" != cli && "$family" == codex && "$row_family" == codex ]]; then
-                        printf '%s\n' "$resolved_model" >&2
-                        return 1
-                    fi
                     model="$model (unresolved: $resolved_model)"
-                    catalog_model=""
                 fi
             fi
             effort=""
             [[ "$pair" == *:* ]] && effort="${pair#*:}"
-            if [[ "$row_family" == "$family" ]]; then
-                if [[ "$function" != cli && -n "$catalog_model" ]]; then
-                    _agents_validate_model_effort "$function.$subtask" "$family" "$catalog_model" "$effort" || return 1
-                fi
-                row_active="yes"
-                live_families="$live_families $family"
-            else
-                row_active="no"
-            fi
             tier=""
             [[ "$family" == "codex" ]] && tier="$(_agents_stored_service_tier "$function" "$subtask")"
             tier="$(_agents_tier_display "$family" "$tier")"
             printf 'task=%s family=%s agent=%s effort=%s active=%s tier=%s%s\n' \
-                "$function.$subtask" "$family" "$model" "$effort" "$row_active" "$tier" "$word_field"
+                "$task" "$family" "$model" "$effort" "$row_active" "$tier" "$word_field"
         done < <(_models_config_section_values "$function.$family")
     done
     if [[ -z "$live_families" ]]; then
