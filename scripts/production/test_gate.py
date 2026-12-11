@@ -1442,7 +1442,7 @@ Path({str(marker)!r}).write_text(merge)
         result = self.run_gate("--types-only")
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("\n--no-warnings --max-old-space-size=7168\n", result.stdout)
+        self.assertIn("\n  --no-warnings --max-old-space-size=7168\n", result.stdout)
 
     def test_natedev_type_reservation_covers_the_configured_node_heap(self) -> None:
         config = Path(self.environment["CONF_DIR"]) / "gate.conf"
