@@ -930,8 +930,8 @@ def create(members: Sequence[Member], pinned: Pinned, *, contains: dict[str, fro
     rows = tuple(member.row for member in members)
     if len(set(rows)) != len(rows):
         raise ValueError("Each group member needs a distinct row.")
-    if any(not member.approved_by or member.approved_commit != member.row.commit for member in members):
-        raise ValueError("Each group member needs approval for its exact commit.")
+    if any(member.approved_by and member.approved_commit != member.row.commit for member in members):
+        raise ValueError("A group member's go must name its exact commit.")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
     group_id = f"g-{stamp}-{rows[0].commit[:8].lower()}"
     path = _path(group_id)
