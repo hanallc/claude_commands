@@ -101,6 +101,9 @@ def _write_publication_changes(repo: Path, production: Path, branch: str, doc: P
         step_report.report("change review", "ok",
                            (f"the scan stopped at its time limit: {limit.read} merge(s) read, {limit.recorded} recorded, "
                             + f"{limit.left} older merge(s) left for the next merge run"))
+    if limit is not None and limit.incomplete:
+        # List 2467 rule 1: a scan that could not fetch or link its items fails the run.
+        failure = "; ".join((*filter(None, (failure,)), *limit.incomplete, "retry after the repair"))
     if failure:
         step_report.report("change review", "failed", failure)
     return not failure
@@ -1057,6 +1060,18 @@ def delete_landed_branch(request: MergeRequest, branch: str, published: Checkpoi
         keep(str(error))
 
 
+class _MachineHold(checkpoint_gate.Stop):
+    """A held stop that comes from the merge checkout or the record store, not from the row."""
+
+
+def _row_refusal(error: checkpoint_gate.Stop) -> bool:
+    """List 2467 rule 2: a held stop for one row refuses that row, unless the code marks it as a machine fault.
+
+    A failed stop is a machine or tool failure, and so is a _MachineHold. Both hold the group.
+    """
+    return error.state == "held" and not isinstance(error, _MachineHold)
+
+
 class _MergeInputRefused(checkpoint_gate.Stop):
     """The checkpoint input is refused: no List item, an item conflict, no review line or a closing scope fault.
 
@@ -1352,7 +1367,7 @@ def _shrink_leaves_main_unchanged(request: MergeRequest) -> bool:
 def scope(request: MergeRequest, paths: tuple[str, ...]) -> tuple[str, ...]:
     staged = good(git(request.production.checkout, "diff", "--cached", "--name-only"), "scope")
     if staged:
-        raise checkpoint_gate.Stop("scope", "held", f"staged paths in merge checkout: {staged.replace(chr(10), ', ')}",
+        raise _MachineHold("scope", "held", f"staged paths in merge checkout: {staged.replace(chr(10), ', ')}",
                    "the showrunner will clear unrelated staged paths, then rerun the checkpoint")
     own_paths = _unit_paths(request, paths)
     imported = len(paths) - len(own_paths)
@@ -1503,7 +1518,7 @@ def merge(request: MergeRequest, *, batch_checkout: BatchGateRun | NoBatchGateRu
     checkout = request.production.checkout
     staged = good(git(checkout, "diff", "--cached", "--name-only"), "merge")
     if staged:
-        raise checkpoint_gate.Stop("merge", "held", f"staged paths in merge checkout: {staged.replace(chr(10), ', ')}",
+        raise _MachineHold("merge", "held", f"staged paths in merge checkout: {staged.replace(chr(10), ', ')}",
                    "the showrunner will clear unrelated staged paths, then rerun the checkpoint")
     short = request.commit[:7]
     from scripts.production import merge_records
@@ -1572,7 +1587,7 @@ def _record_checkpoint_delivery(production: ProductionDocument, source: str, mer
         raise checkpoint_gate.Stop("merge", "failed", str(error),
                                    "repair the record store, then send the checkpoint again") from error
     if missing := sorted(set(items).difference(row.item for row in saved)):
-        raise checkpoint_gate.Stop("record", "held", f"{source[:10]} has no delivery record for {', '.join(missing)}",
+        raise _MachineHold("record", "held", f"{source[:10]} has no delivery record for {', '.join(missing)}",
                                    "repair the record store, then send the checkpoint again")
     checkpoint_gate.report("record", "ok", f"delivery record {', '.join(row.item for row in saved)} for {merge_head[:10]}")
 
@@ -4657,16 +4672,18 @@ def _run_group_gate(batch: _GroupBatch, group: merge_group_record.GroupRecord) -
         def merge_row(row: str) -> None:
             commit = row if plan is None else plan.row_commits[row]
             request = by_commit[commit]
-            already = ancestry(request)
-            if already:
-                return
-            _ = checkpoint_work_branch(request, already_merged=False)
             try:
+                already = ancestry(request)
+                if already:
+                    return
+                _ = checkpoint_work_branch(request, already_merged=False)
                 merged_row = merge_checked_checkpoint(request, save_delivery=False)
-            except _MergeInputRefused as error:
+                check_publication_sources(request, merged_row.commits)
+            except checkpoint_gate.Stop as error:
+                if not _row_refusal(error):
+                    raise
                 refused = land_queue.BatchCommit(request.unit.name, request.phase, request.commit)
                 raise _GroupRowRefused(refused, error.detail) from error
-            check_publication_sources(request, merged_row.commits)
 
         gate_requests = batch.gate_requests(group)
         code_rows = tuple(request for request in gate_requests if isinstance(request.kind, CodeCheckpoint))

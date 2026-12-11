@@ -526,6 +526,25 @@ with patch.object(change_review, "publication_changes", side_effect=staff.StaffU
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), merge)
         self.assert_entries_added(review, merge)
 
+    def test_a_scan_fetch_failure_fails_the_merge_run(self) -> None:
+        # astra round 3 P1-1 (List 2467 rule 1): a scan that cannot fetch main adds no entry, so the run fails.
+        _, checkpoint = self.review_checkpoint("A change | Open it | Result")
+        with self.review_publisher("""\
+import subprocess
+real = subprocess.run
+
+def run(command, *args, **options):
+    if list(command)[-3:] == ["fetch", "origin", "main"]:
+        return subprocess.CompletedProcess(command, 1, "", "fetch refused")
+    return real(command, *args, **options)
+
+with patch.object(subprocess, "run", side_effect=run):
+    raise SystemExit(merge_checkpoint._publish_review_command(sys.argv[2:]))
+"""):
+            result = self.run_checkpoint(checkpoint).process
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("git fetch origin main failed; retry after the repair", result.stdout)
+
     def test_a_list_write_failure_fails_the_merge_run(self) -> None:
         # astra round 2 P1-1 (List 2467): the publisher exit status carries a list that was not written.
         _, checkpoint = self.review_checkpoint("A change | Open it | Result")

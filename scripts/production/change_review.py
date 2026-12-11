@@ -650,7 +650,7 @@ def _carried_items(commit: Commit, replaced: _Replacement) -> frozenset[str]:
     if any(entry.from_record for entry in lines):
         # A delivery record entry is not unit work: the record decides its item, so a checkpoint replaces it.
         return frozenset()
-    own = named_work_items((commit.message,), ())
+    own = _named_items(commit.message)
     changes = {entry.change for entry in lines}
     if changes and changes <= replaced.titles:
         return frozenset()
@@ -668,33 +668,75 @@ def review_commits(commits: list[Commit]) -> list[Commit]:
             or commit.sha not in replaced_by or _carried_items(commit, replaced_by[commit.sha])]
 
 
-def carried_entries(commits: list[Commit], covered: Collection[str]) -> list[Commit]:
-    """A text entry for each carried item that has no visible line and no entry (List 2467, astra P1-2).
+def _named_items(message: str) -> frozenset[str]:
+    """Each List item that a commit names: its trailers and the item cell of each unit review line."""
+    named = {match[1].strip() for match in _WORK_ITEM_LINE.finditer(message) if _LIST_ITEM.fullmatch(match[1].strip())}
+    named.update(entry.work_item.identity for entry in entries(message)
+                 if isinstance(entry, Visible) and not entry.from_record and isinstance(entry.work_item, WorkListItem))
+    return frozenset(named)
 
-    A carried ancestor with only a Change-Review: none line still gets an entry on its own item.
-    """
+
+def _text_entry(carrier: Commit, item: str, source: Commit) -> Commit:
+    """A text entry for one item, made from the review lines of the commit that names it."""
     from scripts.production import delivery_store
 
+    lines = entries(source.message)
+    visible = next((entry for entry in lines if isinstance(entry, Visible)
+                    and (not isinstance(entry.work_item, WorkListItem) or entry.work_item.identity == item)), None)
+    hidden = next((entry for entry in lines if isinstance(entry, Invisible)), None)
+    if visible is not None:
+        step = visible.readiness.step if isinstance(visible.readiness, AfterStep) else ""
+        cells = (visible.change, f"After {step}: {visible.check}" if step else visible.check, visible.see)
+    elif hidden is not None:
+        cells = (f"{delivery_store.NO_VISIBLE_CHANGE}: {hidden.why}", delivery_store.HIDDEN_CHECK, delivery_store.HIDDEN_SEE)
+    else:
+        cells = (f"A change to this item came with no check steps: {source.subject}",
+                 delivery_store.ENTRY_CHECK, delivery_store.ENTRY_SEE)
+    line = SEPARATOR.join((*(_record_cell(cell) for cell in cells), f"item {item}", RECORD_CELL))
+    return replace(carrier, message=f"{carrier.subject}\n\n{TRAILER}: {line}\n")
+
+
+def completion_entries(commits: list[Commit], valid: Sequence[Commit],
+                       checkpoint_items: Mapping[str, CheckpointWorkItem], saved_items: Collection[str]) -> list[Commit]:
+    """List 2467 rule 1: each (commit, item) pair of a merge has an entry in the same run.
+
+    The items come from trailers, from the item cell of each review line and from the saved row items.
+    A pair that no ready entry covers gets a text entry at once, whatever the subject, visibility or readiness
+    of its review line. A line that waits for a step does not cover its item.
+    """
+    # Only a line that is ready now covers its item; a line that waits for a step adds no entry in this run.
+    # A line with no item cell goes on the trailer items of its commit, else on the item of its checkpoint.
+    covered: set[str] = set()
+    for commit in valid:
+        trailers = {match[1].strip() for match in _WORK_ITEM_LINE.finditer(commit.message)}
+        for entry in entries(commit.message):
+            if not isinstance(entry, Visible) or not isinstance(entry.readiness, ReadyNow):
+                continue
+            if isinstance(entry.work_item, WorkListItem):
+                covered.add(entry.work_item.identity)
+            elif trailers:
+                covered.update(trailers)
+            elif isinstance(item := checkpoint_items.get(commit.sha), WorkListItem):
+                covered.add(item.identity)
     replaced_by = _replacements(commits)
+    kept = {commit.sha for commit in review_commits(commits)}
+    by_sha = {commit.sha: commit for commit in commits}
     found: list[Commit] = []
     added = set(covered)
     for commit in commits:
-        if commit.subject.startswith("checkpoint(") or commit.sha not in replaced_by:
+        if commit.sha not in kept:
             continue
-        lines = entries(commit.message)
-        if any(isinstance(entry, Visible) for entry in lines):
-            continue
-        hidden = next((entry for entry in lines if isinstance(entry, Invisible)), None)
-        if hidden is None:
-            continue
-        replacement = replaced_by[commit.sha]
-        # The entry rides on a descendant checkpoint, so the checkpoint filter keeps it.
-        carrier = next(checkpoint for checkpoint in commits if checkpoint.sha == replacement.checkpoints[0])
-        for item in sorted(_carried_items(commit, replacement) - added):
+        # A replaced ancestor keeps only its carried items; an entry on it would be replaced too.
+        named = (_carried_items(commit, replaced_by[commit.sha]) if commit.sha in replaced_by
+                 else _named_items(commit.message))
+        carrier = by_sha[replaced_by[commit.sha].checkpoints[0]] if commit.sha in replaced_by else commit
+        for item in sorted(named - added):
             added.add(item)
-            line = SEPARATOR.join((_record_cell(f"{delivery_store.NO_VISIBLE_CHANGE}: {hidden.why}"),
-                                   delivery_store.HIDDEN_CHECK, delivery_store.HIDDEN_SEE, f"item {item}", RECORD_CELL))
-            found.append(replace(carrier, message=f"{carrier.subject}\n\n{TRAILER}: {line}\n"))
+            found.append(_text_entry(carrier, item, commit))
+    if commits:
+        for item in sorted(set(saved_items) - added):
+            added.add(item)
+            found.append(_text_entry(commits[-1], item, commits[-1]))
     return found
 
 
@@ -6152,6 +6194,8 @@ class ScanLimit:
     read: int = 0
     recorded: int = 0
     left: int = 0
+    # List 2467 rule 1: a fetch or item link failure of this scan. The publisher then exits nonzero.
+    incomplete: list[str] = field(default_factory=list[str])
 
     def over(self) -> bool:
         return time.monotonic() >= self.stop_at
@@ -6278,6 +6322,7 @@ def list_ready_rows(repo: Path, production: Path, merge_branch: str, *,
         recorded = scanned.save({*commits.failures, *commits.unbound})
         if limit is not None:
             limit.recorded = recorded
+            limit.incomplete.extend(f"the item links of {path} were not saved" for path in sorted(commits.unbound))
     return rows
 
 
@@ -6340,10 +6385,14 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
         except OSError as error:
             print(f"change review: git fetch origin main failed; no rows added: {str(error).splitlines()[0]}",
                   file=sys.stderr)
+            if limit is not None:
+                limit.incomplete.append("git fetch origin main failed")
             return []
         if fetched.returncode:
             detail = " ".join((fetched.stderr or fetched.stdout).splitlines())
             print(f"change review: git fetch origin main failed; no rows added: {detail}", file=sys.stderr)
+            if limit is not None:
+                limit.incomplete.append("git fetch origin main failed")
             return []
     if isinstance(selection, AddBeforePush):
         merges = [_git(repo, "log", "-1", "--format=%H%x09%s", merge, "--").strip() for merge in selection.merges]
@@ -6419,7 +6468,11 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
             valid_commits = [commit for commit in review_commits(write_commits)
                              if not problem(commit.subject, commit.message, commit.files, timestamp=commit.timestamp)]
             valid_commits.extend(record_commits(merge, write_commits, _covered_items(valid_commits, checkpoint_items)))
-            valid_commits.extend(carried_entries(write_commits, _covered_items(valid_commits, checkpoint_items)))
+            from scripts.production import delivery_store
+
+            valid_commits.extend(completion_entries(
+                write_commits, valid_commits, checkpoint_items,
+                {saved.item for saved in delivery_store.records_for_merge(merge)}))
         commits_by_sha = {commit.sha: commit for commit in commits}
         routed: dict[tuple[Path, Path], list[PublicationChange]] = {}
         merge_changes: dict[Path, list[PublicationChange]] = {}

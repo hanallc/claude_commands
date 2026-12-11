@@ -511,3 +511,7 @@ Order: dwight, Dec 11 10:42 HKT, after morty's answer with nate's List 2607 word
 - P1-4: the conflict check reads the message of a delivered merge commit from Git.
 - P1-5: a row with review lines on a merge commit returns alone. The group continues.
 - P2-6: the gate jobs use the saved queue item of the row.
+
+**Repair round 3** (dwight, Dec 11 14:34 HKT; astra review of 2f148ab87d, /tmp/claude/astra/20261211T062744Z-625513/review.md). Two rules replace case repairs. Each case has a test that fails first.
+- Rule 1, one completion check: each (commit, item) pair of a merge gets an entry in the same run. Trailers, item cells and saved row items name the items. A pair with no ready entry gets a text entry, whatever the subject, visibility or readiness of its line. A fetch, item link or write failure fails the publisher exit status. This closes P1-1 to P1-4.
+- Rule 2, one refusal class: a held stop for one group row refuses that row. A failed stop, or a held stop of the merge checkout or record store, holds the group. The row handler covers `ancestry()`. This closes P1-5.

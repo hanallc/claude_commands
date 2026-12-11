@@ -2674,6 +2674,25 @@ class MergeGroupBatchTests(GroupBatchFixture):
         self.assertEqual(returned.row.commit, beta.commit)
         self.assertIn("Make the merge again without the lines", returned.detail)
 
+    def test_a_held_ancestry_stop_of_one_row_returns_that_row_alone(self) -> None:
+        # astra round 3 P1-5 (List 2467 rule 2): a closing-ancestry refusal of one row does not hold the group.
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2)
+        original = merge_checkpoint.ancestry
+
+        def ancestry(request: merge_checkpoint.MergeRequest) -> bool:
+            if request.commit == beta.commit:
+                raise checkpoint_gate.Stop("ancestry", "held", f"unmerged commit {beta.commit[:12]}: Change beta",
+                                           "wait for it to merge, then resend the shrink")
+            return original(request)
+
+        with self.gate(lambda _: self.red()), patch.object(merge_checkpoint, "ancestry", side_effect=ancestry):
+            _ = self.batch(alpha, beta)
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK)
+        returned, = self.group().returns
+        self.assertEqual(returned.row.commit, beta.commit)
+        self.assertIn(f"unmerged commit {beta.commit[:12]}", returned.detail)
+
     def test_a_row_whose_list_item_and_trailer_differ_is_refused_at_add(self) -> None:
         alpha = self.row("alpha", 1)
         invocation = shlex.join((alpha.unit, "2", alpha.commit, "--started", STARTED, "--review-trial", TRIAL,
@@ -3524,6 +3543,31 @@ if not changed.exists():
             result = self.batch(alpha, phase="l1")
         self.assertEqual(result.returncode, 0, self.last_batch_output)
         self.assertEqual(sorted(item for item, _ in self.entries()), ["L1", "L3"], self.last_batch_output)
+
+    def assert_carried_entry(self, gamma: GroupRow) -> None:
+        alpha = self.row("alpha", 1, ancestor=gamma, subject="checkpoint(alpha): phase l1")
+        with self.gate(lambda _: self.red()):
+            result = self.batch(alpha, phase="l1")
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        self.assertEqual(sorted(item for item, _ in self.entries()), ["L1", "L3"], self.last_batch_output)
+
+    def test_a_carried_checkpoint_with_no_visible_change_gets_an_entry(self) -> None:
+        # astra round 3 P1-2 (List 2467 rule 1): the checkpoint(...) subject of the carried commit changes nothing.
+        fixture_list_items(self.env, 1)
+        self.assert_carried_entry(self.row("gamma", 3, subject="checkpoint(gamma): phase l3",
+                                           review_text="Change-Review: none — internal repair"))
+
+    def test_a_trailer_does_not_hide_a_different_item_cell_on_a_carried_commit(self) -> None:
+        # astra round 3 P1-3 (List 2467 rule 1): the ancestor trailer names L1, and its line names L3.
+        fixture_list_items(self.env, 3)
+        self.assert_carried_entry(self.row(
+            "gamma", 1, review_text="Change-Review: Change gamma | Open the change | It appears | item L3 | image {image}"))
+
+    def test_a_carried_change_that_waits_for_a_step_gets_an_entry_now(self) -> None:
+        # astra round 3 P1-4 (List 2467 rule 1): an after deploy line does not cover its item in this run.
+        fixture_list_items(self.env, 1)
+        self.assert_carried_entry(self.row(
+            "gamma", 3, review_text="Change-Review: Change gamma | Open the change | It appears | after deploy | image {image}"))
 
     def test_two_changes_on_one_list_item_get_distinct_entries(self) -> None:
         alpha = self.row("alpha", 1)
