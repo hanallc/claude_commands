@@ -3821,7 +3821,18 @@ class RetireUnitTests(ShutdownRepositoryFixture):
         self.assertTrue(journal.exists())
         self.assertTrue(shutdown.retirement_journal(row).exists())
         _ = git(self.worktree, "switch", "-qc", "replacement")
-        code, output = self.retire()
+
+        def retry_reply(args: list[str], stdin: str = "",
+                        limit: remote.RemoteCallLimit = remote.STANDARD_TIME_LIMIT) -> tuple[int, str]:
+            self.assertEqual(args, ["_retired-retry-journal", row.id])
+            try:
+                return self.remote_call(args, stdin, limit)
+            except shutdown.RetirementRace:
+                # The SSH reply omits an uncaught exception on stderr.
+                return 1, ""
+
+        with mock.patch.object(shutdown, "run_remote", side_effect=retry_reply):
+            code, output = self.retire()
         self.assertEqual(code, 1, output)
         self.assertEqual(output.splitlines(), [
             "The local branch changed after the merge check. The checkout is present. "
@@ -3830,6 +3841,37 @@ class RetireUnitTests(ShutdownRepositoryFixture):
         self.assertEqual(git(self.worktree, "branch", "--show-current"), "replacement")
         self.assertTrue(journal.exists())
         self.assertTrue(shutdown.retirement_journal(row).exists())
+
+    def test_retirement_retries_forwarding_journal_removal_after_remote_cleanup(self) -> None:
+        row = self.move_to_other_machine()
+        journal = shutdown.retirement_journal(row)
+        worktree_journal = self.root / "remote-shutdown/retire-worktrees" / journal.name
+        with mock.patch.object(copies, "remove_trees", side_effect=copies.CopyError("fixture copy failure")):
+            code, output = self.retire()
+        self.assertEqual(code, 0, output)
+        self.assertIn(row.id, staff.authority_snapshot().retirement_cleanup)
+        unlink = Path.unlink
+
+        def fail_unlink(path: Path, missing_ok: bool = False) -> None:
+            if path == journal:
+                raise PermissionError("fixture journal unlink failed")
+            unlink(path, missing_ok=missing_ok)
+
+        with mock.patch.object(Path, "unlink", fail_unlink):
+            code, output = self.retire()
+        self.assertEqual(code, 0, output)
+        self.assertIn(
+            "Journal cleanup is incomplete: fixture journal unlink failed. Cleanup journal retained. "
+            + f"Run agents retire {row.id} again.", output.splitlines(),
+        )
+        self.assertNotIn(row.id, staff.authority_snapshot().retirement_cleanup)
+        self.assertFalse(worktree_journal.exists())
+        self.assertFalse(self.worktree.exists())
+        self.assertTrue(journal.exists())
+
+        code, output = self.retire()
+        self.assertEqual(code, 0, output)
+        self.assertFalse(journal.exists())
 
     def test_retirement_reports_missing_cleanup_facts_at_both_journal_reads(self) -> None:
         for when in ("before the first read", "before the second read"):
@@ -5144,6 +5186,27 @@ fi
         self.assertEqual(code, 0, output)
         self.assertIn("alpha retired", output)
         self.assertEqual(staff.duty_holder(staff.snapshot(), duty), replace(parent, duties=(duty,)))
+        self.assertFalse(journal.exists())
+        self.assertFalse(worktree_journal.exists())
+
+    def test_remote_retirement_refuses_a_missing_duty_recipient_before_changes(self) -> None:
+        row = self.move_to_other_machine()
+        duty = staff.Duty.SCRATCH_FOLDER_CLEANER
+        _ = staff.move_duty(duty, row.id)
+        before = staff.authority_snapshot()
+        parent = before.parent_of(row)
+        assert parent is not None
+        journal = shutdown.retirement_journal(row)
+        worktree_journal = self.root / "remote-shutdown/retire-worktrees" / journal.name
+
+        code, output = self.retire()
+
+        self.assertEqual(code, 1, output)
+        self.assertIn(f"Run agents retire {row.id} --duty-to {parent.id}", output)
+        self.assertIn("Retirement removed nothing", output)
+        self.assertNotIn("Retirement is incomplete", output)
+        self.assertEqual(staff.authority_snapshot(), before)
+        self.assertEqual(self.stops(), [])
         self.assertFalse(journal.exists())
         self.assertFalse(worktree_journal.exists())
 

@@ -3008,6 +3008,9 @@ def retry_retirement_journal_here(name: str) -> int:
         if forget_retirement_journal(identity, identity):
             print(f"{identity}: retirement journal removed")
         return 0
+    except RetirementRace as error:
+        print(error)
+        return 1
     except (RetirementDeferred, *RETIREMENT_IO_ERRORS, staff.StaffNotFound) as error:
         print(f"anomaly: {name}: cannot retry retirement journal: {error}")
         return 1
@@ -3264,9 +3267,11 @@ def retire_local_unit(unit: RetiringUnit, *, settings: conf.ConfigRead,
         record = retirement_staff(row, record, before_publish=True)
         if run is RetirementRun.CHECK:
             return RetirementResult.COMPLETE
+        if duty_to is None:
+            _ = staff.hand_over_retirement_duties(record, row, None)
         if mark_started is not None:
             mark_started()
-        if staff.hand_over_retirement_duties(record, row, duty_to):
+        if duty_to is not None and staff.hand_over_retirement_duties(record, row, duty_to):
             completed = retirement_completed_row(row)
             if duty_to in (parent.id, parent.name):
                 parent = replace(parent, duties=(*parent.duties, *dict.fromkeys(row.duties)))
@@ -3503,6 +3508,15 @@ def save_retirement_completion(unit: RetiringUnit, saved: dict[str, object]) -> 
     }) + "\n")
 
 
+def remove_forwarding_journal(identity: staff.StaffId) -> bool:
+    try:
+        (retirement_journal_folder() / f"{identity}.json").unlink(missing_ok=True)
+    except OSError as error:
+        report_retirement_journal(identity, "Journal cleanup is incomplete", str(error))
+        return False
+    return True
+
+
 def retirement_complete(row: staff.StaffRow) -> int:
     location = row.worktree
     assert not isinstance(location, staff.WorktreeUnfilled)
@@ -3510,10 +3524,7 @@ def retirement_complete(row: staff.StaffRow) -> int:
         outcome = unit_remote_command("retire-complete", row, staff.StaffSnapshot((row,)))
         if outcome["code"] or outcome.get("cleanup_pending"):
             return outcome["code"]
-        try:
-            retirement_journal(row).unlink(missing_ok=True)
-        except OSError as error:
-            report_retirement_cleanup(row, "Journal cleanup is incomplete", str(error))
+        if not remove_forwarding_journal(row.id):
             return 0
         if outcome.get("work_kept"):
             return 0
@@ -4125,7 +4136,7 @@ def retirement_completion_for_reference(name: str, record: staff.StaffSnapshot) 
         if status == 0:
             current = staff.authority_snapshot()
             if identity not in current.retirement_cleanup and current.by_id(identity) is None:
-                (retirement_journal_folder() / f"{identity}.json").unlink(missing_ok=True)
+                _ = remove_forwarding_journal(identity)
         return status
     try:
         completed = retirement_receipt(name, record)
