@@ -12,10 +12,10 @@
     "parts.vault_save.interval_seconds": 54
   },
   "aws_target": {
+    "account_refresh_interval_seconds": 108,
     "accounting_zone": 8,
     "daily_limit_usd": 70,
-    "limit_reserve_usd": 56,
-    "refresh_interval_s": 108
+    "limit_reserve_usd": 56
   },
   "build_admission": {
     "agent_swap_share_percent": 74,
@@ -98,7 +98,8 @@
     "role.worker": 12
   },
   "style_reader": {
-    "membership": 68
+    "membership": 68,
+    "selection": 132
   },
   "user_zone": {
     "zone": 121

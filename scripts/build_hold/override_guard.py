@@ -95,6 +95,7 @@ def _shared_state_roots(home: Path) -> tuple[str, ...]:
         home / Path(store.DEFAULT_ROOT_DISPLAY).relative_to("~"),
         home / shared_state_defaults.DEFAULT_HOLDER_DIRECTORY, home / shared_state_defaults.DEFAULT_RELEASE_DIRECTORY,
         home / shared_state_defaults.DEFAULT_ENFORCER_DIRECTORY, shared_state_defaults.DEFAULT_PROC_ROOT,
+        home / shared_state_defaults.DEFAULT_TARGET_HOLD_DIRECTORY,
         shared_state_defaults.DEFAULT_ADMISSION_SOCKET.parent,
     ))
 

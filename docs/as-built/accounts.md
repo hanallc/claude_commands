@@ -52,6 +52,33 @@ Herdr upkeep handles producer recovery, layout saves and detection rules.
 It reads its interval and process limit from `config/herdr_upkeep.conf`.
 Neither job collects recovery snapshots or a desktop session note.
 
+## Weekly forecast log
+
+The notes part passes its saved account status to `scripts/accounts/forecast_log.py` before the fault watch runs.
+The first notes pass in each UTC hour records one `forecast` row per account.
+The row records the weekly percent left, the read time, the usage rate, the reset time and the predicted empty time.
+The recorder uses the same reading and usage rate as the Accounts page.
+An unavailable value is `null`.
+
+The recorder compares the saved weekly reading with the last reading it sampled for that account.
+Only a newer reading can add an event.
+
+1. `empty` marks the first weekly reading at zero in an episode. It uses the time of that reading.
+2. `reset` marks a refill of at least one percentage point or a later boundary after the prior boundary passes.
+   It uses the prior boundary when the new boundary confirms a reset. Otherwise it uses the refill read time.
+3. `roles` records effective assignments using the role fallback rules. It uses the journal move time or the confirmed restoration time.
+
+`~/.local/state/accounts/forecast_log.jsonl` stores all timestamps in UTC.
+The first pass each UTC day removes rows older than `forecast_log.retention_days`.
+The default is 35 days.
+Other passes read from the end of the log and append new rows.
+The recorder skips invalid JSON and invalid `state` rows.
+The last valid `state` row records each account's last weekly reading and the progress of the role events.
+If the log contains no valid `state` row, the recorder keeps the complete rows within the retention period.
+The forecast log uses `lock.seconds` in `waits.conf` as the wait limit for its directory lock.
+The recorder stores account labels and role names. It makes no new account request.
+A file or data error prints one diagnostic. It leaves the result of the notes part unchanged.
+
 ## Producer folder sizes
 
 `Part.FOLDER_SIZE` checks active producers' recorded folders below `producer_folder_root`.
@@ -82,8 +109,20 @@ The newest saved reading must be at most 15 minutes old.
 The weekly balance used for the forecast must come from the current weekly window.
 An in-use Claude account qualifies when its remaining weekly quota is at or below the threshold and the forecast falls before its weekly reset.
 The quota check sends at most one expiry push per account per weekly period.
-Both pushes use the same scheduled move coverage rule.
+Both pushes stay silent when each Claude group on the account has a queued move to a target with capacity.
+The capacity check applies to moves set at 0% and uses only target evidence.
+The check includes producers, showrunners, and units.
+The low quota push requires units or showrunners on the account.
+The low quota check reads the current role selections after it runs due moves.
+It excludes roles that now select a different account.
 Role history removes consumed entries from coverage.
+Both pushes stay silent when the move queue is unreadable.
+The check reports unavailable role history and leaves recovery to the move runner.
+It uses the target's login end time and quota from the usage store.
+A target with an expired login or an applicable unresolved refusal does not cover the move.
+A passed target reset counts as a full window.
+The check starts no live quota read and changes no move.
+When a target cannot accept the role, the push names the target and gives the reason.
 The phone push title names the account, its roles, and the estimated time, for example `claude1 (units) runs out Mon 18:59`.
 The roles use the Accounts page names and order.
 The title shows the time alone for today and the weekday and time for later days.
@@ -157,10 +196,19 @@ It also holds the last observed end for each machine and account, plus the key a
 When an end moves later, it saves the observation time and the new end.
 The difference gives the login lifetime from the observation time.
 The probe attempt file `login_renewals.json` tracks attempts to recover expired or missing logins.
-Each attempt is `renewed`, `failed` or `refused`.
+Each attempt is `renewed`, `failed`, `refused` or `login_expired`.
 The launch check records `refused` when credit use is off and no weekly usage is left.
-Only a `failed` attempt adds the step `Run <label> login in a terminal.` to the blocked move line.
-With a `refused` attempt and an expired or missing token, `renewal_waits_for_reset` makes the row reading current: no problem line, no `*` on the read time, and `read_ok` true.
+A generic probe failure leaves the login state unknown.
+The page gives a login step when the stored login end has passed or a probe explicitly reports expiry.
+An explicit probe expiry applies to the login that the probe checked.
+The probe saves the previous login end for comparison.
+Status retires a probe expiry when it sees a later login end that is still in the future.
+It keeps the retry time.
+The move check uses expiry evidence only for a move already blocked by a missing or expired token.
+It compares the login end from the live sign-in check with the usage store and uses the later date.
+It leaves the probe record unchanged.
+If the probe was refused and the stored login end has passed, the page still shows the login step.
+For other refused probes with an expired or missing token, status omits the problem line and the `*` and marks `read_ok` true.
 An observation removes a named record only when the same machine and account have a different known end date.
 A missing date keeps the named record.
 Cached peer dates remain current evidence until the next successful peer read replaces them.
@@ -260,21 +308,23 @@ Claude groups can share an account.
 Codex producers use the workers account.
 Claude producers use the producers account when it has a selection.
 They use the showrunners account until the first producers selection.
-Until the 6b publication, `[producer_defaults] model` selects the producer default.
-After publication, `[roles] producer.model` selects the producer default.
-When an account move starts a Claude session, it uses the role window from `[compact_windows]` until publication.
-After publication, it uses the role's `.compact_window` setting in `[roles]`.
+The `producer` key in `[roles]` selects the producer default.
+When an account move starts a Claude session, it uses the role window from `[compact_windows]`.
 The Roles table shows each role's compaction point in whole thousands of tokens.
 The tooltip shows the exact window and compaction point.
 The pencil opens the max context editor.
 The stepper moves in 25k steps from 200k to 950k.
-The edit tooltip shows the exact window that Save writes and the compaction point it gives.
-Save adds the token reserve to the displayed value and writes the role's window to the model registry.
+The edit tooltip shows the window and compaction point for the draft.
+Default sits beside Save and shows the role's default compaction point.
+Default sets the draft to automatic and disables the button.
+An explicit draft keeps Default enabled, even if both show the same number.
+Save writes `auto` for a default draft, which lets Claude choose the window at launch.
+For an explicit draft, Save adds the token reserve to the displayed value and writes the window to the model registry.
 Save validates the complete section before it writes.
 The reply and the page cache use the window from the saved registry.
 A refresh uses one registry snapshot for the role windows and model aliases.
 If the registry read fails, the page shows the error and keeps the last good windows, including confirmed saves.
-A tab uses its previous window for a role only when the failed refresh supplies no window for that role.
+A failed refresh keeps the server's last confirmed context, including automatic context.
 The change takes effect at the next session start.
 The unit session's recorded window takes precedence over its role setting.
 An explicit move saves a group selection.
@@ -327,10 +377,8 @@ Recorded provider refusals block a destination until the refusal resolves.
 A refusal for one model family blocks only work of that family.
 When the family is not known, any unresolved family refusal blocks the destination.
 `group_family()` reads a group's family from the staff model setting in `config/models.conf`.
-Until the 6b publication, it reads `[producer_defaults] model` for producers.
-It reads `[production.claude] director` for units and `[production.claude] showrunner` for showrunners.
-After publication, it reads `producer.model`, `unit.model`, and `showrunner.model` in `[roles]`.
-A named model row in `[roles]` uses `role.instance.model`.
+It reads `producer`, `unit`, and `showrunner` in `[roles]`.
+A named model row in `[roles]` uses `role.instance`.
 An unreadable setting gives an unknown family.
 Fable work needs room in the all-model weekly window and the Fable weekly window.
 This rule also applies to a group that launches Fable and other models.
@@ -350,6 +398,29 @@ The caller discards peer stderr and rejects an empty version.
 Each machine gets one summary line; success requires both updates and version reads.
 
 The [launch environment](nix-shell-launch.md) describes shared Nix setup and account environment preparation.
+
+### Swap Claude roles
+
+`agents move ROLE ROLE` swaps the selected accounts of two distinct Claude roles.
+The command accepts `units`, `showrunners`, and `producers`.
+Natedev acquires each role's move lock in name order.
+The swap uses the same quota check wait as a single move.
+The Mac uses one held command for each role on natedev.
+The authority registers both move batches when it saves the swap.
+The command applies the normal group move checks to both destinations before it writes either selection.
+The authority saves both history entries in an intent before it replaces `groups.json` in one write.
+The next role map writer appends any missing entries for the published swap before it changes a selection.
+Each member move uses its role's saved selection ID and target.
+The batches run in parallel.
+Each role releases its lock when its part of the swap ends.
+When the caller belongs to a role in the swap, the command starts the other batch in the background first.
+
+The initiating machine saves the unfinished members before it starts each role move.
+The command uses a saved swap only while both selection IDs remain current.
+A role keeps its saved retry list if the staff record or Claude session registry is unreadable.
+A retry uses the saved targets and skips members that completed.
+The command removes its retry record after both roles finish.
+If a background batch finishes later, the next swap removes the settled record before it starts a new swap.
 
 ## Moves, refusals, and workers
 
@@ -823,7 +894,8 @@ A Codex footer shows the model ID or its display name. The Codex models cache of
 If the footer is unavailable, the reader checks complete transcript records from the end of the file.
 For Claude, the reader uses the model and effort from the latest complete assistant turn from the current launch.
 For Codex, a later record with a missing value keeps the last confirmed pair if its other values agree.
-If launch arguments supply the only model and effort, the table shows the pair with the label `launch settings`.
+The reader uses a worker's launch arguments when neither the footer nor the transcript supplies the pair.
+The Models table counts the pair in the same row regardless of its source (List 2408).
 The reader verifies the conversation before it uses either source.
 Each status read that includes models reads each footer again.
 A `/model` or `/effort` change shows at the next read with a readable footer.
@@ -833,6 +905,7 @@ One screen read takes 1 ms to 4 ms on natedev. 72 sessions take 0.1 s to 0.3 s.
 A session gives `unknown` when the available evidence lacks a full model ID or a known effort.
 A paused or exited session has no live screen and gives `unknown`.
 The Models table uses local role counts, model counts, and session names.
+The peer count reader validates each stored document job entry before it merges entries with the same model and effort.
 The Models table puts the remainder of each role count in the `unknown` row.
 Hover over a positive count or focus it to see the session names in order.
 The tooltip uses the staff name or the Claude registry name.
@@ -987,9 +1060,14 @@ Each role has a color swatch and a line of its busy sessions over the last 24 ho
 `scripts/accounts/role_activity.py` keeps those samples: the time and the busy count of each role.
 `role_activity.sample()` records one sample from the notes job's stored-usage status read, and the file keeps 24 hours.
 A gap longer than `role_activity.SAMPLE_GAP` (10 minutes) breaks the line. The notes job samples about every 2 minutes.
-The count columns are busy, idle and total. Each shows the total for the role across all accounts.
+The busy, idle, and total columns show counts for each role.
 A warning icon after the total names the paused and exited sessions of the role.
-`StatusRow.named_sessions_by_role` gives the staff name and state of each local session of a role.
+The code mode column follows total.
+It counts live local sessions in Code Mode for each role and for all roles in the total row.
+`scripts/agents/code_mode.py` uses `resume_mode()` to read the staff setting, launch environment, or transcript.
+The page gives the reader the live process environment when available.
+Focus or hover on a nonzero count to see the names in the same tooltip style as the warning icon.
+`StatusRow.named_sessions_by_role` gives the name, activity, and code mode status of each local session of a role.
 It is filled only for local sessions, and only when the read uses `include_models=True`.
 The count tooltip lists counts by account when any observed sessions run outside the selected account.
 The tooltip also lists accounts outside the selected account when their counts are unknown.
@@ -1069,6 +1147,10 @@ The entry ID, hold mode, source account, selection ID, and percent must match.
 A hold without a saved target or measure matches only an all-models entry.
 The `measure` field in each Claude entry is `all-models` or `fable`.
 An older entry with no measure uses `all-models`.
+For a new percent move, the Accounts editor uses the configured `next_move_percent`.
+It selects Fable if the group launches Fable. Other groups start with all models.
+The percent choice for a saved reset move uses the same defaults.
+A saved percent move keeps its threshold and measure.
 Use `accounts.py next add <group> <percent> <account> --measure fable` for a Fable threshold.
 The text list shows the measure only for a Fable entry.
 A reset entry stores `at_reset`, an ISO 8601 time with a zone, and moves when the target's weekly quota resets.
@@ -1116,6 +1198,14 @@ The usage reader takes the date from `claudeAiOauth.refreshTokenExpiresAt` in th
 Both live paths use this source, so the disk identity shortcut still avoids a Claude process start.
 The usage store and the timer cache preserve the date without storing other credential fields.
 An accepted reading without a date removes the stored date.
+The Accounts board prefers a newer weekly observation from the shared account note.
+The observation must match the local login and describe an open weekly window.
+The notes writer records the exact reset in `weekly_usage_resets_at` beside the observation.
+The writer preserves fractional seconds in the observation time.
+If the shared note lacks an exact reset, the board uses the local reading.
+The shared observation supplies the weekly percent, reset, and read time.
+The Claude launch credit check uses the local reading.
+The local store and probe results supply login evidence.
 Both renderers use the same problem lines from `StatusReading.notes`, including shared-home repairs.
 JSON `problems` matches the text board's problem lines, with only the `* ` footnote prefix removed.
 Each account row exports `sessions` beside `role_counts`.
@@ -1200,11 +1290,15 @@ These warnings do not appear in Accounts Problems.
 `~/.local/state/accounts/launch_warnings.json` records the first example, first and last capture times, and read count for each warning kind.
 An example includes the fixed warning text and a validated pane or process identifier when one is available.
 Each read counts each kind at most once.
-The first read of a new PST calendar day starts a new count and keeps pending reports.
+The first read of a new UTC day starts a new count.
+Existing reports keep their saved dates and delivery keys.
 The stream saves each warning under an fcntl lock as it captures it.
-A detached sender reports the first example of each kind to brain once per PST calendar day.
+A detached sender reports the first example of each kind to brain once per UTC day.
+Each report includes the kind's read count at send time.
+The report shows the first capture time in the user's configured zone with its zone label.
 Delivery or durable acceptance clears a pending report.
 The sender writes failures to `launch_warnings.log` next to the record.
+If a saved time cannot be formatted, the sender keeps that report pending and sends the other reports.
 A read moves a corrupt record to a file with a timestamp and a `.corrupt` suffix.
 
 Account notes use numbered filenames.
@@ -1335,10 +1429,49 @@ The card and dialog read the same move progress records during each refresh.
 The Moves icon shows an accent dot and the title `Moves: N running` while moves run.
 Each running row's result cell shows **Show** and a compact progress bar.
 While a move waits for the quota check, the card and row show the same wait message.
+For a role swap, the wait record closes when the quota wait ends.
 **Close** hides the card in the open page. **Show** opens the card for that move again.
 The page keeps the card closed across refreshes.
 When the move ends, the dialog replaces progress with the result and enables **Clear**.
 The card expires after `accounts_moves_shown_after_end_minutes`, which defaults to 10 minutes.
+
+### Profile pilot
+
+The pilot view at `?view=move-form` uses the same dialog for profile changes and account moves.
+The Role profiles card lists the configured role defaults and test members.
+The Accounts table and the matching Role profiles line open the same pilot form after the pilot data loads.
+Next opens the existing account form immediately for groups outside the pilot.
+Each test member has its own Move control.
+The listener enables role default changes when `ACCOUNTS_PROFILE_PILOT_REGISTRY` names its active registry.
+The installed registry cannot serve as the pilot registry.
+A role change applies the new default to test members that inherit it.
+A member change saves a named row in `config/models.conf` through the registry resolver.
+Remove deletes the named row and uses the inherited profile.
+Named designer and reviewer changes supply the profile for the next job.
+
+The family, model, and effort identify the destination profile.
+The Accounts picker lists account capacity for the chosen model and selects the destination.
+An editable role default can list account capacity when the test roster is empty.
+The list includes the picker's fallback when it selects one without fresh readings.
+Fable rows show the percent left in the Fable weekly window.
+The profile preview binds the member IDs, registry revision and destination.
+Accounts saves the original request and result in `profile-move-requests` beside the move journal.
+The publication record lets another listener recover the original request.
+The setting `profile_publication.peer_timeout_seconds` limits that read to 5 seconds by default.
+Move results show pending status until the controller can prove the destination or save a terminal result.
+
+When a Claude group profile stays the same, Save sends the existing account move request.
+Save can move now, schedule a move at a percent or reset, or clear the first scheduled move.
+The form lists the group's test members in the current family.
+A Codex pilot group uses Now and sends the scoped account request.
+The queue schedules moves to Codex accounts only for the aggregate workers group.
+A family, model, or effort change shows only Now and sends a profile move request.
+Restoring the original profile restores the previous account and timing choices.
+Member moves and worker role moves keep their exact scope and use Now.
+For a scoped account move, the controller selects test members in the destination family, including members with profile overrides.
+The preview shows the destination account and the profile each member keeps.
+The form checks for account changes in the preview. Save uses the same preview.
+The aggregate workers line uses the existing account controls.
 
 ## Token end dates
 
@@ -1418,7 +1551,7 @@ The relay has used this design since 2026-10-01.
 ## Account faults
 
 `StatusReading.hand_steps` holds the notes whose cause kind is in `accounts.HAND_STEP_KINDS`: a login, a sign-in, a home or an account note.
-Every other note is a fault. The Accounts page shows only the hand steps.
+The Accounts page shows only the hand steps.
 The notes job uses its one stored-usage status read for the Roles samples and for `account_faults.run()`.
 Only natedev runs the fault watch, because the List lives there.
 `account_faults.fault_key()` keeps the words and account names of a note and replaces each other number with `#`, so claude3 and claude5 have different keys.
@@ -1437,8 +1570,10 @@ Every other ended bug stays open until its producer closes it with the root caus
 A fault that comes back while its bug is open takes up its count again and rewrites the evidence line.
 A closed bug and the same fault again start a new hold. The new bug is related to the closed one.
 A bug that cannot be read starts a new hold, and the new bug has no relation.
-An expired or missing login whose renewal probe failed has the cause kind `signed out`, so it is a hand step and not a fault.
+Proven login expiry has the cause kind `signed out`, so it is a hand step.
 Its step says `Run <label> login in a terminal.`
+The status reader sets `StatusNote.login_state_unknown` when a generic probe failure leaves the login state unknown.
+The fault watch skips these notes. It also recognizes the old wording in notes without this field.
 A note that names the Mac makes no fault while `mac_test.machine_switched_off("mac")` is true.
 `account_faults.active()` gives the faults whose last time equals `checked`, for the Accounts page Active faults dialog.
 The page reads only this file and the List titles. It does not read the Mac setting.

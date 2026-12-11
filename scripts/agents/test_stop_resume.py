@@ -45,7 +45,7 @@ from scripts.accounts.move_test_support import write_claude_move_credentials
 from scripts.whoami import account, agent_accounts, quota_state, usage_store
 from scripts.whoami.account_test_support import write_codex_auth
 from scripts.agents import (code_mode, member_account, member_launch, producer_creation, producer_transfer, restart,
-                            restart_support, shutdown_record, stop_resume, stop_results)
+                            restart_support, shutdown_failures, shutdown_record, stop_resume, stop_results)
 from scripts.lib import (agent_program, atomic_file, autocompact, build_folders, conf, limit_stops, lock_holder, models_registry, operation_deadline,
                          process_start, process_stop, unit_runs)
 from scripts.lib.conf_fixture import TEST_CONFIG_DEFAULTS, write_session_retries_fixture
@@ -3446,6 +3446,7 @@ class StopResumeTests(unittest.TestCase):
             "NOTIFIER_SESSIONS_DIR": str(self.root / "sessions"),
             "CLAUDE_CODE_SESSION_ID": "", "SHUTDOWN_STATE_DIR": str(self.root / "shutdown"),
         })))
+        _ = self.enterContext(patch.object(send, "STATE", self.root / "state/message"))
         self.assertTrue(moves.store_file().is_relative_to(self.root))
         write_staff_launch_accounts(self.root, claude="claude3")
         for label in ("claude2", "claude3", "claude4"):
@@ -4323,6 +4324,38 @@ class StopResumeTests(unittest.TestCase):
                 f"session:{row.current_session}", "agents lifecycle",
                 "Continue where you stopped. Resume your existing workers. Do not open new workers.",
                 key=hold.continuation_key, recipient_kind=None, once_per_key=True)
+        self.assertEqual(staff.by_id(row.id), replace(paused, paused=staff.Active()))
+
+    def test_resume_keeps_a_running_test_director_paused_until_its_profile_publishes(self) -> None:
+        parent = fixture_member("showrunner", name="i1716-fixture-parent")
+        row = fixture_member("unit", name="i1716-fixture-director", parent=parent.id,
+                             runtime_id=self.entry["session_id"],
+                             worktree=staff.PresentWorktree(remote.local_machine(), self.root))
+        paused = staff.pause(row.id, "Fixture pause.")
+        groups = self.root / "groups.json"
+        operation = "a" * 32
+        running = stop_resume.ClaudeUp(row.current_session, self.entry["pane_id"], "claude3")
+        with (patch.object(role_map, "is_role_map_host", return_value=True),
+              patch.object(role_map, "groups_file", return_value=groups),
+              patch.object(stop_resume, "running_on_account", return_value=running),
+              patch.object(stop_resume, "resume", side_effect=AssertionError("The director is running.")),
+              patch.object(restart_support, "send_message", return_value={"kind": "sent"}) as send_message,
+              patch.object(staff, "begin_resume", wraps=staff.begin_resume) as begin_resume,
+              patch.object(quota_state, "no_worker_mode", return_value=False), redirect_stdout(io.StringIO())):
+            self.assertTrue(moves.pin_member(row.id, "units", "claude3", test_pin=True,
+                                            paused_profile=moves.PausedProfilePin(operation, stage=True)))
+            with redirect_stderr(io.StringIO()) as error:
+                self.assertEqual(shutdown.main(["resume", row.name]), 1)
+            self.assertIn("paused profile move is pending", error.getvalue())
+            self.assertEqual(staff.by_id(row.id), paused)
+            begin_resume.assert_not_called()
+            send_message.assert_not_called()
+
+            self.assertTrue(moves.pin_member(row.id, "units", "claude3", test_pin=True,
+                                            paused_profile=moves.PausedProfilePin(operation, stage=False)))
+            self.assertEqual(shutdown.main(["resume", row.name]), 0)
+            begin_resume.assert_called_once_with(row.id, paused.paused)
+            send_message.assert_called_once()
         self.assertEqual(staff.by_id(row.id), replace(paused, paused=staff.Active()))
 
     def test_resume_starts_a_stopped_paused_showrunner_in_its_own_pane(self) -> None:
@@ -7756,12 +7789,188 @@ class StopResumeTests(unittest.TestCase):
         self.assertIn("stopped 0.6 s", log)
         self.assertLess(self.clock.elapsed, conf.read("shutdown").number("stay_seconds"))
         push.assert_called_once()
-        key = sha256("\0".join([self.entry["session_id"], "claude3", "generation-1"]).encode()).hexdigest()
+        failure = shutdown_failures.active(self.entry["session_id"], "claude3")
+        self.assertIsInstance(failure, shutdown_failures.ActiveRestartFailure)
+        assert isinstance(failure, shutdown_failures.ActiveRestartFailure)
         text, actual_key = cast(tuple[RenderedPush, str], push.call_args.args)
-        self.assertEqual(actual_key, f"resume-ended:{key}")
+        self.assertEqual(actual_key, f"resume-ended:{failure.id}")
         self.assertEqual(text.title, "alpha did not start on claude3")
         self.assertEqual(text.message, "Action: In the natedev session, run: /agents resume alpha --to claude3")
         self.start.assert_not_called()
+
+    def test_restart_failure_reuses_the_send_key_for_the_same_session_and_account(self) -> None:
+        from scripts.accounts import unit_watchdog
+
+        keys: list[str] = []
+
+        def send(command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            keys.append(command[command.index("--key") + 1])
+            return subprocess.CompletedProcess(command, 0, "SENT: fixture\n", "")
+
+        identity = self.entry["session_id"]
+        notice = unit_watchdog.RestartFailureNotice(account="claude3", generation="first",
+                                                    session="alpha", reference="alpha")
+        with (patch.object(stop_resume, "_send_move_push", SEND_MOVE_PUSH),
+              patch.object(subprocess, "run", side_effect=send)):
+            for generation in ("first", "second", "third"):
+                self.assertTrue(stop_resume.send_restart_failure(identity, {**notice, "generation": generation}))
+            self.assertTrue(stop_resume.send_restart_failure("other-session", notice))
+            self.assertTrue(stop_resume.send_restart_failure(identity, {**notice, "account": "claude4"}))
+        self.assertEqual(len(keys), 3)
+        self.assertEqual(len(set(keys)), 3)
+
+    def test_failed_restart_can_send_again_after_a_confirmed_stay(self) -> None:
+        from scripts.accounts import unit_watchdog
+
+        outcomes: list[str] = []
+
+        def sender(command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            result = send.send(send.parse(["--here", *command[2:]]))
+            outcomes.append(result.outcome)
+            return subprocess.CompletedProcess(command, send.EXIT[result.outcome],
+                                               f"{result.outcome.upper()}: {result.detail}\n", "")
+
+        identity = self.entry["session_id"]
+        notice = unit_watchdog.RestartFailureNotice(account="claude3", generation="first",
+                                                    session="alpha", reference="alpha")
+        self.process.return_value = sessions.LiveSessionProcess(456)
+        with (patch.object(stop_resume, "_send_move_push", SEND_MOVE_PUSH),
+              patch.object(subprocess, "run", side_effect=sender),
+              patch.object(send, "run", return_value=(0, "pushover: sent\n", "")) as channel,
+              patch.object(send, "now", return_value=datetime(2026, 11, 1, tzinfo=timezone.utc))):
+            for generation in ("first", "second", "third"):
+                self.assertTrue(stop_resume.send_restart_failure(identity, {**notice, "generation": generation}))
+            self.assertEqual(outcomes, ["sent"])
+            self.assertEqual(_REAL_CHECK_STAY(identity, "w1:p2", "claude3", 456, "fourth"), "")
+            self.assertTrue(stop_resume.send_restart_failure(identity, {**notice, "generation": "fifth"}))
+        self.assertEqual(outcomes, ["sent", "sent"])
+        self.assertEqual(channel.call_count, 2)
+
+    def test_restart_key_write_failure_does_not_fail_a_confirmed_stay(self) -> None:
+        self.process.return_value = sessions.LiveSessionProcess(456)
+        identity = self.entry["session_id"]
+        _ = shutdown_failures.prepare(identity, shutdown_failures.RestartFailureNotice(
+            account="claude3", generation="first", session="alpha", reference="alpha"))
+        with (patch.object(shutdown_failures, "close", side_effect=OSError("fixture write failed")),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(_REAL_CHECK_STAY(identity, "w1:p2", "claude3", 456, "first"), "")
+        lines = errors.getvalue().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("fixture write failed", lines[0])
+
+    def test_move_detects_an_exit_after_the_failure_stay_deadline(self) -> None:
+        identity = self.entry["session_id"]
+        account_label = "claude4"
+        generation = "generation-1"
+        up = stop_resume.ClaudeUp(identity, "w1:p2", account_label, pid=456)
+        live = sessions.LiveSessionProcess(456, generation)
+        required = conf.read(self.root / "configuration" / "shutdown.conf").number("stay_seconds")
+        began = datetime.now(timezone.utc) - timedelta(seconds=required / 2)
+        exit_at = required * 0.75
+
+        def process(_pid: int, _started: str) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
+            if self.clock.elapsed < exit_at:
+                return live
+            self.assertEqual(shutdown_failures.active(identity, account_label), shutdown_failures.NoActiveRestartFailure())
+            return sessions.SessionNotLive()
+
+        self.process.side_effect = process
+        _ = shutdown_failures.prepare(identity, shutdown_failures.RestartFailureNotice(
+            account=account_label, generation="previous", session="alpha", reference="alpha"))
+        with (patch.object(accounts, "_session_started_at", return_value=began),
+              patch.object(stop_resume, "resume", return_value=up),
+              patch.object(stop_resume, "_resume_liveness", return_value=live),
+              patch.object(stop_resume, "_confirm_move_start", _REAL_CONFIRM_MOVE_START)):
+            result = stop_resume._resume_move(  # pyright: ignore[reportPrivateUsage]
+                identity, account_label, "", "account move", self.clock.elapsed, self.client, math.inf)
+        self.assertIsInstance(result, stop_resume.ResumeFailed)
+        self.assertGreaterEqual(self.clock.elapsed, exit_at)
+
+    def test_standalone_resume_sends_a_new_notice_after_its_failure_stay_deadline(self) -> None:
+        identity = self.entry["session_id"]
+        notice = shutdown_failures.RestartFailureNotice(account="claude3", generation="previous",
+                                                        session="alpha", reference="alpha")
+        required = conf.read(self.root / "configuration" / "shutdown.conf").number("stay_seconds")
+        began = datetime.now(timezone.utc) - timedelta(seconds=required / 2)
+        with (patch.object(accounts, "_session_started_at", return_value=began),
+              patch.object(stop_resume, "_send_move_push", return_value=True) as push):
+            self.assertTrue(stop_resume.send_restart_failure(identity, notice))
+            self.assertIsInstance(stop_resume.resume("alpha", why="maintenance"), stop_resume.ClaudeUp)
+            args = cast(list[str], self.detach.call_args.args[0])
+            exit_at = self.clock.elapsed + required * 0.75
+
+            def process(pid: int, started: str) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
+                return sessions.LiveSessionProcess(pid, started) if self.clock.elapsed < exit_at else sessions.SessionNotLive()
+
+            self.process.side_effect = process
+            self.assertEqual(stop_resume.main([*args, "--log", str(self.root / "stay.log")]), 1)
+        self.assertEqual(push.call_count, 2)
+        first = cast(tuple[RenderedPush, str], push.call_args_list[0].args)
+        second = cast(tuple[RenderedPush, str], push.call_args_list[1].args)
+        self.assertNotEqual(first[1], second[1])
+        active = shutdown_failures.active(identity, "claude3")
+        assert isinstance(active, shutdown_failures.ActiveRestartFailure)
+        self.assertEqual(second[1], f"resume-ended:{active.id}")
+
+    def test_upgrade_starts_without_failures_from_legacy_sender_receipts(self) -> None:
+        identity = self.entry["session_id"]
+        notice = shutdown_failures.RestartFailureNotice(account="claude3", generation="failure",
+                                                        session="alpha", reference="alpha")
+        legacy_key = "resume-ended:" + sha256(f"{identity}\0claude3".encode()).hexdigest()
+        now = datetime(2026, 11, 1, tzinfo=timezone.utc)
+        for case, hours in (("new failure after a stay", 25), ("uninterrupted failure", 1)):
+            with (self.subTest(case=case),
+                  patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(self.root / f"shutdown-{hours}")}),
+                  patch.object(send, "now", return_value=now),
+                  patch.object(stop_resume, "_send_move_push", return_value=True) as push):
+                send.write_key_states({legacy_key: {"last": {"user": (now - timedelta(hours=hours)).isoformat()}}})
+                self.assertTrue(stop_resume.send_restart_failure(identity, notice))
+                self.assertTrue(stop_resume.send_restart_failure(identity, {**notice, "generation": "retry"}))
+                push.assert_called_once()
+                _, key = cast(tuple[RenderedPush, str], push.call_args.args)
+                self.assertNotEqual(key, legacy_key)
+                self.assertIn(legacy_key, send.read_key_states(require_readable=True))
+
+    def test_restart_stay_uses_the_process_deadline_before_the_next_watchdog_pass(self) -> None:
+        configuration = Path(self.enterContext(tempfile.TemporaryDirectory())) / "configuration"
+        stop_resume_configuration().copy_to(configuration)
+        identity = self.entry["session_id"]
+        notice = shutdown_failures.RestartFailureNotice(account="claude3", generation="first",
+                                                        session="alpha", reference="alpha")
+        with patch.dict(os.environ, {"CONF_DIR": str(configuration)}):
+            required = conf.read("shutdown").number("stay_seconds")
+        up = stop_resume.ClaudeUp(identity, "w1:p2", "claude3", pid=456)
+        with patch.object(stop_resume, "_send_move_push", return_value=True) as push:
+            self.assertTrue(stop_resume.send_restart_failure(identity, notice))
+            for generation, exit_at in (("young", required / 2), ("stayed", required * 1.1)):
+                def process(pid: int, started: str) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
+                    self.assertEqual((pid, started), (456, generation))
+                    return sessions.LiveSessionProcess(pid, started) if self.clock.elapsed < exit_at else sessions.SessionNotLive()
+
+                self.clock.elapsed = required * 0.4
+                self.process.side_effect = process
+                began = datetime.now(timezone.utc) - timedelta(seconds=self.clock.elapsed)
+                self.detach.reset_mock()
+                with (patch.object(accounts, "_session_started_at", return_value=began),
+                      patch.object(stop_resume, "running_on_account",
+                                   return_value=stop_resume.LiveMoveSource(up, 456, generation))):
+                    stop_resume.observe_restart_stay(identity, up.pane_id, "claude")
+                self.detach.assert_called_once()
+                args = cast(list[str], self.detach.call_args.args[0])
+                self.clock.elapsed = required * 0.7
+                self.assertEqual(stop_resume.main([*args, "--log", str(self.root / "confirm-stay.log")]), 0)
+                self.assertAlmostEqual(self.clock.elapsed, required, delta=0.05)
+                self.clock.elapsed = required * 2
+                self.assertTrue(stop_resume.send_restart_failure(identity, {**notice, "generation": generation}))
+                self.assertEqual(push.call_count, 1 if generation == "young" else 2)
+                if generation == "stayed":
+                    self.clock.elapsed = required
+                    self.assertEqual(stop_resume.main([*args, "--log", str(self.root / "confirm-stay.log")]), 0)
+                    self.assertTrue(stop_resume.send_restart_failure(identity, {**notice, "generation": "later-retry"}))
+                    self.assertEqual(push.call_count, 2)
+            first = cast(tuple[RenderedPush, str], push.call_args_list[0].args)
+            second = cast(tuple[RenderedPush, str], push.call_args_list[1].args)
+            self.assertNotEqual(first[1], second[1])
 
     def test_early_exit_tells_showrunner_and_pushes_on_unsuccessful_unit_recovery(self) -> None:
         from scripts.production import showrunners, staff_sources
@@ -7798,7 +8007,7 @@ class StopResumeTests(unittest.TestCase):
                 pane_record.write("agents", self.entry)
                 with (patch.object(staff_sources, "unit_parent", return_value=staff_sources.UnitProduction("demo", str(self.root / "production.md"))),
                       patch.object(showrunners, "tell", return_value="told demo") as tell,
-                      patch.object(stop_resume, "_send_move_push") as push,
+                      patch.object(stop_resume, "_send_move_push", return_value=False) as push,
                       patch.object(unit_watchdog, "run", side_effect=run_watchdog) as recovery):
                     result, log = self.run_stay_child(requester="other")
                 self.assertEqual(result, 1)

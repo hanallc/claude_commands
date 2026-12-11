@@ -198,8 +198,8 @@ A turn without an assistant reply reports `no DONE` when the transcript records 
 The pass stays active, and the pane stays open, including a managed worker with `end_worker` set.
 The matching DONE reply then uses the normal completion hook.
 The command refuses workers held by another parent.
-A repeated saved launcher reads the transcript and returns without another submission.
-For a completed dispatch, each explicit rerun sends one completion notice through the shared hook code.
+A restore retry (`--retry-pass`) reads the transcript and returns without another submission when the prompt was delivered.
+A repeated assign opens a new pass. For a completed managed Astra review, each explicit rerun sends one completion notice through the shared hook code.
 Each completion notice ends its first line with `; pass <dispatch instance id>`.
 An explicit rerun repeats the saved completion text with the same pass id.
 This rule also applies to a completed managed Astra review.

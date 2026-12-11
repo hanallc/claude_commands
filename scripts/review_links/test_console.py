@@ -56,6 +56,17 @@ class ConsoleMarkup(HTMLParser):
             self.sources.extend(value for key in ("src", "href") if (value := values.get(key)))
 
 
+class AccountsMoveRequestTests(unittest.TestCase):
+    def test_profile_requests_reject_account_timing_fields(self) -> None:
+        request = {"action": "preview", "scope": {"role": "unit"}, "request_id": "a" * 32,
+                   "target": {"profile": "codex:sol:high", "account": "codex1"}}
+        self.assertIs(type(console.accounts_move_request(request)), console.AccountsMoveRequest)
+        for fields in ({"reset": "2026-12-10T00:00:00+00:00"},
+                       {"percent": "7", "measure": "fable"}):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                _ = console.accounts_move_request({**request, **fields})
+
+
 class ConsoleTests(unittest.TestCase):
     root: Path = Path()
     configuration: Path = Path()
@@ -429,15 +440,26 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
                 self.assertRegex(settings[f"page.{page}.owner"], r"^[a-f0-9-]{36}$")
         self.assertEqual(settings["owner.default"], settings["page.review.owner"])
 
-    def test_repository_config_puts_the_placement_disk_tab_last_with_the_torus_icon(self) -> None:
+    def test_repository_config_puts_jack_panel_after_placement_disk(self) -> None:
         path = Path(__file__).resolve().parents[2] / "config" / "console.conf"
         settings = conf.read(path).values()
         pages = [key.split(".")[1] for key in settings if key.startswith("page.") and key.endswith(".url")]
-        self.assertEqual(pages[-1], "placement_disk")
+        self.assertEqual(pages[-2:], ["placement_disk", "jack_panel"])
         self.assertEqual(settings["page.placement_disk.icon"], "torus")
-        self.assertIn("torus", console.ICON_NAMES)
-        self.assertTrue((page_frame.ICONS / "torus.svg").is_file())
         self.assertIn('class="lucide lucide-torus"', console.icon_svg("torus"))
+        prefixes = ("page.placement_disk.", "page.jack_panel.")
+        _ = (self.configuration / "console.conf").write_text("".join(
+            f"{key}={value}\n" for key, value in settings.items() if key.startswith(prefixes)))
+        poc_pages = console.read_pages()
+        jack = console.ConsolePage("jack_panel", "Jack panel", "plug", "Jack panel",
+                                   console.AvailablePage("/console/jack-panel.html"))
+        self.assertEqual(poc_pages[-1], jack)
+        source = console.render(poc_pages, console.UnavailablePage()).decode()
+        markup = ConsoleMarkup()
+        markup.feed(source)
+        self.assertEqual(markup.pages, ["placement_disk", "jack_panel", "settings"])
+        self.assertIn('data-page="jack_panel" data-url="/console/jack-panel.html"', source)
+        self.assertIn('class="lucide lucide-plug"', source)
 
     def test_repository_config_puts_the_studio_in_the_list_menu_position(self) -> None:
         path = Path(__file__).resolve().parents[2] / "config" / "console.conf"

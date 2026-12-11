@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from contextlib import closing
 from dataclasses import replace
+from errno import EACCES, EAGAIN
 from http.client import HTTPConnection
 from pathlib import Path
 from unittest.mock import patch
@@ -23,7 +24,7 @@ from scripts.for_you.action import ActionListItem, ActionStore, WordDecision
 from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import producer_map, record_store, staff, the_list, update_registration
+from scripts.production import producer_map, record_store, refused_actions, staff, the_list, update_registration
 from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.review_links import answer_sources, change_page, for_you, for_you_page, item_links, page_frame, review_submissions
 from scripts.review_links.list_page_test_support import ListPageFixture, NOW, OWNER
@@ -353,6 +354,49 @@ window.setInterval=(fn,delay)=>delay===1000 ? (tick=fn,0) : realInterval(fn,dela
 
 
 class ForYouStudioTests(ListPageFixture):
+    def file_familyplan_refusal(self) -> update_registration.QuestionRecord:
+        production = self.root / "production.md"
+        _ = subprocess.run(["git", "init", "-q", "--initial-branch=main", str(self.root)], check=True)
+        _ = production.write_text("# Familyplan\n\n## Production Context\n- **Merge branch:** main\n")
+        owner = replace(OWNER, doc=staff.LiveDoc(local_machine(), production))
+        unit = staff.StaffRow(staff.StaffId(fixture_runtime_id("familyplan-unit")), "unit", "familyplan",
+                              staff.ReportsTo(owner.id), current_session=staff.StaffId(fixture_runtime_id("familyplan-session")),
+                              unit_type=staff.UnitDetails("direct"))
+        members = tuple(owner if row.id == owner.id else row for row in staff.snapshot().rows) + (unit,)
+        _ = (self.root / "staff.json").write_text(json.dumps({"schema": 1, "rows": [row.to_json() for row in members]}))
+        draft = update_registration.RefusalQuestion(
+            f"{unit.id}/{unit.current_session}/held-merges", "Familyplan merges are on hold.",
+            "python3 - <<'PY'\n\nWhy the unit ran the command\n\nPY", "[Destructive or Unwanted Actions]",
+            "The permission check blocked the request to release the hold.",
+            (("Release the hold", "The queued merges can continue."),
+             ("Keep the hold", "The queued merges stay paused.")))
+        return update_registration.file_refusal_question(unit, NOW, draft)
+
+    def test_filed_familyplan_refusal_shows_the_cause_and_effects_without_the_command(self) -> None:
+        record = self.file_familyplan_refusal()
+        saved = update_registration.read_question_record(record.path, record.owner).item.get("question", "")
+        self.assertIn("python3 - <<'PY'", saved)
+        self.assertIn("[Destructive or Unwanted Actions]", saved)
+        with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
+                                      "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
+              patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
+              patch.object(review_submissions, "move_reply_proofs"),
+              self.studio_review_server() as origin,
+              closing(HTTPConnection(urlsplit(origin).netloc, timeout=15)) as connection):
+            connection.request("GET", for_you_page.PAGE_PATH)
+            response = connection.getresponse()
+            self.assertEqual(response.status, 200)
+            markup = response.read().decode()
+
+        self.assertIn("<h2>Familyplan merges are on hold.</h2>", markup)
+        self.assertIn("<p>The permission check blocked the request to release the hold.</p>", markup)
+        self.assertIn("<strong>Release the hold</strong>. The queued merges can continue.", markup)
+        self.assertIn("<strong>Keep the hold</strong>. The queued merges stay paused.", markup)
+        self.assertIn(">Open question</a>", markup)
+        self.assertNotIn("python3 -", markup)
+        self.assertNotIn("Destructive or Unwanted Actions", markup)
+        self.assertNotIn("Why the unit ran the command", markup)
+
     def test_clear_accepts_the_card_with_an_unknown_creation_time(self) -> None:
         store = ActionStore(self.root / "actions")
         action = store.add(title="Check the report", command="Go", machine="natedev", cwd="/fixture",
@@ -434,8 +478,7 @@ class ForYouStudioTests(ListPageFixture):
                     self.assertIs(row.state, the_list.ItemState.CLOSED)
                     self.assertEqual(row.closing_words, "Closed in For you.")
 
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Studio overlay test.")
-    def test_escape_returns_from_the_studio_item_to_for_you(self) -> None:
+    def refusal_draft(self) -> tuple[staff.StaffRow, update_registration.RefusalQuestion]:
         production = self.root / "production.md"
         _ = subprocess.run(["git", "init", "-q", "--initial-branch=main", str(self.root)], check=True)
         _ = production.write_text("# Build validation\n\n## Production Context\n- **Merge branch:** main\n")
@@ -445,10 +488,60 @@ class ForYouStudioTests(ListPageFixture):
                               unit_type=staff.UnitDetails("direct"))
         members = staff.StaffSnapshot(tuple(owner if row.id == owner.id else row for row in staff.snapshot().rows) + (unit,))
         _ = (self.root / "staff.json").write_text(json.dumps({"schema": 1, "rows": [row.to_json() for row in members.rows]}))
-        draft = update_registration.RefusalQuestion(
+        return unit, update_registration.RefusalQuestion(
             f"{unit.id}/{unit.current_session}/refusal", "it cannot move the file", "mv old new",
             "The permission check refused the command.", "The archive needs the file.",
             (("Move it", "The archive gets the file."), ("Keep it", "The file stays here.")))
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Studio fault test.")
+    def test_studio_filing_fault_shows_the_latest_reason_until_retry(self) -> None:
+        unit, draft = self.refusal_draft()
+        path = self.root / "private-list.md"
+        locked = BlockingIOError(EAGAIN, "The lock is busy", str(self.root / "question-numbers.lock"))
+        permission = PermissionError(EACCES, "Permission denied", str(path))
+        unreadable = the_list.IncompleteListScan(str(permission))
+        unreadable.__cause__ = permission
+        for error, reason in ((locked, "Another process holds a lock."),
+                              (unreadable, "The List file could not be read.")):
+            with (patch.object(the_list, "scan_list_records", side_effect=error),
+                  self.assertRaises(OSError) as raised):
+                _ = update_registration.file_refusal_question(unit, NOW, draft)
+            self.assertIs(raised.exception, error)
+            saved, = update_registration.question_records_for_owner(OWNER.id, strict=True)
+            self.assertEqual(saved.item.get("studio_filing_error"), reason)
+        with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
+                                      "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
+              patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
+              patch.object(refused_actions, "retry_minutes", return_value=1),
+              patch.object(review_submissions, "move_reply_proofs"),
+              self.studio_review_server() as origin):
+            browser = self.firefox()
+            url = origin + for_you_page.PAGE_PATH
+            probe = r"""
+const card=document.querySelector('[data-action^="question/"]');
+return {
+ fault:card.querySelector('[role="status"]')?.textContent ?? '',
+ links:[...card.querySelectorAll('a')].map(link=>[link.textContent,new URL(link.href).pathname]),
+};
+"""
+            with browser.single_origin_page(url, 1440, 900, dark=True, reduced_motion=True):
+                browser.wait_for_load(url)
+                self.assertEqual(browser.script(probe, []), {
+                    "fault": ("This question is not ready to answer yet. The List file could not be read. "
+                              "It is tried again each minute."),
+                    "links": [],
+                })
+                question = update_registration.file_refusal_question(unit, NOW, draft)
+                self.assertNotIn("studio_filing_error", question.item)
+                _ = browser.command("WebDriver:Navigate", {"url": url})
+                browser.wait_for_load(url)
+                self.assertEqual(browser.script(probe, []), {
+                    "fault": "", "links": [["Open question", page_frame.STUDIO_PAGE_PATH]],
+                })
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Studio overlay test.")
+    def test_escape_returns_from_the_studio_item_to_for_you(self) -> None:
+        unit, draft = self.refusal_draft()
         question = update_registration.file_refusal_question(unit, NOW, draft)
         snapshot = for_you.read(self.root / "config/statusline.conf", include_running_revision=False)
         row, = [row for row in snapshot.open_rows if row.is_question_card]
