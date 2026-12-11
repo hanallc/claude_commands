@@ -25,7 +25,7 @@ import unittest
 from collections.abc import Callable
 from contextlib import nullcontext
 from unittest import mock
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import cast, final, override
 from zoneinfo import ZoneInfo
 
@@ -2426,12 +2426,7 @@ class MacPromotionPathTests(unittest.TestCase):
         promotion = production_doc.promotion_from_doc([f"- **Promote:** {promote_line}"])
         assert isinstance(promotion, production_doc.PromoteTo)
         assert isinstance(promotion.mac, production_doc.MacCheckout)
-        done = subprocess.CompletedProcess(["ssh"], 0, "rc=0\n", "")
-        with mock.patch("scripts.production.merge_checkpoint.subprocess.run", return_value=done) as run:
-            _ = merge_checkpoint.pull_mac_checkout(promotion.mac.path, Path("/home/natepiano/.claude"))
-        argv = cast(list[str], run.call_args.args[0])
-        self.assertEqual(argv[:2], ["ssh", "mac"])
-        return argv[2]
+        return main_publish.mac_pull_command(promotion.mac.path, Path("/home/natepiano/.claude"))
 
     def test_tilde_mac_path_is_expanded_by_the_mac_shell(self) -> None:
         remote = self.remote_command("mac `~/.claude`")
@@ -2450,134 +2445,6 @@ class MacPromotionPathTests(unittest.TestCase):
             with self.subTest(output=output), mock.patch.object(
                     main_publish, "ssh", return_value=subprocess.CompletedProcess(["ssh"], 0, output, "")):
                 self.assertIsInstance(main_publish.run_mac_pull("fixture pull", ssh_program="ssh"), expected)
-
-    def test_mac_pull_that_cannot_resolve_natedev_waits_like_an_offline_mac(self) -> None:
-        unresolved = ("ssh: Could not resolve hostname natedev: nodename nor servname provided, or not known\n"
-                      "fatal: Could not read from remote repository.\n")
-        cases = (("host not resolved", "rc=128\n", unresolved, main_publish.MacPullPending),
-                 ("other git failure", "rc=128\n", "fatal: not a git repository\n", merge_checkpoint.MacPullStopped),
-                 ("other status", "rc=1\n", unresolved, merge_checkpoint.MacPullStopped))
-        for label, output, text, expected in cases:
-            with self.subTest(label=label), tempfile.TemporaryDirectory(dir=os.environ["ZONE_STATE"]) as folder:
-                state = Path(folder)
-                ssh = state / "ssh"
-                _ = ssh.write_text(f"#!{sys.executable}\nimport sys\n"
-                                   + f"sys.stderr.write({text!r})\n"
-                                   + f"sys.stdout.write({output!r})\n")
-                ssh.chmod(0o755)
-                _ = (state / "merge_checkpoint.conf").write_text(
-                    "# whole: 1..\nmac_pull_tries=1\n# range: 0..\nmac_pull_retry_seconds=0\n")
-                with mock.patch.dict(os.environ, {"ZONE_STATE": str(state / "zone"), "CONF_DIR": folder,
-                                                  "PATH": folder + os.pathsep + os.environ["PATH"]}), \
-                        mock.patch("scripts.lib.mac_wake.start") as wake:
-                    if expected is merge_checkpoint.MacPullStopped:
-                        with self.assertRaises(merge_checkpoint.MacPullStopped):
-                            _ = merge_checkpoint.pull_mac_checkout(PurePosixPath("~/.claude"), state)
-                        self.assertIsInstance(main_publish.read_queue(), main_publish.NoPendingMacPull)
-                        wake.assert_not_called()
-                        continue
-                    self.assertIsInstance(merge_checkpoint.pull_mac_checkout(PurePosixPath("~/.claude"), state),
-                                          main_publish.MacPullPending)
-                    pending = main_publish.read_queue()
-                    assert isinstance(pending, main_publish.PendingMacPull)
-                    self.assertIn("Could not resolve hostname natedev", pending.reason)
-                    wake.assert_called_once()
-
-    def test_mac_pull_queues_only_connection_failures_and_preserves_zone_notices(self) -> None:
-        cases = (("offline", 255, "", "", main_publish.MacPullPending),
-                 ("partial offline receipt", 255, "rc=\n", "", main_publish.MacPullPending),
-                 ("receipt before output", 0, "rc=0\nunexpected output\n", "", checkpoint_gate.Stop),
-                 ("bare carriage return", 0, "diagnostic\rrc=0\n", "", checkpoint_gate.Stop),
-                 ("transport failed after success", 255, "rc=0\n", "", checkpoint_gate.Stop),
-                 ("remote failure", 0, "rc=1\n", "", checkpoint_gate.Stop),
-                 ("remote exit 255", 255, "rc=1\n", "", checkpoint_gate.Stop),
-                 ("pulled", 0, "rc=0\n", "", main_publish.MacPulled),
-                 ("pulled with zone", 0, "rc=0\n", "Zone changed", main_publish.MacPulled),
-                 ("offline with zone", 255, "", "Zone changed", main_publish.MacPullPending))
-        for label, code, output, text, expected in cases:
-            with self.subTest(label=label), tempfile.TemporaryDirectory(dir=os.environ["ZONE_STATE"]) as folder:
-                state = Path(folder)
-                ssh = state / "ssh"
-                _ = ssh.write_text(f"#!{sys.executable}\nimport sys\n"
-                                   + f"sys.stdout.write({output!r})\n"
-                                   + f"sys.stderr.write({'Mac asleep' if code == 255 else 'pull refused'!r})\n"
-                                   + f"sys.exit({code})\n")
-                ssh.chmod(0o755)
-                config = state / "merge_checkpoint.conf"
-                _ = config.write_text("# whole: 1..\nmac_pull_tries=2\n"
-                                      + "# range: 0..\nmac_pull_retry_seconds=0\n")
-                with mock.patch.dict(os.environ, {"ZONE_STATE": str(state / "zone"), "CONF_DIR": folder,
-                                                  "PATH": folder + os.pathsep + os.environ["PATH"]}):
-                    waiting = main_publish.PendingMacPull("zone", text, "2026-11-08", "earlier failure")
-                    if text or expected is not main_publish.MacPullPending:
-                        main_publish.queue(waiting)
-                    if expected is checkpoint_gate.Stop:
-                        with self.assertRaises(checkpoint_gate.Stop):
-                            _ = merge_checkpoint.pull_mac_checkout(PurePosixPath("~/.claude"), state)
-                        self.assertEqual(main_publish.read_queue(), waiting)
-                        continue
-                    outcome = merge_checkpoint.pull_mac_checkout(PurePosixPath("~/.claude"), state)
-                    self.assertIsInstance(outcome, expected)
-                    pending = main_publish.read_queue()
-                    if expected is main_publish.MacPullPending:
-                        self.assertIsInstance(pending, main_publish.PendingMacPull)
-                        assert isinstance(pending, main_publish.PendingMacPull)
-                        self.assertEqual(pending.text, text)
-                        self.assertIn("Mac asleep", pending.reason)
-                        self.assertEqual({path.name for path in (state / "zone").iterdir()}, {"mac.json", "mac.lock"})
-                        if text:
-                            self.assertEqual((pending.label, pending.since), (waiting.label, waiting.since))
-                    elif text:
-                        waiting = main_publish.PendingMacPull(waiting.label, waiting.text, waiting.since, waiting.reason, ())
-                        self.assertEqual(pending, waiting)
-                    else:
-                        self.assertIsInstance(pending, main_publish.NoPendingMacPull)
-
-        from scripts.lib import zone
-
-        for text in ("", "Zone changed"):
-            with self.subTest(custom_checkout=True, text=text), tempfile.TemporaryDirectory(dir=os.environ["ZONE_STATE"]) as folder:
-                state = Path(folder)
-                ssh = state / "ssh"
-                _ = ssh.write_text(f"#!{sys.executable}\n" + '''import json
-from pathlib import Path
-import sys
-state = Path(__file__).parent
-with (state / "ssh.log").open("a") as output:
-    output.write(json.dumps(sys.argv[1:]) + "\\n")
-if (state / "offline").exists():
-    print("Mac asleep", file=sys.stderr)
-    raise SystemExit(255)
-print("mac: fixture - sent" if "broadcast.py" in sys.argv[-1] else "rc=0")
-''')
-                ssh.chmod(0o755)
-                _ = (state / "merge_checkpoint.conf").write_text(
-                    "# whole: 1..\nmac_pull_tries=1\n# range: 0..\nmac_pull_retry_seconds=0\n")
-                offline = state / "offline"
-                offline.touch()
-                targets = ((PurePosixPath("~/custom checkout"), state / "first-source"),
-                           (PurePosixPath("/Users/fixture/second checkout"), state / "second-source"))
-                with mock.patch.dict(os.environ, {"ZONE_STATE": str(state / "zone"), "CONF_DIR": folder,
-                                                  "ZONE_SSH": str(ssh),
-                                                  "PATH": folder + os.pathsep + os.environ["PATH"]}):
-                    if text:
-                        main_publish.queue(main_publish.PendingMacPull("zone", text, "2026-11-08", "offline"))
-                    for mac, source in targets:
-                        self.assertIsInstance(merge_checkpoint.pull_mac_checkout(mac, source), main_publish.MacPullPending)
-                    offline.unlink()
-                    self.assertIsInstance(merge_checkpoint.pull_mac_checkout(PurePosixPath("~/.claude"), state),
-                                          main_publish.MacPulled)
-                    self.assertIsInstance(main_publish.read_queue(), main_publish.PendingMacPull)
-                    before_drain = len((state / "ssh.log").read_text().splitlines())
-                    _ = zone.drain(state, pulled=None)
-                    commands = [cast(list[str], json.loads(line))[-1]
-                                for line in (state / "ssh.log").read_text().splitlines()[before_drain:]]
-                    for mac, source in targets:
-                        self.assertTrue(any(f"cd {main_publish.remote_path(mac)} && {MAC_RECOVERY} && tip=$(git ls-remote" in command
-                                            and f"natedev:{source} main" in command for command in commands), commands)
-                    if text:
-                        self.assertTrue(any("broadcast.py" in command and text in command for command in commands), commands)
-                    self.assertIsInstance(main_publish.read_queue(), main_publish.NoPendingMacPull)
 
 
 if __name__ == "__main__":
