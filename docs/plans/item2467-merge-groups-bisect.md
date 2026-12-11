@@ -465,3 +465,32 @@ Cost of a red group of n changes (n ≥ 2) with k bad changes, assuming each bad
 **Constraints from prior phases:** Phase 7: rows carry `item`. Phase 8: rows carry `merge_group`; the feed gives the tooltip data.
 
 **Acceptance gate:** `test_memory_feed.py` passes through the queued test command; a dark desktop proof picture matches the approved mockups.
+
+### Phase 10 — One source for row items, rerun of a load red, row refusal after the claim  · status: in progress
+
+Order: dwight, Dec 11 10:42 HKT, after morty's answer with nate's List 2607 words (Dec 9): "we need to make sure it's impossible for a merge to finish without adding its items". This phase replaces the four P1 points of the astra review of c0a9597d89 (/tmp/claude/astra/20261211T023455Z-1606659/review.md). It builds on the List 2607 scan stop tip of devtools (on 2997b6c1d9).
+
+#### Work Order
+
+**Goal:** the items of a queue row have one source: the items saved on the row at add. Every commit on main that has no record gets its change from the merge run scan, in the same run.
+
+**Spec:**
+1. One source. `land_queue add` resolves the items of the row once: `--item`, the `--list-item` of the invocation, the phase item, the trailers and the subjects, with the existing conflict check (`names L9, but --list-item is L6`). The row saves the result as `items`. A row that names no item is refused at add.
+2. The claim, the group record and the row publication read only the saved row items. They run no lookup in commit subjects or trailers. `Member.commit_items`, `queued_commit_items`, `published_items` and the claim item resolution in merge order go away.
+3. The record of a row writes one delivery record and one entry for each saved row item.
+4. morty's condition. The merge run scan (the List 2607 commit lookup, which stays) adds the change of each commit on main that has no record. This includes a commit of another item that came in through this row. It runs in the same run, with no person. The List 2607 alert counts a miss there.
+5. Rule D. A started group takes no changed row input. The refusal text does not offer `merge_records.py record` for a merged row, because the scan covers its commits: "Group N has started. Its rows keep the items saved at add, so it takes no changed List item or merge message for <rows>. Send the change again after the row returns. If the row merges first, the merge run scan adds the change of each of its commits."
+6. A legacy row with no saved items gets them at its next claim from the same add-time resolution. A row that fails it is refused alone; the other rows continue.
+7. Rerun of a load red. A group gate whose only red modules passed alone merges whole. Each such module goes to `file_blocking` at once, with its log and its owner. A module that fails again alone starts the bisect.
+8. Rule B. A refusal that names one row after the claim releases that row alone, with a durable reason. The claim checks the closing scope before admission.
+
+**Tests (each fails first):**
+- Two items, shared ancestor, one row: the row names L1 and contains a commit of L3 with its own Change-Review line. After the run, L1 and L3 both show their change.
+- A row with conflicting `--item` and trailers is refused at add, not at the claim.
+- Claim and publication read the saved items when a commit subject names another item.
+- Rule D refusal text names the scan and not the hand command.
+- A legacy row that cannot resolve items is refused alone; the other rows merge.
+- Rerun: a group with one load red module that passes alone merges whole and files a blocking item; a module that fails alone starts the bisect.
+- Rule B: a refusal after the claim releases the named row alone with its reason.
+
+**Files:** `scripts/production/land_queue.py`, `merge_checkpoint.py`, `merge_group_record.py`, `merge_records.py`, `checkpoint_gate.py`, their test modules, `docs/as-built/merge-gate-and-test-speed.md`.

@@ -990,8 +990,25 @@ class MergeGroupRerunTests(group_tests.GroupBatchFixture):
             result = self.batch(beta._replace(item="L2"))
         self.assertNotEqual(result.returncode, 0, self.last_batch_output)
         self.assertIn(f"Group {original.group_id} has started", self.last_batch_output)
-        self.assertIn("merge_records.py record --kind merge", self.last_batch_output)
+        self.assertIn("the merge run scan adds the change of each of its commits", self.last_batch_output)
+        self.assertNotIn("merge_records.py record", self.last_batch_output)
         self.assertEqual(self.group(), original)
+        self.assertFalse(self.gates)
+
+    def test_a_started_group_refuses_a_changed_row_in_a_reordered_or_partial_resend(self) -> None:
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2, names_item=False)
+        fixture_list_items(self.env, 3)
+        with self.gate(lambda _: self.red()):
+            with patch.object(merge_checkpoint, "_run_group_gate", side_effect=Killed), self.assertRaises(Killed):
+                _ = self.batch(alpha, beta)
+            original = self.group()
+            for rows in ((beta._replace(item="L3"), alpha), (beta._replace(item="L3"),)):
+                with self.subTest(rows=[row.unit for row in rows]):
+                    result = self.batch(*rows)
+                    self.assertNotEqual(result.returncode, 0, self.last_batch_output)
+                    self.assertIn(f"Group {original.group_id} has started", self.last_batch_output)
+                    self.assertEqual(self.group(), original)
         self.assertFalse(self.gates)
 
     def test_a_group_that_has_not_started_resolves_a_changed_list_item(self) -> None:
@@ -1034,7 +1051,9 @@ class MergeGroupRerunTests(group_tests.GroupBatchFixture):
         beta = self.row("beta", 1)
         self.queue_rows(beta)
         gate_state = {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}
-        with patch.dict("os.environ", gate_state):
+        # Rows for another target, saved before List 2467 one source checked the target at add.
+        with (patch.dict("os.environ", gate_state),
+              patch.object(merge_checkpoint, "validate_queued_checkpoint", return_value=())):
             original = land_queue.read_items()
             assert not isinstance(original, land_queue.NoLine)
             row, = original

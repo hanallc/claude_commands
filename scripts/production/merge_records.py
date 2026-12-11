@@ -97,12 +97,12 @@ def _main_inputs(repo: Path, merge: str) -> tuple[str, ...]:
     return tuple(sorted(side))
 
 
-def _commits(repo: Path, source: str, base: str, merge: str = "", exclude: Sequence[str] = ()) -> list[tuple[str, str, str]]:
+def _commits(repo: Path, source: str, base: str, merge: str = "") -> list[tuple[str, str, str]]:
     """The incoming commits as (hash, subject, message), oldest first, without work that main got on its own.
 
     A unit branch that merged a newer main carries that main's commits; they belong to other deliveries.
     """
-    excluded = (f"^{ref}" for ref in (*_main_inputs(repo, merge), *exclude))
+    excluded = (f"^{ref}" for ref in _main_inputs(repo, merge))
     log = _git(repo, "log", "--reverse", "--no-merges", "--format=%x1e%H%x1f%s%x1f%B", source, f"^{base}", *excluded, "--")
     rows: list[tuple[str, str, str]] = []
     for entry in log.split("\x1e")[1:]:
@@ -167,8 +167,8 @@ def _no_visible(messages: Sequence[str]) -> NoVisibleChange | None:
     return NoVisibleChange("; ".join(dict.fromkeys(reasons))) if reasons else None
 
 
-def _incoming(repo: Path, source: str, base: str, merge: str = "", exclude: Sequence[str] = ()) -> list[tuple[str, str, str]]:
-    incoming = _commits(repo, source, base, merge, exclude) if base else []
+def _incoming(repo: Path, source: str, base: str, merge: str = "") -> list[tuple[str, str, str]]:
+    incoming = _commits(repo, source, base, merge) if base else []
     if not incoming:
         subject, message = _git(repo, "show", "-s", "--format=%s%x1f%B", source, "--").split("\x1f", 1)
         incoming = [(source, subject, message)]
@@ -188,39 +188,14 @@ def _confirmed(source: str, item: str, hidden: NoVisibleChange | None) -> NoVisi
 
 
 def delivery_items(repo: Path, kind: DeliveryKind, source: str, base: str, *, phase: str = "",
-                   subject: str = "", list_item: str | None = None, exclude: Sequence[str] = ()) -> tuple[str, ...]:
-    """The List items of a delivery; refuse before the merge when it names none.
-
-    exclude names commits that merge into base first, such as the earlier members of a group.
-    """
-    incoming = _incoming(repo, source, base, exclude=exclude)
+                   subject: str = "", list_item: str | None = None) -> tuple[str, ...]:
+    """The List items of a delivery; refuse before the merge when it names none."""
+    incoming = _incoming(repo, source, base)
     items = _delivery_resolve(phase, [message for _, _, message in incoming], [subject, *(row[1] for row in incoming)],
                               list_item=list_item, commit=source, merge_message=subject)
     if not items:
         raise DeliveryInputRefused(refusal(kind, source))
     return _require_listed(kind, source, items)
-
-
-CommitItems = tuple[tuple[str, tuple[str, ...]], ...]
-
-
-def commit_items(repo: Path, kind: DeliveryKind, source: str, base: str, items: Sequence[str], *,
-                 exclude: Sequence[str] = ()) -> CommitItems:
-    """The List items of each commit that a delivery adds after base and exclude (List 2467 rule A2).
-
-    A commit keeps the items of its own trailers. The source commit also keeps the items of the whole delivery.
-    A later delivery that publishes one of these commits then records its items too.
-    """
-    rows: list[tuple[str, tuple[str, ...]]] = []
-    for sha, _, message in _incoming(repo, source, base, exclude=exclude):
-        own = set(change_review.named_work_items((message,), ()))
-        if sha == source:
-            own.update(items)
-        rows.append((sha, tuple(sorted(own))))
-    if source not in {sha for sha, _ in rows}:
-        rows.append((source, tuple(sorted(items))))
-    _ = _require_listed(kind, source, tuple(sorted({item for _, named in rows for item in named})))
-    return tuple(rows)
 
 
 @dataclass(frozen=True)

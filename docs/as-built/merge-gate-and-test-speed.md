@@ -1260,11 +1260,13 @@ A group skips checkpoints with live bump claims.
 `claim-group` selects compatible approved rows in line order by destination, branch, and policy.
 Before it takes the queue lock, the queue fetches each unit branch whose commit the merge checkout lacks.
 Each fetch has the configured git step deadline. A failed fetch refuses only that row.
-Under the lock, the queue resolves the List items of each row the way the merge does.
-It resolves the rows in the order that the group gate merges them: each row after the rows it contains, else in line order.
-Each row resolves against the branch and excludes the commits of the rows that merge before it.
+`add` resolves the List items of a checkpoint row once, the way the merge does, and saves them on the row as `items`.
+The sources are `--item`, the `--list-item` of the invocation, the phase item, the trailers and the subjects.
+`add` refuses a row whose items are not clear or conflict, and a shrink or as-built row outside its scope.
+The claim, the group record and the row publication read only the saved items.
+A row saved before this rule gets its items at its next claim, from the same resolution, and keeps them.
 A row whose items are not clear stays out of every group, and `list` shows its reason. The other rows still claim.
-The group record saves the resolved items of each member.
+The group record saves the items of each member.
 Under the queue lock, it writes the batch file and group record before it marks each row as claimed.
 The group record saves the request ID for each member.
 Each group record saves a claim sequence number. Recovery takes active groups in claim order, not in group ID order.
@@ -1292,20 +1294,20 @@ Batch lines refuse `--bump`, `--from-child` and `--checkpoint`.
 A batch can contain one checkpoint.
 
 A merge uses the phase item first, then the commit trailers and subjects.
-The claim saves the items of each member and the items of each commit that the member adds after the earlier members.
-A commit keeps the items of its own trailers. The member commit also keeps the items of the member.
-A group start resolves only a member that has no saved items, against the real base in the same order.
-A member whose items are not clear holds the batch and releases the claim.
-A merge of a group row uses the saved items of every commit that it publishes.
+A merge of a group row uses the saved items of the row.
+A group start resolves only a member that has no saved items, against the real base.
+A member whose items are not clear stays pending. Its merge refuses it, and the group returns that row alone.
+The other rows continue.
 It writes one `Change-Review-Item:` trailer for each item, also for an item-named phase.
 The delivery writer records these items and does not resolve again.
-So a green part records the item of a shared ancestor when the other row of that ancestor fails.
+A commit of another item that comes in through a row gets its change from the merge run scan, in the same run.
 Before the push, the group stops when a saved item has no delivery record.
 A row that main got through another delivery completes only after each of its saved items has a delivery record and an entry.
 The completion writes the missing records and entries.
 A started group refuses a resend that changes the List item or the merge message of a row.
+The check compares each resent row that the group holds, in any order and in a part of the group.
 The refusal names the group. Send the change again after the row returns.
-If the row merges first, add an item with `merge_records.py record --kind merge --commit <merge commit> --item L123`.
+If the row merges first, the merge run scan adds the change of each of its commits.
 A group that has not started takes the change and resolves the items of that row again.
 Use `--list-item` when the merge metadata names no item.
 The merge refuses a flag that conflicts with its metadata.
@@ -1319,6 +1321,9 @@ A child hand-off with `--list-item` saves delivery records before the push.
 5. Save the gate result and file any retry failures before the next action.
 
 A green initial run goes directly to publication.
+A gate whose red modules all passed when they ran again alone counts as green, and the group merges whole.
+Each such module goes to a blocking List item at once, with its log.
+A module that fails again alone makes the run red.
 A red initial run starts the bisect planner.
 The planner checks pinned main with the same scope before it selects a part.
 It tests each part on the latest published tip.

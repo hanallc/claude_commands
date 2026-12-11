@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import fcntl
-from collections.abc import Callable, Generator, Iterable, Sequence
+from collections.abc import Callable, Generator, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager
 import os
@@ -2619,18 +2619,18 @@ class MergeGroupBatchTests(GroupBatchFixture):
             land_queue.withdraw("alpha 2")
             self.assertEqual(land_queue.read_items(), [])
 
-    def test_group_start_checks_the_items_of_an_unchecked_claim(self) -> None:
+    def test_a_legacy_row_without_items_returns_alone_and_the_rest_merge(self) -> None:
         alpha = self.row("alpha", 1)
-        beta = self.row("beta", 2, ancestor=alpha, names_item=False)
-        with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+        beta = self.row("beta", 2, names_item=False)
+        # Rows and a claim saved before List 2467 one source, with no items, as recovery finds them.
+        with (patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}),
+              patch.object(merge_checkpoint, "validate_queued_checkpoint", return_value=())):
             for row in (alpha, beta):
                 invocation = shlex.join((row.unit, "2", row.commit, "--started", STARTED, "--review-trial", TRIAL,
                                          "--delivers", f"Delivers the {row.unit} change.", "--scratch", str(self.state)))
                 land_queue.add(f"{row.unit} 2", invocation=invocation, destination="example", branch="production",
                                policy="all", approved_by="fixture-producer")
-            # A claim saved before the group check, as recovery finds it.
-            with patch.object(land_queue, "_group_member_items", return_value=()):
-                claim = land_queue.claim_group()
+            claim = land_queue.claim_group()
         assert claim is not None
         unchecked = claim.group_id
         self.assertEqual([member.row.unit for member in self.group().members], ["alpha", "beta"])
@@ -2639,19 +2639,37 @@ class MergeGroupBatchTests(GroupBatchFixture):
             return land_queue.main(["run-group", unchecked])
 
         with self.gate(lambda _: self.red()), patch.object(merge_checkpoint, "main", run_group):
-            result = invoke_checkpoint([], self.env, self.checkout, self.root)
+            _ = invoke_checkpoint([], self.env, self.checkout, self.root)
 
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn(f"beta 2: merge {beta.commit[:10]} names no List item", result.stdout + result.stderr)
-        self.assertEqual(self.gates, [])
+        # Rule B: the row whose items are not clear returns alone; the other row merges.
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK)
+        returned, = self.group().returns
+        self.assertEqual(returned.row.commit, beta.commit)
+        self.assertIn("names no List item", returned.detail)
+        self.assertTrue(self.gates)
+        self.assertTrue(all("beta" not in call.present for call in self.gates))
+
+    def test_a_row_whose_list_item_and_trailer_differ_is_refused_at_add(self) -> None:
+        alpha = self.row("alpha", 1)
+        invocation = shlex.join((alpha.unit, "2", alpha.commit, "--started", STARTED, "--review-trial", TRIAL,
+                                 "--list-item", "L6", "--delivers", DELIVERS, "--scratch", str(self.state)))
         with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
-            queue = land_queue.read_items()
-            assert not isinstance(queue, land_queue.NoLine)
-            self.assertEqual([row.get("claimed_by", "") for row in queue], ["", ""])
-            checked = land_queue.claim_group()
-            assert checked is not None
-            group = merge_group_record.load(checked.group_id)
-        self.assertEqual([(member.row.unit, member.items) for member in group.members], [("alpha", ("L1",))])
+            with self.assertRaises(land_queue.Refusal) as refused:
+                land_queue.add("alpha 2", invocation=invocation, destination="example", branch="production",
+                               policy="all", approved_by="fixture-producer")
+            self.assertIsInstance(land_queue.read_items(), land_queue.NoLine)
+        self.assertIn(f"names {alpha.item}, but --list-item is L6", str(refused.exception))
+
+    def test_a_shrink_outside_its_scope_is_refused_at_add(self) -> None:
+        alpha = self.row("alpha", 1)
+        invocation = shlex.join((alpha.unit, "2", alpha.commit, "--shrink", "--started", STARTED,
+                                 "--review-trial", TRIAL, "--list-item", alpha.item, "--scratch", str(self.state)))
+        with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            with self.assertRaises(land_queue.Refusal) as refused:
+                land_queue.add("alpha 2", invocation=invocation, destination="example", branch="production",
+                               policy="all", approved_by="fixture-producer")
+            self.assertIsInstance(land_queue.read_items(), land_queue.NoLine)
+        self.assertIn("shrink paths must be", str(refused.exception))
 
     def test_run_group_passes_the_claim_to_the_batch_runner(self) -> None:
         alpha = self.row("alpha", 1)
@@ -3036,6 +3054,36 @@ if not changed.exists():
         self.assertEqual(len(self.gates), 1)
         self.outcomes(alpha=merge_bisect.Outcome.MERGED)
 
+    def test_a_group_whose_only_red_passed_alone_merges_whole_and_files_it(self) -> None:
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2)
+        self.queue_rows(alpha, beta)
+        load_red = (1, f"--- {GROUP_Y} passed on rerun alone; first run exit=1 ---\nTest failed under load.\n"
+                    + "types or suites failed\n")
+        with self.gate(lambda _: load_red):
+            result = self.batch(alpha, beta)
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        self.assertEqual(len(self.gates), 1)
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.MERGED)
+        filed, = self.blocking_items()
+        self.assertIn(GROUP_Y, filed.item.title)
+
+    def test_a_group_red_that_fails_again_alone_starts_the_bisect(self) -> None:
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2)
+        self.queue_rows(alpha, beta)
+
+        def verdict(call: GroupGateCall) -> tuple[int, str]:
+            if "beta" not in call.present:
+                return self.red()
+            return (1, f"--- {GROUP_Y} first run exit=1 ---\nTest failed.\n"
+                    + f"--- {GROUP_Y} rerun alone exit=1 ---\nTest failed.\ntypes or suites failed\n")
+
+        with self.gate(verdict):
+            _ = self.batch(alpha, beta)
+        self.assertGreater(len(self.gates), 1)
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK)
+
     def test_green_group_with_a_filing_failure_does_not_push(self) -> None:
         alpha = self.row("alpha", 1)
         beta = self.row("beta", 2)
@@ -3186,14 +3234,12 @@ if not changed.exists():
         unnamed = {row.commit for row in rows if not row.names_item}
 
         def old_refusal(repo: Path, kind: merge_records.DeliveryKind, source: str, base: str, *, phase: str = "",
-                        subject: str = "", list_item: str | None = None,
-                        exclude: Sequence[str] = ()) -> tuple[str, ...]:
+                        subject: str = "", list_item: str | None = None) -> tuple[str, ...]:
             # The old code raised the plain MergeRecordRefused for a row whose commit names no item.
             # The --list-item fallback now names one, so the fixture makes the old refusal itself.
             if source in unnamed:
                 raise merge_records.MergeRecordRefused(merge_records.refusal(kind, source))
-            return delivery_items(repo, kind, source, base, phase=phase, subject=subject, list_item=list_item,
-                                  exclude=exclude)
+            return delivery_items(repo, kind, source, base, phase=phase, subject=subject, list_item=list_item)
 
         # The old claim and group start saved no items, so the refusal came at the gate merge of the row.
         def no_items(_batch: object, members: tuple[merge_group_record.Member, ...], *_: object
@@ -3410,6 +3456,16 @@ if not changed.exists():
         for item in ("L2", "L3"):
             self.assertTrue(change_review.entry_added(keys, item, published.completion_receipt), keys)
         self.assertEqual(sorted(receipt.split()[0] for receipt in published.entry_receipts), ["L2", "L3"])
+
+    def test_one_row_with_a_shared_ancestor_of_another_item_shows_both_changes(self) -> None:
+        # nate, List 2607: a merge never finishes without adding its items. The row names only L1.
+        fixture_list_items(self.env, 1, 2)
+        gamma = self.row("gamma", 3)
+        alpha = self.row("alpha", 1, ancestor=gamma)
+        with self.gate(lambda _: self.red()):
+            result = self.batch(alpha)
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        self.assertEqual(sorted(item for item, _ in self.entries()), ["L1", "L3"], self.last_batch_output)
 
     def test_two_changes_on_one_list_item_get_distinct_entries(self) -> None:
         alpha = self.row("alpha", 1)
