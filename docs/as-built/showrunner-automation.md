@@ -573,6 +573,8 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   Writers take the directory lock before the image reference lock.
   Image rendering and Git commits run outside the image reference lock.
   Unknown image ids produce refusals and never produce empty image cells.
+  A readiness scan reports a refused image of a checkpoint only the first time; later scans do not report it again.
+  The merge stays unfinished, so a later scan writes the row when the image is back.
   `list-ready` and `live` report imageless visible lines and add no rows, including for historical commits.
   Register an image with `change_review.py image --image <png>` or `--output <text file>`.
   Then pass the returned id with `--image`.

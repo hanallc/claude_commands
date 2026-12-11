@@ -2764,7 +2764,10 @@ class ReadyListTests(ProducerFixture):
         self.assertEqual(change_review.pending(self.listing)[-1][change_review.IMAGE], identity)
 
     def test_a_scan_reads_again_only_a_merge_whose_rows_are_not_all_written(self) -> None:
-        """List 2607: a merge with every row written is not read again; a change that waits for its image is."""
+        """List 2607: a merge with every row written is not read again; a change that waits for its image is.
+
+        List 2467: the second scan does not report the refused image again.
+        """
         shot = self.root / "shot.png"
         _ = shot.write_bytes(b"fixture image")
         identity = image_store.register_change(shot)
@@ -2778,10 +2781,34 @@ class ReadyListTests(ProducerFixture):
             code, output, errors = self.ready()
         self.assertEqual(code, 0)
         self.assertNotIn("| C", output)
-        self.assertIn("image abcdef012345 is unavailable", errors)
+        self.assertNotIn("image abcdef012345 is unavailable", errors)
         merges = {cast(str, call.args[1]) for call in read.call_args_list}
         self.assertIn(waits, merges)
         self.assertNotIn(done, merges)
+
+    def test_a_refused_image_is_reported_once_and_its_row_comes_when_the_image_does(self) -> None:
+        """List 2467: a scan reports a refused image one time; a later scan writes the row when the image is back."""
+        merged = self.merge_change("Change-Review: Waits | Read | Waits result | image abcdef012345")
+        self.promote()
+        code, output, errors = self.ready()
+        self.assertEqual(code, 0)
+        self.assertNotIn("| C", output)
+        self.assertEqual(errors.count("image abcdef012345 is unavailable"), 1)
+        code, output, errors = self.ready()
+        self.assertEqual((code, output), (0, ""))
+        self.assertNotIn("image abcdef012345 is unavailable", errors)
+        found = image_store.change_image
+
+        def restored(root: Path, identity: str) -> str:
+            return "/changes/abcdef012345/shot.png" if identity == "abcdef012345" else found(root, identity)
+
+        with mock.patch.object(image_store, "change_image", side_effect=restored):
+            code, output, _ = self.ready()
+        self.assertEqual(code, 0)
+        self.assertEqual(output.count("| C"), 1)
+        self.assertEqual([(row["Change"], row[change_review.IMAGE]) for row in change_review.pending(self.listing)],
+                         [("Waits", "abcdef012345")])
+        self.assertIn(merged[:7], change_review.pending(self.listing)[0]["Merged"])
 
     def test_two_stopped_scans_then_a_short_scan_add_each_change_one_time(self) -> None:
         """List 2607: a scan that stops at its limit keeps its place; the next scan goes on from the next merge."""
