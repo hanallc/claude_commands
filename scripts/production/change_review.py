@@ -608,9 +608,18 @@ def missing(commits: list[Commit]) -> list[str]:
     return [f"{commit.sha[:SHORT]} {commit.subject}: {reason}" for commit, reason in _uncovered_problems(commits)]
 
 
-def _replacements(commits: list[Commit]) -> dict[str, tuple[set[str], set[str]]]:
-    """For each ancestor of a checkpoint: the List items and the change titles of its descendant checkpoints."""
-    replaced_by: dict[str, tuple[set[str], set[str]]] = {}
+@dataclass
+class _Replacement:
+    """The descendant checkpoints of an ancestor: their List items, their change titles and their hashes."""
+
+    items: set[str] = field(default_factory=set[str])
+    titles: set[str] = field(default_factory=set[str])
+    checkpoints: list[str] = field(default_factory=list[str])
+
+
+def _replacements(commits: list[Commit]) -> dict[str, _Replacement]:
+    """For each ancestor of a checkpoint: what its descendant checkpoints replace."""
+    replaced_by: dict[str, _Replacement] = {}
     for commit in commits:
         if not commit.subject.startswith("checkpoint("):
             continue
@@ -623,25 +632,29 @@ def _replacements(commits: list[Commit]) -> dict[str, tuple[set[str], set[str]]]
             if ancestor in seen:
                 continue
             seen.add(ancestor)
-            replaced_items, replaced_titles = replaced_by.setdefault(ancestor, (set(), set()))
-            replaced_items.update(items)
-            replaced_titles.update(titles)
+            replacement = replaced_by.setdefault(ancestor, _Replacement())
+            replacement.items.update(items)
+            replacement.titles.update(titles)
+            replacement.checkpoints.append(commit.sha)
             pending.extend(commit.ancestry.get(ancestor, ()))
     return replaced_by
 
 
-def _carried_items(commit: Commit, replaced: tuple[set[str], set[str]]) -> frozenset[str]:
+def _carried_items(commit: Commit, replaced: _Replacement) -> frozenset[str]:
     """The items of an ancestor that its descendant checkpoints do not replace (List 2467, astra P1-1 and P1-3).
 
     A trailer or an item cell names the items. A checkpoint line with the same change title restates the
     ancestor line with a corrected item, so the checkpoint replaces that ancestor.
     """
-    items, titles = replaced
-    own = named_work_items((commit.message,), ())
-    changes = {entry.change for entry in entries(commit.message) if isinstance(entry, Visible)}
-    if changes and changes <= titles:
+    lines = [entry for entry in entries(commit.message) if isinstance(entry, Visible)]
+    if any(entry.from_record for entry in lines):
+        # A delivery record entry is not unit work: the record decides its item, so a checkpoint replaces it.
         return frozenset()
-    return own - items
+    own = named_work_items((commit.message,), ())
+    changes = {entry.change for entry in lines}
+    if changes and changes <= replaced.titles:
+        return frozenset()
+    return own - replaced.items
 
 
 def review_commits(commits: list[Commit]) -> list[Commit]:
@@ -674,11 +687,14 @@ def carried_entries(commits: list[Commit], covered: Collection[str]) -> list[Com
         hidden = next((entry for entry in lines if isinstance(entry, Invisible)), None)
         if hidden is None:
             continue
-        for item in sorted(_carried_items(commit, replaced_by[commit.sha]) - added):
+        replacement = replaced_by[commit.sha]
+        # The entry rides on a descendant checkpoint, so the checkpoint filter keeps it.
+        carrier = next(checkpoint for checkpoint in commits if checkpoint.sha == replacement.checkpoints[0])
+        for item in sorted(_carried_items(commit, replacement) - added):
             added.add(item)
             line = SEPARATOR.join((_record_cell(f"{delivery_store.NO_VISIBLE_CHANGE}: {hidden.why}"),
                                    delivery_store.HIDDEN_CHECK, delivery_store.HIDDEN_SEE, f"item {item}", RECORD_CELL))
-            found.append(replace(commit, message=f"{commit.subject}\n\n{TRAILER}: {line}\n"))
+            found.append(replace(carrier, message=f"{carrier.subject}\n\n{TRAILER}: {line}\n"))
     return found
 
 
