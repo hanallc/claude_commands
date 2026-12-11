@@ -6,7 +6,6 @@ import json
 import os
 import re
 import subprocess
-import sys
 from typing import Protocol, cast, final
 
 from scripts.aws_target import paid_calls
@@ -148,8 +147,6 @@ class AwsCli:
                 if header.start():
                     diagnostic = '\n'.join((diagnostic[header.start():], diagnostic[:header.start()].rstrip()))
             raise AwsUnavailable(diagnostic or f'{operation}: failed')
-        if service in ('s3', 's3api') and result.stderr:
-            print(result.stderr, file=sys.stderr, end='')
         return result.stdout
 
     def call(self, operation: str, *arguments: str, service: str = 'ec2',

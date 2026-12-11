@@ -166,7 +166,8 @@ class PaidCallsTest(unittest.TestCase):
                 book = ledger.CostLedger(folder / str(retries))
                 execute = mock.Mock(return_value=failure)
                 api = AwsCli('fixture', 'us-east-2', 10, execute=execute)
-                with (mock.patch.object(ledger, 'send_read_failure_notice', return_value=True),
+                with (mock.patch.dict(os.environ, {'XDG_STATE_HOME': str(book.directory / 'xdg')}),
+                      mock.patch.object(ledger, 'send_read_failure_notice', return_value=True),
                       self.assertRaises(AwsUnavailable)):
                     book.probe_charges(settings, lambda: at,
                         lambda start, end, now, fee: aws_target.fetch_account_charges(api, start, end, now, fee))
@@ -175,6 +176,40 @@ class PaidCallsTest(unittest.TestCase):
                 self.assertEqual(saved.cost_explorer_reads, [at] * (1 + retries))
                 self.assertEqual(saved.cost_explorer_request_fees,
                                  [ledger.CostExplorerRequestFee(at, Decimal('0.01'))] * (1 + retries))
+
+    def test_cost_explorer_waits_an_hour_after_the_request_and_retry_fail(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        settings = folder / 'aws_target.conf'
+        install_cost_settings(settings)
+        override_fixture_settings(settings, 'price_refresh_seconds=3600\ncost_explorer_request_retries=1')
+        at = DAY + 60
+        now = at
+        failure = subprocess.CompletedProcess([], 255, '',
+            'An error occurred (InternalError) when calling the GetCostAndUsage operation: try again')
+        execute = mock.Mock(return_value=failure)
+        api = AwsCli('fixture', 'us-east-2', 10, execute=execute)
+        directory = folder / 'state'
+        account = aws_target.AccountRefresh(settings, directory, clock=lambda: now)
+        book = ledger.CostLedger(directory)
+        with (mock.patch.dict(os.environ, {'XDG_STATE_HOME': str(folder / 'xdg')}),
+              mock.patch.object(ledger, 'send_read_failure_notice', return_value=True)):
+            with self.assertRaises(AwsUnavailable):
+                _ = account.refresh_charges(api, now)
+            self.assertEqual(execute.call_count, 2)
+            self.assertEqual(book.read_snapshot().cost_explorer_reads, [at, at])
+
+            account = aws_target.AccountRefresh(settings, directory, clock=lambda: now)
+            for elapsed in (60, 120, 3599):
+                now = at + elapsed
+                _ = account.refresh_charges(api, now)
+            self.assertEqual(execute.call_count, 2)
+            self.assertEqual(book.read_snapshot().cost_explorer_reads, [at, at])
+
+            now = at + 3600
+            with self.assertRaises(AwsUnavailable):
+                _ = account.refresh_charges(api, now)
+        self.assertEqual(execute.call_count, 4)
+        self.assertEqual(book.read_snapshot().cost_explorer_reads, [at, at, now, now])
 
     def test_the_service_and_operation_follow_the_global_options(self) -> None:
         self.assertEqual(aws_service_operation(['aws', '--profile', 'p', '--region', 'r', 's3api', 'get-object', '--bucket', 'b']),

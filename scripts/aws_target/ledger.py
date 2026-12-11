@@ -1572,6 +1572,11 @@ class _CostReadStatus:
         return self.reads_in_day if self.utc_day_start == now - now % 86400 else 0
 
 
+@dataclass(frozen=True)
+class _CostReadStatusUnavailable:
+    modified_at_ns: int
+
+
 @dataclass
 class _LedgerRows:
     """Keep immutable rows from the last valid ledger."""
@@ -2461,6 +2466,7 @@ COST_READS_ALERT = 25
 SETTLED_CHANGE_ALERT = 26
 COST_READ_FAILED_ALERT = 73
 COST_READ_OVERDUE_ALERT = 74
+COST_READ_OVERDUE_GRACE_INTERVALS = 2
 
 
 def send_settled_changes(settings: SpendingSettings, changes: Sequence[_UnsentSettledChange]) -> bool:
@@ -3735,17 +3741,21 @@ class CostLedger:
         """Read the published evidence without creating coordination files."""
         return self._read()
 
-    def _read_cost_read_status(self) -> _CostReadStatus:
-        """Read the watch record without opening the ledger."""
+    def _read_cost_read_status(self) -> _CostReadStatus | _CostReadStatusUnavailable:
+        """Read the atomic watch record without taking the refresh lock."""
+        lock_modified_at = 0
         try:
-            with self._cost_refresh_lock.open('a') as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                with self._cost_read_status_path.open('rb') as status_file:
-                    if os.fstat(status_file.fileno()).st_mtime_ns <= os.fstat(lock.fileno()).st_mtime_ns:
-                        return _CostReadStatus()
-                    return _CostReadStatus.decode(mapping(cast(object, json.load(status_file))))
-        except (FileNotFoundError, BlockingIOError):
-            return _CostReadStatus()
+            try:
+                lock_modified_at = self._cost_refresh_lock.stat().st_mtime_ns
+            except FileNotFoundError:
+                pass
+            with self._cost_read_status_path.open('rb') as status_file:
+                modified_at = os.fstat(status_file.fileno()).st_mtime_ns
+                if modified_at <= lock_modified_at:
+                    return _CostReadStatusUnavailable(modified_at)
+                return _CostReadStatus.decode(mapping(cast(object, json.load(status_file))))
+        except FileNotFoundError:
+            return _CostReadStatusUnavailable(lock_modified_at)
         except (OSError, ValueError) as error:
             raise LedgerUnavailable(f'cost read status is unavailable: {error}') from error
 
@@ -3758,39 +3768,43 @@ class CostLedger:
         if isinstance(key_refusal.read(self.directory), key_refusal.KeyRefused):
             return False
         status = self._read_cost_read_status()
-        last_read = status.last_attempt_at
-        if not last_read:
+        if isinstance(status, _CostReadStatusUnavailable) and not settings_path.exists():
             return False
         configuration = conf.read(settings_path)
         settings = read_settings(configuration)
-        if status.reads_today(now) >= settings.cost_explorer_daily_limit:
-            return False
-        refresh_interval = configuration.whole('refresh_interval_s')
-        due = last_read + settings.cost_explorer_interval_seconds + 2 * refresh_interval
-        if now < due:
-            return False
+        due = None
+        if isinstance(status, _CostReadStatus):
+            if not status.last_attempt_at or status.reads_today(now) >= settings.cost_explorer_daily_limit:
+                return False
+            grace = COST_READ_OVERDUE_GRACE_INTERVALS * configuration.whole('refresh_interval_s')
+            due = status.last_attempt_at + settings.cost_explorer_interval_seconds + grace
+            if now < due:
+                return False
+            key = f'aws-cost-read-overdue:{status.last_attempt_at}'
+        else:
+            key = f'aws-cost-read-overdue:status:{status.modified_at_ns}'
         if not switch.allowed(COST_READ_OVERDUE_ALERT):
             return True
 
         from scripts.message.send import once_accepted
 
-        key = f'aws-cost-read-overdue:{last_read}'
         if once_accepted(key):
             return True
-        zone = user_zone.user_zone()
+        if due is not None and isinstance(status, _CostReadStatus):
+            zone = user_zone.user_zone()
 
-        def shown(at: int) -> str:
-            return user_zone.shown_time(datetime.fromtimestamp(at, zone), zone, labeled=True).rsplit(', ', 1)[-1]
+            def shown(at: int) -> str:
+                return user_zone.shown_time(datetime.fromtimestamp(at, zone), zone, labeled=True).rsplit(', ', 1)[-1]
 
-        message = f'AWS costs were not read since {shown(last_read)}. A read was due by {shown(due)}.'
-        if status.last_success_at:
-            message += f' Gate starts use the costs read at {shown(status.last_success_at)}.'
+            message = f'AWS costs were not read since {shown(status.last_attempt_at)}. A read was due by {shown(due)}.'
+            if status.last_success_at:
+                message += f' Gate starts use the costs read at {shown(status.last_success_at)}.'
+            else:
+                message += ' Gate starts have no saved cost read.'
         else:
-            message += ' Gate starts have no saved cost read.'
+            message = 'AWS cost read status is missing or stale.'
         message += ' Check that aws-target.service runs.'
-        current = self._read_cost_read_status()
-        if (current.last_attempt_at != last_read or current.last_success_at != status.last_success_at
-                or current.reads_today(now) >= settings.cost_explorer_daily_limit):
+        if self._read_cost_read_status() != status:
             return False
         if not _send_cost_notice(settings, key, message,
                                  resolve_recipient=lambda: duty_alert.configured(configuration, 'notification_recipient')):
@@ -4830,8 +4844,11 @@ class CostLedger:
                 if seconds_left() <= 0 or access is LockResult.BUSY or (prioritize_notices and any(
                         event.delivery is DeliveryState.PENDING and event.retry_after <= now for event in state.events)):
                     return last_good
-                due = not (complete and isinstance(last_good, ChargeRead)
-                           and now < last_good.at + settings.cost_explorer_interval_seconds)
+                last_attempt = state.last_cost_read_at()
+                retry_wait = (last_attempt > state.charge_refresh_at
+                              and now < last_attempt + configuration.whole('price_refresh_seconds'))
+                due = not retry_wait and not (complete and isinstance(last_good, ChargeRead)
+                                             and now < last_good.at + settings.cost_explorer_interval_seconds)
                 can_read = due and (first_request is FirstCostExplorerRequest.RESERVE_AT_SEND
                                     or self._count_read(state, settings, now))
                 if not can_read:

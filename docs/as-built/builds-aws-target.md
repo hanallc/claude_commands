@@ -838,7 +838,8 @@ The watch must cover at least `cost_explorer_lookback_days=7`.
 The account refresh makes one scheduled query each day.
 The setup probe shares the same limit for paid requests.
 A gate start and a trial reconcile the saved bills.
-A failed read keeps the last good bill, and the next hourly refresh reads again.
+A failed read keeps the last good bill.
+The next scheduled attempt waits for `price_refresh_seconds`, one hour by default.
 It saves the lookback days before it saves the older days.
 It logs a save error for an older day and continues with the other days.
 The query groups costs and quantities by usage type.
@@ -849,15 +850,15 @@ Each page and retry counts separately.
 `cost_explorer_request_retries` allows one retry per request by default.
 The request count resets at 00:00 UTC.
 The request that reaches the cap starts one notice for that UTC day.
-The service leaves existing `paid_calls/s3/YYYY-MM-DD.count` files in place.
 Alert 73 reports a failed read once per streak.
 A successful read ends the streak.
 Alert 74 reports an overdue read after the read interval plus two refresh intervals.
 The next recorded read result ends the overdue streak.
 Both alerts go to the holder of the duty in `notification_recipient`, which is `aws-notices`.
 The minute machine watch reads `cost-read-status.json` for the last attempt, last success, failure streak, and current UTC day count.
-The `cost-refresh.lock` file prevents checks during a refresh and marks a status that needs replacement.
-The watch checks only when the status is newer than the lock.
+The `cost-refresh.lock` modification time marks a status that needs replacement.
+The watch also sends alert 74 when the status is missing or stale.
+The watch reads the status while the refresh holds the lock.
 The watch derives the first settled amount from the first sequence of equal counted reads.
 The last section of the AWS page, `Late bill changes`, gives one summary line: the count of changed days, the total change and the largest change.
 Its day table lists each day with a different current amount and stays closed until it is opened.
