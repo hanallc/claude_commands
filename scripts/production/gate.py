@@ -112,7 +112,7 @@ from scripts.production.affected_modules import (  # noqa: E402
 from scripts.lib.release_waiter import local_release_waiter  # noqa: E402
 from scripts.buildlog import store  # noqa: E402
 from scripts.buildlog.store import host_name  # noqa: E402
-from scripts.lib.python_startup.sitecustomize import GATE_PARENT_SOURCE_FD
+from scripts.lib.python_startup.runtime_test_proof import GATE_CONTAINER_PROOF_FD, GATE_PARENT_SOURCE_FD
 from scripts.lib.testing_folders import PreparedTestRunsParent, private_roots, test_run_folder
 from scripts.lib.user_zone import user_zone  # noqa: E402
 from scripts.lib.process_failure import failure_detail  # noqa: E402
@@ -135,6 +135,7 @@ from scripts.build_queue.queue_place import (  # noqa: E402
 
 if TYPE_CHECKING:
     # Only some gate paths use these modules, so each such function imports them; tests that load gate skip the cost.
+    from scripts.lib.test_container import ContainerLaunch
     from scripts.production import change_review, promotion
 
 DEFAULT_MAX_RUNNING_JOBS = max(1, (os.cpu_count() or 2) // 2)
@@ -359,6 +360,7 @@ class RunningGateJob:
     cpu_seconds: float = 0.0
     memory_stopped: bool = False
     folder_cleanup: ExitStack = field(default_factory=ExitStack)
+    container: ContainerLaunch | None = None
 
 
 @dataclass(frozen=True)
@@ -892,11 +894,12 @@ class GateRecovery:
     rollback_head: str = ""
     rollback_source: str = ""
     finished: bool = False
+    container_scopes: dict[str, str] = field(default_factory=dict)
 
     def save(self) -> None:
         write_text_atomic(self.path, json.dumps({
             "repo": self.repo, "pid": self.pid, "start": self.start,
-            "groups": self.groups, "folders": self.folders,
+            "groups": self.groups, "folders": self.folders, "container_scopes": self.container_scopes,
             "tokens": [asdict(token) for token in self.tokens], "rollback": self.rollback,
             "rollback_head": self.rollback_head, "rollback_source": self.rollback_source,
             "finished": self.finished}) + "\n")
@@ -921,6 +924,19 @@ class GateRecovery:
         """Stop recorded groups, return tokens, and undo the merge."""
         if self.finished:
             return
+        config = admission_records.read_memory_config()
+        scope_failures: list[str] = []
+        if self.container_scopes:
+            from scripts.lib.test_container import stop_scope
+
+            for unit in tuple(self.container_scopes):
+                try:
+                    stop_scope(unit, config.program_stop_seconds)
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    scope_failures.append(f"cannot stop module scope {unit}: {error}")
+                    continue
+                del self.container_scopes[unit]
+                self.save()
         stopping: set[int] = set()
         for pid, start in self.groups.items():
             identity = process_start(pid)
@@ -933,7 +949,6 @@ class GateRecovery:
                 stopping.add(pid)
             except ProcessLookupError:
                 pass
-        config = admission_records.read_memory_config()
         deadline = time.monotonic() + config.program_stop_seconds
         for pid in stopping:
             try:
@@ -982,18 +997,25 @@ class GateRecovery:
                         fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError:
                         print(f"Recovered gate {self.pid}: rollback waits for the live gate in {repo}", flush=True)
-                        return
-                    _ = cleanup.enter_context(scratch.copy_lock(repo))
-                    rollback_merge(repo, self.rollback, checkpoint=self.rollback_source,
-                                   recorded_merge=self.rollback_head, recovery=self)
-                    self.rollback = ""
-                    self.save()
+                    else:
+                        _ = cleanup.enter_context(scratch.copy_lock(repo))
+                        rollback_merge(repo, self.rollback, checkpoint=self.rollback_source,
+                                       recorded_merge=self.rollback_head, recovery=self)
+                        self.rollback = ""
+                        self.save()
             except (GateRefused, admission_records.CopyError, scratch.ScratchError, OSError, subprocess.SubprocessError) as error:
                 if self.groups or self.tokens:
                     raise
-                raise RollbackRecoveryRefused(f"gate recovery kept {self.path} for {repo}: {error}") from error
-            print(f"Recovered gate {self.pid}: merge undone, not pushed", flush=True)
-        self.finish()
+                detail = f"gate recovery kept {self.path} for {repo}: {error}"
+                if scope_failures:
+                    raise GateRefused("\n".join((*scope_failures, detail))) from error
+                raise RollbackRecoveryRefused(detail) from error
+            if not self.rollback:
+                print(f"Recovered gate {self.pid}: merge undone, not pushed", flush=True)
+        if scope_failures:
+            raise GateRefused("\n".join(scope_failures))
+        if not self.rollback:
+            self.finish()
 
     def finish(self) -> None:
         """Keep the recovery record when it names retained folders."""
@@ -1102,7 +1124,8 @@ def recover_gate_record(path: Path) -> None:
     recovery = GateRecovery(path, cast(str, data["repo"]), pid, start,
                             {int(group): identity for group, identity in groups.items()},
                             folders, tokens, cast(str, data["rollback"]),
-                            cast(str, data["rollback_head"]), cast(str, data["rollback_source"]))
+                            cast(str, data["rollback_head"]), cast(str, data["rollback_source"]),
+                            container_scopes=cast(dict[str, str], data.get("container_scopes", {})))
     active = ACTIVE_GATE_RECOVERY.set(recovery)
     try:
         recovery.recover()
@@ -1145,7 +1168,7 @@ def gate_recovery(repo: Path) -> Generator[GateRecovery]:
         finally:
             with cancellation.defer_cleanup_signals():
                 ACTIVE_GATE_RECOVERY.reset(token)
-                if not (recovery.groups or recovery.tokens or recovery.rollback):
+                if not (recovery.groups or recovery.tokens or recovery.rollback or recovery.container_scopes):
                     recovery.finish()
 
 
@@ -1170,7 +1193,7 @@ def private_gate_recovery(repo: Path, parent: Path) -> Generator[GateRecovery]:
         finally:
             ACTIVE_GATE_RECOVERY.reset(token)
             # Groups, tokens or a rollback keep the record for recovery; folders keep it for their report.
-            pending = bool(recovery.groups or recovery.tokens or recovery.rollback)
+            pending = bool(recovery.groups or recovery.tokens or recovery.rollback or recovery.container_scopes)
             keep = pending or bool(recovery.folders)
             if recovery.folders and not pending:
                 recovery.finish()
@@ -1183,7 +1206,8 @@ def gate_temporary(recovery: GateRecovery, tool: str, parent: Path) -> Generator
         folder: Path | None = None
         try:
             with cancellation.defer_cleanup_signals():
-                folder = cleanup.enter_context(build_folders.temporary_build_folder(request))
+                folder = cleanup.enter_context(build_folders.temporary_build_folder(
+                    request, keep_on_exit=lambda: bool(recovery.container_scopes)))
                 recovery.folders.append(str(folder))
                 recovery.save()
                 journal = _ACTIVE_GATE_FOLDER_JOURNAL.get()
@@ -1349,6 +1373,14 @@ def save_measures(path: Path, measures: dict[str, float] | dict[str, list[float]
             temporary.unlink(missing_ok=True)
 
 
+@contextmanager
+def container_module_folder(recovery: GateRecovery, request: build_folders.BuildFolderSpec) -> Generator[Path]:
+    root: Path | None = None
+    with build_folders.temporary_build_folder(
+            request, keep_on_exit=lambda: str(root) in recovery.container_scopes.values()) as root:
+        yield root
+
+
 def reap_gate_job(job: RunningGateJob, *, block: bool = False) -> None:
     """Collect the leader's status and CPU once, including children it waited for."""
     if job.process.returncode is not None:
@@ -1381,11 +1413,24 @@ def reap_stopped_gate_jobs(jobs: Sequence[RunningGateJob]) -> None:
         if remaining <= 0:
             raise GateRefused("gate module leaders did not stop after SIGKILL")
         time.sleep(min(config.program_sample_seconds, remaining))
-    confirm_gate_groups_stopped({job.process.pid for job in jobs}, deadline=deadline,
+    scope_errors: list[str] = []
+    for job in jobs:
+        if job.container is not None:
+            try:
+                job.container.finish(config.program_stop_seconds)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                scope_errors.append(f"cannot stop module scope {job.container.unit}: {error}")
+    if scope_errors:
+        raise GateRefused("\n".join(scope_errors))
+    confirm_gate_groups_stopped({job.process.pid for job in jobs},
+                                deadline=time.monotonic() + config.program_stop_seconds,
                                 sample_seconds=config.program_sample_seconds)
     recovery = ACTIVE_GATE_RECOVERY.get()
     if isinstance(recovery, GateRecovery):
         for job in jobs:
+            if job.container is not None:
+                _ = recovery.container_scopes.pop(job.container.unit, None)
+                recovery.save()
             recovery.remove_group(job.process.pid)
 
 
@@ -1400,7 +1445,10 @@ def stop_gate_jobs(jobs: Sequence[RunningGateJob]) -> None:
     config = admission_records.read_memory_config()
     deadline = time.monotonic() + config.program_stop_seconds
     for job in jobs:
-        signal_gate_group(job.process.pid, signal.SIGTERM)
+        if job.container is not None:
+            job.container.terminate()
+        else:
+            signal_gate_group(job.process.pid, signal.SIGTERM)
     while True:
         for job in jobs:
             reap_gate_job(job)
@@ -1499,7 +1547,7 @@ def gate_child_environment(environment: Mapping[str, str], descriptors: tuple[in
     passed_leases = {str(descriptor) for descriptor in descriptors}
     job_environment: dict[str, str] = {}
     for name, value in environment.items():
-        if name in ("LISTEN_FDS", GATE_PARENT_SOURCE_FD, *_GATE_PLACEMENT_VARIABLES):
+        if name in ("LISTEN_FDS", GATE_PARENT_SOURCE_FD, GATE_CONTAINER_PROOF_FD, *_GATE_PLACEMENT_VARIABLES):
             continue
         if name.endswith("_FDS"):
             value = ",".join(number for number in value.split(",") if number in passed_leases)
@@ -1518,29 +1566,51 @@ def gate_child_environment(environment: Mapping[str, str], descriptors: tuple[in
 
 def start_gate_job(suite: str, path: Path, argv: Sequence[str], repo: Path,
                    environment: dict[str, str], log: Path, *,
-                   kind: GateJobKind = GateJobKind.TEST_MODULE) -> RunningGateJob:
+                   kind: GateJobKind = GateJobKind.TEST_MODULE, container: bool = False) -> RunningGateJob:
     module = test_module_name(repo, suite, path)
-    output = log.open("w+")
-    started = time.monotonic()
-    started_at = time.time()
-    try:
-        with cancellation.defer_cleanup_signals():
-            job_environment, descriptors = gate_child_environment(environment, copies.COMMAND_LOCKS.get(), kind=kind)
-            process = subprocess.Popen([str(python_shim(repo)), "-c", SUITE_BOOTSTRAP, *argv],
-                                       cwd=repo, env=job_environment,
-                                       stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, text=True,
-                                       start_new_session=True, pass_fds=descriptors)
-            job = RunningGateJob(suite, path, process, started, started_at, output, log, module, kind=kind)
-            recovery = ACTIVE_GATE_RECOVERY.get()
-            if isinstance(recovery, GateRecovery):
+    with ExitStack() as launch:
+        output = log.open("w+")
+        started = time.monotonic()
+        started_at = time.time()
+        try:
+            with cancellation.defer_cleanup_signals():
+                job_environment, descriptors = gate_child_environment(environment, copies.COMMAND_LOCKS.get(), kind=kind)
+                prepared = None
+                recovery = ACTIVE_GATE_RECOVERY.get()
+                if container and kind is GateJobKind.TEST_MODULE:
+                    from scripts.lib.test_container import ContainerLaunch
+
+                    try:
+                        prepared = ContainerLaunch(argv, repo, log.parent, job_environment, descriptors, launch)
+                    except ValueError as error:
+                        raise GateRefused(str(error)) from error
+                    argv, job_environment, descriptors = prepared.argv, prepared.environment, prepared.descriptors
+                    if isinstance(recovery, GateRecovery):
+                        recovery.container_scopes[prepared.unit] = str(log.parent)
+                        recovery.save()
                 try:
-                    recovery.add_group(process.pid)
+                    process = subprocess.Popen([str(python_shim(repo)), "-c", SUITE_BOOTSTRAP, *argv],
+                                               cwd=repo, env=job_environment,
+                                               stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, text=True,
+                                               start_new_session=True, pass_fds=descriptors)
+                except BaseException:
+                    if prepared is not None and isinstance(recovery, GateRecovery):
+                        del recovery.container_scopes[prepared.unit]
+                        recovery.save()
+                    raise
+                job = RunningGateJob(suite, path, process, started, started_at, output, log, module, kind=kind,
+                                     container=prepared)
+                try:
+                    if isinstance(recovery, GateRecovery):
+                        recovery.add_group(process.pid)
+                    if prepared is not None:
+                        prepared.confirm(process.pid, _gate_program_source().fileno())
                 except BaseException:
                     kill_job_group(job)
                     raise
-    except BaseException:
-        output.close()
-        raise
+        except BaseException:
+            output.close()
+            raise
     return job
 
 
@@ -2386,7 +2456,6 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
             raise GateRefused(str(error)) from error
     if isinstance(time_limit, gate_record.NoGateTimeLimit):
         print(f"Gate time limit disabled: {time_limit.reason}", flush=True)
-    scope_prefix = suite_scope_prefix() if needs_shared_slots else []
     state_directory = gate_state_dir() if shared else gate_parent
     timings_path = state_directory / "module_seconds.json"
     timings = machine.module_seconds.copy() if isinstance(machine, WholeMachine) else read_measures(timings_path)
@@ -2505,6 +2574,9 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
            gate_reservation(repo, temporary, hold_check, type_dirs=type_dirs, mode=mode) if needs_shared_slots
            else nullcontext(None)) as reservation,
           (cpu_pool_scope() if needs_shared_slots else nullcontext(NoSharedCPU())) as cpu_pool):
+        queued = placed or under_parent or (reservation is not None and isinstance(reservation.reservation, HeldReservation))
+        container = queued and sys.platform == "linux" and conf.local_host_key_name() == "natedev"
+        scope_prefix = suite_scope_prefix() if needs_shared_slots and not container else []
         # The wall time and the time limit start here, after the queue admits the gate.
         began = time.monotonic()
         started_at = datetime.now(UTC).timestamp()
@@ -2701,7 +2773,10 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                         module_number += 1
                         module_folder = build_folders.BuildFolderSpec(
                             kind="tool", parent=temporary, purpose=f"m{module_number:04x}", suffix_length=0)
-                        root = folder_cleanup.enter_context(build_folders.temporary_build_folder(module_folder))
+                        allocation = (container_module_folder(recovery, module_folder)
+                                      if container and request.kind is GateJobKind.TEST_MODULE
+                                      else build_folders.temporary_build_folder(module_folder))
+                        root = folder_cleanup.enter_context(allocation)
                         log = root / "output.log"
                         job_environment = ({**environment, "TMPDIR": str(root)} if request.kind is GateJobKind.TYPE_CHECK
                                            else test_module_environment(root, environment))
@@ -2717,6 +2792,8 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                         with cancellation.defer_cleanup_signals():
                             if request.kind is GateJobKind.TYPE_CHECK:
                                 job = start_gate_job(suite, path, argv, repo, job_environment, log, kind=request.kind)
+                            elif container:
+                                job = start_gate_job(suite, path, argv, repo, job_environment, log, container=True)
                             else:
                                 job = start_gate_job(suite, path, argv, repo, job_environment, log)
                             job.folder_cleanup = folder_cleanup
