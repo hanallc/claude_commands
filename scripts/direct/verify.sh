@@ -1583,7 +1583,7 @@ first_free_fd() {
 
 open_verify_wait_gate() {
     local path=$1
-    mkfifo -- "$path" || return $?
+    verify_helper "$VERIFY_START_DIR/verify_wait_state.py" create-fifo "$path" || return $?
     VERIFY_WAIT_GATE_WRITE=$(first_free_fd 74)
     if ! eval "exec $VERIFY_WAIT_GATE_WRITE<> "'"$path"'; then
         rm -f -- "$path"

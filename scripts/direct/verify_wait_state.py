@@ -320,6 +320,8 @@ def sweep() -> None:
 def main(arguments: list[str]) -> int:
     try:
         match arguments:
+            case ["create-fifo", path]:
+                os.mkfifo(path, 0o600)
             case ["save", *words]:
                 print(save(words))
             case ["sweep"]:
