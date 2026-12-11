@@ -484,10 +484,10 @@ It validates changed rows and checks all rules that use more than one row.
 It reuses the launch index when the journal version matches.
 The reader compares up to 4 KiB from the end of the cached journal with the same bytes in the file.
 It reads only new journal rows when that check passes.
-It checks the file stamps for the ledger, launch journal, bills, and saved Spot prices.
-It refuses a booking if the cost files change during the check.
-It reuses closed gate prices while their pricing inputs match.
-It reuses compute intervals for the retired builder while its inputs match.
+It checks that the spending inputs still match the snapshot used for the decision.
+It refuses a booking when another booking starts or ends during the check.
+The legacy reader checks the file stamps for the ledger, launch journal, bills, and saved Spot prices.
+It reuses closed gate prices and compute intervals for the retired builder when their inputs match.
 It recalculates the current booking, open charges, and bill eligibility for each request.
 The worker reads launch history again before it checks a start or saves costs.
 The worker keeps AWS CLI call times in memory, including times for failed calls.
@@ -735,7 +735,13 @@ The backup stages the ledger before it takes an SQLite snapshot of the history.
 Backup and restore check that the snapshot contains the ledger's ended bookings.
 Other staged ledgers use grouped closed charges while the input revision and accounting day match.
 It reads the shared resource evidence from the start record when the evidence fits within the 32 KiB target.
-The worker prepares spending before it acquires `cost-ledger.lock` and checks the revision before it replaces the record.
+The worker prepares spending before it acquires `cost-ledger.lock`.
+Under the lock, it checks that bookings, spending totals, account evidence, and pricing inputs still match the projection.
+An open booking uses the same spending formula before and after launch.
+The worker accepts changes to the runtime facts of open bookings, including heartbeats and launch and cleanup details.
+It keeps the latest facts and increments the current revision.
+The worker accepts journal changes that preserve the launch times, instance types, and launch counts used for pricing.
+Launch counts affect pricing when a closed booking uses a share of billed S3 costs.
 The worker takes `cloud-gate-launches.lock` before it takes `cost-ledger.lock`.
 If the ledger lock is busy, the worker releases the launch journal lock before it waits.
 It holds both locks during the version check and replacement.
@@ -743,6 +749,9 @@ The launch journal lock protects launch appends and Spot snapshot replacements.
 The Spot refresh syncs the temporary file before it takes the launch journal lock.
 The check compares the bill and Hana provider directory versions without scanning their files under the ledger lock.
 Cleanup writes the confirmed outcome to history before it replaces the start record.
+Another open booking's heartbeat can advance the ledger revision during cleanup.
+Cleanup keeps that heartbeat and records the confirmed outcome and the controller receipt.
+Before cleanup publishes, it also checks that the booking it closes still has the same owner, instance, and runtime facts.
 A retry keeps the first outcome for an unchanged booking.
 A history row can change only if the booking ID matches, the open booking changed, and the close revision is newer.
 A crash can leave a provisional absence in history while the booking stays open.
