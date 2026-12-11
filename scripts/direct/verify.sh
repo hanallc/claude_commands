@@ -3227,7 +3227,7 @@ doc_tree() {
 }
 
 doc_checkout() {
-    local top=$1 tree=$2 ssh_caller=${3:-} ssh_git_dir=${4:-} writer reader status=0 lease_fd
+    local top=$1 tree=$2 ssh_caller=${3:-} ssh_git_dir=${4:-} writer reader status=0 lease_fd monitor=0
     local ssh_source_py='
 from pathlib import Path
 import sys
@@ -3244,20 +3244,28 @@ with copies.remote_step_source(Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4])
     print(checkout, flush=True)
     sys.stdin.read(1)
 '
+    DOC_COPY_STATUS_FILE=$(mktemp "$HOLD_WAIT_DIR/checkout-status.XXXXXX") || return $?
+    [[ $- != *m* ]] || monitor=1
+    set -m
     coproc DOC_COPY {
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-        if [[ -n "$ssh_caller" ]]; then
-            VERIFY_PY_HELPER=SSH_SOURCE_PY exec_verify_live_python -c "$ssh_source_py" \
-                "$VERIFY_LIVE_SCRIPTS/copies/copies.py" "$top" "$tree" "$ssh_caller" "$ssh_git_dir"
-        fi
-        exec "$PY" "$STEP_COPIES_SCRIPT" hold --repo "$top" --tree "$tree" --scratch
+        set +m
+        (
+            if [[ -n "$ssh_caller" ]]; then
+                VERIFY_PY_HELPER=SSH_SOURCE_PY exec_verify_live_python -c "$ssh_source_py" \
+                    "$VERIFY_LIVE_SCRIPTS/copies/copies.py" "$top" "$tree" "$ssh_caller" "$ssh_git_dir"
+            fi
+            exec "$PY" "$STEP_COPIES_SCRIPT" hold --repo "$top" --tree "$tree" --scratch
+        ) || status=$?
+        printf '%d\n' "$status" > "$DOC_COPY_STATUS_FILE" || true
+        exit "$status"
     }
     DOC_COPY_OWNER_PID=$!
+    if [[ "$monitor" == 0 ]]; then set +m; fi
     writer=${DOC_COPY[1]:-}
     reader=${DOC_COPY[0]:-}
     if [[ -z "$writer" || -z "$reader" ]]; then
-        wait "$DOC_COPY_OWNER_PID" || status=$?
-        DOC_COPY_OWNER_PID=""
+        step_close_checkout || status=$?
         if (( status != 0 )); then return "$status"; fi
         return 2
     fi
@@ -3282,11 +3290,28 @@ step_close_checkout() {
             DOC_COPY_LEASE_FD=""
         fi
         if [[ "${1:-}" == stop ]]; then
-            collect_child "$owner" TERM
+            if [[ -n "${DOC_COPY_STATUS_FILE:-}" ]]; then
+                "${STEP_RECORD_SCRIPT%/*}/../lib/py" "${STEP_RECORD_SCRIPT%/*}/../lib/process_group.py" \
+                    "$owner" TERM 2>/dev/null || true
+                wait "$owner" 2>/dev/null || true
+            else
+                collect_child "$owner" TERM
+            fi
         else
-            wait "$owner" || status=$?
+            wait "$owner" 2>/dev/null || status=$?
+            if [[ "${VERIFY_RESUMED:-0}" == 1 && "$status" == 127 && -n "${DOC_COPY_STATUS_FILE:-}" ]]; then
+                "$BASH" "$VERIFY_START_DIR/../lib/wait.sh" --interval 0.05 --pid "$owner" || return $?
+                if ! read -r status < "$DOC_COPY_STATUS_FILE" || [[ ! "$status" =~ ^[0-9]+$ ]]; then
+                    printf 'verify.sh: the copy owner did not record an exit status\n' >&2
+                    status=2
+                fi
+            fi
         fi
         DOC_COPY_OWNER_PID=""
+    fi
+    if [[ -n "${DOC_COPY_STATUS_FILE:-}" ]]; then
+        rm -f -- "$DOC_COPY_STATUS_FILE"
+        DOC_COPY_STATUS_FILE=""
     fi
     MAC_SOURCE_ROOT=""
     return "$status"
