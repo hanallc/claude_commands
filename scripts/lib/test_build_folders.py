@@ -257,7 +257,9 @@ class FolderFormTests(unittest.TestCase):
         outer_run = parent / "r-affected"
         outer_run.mkdir(parents=True)
         suite = folders.GateSuiteFolder("t-", folders.ExplicitBuildParent(parent))
-        with (folders.keep_host_folder_settings(), mock.patch.dict(os.environ),
+        # The gate keeps the host folder policy after CONF_DIR leaves its environment.
+        host_settings = folder_publication.folder_settings()
+        with (mock.patch.object(folder_publication, "folder_settings", return_value=host_settings), mock.patch.dict(os.environ),
               folders.mark_test_run_folder(outer_run), conf_fixture.host_account_home(self.root),
               mock.patch.object(folder_publication, "live_build_root", return_value=live),
               mock.patch.object(folder_publication, "private_publication_tree",

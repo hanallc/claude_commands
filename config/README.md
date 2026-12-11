@@ -253,9 +253,12 @@ Both callers read the value when they use it.
 
 ## gate.conf
 
-`nightly_result_push=on` sends `nightly.not_run` when the checks did not run and `nightly.unassigned` when a scheduled `main` type check failure has no assignment at its deadline.
-`off` disables both pushes. The gate reads the value at use.
-`nightly_result_modules=8` is not read. A later tip removes it.
+`nightly_result_push=on` enables the gate's nightly pushes.
+The gate sends `nightly.unassigned` if a daily type check failure on `main` stays unassigned through the assignment window.
+The push title is `Nightly check failed: no fix assigned`.
+The check must run in `claude-nightly.service` with `--nightly-report`.
+The gate sends `nightly.not_run` if a nightly run on `main` ends without a result.
+The gate reads the setting before it sends either push. Use `off` to disable both.
 `memory_stop_reruns=1` sets the reruns alone after a module exceeds `gate_memory_limit_gib` from `build_admission.conf`.
 The gate reads the retry count at use. It must be a whole number of at least zero.
 Each memory stop sends sdlc the module, peak, limit, gate, and next action.
