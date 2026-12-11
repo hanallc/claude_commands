@@ -118,9 +118,7 @@ class NextMovesTests(unittest.TestCase):
                                           moves.ProfileMoveTarget("sol", "high", "codex2"), "codex", trigger, NOW)
 
     def run_profile_queue(self, now: datetime) -> list[str]:
-        settings = self.home / "accounts.conf"
-        _ = settings.write_text("# whole: 1..\nusage_stale_minutes=20\n", encoding="utf-8")
-        return accounts.run_queued_profile_moves(now, account_config=conf.read(settings))
+        return accounts.run_queued_profile_moves(now, account_config=conf.read("accounts"))
 
     def test_profile_percent_uses_the_saved_measure_and_runs_at_the_threshold(self) -> None:
         reset = NOW + timedelta(days=1)
@@ -189,7 +187,9 @@ class NextMovesTests(unittest.TestCase):
         self.assertIn("skipped entries for unknown groups 'profile-moves'", notes.getvalue())
         old_profile = next_moves.encode_profile_next_move(entry)
         self.assertEqual(old_profile.pop("registry_host"), role_map.ROLE_MAP_HOST)
-        self.assertEqual(next_moves.decode_profile_next_move(json.dumps([old_profile])), entry)
+        self.assertIs(old_profile.pop("scoped_receipt"), True)
+        self.assertEqual(next_moves.decode_profile_next_move(json.dumps([old_profile])),
+                         replace(entry, scoped_receipt=False))
         restarted = self.home / "restart" / "next_moves.json"
         restarted.parent.mkdir()
         _ = restarted.write_bytes(saved)
@@ -205,6 +205,78 @@ class NextMovesTests(unittest.TestCase):
                 run.assert_called_once_with(entry)
             self.assertEqual(next_moves.read_profile_next_moves(), ())
             self.assertEqual(next_moves.read_next_moves(), (account,))
+
+    def test_invalid_profile_row_stays_in_the_log_without_blocking_other_moves(self) -> None:
+        account = next_moves.ClaudeGroupMove("account", "units", 0, 0, "claude2", NOW)
+        profile = self.profile_entry(next_moves.TargetReset(NOW))
+        invalid = next_moves.encode_profile_next_move(replace(profile, id="invalid-profile"))
+        invalid["when"] = {"reset": "invalid date"}
+        path = next_moves.next_moves_file()
+        path.parent.mkdir(parents=True)
+        known = cast(list[dict[str, object]], json.loads(next_moves.encode_next_moves((account,))))
+        _ = path.write_text(json.dumps([invalid, *known, next_moves.encode_profile_next_move(profile)]))
+        with redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(next_moves.read_next_moves(), (account,))
+        self.assertIn("skipped entries for unknown groups 'profile-moves'", errors.getvalue())
+        self.assertEqual(next_moves.read_profile_next_moves(), (profile,))
+        with next_moves.next_moves_lock():
+            next_moves.write_next_moves(())
+        self.assertEqual(next_moves.read_profile_next_moves(), (profile,))
+        self.assertIn(invalid, cast(list[dict[str, object]], json.loads(path.read_text())))
+
+    def test_duplicate_profile_rows_do_not_block_account_or_profile_moves(self) -> None:
+        account = next_moves.ClaudeGroupMove("account", "units", 0, 0, "claude2", NOW)
+        profile = self.profile_entry(next_moves.TargetReset(NOW))
+        current = next_moves.encode_profile_next_move(profile)
+        duplicate = next_moves.encode_profile_next_move(replace(profile, target=replace(profile.target, effort="low")))
+        collision = next_moves.encode_profile_next_move(replace(profile, id=account.id))
+        account_row = cast(list[dict[str, object]], json.loads(next_moves.encode_next_moves((account,))))[0]
+        path = next_moves.next_moves_file()
+        path.parent.mkdir(parents=True)
+
+        for rows in ([collision, account_row], [account_row, collision]):
+            with self.subTest(first=rows[0]["kind"] if "kind" in rows[0] else "account"):
+                _ = path.write_text(json.dumps([*rows, current, duplicate]))
+                with redirect_stderr(io.StringIO()) as errors:
+                    self.assertEqual(next_moves.read_next_moves(), (account,))
+                self.assertIn("skipped entries for unknown groups 'profile-moves'", errors.getvalue())
+                self.assertEqual(next_moves.read_profile_next_moves(), (profile,))
+                with next_moves.next_moves_lock():
+                    next_moves.write_next_moves(())
+                self.assertEqual(next_moves.read_profile_next_moves(), (profile,))
+                stored = cast(list[dict[str, object]], json.loads(path.read_text()))
+                self.assertEqual([row["entry"] for row in stored if row.get("kind") == "duplicate-profile"],
+                                 [collision, duplicate])
+
+    def test_same_profile_id_runs_and_cancels_each_scope_separately(self) -> None:
+        first = self.profile_entry(next_moves.TargetReset(NOW))
+        second = replace(first, scope=moves.ProfileMoveScope("producer"))
+        next_moves.add_profile_next_move(first)
+        next_moves.add_profile_next_move(second)
+        next_moves.add_profile_next_move(first)
+        self.assertEqual(next_moves.read_profile_next_moves(), (first, second))
+        self.assertNotEqual(first.controller_request, second.controller_request)
+
+        def run(entry: next_moves.ProfileNextMove) -> CompletedProcess[str]:
+            if entry == first:
+                next_moves.cancel_profile_next_move(second.registry, second.controller_request)
+            return CompletedProcess([], 0, "", "")
+
+        with patch.object(accounts, "_run_queued_profile_move", side_effect=run) as controller:
+            self.assertEqual(self.run_profile_queue(NOW), ["unit: ran profile move to codex2"])
+            controller.assert_called_once_with(first)
+        self.assertEqual(next_moves.read_profile_next_moves(include_finished=True),
+                         (replace(first, outcome="completed"), replace(second, outcome="cancelled")))
+
+        another = replace(first, id="another-fixture")
+        other_scope = replace(another, scope=second.scope)
+        next_moves.add_profile_next_move(another)
+        next_moves.add_profile_next_move(other_scope)
+        with patch.object(accounts, "_run_queued_profile_move",
+                          return_value=CompletedProcess([], 0, "", "")) as controller:
+            self.assertEqual(self.run_profile_queue(NOW), ["unit: ran profile move to codex2",
+                                                           "producer: ran profile move to codex2"])
+            self.assertEqual([call.args[0] for call in controller.call_args_list], [another, other_scope])
 
     def test_profile_receipt_resumes_after_the_percent_trigger_clears(self) -> None:
         entry = self.profile_entry(next_moves.ProfilePercent("claude1", 5, next_moves.QuotaMeasure.ALL_MODELS))
@@ -263,13 +335,73 @@ class NextMovesTests(unittest.TestCase):
         refused = replace(entry, id="refused-profile")
         next_moves.add_profile_next_move(refused)
         with patch.object(accounts, "_run_queued_profile_move",
-                          return_value=CompletedProcess([], 3, "", "No account capacity.")) as controller:
-            self.assertEqual(self.run_profile_queue(NOW), ["unit: No account capacity."])
+                          return_value=CompletedProcess([], 3, "", "The registry is no longer configured.")) as controller:
+            self.assertEqual(self.run_profile_queue(NOW), ["unit: The registry is no longer configured."])
             self.assertEqual(self.run_profile_queue(NOW), [])
             controller.assert_called_once_with(refused)
         records = next_moves.read_profile_next_moves(include_finished=True)
         self.assertEqual(records, (replace(entry, outcome="cancelled"),
-                                   replace(refused, outcome="refused", reason="No account capacity.")))
+                                   replace(refused, outcome="refused", reason="The registry is no longer configured.")))
+
+    def test_due_profile_move_retries_when_capacity_or_a_staff_slot_is_unavailable(self) -> None:
+        from scripts.lib import models_registry
+        from scripts.production import staff
+
+        entry = self.profile_entry(next_moves.TargetReset(NOW))
+        next_moves.add_profile_next_move(entry)
+        ready = accounts.PickReason(entry.target.account, accounts.NoWindow(), accounts.NoWindow(), "ready", True)
+        settings = models_registry.LaunchSettings("codex", "sol", "high", "")
+        snapshot = models_registry.ReadOnlyProfileSnapshot(entry.registry, "", (), frozen_catalog=True)
+
+        def run_local(request: next_moves.ProfileNextMove) -> CompletedProcess[str]:
+            command = ["run-queued-profile", request.id]
+            with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+                status = accounts.main(command)
+            return CompletedProcess(command, status, output.getvalue(), errors.getvalue())
+
+        with (patch.object(moves, "is_profile_pilot_registry", return_value=True),
+              patch.object(next_moves, "profile_registry_host", return_value=entry.registry_host),
+              patch.object(models_registry, "preview_snapshot", return_value=snapshot),
+              patch.object(models_registry, "requested_model", return_value=settings),
+              patch.object(accounts, "scheduled_profile_destination", return_value=ready.label),
+              patch.object(accounts, "_profile_reset_usage_ready", return_value=True),
+              patch.object(accounts, "_run_queued_profile_move", side_effect=run_local),
+              patch.object(accounts, "profile_account_capacity", side_effect=[
+                  accounts.ProfileAccountCapacity("", ()), accounts.ProfileAccountCapacity(ready.label, (ready,))]),
+              patch.object(accounts, "preview_move", side_effect=staff.StaffSlotBusy("Fixture row is busy."))):
+            self.assertEqual(self.run_profile_queue(NOW), ["unit: codex2: no capacity for sol"])
+            self.assertEqual(next_moves.read_profile_next_moves(), (replace(entry, reason="codex2: no capacity for sol"),))
+            self.assertEqual(self.run_profile_queue(NOW), ["unit: Fixture row is busy."])
+            self.assertEqual(next_moves.read_profile_next_moves(), (replace(entry, reason="Fixture row is busy."),))
+
+    def test_removed_profile_destination_ends_the_queued_move(self) -> None:
+        from scripts.lib import models_registry
+
+        entry = self.profile_entry(next_moves.TargetReset(NOW))
+        next_moves.add_profile_next_move(entry)
+        settings = models_registry.LaunchSettings("codex", "sol", "high", "")
+        snapshot = models_registry.ReadOnlyProfileSnapshot(entry.registry, "", (), frozen_catalog=True)
+
+        def run_local(request: next_moves.ProfileNextMove) -> CompletedProcess[str]:
+            command = ["run-queued-profile", request.id]
+            with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+                status = accounts.main(command)
+            return CompletedProcess(command, status, output.getvalue(), errors.getvalue())
+
+        with (patch.object(moves, "is_profile_pilot_registry", return_value=True),
+              patch.object(next_moves, "profile_registry_host", return_value=entry.registry_host),
+              patch.object(models_registry, "preview_snapshot", return_value=snapshot),
+              patch.object(models_registry, "requested_model", return_value=settings),
+              patch.object(accounts, "_profile_reset_usage_ready") as reset,
+              patch.object(accounts, "profile_account_capacity") as capacity,
+              patch.object(accounts, "_run_queued_profile_move", side_effect=run_local)):
+            self.assertEqual(len(self.run_profile_queue(NOW)), 1)
+            reset.assert_not_called()
+            capacity.assert_not_called()
+        self.assertEqual(next_moves.read_profile_next_moves(), ())
+        (record,) = next_moves.read_profile_next_moves(include_finished=True)
+        self.assertEqual(record.outcome, "refused")
+        self.assertIn("codex2", record.reason)
 
     def test_remote_profile_edits_go_to_the_queue_host(self) -> None:
         entry = replace(self.profile_entry(next_moves.TargetReset(NOW)), registry_host="registry-fixture")
@@ -299,10 +431,8 @@ class NextMovesTests(unittest.TestCase):
         authority_store = moves.store_file()
         registry_store = self.home / "registry-host" / "moves.jsonl"
         remote_results: list[bool] = []
-        settings = self.home / "accounts.conf"
-        _ = settings.write_text("# whole: 1..\nrole_map_timeout_seconds=5\n# whole: 1..\nusage_stale_minutes=20\n",
-                                encoding="utf-8")
-        config = conf.read(settings)
+        self.update_accounts_settings("role_map_timeout_seconds=5\n")
+        config = conf.read("accounts")
 
         def ssh(arguments: tuple[str, ...]) -> str:
             with (patch.object(role_map, "is_role_map_host", return_value=True),

@@ -549,6 +549,48 @@ class LandQueueTests(unittest.TestCase):
         self.assertEqual(claim.refused, (f"noitem: {reason}",))
         self.assertFalse(self._rows()["noitem l1"].get("claimed_by"))
 
+    def _claim_behind_another_destination(self, head: tuple[str, str, str], wanted: tuple[str, str, str]) -> None:
+        """List 2467: a free row of another destination at the head of the line holds no claim."""
+        self._private_list()
+        _ = the_list.add(OTHER.id, "A queued change", owner=RUNNER.id, source="test", changes={})
+        for label, commit, destination in (head, wanted):
+            self._add_approved(label, commit, destination=destination)
+        label, commit, destination = wanted
+        unit, phase = label.split()
+        claim = land_queue.claim_group(destination=(destination, "production"),
+                                       requested=(land_queue.BatchCommit(unit, phase, commit),))
+        assert claim is not None
+        group = merge_group_record.load(claim.group_id)
+        self.assertEqual([(member.row.unit, member.row.commit) for member in group.members], [(unit, commit)])
+        self.assertEqual((group.pinned.production, group.pinned.merge_branch), (destination, "production"))
+        self.assertFalse(self._rows()[head[0]].get("claimed_by"))
+
+    def test_a_destination_claims_its_row_behind_a_row_of_another_destination(self) -> None:
+        self._claim_behind_another_destination(("unit-1 l1", "1" * 40, "example"),
+                                               ("other-production l1", "a" * 40, "different"))
+
+    def test_the_other_destination_claims_its_row_behind_the_first_one(self) -> None:
+        self._claim_behind_another_destination(("other-production l1", "a" * 40, "different"),
+                                               ("unit-1 l1", "1" * 40, "example"))
+
+    def test_a_group_to_recover_holds_only_claims_of_its_own_destination(self) -> None:
+        """List 2467: an unfinished group of one destination does not hold the claim of another destination."""
+        self._private_list()
+        _ = the_list.add(OTHER.id, "A queued change", owner=RUNNER.id, source="test", changes={})
+        self._add_approved("unit-1 l1", "1" * 40, destination="example")
+        first = land_queue.claim_group(destination=("example", "production"),
+                                       requested=(land_queue.BatchCommit("unit-1", "l1", "1" * 40),))
+        assert first is not None
+        self._add_approved("unit-2 l1", "2" * 40, destination="example")
+        self._add_approved("other-production l1", "a" * 40, destination="different")
+        other = land_queue.claim_group(destination=("different", "production"),
+                                       requested=(land_queue.BatchCommit("other-production", "l1", "a" * 40),))
+        assert other is not None
+        self.assertEqual([member.row.unit for member in merge_group_record.load(other.group_id).members],
+                         ["other-production"])
+        with self.assertRaisesRegex(land_queue.Refusal, f"Run group {first.group_id} before claiming another group"):
+            _ = land_queue.claim_group(destination=("example", "production"))
+
     def test_the_claim_fetches_the_commit_of_a_row_with_no_producer_go(self) -> None:
         self._private_list()
         _ = the_list.add(OTHER.id, "A queued change", owner=RUNNER.id, source="test", changes={})

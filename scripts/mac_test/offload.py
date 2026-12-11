@@ -5019,8 +5019,11 @@ def claimed_run(
                     break
                 if isinstance(permission.permission, placement.NoLaunchPermission) and permission.reason == "off":
                     return declined("off", started)
-                if (not isinstance(permission.state, placement.CurrentAssignment)
-                        or not isinstance(permission.permission, placement.PermissionAvailable)):
+                # A hold on the target makes the step wait for the release; the step is not refused.
+                target_held = (isinstance(permission.permission, placement.NoLaunchPermission)
+                               and permission.reason in (placement.TARGET_HELD, placement.TARGET_HOLD_CHANGING))
+                if not target_held and (not isinstance(permission.state, placement.CurrentAssignment)
+                                        or not isinstance(permission.permission, placement.PermissionAvailable)):
                     return declined("state", started)
                 from scripts.build_queue import admission_records as records
 
@@ -5605,6 +5608,20 @@ def leased_offload(controller: ProcessController, config: OffloadConfig, request
     return result
 
 
+def stopped_by_target_hold(target: str) -> bool:
+    """Check whether a hold on the target, which does not keep this run, applies now."""
+    from scripts.build_hold import build_hold
+    from scripts.build_hold.shared_state_defaults import ssh_hold_target
+    from scripts.build_targets import build_targets
+
+    try:
+        with ssh_hold_target(target):
+            directory = build_hold.holder_directory()
+            return build_targets.caller_waits_on_hold(build_hold.home_holds(directory), directory)
+    except (OSError, ValueError):
+        return False
+
+
 @contextmanager
 def interrupt_handlers(controller: ProcessController) -> Generator[None, None, None]:
     previous_interrupt = signal.getsignal(signal.SIGINT)
@@ -6003,8 +6020,14 @@ def main() -> int:
             request = submit_direct_placement(request, since, config, episode=assigned.episode if restarted else "")
         status = publish_offload_result(controller, request, result)
     except OffloadInterrupted as interrupted:
-        result = LostMacRun(elapsed_seconds(started), f"interrupted by signal {interrupted.signal_number}")
-        status = 128 + interrupted.signal_number
+        if interrupted.signal_number == signal.SIGTERM and stopped_by_target_hold(request.target or "mac"):
+            # A clear on this target stopped only this step. The run asks for the step again after the release.
+            result = declined("held", started)
+            status = publish_offload_result(controller, request, result)
+            published = True
+        else:
+            result = LostMacRun(elapsed_seconds(started), f"interrupted by signal {interrupted.signal_number}")
+            status = 128 + interrupted.signal_number
     except Exception:
         if sys.stderr is not None:
             traceback.print_exc()

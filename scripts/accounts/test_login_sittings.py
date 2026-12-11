@@ -18,6 +18,7 @@ from unittest import mock
 from scripts.accounts import accounts, login_sittings as sittings
 from scripts.agents import remote
 from scripts.agents.test_support import write_machine_config
+from scripts.herdr.herdr import Herdr
 from scripts.lib import atomic_file, conf
 from scripts.maintenance import agent_notes_job
 from scripts.maintenance.schedule import ScheduleBusy, locked_history
@@ -84,14 +85,11 @@ class LoginSittingsTests(unittest.TestCase):
     def state(self) -> sittings.ReminderState:
         return sittings.load_state(self.root / ".local/state/accounts/login_sittings.json")
 
-    def status_reading(self, *ends: sittings.LoginEnd) -> accounts.StatusReading:
-        rows = tuple(accounts.StatusRow(label=end.account, tool="claude", folder=f"~/.{end.account}",
-            login="fixture", roles=(), weekly_left_percent=accounts.StatusUnavailable(),
-            resets_at=accounts.StatusUnavailable(), credits=accounts.StatusUnavailable(), on_credits="no",
-            use_credits=False, read_at=accounts.StatusUnavailable(),
-            read_outcome=agent_accounts.UsageReadOutcome.OK, attempted_at=accounts.StatusUnavailable(),
-            login_ends_at=agent_accounts.LoginEndKnown(end.at)) for end in ends)
-        return accounts.StatusReading(rows, (), (), timezone.utc, self.now)
+    def claude_directory(self, label: str, login: str) -> Path:
+        directory = self.root / f".{label}"
+        directory.mkdir()
+        _ = (directory / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": login}}))
+        return directory
 
     def test_overlapping_pass_skips_state_peer_read_and_delivery_while_the_lock_is_busy(self) -> None:
         self.local = (self.end("claude1", 5),)
@@ -507,6 +505,10 @@ class LoginSittingsTests(unittest.TestCase):
         write_machine_config(self.root)
         leader_end = self.end("claude1", 2)
         mac_end = self.end("claude2", 5, "mac")
+        directory = self.claude_directory("claude1", "fixture-leader")
+        usage_store.save([agent_accounts.Report("Claude", email="fixture-leader",
+            source=agent_accounts.ClaudeDirectorySource(directory),
+            login_ends_at=agent_accounts.LoginEndKnown(leader_end.at))], self.now)
         sittings.save_state(sittings.reminder_state_path(), sittings.ReminderState(
             sitting=self.now, named={leader_end, mac_end}, local=(leader_end,)))
         mac_state = self.root / "mac" / "login_sittings.json"
@@ -545,7 +547,8 @@ class LoginSittingsTests(unittest.TestCase):
             writer = mock.patch("os.replace", side_effect=fail_write) if minutes in (120, 180) else nullcontext()
             with (mock.patch.object(remote, "local_machine", return_value="fixture-mac-host"),
                   mock.patch.object(sittings, "reminder_state_path", return_value=mac_state),
-                  mock.patch.object(accounts, "read_status", return_value=self.status_reading(date)),
+                  mock.patch.object(accounts, "read_stored_claude_login_dates",
+                                    return_value=(accounts.StoredClaudeLoginDate(date.account, date.at),)),
                   mock.patch.object(output, "flush", side_effect=lambda: flushed.append(output.getvalue().encode())),
                   writer):
                 code = sittings.main(["exchange"], io.StringIO(json.dumps(sent)), output, errors)
@@ -553,12 +556,14 @@ class LoginSittingsTests(unittest.TestCase):
 
         with (mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}),
               mock.patch("socket.gethostname", return_value="natedev"),
-              mock.patch.object(accounts, "read_status", return_value=self.status_reading(leader_end)),
+              mock.patch.object(Herdr, "panes", side_effect=AssertionError("unexpected pane read")) as panes,
+              mock.patch.object(accounts, "read_status", side_effect=AssertionError("unexpected status read")),
               mock.patch.object(agent_notes_job, "datetime", SimpleNamespace(now=scheduled_now)),
               mock.patch.object(subprocess, "run", side_effect=exchange) as transport,
               redirect_stdout(io.StringIO()) as output):
             self.assertEqual(agent_notes_job._perform(Part.LOGINS), 0)  # pyright: ignore[reportPrivateUsage]
             self.assertEqual(transport.call_count, 1)
+            self.assertEqual(self.state().local, (leader_end,))
             self.assertEqual(self.state().peer, (mac_end,))
             original = mac_copy.read_bytes()
             for minutes, calls, days in ((59, 1, 5), (60, 2, 6), (61, 2, 6), (120, 3, 7), (180, 4, 8), (240, 5, 8)):
@@ -567,6 +572,7 @@ class LoginSittingsTests(unittest.TestCase):
                 self.assertEqual(transport.call_count, calls)
                 self.assertEqual(self.state().peer, (self.end("claude2", days, "mac"),))
                 self.assertEqual(mac_copy.read_bytes(), original)
+        panes.assert_not_called()
         self.assertEqual(output.getvalue().splitlines(), [
             "login sittings: mac reminder copy rejected",
             "login sittings: mac reminder copy unsaved",
@@ -594,7 +600,8 @@ class LoginSittingsTests(unittest.TestCase):
         copy_path = sittings.reminder_state_path().with_name("login_sittings_copy.json")
         with (mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}),
               mock.patch.object(remote, "local_machine", return_value="mac"),
-              mock.patch.object(accounts, "read_status", return_value=self.status_reading(leader_end)) as read):
+              mock.patch.object(accounts, "read_stored_claude_login_dates",
+                                return_value=(accounts.StoredClaudeLoginDate(leader_end.account, leader_end.at),)) as read):
             output, errors = io.StringIO(), io.StringIO()
             self.assertEqual(sittings.main(["exchange"], io.StringIO(encoded), output, errors), 0)
             self.assertEqual(errors.getvalue(), "")
@@ -628,7 +635,8 @@ class LoginSittingsTests(unittest.TestCase):
         nested = "[" * depth + "]" * depth
         with (mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}),
               mock.patch.object(remote, "local_machine", return_value="fixture-mac-host"),
-              mock.patch.object(accounts, "read_status", return_value=self.status_reading(local_end)),
+              mock.patch.object(accounts, "read_stored_claude_login_dates",
+                                return_value=(accounts.StoredClaudeLoginDate(local_end.account, local_end.at),)),
               mock.patch.object(json, "load", side_effect=RecursionError("fixture JSON nesting"))):
             output, errors = io.StringIO(), io.StringIO()
             self.assertEqual(sittings.main(["exchange"], io.StringIO(nested), output, errors), 0)
@@ -646,9 +654,10 @@ class LoginSittingsTests(unittest.TestCase):
         new = sittings.ReminderStateCopy("natedev", self.now, sittings.ReminderState())
         with (mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}),
               mock.patch.object(remote, "local_machine", return_value="fixture-mac-host"),
-              mock.patch.object(accounts, "read_status", return_value=self.status_reading(local_end)) as read):
+              mock.patch.object(accounts, "read_stored_claude_login_dates",
+                                return_value=(accounts.StoredClaudeLoginDate(local_end.account, local_end.at),)) as read):
             def reject_replace(_source: Path, _target: Path) -> None:
-                read.assert_called_once_with(source=accounts.StoredUsageOnly())
+                read.assert_called_once_with()
                 raise OSError("fixture write failed")
 
             with mock.patch("os.replace", side_effect=reject_replace):
@@ -667,25 +676,28 @@ class LoginSittingsTests(unittest.TestCase):
             self.assertEqual(errors.getvalue(), "")
             self.assertEqual(copy_path.read_text(), new.encode())
 
-    def test_local_dates_use_the_same_stored_rows_as_account_status(self) -> None:
+    def test_local_dates_use_the_current_numbered_claude_login(self) -> None:
+        current = self.claude_directory("claude1", "FIXTURE-ONE")
+        _ = self.claude_directory("claude3", "fixture-unknown")
         reports = [agent_accounts.Report("Claude", email="fixture-one",
-            source=agent_accounts.ClaudeDirectorySource(self.root / ".claude1"),
+            source=agent_accounts.ClaudeDirectorySource(self.root / ".claude4"),
             login_ends_at=agent_accounts.LoginEndKnown(self.end("claude1", 5).at)),
             agent_accounts.Report("Claude", email="fixture-shared",
             source=agent_accounts.ClaudeDirectorySource(self.root / ".claude"),
             login_ends_at=agent_accounts.LoginEndKnown(self.end("claude2", 6).at)),
+            agent_accounts.Report("Claude", email="fixture-previous",
+            source=agent_accounts.ClaudeDirectorySource(current),
+            login_ends_at=agent_accounts.LoginEndKnown(self.end("claude1", 7).at)),
             agent_accounts.Report("Claude", email="fixture-unknown",
             source=agent_accounts.ClaudeDirectorySource(self.root / ".claude3")),
             agent_accounts.Report("Codex", email="fixture-codex",
             source=agent_accounts.CodexHomeSource(self.root / ".codex1"))]
         usage_store.save(reports, self.now)
-        with mock.patch.object(accounts, "read_status", return_value=self.status_reading(self.end("claude1", 5))) as read:
-            self.assertEqual(sittings.local_dates("natedev"), (self.end("claude1", 5),))
-        read.assert_called_once_with(source=accounts.StoredUsageOnly())
+        self.assertEqual(sittings.local_dates("natedev"), (self.end("claude1", 5),))
 
     def test_deleted_account_has_no_date_even_when_its_stored_directory_link_remains(self) -> None:
-        current, removed = self.root / ".claude1", self.root / ".claude2"
-        current.mkdir()
+        current = self.claude_directory("claude1", "fixture-1")
+        removed = self.root / ".claude2"
         removed.mkdir()
         usage_store.save([agent_accounts.Report("Claude", email=f"fixture-{index}",
             source=agent_accounts.ClaudeDirectorySource(directory),
@@ -693,9 +705,7 @@ class LoginSittingsTests(unittest.TestCase):
             for index, directory in enumerate((current, removed), start=1)], self.now)
         removed.rmdir()
         self.assertIn(usage_store.directory_key("Claude", str(removed)), usage_store.load().directory_logins)
-        with mock.patch.object(accounts, "read_status", return_value=self.status_reading(self.end("claude1", 1))) as read:
-            self.assertEqual(sittings.local_dates("natedev"), (self.end("claude1", 1),))
-        read.assert_called_once_with(source=accounts.StoredUsageOnly())
+        self.assertEqual(sittings.local_dates("natedev"), (self.end("claude1", 1),))
 
     def test_peer_reader_uses_stored_json_and_excludes_unknown_or_non_claude_rows(self) -> None:
         reminder_copy = sittings.ReminderStateCopy("natedev", self.now, sittings.ReminderState())

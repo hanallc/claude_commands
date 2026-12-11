@@ -371,7 +371,7 @@ class HerdrSessionsTests(unittest.TestCase):
                 herdr.PaneSessionReport(identity) if kind == "codex" else herdr.EnvironmentThread(identity),
                 "0", {})
 
-        with (codex_foreground_cases(self.root) as cases,
+        with (codex_foreground_cases(self.root, proc_has_codex_arguments=True) as cases,
               patch.object(herdr, "native_process", side_effect=read_native)):
             for case in cases:
                 with self.subTest(case=case.name):
