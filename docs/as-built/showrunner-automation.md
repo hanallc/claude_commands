@@ -389,10 +389,8 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      Use `verify.sh test [<package>] --filter <name>` per test, or `-E test(=<name>)` for other nextest commands.
      A pass alone continues with a LOG note in this case, or when Known flakes lists the package.
      For a remaining red, restore the private gate to the tip before the checkpoint merge for the base check.
-     A failure names the failed nextest tests or the red gate modules.
-     A gate's red names come from its `Module outcome: <suite>/<module> red` lines, else its `Red module:` lines.
-     An older gate output without them names each failed module (`--- <suite>/<module> exit=<rc> ---`) that was not green on its rerun alone.
-     The rerun's names replace the first run's names when it names any.
+     A failure names the failed nextest tests or the failed gate modules (`--- <suite>/<module> exit=<rc> ---`).
+     A module green on its rerun alone is not a red name. The rerun's names replace the first run's names when it names any.
   8. *base check*: merge the same `origin/main` into the restored tip, and run each red command there once.
      A gate base check uses `copies.py run` with the prepared base commit.
      Limit the run to failed names with `--filter`, `-E test(=<name>)`, or the gate's `--module <suite>/<module>`.

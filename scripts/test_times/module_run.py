@@ -208,12 +208,11 @@ def read_module_tool_profile(repo: Path, host: ModuleHostKind, *, nix_profile: t
         launcher = _observe_launcher(python, repository=root)
         if launcher is None:
             return UnknownModuleInput.UNKNOWN
-        cache = subprocess.run([str(python), "--cache-folder"], cwd=repo, stdin=subprocess.DEVNULL,
+        cache = subprocess.run([str(python), "--cache-file"], cwd=repo, stdin=subprocess.DEVNULL,
                                capture_output=True, text=True, timeout=5, check=True)
-        folder = Path(cache.stdout.rstrip("\n"))
-        if not folder.is_absolute():
+        cache_file = Path(cache.stdout.rstrip("\n"))
+        if not cache_file.is_absolute():
             return UnknownModuleInput.UNKNOWN
-        cache_file = folder / "python3-3.12"
         program = "import sys; print(sys.executable); print('Python', sys.version.split()[0])"
         probe = subprocess.run([str(python), "-I", "-c", program],
                                cwd=repo, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, check=False)

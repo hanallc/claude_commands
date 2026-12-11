@@ -569,7 +569,7 @@ The final fallback row includes the interruption count when retries or capacity 
 An assigned gate exits 79 when the journal confirms no launch.
 It exits 75 when a known machine fault prevents a verdict and the AWS assignment cannot retry.
 A checkpoint without replacement placement stays blocked.
-It exits 80 when the route cannot classify the launch or the missing verdict. The route sends bob one alert per claim.
+It exits 80 when the route cannot classify the launch or the missing verdict. The route sends the console default owner (`owner.default` in `config/console.conf`) one alert per claim.
 A complete gate failure keeps its failed result and gets no retry.
 An uncertain launch or termination keeps its cost reservation until reconciliation confirms the end.
 The route reports pending settlement to the queue while the launch remains uncertain.
@@ -577,7 +577,7 @@ A SIGTERM or SIGINT during permission or execution triggers settlement for the e
 The route keeps a validated verdict for that claim before it imports the record or prints the log.
 The worker saves the verdict before it requests termination.
 After a termination timeout, the worker checks the instance state and repeats the stop within the cleanup deadline.
-If termination remains unconfirmed, the worker keeps the verdict and sends bob one alert for that attempt.
+If termination remains unconfirmed, the worker keeps the verdict and sends the console default owner one alert for that attempt.
 If import or log output fails, the route prints the error and keeps the verdict.
 The route omits the fallback launch row when it has a validated verdict.
 The gate defers stop signals from the start of settlement through the report.

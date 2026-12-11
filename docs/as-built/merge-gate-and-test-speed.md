@@ -908,6 +908,8 @@ The evidence run writes no merge pass or whole-tree pass.
 The AWS guest checks saved input keys against the prepared checkout.
 When a module with a matching key stays red, the recorded failure invalidates its saved pass.
 The AWS controller alerts the staff member who holds the `aws-notices` duty.
+With no holder, `duty_alert` names the console default owner (`owner.default` in `config/console.conf`).
+When that lookup fails, the alert text names the cause, and the alert still goes to `owner.default`.
 The Alerts page marks the Evidence run row.
 The next passing evidence run clears the alert.
 A confirmed red with a changed key uses the main red notice path.
@@ -1574,7 +1576,7 @@ Blender uses its own interpreter and sets `PYTHONPATH` explicitly.
 `update_registration.state_block` imports `merged_checkpoints` in its body.
 Each `scripts.statusline.counts_row` start saves 0.1 to 0.2 CPU seconds by deferring imports of `merge_checkpoint` and `gate`.
 
-**Interpreter-cache seeding.** `scripts/lib/py` caches the resolved interpreter path in `$XDG_CACHE_HOME/claude/python3-<major>.<minor>`. The key uses the version floor from `lib/py`, currently `python3-3.12`. Worker fixtures set `XDG_CACHE_HOME` for each temporary HOME. They write `sys.executable` into that cache file. They unset `CLAUDE_PYTHON`, which bypasses the cache. This avoids Python resolution for roughly 19 helper launches per `verify.sh`, `review.sh`, or `assign.sh` run.
+**Interpreter-cache seeding.** `scripts/lib/py` caches the resolved interpreter path in `$XDG_CACHE_HOME/claude/python3-<major>.<minor>`. The key uses the version floor from `lib/py`, currently `python3-3.12`. `scripts/lib/py --cache-file` prints this path, and the module tool profile reads the path from it. Worker fixtures set `XDG_CACHE_HOME` for each temporary HOME. They write `sys.executable` into that cache file. They unset `CLAUDE_PYTHON`, which bypasses the cache. This avoids Python resolution for roughly 19 helper launches per `verify.sh`, `review.sh`, or `assign.sh` run.
 
 **Stub app-server shutdown** (`scripts/agents/codex_test_support.py`). The accept loop blocks in `select` on the listener and on a socketpair that `close()` writes to, so closing the server wakes it at once.
 

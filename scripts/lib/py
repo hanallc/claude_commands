@@ -27,9 +27,15 @@ elif [[ ${OSTYPE:-} == darwin* ]]; then
 else
     cache_dir="$HOME/.cache/claude"
 fi
+cache_file="$cache_dir/python3-$NEED_MAJOR.$NEED_MINOR"
 # --cache-folder prints the folder of the python path cache, which this file then reads and runs.
 if [[ "${1:-}" == --cache-folder ]]; then
     printf '%s\n' "$cache_dir"
+    exit 0
+fi
+# --cache-file prints the python path cache file.
+if [[ "${1:-}" == --cache-file ]]; then
+    printf '%s\n' "$cache_file"
     exit 0
 fi
 
@@ -146,8 +152,6 @@ if [[ "$native" == 1 ]]; then
 else
     set -- ${python_options[@]+"${python_options[@]}"} -P -c "$bootstrap" "$root" "$mode" "$target" "$@"
 fi
-
-cache_file="$cache_dir/python3-$NEED_MAJOR.$NEED_MINOR"
 
 if [[ -z "${CLAUDE_PYTHON:-}" && -r "$cache_file" ]]; then
     read -r cached < "$cache_file" || cached=""

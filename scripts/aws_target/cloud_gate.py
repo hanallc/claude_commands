@@ -101,13 +101,16 @@ class AwsGateUnavailable(GatePlacementIncomplete):
         return GATE_MACHINE_FAILURE_STATUS
 
 
-# AWS gate faults go here when no duty names a recipient.
-GATE_FAULT_RECIPIENT = 'bob'
+def gate_fault_owner() -> str:
+    """Name the console default owner, who gets each AWS gate fault that no duty names."""
+    return conf.read('console').text('owner.default')
 
 
-def alert_gate_fault(key: str, message: str, *, recipient: str = GATE_FAULT_RECIPIENT) -> None:
-    """Send one alert for this AWS gate fault."""
+def alert_gate_fault(key: str, message: str, *, recipient: str | None = None) -> None:
+    """Send one alert for this AWS gate fault, by default to the console default owner."""
     try:
+        if recipient is None:
+            recipient = gate_fault_owner()
         values = conf.read_or_repository('lint')
         command = session_send.session_send_argv(recipient, sender='AWS gate', lint_settings=values, once_key=key,
                                                  urgent=False)
@@ -117,8 +120,9 @@ def alert_gate_fault(key: str, message: str, *, recipient: str = GATE_FAULT_RECI
         if not isinstance(outcome, send_result.ConfirmedSendOutcome) or outcome.header.outcome not in (
                 'sent', 'kept', 'queued', 'skipped'):
             print(f'AWS gate alert did not reach {recipient} (exit {result.returncode})', file=sys.stderr, flush=True)
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        print(f'AWS gate alert did not reach {recipient} ({type(error).__name__})', file=sys.stderr, flush=True)
+    except (OSError, ValueError, conf.Unusable, subprocess.SubprocessError) as error:
+        print(f'AWS gate alert did not reach {recipient or "the default owner"} ({type(error).__name__})',
+              file=sys.stderr, flush=True)
 
 
 class GateRequestRefused(GateRefused):
@@ -2698,8 +2702,12 @@ def report_evidence_result(run: gate.GateRun, record_id: str, commit: str) -> No
             recipient = duty_alert.recipient(staff.Duty.AWS_NOTICES)
             address, sent_to, text = recipient.address, str(recipient.staff_id), recipient.message(f'{message}\n{detail}')
         except (OSError, ValueError, conf.Unusable, staff.StaffRefused) as error:
-            # The alert still reaches the default AWS gate recipient and the alerts page.
-            address = sent_to = GATE_FAULT_RECIPIENT
+            # The alert still reaches the console default owner and the alerts page.
+            address = None
+            try:
+                sent_to = gate_fault_owner()
+            except (OSError, ValueError, conf.Unusable):
+                sent_to = ''
             text = f'No {staff.Duty.AWS_NOTICES} recipient ({" ".join(str(error).split())}).\n{message}\n{detail}'
         alert_gate_fault(f'evidence-run:{record_id}', text, recipient=address)
         try:

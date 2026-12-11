@@ -1981,20 +1981,21 @@ class PassedTreeLedger:
         try:
             records = reversed(self.records())
             with cancellation.deferred_stops():
-                for record in records:
-                    cancellation.check()
-                    if (record.get("kind", "full") == "full"
-                            and record["tree"] == self.tree.tree and record["host"] == host_name()
-                            and record["suites"] == self.suites):
-                        at = datetime.fromisoformat(cast(str, record["at"]))
-                        if tree_failed_after(self.tree.tree, at):
-                            return False
-                        if report:
-                            with suppress(OSError, ValueError):
-                                at = at.astimezone(user_zone())
-                            when = at.strftime("%Y-%m-%d %H:%M:%S %Z")
-                            print(f"tests reused from {self.tree.tree[:12]} ({when}, {record['source']}, {record['checkout']})", flush=True)
-                        return True
+                record = next((record for record in records
+                               if record.get("kind", "full") == "full" and record["tree"] == self.tree.tree
+                               and record["host"] == host_name() and record["suites"] == self.suites), None)
+            if record is None:
+                return False
+            # The index build can take minutes on a new schema, so a stop request ends it.
+            at = datetime.fromisoformat(cast(str, record["at"]))
+            if tree_failed_after(self.tree.tree, at):
+                return False
+            if report:
+                with suppress(OSError, ValueError):
+                    at = at.astimezone(user_zone())
+                when = at.strftime("%Y-%m-%d %H:%M:%S %Z")
+                print(f"tests reused from {self.tree.tree[:12]} ({when}, {record['source']}, {record['checkout']})", flush=True)
+            return True
         except (OSError, ValueError, TypeError) as error:
             self.report_error(error)
         return False
@@ -4247,13 +4248,11 @@ def _main_red_team(repo: Path, commit: str, job: GateJobResult, receipts: Sequen
 
 
 def _main_run(repo: Path, run: GateRun, commit: str, parent: str) -> MainRun:
-    outcomes = run.module_outcomes()
+    # Each test module with a non-zero exit is red on main, a stop included.
+    # A red that the evidence run matched to a saved pass goes to the evidence alert instead.
     false_evidence = {match.name for match in run.false_evidence}
-    # A module that its own time limit or a memory stop kills is red on main, as before the evidence run;
-    # a module that the run deadline or a hold stops is not.
-    failed = [job for job in run.jobs if job.name not in false_evidence and (
-        outcomes.get(job.name) is ModuleOutcome.RED
-        or (outcomes.get(job.name) is ModuleOutcome.STOPPED and (job.memory_stopped or job.killed_for.startswith("killed:"))))]
+    jobs = [job for job in run.jobs if job.kind is GateJobKind.TEST_MODULE]
+    failed = [job for job in jobs if job.returncode and job.name not in false_evidence]
     red: list[MainRunRed] = []
     if failed:
         members = staff.snapshot()
@@ -4265,7 +4264,7 @@ def _main_run(repo: Path, run: GateRun, commit: str, parent: str) -> MainRun:
             team, change = _main_red_team(repo, commit, job, receipts, members, owner, owner_id)
             red.append(MainRunRed(job.name, team, change, _main_red_lines(job.output, limit)))
     return MainRun(commit, parent, checked_git(repo, "rev-parse", f"{commit}^{{tree}}"),
-                   tuple(name for name, outcome in outcomes.items() if outcome is ModuleOutcome.PASSED), tuple(red))
+                   tuple(job.name for job in jobs if not job.returncode), tuple(red))
 
 
 def _count_main_run(directory: Path, repo: Path, run: MainRun, *, owner_told: bool = False) -> None:

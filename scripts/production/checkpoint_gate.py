@@ -461,13 +461,8 @@ def red_names(command: Sequence[str], output: str) -> frozenset[str]:
     """Return the failed modules for a gate command or the failed nextest tests for another command."""
     if not runs_gate(command):
         return failed_tests(output)
-    if outcomes := read_module_outcomes(output):
-        return frozenset(name for name, outcome in outcomes.items() if outcome is ModuleOutcome.RED)
-    confirmed, _ = read_red_report(output)
-    if confirmed:
-        return confirmed
     green = gate_rerun_red(command, output)
-    return frozenset(match[1] for match in GATE_RED.finditer(output) if match[2] not in ("0", "124")) - green
+    return frozenset(match[1] for match in GATE_RED.finditer(output) if match[2] != "0") - green
 
 
 def mac_gate_red(step: CheckpointTestStep, result: subprocess.CompletedProcess[str],
@@ -826,7 +821,6 @@ def _missing_checkout_module(name: str, step: CheckpointTestStep, checkout: Path
 def _gate_failure(step: CheckpointTestStep, result: subprocess.CompletedProcess[str],
                   checkout: Path, tip: str, retried: frozenset[str]) -> merge_bisect.Failed | merge_bisect.NoVerdict:
     command = shlex.join(step.command)
-    outcomes = read_module_outcomes(TERMINAL_COLOR.sub("", result.stdout + "\n" + result.stderr))
     modules: dict[str, str] = {}
     gate_output: list[str] = []
     for stream in (result.stdout, result.stderr):
@@ -848,7 +842,7 @@ def _gate_failure(step: CheckpointTestStep, result: subprocess.CompletedProcess[
             continue
         if result.returncode in (1, 2, 101) and (missing or PYTHON_BUILD_ERROR.search(output)):
             names.add(f"build:{command}")
-        elif name and (not outcomes or outcomes.get(name) is ModuleOutcome.RED):
+        elif name:
             names.add(name)
     if names:
         return merge_bisect.Failed(frozenset(names))

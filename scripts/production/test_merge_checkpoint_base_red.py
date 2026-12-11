@@ -42,12 +42,12 @@ class RedNameTests(unittest.TestCase):
         run = GateRun((retry, stopped), 10, 0, executions=(failed, retry, stopped), time_limit_report="time limit")
         self.assertEqual(run.module_outcomes()[failed.name], "red")
 
-    def test_main_probe_does_not_classify_stopped_or_unstarted_modules_as_red(self) -> None:
+    def test_gate_names_include_stopped_and_unstarted_modules(self) -> None:
         output = ("--- lib/test_memory.py exit=1 ---\nkilled: peak memory exceeds the limit\n"
                   "--- lib/test_waiting.py exit=124 ---\ndid not start before the time limit\n"
                   "Module outcome: lib/test_memory.py stopped\n"
                   "Module outcome: lib/test_waiting.py did-not-run\n")
-        self.assertEqual(checkpoint_gate.red_names(GATE, output), frozenset())
+        self.assertEqual(checkpoint_gate.red_names(GATE, output), frozenset({"lib/test_memory.py", "lib/test_waiting.py"}))
 
     def test_gate_names_leave_out_modules_green_on_rerun_alone(self) -> None:
         output = ("--- accounts/test_accounts.py exit=1 ---\n--- direct/test_claim.py exit=1 ---\n"

@@ -8517,17 +8517,18 @@ print('200', end='')
             self.assertEqual(active.active()[registry.EVIDENCE_RUN_ALERT].sent_to, target.staff_id)
             alert.assert_called_once()
 
-    def test_evidence_alert_reaches_the_default_recipient_when_the_duty_lookup_fails(self) -> None:
+    def test_evidence_alert_reaches_the_default_owner_when_the_duty_lookup_fails(self) -> None:
         red = gate.GateJobResult('lib', 'test_red.py', 1, 1, 'fixture failure')
         match = gate_record.ReusedModule('lib', 'test_red.py', 'earlier', '6:' + 'a' * 64)
         run = gate.GateRun((red,), 1, 0, executions=(red, red), false_evidence=(match,))
         with (mock.patch.dict(os.environ, {'XDG_STATE_HOME': str(self.root / 'state')}),
               mock.patch.object(duty_alert, 'recipient', side_effect=conf.Unusable('no holder')),
+              mock.patch.object(cloud_gate, 'gate_fault_owner', return_value='fixture-owner'),
               mock.patch.object(cloud_gate, 'alert_gate_fault') as alert):
             cloud_gate.report_evidence_result(run, 'gate-run', 'c' * 40)
-            self.assertEqual(active.active()[registry.EVIDENCE_RUN_ALERT].sent_to, cloud_gate.GATE_FAULT_RECIPIENT)
+            self.assertEqual(active.active()[registry.EVIDENCE_RUN_ALERT].sent_to, 'fixture-owner')
         alert.assert_called_once()
-        self.assertEqual(alert.call_args.kwargs, {'recipient': cloud_gate.GATE_FAULT_RECIPIENT})
+        self.assertEqual(alert.call_args.kwargs, {'recipient': None})
         self.assertIn('no holder', cast(str, alert.call_args.args[1]))
 
     def test_working_tree_reads_a_same_size_edit_at_the_index_mtime(self) -> None:

@@ -720,7 +720,8 @@ def module_failed_after(connection: sqlite3.Connection, tree: str, since: dateti
     """Check the build log index for a test module failure on this tree after the pass.
 
     A failure outside a gate timing record, or a clean-tree gate run that ended later with a red module,
-    counts. A hold restart, a gate stop and the type check do not count.
+    counts. A kill by the module time limit, a memory stop and a tripwire count.
+    A hold restart, the run time limit and the type check do not count.
     """
     stamp = since.astimezone(UTC).isoformat()
     return connection.execute(
@@ -729,7 +730,8 @@ def module_failed_after(connection: sqlite3.Connection, tree: str, since: dateti
            UNION ALL
            SELECT 1 FROM gate_runs AS run JOIN gate_modules AS module ON module.run_id = run.id
            WHERE run.tree = :tree AND run.dirty = 0 AND julianday(run.ended_at) > julianday(:since)
-             AND module.status != 0 AND coalesce(module.restart, '') = '' AND coalesce(module.stop_reason, '') = ''
+             AND module.status != 0 AND coalesce(module.restart, '') = ''
+             AND (coalesce(module.stop_reason, '') IN ('', 'tripwire', 'memory limit') OR module.stop_reason LIKE 'killed:%')
              AND NOT (module.suite = :type_suite AND module.module = :type_module)
            LIMIT 1""",
         {"tree": tree, "since": stamp, "type_suite": TYPE_CHECK_JOB[0], "type_module": TYPE_CHECK_JOB[1]},

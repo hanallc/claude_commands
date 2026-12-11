@@ -89,8 +89,8 @@ def run_gate_step(case: unittest.TestCase, argv: list[str], *, starts: int = 1) 
 
 
 class CheckpointGateTests(unittest.TestCase):
-    def test_batch_probe_uses_the_confirmed_red_modules(self) -> None:
-        red = frozenset({"lib/test_gate.py"})
+    def test_batch_probe_names_each_failed_module(self) -> None:
+        red = frozenset({"lib/test_memory.py", "lib/test_gate.py"})
         output = ("--- lib/test_memory.py exit=1 ---\nmemory stop\n"
                   "--- lib/test_gate.py rerun alone exit=1 ---\nfailed assertion\n"
                   "Red module: lib/test_gate.py\n1 modules did not run\n")

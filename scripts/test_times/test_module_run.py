@@ -70,8 +70,8 @@ class ModuleToolProfileTests(unittest.TestCase):
         _ = (repo / "python3-3.12").write_text(str(interpreter) + "\n")
 
         def version(args: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
-            if args[1:] == ["--cache-folder"]:
-                return subprocess.CompletedProcess(args, 0, f"{repo}\n", "")
+            if args[1:] == ["--cache-file"]:
+                return subprocess.CompletedProcess(args, 0, f"{repo / 'python3-3.12'}\n", "")
             output = f"{interpreter}\nPython 3.13.1\n" if args[0] == str(launcher) else "same version"
             return subprocess.CompletedProcess(args, 0, output, "")
 
@@ -96,7 +96,7 @@ class ModuleToolProfileTests(unittest.TestCase):
         _ = wrapper.write_text("#!/bin/sh\nexec /fixture/python \"$@\"\n")
         wrapper.chmod(0o700)
         _ = (folder / "python3-3.12").write_text(str(wrapper) + "\n")
-        replies = [subprocess.CompletedProcess([], 0, f"{folder}\n", ""),
+        replies = [subprocess.CompletedProcess([], 0, f"{folder / 'python3-3.12'}\n", ""),
                    subprocess.CompletedProcess([], 0, f"{sys.executable}\nPython 3.13.2\n", "")]
         with (patch.dict(os.environ, {}, clear=True), patch.object(subprocess, "run", side_effect=replies) as probe):
             self.assertIs(module_run.read_module_tool_profile(RUNNER.parents[2], module_run.ModuleHostKind.LOCAL),
@@ -118,8 +118,8 @@ class ModuleToolProfileTests(unittest.TestCase):
 
         def version(args: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
             if args[0] == bootstrap:
-                if args[1:] == ["--cache-folder"]:
-                    return subprocess.CompletedProcess(args, 0, f"{folder}\n", "")
+                if args[1:] == ["--cache-file"]:
+                    return subprocess.CompletedProcess(args, 0, f"{folder / 'python3-3.12'}\n", "")
                 self.assertEqual(args[1:3], ["-I", "-c"])
                 return subprocess.CompletedProcess(args, 0, f"{sys.executable}\n{interpreter_version}\n", "")
             self.assertEqual(args[1:], ["--version"])
