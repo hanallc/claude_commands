@@ -2483,8 +2483,13 @@ class ReadyListTests(ProducerFixture):
                 self.promote()
                 code, _, warning = self.ready()
                 self.assertEqual((code, warning), (0, ""))
-                row = change_review.pending(self.listing)[-1]
-                self.assertEqual(row["Change"], case)
+                rows = change_review.pending(self.listing)
+                row = next(row for row in reversed(rows) if row["Change"] == case)
+                if case == "conflicting-trailers":
+                    # List 2467 rule 1: the line goes on neither item that the setup commit names, so each
+                    # of the two items gets a text entry.
+                    entry_items = {entry[change_review.ITEM] for entry in rows[rows.index(row) + 1:]}
+                    self.assertEqual(entry_items, {work.id, separate.id})
                 item = the_list.load(KEEPER_ID, row[change_review.ITEM])
                 key = f"top/{row['#']}"
                 if expected:

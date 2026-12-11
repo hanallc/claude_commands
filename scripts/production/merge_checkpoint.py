@@ -130,7 +130,8 @@ def _publish_review_command(arguments: list[str]) -> int:
     report_unchanged = not cast(bool, args.quiet)
     written = True
     resolved = False
-    for review_list in _publication_list(cast(list[Path], args.review_doc) or [production], record, report_unchanged):
+    sources = cast(list[Path], args.review_doc) or [production]
+    for review_list in _publication_list(sources, record, report_unchanged):
         resolved = True
         from scripts.production import change_review
 
@@ -143,13 +144,22 @@ def _publish_review_command(arguments: list[str]) -> int:
         # A list that was not written fails the publication, so the merge run cannot finish without its entries.
         written = _write_publication_changes(cast(Path, args.repo), production, cast(str, args.branch),
                                              review_list.path, report_unchanged, record, known, limit) and written
-    if not resolved:
+    if not resolved and _declares_review_list(sources):
         written = _require_no_pairs(cast(Path, args.repo), cast(list[str], args.require_merge))
     return 0 if written else 1
 
 
+def _declares_review_list(sources: Iterable[Path]) -> bool:
+    """A production with no Change review line keeps no review list, so its merges need no entries."""
+    from scripts.production.production_doc import FieldAbsent, optional_field
+
+    return any(not isinstance(optional_field(source.read_text(encoding="utf-8").splitlines(), "Change review"), FieldAbsent)
+               for source in sources)
+
+
 def _require_no_pairs(repo: Path, merges: Sequence[str]) -> bool:
-    """A merge of this run whose commits name items needs a list. With no list the run fails (astra P1-1)."""
+    """A merge whose commits name items needs the list that its production names. If that list does not resolve,
+    the run fails (astra P1-1)."""
     from scripts.production import change_review
 
     try:

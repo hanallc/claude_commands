@@ -2521,15 +2521,24 @@ class PublicationFailureTests(unittest.TestCase):
 
         _ = self.enterContext(mock.patch.object(step_report, "report", side_effect=record))
 
-    def test_a_run_with_items_and_no_list_fails(self) -> None:
+    def publish_without_a_resolved_list(self, doc_text: str) -> int:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        doc = folder / "production.md"
+        _ = doc.write_text(doc_text, encoding="utf-8")
         pair = change_review.RequiredPair(source="a" * 40, item="L3")
         with (mock.patch.object(merge_checkpoint, "_publication_list", return_value=iter(())),
               mock.patch.object(change_review, "merge_required_pairs", return_value=(pair,)),
               mock.patch.object(sys, "stdin", new=mock.Mock(read=mock.Mock(return_value="")))):
-            status = merge_checkpoint._publish_review_command(  # pyright: ignore[reportPrivateUsage]
-                ["/repo", "/production.md", "production", "--require-merge", "b" * 40])
+            return merge_checkpoint._publish_review_command(  # pyright: ignore[reportPrivateUsage]
+                [str(folder), str(doc), "production", "--require-merge", "b" * 40])
+
+    def test_a_run_with_items_and_a_list_that_does_not_resolve_fails(self) -> None:
+        status = self.publish_without_a_resolved_list("- **Change review:** `missing.md` — review list\n")
         self.assertEqual(status, 1, self.reports)
         self.assertIn("failed", [state for state, _ in self.reports])
+
+    def test_a_production_without_a_change_review_line_needs_no_entries(self) -> None:
+        self.assertEqual(self.publish_without_a_resolved_list("# Production\n"), 0, self.reports)
 
     def test_an_unconfirmed_list_write_fails_the_run(self) -> None:
         unconfirmed = change_review.ReviewListDurabilityUnconfirmed(Path("/list.md"), [], OSError("sync failed"))

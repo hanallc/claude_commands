@@ -762,27 +762,33 @@ def _line_items(commit: Commit) -> frozenset[str]:
     return frozenset(named)
 
 
-def _change_identity(change: PublicationChange) -> str:
-    """The List item that a change goes on: its item cell, else its first fallback item."""
+def _change_identity(change: PublicationChange, listed: Collection[str]) -> str:
+    """The List item that a change goes on: its listed item cell, else its first listed fallback item.
+
+    The writer binds the same way: an item cell that names no List item falls back.
+    """
     work_item = change.item.work_item
-    if isinstance(work_item, WorkListItem):
+    if isinstance(work_item, WorkListItem) and work_item.identity in listed:
         return work_item.identity
-    return next((fallback.identity for fallback in change.item.fallback_items if isinstance(fallback, WorkListItem)), "")
+    return next((fallback.identity for fallback in change.item.fallback_items
+                 if isinstance(fallback, WorkListItem) and fallback.identity in listed), "")
 
 
 def missing_pairs(pairs: Sequence[RequiredPair], sources: Mapping[str, Commit],
-                  settled: Iterable[PublicationChange]) -> list[RequiredPair]:
+                  settled: Iterable[PublicationChange], listed: Collection[str]) -> list[RequiredPair]:
     """The pairs that no settled change answers (List 2467 rule 1, astra P1-2).
 
-    A unit line answers the pair of its own commit and item. A pair text entry answers its own pair.
-    A delivery record entry answers the pairs of its item whose commit has no visible line on that item.
-    A saved row item needs one settled change on the item.
+    A unit line answers the pair of its own commit and item, and the pairs on that item of the commits its
+    checkpoint replaces. A pair text entry answers its own pair. A delivery record entry answers the pairs of
+    its item whose commit has no visible line on that item. A saved row item needs one settled change on the
+    item. A pair whose item is not on the List needs no entry: no row can go on it.
     """
     answered: set[tuple[str, str]] = set()
     record_items: set[str] = set()
     items: set[str] = set()
+    replaced_by = _replacements(list(sources.values()))
     for change in settled:
-        identity = _change_identity(change)
+        identity = _change_identity(change, listed)
         items.add(identity)
         if change.pair_source:
             answered.add((change.pair_source, identity))
@@ -792,6 +798,11 @@ def missing_pairs(pairs: Sequence[RequiredPair], sources: Mapping[str, Commit],
             answered.add((change.checkpoint, identity))
     found: list[RequiredPair] = []
     for pair in pairs:
+        if pair.item not in listed:
+            continue
+        if pair.source in replaced_by and any((checkpoint, pair.item) in answered
+                                              for checkpoint in replaced_by[pair.source].checkpoints):
+            continue
         source = sources.get(pair.source)
         if source is None:
             if pair.item not in items:
@@ -6672,7 +6683,8 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
 
             saved_items = {saved.item for saved in delivery_store.records_for_merge(merge)}
             pairs, sources = required_pairs(repo, merge, write_commits, saved_items)
-            missing = missing_pairs(pairs, sources, settled)
+            listed = frozenset(_list_items_api().change_backfill_records().items)
+            missing = missing_pairs(pairs, sources, settled, listed)
             if missing:
                 entries_now: list[PublicationChange] = []
                 for pair, entry in pair_entries(missing, sources):
@@ -6680,9 +6692,9 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
                     entries_now.extend(replace(change, pair_source=pair.source) for change in changes_of([entry]))
                 saved_missing = {pair.item for pair in missing if pair.source not in sources}
                 entries_now.extend(change for change in changes_of(record_commits(merge, write_commits))
-                                   if _change_identity(change) in saved_missing)
+                                   if _change_identity(change, listed) in saved_missing)
                 settled.extend(write_changes(entries_now))
-                missing = missing_pairs(pairs, sources, settled)
+                missing = missing_pairs(pairs, sources, settled, listed)
             if limit is not None and merge in limit.required:
                 # Read the lists back: a merge of this run finishes only with an entry for each pair and an item
                 # on each of its rows.
