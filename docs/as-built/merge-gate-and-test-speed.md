@@ -1492,13 +1492,16 @@ Retry filing on the next claim.
 New files can be selected.
 `copies.standing` supplies an isolated checkout of `origin/main`.
 The command applies the patch with `git apply --3way`.
-It sends the selected test modules to the queue in one `gate.py --tests-only` call.
-The gate runs the tests in the patch checkout and checks its tripwire markers.
-At the fast-track deadline, the gate gets 10 seconds to stop its jobs.
-Fast-track then uses gate recovery to stop any recorded groups that remain.
-An empty helper module can pass discovery. A failed package import stops the check.
-The fast check imports each changed Python module after the tests pass.
-`config/fast_track.conf` supplies the size, file, time, push-attempt, and refused-path limits.
+It sends the selected test modules and changed Python imports to the queue in one `gate.py --tests-only` call.
+The gate runs the tests and imports from the candidate commit.
+Each attempt uses `check_time_limit_seconds` for the queue wait and the gate run together.
+At the limit, Fast Track sends SIGTERM to the gate and waits up to `GATE_CLEANUP_SECONDS`.
+If the gate stays active, Fast Track sends SIGKILL to its process group.
+The copy stays reserved until gate recovery finishes.
+The gate uses the assigned target's limits and checks the tripwire markers.
+An empty test helper can pass discovery.
+A failed package import fails the gate.
+`config/fast_track.conf` supplies the patch size, file count, push attempt, fetch retry, and refused path limits.
 Fast-track refuses matches against `refused_paths` in the paths named on the command line or changed by the patch.
 
 `GitRunner` is the only place in `fast_track.py` that starts Git.

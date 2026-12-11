@@ -1958,7 +1958,8 @@ class GateWorker:
                     'instance_type': offer.instance_type, 'zone': offer.zone, 'reason': 'launch_deadline'})
 
         modules = cast(list[str], request.get('modules', []))
-        can_split = len(modules) > 1 and not request.get('deadline_part') and not request.get('retry_launch')
+        can_split = (len(modules) > 1 and not request.get('imports')
+                     and not request.get('deadline_part') and not request.get('retry_launch'))
         slow_history = cache(partial(slow_module_seconds, modules))
         prepared_token = ''
 
@@ -2686,10 +2687,15 @@ def _outcome_imported(folder: Path) -> bool:
 
 def validate_run_modules(run: gate.GateRun, request: dict[str, object]) -> None:
     """Accept each requested module once, and one type check only when the request names type_dirs."""
+    from scripts.production.gate_routes import validate_import_job
+
+    with_imports = bool(request.get('imports'))
+    validate_import_job(run, expected=with_imports)
     tests = [job for job in run.jobs if job.kind is gate.GateJobKind.TEST_MODULE]
     checks = [job for job in run.jobs if job.kind is gate.GateJobKind.TYPE_CHECK]
     modules = ['scripts/' + job.suite + '/' + job.module for job in tests]
-    if (len(tests) + len(checks) != len(run.jobs) or len(checks) > (1 if request.get('type_dirs') else 0)
+    if (len(tests) + len(checks) + int(with_imports) != len(run.jobs)
+            or len(checks) > (1 if request.get('type_dirs') else 0)
             or len(modules) != len(set(modules)) or set(modules) != set(cast(list[str], request['modules']))):
         raise ValueError('The result has a different module list')
 
@@ -3073,6 +3079,8 @@ def prepare_request(repo: Path, folder: Path, mode: gate.SuiteMode, limit: float
         'mode': mode.value, 'modules': modules, 'source_key': '',
         'expires': int(time.time()) + settings().whole('lifetime_minutes') * 60,
         'module_time_limit_s': min(limit, settings().number('module_time_limit_s'))}
+    if isinstance(selected, gate.TreeSelection) and selected.imports:
+        request.update(imports=list(selected.imports), split=True)
     if type_dirs and (checker := gate.type_checker_requirement()):
         # The box installs natedev's type checker and runs the check; natedev runs it when the result has none.
         request['type_dirs'] = list(type_dirs)
@@ -3099,6 +3107,9 @@ def read_saved_request(repo: Path, path: Path, head: str, tree: str,
     kept = kept_passes(request) if isinstance(request.get('modules'), list) else {}
     if not set(kept) <= set(modules) or request.get('modules') != [module for module in modules if module not in kept]:
         raise IncompatibleSavedGateRequest('The saved request has a different module list')
+    imports = list(selected.imports) if isinstance(selected, gate.TreeSelection) else []
+    if request.get('imports', []) != imports:
+        raise IncompatibleSavedGateRequest('The saved request has a different import list')
     return request
 
 
@@ -3573,6 +3584,8 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                                       'mode': mode.value, 'full': full, 'module_time_limit_s': module_time_limit_s,
                                       'modules': list(selected.paths) if isinstance(selected, gate.TreeSelection) else 'all',
                                       'selection_tree': selected.tree if isinstance(selected, gate.TreeSelection) else 'all'}
+        if isinstance(selected, gate.TreeSelection) and selected.imports:
+            identity['imports'] = list(selected.imports)
         if isinstance(dispatch, AssignedCloudGate):
             shared = claim_aws_gate_request(dispatch, identity, service)
             if shared is not None:
@@ -3785,7 +3798,7 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
                     request['gate_job'] = state['gate_job']
                 request['mode'] = mode.value
                 request['full'] = full
-                if isinstance(command_job, StepJob) and command_job.step == 'test-modules':
+                if isinstance(command_job, StepJob) and command_job.step == 'test-modules' and not request.get('imports'):
                     request['named_modules'] = True
                     request['split'] = True
                     request['module_time_limit_s'] = values.whole('lifetime_minutes') * 60

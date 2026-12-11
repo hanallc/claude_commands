@@ -58,7 +58,7 @@ from scripts.lib.socket_test_support import short_socket_address_examples
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import change_review, gate, promotion, staff
-from scripts.production.gate_modules import GateRefused, discover_test_modules
+from scripts.production.gate_modules import FAST_TRACK_IMPORTS, GateRefused, discover_test_modules
 from scripts.production.test_change_review import ProducerFixture
 from scripts.production.staff_test_support import (
     build_fixture_sessions, fixture_member, fixture_unit_location, isolated_source_readers, isolated_staff_file, source_environment,
@@ -1927,6 +1927,21 @@ gate.run_gate_suites = fail_suites
         self.assert_all_modules_started()
         self.assertRegex(result.stdout, r"(?m)^folder_from_the_checkout: OK \d+\.\d+s$")
         self.assertEqual(self.pass_records()[0]["suites"], ["folder_from_the_checkout"])
+
+    def test_natedev_import_failure_fails_the_prepared_gate(self) -> None:
+        path = "scripts/hooks/broken.py"
+        self.write(self.checkout / path, 'raise RuntimeError("fixture import failure")\n')
+        with (mock.patch.dict(self.environment, {"BUILDLOG_PREPARED_COPY": str(self.checkout),
+                                                 FAST_TRACK_IMPORTS: json.dumps([path]),
+                                                 "GATE_PYTHON": sys.executable}),
+              mock.patch.object(copies, "take_prepared_gate_handoff", return_value=True),
+              mock.patch.object(gate, "current_gate_placement", return_value=placed("natedev"))):
+            result = self.run_gate("--tests-only")
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 1, output)
+        self.assertIn(f"Python import failed: {path}", output)
+        self.assertIn("RuntimeError: fixture import failure", output)
+        self.assert_gate_released()
 
     @gate_suites("alpha", "beta", "gamma")
     def test_guest_report_prints_failure_tails_and_pending_modules(self) -> None:

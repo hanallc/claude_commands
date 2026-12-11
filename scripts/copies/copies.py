@@ -4395,7 +4395,8 @@ def term_ends_run() -> Generator[None]:
         RUN_STOP.reset(token)
 
 
-def wait_command_child(start: Callable[[], subprocess.Popen[str]]) -> int:
+def wait_command_child(start: Callable[[], subprocess.Popen[str]], *,
+                       wait: Callable[[subprocess.Popen[str], Callable[[], None]], int] | None = None) -> int:
     """Wait for the command child; after a TERM, end the run once the child has exited."""
     stop = RUN_STOP.get()
     # Start the child with TERM open: a child keeps a blocked signal mask, and bash never opens it again.
@@ -4408,7 +4409,7 @@ def wait_command_child(start: Callable[[], subprocess.Popen[str]]) -> int:
     if stop.requested:
         stop.forward()
     try:
-        status = child.wait()
+        status = child.wait() if wait is None else wait(child, stop.forward)
     except BaseException:
         with cancellation.defer_cleanup_signals():
             child.kill()
@@ -4525,9 +4526,13 @@ def take_prepared_gate_handoff() -> bool:
         return False
 
 
+type PreparedGateWait = Callable[[subprocess.Popen[str], Path, Callable[[], None]], int]
+
+
 def run_prepared_gate(command: Sequence[str], *, cwd: Path, descriptors: tuple[int, ...],
-                      environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
-    """Bind the prepared gate token to the child process."""
+                      environment: dict[str, str], wait: PreparedGateWait | None = None
+                      ) -> subprocess.CompletedProcess[str]:
+    """Bind the token to the child and finish its custom wait before release."""
     with ExitStack() as pipes:
         reader, writer = os.pipe()
         _ = pipes.callback(os.close, reader)
@@ -4540,7 +4545,8 @@ def run_prepared_gate(command: Sequence[str], *, cwd: Path, descriptors: tuple[i
         environment["COPIES_COMMAND_LEASE_FDS"] = ",".join(map(str, inherited))
 
         def start() -> subprocess.Popen[str]:
-            child = subprocess.Popen(command, cwd=cwd, pass_fds=(*inherited, reader), env=environment, text=True)
+            child = subprocess.Popen(command, cwd=cwd, pass_fds=(*inherited, reader), env=environment, text=True,
+                                     start_new_session=wait is not None)
             try:
                 _ = os.write(writer, f"{child.pid}\n".encode("ascii"))
                 pipes.close()
@@ -4550,7 +4556,10 @@ def run_prepared_gate(command: Sequence[str], *, cwd: Path, descriptors: tuple[i
                 raise
             return child
 
-        return subprocess.CompletedProcess(command, wait_command_child(start))
+        if wait is None:
+            return subprocess.CompletedProcess(command, wait_command_child(start))
+        status = wait_command_child(start, wait=lambda child, terminate: wait(child, cwd, terminate))
+        return subprocess.CompletedProcess(command, status)
 
 
 def replaced_runs(values: Sequence[str]) -> tuple[admission_wire.RunIdentity, ...]:
@@ -4568,7 +4577,7 @@ def replaced_runs(values: Sequence[str]) -> tuple[admission_wire.RunIdentity, ..
 
 
 def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, merge: MergePolicy, *,
-             assignments: Mapping[str, str] | None = None) -> int:
+             assignments: Mapping[str, str] | None = None, wait_for_gate: PreparedGateWait | None = None) -> int:
     """Run verify from a snapshot and other commands under a numbered copy lease."""
     from scripts.build_queue import first_step
 
@@ -4679,7 +4688,8 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
             _ = child_environment.pop(PREPARED_GATE_FD, None)
             if not first_step.canonical_gate_command(arguments, tree):
                 return launch_command(arguments, cwd=tree, pass_fds=locks, env=child_environment, text=True)
-            return run_prepared_gate(arguments, cwd=tree, descriptors=locks, environment=child_environment)
+            return run_prepared_gate(arguments, cwd=tree, descriptors=locks, environment=child_environment,
+                                     wait=wait_for_gate)
 
         if isinstance(prepared, AdmittedCommandCopy):
             result = prepared.admission.run_gate(launch)
