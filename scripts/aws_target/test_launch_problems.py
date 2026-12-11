@@ -5,14 +5,19 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from typing import cast
+from typing import cast, override
 from unittest.mock import patch
 
 from scripts.aws_target import launch_problems, launch_watch
-from scripts.aws_target.test_launch_watch import LaunchJournal, suite_refusal
+from scripts.aws_target.test_launch_watch import NOTICE_HOLDER, LaunchJournal, suite_refusal
+from scripts.production import staff
 
 
 class LaunchProblemsTests(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        _ = self.enterContext(staff.supplied_snapshot(staff.StaffSnapshot((NOTICE_HOLDER,))))
+
     def test_clear_drops_a_queued_notice_before_send(self) -> None:
         journal = LaunchJournal(Path(self.enterContext(tempfile.TemporaryDirectory())))
         _ = cast(object, self.enterContext(patch.dict(os.environ, journal.environment)))
