@@ -71,7 +71,7 @@ _models_registry_scope() {
     local _models_table_file MODELS_LAUNCH_CONFIGURATION MODELS_REGISTRY_BASE MODELS_REGISTRY_PATH
     local _models_frozen_catalog=0
     local -a _models_table_sections=() _models_table_keys=() _models_table_values=()
-    local -a _models_launch_tasks=() _models_role_keys=()
+    local -a _models_launch_tasks=() _models_role_keys=() _models_invalid_role_tasks=()
     if [[ "$mode" == --profile-launch ]]; then
         _agents_resolve_task_from_table --launch "$@"
         return $?
@@ -983,8 +983,12 @@ agents_list_function() {
 }
 
 _agents_list_function_from_table() {
-    local function="$1" active="" family line subtask pair model effort
+    local function="$1" active="" family line subtask pair model effort task
     local row_family row_active tier word_field resolved_model catalog_model live_families=""
+    for task in "${_models_invalid_role_tasks[@]}"; do
+        [[ "${task%%.*}" == "$function" ]] || continue
+        _models_registry_command role-profile --task "$task" --registry "$MODELS_REGISTRY_PATH" || return 1
+    done
     for family in codex claude; do
         _models_config_has_section "$function.$family" || continue
         while IFS= read -r line; do
@@ -1001,6 +1005,10 @@ _agents_list_function_from_table() {
                     model="$resolved_model"
                     [[ "$family" != codex ]] || catalog_model="$resolved_model"
                 else
+                    if [[ "$function" != cli && "$family" == codex && "$row_family" == codex ]]; then
+                        printf '%s\n' "$resolved_model" >&2
+                        return 1
+                    fi
                     model="$model (unresolved: $resolved_model)"
                     catalog_model=""
                 fi

@@ -1518,6 +1518,7 @@ def configuration_shell(configuration: LaunchModelConfiguration | RegistryEditBa
                         project_roles: bool = True) -> str:
     frozen_catalog = configuration.frozen_catalog and not isinstance(configuration, _MigrationLaunchConfiguration)
     rows = list(configuration.rows)
+    invalid_role_tasks: list[str] = []
     if project_roles:
         # Build the shell status table from role profiles.
         model_sections = {f"{task.partition('.')[0]}.{family}"
@@ -1532,6 +1533,7 @@ def configuration_shell(configuration: LaunchModelConfiguration | RegistryEditBa
             try:
                 profiles = parse_role_profiles(setting.value)
             except ValueError:
+                invalid_role_tasks.append(task)
                 continue
             for profile in profiles:
                 section = f"{function}.{profile.family}"
@@ -1545,6 +1547,7 @@ def configuration_shell(configuration: LaunchModelConfiguration | RegistryEditBa
             + f"_models_frozen_catalog={int(frozen_catalog)}\n"
             + "_models_launch_tasks=(" + " ".join(ROLE_LAUNCH_TASKS.values()) + ")\n"
             + "_models_role_keys=(" + " ".join(ROLE_LAUNCH_TASKS) + ")\n"
+            + "_models_invalid_role_tasks=(" + " ".join(invalid_role_tasks) + ")\n"
             + _shell_rows(tuple(rows)))
 
 

@@ -515,11 +515,6 @@ class CheckedRolePolicy:
 WORKER_LAUNCH_BINDING_ENV = "STAFF_WORKER_LAUNCH_BINDING"
 
 
-class InheritedWorkerModel(Enum):
-    CONFIGURED = "use the configured model and effort"
-    ALLOW_OVERRIDE = "apply the assignment model and effort"
-
-
 @dataclass(frozen=True)
 class WorkerLaunchBinding:
     parent: StaffId
@@ -1653,7 +1648,6 @@ def resume_launch_kind(role: WorkerRole | WorkerRoleUnavailable, existing: staff
 def bind_worker_launch(record: staff.StaffSnapshot, owner: staff.StaffRow, name: WorkerName, role: WorkerRole,
                        policy: LaunchPolicy | UseRolePolicy = UseRolePolicy.CURRENT, *,
                        model_override: Callable[[models_registry.LaunchSettings], models_registry.LaunchSettings] | None = None,
-                       inherited_model: InheritedWorkerModel = InheritedWorkerModel.CONFIGURED,
                        configuration: models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration =
                        models_registry.FRESH_LAUNCH_CONFIGURATION,
                        ) -> WorkerLaunchBinding | BaseWorkerLaunch | StartRefused:
@@ -1673,7 +1667,7 @@ def bind_worker_launch(record: staff.StaffSnapshot, owner: staff.StaffRow, name:
         configured = _configured_worker_profile(row, settings)
         if model_override is not None:
             settings = model_override(settings)
-            if named_profile or inherited_model is InheritedWorkerModel.ALLOW_OVERRIDE:
+            if named_profile:
                 configured = replace(configured, model=member_launch.ModelId(settings.model),
                                      effort=member_launch.Effort(settings.effort))
         if configured.account.tool != settings.kind:
@@ -2613,7 +2607,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
                          else models_registry.FRESH_LAUNCH_CONFIGURATION)
         if isinstance(binding, WorkerLaunchBinding):
             configured = binding.configured
-            if row is None or switching:
+            if row is None or switching or isinstance(current, StoppedWorker):
                 configured = replace(configured, model=member_launch.ModelId(policy.settings.model),
                                      effort=member_launch.Effort(policy.settings.effort))
         elif row is not None and row.role == staff.KnownWorkerRole(role):

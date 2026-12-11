@@ -59,6 +59,29 @@ test_status_rejects_invalid_role_effort() (
 )
 test_status_rejects_invalid_role_effort
 
+test_status_rejects_invalid_or_unresolved_active_roles() (
+    CONF_DIR="$TEST_DIR/invalid-active-role"
+    CODEX_MODELS_CACHE_FILE="$TEST_DIR/missing-active-role.json"
+    export MODELS_CONFIG_TIER_ONLY=1
+    local profile expected output failed=0
+    while IFS='|' read -r profile expected; do
+        write_test_registry "$CONF_DIR/models.conf" --replace-section roles \
+            roles/worker=claude:opus:high "roles/worker.review=$profile" codex.families/sol=gpt-test
+        if output="$(bash "$SCRIPT_DIR/default_models.sh" direct 2>&1)"; then
+            echo "direct status accepted worker.review=$profile" >&2
+            failed=1
+        elif [[ "$output" != *"$expected"* ]]; then
+            echo "direct status gave the wrong error for worker.review=$profile: $output" >&2
+            failed=1
+        fi
+    done <<'EOF'
+invalid|expected <family>:<model>:<effort>
+codex:sol:high|the models cache could not be read:
+EOF
+    return "$failed"
+)
+test_status_rejects_invalid_or_unresolved_active_roles
+
 # Compare every semantic row so edits outside the requested target fail.
 assert_registry_matches() {
     diff -u <(registry_records < "$1") <(models_registry_text | registry_records)
@@ -432,6 +455,9 @@ EOF
         || fail "family sweep changed the implementation effort"
 
     bash "$SCRIPT_DIR/default_models.sh" direct.fix haiku:high > "$TEST_DIR/family-admin-output"
+    write_test_registry "$CONF_DIR/models.conf" --update \
+        roles/worker.implement=claude:haiku:high roles/worker.test=claude:haiku:high \
+        roles/worker.review=codex:gpt-6.1-sol:max
     rm "$CODEX_MODELS_CACHE_FILE"
     no_model_message="the models cache could not be read: $CODEX_MODELS_CACHE_FILE"
     admin_output="$(bash "$SCRIPT_DIR/default_models.sh" direct)" \
@@ -444,10 +470,7 @@ EOF
         || fail "unresolved Codex status stopped before the active Claude row"
     agents_resolve direct.fix || fail "unresolved dormant family blocked a Claude launch"
     [[ "$AGENT_MODEL" == haiku ]] || fail "Claude launch used the dormant family"
-    admin_output="$(bash "$SCRIPT_DIR/default_models.sh" direct)" \
-        || fail "missing cache blocked status for an active family row"
-    [[ "$admin_output" == *"sol (unresolved: $no_model_message"* ]] \
-        || fail "active family status did not show its resolution failure"
+    write_test_registry "$CONF_DIR/models.conf" --update roles/worker.test=codex:sol:high
     resolve_status=0
     stderr_out="$(agents_resolve direct.test 2>&1 >/dev/null)" || resolve_status=$?
     [[ "$resolve_status" -eq 1 && "$stderr_out" == *"$no_model_message"* ]] \

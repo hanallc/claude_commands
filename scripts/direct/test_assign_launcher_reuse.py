@@ -42,6 +42,21 @@ class AssignReuseTests(launcher_fixture.FirstDispatchFixture):
         self.assertEqual(self.turn_starts, 2)
         self.assertEqual(len(self.native.fixture.world.locations), 1)
 
+    def test_a_model_override_resumes_a_stopped_worker_on_the_same_thread(self) -> None:
+        self.first_assignment()
+        name, original = next(iter(self.assignment_records().items()))
+        row = staff.by_id(staff.StaffId(str(original["staff_id"])))
+        assert row is not None
+        world = self.native.fixture.world
+        pane = self.native.agent.submitted[-1][0]
+        world.add(row, pane, family="codex", live=False)
+        _ = self.successful("implement", "--to", name, "--model", "gpt-other-sol:max")
+        command = world.requests[-1][1]
+        self.assertEqual(command[command.index("--model") + 1], "gpt-other-sol")
+        self.assertIn('model_reasoning_effort="max"', command)
+        self.assertEqual(world.launches[-1], herdr.ExistingPane(pane, "terminal-" + pane))
+        self.assertEqual(self.assignment_records()[name], original)
+
     def test_an_unproved_native_worker_receives_no_replacement_or_assignment(self) -> None:
         self.first_assignment()
         name, original = next(iter(self.assignment_records().items()))

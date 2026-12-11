@@ -55,6 +55,8 @@ GUIDE = Path.home() / "rust/nate_style/message"
 LOADER = ((ROOT if os.environ.get("VERIFY_SCRIPT_PIN") == str(ROOT) else Path.home() / ".claude")
           / "scripts/ux_style/load-ux-style.sh")
 PROMPT_FILE = Path(__file__).with_name("reviewer_prompt.md")
+MESSAGE_REVIEW_MODEL = "opus"
+MESSAGE_REVIEW_EFFORT = "medium"
 CONSOLE_STANDARD = ROOT / "docs/console_text_standard.md"
 CONSOLE_PROMPT_HEADING = "\n## Console text\n"
 CONSOLE_REWRITE_PROMPT = """# Rewrite a Console draft
@@ -892,18 +894,9 @@ def reviewer_environment(group: accounts.ClaudeGroup = "units") -> tuple[dict[st
     return environment, selected.label
 
 
-def reviewer_assignment(runner: ProcessRunner, environment: dict[str, str],
-                        timeout: float) -> tuple[str, str]:
-    try:
-        result = runner(["bash", "-c", 'source "$1" && _agents_resolve_print_in_family production.director claude', "review-model",
-                         str(Path(__file__).resolve().parents[1] / "agents/models_config.sh")],
-                        timeout=timeout, env=environment)
-        fields = dict(item.split("=", 1) for item in result.stdout.split() if "=" in item)
-        if result.returncode == 0 and fields.get("agent") and fields.get("effort"):
-            return fields["agent"], fields["effort"]
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return "opus", "medium"
+def reviewer_assignment() -> tuple[str, str]:
+    """Return the model alias and effort for message review."""
+    return MESSAGE_REVIEW_MODEL, MESSAGE_REVIEW_EFFORT
 
 
 def zone_line() -> str:
@@ -1633,7 +1626,7 @@ def _review(draft: Draft, revision: bool, runner: ProcessRunner,
     started = time.monotonic()
     console = isinstance(context, QuestionReview) and bool(context.console_kind)
     part_prompt = ""
-    account, model = "not selected", "opus"
+    account, model = "not selected", MESSAGE_REVIEW_MODEL
     timeout = timeout_seconds
     binary: ResolvedReviewerBinary | MissingReviewerBinary | ReviewerNotResolved = ReviewerNotResolved()
 
@@ -1736,7 +1729,7 @@ def _review(draft: Draft, revision: bool, runner: ProcessRunner,
                 binary = reviewer_binary()
             if isinstance(binary, MissingReviewerBinary):
                 return binary
-            model, effort = reviewer_assignment(runner, model_environment, min(2.0, remaining()))
+            model, effort = reviewer_assignment()
             call = structured_call(runner, binary.path, model_environment, model=model, effort=effort,
                                    system_prompt=system_prompt, schema=schema, prompt=text,
                                    deadline=started + timeout)

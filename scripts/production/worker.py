@@ -2763,12 +2763,8 @@ def assign(parent: StaffId, role: WorkerRole, prompt: Path, *, session_dir: Path
         explicit = bool(model or effort)
         binding: worker_panes.WorkerLaunchBinding | worker_panes.BaseWorkerLaunch | worker_panes.StartRefused
         if owner is not None:
-            inherited_model = (worker_panes.InheritedWorkerModel.CONFIGURED
-                               if os.environ.get(worker_panes.WORKER_LAUNCH_BINDING_ENV)
-                               else worker_panes.InheritedWorkerModel.ALLOW_OVERRIDE)
             binding = worker_panes.bind_worker_launch(record, owner, chosen, role, policy,
                 model_override=override if explicit else None,
-                inherited_model=inherited_model,
                 configuration=configuration or models_registry.FRESH_LAUNCH_CONFIGURATION)
         else:
             binding = worker_panes.BaseWorkerLaunch.CURRENT

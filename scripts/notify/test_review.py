@@ -126,11 +126,10 @@ class ProcessCall:
 class FakeReviewer:
     def __init__(self, value: VerdictJSON, *,
                  failure: Literal["none", "timeout", "missing", "exit", "json", "quota"] = "none",
-                 guide_ok: bool = True, assignment_ok: bool = True) -> None:
+                 guide_ok: bool = True) -> None:
         self.value = value
         self.failure = failure
         self.guide_ok = guide_ok
-        self.assignment_ok = assignment_ok
         self.calls: list[ProcessCall] = []
 
     def __call__(self, argv: list[str], *, timeout: float,
@@ -139,9 +138,6 @@ class FakeReviewer:
         if argv[0] == "zsh":
             return subprocess.CompletedProcess(argv, 0 if self.guide_ok else 1,
                                                "Loaded push rules" if self.guide_ok else "", "")
-        if argv[0] == "bash":
-            return subprocess.CompletedProcess(argv, 0 if self.assignment_ok else 1,
-                                               "task=production.director family=claude agent=sonnet effort=high", "")
         if Path(argv[0]).name != "claude":
             raise AssertionError(f"unexpected process: {argv}")
         if self.failure == "timeout":
@@ -3003,7 +2999,7 @@ class LocalReviewTests(unittest.TestCase):
         self.assertEqual(guide_calls[0].argv[-2:], ["--tags", "push,all"])
         command = next(call.argv for call in runner.calls if Path(call.argv[0]).name == "claude")
         self.assertEqual(command[0], str(self.root / "bin/claude"))
-        for flag, value in (("--model", "sonnet"), ("--effort", "high"), ("--output-format", "json"),
+        for flag, value in (("--model", "opus"), ("--effort", "medium"), ("--output-format", "json"),
                             ("--tools", ""), ("--setting-sources", "")):
             self.assertEqual(command[command.index(flag) + 1], value)
         self.assertIn("-p", command)
@@ -3030,17 +3026,23 @@ class LocalReviewTests(unittest.TestCase):
             self.assertIn(f"Code-counted length failures: {expected}", command[-1])
             self.assertNotIn("\nno action\n", command[-1])
 
-    def test_reviewer_assignment_uses_the_approved_claude_unit_profile(self) -> None:
+    def test_reviewer_uses_opus_medium_with_a_sonnet_unit_profile(self) -> None:
         _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {
-            "roles": {"unit": "codex:sol:high, claude:sonnet:high"},
+            "roles": {"unit": "claude:sonnet:high"},
         })
-        def run_lookup(argv: list[str], *, timeout: float, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
-            return REAL_PROCESS_RUN(argv, timeout=timeout, env=env, capture_output=True, text=True, check=False)
+        runner = FakeReviewer(verdict(self.draft))
 
-        self.assertEqual(review.reviewer_assignment(run_lookup, dict(os.environ), 5), ("sonnet", "high"))
+        def process(argv: list[str], *, timeout: float, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+            if argv[0] == "bash":
+                return REAL_PROCESS_RUN(argv, timeout=timeout, env=env, capture_output=True, text=True, check=False)
+            return runner(argv, timeout=timeout, env=env)
 
-    def test_unresolved_registry_uses_opus_medium(self) -> None:
-        _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {"roles": {"unit": None}})
+        _ = review.review(self.draft, False, runner=process)
+        command = next(call.argv for call in runner.calls if Path(call.argv[0]).name == "claude")
+        self.assertEqual(command[command.index("--model") + 1], "opus")
+        self.assertEqual(command[command.index("--effort") + 1], "medium")
+
+    def test_reviewer_resolves_opus_on_its_account(self) -> None:
         caller = claude_catalog_environment(self.root / "caller-review", {"opus": "claude-opus-caller-fixture"})
         binary = self.root / "bin/claude"
         _ = binary.write_text("#!/bin/sh\nprintf '2.1.319 (Claude Code)\\n'\n")
@@ -3056,14 +3058,8 @@ class LocalReviewTests(unittest.TestCase):
                         "provider_alias_targets": {"opus": {"default": target}},
                         "models": [{"id": target, "min_claude_code_version": "2.1.319"}],
                     }}}))
-                runner = FakeReviewer(verdict(self.draft), assignment_ok=False)
-
-                def process(argv: list[str], *, timeout: float, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
-                    if argv[0] == "bash":
-                        return REAL_PROCESS_RUN(argv, timeout=timeout, env=env, capture_output=True, text=True, check=False)
-                    return runner(argv, timeout=timeout, env=env)
-
-                _ = review.review(self.draft, False, runner=process)
+                runner = FakeReviewer(verdict(self.draft))
+                _ = review.review(self.draft, False, runner=runner)
                 command = next(call.argv for call in runner.calls if Path(call.argv[0]).name == "claude")
                 self.assertEqual(command[command.index("--model") + 1], target)
                 self.assertEqual(command[command.index("--effort") + 1], "medium")
@@ -3075,9 +3071,7 @@ class LocalReviewTests(unittest.TestCase):
         def process(argv: list[str], *, timeout: float, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
             self.assertLessEqual(timeout, 90 - elapsed[0])
             if argv[0] == "zsh":
-                elapsed[0] += 88
-            elif argv[0] == "bash":
-                elapsed[0] += 1
+                elapsed[0] += 89
             else:
                 self.assertLessEqual(timeout, 1)
                 elapsed[0] += timeout
@@ -3142,7 +3136,7 @@ class LocalReviewTests(unittest.TestCase):
         self.assertEqual(cast(dict[str, object], entry["sent"])["body"], "Choose whether to retry.")
         self.assertIsNotNone(datetime.fromisoformat(str(entry["time"])).utcoffset())
         self.assertGreaterEqual(cast(float, entry["seconds"]), 0)
-        self.assertEqual((entry["account"], entry["model"]), ("claude2", "sonnet"))
+        self.assertEqual((entry["account"], entry["model"]), ("claude2", "opus"))
 
     def held(self, created: float = 1000) -> review.Held:
         return review.Held(self.draft.source, created, self.draft,
