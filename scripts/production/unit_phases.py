@@ -1843,7 +1843,7 @@ def send_anomalies(lines: tuple[str, ...]) -> None:
         done = subprocess.run(session_send.send_argv("--to", target.address, "--from", "unit_phases.py",
                                "--text", target.message(message),
                                "--key", key, "--repeat-minutes", f"{repeat_minutes:g}",
-                               send_script=showrunners.SEND),
+                               send_script=showrunners.SEND, urgent=False),
                               capture_output=True, text=True, check=False)
         if done.returncode:
             detail = " ".join(failure_detail(done).splitlines())

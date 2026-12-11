@@ -33,6 +33,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 
+from scripts.lib import checkout_safety
 from scripts.lib import build_folders_test_support, conf_fixture, ssh_text
 from scripts.copies.copies_test_support import copy_fixture_snapshot
 from scripts.lib.helper_tree_test_support import COPY_HELPERS, copy_helpers
@@ -2577,8 +2578,8 @@ for path in paths:
             self.assertEqual(occupied.returncode, 1, occupied.stdout + occupied.stderr)
             self.assertIn("editable repository destination is occupied", occupied.stderr)
             # Both moved trees stay in use, so the idle-worktree refusal of make does not apply.
-            in_use = finished_worktrees.ProcessDirectoriesRead(tuple(destinations / name for name in names))
-            with patch.object(finished_worktrees, "process_directories", lambda: in_use):
+            in_use = checkout_safety.ProcessDirectoriesRead(tuple(destinations / name for name in names))
+            with patch.object(checkout_safety, "process_directories", lambda: in_use):
                 made = self.command(new, [*make, "another"])
             self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
             self.assertTrue((destinations / "another/target").is_symlink())
@@ -6207,8 +6208,8 @@ raise SystemExit(2)
     def finish_worktree(self, tree: Path, *, directories: tuple[Path, ...] = (),
                         discard: bool = False) -> subprocess.CompletedProcess[str]:
         """Run worktrees.py finish with a fixed process scan."""
-        scan = finished_worktrees.ProcessDirectoriesRead(directories)
-        with patch.object(finished_worktrees, "process_directories", lambda: scan):
+        scan = checkout_safety.ProcessDirectoriesRead(directories)
+        with patch.object(checkout_safety, "process_directories", lambda: scan):
             return self.command(self.repository, [sys.executable, str(WORKTREES), "finish", str(tree),
                                                   *(("--discard",) if discard else ())])
 

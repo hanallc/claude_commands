@@ -2109,7 +2109,7 @@ class WaitOutput:
             label = snapshot_codec.wait_line_name(blocker.get("unit", ""), blocker.get("session_name", ""),
                 blocker.get("folder", ""), what, fallback_name=cause.head_name)
             # The service omits the free-memory phrase for a blocker in place one.
-            phrase = snapshot.blocker_phrase or (records.FREE_MEMORY_WAIT if reply.text == "behind #1" else "")
+            phrase = snapshot.blocker_phrase or (records.LOCAL_MEMORY_WAIT if reply.text == "behind #1" else "")
             reasons = (records.blocking_waiter_text(label, phrase),)
         else:
             reasons = wait_reasons(snapshot)
@@ -2398,7 +2398,7 @@ def down_alert() -> int:
         message = (f"The build queue service has not answered for {configuration.silence_seconds:g} seconds. Builds wait.\n"
                    "The service restarts by itself. Read journalctl -u build-admission.service.\n"
                    f"If the user must act, push the phone with this command: {restart}")
-        session_outcome = send(session_send_argv(BUILDS_SESSION, sender="build-admission", lint_settings=settings), message)
+        session_outcome = send(session_send_argv(BUILDS_SESSION, sender="build-admission", lint_settings=settings, urgent=False), message)
         release_outcomes = ("failed", "refused", "retry")
         retained = session_outcome not in release_outcomes
         if session_outcome not in ("sent", "kept"):

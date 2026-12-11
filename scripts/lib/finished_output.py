@@ -5,7 +5,7 @@ from collections.abc import Callable, Collection, Generator, Iterable, Iterator,
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from functools import lru_cache, partial
+from functools import cache, lru_cache, partial
 import fcntl
 import json
 import math
@@ -20,7 +20,9 @@ from typing import TYPE_CHECKING, Literal, TypeGuard, cast, overload, override
 
 from scripts.agents import staff_folders
 from scripts.buildlog.filesystem import folder_file_blocks as folder_file_blocks
-from scripts.lib import build_copies, build_folder_lock, build_folders, conf, copy_record, git_files, machines, removal_guard
+from scripts.lib import (
+    build_copies, build_folder_lock, build_folders, checkout_safety, conf, copy_record, git_files, machines, removal_guard,
+)
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.cargo_output import (
     FINGERPRINT_DIR as FINGERPRINT_DIR, RUSTC_INFO as RUSTC_INFO, build_trees,
@@ -1284,11 +1286,23 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
                            cutoff: float, *, scope: SweepScope = ALL_SWEEP_FOLDERS,
                            on_assess: Callable[[Path], None] = ignore_sweep_path,
                            on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure,
+                           on_dirty: Callable[[Path], None] = ignore_sweep_path,
                            remove_copies: bool = False) -> FinishedBuildFolders:
     """List saved copy removals and expired folders for review, and assess finished worktree output.
 
     With remove_copies, a numbered copy is listed for removal only; it gets no "kept" line and no manual row.
     """
+    read_directories = cache(checkout_safety.process_directories)
+
+    def keeps_checkout(path: Path, locations: tuple[Path, ...]) -> bool:
+        try:
+            for location in locations:
+                check_numbered_checkout(path, location, on_dirty, read_directories=read_directories)
+        except CopyCheckoutKept as error:
+            print(f"kept {str(path)!r}: {error}")
+            return True
+        return False
+
     if isinstance(scope, AllSweepFolders):
         records = build_folders.numbered_copy_records()
         forms = build_folders.form_folders(root, removal_guard.PROTECTED_TOP)
@@ -1333,7 +1347,8 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
     ))
     copy_paths: set[Path] = set()
     for path, locations in saved.items():
-        if locations and unused.issuperset(locations):
+        if (locations and unused.issuperset(locations)
+                and not keeps_checkout(path, tuple(location for location in locations if os.path.lexists(location)))):
             copy_paths.add(path)
             list_copy(plan, path, root, "saved numbered copy removal", remove=remove_copies)
     finished = [path for path in finished if path in unused]
@@ -1341,6 +1356,8 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
         if path not in unused:
             continue
         if isinstance(expiry_candidates[path], build_folders.BuildCopy):
+            if keeps_checkout(path, (path,)):
+                continue
             copy_paths.add(path)
             if remove_copies:
                 list_copy(plan, path, root, "expired build folder", remove=True)
@@ -1389,16 +1406,38 @@ def assess_finished_numbered_copy(row: FinishedNumberedCopy, on_failure: Callabl
         pass
 
 
+class CopyCheckoutKept(build_copies.BuildFolderInUse):
+    """The sweep cannot prove the copy checkout is safe to remove."""
+
+
+def check_numbered_checkout(path: Path, location: Path, on_dirty: Callable[[Path], None], *,
+                            read_directories: checkout_safety.ProcessDirectoryScan | None = None,
+                            ) -> None:
+    reason = checkout_safety.checkout_keep_reason(
+        location, read_directories=read_directories or checkout_safety.process_directories,
+        generated=("target/", build_folders.COPY_USE_STAMP),
+    )
+    if reason is not None:
+        if reason is checkout_safety.WorktreeKeepReason.DIRTY:
+            on_dirty(path)
+        raise CopyCheckoutKept(reason.value)
+
+
 def remove_finished_numbered_copy(row: FinishedNumberedCopy, *, cutoff: float,
-                                  on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure) -> int:
+                                  on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure,
+                                  on_dirty: Callable[[Path], None] = ignore_sweep_path) -> int:
     """Use the numbered copy claim to check a listed copy again before removal."""
     path = str(row.path)
     checkout_present = os.path.lexists(row.path)
     size = 0
+
+    def check_checkout(location: Path) -> None:
+        check_numbered_checkout(row.path, location, on_dirty)
+
     try:
         size = _folder_file_bytes(path)
-        _ = build_copies.remove_numbered_copy(row.path, unused_before=cutoff)
-    except build_copies.CopyNoLongerExpired as error:
+        _ = build_copies.remove_numbered_copy(row.path, unused_before=cutoff, check_checkout=check_checkout)
+    except (build_copies.CopyNoLongerExpired, CopyCheckoutKept) as error:
         print(f"kept {path!r}: {error}")
         return 0
     except (build_copies.BuildFolderInUse, build_copies.CopyGitFailure, OSError, ValueError,

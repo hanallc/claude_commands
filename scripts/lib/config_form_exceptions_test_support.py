@@ -158,12 +158,24 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "The uploader and cost calculation use the same fixed 128 MiB part size.",
     ),
     InternalLiteral(
+        "scripts/aws_target/gate_fork_server.py", "REQUEST_LIMIT_BYTES",
+        "Bound the size of one fork request from a waiter.",
+    ),
+    InternalLiteral(
         "scripts/aws_target/gpu_size_trial.py", "GPU_CLOSURE_COPY_PART_BYTES",
         "The regional copy uses 1 GiB parts, raised to stay within the 10,000-part S3 limit.",
     ),
     ExternalLiteral(
         "scripts/aws_target/ledger.py", "SPOT_PLACEMENT_AWS_24_HOUR_CONFIGURATION_LIMIT",
         "AWS sets the daily Spot placement configuration limit.",
+    ),
+    InternalLiteral(
+        "scripts/aws_target/ledger.py", "_JOURNAL_BLOCK_BYTES",
+        "Read the gate journal in 1 MiB blocks to bound the memory of one read.",
+    ),
+    InternalLiteral(
+        "scripts/aws_target/ledger.py", "_GATE_INDEX_SEGMENT_BYTES",
+        "Start a new gate index segment at 4 MiB to bound the bytes that one append rewrites.",
     ),
     ExternalLiteral(
         "scripts/aws_target/plan_run.py", "INLINE_TEMPLATE_LIMIT",

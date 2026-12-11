@@ -540,7 +540,7 @@ def _send_account_notice(notice: CleanupNotice) -> bool:
             recipient = duty_alert.recipient(duty_alert.parse("faults_to", address.removeprefix("duty:")))
             address, text = recipient.address, recipient.message(text)
         argv = session_send.send_argv("--to", address, "--from", SENDER, "--key", notice.key,
-                                     "--once-per-key", "--text", text, send_script=broadcast.SEND)
+                                     "--once-per-key", "--text", text, send_script=broadcast.SEND, urgent=False)
         sent = run_message_command(argv, capture_output=True, text=True, check=False)
     except (OSError, conf.Unusable) as error:
         print(f"worker-capacity: report to {notice.recipient} failed: {error}", file=sys.stderr, flush=True)

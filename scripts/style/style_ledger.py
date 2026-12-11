@@ -2121,6 +2121,22 @@ class Judgment:
     ticket: str = ""
 
 
+@dataclass
+class CellTipReads:
+    """The synced inputs that can change the cell's decision."""
+
+    ancestor: Callable[[str], bool]
+    commits: set[str] = field(default_factory=set)
+    scopes: set[CellInputScope] = field(default_factory=set)
+    file_sets: set[tuple[str, ...]] = field(default_factory=set)
+    branch: bool = False
+
+    def encode(self) -> str:
+        if not (self.commits or self.scopes or self.file_sets or self.branch):
+            return ""
+        return json.dumps((sorted(self.commits), sorted(self.scopes), sorted(self.file_sets), self.branch))
+
+
 @dataclass(frozen=True)
 class RuleGenerationChange:
     """One reconciled identity transition and fresh current-text evidence recorded before it."""
@@ -2143,6 +2159,7 @@ class LintCoverage:
     passed: bool
     diagnostics: dict[str, int]
     rule_blobs: dict[str, str]
+    run: int | None = None
 
 
 # A symlink is a blob too, but its content is a path, not Rust.
@@ -2647,6 +2664,8 @@ def _ledger_revision_triggers(tables: Iterable[str]) -> str:
         for table in tables for event in ("INSERT", "UPDATE", "DELETE"))
 
 
+ADD_CELL_TIP_READS = "ALTER TABLE refill_cells ADD COLUMN tip_reads TEXT NOT NULL DEFAULT '';"
+
 MIGRATIONS = {
     1: """
         CREATE TABLE judgments (
@@ -3038,6 +3057,12 @@ MIGRATIONS = {
         DELETE FROM refill_findings;
         CREATE INDEX IF NOT EXISTS refill_finding_result ON refill_findings(result);
     """,
+    54: ADD_CELL_TIP_READS + """
+        CREATE TABLE IF NOT EXISTS refill_cell_ancestors (
+            object_store TEXT NOT NULL, judgment_commit TEXT NOT NULL, witness TEXT NOT NULL,
+            PRIMARY KEY(object_store,judgment_commit)
+        );
+    """,
 }
 
 
@@ -3243,6 +3268,8 @@ class Ledger:
         self._withdrawing_superseded: bool = False
         self._reader_name_sites: dict[str, tuple[declarations.NameSites | declarations.UnreadableBody, ...]] = {}
         self._ancestors: dict[tuple[str, str], bool] = {}
+        self._synced_cell_ancestors: dict[str, bool] = {}
+        self._cell_scope_identities: dict[tuple[str, CellInputScope, str, bool], str] = {}
         self._branch_tips: dict[str, str] = {}
         # The declaration step's git reads, by commit: what each stored judged commit resolves to, the paths changed
         # from a read commit to a tip, the files at a tip that hold a name as a word (refill reads them too), and a
@@ -3333,7 +3360,9 @@ class Ledger:
                     for fragment in migration.split(";"):
                         statement += fragment + ";"
                         if sqlite3.complete_statement(statement):
-                            if statement.strip("; \n"):
+                            existing_tip_reads = statement.strip() == ADD_CELL_TIP_READS and self._connection.execute(
+                                "SELECT 1 FROM pragma_table_info('refill_cells') WHERE name='tip_reads'").fetchone() is not None
+                            if statement.strip("; \n") and not existing_tip_reads:
                                 _ = self._connection.execute(statement)
                             statement = ""
                     _ = self._connection.execute("DELETE FROM schema_version")
@@ -3813,7 +3842,8 @@ class Ledger:
         result = _git_bytes(self.repo, "rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}", answers=GitExitAnswers(frozenset({0, 1})))
         return result.returncode == 1
 
-    def _judgment_inputs_match(self, row: Judgment, tip: RepositoryTip, scope: CellInputScope, path: str, family: Family | None) -> bool:
+    def _judgment_inputs_match(self, row: Judgment, tip: RepositoryTip, scope: CellInputScope, path: str,
+                               family: Family | None, *, synced: bool = False) -> bool:
         """Reuse only comparisons with the same immutable inputs and policy."""
         if not self._maintaining_cell:
             return self._compare_judgment_inputs(row, tip, scope, path, family)
@@ -3825,7 +3855,7 @@ class Ledger:
         stored = facts.input_fact("scope_comparison", key, JUDGMENT_READER_VERSION)
         if not isinstance(stored, UnstoredFact):
             matched, required = cast(tuple[bool, list[str]], json.loads(stored))
-            self._judgment_reads.update(required)
+            self._judgment_reads.update(name for name in required if not synced or name != tip.commit or name == row.commit)
             if self._judgment_objects_available(tuple(required)):
                 return matched
         previous = self._judgment_reads
@@ -3838,6 +3868,8 @@ class Ledger:
                 facts.publish_input("scope_comparison", key, JUDGMENT_READER_VERSION, json.dumps((matched, required)))
             return matched
         finally:
+            if synced and tip.commit != row.commit:
+                self._judgment_reads.discard(tip.commit)
             previous.update(self._judgment_reads)
             self._judgment_reads = previous
 
@@ -3884,12 +3916,48 @@ class Ledger:
             stored = facts.input_fact("ancestor", key, JUDGMENT_READER_VERSION)
             if not isinstance(stored, UnstoredFact) and self._judgment_objects_available(key):
                 return stored == "true"
+        ancestor = self._read_ancestry(commit, tip)
+        if facts is not None and self._judgment_objects_available(key):
+            facts.publish_input("ancestor", key, JUDGMENT_READER_VERSION, "true" if ancestor else "false")
+        return ancestor
+
+    def _read_ancestry(self, commit: str, tip: str) -> bool:
+        key = (commit, tip)
         if key not in self._ancestors:
             result = _git_bytes(self.repo, "merge-base", "--is-ancestor", commit, tip, answers=GitExitAnswers(frozenset({0, 1})))
             self._ancestors[key] = result.returncode == 0
-        if facts is not None and self._judgment_objects_available(key):
-            facts.publish_input("ancestor", key, JUDGMENT_READER_VERSION, "true" if self._ancestors[key] else "false")
         return self._ancestors[key]
+
+    def _synced_cell_ancestor(self, facts: RefillFacts, commit: str, tip: str) -> bool:
+        """Reuse a true answer while its witness is still in the synced history."""
+        if commit in self._synced_cell_ancestors:
+            return self._synced_cell_ancestors[commit]
+        key = (facts.object_store, commit)
+        stored = cast(tuple[str] | None, self._connection.execute(
+            "SELECT witness FROM refill_cell_ancestors WHERE object_store=? AND judgment_commit=?", key).fetchone())
+        if stored is not None and self._judgment_objects_available((commit, stored[0])):
+            try:
+                if self._read_ancestry(stored[0], tip):
+                    self._synced_cell_ancestors[commit] = True
+                    return True
+            except GitReadFailed:
+                pass
+        answer = self._read_ancestry(commit, tip)
+        self._synced_cell_ancestors[commit] = answer
+
+        def publish() -> None:
+            if answer:
+                _ = self._connection.execute(
+                    "INSERT INTO refill_cell_ancestors VALUES (?,?,?) "
+                    + "ON CONFLICT(object_store,judgment_commit) DO UPDATE SET witness=excluded.witness", (*key, tip))
+            elif stored is not None:
+                _ = self._connection.execute(
+                    "DELETE FROM refill_cell_ancestors WHERE object_store=? AND judgment_commit=? AND witness=?",
+                    (*key, stored[0]))
+
+        if answer or stored is not None:
+            facts.publish(publish)
+        return answer
 
     def set_tip(self, tip: str, style_branch: str | None = None) -> None:
         commit = _git(self.repo, "rev-parse", "--verify", f"{tip}^{{commit}}")
@@ -5595,14 +5663,15 @@ class Ledger:
         branch = "refs/heads/" + branch.removeprefix("refs/heads/")
         _ = self._ticket_transition(id, "assigned", branch=branch)
 
-    def assign_refill_ticket(self, id: str, branch: str) -> bool:
-        """Assign the ticket or report a refused reservation."""
+    def assign_refill_ticket(self, id: str, branch: str) -> RefusedReservation | None:
+        """Assign the ticket or skip it and return the reservation refusal."""
         try:
             self.ticket_assign(id, branch)
         except TicketReservationRefused as error:
-            self.skip_refused_ticket(id, str(error))
-            return False
-        return True
+            refusal = RefusedReservation(str(error))
+            self.skip_refused_ticket(id, refusal.reason)
+            return refusal
+        return None
 
     def skip_refused_ticket(self, id: str, reason: str) -> None:
         """Release a refused queued ticket and report its reason."""
@@ -6900,10 +6969,8 @@ class Ledger:
         return tuple(contradictions)
 
     def proposal_findings(self, proposal: Path) -> tuple[HeldFinding, ...]:
-        rows = cast(list[tuple[str]], self._connection.execute(
-            "SELECT finding_id FROM held_findings WHERE proposal=? ORDER BY created_at,finding_id", (str(proposal),),
-        ).fetchall())
-        return tuple(self._held(row[0]) for row in rows)
+        rows = self._held_rows("WHERE h.proposal=?", (str(proposal),))
+        return tuple(self._held_from(row) for row in rows)
 
     def proposal_paths(self) -> tuple[Path, ...]:
         """Every issue that holds a finding, in any state."""
@@ -10317,7 +10384,8 @@ class Ledger:
         return tuple(Judgment(blob, fingerprint, commit, verdict, CellInputScope(scope), DeclaredInputScope(declared), _read_files(reads), ticket)
                      for blob, fingerprint, commit, verdict, scope, declared, reads, ticket in rows)
 
-    def _rows_after_removals(self, rows: tuple[Judgment, ...], tip: str) -> tuple[Judgment, ...]:
+    def _rows_after_removals(self, rows: tuple[Judgment, ...], tip: str,
+                             at_tip: Callable[[str], bool] | None = None) -> tuple[Judgment, ...]:
         """The rows, newest first, that can judge the file at the path in tip.
 
         A removed row in tip ends the cell: a file at the path after it is a new cell. So the removed rows in tip go, and
@@ -10328,7 +10396,8 @@ class Ledger:
         for row in rows:
             if row.verdict == "removed":
                 try:
-                    if self._is_ancestor(row.commit, tip):
+                    ancestor = self._is_ancestor(row.commit, tip) if at_tip is None else at_tip(row.commit)
+                    if ancestor:
                         removals.add(row.commit)
                 except GitReadFailed:
                     raise
@@ -10347,14 +10416,22 @@ class Ledger:
 
         return tuple(row for row in rows if after_removals(row))
 
-    def _judgment_state(self, rule: Rule, path: str, tip: RepositoryTip) -> tuple[CellState, str]:
+    def _judgment_state(self, rule: Rule, path: str, tip: RepositoryTip,
+                        reads: CellTipReads | None = None) -> tuple[CellState, str]:
         """The cell's state at tip, with the verdict that gives it.
 
         A removed row in tip ends the cell: a file at the path now is a new cell, so no row at a commit before the removal
         judges it (_rows_after_removals). A removed row only in the style branch, whose file is gone there, gives awaiting
         merge.
         """
-        rows = self._rows_after_removals(self._judgments(rule.rule_id, path), tip.commit)
+        def at_tip(commit: str) -> bool:
+            if reads is None:
+                return self._is_ancestor(commit, tip.commit)
+            reads.commits.add(commit)
+            self._judgment_reads.add(commit)
+            return reads.ancestor(commit)
+
+        rows = self._rows_after_removals(self._judgments(rule.rule_id, path), tip.commit, at_tip)
         scope = _cell_scope(rule, path, tip)
         pending = ""
         # Inactive generations remain history, but never supply coverage.
@@ -10367,6 +10444,8 @@ class Ledger:
         for row in rows:
             if row.verdict == "removed":
                 try:
+                    if not pending and reads is not None:
+                        reads.branch = True
                     if not pending and isinstance(style_branch, StoredStyleBranch):
                         branch_commit = self._branch_commit(style_branch.name)
                         if self._is_ancestor(row.commit, branch_commit) and path not in self._tip(branch_commit).entries:
@@ -10382,15 +10461,23 @@ class Ledger:
             if row.declared_scope != declared or not self._judgment_rule_matches(row.rule_blob, rule):
                 continue
             try:
-                ancestor = self._is_ancestor(row.commit, tip.commit)
+                ancestor = at_tip(row.commit)
             except GitReadFailed:
                 if self._judged_commit_missing(row.commit):
                     continue
                 raise
             except LedgerError:
                 continue
-            if ancestor and self._judgment_inputs_match(row, tip, scope, path, rule.family):
-                return "current", row.verdict
+            if ancestor:
+                if reads is not None:
+                    if isinstance(row.reads, ReadFiles):
+                        reads.file_sets.add(row.reads.paths)
+                    else:
+                        reads.scopes.add(_comparison_scope(row.declared_scope, scope))
+                if self._judgment_inputs_match(row, tip, scope, path, rule.family, synced=reads is not None):
+                    return "current", row.verdict
+            if not ancestor and reads is not None:
+                reads.branch = True
             if not ancestor and isinstance(style_branch, StoredStyleBranch):
                 try:
                     branch_commit = self._branch_commit(style_branch.name)
@@ -10408,26 +10495,61 @@ class Ledger:
             return "awaiting merge", pending
         return ("stale" if judged else "open"), ""
 
-    def _cell_dependencies(self, rule: Rule, path: str) -> CellDependencies:
+    def _cell_dependencies(self, rule: Rule, path: str, reads: CellTipReads) -> CellDependencies:
         rows = cast(list[tuple[int]], self._connection.execute(
             "SELECT id FROM judgments WHERE rule=? AND path=?", (rule.rule_id, path)).fetchall())
-        # The cell row's rule and path name its judgment cell and rule generation, and its identity holds the tip.
         return CellDependencies((
             *(("judgments", str(id), "") for (id,) in rows),
             *(("git_object", object_id, object_id) for object_id in sorted(self._judgment_reads)),
-        ))
+        ), reads.encode())
+
+    def _cell_scope_identity(self, tip: RepositoryTip, scope: CellInputScope, path: str, *, modules: bool) -> str:
+        if scope in (CellInputScope.MODULE, CellInputScope.FILE) and path not in tip.blobs:
+            return ""
+        commit, _, member = _input_key(tip, scope, path)
+        if scope == CellInputScope.MODULE:
+            member = PurePosixPath(path).parent.as_posix()
+        key = (commit, scope, member, modules)
+        if key not in self._cell_scope_identities:
+            fingerprint = self._fingerprint(tip, scope, path)
+            entries = self._scope_inputs(tip, scope, path) if modules else {}
+            self._cell_scope_identities[key] = input_identity((
+                fingerprint, sorted((name, entry.mode, entry.kind, entry.object) for name, entry in entries.items())))
+        return self._cell_scope_identities[key]
 
     def _maintained_judgment(self, cells: JudgmentCells, rule: Rule, path: str,
                              tip: RepositoryTip, crate: str, branch: str) -> tuple[CellState, str]:
-        self._judgment_reads = {tip.commit}
-        identity = cell_identity((tip.commit, branch, cells.facts.object_store, rule.rule_id,
-                                  rule.blob, rule.judgment_identity, rule.tier, rule.family, rule.input_scope, path))
+        self._judgment_reads = set()
+        def ancestor(commit: str) -> bool:
+            return self._synced_cell_ancestor(cells.facts, commit, tip.commit)
+
+        reads = CellTipReads(ancestor)
+        scope = _cell_scope(rule, path, tip)
+        base = (cells.facts.object_store, rule.rule_id, rule.blob, rule.judgment_identity,
+                rule.tier, rule.family, scope, path, crate, tip.blobs.get(path))
+
+        def identity(encoded: str) -> str | None:
+            if not encoded:
+                return cell_identity(base)
+            commits, scopes, file_sets, uses_branch = cast(
+                tuple[list[str], list[str], list[list[str]], bool], json.loads(encoded))
+            try:
+                ancestry = tuple(ancestor(commit) for commit in commits)
+                scoped = tuple(self._cell_scope_identity(tip, CellInputScope(item), path, modules=rule.family == "modules")
+                               for item in scopes)
+            except GitReadFailed:
+                # Let the judgment handle Git errors in the order in which it reads its inputs.
+                return None
+            files = tuple(tuple((name, tip.blobs.get(name), tip.entries[name].mode if name in tip.blobs else "")
+                                for name in sorted({path, *names})) for names in file_sets)
+            return cell_identity((base, encoded, ancestry, scoped, files, branch if uses_branch else ""))
+
         def calculate() -> tuple[CellState, str]:
             with self._maintained_cell_reads():
-                return self._judgment_state(rule, path, tip)
+                return self._judgment_state(rule, path, tip, reads)
         return cells.result(rule.rule_id, path, identity, self._judgment_objects_available,
                             calculate,
-                            lambda: self._cell_dependencies(rule, path),
+                            lambda: self._cell_dependencies(rule, path, reads),
                             crate=crate, family=rule.family, tier=rule.tier)
 
     @contextmanager
@@ -10513,16 +10635,16 @@ class Ledger:
 
     def _lint_coverage(self, tool: LintTool, tip: RepositoryTip) -> LintCoverage:
         config_hash = _config_hash(self.repo, tip, tool)
-        rows = cast(list[tuple[str, str, int, str, str]], self._connection.execute(
-            "SELECT tree,config_hash,passed,diagnostics_json,rule_blobs_json FROM lint_runs "
+        rows = cast(list[tuple[int, str, str, int, str, str]], self._connection.execute(
+            "SELECT id,tree,config_hash,passed,diagnostics_json,rule_blobs_json FROM lint_runs "
             + "WHERE tool=? AND scope='workspace' AND tree=? AND config_hash=? ORDER BY id DESC",
             (tool, tip.tree, config_hash),
         ).fetchall())
-        for tree, config, passed, serialized, rule_blobs_json in rows:
+        for run, tree, config, passed, serialized, rule_blobs_json in rows:
             if tree == tip.tree and config == config_hash:
                 diagnostics = cast(dict[str, int], json.loads(serialized))
                 rule_blobs = cast(dict[str, str], json.loads(rule_blobs_json))
-                return LintCoverage(True, bool(passed), diagnostics, rule_blobs)
+                return LintCoverage(True, bool(passed), diagnostics, rule_blobs, run)
         has_runs = self._connection.execute(
             "SELECT 1 FROM lint_runs WHERE tool=? AND scope='workspace' LIMIT 1", (tool,)).fetchone() is not None
         return LintCoverage(has_runs, False, {}, {})
@@ -10536,6 +10658,8 @@ class Ledger:
     def _coverage_rows(self, rule_id: str | None = None, crate: str | None = None) -> Iterator[tuple[Cell, str]]:
         self._catalog = self._load_rules()
         self._branch_tips.clear()
+        self._synced_cell_ancestors.clear()
+        self._cell_scope_identities.clear()
         tip = self._synced_tip()
         self._refresh_sites(tip)
         self._judgment_objects.clear()
@@ -10608,13 +10732,13 @@ class Ledger:
                                                   and rule_catalog.judged_text_unchanged(lint_coverage.rule_blobs.get(component.rule_id, ""), component)) else "stale"
                         verdict = ""
                         if self._maintain_judgments:
-                            self._judgment_reads = {tip.commit}
-                            identity = cell_identity((tip.commit, component.blob, component.judgment_identity,
-                                                      asdict(lint_coverage), facts.object_store))
+                            lint_identity = cell_identity((lint_key, lint_coverage.run, state, component.blob,
+                                                           component.judgment_identity, facts.object_store,
+                                                           tip.blobs.get(path), cell_crate, component.family))
                             state, verdict = maintained.result(
-                                component.rule_id, path, identity, self._judgment_objects_available,
+                                component.rule_id, path, lambda _: lint_identity, self._judgment_objects_available,
                                 lambda: (state, verdict),
-                                lambda: CellDependencies((("lint_tool", lint_key, ""), ("git_object", tip.commit, tip.commit))),
+                                lambda: CellDependencies((("lint_tool", lint_key, ""),)),
                                 crate=cell_crate, family=component.family, tier=component.tier)
                     else:
                         judged_rule = _judgment_rule(component, path)
