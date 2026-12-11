@@ -31,8 +31,8 @@ from scripts.build_queue.scope_activity import LiveBuildRun
 from scripts.buildlog import store
 from scripts.buildlog.parse import CARGO_BUILD_VERBS
 from scripts.lib import atomic_file, boot_identity, conf, limit_stops, process_start, process_stop
-from scripts.lib.build_steps import (GATE_STEPS, RECORDED_VERBS, VERIFY_VERBS, StepNames, command_program,
-                                     live_process_arguments, read_step_names)
+from scripts.lib.build_steps import (GATE_STEPS, RECORDED_VERBS, VERIFY_VERBS, OtherCommand, StepNames, command_program,
+                                     live_process_arguments, parse_command_program, read_step_names)
 from scripts.lib.user_zone import user_zone
 from scripts.lint import memory_admit
 from scripts.mac_test import claim_state
@@ -800,7 +800,7 @@ def detached_watcher(pid: int, processes: dict[int, memory_admit.ProcessIdentity
 
 def gate_child_route(run: GateRunCandidate, processes: dict[int, memory_admit.ProcessIdentity],
                      child: str = "gate.py") -> GateChild | NoStopRoute:
-    """Require the live copies.py run with exactly one child, and that child runs the child program."""
+    """Find the only command child of the recorded run or its gate step supervisor."""
     if not process_stop.supported() or not live(run.row_pid, run.row_start):
         return NoStopRoute()
     if program(run.row_pid, processes) != "copies.py":
@@ -808,9 +808,39 @@ def gate_child_route(run: GateRunCandidate, processes: dict[int, memory_admit.Pr
     children = [pid for pid, process in processes.items()
                 if process.parent == run.row_pid and int(process.start) >= int(run.row_start)
                 and not detached_watcher(pid, processes)]
-    if len(children) != 1 or program(children[0], processes) != child:
+    if len(children) != 1:
         return NoStopRoute()
-    return GateChild(children[0], processes[children[0]].start, child)
+    pid = children[0]
+    name = program(pid, processes)
+    if name == child:
+        return GateChild(pid, processes[pid].start, child)
+    if child != "gate.py" or name != "verify_wait_child.sh" or not gate_step_supervisor(run, pid, processes[pid].start):
+        return NoStopRoute()
+    command = [member for member, process in processes.items()
+               if process.parent == pid and int(process.start) >= int(processes[pid].start)]
+    if len(command) != 1 or program(command[0], processes) != child:
+        return NoStopRoute()
+    return GateChild(command[0], processes[command[0]].start, child)
+
+
+def gate_step_supervisor(run: GateRunCandidate, pid: int, start: str) -> bool:
+    """Check for the shared step supervisor from the copies.py script tree."""
+    owner_args = live_process_arguments(PROC / str(run.row_pid), run.row_start)
+    child_args = live_process_arguments(PROC / str(pid), start)
+    if not isinstance(owner_args, list) or not isinstance(child_args, list):
+        return False
+    owner = parse_command_program(owner_args, keep_path=True)
+    command = parse_command_program(child_args, keep_path=True)
+    if isinstance(owner, OtherCommand) or isinstance(command, OtherCommand):
+        return False
+    owner_path = Path(owner[0])
+    if not owner_path.is_absolute():
+        return False
+    supervisor = owner_path.parent.parent / "direct" / "verify_wait_child.sh"
+    script, arguments = command
+    return (owner_path.name == "copies.py" and script == str(supervisor)
+            and len(arguments) >= 5 and arguments[1] in ("0", "1")
+            and all(word.isdecimal() for word in arguments[2:4]) and command_program(arguments[4:]) == "gate.py")
 
 
 def gate_target(run: GateRunCandidate, members: staff.StaffSnapshot,
