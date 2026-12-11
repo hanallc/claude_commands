@@ -36,16 +36,13 @@ from zoneinfo import ZoneInfo
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, CountedInDailyLimit, DailyLimitScope,
                                              OutsideDailyLimit, daily_limit_scope)
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
-from scripts.lib import atomic_file, conf, machines, process_start, user_zone
+from scripts.lib import atomic_file, conf, process_start
 from scripts.lib.file_lock import LockAvailability, LockResult, exclusive, probe_existing_exclusive
-from scripts.alerts import active, switch
 from scripts.aws_target import machines as aws_machines, remote
-from scripts.message import send_result, session_send
 from scripts.aws_target.config import (
     LimitSettingEvidence, MeasurementUnavailable, SpotPolicy, SpendingConfigurationUnavailable, SpendingSettings, gate_spot_policy, money,
     account_settings_path, read_settings,
 )
-from scripts.production import duty_alert
 from scripts.build_targets.target_config import build_targets_state_root
 from scripts.aws_target.controller_lock import (LEDGER_MIGRATION_PENDING, ledger_migration_fence, ledger_writer,
                                                 release_ledger_migration_fence)
@@ -2300,6 +2297,11 @@ SETTLED_CHANGE_ALERT = 26
 
 def send_settled_changes(settings: SpendingSettings, changes: Sequence[_UnsentSettledChange]) -> bool:
     """Send one keyed notice for the current changes. A switched-off alert counts as sent."""
+    # A gate process imports the alert code only when it sends a notice.
+    from scripts.alerts import switch
+    from scripts.message import session_send
+    from scripts.production import duty_alert
+
     if not switch.allowed(SETTLED_CHANGE_ALERT):
         return True
     identities = tuple((notice.day, notice.change.newest_usd.as_integer_ratio()) for notice in changes)
@@ -2323,6 +2325,11 @@ def send_settled_changes(settings: SpendingSettings, changes: Sequence[_UnsentSe
 def send_read_limit_notice(settings: SpendingSettings, now: int, reads: int,
                            last_good: ChargeRead | MeasurementUnavailable) -> bool:
     """Send the notice of the read that reaches the daily limit; the key keeps it to one for each UTC day."""
+    from scripts.alerts import switch
+    from scripts.lib import user_zone
+    from scripts.message import session_send
+    from scripts.production import duty_alert
+
     if not switch.allowed(COST_READS_ALERT):
         return True
     day = datetime.fromtimestamp(now, ZoneInfo('UTC')).date().isoformat()
@@ -3594,6 +3601,10 @@ SPENDING_ALERT = 21
 
 def send_limit_event(event: LimitEvent) -> bool:
     """Use the existing message interface after persisting the event identity."""
+    from scripts.alerts import switch
+    from scripts.message import send_result, session_send
+    from scripts.production import duty_alert
+
     # Keep the key active across every date that the message interface can represent.
     repeat_minutes = (datetime.max - datetime.min) // timedelta(minutes=1) + 1
     _, _, period_key = event.event_id.partition(":")
@@ -3629,6 +3640,9 @@ def limit_period_end(event: LimitEvent, zone: ZoneInfo) -> int:
 
 def record_limit_alert(event: LimitEvent, notice: str) -> None:
     """Show the spending limit as active on the Alerts page until its period ends."""
+    from scripts.alerts import active
+    from scripts.lib import machines
+
     try:
         zone = ZoneInfo(conf.read("aws_target").text("accounting_zone"))
         linux_alias = next((workstation.alias for workstation in machines.workstations()

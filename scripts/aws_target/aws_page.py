@@ -1002,10 +1002,8 @@ def next_gate_size(directory: Path, inputs: run_cost.GatePricingInputs, now: int
     """Use saved prices to estimate the first offer for the next gate."""
     if not inputs.prices:
         return None
-    timing = run_cost.read_gate_timing(inputs.journal, now, policy)
-    eligibility = run_cost.gate_variant_eligibility(inputs.deployed, timing.evidence, 'gate',
-                                                   max_gate_minutes=values.whole('max_gate_minutes'))
-    placement = run_cost.read_placement_run_history(inputs.journal, now, values, policy, policy.text('region'))
+    placement = cloud_gate.read_gate_placement(inputs.journal, inputs.deployed, 'gate', values, policy,
+                                              policy.text('region'), now)
     try:
         snapshot = ledger.CostLedger(directory).read_snapshot()
     except ledger.LedgerUnavailable:
@@ -1013,7 +1011,7 @@ def next_gate_size(directory: Path, inputs: run_cost.GatePricingInputs, now: int
     quotas = cloud_gate.gate_quota_capacity(directory, snapshot, now, max_age=policy.whole('price_max_age_seconds'),
                                           pause_seconds=values.whole('capacity_pause.maximum_seconds'))
     ranked = cloud_gate.rank_live_gate_offers(inputs.deployed, inputs.prices, aws_config.gate_spot_policy(values),
-                                             eligibility, placement, quotas, values)
+                                             placement, quotas, values)
     return ranked[0].instance_type if ranked else None
 
 

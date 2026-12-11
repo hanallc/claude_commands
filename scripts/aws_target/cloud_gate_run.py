@@ -1189,6 +1189,9 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
                     request[OUTSIDE_DAILY_LIMIT] = attempt.daily_limit.words
                 for key in (BOX_TYPE_PIN, REGION_PIN):
                     _ = request.pop(key, None)
+                # Each attempt gets new placement facts, so a retry sees the latest interruptions and pauses.
+                request[cloud_gate.GATE_PLACEMENT] = cloud_gate.controller_placement(
+                    directory, attempt_deployment, mode.value, account, time.time()).payload()
                 publish_first_counter(reservation.sidecar, request)
                 cloud_gate.save(folder / 'request.json', request)
                 cloud_gate.save(saved_deployment, attempt_deployment)
