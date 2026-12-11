@@ -21,6 +21,7 @@ ModelId = NewType("ModelId", str)
 Effort = NewType("Effort", str)
 Family = Literal["claude", "codex"]
 DirectorRole = Literal["unit", "showrunner"]
+DOCUMENT_JOB_ENV = "DOCUMENT_JOB"
 UNIT_LAUNCH_INTENT_ENV = "UNIT_LAUNCH_INTENT_FILE"
 
 
@@ -327,6 +328,8 @@ def launch_member(family: Family, arguments: Sequence[str], environment: Mapping
     member_id = staff.StaffId(environment.get("STAFF_ID", ""))
     row = record.by_current_session(session_reference(family, arguments)) or record.by_id(member_id)
     if row is None and not (environment.get("HERDR_AGENT_PANE") == "1" and environment.get("UNIT_TEAM_ROLE")):
+        if environment.get(DOCUMENT_JOB_ENV):
+            return LaunchWithoutStaff()
         if family == "claude" and not member_id:
             options = arguments[:arguments.index("--")] if "--" in arguments else arguments
             if "--print" in options or "-p" in options:

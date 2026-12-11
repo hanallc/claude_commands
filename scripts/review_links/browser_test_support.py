@@ -146,7 +146,9 @@ class Chrome(Browser):
             writer = process.stdin
             assert writer is not None
             os.set_blocking(writer.fileno(), False)
-            self.context: str = cast(str, self.command("Target.createBrowserContext", {})["browserContextId"])
+            # The first answer also waits for the Chrome start, which a cold machine can hold past one command deadline.
+            self.context: str = cast(str, self.command("Target.createBrowserContext", {},
+                                                       timeout=TEST_HANG_GUARD_SECS)["browserContextId"])
             self.target: str
             self.session: str
             self.open_fixture_tab()

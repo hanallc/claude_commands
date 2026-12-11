@@ -415,15 +415,14 @@ def page_url() -> str:
     return PAGE_PATH
 
 
-def _spans(spans: list[accounts.BoardSpan], *, title: str = "") -> str:
+def _spans(spans: list[accounts.BoardSpan], *, attributes: str = "") -> str:
     parts: list[str] = []
-    tooltip = f' title="{html.escape(title, quote=True)}"' if title else ""
     for span in spans:
         color = accounts.account_color(span.get("color", ""))
         style = f' style="color:{color.css}"' if isinstance(color, accounts.AccountColor) else ""
         if "color_key" in span:
             style += f' data-color-text="{html.escape(span["color_key"], quote=True)}"'
-        parts.append(f'<span{tooltip} class="{span["tone"]}{" bold" if span["kind"] == "bold" else ""}"{style}>{html.escape(span["text"])}</span>')
+        parts.append(f'<span{attributes} class="{span["tone"]}{" bold" if span["kind"] == "bold" else ""}"{style}>{html.escape(span["text"])}</span>')
     return "".join(parts)
 
 
@@ -556,7 +555,9 @@ ACCOUNT_COLUMNS = tuple(
         ("weekly reset", "right"), ("resets", "right"), ("Fable resets", "right"), ("credits", "right"), ("enabled", "left"),
     )
 )
-ROLE_COUNT_COLUMNS = ("busy", "idle", "total")
+ROLE_ACTIVITY_COLUMNS = ("busy", "idle", "total")
+CODE_MODE_COLUMN = "code mode"
+ROLE_COUNT_COLUMNS = (*ROLE_ACTIVITY_COLUMNS, CODE_MODE_COLUMN)
 DOCUMENT_ROLES = ("designer", "reviewer")
 # Paused and exited sessions are not running. They have no column: a warning icon after the role total names them.
 NOT_RUNNING_STATES: tuple[Literal["paused", "exited"], ...] = ("paused", "exited")
@@ -770,13 +771,21 @@ def _weekly_reset_attributes(reading: accounts.StatusReading) -> dict[str, str]:
     return attributes
 
 
-def _account_login_title(login: str) -> str:
-    fallback = "No email in the login record"
+def _account_name(row: accounts.StatusRow, spans: list[accounts.BoardSpan]) -> str:
+    login = row.login
     try:
         _ = login.encode("utf-8")
     except UnicodeEncodeError:
-        return fallback
-    return login or fallback
+        login = ""
+    target = "account-login-" + html.escape(row.label, quote=True)
+    text_id = target + "-text"
+    description = html.escape(login or "No email in the login record", quote=True)
+    name = _spans(spans, attributes=f' id="{target}" data-login-trigger tabindex="0" aria-description="{description}"')
+    copy_icons = page_frame.COPY_ICONS.replace("\n", " ")
+    copy = (f'<button type="button" data-copy-text="{text_id}">{copy_icons}'
+            '<span data-copy-label aria-live="polite">Copy</span></button>') if login else ""
+    return (f'{name}<template><span class="tooltip account-login-tooltip" hidden>'
+            f'<span id="{text_id}">{description}</span>{copy}</span></template>')
 
 
 def _claude_credit_cell(credits: agent_accounts.ClaudeCreditUsage | agent_accounts.NoClaudeCreditReading) -> str:
@@ -1070,7 +1079,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
                 workers_targets.append(target)
             if scheduled_target:
                 scheduled_targets.append(target)
-        name = _spans(cells["label"], title=_account_login_title(row.login))
+        name = _account_name(row, cells["label"])
         account_start = (
             _cell(f'<span title="{dot}" aria-label="{dot}">{_spans(cells["dot"])}</span>')
             + f'<td class="left" data-account-name>{name}</td>'
@@ -1165,6 +1174,15 @@ def _role_count_cell(row_id: str, assignments: list[tuple[str, accounts.BoardRow
     return f'<td class="right"{attributes}>{value}{after}</td>'
 
 
+def _role_code_mode_cell(row_id: str, names: Sequence[str]) -> str:
+    value = str(len(names))
+    if not names:
+        return _cell(value, "right")
+    listed = ", ".join(sorted(names, key=lambda name: (name.casefold(), name)))
+    tip = _tip_target(f"role-count-{row_id}-code-mode", "", "", value, f"{value} in code mode ({listed})")
+    return _cell(tip, "right")
+
+
 NotRunningNames = dict[str, list[str]]
 
 
@@ -1219,7 +1237,7 @@ def _less(spans: list[accounts.BoardSpan], count: int | None) -> list[accounts.B
 def _role_counts(row_id: str, assignments: list[tuple[str, accounts.BoardRow]], not_running: str, icon: str,
                  *, show_breakdown: bool) -> str:
     cells: list[str] = []
-    for key in ROLE_COUNT_COLUMNS:
+    for key in ROLE_ACTIVITY_COLUMNS:
         after = _not_running_slot(f"role-not-running-{row_id}", not_running, icon) if key == "total" else ""
         cells.append(_role_count_cell(row_id, assignments, key, show_breakdown=show_breakdown, after=after))
     return "".join(cells)
@@ -1338,9 +1356,12 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
     placements: list[list[accounts.AccountRowPlacement]] = []
     facts = {row.label: row for row in reading.rows}
     role_names = sorted(set(groups) | set(accounts.CLAUDE_GROUPS) | {accounts.CODEX_ROLE})
-    # With no worker capacity, leftover Codex processes are not workers: the row and the total count none.
+    # With no worker capacity, show zero counts for the worker and document roles.
     no_capacity: set[str] = {accounts.CODEX_ROLE, *DOCUMENT_ROLES} if worker_quota_state.no_worker_mode() else set()
     counted = {role: [] if role in no_capacity else groups.get(role, []) for role in role_names}
+    code_mode_names = {role: [session.name for label, _ in assignments
+                              for session in facts[label].named_sessions_by_role.get(role, ())
+                              if session.in_code_mode] for role, assignments in counted.items()}
     not_running = {role: _not_running(role, counted[role], facts) for role in role_names}
     all_counts = sum((counts for counts, _ in not_running.values()), Counter[str]())
     all_names = {state: [name for _, names in not_running.values() for name in names[state]]
@@ -1388,16 +1409,19 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
             primary = []
         count_cells = _role_counts(role, primary, _not_running_text(*_not_running(role, primary, facts)),
                                    icon, show_breakdown=show_breakdown)
+        code_mode = code_mode_names[role]
         values.append({"role": role.casefold(), "account": account_value,
                        "next": _next_sort_value(move),
-                       **{key: _role_count_total(assignments, key) for key in ROLE_COUNT_COLUMNS}})
+                       **{key: _role_count_total(assignments, key) for key in ROLE_ACTIVITY_COLUMNS},
+                       CODE_MODE_COLUMN: len(code_mode)})
         color = accounts.account_color(role_span[0].get("color", ""))
         line_color = color.css if isinstance(color, accounts.AccountColor) else ""
         group_rows = [accounts.AccountRowPlacement(index=len(rows), details=True)]
         placements.append(group_rows)
         rows.append("<tr>" + _cell(_spans(role_span)) + _cell(_swatch(role_span)) + _context_cell(role, context)
                     + _cell(_busy_line(role, line_color, samples, reading.checked_at, reading.zone), "left busy-cell")
-                    + _cell(name) + _cell(next_text, "left next-cell") + count_cells + "</tr>")
+                    + _cell(name) + _cell(next_text, "left next-cell") + count_cells
+                    + _role_code_mode_cell(role, code_mode) + "</tr>")
         for label, line in sorted(other_accounts, key=_role_assignment_order):
             account_span = labels[label].copy()
             _ = account_span.pop("color_key", None)
@@ -1408,14 +1432,17 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
             group_rows.append(accounts.AccountRowPlacement(index=len(rows), details=False))
             rows.append("<tr>" + _cell("") * 2 + (_cell("", "right") if context_column else "")
                         + _cell("") + _cell(_spans([account_span]))
-                        + _cell(_next_text("none", labels, reading.zone), "left next-cell") + count_cells + "</tr>")
+                        + _cell(_next_text("none", labels, reading.zone), "left next-cell") + count_cells
+                        + _cell("", "right") + "</tr>")
     cells = total["cells"]
     left_out = [assignment for role in no_capacity for assignment in groups.get(role, [])]
     rows.append('<tr data-summary>' + _cell(_spans(cells["label"])) + _cell("") * (5 if context_column else 4)
                 + "".join(_cell(_spans(_less(cells[key], _role_count_total(left_out, key)))
                                 + (_not_running_slot("role-not-running-total", all_text, icon)
                                    if key == "total" else ""), "right")
-                          for key in ROLE_COUNT_COLUMNS) + "</tr>")
+                          for key in ROLE_ACTIVITY_COLUMNS)
+                + _role_code_mode_cell("total", [name for names in code_mode_names.values() for name in names])
+                + "</tr>")
     orders = {key: [row for index in order for row in placements[index]]
               for key, order in _sort_orders(values, ROLE_COUNT_COLUMNS).items()}
     if not context_column:
@@ -2319,7 +2346,7 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
             + page_frame.title("Accounts", "accounts", SCRIPT_VERSION)
             + f'<div data-accounts{endpoint}>{body}</div></main>' + POPUP + move_dialog + QUOTA_PANEL
             + moves_dialog(history, reading.zone, retryable=retryable) + active_faults(reading)
-            + '<div class="model-tooltip" hidden aria-hidden="true"></div>'
+            + '<div class="tooltip model-tooltip" hidden aria-hidden="true"></div>'
             + f"<script>{SCRIPT}</script></body></html>").encode())
 
 
@@ -2349,7 +2376,7 @@ def main() -> int:
     return 0
 
 
-STYLE = "<style>\n" + console_theme.CSS + page_frame.STYLE + setting_controls.SWITCH_STYLE + """
+STYLE = "<style>\n" + console_theme.CSS + console_theme.TOOLTIP_STYLE + page_frame.STYLE + setting_controls.SWITCH_STYLE + """
 h2{margin:16px 0 4px}
 [data-accounts] .card>h2:first-child{margin-top:0}
 .mv-head,.mv-line{margin:0 0 6px;font-size:.93rem}
@@ -2447,12 +2474,20 @@ background:none;color:var(--ink-3);cursor:pointer}
 .not-running svg{width:14px;height:14px}
 /* The codex pair rows keep their tint in every sort; next to each other they show no line between them. */
 tr.auto-pair+tr.auto-pair td{border-top-color:transparent}
-.model-tooltip{position:fixed;width:max-content;padding:7px 11px;background:var(--model-tooltip-bg);
-color:var(--model-tooltip-ink);border-radius:6px;
-font-size:12px;font-weight:500;box-shadow:0 3px 12px #0002;z-index:5;white-space:pre;overflow:auto}
-""" + console_theme.palette("--model-tooltip-bg:#192339;--model-tooltip-ink:#fff",
-                          "--model-tooltip-bg:#e4eaf4;--model-tooltip-ink:#10151e",
-                          "--model-tooltip-bg:#ffffff;--model-tooltip-ink:#000000") + """.model-tooltip.role-counts{text-align:right;font-variant-numeric:tabular-nums}
+.account-login-tooltip{position:fixed;transform:translateY(-50%);width:max-content;max-width:calc(100vw - 8px);
+align-items:center;gap:10px;white-space:normal;overflow-wrap:anywhere}
+.account-login-tooltip:not([hidden]){display:flex}
+.account-login-tooltip::before{content:"";position:absolute;inset:0 100% 0 auto;width:10px}
+.account-login-tooltip[data-left]::before{inset:0 auto 0 100%}
+.account-login-tooltip button[data-copy-text]{display:inline-flex;align-items:center;flex:none;gap:5px;padding:4px 7px;
+font:inherit;line-height:18px;color:var(--tooltip-ink);background:var(--tooltip-bg);white-space:nowrap;
+border:1px solid color-mix(in srgb,var(--tooltip-ink) 55%,var(--tooltip-bg));border-radius:4px;cursor:pointer}
+.account-login-tooltip button[data-copy-text]:hover{background:color-mix(in srgb,var(--tooltip-ink) 10%,var(--tooltip-bg))}
+.account-login-tooltip button [hidden]{display:none}
+[data-login-trigger]:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.account-login-tooltip button[data-copy-text]:focus-visible{outline:2px solid var(--tooltip-ink);outline-offset:2px}
+.model-tooltip{position:fixed;width:max-content;white-space:pre;overflow:auto}
+.model-tooltip.role-counts{text-align:right;font-variant-numeric:tabular-nums}
 .model-tooltip.tip-text{white-space:normal;line-height:1.45}
 :is([data-model-sessions],[data-role-counts],[data-tip]):focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
 /* A tooltip word or icon is smaller than a cell, so its ring sits outside it. */
@@ -2726,8 +2761,10 @@ QUOTA_PANEL = ('<div class="quota-panel" id="quota-panel" role="dialog" aria-lab
                + '<strong id="quota-title"></strong><p data-quota-description></p>'
                + '<button type="button" data-quota-clear>Clear</button></div>')
 
-SCRIPT = page_frame.DETAIL_END_SCRIPT + page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + "(() => {\n" + (
-    f"const contextMin={CONTEXT_MIN}, contextMax={CONTEXT_MAX}, contextStep={CONTEXT_STEP}, contextReserve={CONTEXT_RESERVE};\n"
+SCRIPT = (
+    page_frame.DETAIL_END_SCRIPT + page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT
+    + page_frame.COPY_SCRIPT + "(() => {\n"
+    + f"const contextMin={CONTEXT_MIN}, contextMax={CONTEXT_MAX}, contextStep={CONTEXT_STEP}, contextReserve={CONTEXT_RESERVE};\n"
     + f"const contextDefaultTrigger={CONTEXT_DEFAULT_TRIGGER};\n"
     + f"const contextAuto={json.dumps(autocompact.AUTO)}, contextDefaultTip={json.dumps(CONTEXT_DEFAULT_TIP)};\n"
 ) + r"""
@@ -2815,6 +2852,78 @@ document.addEventListener('click',event=>{
  setContextDraft(editor,value);
 });
 let newestRequest = 0;
+const loginTarget=node=>node instanceof Element
+ ? node.closest('[data-login-trigger],.account-login-tooltip')?.closest('[data-account-name]') : null;
+let loginCell=null, hoveredLoginCell=null;
+function positionLoginTooltip(){
+ if(!loginCell?.isConnected) return;
+ const trigger=loginCell.querySelector('[data-login-trigger]'), tip=loginCell.querySelector('.account-login-tooltip');
+ const box=trigger.getBoundingClientRect(), scroll=loginCell.closest('.scroll').getBoundingClientRect();
+ tip.hidden=box.bottom<=0 || box.top>=innerHeight || box.right<=scroll.left || box.left>=scroll.right;
+ if(tip.hidden) return;
+ const {width,height}=tip.getBoundingClientRect(), gap=10, margin=4;
+ const flip=box.right+gap+width>innerWidth-margin && box.left-gap-width>=margin;
+ const left=flip ? box.left-gap-width : box.right+gap;
+ tip.toggleAttribute('data-left',flip);
+ tip.style.left=Math.max(margin,Math.min(left,innerWidth-width-margin))+'px';
+ tip.style.top=Math.max(height/2+margin,Math.min(box.top+box.height/2,innerHeight-height/2-margin))+'px';
+}
+function showLoginTooltip(cell){
+ if(loginCell!==cell){
+  loginCell?.querySelector('.account-login-tooltip')?.remove();
+  loginCell=cell;
+  const template=cell?.querySelector('template');
+  if(template) template.after(template.content.cloneNode(true));
+ }
+ positionLoginTooltip();
+}
+function updateLoginTooltip(){
+ showLoginTooltip(loginTarget(document.activeElement) ?? hoveredLoginCell);
+}
+document.addEventListener('pointerover',event=>{
+ const cell=loginTarget(event.target);
+ if(cell && cell!==hoveredLoginCell){hoveredLoginCell=cell;updateLoginTooltip();}
+});
+document.addEventListener('pointerout',event=>{
+ const cell=loginTarget(event.target);
+ if(!cell || cell!==hoveredLoginCell || cell===loginTarget(event.relatedTarget)) return;
+ hoveredLoginCell=null;
+ updateLoginTooltip();
+});
+document.addEventListener('focusin',event=>{
+ const cell=loginTarget(event.target);
+ if(cell) showLoginTooltip(cell);
+});
+document.addEventListener('focusout',event=>{
+ const cell=loginTarget(event.target);
+ if(cell && cell!==loginTarget(event.relatedTarget)) queueMicrotask(()=>{
+  if(cell===loginCell && cell!==loginTarget(document.activeElement)) updateLoginTooltip();
+ });
+});
+document.addEventListener('keydown',event=>{
+ if(event.key!=='Escape' || !loginCell) return;
+ if(document.activeElement?.closest('.account-login-tooltip')) loginCell.querySelector('[data-login-trigger]').focus();
+ hoveredLoginCell=null;
+ showLoginTooltip(null);
+});
+addEventListener('scroll',positionLoginTooltip,{capture:true,passive:true});
+addEventListener('resize',positionLoginTooltip);
+function refreshedLoginCell(cell,fresh){
+ if(!cell) return null;
+ const trigger=cell.querySelector('[data-login-trigger]');
+ const received=fresh.querySelector('#'+CSS.escape(trigger.id));
+ if(received?.nextElementSibling?.innerHTML!==trigger.nextElementSibling.innerHTML) return null;
+ return loginTarget(received);
+}
+function keepLoginTooltip(fresh){
+ const nextCell=refreshedLoginCell(loginCell,fresh);
+ hoveredLoginCell=refreshedLoginCell(hoveredLoginCell,fresh);
+ if(!nextCell){showLoginTooltip(null);return;}
+ const tip=loginCell.querySelector('.account-login-tooltip');
+ // Keep the button that receives the pending Copy result.
+ loginCell=nextCell;
+ loginCell.append(tip);
+}
 const modelTooltip=document.querySelector('.model-tooltip');
 const countCell=node=>node instanceof Element ? node.closest('[data-model-sessions],[data-role-counts],[data-tip]') : null;
 // A sentence tooltip wraps at this width; a list tooltip keeps one line per item.
@@ -3050,6 +3159,10 @@ function applySorts(){view.querySelectorAll('[data-sort-table]').forEach(applySo
 function chooseSort(header){
  if(hold()) return;
  const card=header.closest('[data-sort-table]'), name=card.dataset.sortTable;
+ if(name==='accounts'){
+  hoveredLoginCell=null;
+  showLoginTooltip(null);
+ }
  const column=sortKey(header), prior=sortChoices.get(name);
  const chosenSort={column,reverse:prior.column===column ? !prior.reverse : false};
  sortChoices.set(name,chosenSort);
@@ -3217,6 +3330,9 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   const top = scrollY;
   const creditAccount = document.activeElement?.dataset.creditAccount;
   const loginFocused = document.activeElement?.matches('[data-read-logins]');
+  const loginFocus = document.activeElement;
+  const loginTrigger = loginTarget(loginFocus)?.querySelector('[data-login-trigger]').id;
+  const copyFocused = loginFocus?.matches('[data-copy-text]');
   const restoreFocus = countCell(document.activeElement) ? restoreFocusAfterRefresh() : keepStepFocus() || keepMoveFocus();
   keepOpenSteps(fresh);
   renderMoveReceipts(fresh);
@@ -3230,6 +3346,7 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
    }
   }
   const moving = movePeriod();
+  keepLoginTooltip(fresh);
   view.replaceWith(fresh);view = fresh;
   if (movePeriod() !== moving) updates.restart();
   refreshMovesHistory(page);
@@ -3242,6 +3359,15 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   restoreFocus?.();
   if(creditAccount) creditSwitches(creditAccount)[0]?.focus({preventScroll:true});
   if(loginFocused) view.querySelector('[data-read-logins]')?.focus({preventScroll:true});
+  if(loginTrigger){
+   if(copyFocused && loginFocus.isConnected) loginFocus.focus({preventScroll:true});
+   else{
+    const trigger=document.getElementById(loginTrigger);
+    trigger?.focus({preventScroll:true});
+    if(copyFocused) loginTarget(trigger)?.querySelector('[data-copy-text]')?.focus({preventScroll:true});
+   }
+  }
+  positionLoginTooltip();
   showLoginReadError();
   showCountTooltip(countCell(document.activeElement));
   return pageRefreshFacts(page);

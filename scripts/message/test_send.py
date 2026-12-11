@@ -459,6 +459,9 @@ send._bound_relay(message, 2, [], {}, attempt)
 
             pid = os.getpid()
             registered = record(pid)
+            # Use the real socket PID and keep its arguments absent from the Herdr fixture.
+            proc = Path(directory) / "proc"
+            proc.mkdir()
             observation = sessions.RegistryObservation(registered, {})
             stale = sessions.RegistryObservation({**registered, "procStart": "different start"}, {})
             invalid = sessions.RegistryObservation({**registered, "sessionId": "invalid-id"}, {})
@@ -508,6 +511,7 @@ send._bound_relay(message, 2, [], {}, attempt)
                     return [pane]
 
                 with (self.subTest(case=case),
+                      mock.patch.object(herdr, "proc_root", return_value=proc),
                       mock.patch.object(herdr, "live_sessions", return_value=[{"name": place.session}]),
                       mock.patch.object(herdr, "herdr_processes",
                           return_value=[herdr.HerdrProcess(pid, place, {}, "claude", directory)]),

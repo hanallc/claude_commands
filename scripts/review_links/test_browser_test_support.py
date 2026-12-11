@@ -18,6 +18,7 @@ from unittest.mock import Mock, patch
 from scripts.lib.process_group import STOP_WAIT_SECONDS
 from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.socket_test_support import BROWSER_PREFIX, ShortSocketDirectory
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links import browser_test_support
 
@@ -46,6 +47,21 @@ class SharedBrowserEnvironmentTests(unittest.TestCase):
         self.assertNotEqual(process_cache, cache)
         self.assertEqual([(environment.get("XDG_CACHE_HOME"), environment["TEST_BROWSER_VALUE"]) for environment in environments],
                          [(process_cache, "kept")] * 2)
+
+
+class ChromeStartTests(unittest.TestCase):
+    def test_the_first_chrome_command_waits_for_a_cold_start(self) -> None:
+        read_end, write_end = os.pipe()
+        self.addCleanup(os.close, read_end)
+        self.addCleanup(os.close, write_end)
+        process = Mock(stdin=Mock(fileno=Mock(return_value=write_end)))
+        with (tempfile.TemporaryDirectory() as temporary,
+              patch.object(browser_test_support, "start_pipe_chrome", return_value=(process, None)),
+              patch.object(browser_test_support.Chrome, "command", side_effect=StartRefused) as command):
+            with self.assertRaises(StartRefused):
+                _ = browser_test_support.Chrome(Path(temporary))
+        self.assertEqual(command.call_args_list[0].args[0], "Target.createBrowserContext")
+        self.assertEqual(command.call_args_list[0].kwargs.get("timeout"), TEST_HANG_GUARD_SECS)
 
 
 class MarionettePortTests(unittest.TestCase):
