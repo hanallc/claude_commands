@@ -19,7 +19,7 @@ from typing import cast
 import unittest
 from unittest import mock
 
-from scripts.aws_target import cloud_gate, cloud_gate_run
+from scripts.aws_target import cloud_gate_run
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.build_queue import admission_client, admission_wire as wire, execution_identity, first_step, placement, queue_place
 from scripts.build_queue import admission_service as service
@@ -674,7 +674,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 from pathlib import Path
                 from unittest import mock
 
-                from scripts.aws_target import cloud_gate, cloud_gate_run
+                from scripts.aws_target import cloud_gate_run
                 from scripts.build_queue import admission_client, admission_records, admission_wire as wire, first_step, placement
                 from scripts.buildlog import treekey
                 from scripts.production import gate
@@ -718,7 +718,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 from contextlib import nullcontext
                 from unittest import mock
 
-                from scripts.aws_target import cloud_gate, cloud_gate_run
+                from scripts.aws_target import cloud_gate_run
                 from scripts.build_queue import first_step
                 from scripts.production import gate
 
@@ -955,7 +955,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
             cancel.assert_called_once()
 
     def test_named_module_selection_uses_the_exact_tree_and_has_no_pass_certificate(self) -> None:
-        for name, route in (('aws', cloud_gate), ('mac-linux', mac_linux)):
+        for name, route in (('aws', cloud_gate_run), ('mac-linux', mac_linux)):
             assignment = placed(name)
             result = gate.GateRun((gate.GateJobResult('fixture', 'test_ok.py', 0, 1, ''),), 1, 0,
                                   selection_certified=True)

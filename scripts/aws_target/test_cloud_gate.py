@@ -6371,7 +6371,7 @@ class GateDispatchJournalTests(unittest.TestCase):
                 holder = dispatch.holder
                 with (mock.patch.dict(os.environ),
                       mock.patch.object(store, 'host_name', return_value=holder.host),
-                      mock.patch.object(cloud_gate, 'process_start',
+                      mock.patch.object(cloud_gate_run, 'process_start',
                                         return_value=Gone() if owner_ended else Started(holder.start_time)),
                       mock.patch.object(subprocess, 'run', side_effect=systemctl),
                       mock.patch.object(cloud_gate, 'start_reconcile_service') as start,
@@ -8989,8 +8989,8 @@ print('200', end='')
         api = AwsCli('fixture', 'us-east-2', 1, fake)
         service = mock.Mock(side_effect=AssertionError('A disabled cloud gate must not start a service'))
         with (mock.patch.object(cloud_gate, 'AwsCli', return_value=api),
-              mock.patch.object(cloud_gate, 'control_lock') as lock,
-              mock.patch.object(cloud_gate, 'gate_deployment') as deployment):
+              mock.patch.object(cloud_gate_run, 'control_lock') as lock,
+              mock.patch.object(cloud_gate_run, 'gate_deployment') as deployment):
             outcome = cloud_gate_run.run(self.repo, mode=gate.SuiteMode.TARGETED, full=False,
                                      module_time_limit_s=1800, service=service)
         reason = 'cloud gates are off (check the switch and lane in build_targets.conf)'
@@ -9064,7 +9064,7 @@ print('200', end='')
                              ('prepare', cloud_gate_run.GateRequestRefused('selected modules are absent from the tested tree')),
                              ('prepare', OSError('fixture source read error'))):
             with (self.subTest(phase=phase, reason=str(error)),
-                  mock.patch.object(cloud_gate, phase, side_effect=error)):
+                  mock.patch.object(cloud_gate_run, phase, side_effect=error)):
                 before = len(self.fallback_rows())
                 service = mock.Mock(side_effect=AssertionError('No service may start'))
                 outcome = cloud_gate_run.run(self.repo, mode=gate.SuiteMode.TARGETED, full=False,
