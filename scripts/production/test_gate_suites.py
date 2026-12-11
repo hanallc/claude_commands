@@ -232,7 +232,8 @@ class MergeGateSuitesTests(GateSuitesFixture):
         self.assertEqual(len(run.executions), 1)
         self.assertIn("limit 10 s", run.time_limit_report)
         self.assertEqual(run.module_outcomes()["hooks/test_first.py"], "unconfirmed")
-        self.assertEqual(checkpoint_gate.red_names(["gate.py"], output.getvalue()), frozenset())
+        # As on main, a module that exited non-zero is named red, rerun or not.
+        self.assertEqual(checkpoint_gate.red_names(["gate.py"], output.getvalue()), frozenset({"hooks/test_first.py"}))
 
     def test_time_limit_notice_resolves_staff_ids_and_unit_names(self) -> None:
         from scripts.message import roster, send
