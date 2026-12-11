@@ -19,7 +19,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from scripts.accounts import accounts, moves, role_map, session_state
-from scripts.agents import member_launch, remote, restart, shutdown, stop_resume
+from scripts.agents import member_launch, remote, restart, shutdown, shutdown_record, stop_resume
 from scripts.astra import astra_work, design_roles
 from scripts.astra.design_role_test_support import write_empty_binding_record
 from scripts.direct import assign
@@ -58,7 +58,9 @@ class RoleFamilyPilotTests(unittest.TestCase):
         config = self.root / "config"
         config.mkdir()
         _ = (config / "build_folders.conf").write_text(f"roots.build={self.root / 'build'}\n"
-            + f"roots.session={self.root / 'sessions'}\n" + f"roots.system={self.root / 'tmp'}\n", encoding="utf-8")
+            + f"roots.session={self.root / 'sessions'}\n" + f"roots.system={self.root / 'tmp'}\n"
+            + "# range: 0.001..\nlocks.probe_wait_seconds=2\n"
+            + "# range: 0.001..\nlocks.probe_retry_seconds=0.01\n", encoding="utf-8")
         conf_fixture.write_session_retries_fixture(config)
         _ = (config / "catch_up.conf").write_text(
             "".join(f"# whole: 1..\n{key}={value}\n" for key, value in
@@ -68,7 +70,12 @@ class RoleFamilyPilotTests(unittest.TestCase):
             "# range: 0..1\nworker_split_ratio=0.5\n# range: 1..60\npane_agent_start_seconds=1\n", encoding="utf-8")
         self.staff_file = self.root / "staff.json"
         self.registry = config / "models.conf"
-        routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1", showrunners="claude1"), "codex2")
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1", showrunners="claude1", producers="claude1"),
+                                  "codex2")
+        account_state = self.root / ".local/state/accounts"
+        account_state.mkdir(parents=True)
+        _ = (account_state / "groups.json").write_text(json.dumps(routes.groups), encoding="utf-8")
+        _ = (account_state / "accounts.json").write_text(json.dumps({"workers": routes.workers}), encoding="utf-8")
         _ = write_registry(self.registry, {"roles": {
             "design_reviewer": "claude:sonnet:medium", "worker.review": "codex:sol:high",
         }}, base_text=MODEL_CONFIG_FIXTURE)
@@ -117,10 +124,13 @@ status.accounts.age_limit_seconds=45
 """, encoding="utf-8")
         _ = (config / "user_zone.conf").write_text("zone=UTC\n", encoding="utf-8")
         _ = (config / "machines.conf").write_text("aliases=natedev mac\n", encoding="utf-8")
-        _ = (config / "staff.conf").write_text("producer_workspace=pilot-producers\n", encoding="utf-8")
+        _ = (config / "staff.conf").write_text(
+            "producer_workspace=pilot-producers\n" + "# range: 1..\ndelivery_receipt_days=1\n", encoding="utf-8")
         _ = (config / "statusline.conf").write_text("", encoding="utf-8")
-        for folder in (".claude", ".claude1", ".codex", ".codex2", "unit", "run", "bin", "tmp"):
+        for folder in (".claude", ".claude1", ".codex", ".codex2", "unit", "run", "bin", "tmp", "sessions", "proc"):
             (self.root / folder).mkdir()
+        (self.root / "repository/config").mkdir(parents=True)
+        (self.root / ".claude/scripts").symlink_to(SCRIPTS, target_is_directory=True)
         _ = (self.root / ".codex/models_cache.json").write_text(json.dumps({"models": [
             {"slug": "gpt-6.2-astra", "visibility": "list", "supported_reasoning_levels": [{"effort": "xhigh"}]},
             {"slug": "gpt-6.2-sol", "visibility": "list", "supported_reasoning_levels": [{"effort": "high"}]},
@@ -135,6 +145,9 @@ status.accounts.age_limit_seconds=45
             "CODEX_HOME": str(self.root / ".codex2"), "CLAUDE_CONFIG_DIR": str(self.root / ".claude1"),
             "CLAUDE_PYTHON": sys.executable, "TMPDIR": str(self.root / "tmp"), "GIT_CONFIG_NOSYSTEM": "1",
             "PYTHONDONTWRITEBYTECODE": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+            "VERIFY_SCRIPT_PIN": str(SCRIPTS.parent), "VERIFY_SCRIPT_REPO": str(self.root / "repository"),
+            "VERIFY_PROC_ROOT": str(self.root / "proc"), "DEVTOOLS_TEST_LIVE_BUILD_ROOT": str(self.root / "host-build"),
+            "SESSION_FORMER_ROOT": str(self.root / "former-sessions"),
         }, clear=True)))
         _ = self.enterContext(patch.object(tempfile, "tempdir", str(self.root / "tmp")))
         _ = self.enterContext(patch.object(design_roles, "designer_instructions", return_value="Read the pilot brief."))
@@ -213,8 +226,8 @@ status.accounts.age_limit_seconds=45
         self.assertEqual((review.settings.kind, review.settings.model, review.settings.effort),
                          ("claude", "sonnet", "medium"))
         self.assertEqual(design_arguments[design_arguments.index("-C") + 1], str(design_dir))
-        self.assertNotIn("resume", design_arguments)
-        self.assertNotIn("--resume", review_arguments)
+        self.assert_fresh_launch("codex", design_arguments)
+        self.assert_fresh_launch("claude", review_arguments)
         self.assertEqual(review_arguments[review_arguments.index("--permission-mode") + 1], "plan")
         self.assertNotEqual(designer.current_session, reviewer.current_session)
         page = self.accounts_page(
@@ -274,16 +287,17 @@ status.accounts.age_limit_seconds=45
         self.assertEqual(binding.read_bytes(), original_binding)
 
     def install_document_hooks(self) -> None:
-        (self.root / ".claude/scripts").symlink_to(SCRIPTS, target_is_directory=True)
         binary = self.root / "bin/codex"
         _ = binary.write_text(STUB.replace("__PYTHON__", sys.executable), encoding="utf-8")
         binary.chmod(0o700)
         herdr_fixture = self.root / "bin/herdr"
         pane = dict(pane_id="w1:p1", terminal_id="fixture-terminal", workspace_id="w1")
         panes = json.dumps({"result": {"panes": [pane]}})
+        closed = shlex.quote(str(self.root / "document-pane-closed"))
         _ = herdr_fixture.write_text("#!/bin/sh\n" + 'case "$*" in\n'
-            + f"  '--session pilot pane list') printf '%s\\n' {shlex.quote(panes)} ;;\n"
-            + "  '--session pilot pane close w1:p1') exit 0 ;;\n"
+            + f"  '--session pilot pane list') if test -f {closed}; then printf '%s\\n' '{{\"result\":{{\"panes\":[]}}}}'; "
+            + f"else printf '%s\\n' {shlex.quote(panes)}; fi ;;\n"
+            + f"  '--session pilot pane close w1:p1') : > {closed} ;;\n"
             + "  *) exit 1 ;;\nesac\n", encoding="utf-8")
         herdr_fixture.chmod(0o700)
         managed = self.root / "config/managed-settings.json"
@@ -343,8 +357,11 @@ status.accounts.age_limit_seconds=45
         plan = checkout / f"{request}-plan.md"
         paths = checkout / f"{request}-paths"
         brief_text = f"Private brief for {request}."
+        long_brief = role == "reviewer"
+        brief_body = brief_text + ("\nRead this private fixture.\n" * 1300 if long_brief else "")
+        full_brief = folder / "full-brief.md"
         document_text = f"Private document for {request}."
-        _ = brief.write_text(brief_text, encoding="utf-8")
+        _ = brief.write_text(brief_body, encoding="utf-8")
         _ = document.write_text(document_text, encoding="utf-8")
         _ = paths.write_text(plan.name + "\n", encoding="utf-8")
         expected_input = astra_work.job_revision(checkout, document.name)
@@ -355,6 +372,9 @@ status.accounts.age_limit_seconds=45
         prompts: list[str] = []
         pane: herdr.PaneIdentity = {"pane_id": "w1:p1", "workspace_id": "w1", "terminal_id": "fixture-terminal",
                                     "session_id": native}
+        closed = self.root / "document-pane-closed"
+        closed.unlink(missing_ok=True)
+        pending = astra_work.document_jobs_root() / "pending" / job_id
 
         def account_for_job(settings: models_registry.LaunchSettings) -> member_launch.ConfiguredLaunch:
             self.assertEqual(settings.kind, family)
@@ -365,8 +385,7 @@ status.accounts.age_limit_seconds=45
         def start(_session: str, _pane: herdr.SplitPane, prepared: herdr.PreparedAgentEnvironment,
                   kind: staff.NativeFamily, options: list[str], *_args: object, **_kwargs: object) -> herdr.AgentLaunched:
             self.assertEqual(kind, family)
-            self.assertNotIn("--resume", options)
-            self.assertNotIn("resume", options)
+            self.assert_fresh_launch(kind, options)
             self.assertFalse(transcript.exists())
             process = herdr.NativeAgentProcess(herdr.PaneSessionReport(native), "fixture-start", prepared.env)
             foreground.append(herdr.ForegroundLaunch(process, 123, str(prepared.directory), options))
@@ -377,7 +396,14 @@ status.accounts.age_limit_seconds=45
             on_submission()
             launch = foreground[-1]
             inputs = [text, document.read_text(encoding="utf-8")]
-            self.assertIn(brief_text, text)
+            self.assertEqual(full_brief.is_file(), long_brief)
+            if long_brief:
+                inputs.append(full_brief.read_text(encoding="utf-8"))
+                self.assertIn(brief_body, inputs[-1])
+                if family == "claude":
+                    self.assertIn(f"Read the full job brief in {full_brief}.", text)
+            else:
+                self.assertIn(brief_body, text)
             if family == "codex":
                 prefix = "model_instructions_file="
                 (value,) = (value.removeprefix(prefix) for flag, value in zip(launch.arguments, launch.arguments[1:])
@@ -386,6 +412,8 @@ status.accounts.age_limit_seconds=45
                 self.assertEqual(context, folder / "context.md")
                 inputs.append(context.read_text(encoding="utf-8"))
                 self.assertIn(document_text, inputs[-1])
+                if long_brief:
+                    self.assertIn(brief_body, inputs[-1])
             for other in previous:
                 for content in inputs:
                     self.assertNotIn(other, content)
@@ -446,6 +474,9 @@ status.accounts.age_limit_seconds=45
         def observe(_pane: str, _family: staff.NativeFamily) -> herdr.ForegroundLaunch:
             return foreground[-1]
 
+        def pane_row(selected: str) -> herdr.PaneIdentity | herdr.NoPane:
+            return herdr.NoPane(selected) if closed.exists() else pane
+
         args = ["--role", role, "--request-id", request, "--profile-name", profile,
                 "--prompt", str(brief), "--cwd", str(checkout), "--document", document.name]
         if role == "designer":
@@ -460,7 +491,7 @@ status.accounts.age_limit_seconds=45
               patch.object(herdr, "shared_session", return_value="pilot"),
               patch.object(herdr, "herdr_binary", return_value="fixture-herdr"),
               patch.object(herdr, "launch_prepared_agent", side_effect=start),
-              patch.object(herdr.Herdr, "pane_row", return_value=pane),
+              patch.object(herdr.Herdr, "pane_row", side_effect=pane_row),
               patch.object(herdr.Herdr, "foreground_launch", side_effect=observe),
               patch.object(herdr.Herdr, "prompt", side_effect=submit)):
             result = invoke_cli(assign, assign.main, args, env, checkout)
@@ -474,6 +505,10 @@ status.accounts.age_limit_seconds=45
             self.assertNotIn(native, sessions)
             sessions.add(native)
             self.assertIsInstance(job.outcome, astra_work.JobStillRunning)
+            self.assertIsNotNone(staff.local_snapshot().by_id(native))
+            self.assertTrue(pending.is_file())
+            _ = staff.import_assignment_delivery(self.unit.id, f"document-job:{job_id}",
+                                                staff.DeliveryReceiptEvidence(datetime.now(timezone.utc)))
             launch = foreground[-1]
             (stop_command,) = self.job_hooks(hook_settings(launch), "Stop")
             _ = self.run_job_hook(stop_command, {
@@ -485,6 +520,9 @@ status.accounts.age_limit_seconds=45
             self.assertEqual((outcome.status, outcome.reply.strip()), ("completed", reply))
             final = invoke_cli(assign, assign.main, args, env, checkout)
             self.assertEqual((final.returncode, final.stdout.strip()), (0, reply), final.stderr)
+            self.assertTrue(closed.is_file())
+            self.assertIsNone(staff.local_snapshot().by_id(native))
+            self.assertFalse(pending.exists())
         self.assertEqual(len(foreground), 1)
         self.assertEqual(len(prompts), 1)
         self.assertEqual(plan.is_file(), role == "designer")
@@ -492,11 +530,16 @@ status.accounts.age_limit_seconds=45
         previous.extend((brief_text, document_text, reply_text))
 
     def test_continuing_roles_switch_both_ways_with_one_receipt_per_request(self) -> None:
+        claude_binary = self.root / "bin/claude"
+        _ = claude_binary.write_text(f"#!{sys.executable}\n"
+            + "import json, os, sys\nprint(json.dumps([sys.argv[1:], dict(os.environ)]))\n", encoding="utf-8")
+        claude_binary.chmod(0o700)
+        os.environ["CLAUDE_BIN"] = str(claude_binary)
         producer = replace(self.parent, id=staff.StaffId(str(uuid4())), kind="producer",
                            name="i1716-pilot-producer", current_session=staff.StaffId(str(uuid4())))
         showrunner = replace(self.parent, doc=staff.LiveDoc("natedev", self.root / "production.md"))
         worker = self.document_worker("worker", "review", "claude", self.root / ".claude1")
-        _ = write_registry(self.registry, {"roles": {"worker.review": "claude:opus:high"}}, update=True)
+        _ = write_registry(self.registry, {"roles": {"worker.review": "claude:opus:high, codex:sol:high"}}, update=True)
         entries = (("producers", producer), ("showrunners", showrunner), ("units", self.unit), ("workers", worker))
         rows = [replace(row, home=staff.SessionHome(self.root / ".claude1"),
                         run=self.unit.run, ownership=staff.RecordedOwnership(1, "claude", "natedev"),
@@ -537,6 +580,19 @@ status.accounts.age_limit_seconds=45
         prompts: list[str] = []
         foreground: list[herdr.ForegroundLaunch] = []
         shell_environment: dict[str, str] = {}
+        _, directory = shutdown_record.launch_folder(source, staff.local_snapshot())
+        configuration = models_registry.current_launch_snapshot()
+        settings = (models_registry.LaunchSettings("codex", "gpt-6.2-astra", "xhigh", "") if family == "codex"
+                    else models_registry.LaunchSettings("claude", "opus", "high", ""))
+        if source.kind == "worker":
+            policy = worker_panes.launch_policy("review", family, configuration=configuration, member=source)
+            normal = worker_panes.launch_arguments(replace(policy, settings=settings), "", directory)
+        elif family == "codex":
+            normal = member_launch.codex_command(settings=settings, trust_folder=directory).arguments
+        elif source.kind == "producer":
+            normal = restart.producer_arguments(source.name, settings, configuration, mode=source.code_mode)
+        else:
+            normal = ["--settings", '{"disableAgentView": true}']
 
         def receive(text: str) -> None:
             if source.kind != "worker":
@@ -547,9 +603,14 @@ status.accounts.age_limit_seconds=45
             prefix = "session" if source_family == "claude" else "codex"
             self.assertEqual(args[2:], [f"{prefix}:{source.current_session}", "--since-compaction"])
             output = Path(command[2].removesuffix("."))
-            self.assertEqual(output.parent, self.root / "sessions")
+            self.assertTrue(output.parent.is_dir(), output)
+            self.assertEqual(output.parent.parent, self.root / "sessions")
+            self.assertEqual(session_folder.folder_for(self.root / "sessions", destination), output.parent)
+            record = session_folder.read_record(output.parent)
+            assert record is not None
+            self.assertEqual(record["session_id"], destination)
             with output.open("w", encoding="utf-8") as history:
-                command_result = subprocess.run(args, cwd=self.root / "unit", env=shell_environment,
+                command_result = subprocess.run(args, cwd=directory, env=shell_environment,
                     stdout=history, stderr=subprocess.PIPE, text=True, timeout=15, check=False)
             self.assertEqual(command_result.returncode, 0, command_result.stderr)
             received = output.read_text(encoding="utf-8")
@@ -572,22 +633,22 @@ status.accounts.age_limit_seconds=45
             receive(opening.text)
             return herdr.PromptSubmitted(since)
 
-        def observe_command(kind: str, options: list[str]) -> None:
+        def observe_command(kind: staff.NativeFamily, options: list[str], environment: dict[str, str]) -> None:
             nonlocal destination
             self.assertEqual(kind, family)
-            self.assertNotIn("--resume", options)
-            self.assertNotIn("resume", options)
+            self.assert_fresh_launch(kind, options)
             if kind == "claude":
                 destination = staff.native_id(options[options.index("--session-id") + 1])
-            self.assert_switch_permissions(source.kind, family, options)
-            native = herdr.NativeAgentProcess(herdr.PaneSessionReport(destination), "fixture-start", shell_environment.copy())
-            foreground.append(herdr.ForegroundLaunch(native, 123, shell_environment["PWD"], [kind, *options]))
+                self.assertEqual(Path(environment["TMPDIR"]), session_folder.folder_for(self.root / "sessions", destination))
+            self.assertEqual(permission_arguments(options), permission_arguments(normal))
+            native = herdr.NativeAgentProcess(herdr.PaneSessionReport(destination), "fixture-start", environment.copy())
+            foreground.append(herdr.ForegroundLaunch(native, 123, str(directory), [kind, *options]))
 
         def run_in_pane(pane: str, command: list[str], *, terminal: str = "", exit_marker: str = "") -> None:
             self.assertEqual((pane, terminal), ("pilot-pane", "pilot-terminal"))
             if command[0] == ".":
                 result = subprocess.run(["bash", "--noprofile", "--norc", "-c", '. "$1"; env -0', "pilot", command[1]],
-                    cwd=self.root / "unit", env=dict(os.environ), capture_output=True, text=True, timeout=15, check=False)
+                    cwd=directory, env=dict(os.environ), capture_output=True, text=True, timeout=15, check=False)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 for item in result.stdout.split("\0"):
                     key, separator, value = item.partition("=")
@@ -595,13 +656,18 @@ status.accounts.age_limit_seconds=45
                         shell_environment[key] = value
             else:
                 self.assertTrue(exit_marker)
-                separator = command.index("--")
-                self.assertEqual(command[separator + 1], "claude")
-                observe_command("claude", command[separator + 2:])
+                self.assertEqual(command[:3], [str(SCRIPTS / "lib/nix_env.py"), "exec-claude", "--prepared"])
+                self.assertIn(command[command.index("--") + 1], ("claude", str(self.root / "bin/claude")))
+                result = subprocess.run(command, cwd=directory, env=shell_environment,
+                    capture_output=True, text=True, timeout=15, check=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                options, environment = cast(tuple[list[str], dict[str, str]], json.loads(result.stdout))
+                observe_command("claude", options, environment)
 
         def start_command(argv: list[str], _kind: str, pane: str, _timeout: float) -> subprocess.CompletedProcess[str]:
             self.assertEqual(pane, "pilot-pane")
-            observe_command(argv[argv.index("--kind") + 1], argv[argv.index("--") + 1:])
+            self.assertEqual(argv[argv.index("--kind") + 1], "codex")
+            observe_command("codex", argv[argv.index("--") + 1:], shell_environment)
             return subprocess.CompletedProcess(argv, 0, "", "")
 
         def prepare(_name: str, directory: str, env: dict[str, str], _removed: frozenset[str]
@@ -615,7 +681,6 @@ status.accounts.age_limit_seconds=45
             client = herdr.Herdr("pilot")
         pane_row: herdr.PaneIdentity = {"pane_id": "pilot-pane", "terminal_id": "pilot-terminal", "workspace_id": "w1",
                                        "session_id": None}
-        (self.root / "sessions").mkdir(exist_ok=True)
         with ExitStack() as patches:
             _ = patches.enter_context(patch.object(accounts, "check_profile_switch_account", return_value=account))
             _ = patches.enter_context(patch.object(stop_resume, "preflight_profile_switch"))
@@ -643,7 +708,6 @@ status.accounts.age_limit_seconds=45
             verify_screen = patches.enter_context(patch.object(restart, "verify_live_pane_profile"))
             _ = patches.enter_context(patch.object(herdr, "prepare_session_environment", side_effect=prepare))
             _ = patches.enter_context(patch.object(worker_panes, "worker_run", return_value=self.root / "run"))
-            _ = patches.enter_context(patch.object(session_folder, "launch_folder", return_value=self.root / "sessions"))
             preview = accounts.preview_move(scope, target, request)
             self.assertEqual((preview["eligible"], preview["account"]), (True, account.label), preview)
             result = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
@@ -666,33 +730,35 @@ status.accounts.age_limit_seconds=45
         self.assertTrue(saved.result)
         return owner.row
 
-    def assert_switch_permissions(self, kind: str, family: staff.NativeFamily, options: list[str]) -> None:
-        switches = {
-            "--permission-mode": including_values(options, "--permission-mode"),
-            "--sandbox": including_values(options, "--sandbox", "-s"),
-            "--ask-for-approval": including_values(options, "--ask-for-approval", "-a"),
-        }
-        expected: dict[str, list[str]] = dict.fromkeys(switches, [])
-        if kind == "worker":
-            if family == "claude":
-                expected["--permission-mode"] = ["plan"]
-            else:
-                expected.update({"--sandbox": ["read-only"], "--ask-for-approval": ["never"]})
-        self.assertEqual(switches, expected)
-        self.assertFalse({value.partition("=")[0].strip() for value in including_values(options, "-c", "--config")}
-                         & {"sandbox_mode", "approval_policy", "sandbox_workspace_write"})
-        for option in options:
-            self.assertNotIn(option.partition("=")[0], {"--dangerously-skip-permissions",
-                "--allow-dangerously-skip-permissions", "--dangerously-bypass-approvals-and-sandbox", "--full-auto", "--yolo"})
+    def assert_fresh_launch(self, family: staff.NativeFamily, options: list[str]) -> None:
+        for index, option in enumerate(options):
+            flag = option.partition("=")[0]
+            self.assertNotIn(flag, {"resume", "--resume", "-r", "--continue", "--fork-session", "fork"})
+            if flag == "-c":
+                self.assertEqual(family, "codex", options)
+                value = option[3:] if option.startswith("-c=") else options[index + 1]
+                self.assertRegex(value, r"^[\w.]+(?:\.\"[^\"]+\")?[^=]*=")
 
 
-def including_values(options: list[str], *flags: str) -> list[str]:
-    values: list[str] = []
-    for index, option in enumerate(options):
-        flag, equals, value = option.partition("=")
-        if flag in flags:
-            values.append(value if equals else options[index + 1])
-    return values
+def permission_arguments(options: list[str]) -> list[str]:
+    """Keep every option except the model, conversation ID and display name."""
+    comparable: list[str] = []
+    remaining = iter(options)
+    presentation = {"--model", "-m", "--effort", "--autocompact", "--session-id", "--remote-control", "--name", "-n"}
+    for argument in remaining:
+        flag, equals, value = argument.partition("=")
+        if flag in presentation:
+            if not equals:
+                _ = next(remaining)
+        elif flag in ("-c", "--config"):
+            value = value if equals else next(remaining)
+            key = value.partition("=")[0].strip()
+            if key not in {"model_reasoning_effort", "service_tier"} and not re.fullmatch(
+                    r"profiles\.profile_switch_[\da-f-]+\.model", key):
+                comparable.extend((flag, value))
+        else:
+            comparable.append(argument)
+    return comparable
 
 
 def accounts_row(label: str, folder: Path) -> accounts.StatusRow:
