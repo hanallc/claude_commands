@@ -849,6 +849,21 @@ class LaunchSettingsTests(unittest.TestCase):
                     with self.assertRaisesRegex(registry_rows.ObsoleteRoleSection, message):
                         _ = models_registry.preview_snapshot()
 
+    def test_model_row_refusal_preserves_approved_named_profiles(self) -> None:
+        profile = "[roles]\ndesigner.model=claude:opus:high\n"
+        message = re.escape("models.conf: obsolete section [roles]. Use [roles]")
+        for obsolete in (profile, "[roles]\ndesigner.model.model=claude:opus:high\n",
+                         "[roles]\ndesigner=claude:opus:medium\nproducer.model=claude:opus:high\n"):
+            with self.subTest(obsolete=obsolete), self.assertRaisesRegex(registry_rows.ObsoleteRoleSection, message):
+                _ = self.path.write_text(obsolete)
+                _ = models_registry.preview_snapshot()
+        for approved in ("designer=claude:opus:medium\n", "[service_tiers]\n"):
+            with self.subTest(approved=approved):
+                _ = self.path.write_text(profile + approved + "[claude.agents]\nopus=high\n")
+                selected = models_registry.resolve_profile("designer", "model", "", "", "", models_registry.preview_snapshot())
+                self.assertEqual(selected.key, "designer.model.model")
+                self.assertEqual(selected.settings, models_registry.LaunchSettings("claude", "opus", "high", ""))
+
     def test_obsolete_registry_refuses_before_catalog_sync_creates_state(self) -> None:
         _ = self.path.write_text("[assignments]\ndirect=codex\n")
         before = self.path.read_bytes()

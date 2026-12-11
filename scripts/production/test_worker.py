@@ -9448,6 +9448,39 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertIn('model_reasoning_effort="medium"', arguments)
         self.assertNotIn("Use /set_model", errors)
 
+    def test_assign_restarts_an_inheriting_worker_after_a_canceled_or_interrupted_pass(self) -> None:
+        _ = write_registry(self.fixture.root / "conf/models.conf", {
+            "roles": {"worker.implement": "codex:gpt-fixture:high"},
+            "codex.agents": {"gpt-fixture": "high", "gpt-override": "medium"},
+        }, update=True)
+        state = self.run_dir / unit_runs.STATE_FILE
+        for status in ("canceled", "interrupted"):
+            with self.subTest(status=status):
+                name = f"i1716-fixture-{status}-inherited"
+                arguments = ("--session-dir", str(self.run_dir), "--slot", name, "--phase", "8", "--kind", "impl",
+                             "--launcher-command", '["assign.sh"]', "--name", name)
+                code, _, errors = self.command("assign", "impl", str(self.prompt), *arguments)
+                self.assertEqual(code, worker.ExitCode.OK, errors)
+                pane, _ = self.agent.submitted[-1]
+                row = self.agent.row(pane)
+                fields = cast(dict[str, object], json.loads(state.read_text()))
+                pass_recorder.pass_slots(fields)[name]["status"] = status
+                atomic_file.write_text_atomic(state, json.dumps(fields))
+                self.assertEqual(worker_panes.worker_pass(row, self.run_dir)["status"], status)
+                self.assertIn(pane, self.fixture.world.locations)
+                launches = len(self.fixture.world.requests)
+                following = self.run_dir / f"{status}-next.md"
+                atomic_file.write_text_atomic(following, "Start the next fixture pass.\n")
+                code, _, errors = self.command("assign", "impl", str(following), *arguments,
+                                               "--model", "gpt-override", "--effort", "medium")
+                self.assertEqual(code, worker.ExitCode.OK, errors)
+                self.assertEqual(len(self.fixture.world.requests), launches + 1)
+                _, native, _ = self.fixture.world.requests[-1]
+                self.assertEqual(native[:2], ["resume", str(row.current_session)])
+                self.assertEqual(native[native.index("--model") + 1], "gpt-override")
+                self.assertIn('model_reasoning_effort="medium"', native)
+                self.assertNotIn("Use /set_model", errors)
+
     def test_assign_binds_and_records_explicit_worker_model_and_effort(self) -> None:
         name = "i1716-00e4a339-6-explicit-model"
         row = self.fixture.worker(name, family="codex")

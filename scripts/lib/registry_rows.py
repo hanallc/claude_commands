@@ -125,11 +125,24 @@ class ObsoleteRoleSection(ValueError):
         super().__init__(f"models.conf: obsolete section [{section}]. Use [roles]")
 
 
+def _has_approved_role_addresses(parsed: list[RegistryRow]) -> bool:
+    """Check the format markers that distinguish named profiles from Dec 8 keys."""
+    if any(row.section == "service_tiers" for row in parsed):
+        return True
+    roles = {row.key: row.value for row in parsed if row.section == "roles" and row.key}
+    for key, value in roles.items():
+        suffix = key.split(".")[-1]
+        if suffix not in (*ROLE_SETTINGS, "code_mode") or (suffix != "model" and value.startswith(("claude:", "codex:"))):
+            return True
+    return False
+
+
 def configuration_rows(text: str) -> tuple[RegistryRow, ...]:
     """Index each setting by its role and setting name."""
     other: list[RegistryRow] = []
     role_rows: dict[str, RegistryRow] = {}
-    for row in records(text):
+    parsed = records(text)
+    for row in parsed:
         if not row.key:
             if (row.section.partition(".")[0] in ("production", "direct", "director", "design_roles", "producer_defaults")
                     or row.section in ("assignments", "role_service_tiers")):
@@ -137,9 +150,14 @@ def configuration_rows(text: str) -> tuple[RegistryRow, ...]:
             other.append(row)
             continue
         address, dot, suffix = row.key.rpartition(".")
-        if (row.section == "roles" and dot and suffix in ROLE_SETTINGS
-                and (suffix == "model" or "." in address or not row.value.startswith(("claude:", "codex:")))):
-            raise ObsoleteRoleSection(row.section)
+        if row.section == "roles" and dot and suffix in ROLE_SETTINGS:
+            if "." in address or row.key == "producer.model":
+                raise ObsoleteRoleSection(row.section)
+            if suffix == "model":
+                if not _has_approved_role_addresses(parsed):
+                    raise ObsoleteRoleSection(row.section)
+            elif not row.value.startswith(("claude:", "codex:")):
+                raise ObsoleteRoleSection(row.section)
         if row.section == "compact_windows":
             try:
                 key = role_row_key(row)

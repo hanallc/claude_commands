@@ -2608,9 +2608,9 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
                          else models_registry.FRESH_LAUNCH_CONFIGURATION)
         if isinstance(binding, WorkerLaunchBinding):
             configured = binding.configured
-            override_completed = not keep_model and passed.get("status") == "completed"
+            override_after_pass = not keep_model and passed.get("status") in ("completed", "canceled", "interrupted")
             if (row is None or switching or isinstance(current, StoppedWorker)
-                    or (isinstance(current, OpenWorker) and (not passed or override_completed))):
+                    or (isinstance(current, OpenWorker) and (not passed or override_after_pass))):
                 configured = replace(configured, model=member_launch.ModelId(policy.settings.model),
                                      effort=member_launch.Effort(policy.settings.effort))
         elif row is not None and row.role == staff.KnownWorkerRole(role):
