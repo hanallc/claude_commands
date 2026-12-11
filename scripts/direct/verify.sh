@@ -4212,6 +4212,7 @@ placement_once() {
     PLACEMENT_CALL_NUMBER=$((${PLACEMENT_CALL_NUMBER:-0} + 1))
     local pending_wait="${VERIFY_WAIT_DIR:-$HOLD_WAIT_DIR}/placement-call-${BASHPID:-$$}.pending"
     local wait_result="$pending_wait/sample-$PLACEMENT_CALL_NUMBER"
+    local reply_status_file="$pending_wait/status-$PLACEMENT_CALL_NUMBER" reply_status
     [[ -d "$pending_wait" ]] || mkdir -- "$pending_wait" || return $?
     # An empty file means the client did not return a measurement.
     : > "$wait_result" || return $?
@@ -4221,9 +4222,17 @@ placement_once() {
     PLACEMENT_CLIENT_ACTIVE=1
     [[ $- != *m* ]] || monitor=1
     set -m
-    BUILDLOG_PLACEMENT_WAIT_RESULT="$wait_result" \
-        verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" "${placement_args[@]}" -- "${PLACEMENT_COMMAND[@]}" \
-        > "$HOLD_WAIT_DIR/placement-reply" &
+    (
+        [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
+        reply_status=0
+        BUILDLOG_PLACEMENT_WAIT_RESULT="$wait_result" \
+            verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" "${placement_args[@]}" -- "${PLACEMENT_COMMAND[@]}" || reply_status=$?
+        # Publish the status after the helper writes the reply.
+        if printf '%d\n' "$reply_status" > "$reply_status_file.new"; then
+            mv -f -- "$reply_status_file.new" "$reply_status_file" || true
+        fi
+        exit "$reply_status"
+    ) > "$HOLD_WAIT_DIR/placement-reply" &
     HOLD_WAITER_PID=$!
     if [[ "$monitor" == 0 ]]; then set +m; fi
     if [[ -n "${TREE_WATCH_DIR:-}" ]]; then
@@ -4231,6 +4240,10 @@ placement_once() {
         cancel_tree_run
     fi
     wait "$HOLD_WAITER_PID" || status=$?
+    if [[ -r "$reply_status_file" ]] && read -r reply_status < "$reply_status_file" && [[ "$reply_status" =~ ^[0-9]+$ ]]; then
+        status=$reply_status
+        rm -f -- "$reply_status_file" || true
+    fi
     finish_placement_request "$status" "$wait_result" "$pending_wait" "$wait_folder_output"
 }
 
