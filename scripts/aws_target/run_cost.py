@@ -259,7 +259,7 @@ def box_hours(book: ledger.CostLedger, start: datetime, end: datetime, home: str
 
 
 def counted_gate_running_interval(reservation: ledger.GateReservation) -> tuple[int, int] | None:
-    """Select the interval to compare with the settled bill."""
+    """Select the billable running interval to compare with the settled bill."""
     if not isinstance(reservation.state, ledger.GateTerminated):
         return None
     end = reservation.termination_observed_at
@@ -269,14 +269,22 @@ def counted_gate_running_interval(reservation: ledger.GateReservation) -> tuple[
     start = reservation.running_started_at
     if start is None:
         start = reservation.guest_boot_at
-    return (start, end) if start is not None else None
+    if start is None:
+        return None
+    if reservation.termination_reason_code in ledger.SPOT_INTERRUPTION_CODES:
+        interrupted = reservation.spot_interruption_observed_at
+        if interrupted is None:
+            interrupted = end
+        if start <= interrupted < start + 3600:
+            return None
+    return start, end
 
 
 def _box_hours(snapshot: ledger.LedgerEvidence, start: datetime, end: datetime, home: str,
                builder: str) -> dict[DayKey, Decimal]:
-    """The recorded box hours of each type, region and UTC day in [start, end).
+    """The expected billable hours of each type, region and UTC day in [start, end).
 
-    Count each closed gate's running interval.
+    Count each closed gate's billable running interval.
     Count the builder from each running observation to the next other state."""
     hours: dict[DayKey, Decimal] = defaultdict(Decimal)
     def add(size: str, region: str, left: int, right: int) -> None:
