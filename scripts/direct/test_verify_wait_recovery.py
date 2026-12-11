@@ -15,6 +15,7 @@ from scripts.direct.recorder_fixture import invoke_recorder
 from scripts.direct.verify_mac_offload_test_support import RUNNER_STUB
 from scripts.direct.verify_step_routes_test_support import VerifyStepRoutesFixture
 from scripts.lib import build_folders
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
 STOP_AT_HANDOFF = r'''
@@ -26,7 +27,6 @@ stop_at_handoff() {
     fi
     [[ "${VERIFY_WAIT_KIND:-}" == "$TEST_GAP_KIND" ]] || return 0
     case "$BASH_COMMAND" in
-        'if ! VERIFY_WAIT_RECOVERY_FILE='*) ;;
         'VERIFY_WAIT_RECOVERY_FILE='*)
             if [[ "$TEST_GAP_PHASE" == 1 ]]; then phase_wait_start memory "memory admission"; fi
             ;;
@@ -66,11 +66,17 @@ class VerifyWaitRecoveryTests(VerifyStepRoutesFixture):
         hook = root / "stop-at-handoff.sh"
         _ = hook.write_text(STOP_AT_HANDOFF)
         observed = root / "stopped-wait"
-        result = self.fixture.verify(*arguments, extra={
+        process = self.fixture.start_verify(*arguments, extra={
             "BASH_ENV": str(hook), "TEST_GAP_KIND": kind, "TEST_GAP_SIDE": side,
             "TEST_GAP_RECORD": str(observed), "TEST_GAP_PHASE": str(int(phase)), **(extra or {}),
         })
-        self.assertEqual(result.returncode, -signal.SIGKILL, result.stdout + result.stderr)
+        try:
+            status = process.wait(timeout=TEST_HANG_GUARD_SECS)
+            if status != -signal.SIGKILL:
+                result = self.fixture.finish_verify(process)
+                self.fail(f"Verify exited {status}: {result.stdout}{result.stderr}")
+        finally:
+            self.fixture.stop_verify(process)
         record = Path(observed.read_text().strip())
         wait = cast(dict[str, str], json.loads(record.read_text()))
         self.assertEqual(wait["kind"], kind)

@@ -1894,8 +1894,7 @@ run_step() {
         VERIFY_WAIT_STEP=$(declare -p command cargo_index BUILDLOG_VERIFY_POSITION linux_coverage coverage_candidate \
             VERIFY_WAIT_DIR PINNED_TARGET HANA_GPU_COST_ACTIVE HANA_GPU_LOCAL_LINT HANA_GPU_COST_ARGS \
             BUILDLOG_VERIFY_VERB BUILDLOG_VERIFY_CALL BUILDLOG_VERIFY_TOTAL BUILDLOG_STEP_PLAN verify_step_numbered \
-            attempt started step_log monitor LINT_REPAIR_REUSED_GRANT RUN_MEMORY_KILL_RETRY STEP_WRITES_TREE \
-            VERIFY_COPY_SOURCE VERIFY_COPY_TREE VERIFY_COPY_HEAD)
+            attempt started step_log monitor LINT_REPAIR_REUSED_GRANT RUN_MEMORY_KILL_RETRY STEP_WRITES_TREE)
     }
     local verify_can_handoff=0
     if [[ -n "${VERIFY_STEP_CONTINUATION:-}" && -n "${VERIFY_ENTRY_SCRIPT:-}" &&
@@ -1904,6 +1903,7 @@ run_step() {
     fi
     local resumed_local_step=0
     if [[ "${VERIFY_WAIT_RESTORING:-0}" == 1 ]]; then
+        local VERIFY_COPY_SOURCE=$VERIFY_COPY_SOURCE VERIFY_COPY_TREE=$VERIFY_COPY_TREE VERIFY_COPY_HEAD=$VERIFY_COPY_HEAD
         eval "$VERIFY_WAIT_STEP"
         if [[ "$VERIFY_WAIT_KIND" == local-step ]]; then
             VERIFY_WAIT_RESTORING=0
@@ -3558,18 +3558,18 @@ try_mac_test() {
         # Apply forwarded values in Python. Bash can make these names readonly or arrays.
         # The pipe preserves bytes and keeps values outside argv.
         local VERIFY_MAC_ENV_PY='
-    import os
-    import runpy
-    import sys
+import os
+import runpy
+import sys
 
-    with open(3, "rb") as handoff:
-        for entry in handoff.read().split(b"\0"):
-            if entry:
-                name, value = entry.split(b"=", 1)
-                os.environb[name] = value
-    sys.argv = sys.argv[1:]
-    runpy.run_path(sys.argv[0], run_name="__main__")
-    '
+with open(3, "rb") as handoff:
+    for entry in handoff.read().split(b"\0"):
+        if entry:
+            name, value = entry.split(b"=", 1)
+            os.environb[name] = value
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+'
         local runner="$MAC_RUNNER"
         if [[ "$selected_target" == hana-gpu ]]; then
             runner="${LIVE_BUILD_TARGETS_SCRIPT:-$BUILD_TARGETS_SCRIPT}"
