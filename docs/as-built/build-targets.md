@@ -67,7 +67,7 @@ A detached run has no session on its chain. Its run record (`UNIT_DETACHED_RECOR
 The record must be in the `detached_runs` folder of that staff row's open run. A record path in another folder proves nothing.
 A Codex process on the chain, a unit or showrunner session, no session, or an unreadable staff record or session registry gets one refusal line.
 A failed read refuses only that request; the service keeps serving.
-The refusal starts with "This run may not name a machine; the queue chooses the machine." and then says that only a producer can authorize a named machine.
+The refusal starts with "You may not ask for a machine; only a producer can authorize a named machine." and then names the machines and the caller.
 A producer can pin the next run of one staff member to one machine: `admission_client.py allow-machine <member> <machine> --until <time> "<reason>"` (List 2602).
 `<member>` is a staff name, staff id or session id.
 `--until` is `HH:MM` today or `YYYY-MM-DD HH:MM`, in the user's zone. A past time is refused. The reply prints the date.
