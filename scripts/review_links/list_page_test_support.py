@@ -2590,7 +2590,7 @@ window.fixtureRefreshList=async()=>{
         self.assertNotIn("exceptionDetails", result, result)
         return cast(dict[str, object], result["result"]).get("value")
 
-    def studio_click(self, expression: str) -> None:
+    def studio_click(self, expression: str, *, before_release: Callable[[], None] | None = None) -> None:
         browser = self.chrome()
         point = self.studio_evaluate("""(async()=>{
  const end=performance.now()+3000;
@@ -2606,6 +2606,8 @@ window.fixtureRefreshList=async()=>{
  throw new Error('The button did not become available.');
 })()""".replace("BUTTON", expression))
         for event, buttons in (("mousePressed", 1), ("mouseReleased", 0)):
+            if event == "mouseReleased" and before_release is not None:
+                before_release()
             _ = browser.command("Input.dispatchMouseEvent",
                 {**cast(dict[str, object], point), "type": event, "button": "left", "buttons": buttons, "clickCount": 1},
                 browser.session)
