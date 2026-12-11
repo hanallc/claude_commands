@@ -4115,6 +4115,9 @@ continue_verify_wait() {
         exec 70>&"$VERIFY_WAIT_HELPER_INPUT" 71<&"$VERIFY_WAIT_HELPER_OUTPUT"
         eval "exec $VERIFY_WAIT_HELPER_INPUT>&- $VERIFY_WAIT_HELPER_OUTPUT<&-"
     fi
+    if [[ "$end" == stopped\ * && "$VERIFY_WAIT_KIND" == token-* ]]; then
+        token_wait_interrupted "${end#stopped }"
+    fi
     case "$end" in
         'stopped INT') verify_interrupted 2 ;;
         'stopped HUP') verify_interrupted 1 ;;
@@ -4131,13 +4134,13 @@ continue_verify_wait() {
     exit "$status"
 }
 
-exec_verify_placement_wait() {
-    local state_file finish stop
+exec_verify_wait() {
+    local state_file finish stop wait_pid=$2
     local waiter="$VERIFY_START_DIR/../lib/wait.sh"
     [[ -r "$waiter" ]] || return 1
     state_file=$(mktemp "$HOLD_WAIT_DIR/wait-state.XXXXXX") || return $?
     local VERIFY_WAIT_SECONDS=$SECONDS
-    local VERIFY_WAIT_KIND=$1 VERIFY_WAIT_STATUS_PATH=$2 VERIFY_WAIT_SAMPLE_PATH=${3:-} VERIFY_WAIT_PENDING_PATH=${4:-}
+    local VERIFY_WAIT_KIND=$1 VERIFY_WAIT_STATUS_PATH=$3 VERIFY_WAIT_SAMPLE_PATH=${4:-} VERIFY_WAIT_PENDING_PATH=${5:-}
     local VERIFY_WAIT_HELPER_INPUT="" VERIFY_WAIT_HELPER_OUTPUT=""
     # Bash closes its coprocess descriptors at exec. Open a new copy of each pipe.
     if [[ -n "${VERIFY_HELPER_INPUT:-}" && -n "${VERIFY_HELPER_OUTPUT:-}" ]]; then
@@ -4162,11 +4165,11 @@ exec_verify_placement_wait() {
     printf -v finish '%q ' env "WAIT_RESUME=$state_file" "$BASH" \
         "$VERIFY_START_DIR/${VERIFY_ENTRY_SCRIPT##*/}" "${VERIFY_ENTRY_ARGS[@]}"
     printf -v stop '%q ' "${STEP_RECORD_SCRIPT%/*}/../lib/py" "${STEP_RECORD_SCRIPT%/*}/../lib/process_group.py" \
-        "$HOLD_WAITER_PID" TERM
+        "$wait_pid" TERM
     if [[ -n "${VERIFY_SESSION_TEMP_FD:-}" ]]; then
         export WAIT_HELD_FDS="$VERIFY_SESSION_TEMP_FD:$VERIFY_SESSION_STEP_TEMP.lock"
     fi
-    exec "$BASH" "$waiter" --interval 0.05 --pid "$HOLD_WAITER_PID" \
+    exec "$BASH" "$waiter" --interval 0.05 --pid "$wait_pid" \
         --on-stop "$stop 2>/dev/null || true" --finish "$finish"
 }
 
@@ -4384,7 +4387,7 @@ placement_once() {
         cancel_tree_run
     fi
     if [[ "${verify_can_resume_placement:-0}" == 1 && ! -s "$reply_status_file" ]]; then
-        exec_verify_placement_wait placement-request "$reply_status_file" "$wait_result" "$pending_wait" || true
+        exec_verify_wait placement-request "$HOLD_WAITER_PID" "$reply_status_file" "$wait_result" "$pending_wait" || true
     fi
     wait "$HOLD_WAITER_PID" || status=$?
     if [[ -r "$reply_status_file" ]] && read -r reply_status < "$reply_status_file" && [[ "$reply_status" =~ ^[0-9]+$ ]]; then
@@ -4445,7 +4448,7 @@ wait_for_claim_recovery() {
 }
 
 take_local_placement() {
-    if [[ "$STEP_ASSIGNED_TARGET" == natedev ]]; then
+    if [[ "$STEP_ASSIGNED_TARGET" == natedev && "${VERIFY_WAIT_RESTORING:-0}" != 1 ]]; then
         local form_status=0
         verify_helper "$BUILD_FOLDERS_SCRIPT" require-per-unit "$STEP_ASSIGNED_TARGET" || form_status=$?
         if (( form_status != 0 )); then
@@ -4525,7 +4528,7 @@ route_test() {
         HOLD_WAITER_PID=$!
         if [[ "$monitor" == 0 ]]; then set +m; fi
         if [[ ! -s "$release_file" ]]; then
-            exec_verify_placement_wait placement-release "$release_file" || true
+            exec_verify_wait placement-release "$HOLD_WAITER_PID" "$release_file" || true
         fi
         wait "$HOLD_WAITER_PID" || status=$?
         collect_placement_release_status "$release_file" "$status"
@@ -4554,80 +4557,94 @@ route_test() {
     while :; do
         if [[ -n "${TREE_WATCH_DIR:-}" ]]; then cancel_tree_run; fi
         local placement_status=0 admission=0 placement_wait_folder="" group_signal=""
-        if [[ "${VERIFY_WAIT_RESTORING:-0}" == 1 ]]; then
+        local resuming_token=0
+        if [[ "${VERIFY_WAIT_RESTORING:-0}" == 1 && "$VERIFY_WAIT_KIND" == token-* ]]; then
+            resuming_token=1
             admission=$VERIFY_WAIT_ADMISSION
-        else
-            # The helper writes each group signal it gets to this marker. Bash 5.3 can drop a trapped
-            # signal (6 of 55 group TERMs in a placement wait), so each pass sends the signal again.
-            if [[ -n "${VERIFY_HELPER_LOCK:-}" && -s "$VERIFY_HELPER_LOCK.signal" ]] \
-                    && read -r group_signal < "$VERIFY_HELPER_LOCK.signal"; then
-                kill -n "$group_signal" "${BASHPID:-$$}"
-            fi
-            check_routing_hold || admission=$?
-            (( admission == 0 || admission == 10 )) || return "$admission"
         fi
-        if [[ "${verify_can_resume_placement:-0}" == 1 ]]; then
-            VERIFY_WAIT_ROUTE=$(declare -p last_decline wait_reason wait_holder refresh_source)
-            VERIFY_WAIT_ADMISSION=$admission
-        fi
-        placement_once "$refresh_source" placement_wait_folder || placement_status=$?
-        refresh_source=0
-        if (( placement_status == 78 )); then
-            if [[ "${LINT_MEND_WAIT:-0}" == 1 && "$STEP_WRITES_TREE" == 1 \
-                    && "$PLACEMENT_WAIT_MEMORY" == 1 && -n "$MAC_LEAVE_SETTINGS" ]] \
-                    && STEP_WRITES_TREE=0 step_can_retry; then
-                verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" cancel-placement --episode "$PLACEMENT_EPISODE" \
-                    --pid "${PLACEMENT_OWNER_PID:-$$}" --reason "judge lint before local repair" >/dev/null || return $?
-                if [[ -n "$placement_wait_folder" ]]; then
-                    publish_placement_wait "$placement_wait_folder"
+        if (( ! resuming_token )); then
+            if [[ "${VERIFY_WAIT_RESTORING:-0}" == 1 ]]; then
+                admission=$VERIFY_WAIT_ADMISSION
+            else
+                # The helper writes each group signal it gets to this marker. Bash 5.3 can drop a trapped
+                # signal (6 of 55 group TERMs in a placement wait), so each pass sends the signal again.
+                if [[ -n "${VERIFY_HELPER_LOCK:-}" && -s "$VERIFY_HELPER_LOCK.signal" ]] \
+                        && read -r group_signal < "$VERIFY_HELPER_LOCK.signal"; then
+                    kill -n "$group_signal" "${BASHPID:-$$}"
                 fi
-                LINT_MEMORY_WAIT_FILE="$PLACEMENT_ASSIGNMENT_FILE.wait"
-                LINT_MEMORY_JUDGMENT=1
-                BUILDLOG_PLACEMENT_PREPARED=0
-                HOLD_LINT=1
-                : > "$HOLD_WAIT_DIR/lint-held"
-                return "$LINT_LEFT_QUEUE_STATUS"
-            fi
-            if [[ -n "$PINNED_TARGET" && "$PINNED_TARGET" != natedev ]]; then
-                step_state waiting_ssh "$PINNED_TARGET"
-            fi
-            if [[ "${PLACEMENT_WAIT_MEMORY:-0}" == 0 ]]; then start_routing_wait; fi
-            # The first pass of an episode starts nothing on natedev, so a free remote target
-            # can take the step. The next pass can grant natedev at once.
-            if [[ "${TOKEN_USED:-0}" == 1 && "${PLACEMENT_TOKEN_CHECK_EPISODE:-}" != "$PLACEMENT_EPISODE" ]]; then
-                PLACEMENT_TOKEN_CHECK_EPISODE=$PLACEMENT_EPISODE
-                continue
+                check_routing_hold || admission=$?
+                (( admission == 0 || admission == 10 )) || return "$admission"
             fi
             if [[ "${verify_can_resume_placement:-0}" == 1 ]]; then
                 VERIFY_WAIT_ROUTE=$(declare -p last_decline wait_reason wait_holder refresh_source)
+                VERIFY_WAIT_ADMISSION=$admission
             fi
-            wait_for_verify_placement_release || return $?
-            continue
+            placement_once "$refresh_source" placement_wait_folder || placement_status=$?
+            refresh_source=0
+            if (( placement_status == 78 )); then
+                if [[ "${LINT_MEND_WAIT:-0}" == 1 && "$STEP_WRITES_TREE" == 1 \
+                        && "$PLACEMENT_WAIT_MEMORY" == 1 && -n "$MAC_LEAVE_SETTINGS" ]] \
+                        && STEP_WRITES_TREE=0 step_can_retry; then
+                    verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" cancel-placement --episode "$PLACEMENT_EPISODE" \
+                        --pid "${PLACEMENT_OWNER_PID:-$$}" --reason "judge lint before local repair" >/dev/null || return $?
+                    if [[ -n "$placement_wait_folder" ]]; then
+                        publish_placement_wait "$placement_wait_folder"
+                    fi
+                    LINT_MEMORY_WAIT_FILE="$PLACEMENT_ASSIGNMENT_FILE.wait"
+                    LINT_MEMORY_JUDGMENT=1
+                    BUILDLOG_PLACEMENT_PREPARED=0
+                    HOLD_LINT=1
+                    : > "$HOLD_WAIT_DIR/lint-held"
+                    return "$LINT_LEFT_QUEUE_STATUS"
+                fi
+                if [[ -n "$PINNED_TARGET" && "$PINNED_TARGET" != natedev ]]; then
+                    step_state waiting_ssh "$PINNED_TARGET"
+                fi
+                if [[ "${PLACEMENT_WAIT_MEMORY:-0}" == 0 ]]; then start_routing_wait; fi
+                # The first pass of an episode starts nothing on natedev, so a free remote target
+                # can take the step. The next pass can grant natedev at once.
+                if [[ "${TOKEN_USED:-0}" == 1 && "${PLACEMENT_TOKEN_CHECK_EPISODE:-}" != "$PLACEMENT_EPISODE" ]]; then
+                    PLACEMENT_TOKEN_CHECK_EPISODE=$PLACEMENT_EPISODE
+                    continue
+                fi
+                if [[ "${verify_can_resume_placement:-0}" == 1 ]]; then
+                    VERIFY_WAIT_ROUTE=$(declare -p last_decline wait_reason wait_holder refresh_source)
+                fi
+                wait_for_verify_placement_release || return $?
+                continue
+            fi
+            (( placement_status == 0 )) || return "$placement_status"
+            if [[ "$STEP_ASSIGNED_TARGET" != hana-gpu && "${PLACEMENT_COMMAND[0]:-}" == cargo
+                    && "${PLACEMENT_COMMAND[1]:-}" == nextest ]]; then
+                require_nextest
+            fi
+            collect_routing_wait
+            if [[ "$MAC_ONLY" == 1 ]] && cache_lookup; then exit "$LOOKUP_STATUS"; fi
         fi
-        (( placement_status == 0 )) || return "$placement_status"
-        if [[ "$STEP_ASSIGNED_TARGET" != hana-gpu && "${PLACEMENT_COMMAND[0]:-}" == cargo
-                && "${PLACEMENT_COMMAND[1]:-}" == nextest ]]; then
-            require_nextest
-        fi
-        collect_routing_wait
-        if [[ "$MAC_ONLY" == 1 ]] && cache_lookup; then exit "$LOOKUP_STATUS"; fi
         if [[ "$PLACEMENT_PROVIDER" == local ]]; then
-            if [[ -n "${HOLD_WAIT_DIR:-}" && -s "$HOLD_WAIT_DIR/ssh-reservation.identity" ]]; then
-                release_wait_claim || return $?
+            if (( ! resuming_token )); then
+                if [[ -n "${HOLD_WAIT_DIR:-}" && -s "$HOLD_WAIT_DIR/ssh-reservation.identity" ]]; then
+                    release_wait_claim || return $?
+                fi
+                if [[ "$PINNED_TARGET" == hana-gpu ]]; then
+                    verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" cancel-placement --episode "$PLACEMENT_EPISODE" \
+                        --pid "$PLACEMENT_OWNER_PID" --reason "the Hana GPU run requires an AWS claim" || return $?
+                    pinned_target_refuse 'the Hana GPU run requires an AWS claim'
+                fi
+                if [[ "${LINT_MAC_FIX:-0}" == 1 ]]; then
+                    verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" cancel-placement --episode "$PLACEMENT_EPISODE" \
+                        --pid "${PLACEMENT_OWNER_PID:-$$}" --reason "the Mac fix pass runs only on the Mac" >/dev/null || return $?
+                    return "$LINT_LEFT_QUEUE_STATUS"
+                fi
+                if [[ "${LINT_MEMORY_JUDGMENT:-0}" == 1 ]]; then
+                    LINT_REPAIR_PENDING_GRANT=1
+                    return "$LINT_LEFT_QUEUE_STATUS"
+                fi
             fi
-            if [[ "$PINNED_TARGET" == hana-gpu ]]; then
-                verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" cancel-placement --episode "$PLACEMENT_EPISODE" \
-                    --pid "$PLACEMENT_OWNER_PID" --reason "the Hana GPU run requires an AWS claim" || return $?
-                pinned_target_refuse 'the Hana GPU run requires an AWS claim'
-            fi
-            if [[ "${LINT_MAC_FIX:-0}" == 1 ]]; then
-                verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" cancel-placement --episode "$PLACEMENT_EPISODE" \
-                    --pid "${PLACEMENT_OWNER_PID:-$$}" --reason "the Mac fix pass runs only on the Mac" >/dev/null || return $?
-                return "$LINT_LEFT_QUEUE_STATUS"
-            fi
-            if [[ "${LINT_MEMORY_JUDGMENT:-0}" == 1 ]]; then
-                LINT_REPAIR_PENDING_GRANT=1
-                return "$LINT_LEFT_QUEUE_STATUS"
+            local verify_resume_token=${verify_can_resume_placement:-0}
+            if [[ "$verify_resume_token" == 1 ]]; then
+                VERIFY_WAIT_ROUTE=$(declare -p last_decline wait_reason wait_holder refresh_source)
+                VERIFY_WAIT_ADMISSION=$admission
             fi
             local token_status=0
             take_local_placement || token_status=$?
@@ -5199,7 +5216,13 @@ token_wait_interrupted() {
     local signal_name=$1
     trap - INT TERM HUP
     if [[ -n "$TOKEN_WAITER_PID" ]]; then
-        collect_child "$TOKEN_WAITER_PID" TERM
+        if [[ "${TOKEN_WAITER_GROUP:-0}" == 1 ]]; then
+            "${STEP_RECORD_SCRIPT%/*}/../lib/py" "${STEP_RECORD_SCRIPT%/*}/../lib/process_group.py" \
+                "$TOKEN_WAITER_PID" TERM 2>/dev/null || true
+            wait "$TOKEN_WAITER_PID" 2>/dev/null || true
+        else
+            collect_child "$TOKEN_WAITER_PID" TERM
+        fi
     fi
     bash "${BOARD_HELPER}" release "${BOARD_DIR}" "${BOARD_SLOT}" cargo --pid "${TOKEN_OWNER_PID:-$$}" >/dev/null 2>&1 || true
     [[ -z "$TOKEN_WAIT_ENTRY" ]] || rm -f -- "$TOKEN_WAIT_ENTRY" "$TOKEN_WAIT_ENTRY.superseded"
@@ -5374,65 +5397,128 @@ record_token_wait() {
 }
 
 acquire_token() {
-    buildlog_check_nested_step || return $?
-    sync_token_state
-    TOKEN_WAITED=0
-    [[ "${TOKEN_USED}" -eq 1 && "${TOKEN_HELD}" -eq 0 ]] || return 0
-    local started noted=-1 waited pause
-    # A step's subshell has no traps of its own, though trap -p there prints
-    # the parent's: restoring those would run the parent's cleanup in the step.
-    TOKEN_CALLER_TRAPS=""
-    if [[ "${BASHPID:-$$}" == "${TOKEN_OWNER_PID:-$$}" ]]; then
-        TOKEN_CALLER_TRAPS="$(trap -p INT TERM HUP)"
+    collect_token_wait_status() {
+        local saved_status
+        TOKEN_WAITER_PID=""
+        TOKEN_WAITER_GROUP=0
+        if [[ -r "$1" ]] && read -r saved_status < "$1" && [[ "$saved_status" =~ ^[0-9]+$ ]]; then
+            rm -f -- "$1" || true
+            return "$saved_status"
+        fi
+        return "$2"
+    }
+
+    wait_for_token_command() {
+        local kind=$1 file="$HOLD_WAIT_DIR/$1.${BASHPID:-$$}.status" token_status=0 monitor=0
+        local VERIFY_WAIT_TOKEN
+        VERIFY_WAIT_TOKEN=$(declare -p started noted pause) || return $?
+        shift
+        [[ $- != *m* ]] || monitor=1
+        set -m
+        (
+            [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
+            if [[ "$kind" == token-acquire ]]; then
+                "$@" >/dev/null 2>&1 || token_status=$?
+            else
+                "$@" || token_status=$?
+            fi
+            if printf '%d\n' "$token_status" > "$file.new"; then
+                mv -f -- "$file.new" "$file" || true
+            fi
+            exit "$token_status"
+        ) &
+        TOKEN_WAITER_PID=$!
+        TOKEN_WAITER_GROUP=1
+        if [[ "$monitor" == 0 ]]; then set +m; fi
+        if [[ ! -s "$file" ]]; then
+            exec_verify_wait "$kind" "$TOKEN_WAITER_PID" "$file" || true
+        fi
+        wait "$TOKEN_WAITER_PID" || token_status=$?
+        collect_token_wait_status "$file" "$token_status"
+    }
+
+    local started noted=-1 waited pause status=0 resume_kind=""
+    if [[ "${verify_resume_token:-0}" == 1 && "${VERIFY_WAIT_RESTORING:-0}" == 1 ]]; then
+        eval "$VERIFY_WAIT_TOKEN"
+        resume_kind=$VERIFY_WAIT_KIND
+        VERIFY_WAIT_RESTORING=0
+        collect_token_wait_status "$VERIFY_WAIT_STATUS_PATH" 1 || status=$?
+        if [[ "$resume_kind" == token-pause && "$status" != 0 ]]; then
+            check_token_supersession "$started"
+            token_wait_left
+            return "$status"
+        fi
+        if [[ "$resume_kind" == token-pause ]]; then resume_kind=""; fi
+    else
+        buildlog_check_nested_step || return $?
+        sync_token_state
+        TOKEN_WAITED=0
+        [[ "${TOKEN_USED}" -eq 1 && "${TOKEN_HELD}" -eq 0 ]] || return 0
+        # A step's subshell has no traps of its own, though trap -p there prints
+        # the parent's: restoring those would run the parent's cleanup in the step.
+        TOKEN_CALLER_TRAPS=""
+        if [[ "${BASHPID:-$$}" == "${TOKEN_OWNER_PID:-$$}" ]]; then
+            TOKEN_CALLER_TRAPS="$(trap -p INT TERM HUP)"
+        fi
+        trap 'token_wait_interrupted INT' INT
+        trap 'token_wait_interrupted TERM' TERM
+        trap 'token_wait_interrupted HUP' HUP
+        token_wait_clock
+        started=$TOKEN_CLOCK_NOW
+        TOKEN_WAIT_ENTRY=""
+        if [[ -n "$TOKEN_WAITER_FILE" ]]; then
+            TOKEN_WAIT_ENTRY=$TOKEN_WAITER_FILE
+            (( TOKEN_FIRST_WAIT_DONE == 0 )) || TOKEN_WAIT_ENTRY="${TOKEN_WAITER_FILE}.again"
+            : > "$TOKEN_WAIT_ENTRY"
+        fi
     fi
-    trap 'token_wait_interrupted INT' INT
-    trap 'token_wait_interrupted TERM' TERM
-    trap 'token_wait_interrupted HUP' HUP
-    token_wait_clock
-    started=$TOKEN_CLOCK_NOW
-    TOKEN_WAIT_ENTRY=""
-    if [[ -n "$TOKEN_WAITER_FILE" ]]; then
-        TOKEN_WAIT_ENTRY=$TOKEN_WAITER_FILE
-        (( TOKEN_FIRST_WAIT_DONE == 0 )) || TOKEN_WAIT_ENTRY="${TOKEN_WAITER_FILE}.again"
-        : > "$TOKEN_WAIT_ENTRY"
-    fi
-    local status
     while :; do
-        if [[ "${BASHPID:-$$}" == "${TOKEN_OWNER_PID:-$$}" && -n "${TREE_WATCH_DIR:-}" ]]; then cancel_tree_run; fi
-        check_token_supersession "$started"
-        kill -0 "${TOKEN_OWNER_PID:-$$}" 2>/dev/null || token_wait_orphaned
-        if [[ -n "$TOKEN_WAIT_HOLD_CHECK" ]]; then
-            local hold_status=0
-            "$TOKEN_WAIT_HOLD_CHECK" || hold_status=$?
-            if (( hold_status != 0 )); then
-                token_wait_clock
-                TOKEN_WAITED=$(( TOKEN_CLOCK_NOW - started ))
-                token_wait_left
-                return "$hold_status"
+        if [[ "$resume_kind" != token-acquire ]]; then
+            if [[ "${BASHPID:-$$}" == "${TOKEN_OWNER_PID:-$$}" && -n "${TREE_WATCH_DIR:-}" ]]; then cancel_tree_run; fi
+            check_token_supersession "$started"
+            kill -0 "${TOKEN_OWNER_PID:-$$}" 2>/dev/null || token_wait_orphaned
+            if [[ -n "$TOKEN_WAIT_HOLD_CHECK" ]]; then
+                local hold_status=0
+                "$TOKEN_WAIT_HOLD_CHECK" || hold_status=$?
+                if (( hold_status != 0 )); then
+                    token_wait_clock
+                    TOKEN_WAITED=$(( TOKEN_CLOCK_NOW - started ))
+                    token_wait_left
+                    return "$hold_status"
+                fi
+            fi
+            count_token_waiters_ahead
+            if (( noted >= 0 )); then phase_wait_start token "cargo token"; fi
+            # The line goes out before the first try when the token is not free.
+            if (( noted < 0 )) && { (( TOKEN_WAITERS_AHEAD > 0 )) || [[ -d "${BOARD_DIR}/locks/cargo.d" ]]; }; then
+                phase_wait_start token "cargo token"
+                token_wait_note first 0
+                noted=0
+            fi
+            status=1
+            pause=3
+            if (( TOKEN_WAITERS_AHEAD == 0 )); then
+                # Read the queue again after the board's wait and the pause.
+                pause=1
+                status=0
+                if [[ "${verify_resume_token:-0}" == 1 ]]; then
+                    wait_for_token_command token-acquire bash "${BOARD_HELPER}" acquire "${BOARD_DIR}" "${BOARD_SLOT}" cargo \
+                        --pid "${TOKEN_OWNER_PID:-$$}" --hold "$TOKEN_HOLD_S" --wait 3 || status=$?
+                else
+                    (
+                        [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
+                        exec bash "${BOARD_HELPER}" acquire "${BOARD_DIR}" "${BOARD_SLOT}" cargo \
+                            --pid "${TOKEN_OWNER_PID:-$$}" --hold "$TOKEN_HOLD_S" --wait 3
+                    ) >/dev/null 2>&1 &
+                    TOKEN_WAITER_PID=$!
+                    wait "$TOKEN_WAITER_PID" || status=$?
+                    TOKEN_WAITER_PID=""
+                fi
+                resume_kind=token-acquire
             fi
         fi
-        count_token_waiters_ahead
-        if (( noted >= 0 )); then phase_wait_start token "cargo token"; fi
-        # The line goes out before the first try when the token is not free.
-        if (( noted < 0 )) && { (( TOKEN_WAITERS_AHEAD > 0 )) || [[ -d "${BOARD_DIR}/locks/cargo.d" ]]; }; then
-            phase_wait_start token "cargo token"
-            token_wait_note first 0
-            noted=0
-        fi
-        status=1
-        pause=3
-        if (( TOKEN_WAITERS_AHEAD == 0 )); then
-            # Two tries 3 s apart, then the queue is read again.
-            pause=1
-            (
-                [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-                exec bash "${BOARD_HELPER}" acquire "${BOARD_DIR}" "${BOARD_SLOT}" cargo \
-                    --pid "${TOKEN_OWNER_PID:-$$}" --hold "$TOKEN_HOLD_S" --wait 3
-            ) >/dev/null 2>&1 &
-            TOKEN_WAITER_PID=$!
-            status=0
-            wait "$TOKEN_WAITER_PID" || status=$?
-            TOKEN_WAITER_PID=""
+        if [[ "$resume_kind" == token-acquire ]]; then
+            resume_kind=""
             check_token_supersession "$started"
             (( status != 0 )) || break
             (( status != 4 )) || token_wait_orphaned
@@ -5447,12 +5533,17 @@ acquire_token() {
             token_wait_note still "$waited"
             noted=$waited
         fi
-        sleep "$pause" || {
-            status=$?
+        status=0
+        if [[ "${verify_resume_token:-0}" == 1 ]]; then
+            wait_for_token_command token-pause sleep "$pause" || status=$?
+        else
+            sleep "$pause" || status=$?
+        fi
+        if (( status != 0 )); then
             check_token_supersession "$started"
             token_wait_left
             return "$status"
-        }
+        fi
     done
     phase_wait_finish token
     TOKEN_WAITER_PID=""
