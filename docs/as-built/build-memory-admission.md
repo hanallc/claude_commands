@@ -1809,6 +1809,9 @@ This includes `cargo mend`, which builds the workspace.
 The wrapper uses the first other cargo on PATH and keeps its arguments and exit status.
 Non-building commands such as `metadata`, `fmt` and `tree` run immediately in Bash, with no Python and no queue request.
 `test_cargo_wrapper.test_non_building_commands_start_with_no_python_and_no_queue_request` proves this.
+Before a building command, the wrapper reads `LoadState` and `ActiveState` of `sccache.service` with one `systemctl --user show` call.
+When the unit is loaded and not active, the wrapper runs `systemctl --user start sccache.service`. Its `ExecStartPre` stops a stray server first.
+Reason (List 890): a client that finds no server starts one in its own cgroup. That can be an agent pane with a memory limit, and a stop there ends the cache for all builds.
 A call already in `builds.slice` runs at once, unless it runs under `builds-detached.slice`.
 Such a call comes from a queued step or an editor scope, so it has no second queue place.
 A queued step or a reserved `queue_place` program of a detached run also runs its calls at once.
@@ -3747,3 +3750,37 @@ The move answer carries `answered_at`, the time the page server got the answer.
 The page applies each sent move to every new reading until a reading has `read_at` after its `answered_at`.
 A reading without the moved row ends that move. A refusal or a failed send ends it and shows the reason.
 The confirmation uses the table numbers, including the places of waits without handles.
+
+### Scheduled runs
+
+The Builds page shows one timeline row for each natedev user timer except `producer-batch-*` and `director-group-*`.
+It shows the last 24 hours by default. The second window shows the last seven days.
+Each green mark shows a passed invocation. Each red mark shows a failed invocation.
+The report combines overlapping marks at the display resolution and keeps exact run counts.
+Each row counts all invocations of the timer's service, including those from other triggers.
+A selected `Type=simple` service shows as running while systemd reports that invocation as active.
+Its start record does not count as a passed run. The timeline needs a completion record to count a result.
+The tooltip shows the job description, the systemd schedule, and the next run in the user’s time zone.
+The schedule also describes active path units that can start the same service.
+`scheduled_run_texts.py` holds the names and descriptions for the timers that the page shows.
+If a timer has no description, the page names that timer and shows the other jobs.
+
+The existing report refresh publishes the timeline in `report.json`.
+It uses three systemctl calls for timer inventory, timer and service properties, and active path units.
+The feed streams invocation boundaries from the journal and keeps seven days of results.
+It reads seven days of journal records for each new service. It reads retained services from the previous refresh time.
+`report_refresh_seconds` sets the refresh interval and the timeout for each systemctl and journalctl call.
+Its default is 300 seconds. A timed-out refresh shows an error in the card.
+The background task updates the marks for both time windows. The live memory refresh does not wait for it.
+
+A row selection requests the two newest excerpts from `/console/builds/scheduled-runs`.
+The route accepts same-origin GET requests on the Tailscale address.
+It rejects unknown timers and cursors outside the report's seven-day window.
+Each Load 10 more click requests up to ten older excerpts.
+When the timeline refreshes, the browser requests only the newest log for the selected timer.
+The browser keeps older excerpts it has already loaded.
+The log reader reads service output for each selected invocation.
+For a nightly invocation, the reader shows the test failure and result lines when available.
+It joins a failed nightly invocation to the main red result that finished during it.
+The reader gets the fixed time from a List item that records the exact nightly result ID.
+Time to fix starts at the failed invocation’s end. Missing assignment or closure data shows as `not recorded`.

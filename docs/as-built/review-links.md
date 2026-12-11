@@ -643,6 +643,10 @@ The page renders these controls with the following functions.
 Go reads the request token from `GET /console/tune`.
 `POST /console/tune` accepts the fields `page`, `key`, `value`, and `token`.
 The POST requires a same-origin Origin header and the current request token.
+A Builds request uses the send hold: the console holds it, returns HTTP 202 and shows Undo on the page.
+The console saves a held request when the hold ends. Undo cancels it before the save.
+The console refuses a held request from any other page with HTTP 400.
+A replay of a held request needs the hold replay proof in place of the request token.
 `console_tune.SETTINGS` registers allowed page and key pairs with the target document, range and step.
 The server validates exact decimal steps from the minimum.
 It refuses pairs absent from the table.
@@ -1786,8 +1790,12 @@ It shows **No login request.** when no requested date remains.
 
 The Accounts table has two swatch columns without a heading.
 The account swatch column is between **account** and **left**.
-Hover over an account name to see the email from its login record.
-When the record has no usable email, the title says **No email in the login record**.
+Hover over an account name or give it keyboard focus to open the Console tooltip.
+The tooltip shows the email from the login record.
+Select **Copy** to copy the email. The button shows a check and **Copied** after a successful copy.
+The tooltip stays open when it has focus and the pointer moves to a different account.
+A refresh keeps the open tooltip and the Copy result when the account and login stay the same.
+When the record has no usable email, the tooltip shows **No email in the login record** without a **Copy** button.
 **left** shows the weekly percent left with one decimal place (List 605).
 The readings are whole numbers. Between two readings, **left** estimates usage from the calculated rate and the time since the last change.
 **left** uses the calculated rate even when **used / hour** shows a dash.
@@ -1900,6 +1908,7 @@ The page uses the first queued entry for each group from the status read.
 The arrow opens the **Next move of <group>** dialog.
 The **Move to** radio group lists the other Claude accounts in board order.
 Each account shows its weekly percent left in an **all models** column and a **Fable** column.
+The columns show positive balances below 1% with a decimal or as less than 0.1%.
 An unknown Fable percent shows `—`.
 The **When** radio group has three choices:
 1. **now**;
@@ -1930,8 +1939,17 @@ An invalid percent keeps the dialog open and shows **The settings were not saved
 A reset time that has passed gets **The reset time has passed. Reload the page.**
 **Save** with **No next move** removes the first entry and keeps later entries.
 **Save** with **now** starts the CLI hand move in a detached process with the selected account as its target.
+The dialog disables **Save** for **now** when the target has 0% left for all models or for a model family the role uses.
+The red note names the target, the role, and the quota window that has 0% left.
+The check uses the director launch resolver for the showrunners and units.
+The check uses the producer restart resolver for the producers.
+The server checks the current stored quota and model registry before it accepts **now**.
+If that check refuses the request, the hint shows the refusal and **Save** stays disabled for that target and timing.
+The reset and percent choices stay available under their usual rules.
 The POST returns when the launcher accepts the request.
 The detached command claims the move before it changes the selected account.
+On the Mac, the detached command checks the local quota before it requests approval.
+After it claims the group, the authority checks quota again before it writes or reuses the selection.
 The Moves card shows the console origin and reports a refusal if another move is active.
 When a short task such as the quota check holds the claim, the card shows **Now: Waits for the quota check to end.** until the move starts.
 The **now** choice leaves the next-move log unchanged.
