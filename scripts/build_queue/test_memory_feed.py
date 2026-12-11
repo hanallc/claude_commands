@@ -7895,7 +7895,7 @@ const refresh = createPageRefresh(tick);
             self.assertTrue(path.is_relative_to(self.root), path)
         self.assertEqual(record_store.state_root(), self.root / "list-state")
 
-    def test_the_feed_shows_rows_that_wait_for_approval(self) -> None:
+    def test_the_feed_shows_no_row_for_a_change_that_waits_for_approval(self) -> None:
         with isolated_staff_file(self.root / "staff.json", {}):
             producer = self._fixture_list_keeper()
             item = the_list.add(producer.id, "A queued change", owner=producer.id, source="test",
@@ -7910,9 +7910,7 @@ const refresh = createPageRefresh(tick);
             land_queue.hold_rows(["gamma 1"], [land_queue.ListDestination(producer.id, item.number)])
             page = self.feed_json(reservation_reading())
 
-        self.assertEqual({row["name"]: row["reason"] for row in page["waiters"]
-                          if row["name"] in ("alpha 1", "beta 1", "gamma 1")},
-                         {"alpha 1": "waits for approve by fixture producer", "beta 1": "waits for approve"})
+        self.assertEqual([row["key"] for row in page["waiters"] if str(row["key"]).startswith("land-")], [])
 
     def merge_group_feed(self, group: merge_group_record.GroupRecord, reading: admission_records.QueueRead,
                          *, group_id: str = "", nested_land_pid: int | None = None) -> _MergeFeedRows:
@@ -8020,7 +8018,7 @@ const refresh = createPageRefresh(tick);
         proc = self.root / "proc"
         read_start = functools.partial(process_start.proc_table_start, proc_root=proc)
         with mock.patch.object(land_runs, "process_start", side_effect=read_start):
-            lands, _, _ = memory_feed._land_queue_views(staff.StaffSnapshot(()), self.merge_archive)  # pyright: ignore[reportPrivateUsage]
+            lands, _, _ = memory_feed._land_queue_views(self.merge_archive)  # pyright: ignore[reportPrivateUsage]
         processes = {**gate.process_table(proc), 74: gate.ProcessIdentity(0, "74")}
         lookup = memory_feed._process_land_group  # pyright: ignore[reportPrivateUsage]
         match = memory_feed._LandMatch  # pyright: ignore[reportPrivateUsage]
@@ -8055,6 +8053,33 @@ const refresh = createPageRefresh(tick);
         self.assertGreater(len(active), 0)
         self.assertLess(len(active), 3)
         return group, active
+
+    def test_the_merge_group_view_names_the_part_each_run_tests(self) -> None:
+        def part(group: merge_group_record.GroupRecord) -> str:
+            return memory_feed._merge_group_view(group, {}, waiting=False)["part"]  # pyright: ignore[reportPrivateUsage]
+
+        group = self.merge_group_fixture()
+        parts = [part(group)]
+        group = group.begin(merge_group_record.Step.GATING)
+        parts.append(part(group))
+        command = merge_bisect.CommandId(".", ("gate.py",))
+        red = merge_bisect.GateResult("2" * 40, "2" * 40, (command,), {command: merge_bisect.Failed(frozenset({"test_x"}))})
+        evidence = merge_group_record.Evidence(group.subset_id, group.base_commit, merge_bisect.Purpose.BISECT, red)
+        group = group.update(plan=group.start_plan(red), evidence=(evidence,)).begin(merge_group_record.Step.GATING)
+        parts.append(part(group))
+        plan, progress = group.plan, group.progress
+        assert plan is not None and isinstance(progress, merge_group_record.Gating)
+        green = merge_bisect.GateResult(group.base_commit, group.base_commit, (command,), {command: merge_bisect.PASSED})
+        evidence = merge_group_record.Evidence(group.subset_id, group.base_commit, progress.run.purpose, green)
+        searching = group.update(plan=merge_bisect.observe(plan, progress.run, green),
+                                 evidence=(*group.evidence, evidence)).begin(merge_group_record.Step.GATING)
+        parts.append(part(searching))
+        self.assertEqual(parts, ["preparing", "all", "main", "search"])
+        held = searching.update(hold=merge_group_record.Hold(merge_group_record.HoldReason.ENTRY_FAILED, (),
+                                                             merge_group_record.Release.RESEND))
+        view = memory_feed._merge_group_view  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual((view(searching, {}, waiting=True)["hold"], view(held, {}, waiting=True)["hold"]),
+                         ("", "one change was refused"))
 
     def running_bisect_reading(self, group: merge_group_record.GroupRecord,
                                active: tuple[land_queue.BatchCommit, ...]) -> tuple[admission_records.QueueRead,
@@ -9978,6 +10003,64 @@ class BuildsMergeGroupTests(unittest.TestCase):
           document.activeElement === document.querySelector('#walk .merge-group-icon'),
           studioCalls
         ]"""), [False, True, [["prepare"], ["release"]]])
+
+    def test_the_merge_icon_shows_its_count_in_the_page_tooltip(self) -> None:
+        browser = self.merge_group_browser()
+        center = cast(list[float], self.evaluate(browser, """(() => {
+          const icon = document.querySelector('#walk .merge-group-icon');
+          icon.scrollIntoView({block: 'center'});
+          const box = icon.getBoundingClientRect();
+          return [box.x + box.width / 2, box.y + box.height / 2];
+        })()"""))
+        _ = browser.command("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": center[0], "y": center[1]},
+                            browser.session)
+        self.assertEqual(self.evaluate(browser, """(() => {
+          const icon = document.querySelector('#walk .merge-group-icon');
+          return [icon.dataset.tip.startsWith('merge:row:'), document.getElementById('tip').classList.contains('on'),
+            document.getElementById('tip').textContent.trim()];
+        })()"""), [True, True,
+                             "Merge group of 3 changes: 0 merged, 0 sent back. "
+                             + "This run tests 2 of the other 3 to find the change that fails."])
+
+    def test_the_merge_line_names_what_each_run_tests(self) -> None:
+        browser = self.merge_group_browser()
+        self.assertEqual(self.evaluate(browser, """(() => {
+          const group = {id: "g", changes: 63, merged: 25, sent_back: 0, active: 16, waiting: false, hold: ""};
+          return [mergeGroupTip({...group, merged: 0, active: 63, part: "all"}),
+            mergeGroupTip({...group, part: "search"}), mergeGroupTip({...group, active: 38, part: "search"}),
+            mergeGroupTip({...group, active: 0, part: "main"}), mergeGroupTip({...group, active: 0, part: "preparing"}),
+            mergeGroupTip({...group, changes: 14, merged: 0, active: 0, waiting: true, part: "preparing"})];
+        })()"""), [
+            "Merge group of 63 changes. This run tests all 63 together.",
+            "Merge group of 63 changes: 25 merged, 0 sent back. "
+            + "This run tests 16 of the other 38 to find the change that fails.",
+            "Merge group of 63 changes: 25 merged, 0 sent back. This run tests the other 38 together.",
+            "Merge group of 63 changes: 25 merged, 0 sent back. This run tests main without them.",
+            "Merge group of 63 changes: 25 merged, 0 sent back. The next part is in preparation.",
+            "14 changes wait to merge as one group"])
+
+    def test_a_waiting_merge_group_tooltip_names_what_it_waits_for(self) -> None:
+        browser = self.merge_group_browser()
+        self.assertEqual(self.evaluate(browser, """(() => {
+          const running = {...fixtureReading.walk.find(row => row.merge_group), unit: "natemerge"};
+          const group = {...running.merge_group, id: "g-waiting", changes: 14, active: 0, waiting: true,
+            part: "preparing", hold: ""};
+          const row = {...fixtureReading.waiters[0], key: "land-group:g-waiting", name: "Merge group", unit: "",
+            pid: 0, need: 0, since: fixtureReading.read_at - 3600, reason: "waits to run", why: "waits to run",
+            merge_group: group};
+          const lines = (held, waiting = true) => {
+            const data = {...fixtureReading, walk: [running],
+              waiters: [{...row, merge_group: {...group, hold: held, waiting}}]};
+            return tooltipRows("wait:land-group:g-waiting", data).slice(1).map(line => [line.label, line.value]);
+          };
+          return [ownerText(running.unit), lines(""), lines("one change was refused"), lines("", false)];
+        })()"""), [
+            "natemerge",
+            [["", "14 changes wait to merge as one group"], ["Waits for", "the merge test run of natemerge that runs now"]],
+            [["", "14 changes wait to merge as one group"],
+             ["Waits for", "a release by the merge unit: one change was refused"]],
+            [["", "Merge group of 14 changes: 0 merged, 0 sent back. The next part is in preparation."],
+             ["Waits for", "the next step of its merge test run"]]])
 
     def test_refresh_keeps_focus_on_the_member_when_two_changes_share_a_commit(self) -> None:
         browser = self.merge_group_browser(shared_commit=True)

@@ -950,8 +950,8 @@ def create(members: Sequence[Member], pinned: Pinned, *, contains: dict[str, fro
     rows = tuple(member.row for member in members)
     if len(set(rows)) != len(rows):
         raise ValueError("Each group member needs a distinct row.")
-    if any(not member.approved_by or member.approved_commit != member.row.commit for member in members):
-        raise ValueError("Each group member needs approval for its exact commit.")
+    if any(member.approved_by and member.approved_commit != member.row.commit for member in members):
+        raise ValueError("A group member's go must name its exact commit.")
     sequence = _next_claim_sequence()
     started = datetime.now(timezone.utc).replace(microsecond=0)
     # A group that ends in its first second leaves its ID. A new claim of the same first row takes the next free second.

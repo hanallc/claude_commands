@@ -768,6 +768,11 @@ def _approved(row: LineItem) -> bool:
             and _row_commits(row) == {approval["commit"]})
 
 
+def _ready(row: LineItem) -> bool:
+    """nate, Dec 11 (List 2467): no row waits for a producer go before its claim and test run."""
+    return not row.get("claimed_by")
+
+
 def _claim_request(row: LineItem) -> BatchEntry | None:
     entry = _request_entry(row)
     if (entry is not None and not row["batch"] and row["commits"] == [entry.row.commit]
@@ -848,7 +853,7 @@ def _fetch_queued_commits() -> None:
 
 def claim_group(*, retry_filing: RetryFiling | None = None, destination: tuple[str, str] | None = None,
                 requested: Collection[BatchCommit] = ()) -> Claim | None:
-    """Claim the approved compatible rows in line order."""
+    """Claim the ready compatible rows in line order."""
     from scripts.production import merge_group_record
 
     _fetch_queued_commits()
@@ -856,30 +861,29 @@ def claim_group(*, retry_filing: RetryFiling | None = None, destination: tuple[s
         _release_item_holds(items, groups, retry_filing=retry_filing)
         pending = _pending_bump()
         with _check_holds(items, retry_filing) as held:
-            eligible = [(row, claim) for row in items if _approved(row) and not held(row)
+            eligible = [(row, claim) for row in items if _ready(row) and not held(row)
                         and not row.get("bump", False) and isinstance(claim := _checked_claim_request(row), _ClaimEntry)
                         and not _bump_owns(pending, *_target(row)[:2], claim.entry.row)]
         target = _target(eligible[0][0]) if eligible else ("", "", "")
         rows = [(row, claim) for row, claim in eligible if _target(row) == target]
         selected: set[BatchCommit] = {claim.entry.row for _, claim in rows} if destination == target[:2] else set()
         if missing := [request.commit for request in requested if request not in selected]:
-            raise Refusal(f"Unapproved checkpoints or checkpoints outside the next group: {', '.join(missing)}.")
+            raise Refusal(f"Checkpoints outside the next group: {', '.join(missing)}.")
         if not rows:
             return None
         if recovery := _recoverable_group(groups):
             raise Refusal(f"Run group {recovery.group_id} before claiming another group.")
         members: list[merge_group_record.Member] = []
         for row, claim in rows:
-            approval = row.get("approval")
-            assert approval is not None
+            approval = row.get("approval") if _approved(row) else None
+            by, commit = (approval["by"], approval["commit"]) if approval is not None else ("", "")
             # A row from before List 2467 one source keeps the items that the claim resolved for it.
             if claim.items and not row.get("items"):
                 row["items"] = list(claim.items)
             entry = claim.entry
             item = entry.item or row.get("item", "")
             members.append(merge_group_record.Member(entry.row, entry.invocation, item, row["label"],
-                                                     approval["by"], approval["commit"], request_id=_request_id(row),
-                                                     items=claim.items))
+                                                     by, commit, request_id=_request_id(row), items=claim.items))
         lines = "".join(f"{member.line}\n" for member in members)
         production, branch, policy = target
         batch = _claim_file(production, branch, lines)
@@ -973,7 +977,8 @@ class BumpExecution:
                 _save_bump({**claim, "merged": True})
                 return
             row = claim["row"]
-            returned: LineItem = {**row, "request_id": _request_id(row), "approval": None}
+            # A refused bump waits in the line as an ordinary row, so take-bump does not run it again at once.
+            returned: LineItem = {**row, "request_id": _request_id(row), "approval": None, "bump": False}
             if any(item["label"] == row["label"] for item in items):
                 returned["label"] = f"{row['label']}-{self.claim_id}"
             _save_bump({**claim, "returned": returned})
@@ -999,7 +1004,7 @@ def run_bump_claim(claim_id: str, arguments: list[str]) -> Generator[BumpExecuti
 
 
 def take_bump(*, retry_filing: RetryFiling | None = None) -> str:
-    """Recover a pending bump or save the next approved single command."""
+    """Recover a pending bump or save the next ready single command."""
     from scripts.production import merge_bisect, merge_group_record
 
     with _reconciled() as (items, groups), _check_holds(items, retry_filing) as held:
@@ -1014,7 +1019,7 @@ def take_bump(*, retry_filing: RetryFiling | None = None) -> str:
                               for member in group.members if member.outcome in (
                                   merge_bisect.Outcome.PENDING, merge_bisect.Outcome.HELD_WITH_ANCESTOR)}
         for index, row in enumerate(items):
-            if (row.get("bump", False) and _approved(row) and (entry := _claim_request(row)) is not None
+            if (row.get("bump", False) and _ready(row) and (entry := _claim_request(row)) is not None
                     and (*_target(row)[:2], entry.row) not in active_checkpoints and not held(row)):
                 claim = BumpClaim(row=row, merged=False, index=index, claim_id=secrets.token_hex(32))
                 _save_bump(claim)
@@ -1316,21 +1321,6 @@ def listing() -> str:
     preview_groups(items, groups)
     recovery = _recoverable_group(groups)
 
-    @cache
-    def staff_names() -> staff.StaffSnapshot | None:
-        try:
-            return staff.snapshot()
-        except OSError:
-            return None
-
-    @cache
-    def approval_wait(reference: str) -> str:
-        linked = _find_list_item(reference)
-        if linked is not None and linked.item.producer and (names := staff_names()) is not None:
-            if name := names.page_name(linked.item.producer, unavailable=""):
-                return f"waits for approve by {name}"
-        return "waits for approve"
-
     rows: list[str] = []
     with _check_holds(items, None) as held:
         for number, item in enumerate(items, 1):
@@ -1346,8 +1336,6 @@ def listing() -> str:
             elif blockers := held(item):
                 names = ["a failure receipt" if hold.startswith(_FILING_FAILED) else hold for hold in blockers]
                 reason = f"held on {', '.join(names)}"
-            elif not _approved(item):
-                reason = approval_wait(item.get("item", ""))
             elif item.get("bump"):
                 reason = "ready for take-bump"
             elif recovery is not None:
