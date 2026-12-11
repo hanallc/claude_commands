@@ -2971,6 +2971,7 @@ class ChangePageTests(unittest.TestCase):
         for page in (question, changes, selected):
             with self.subTest(title=page.split('<title>')[1].split('</title>')[0]):
                 self.assertEqual(page.count(page_frame.COPY_SCRIPT), 1)
+                self.assertLess(page.index(page_frame.COPY_SCRIPT), page.index("</head>"))
                 self.assertEqual(page.count(page_frame.COPY_STYLE), 1)
                 self.assertEqual(page.count(page_frame.COPY_BUTTON), page.count('<pre><code>'))
 
