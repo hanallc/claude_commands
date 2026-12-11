@@ -6,7 +6,6 @@ from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Se
 from concurrent.futures import CancelledError
 from contextlib import ExitStack, closing, contextmanager, suppress
 from contextvars import ContextVar
-from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, date, datetime, time as day_time, timedelta
 from decimal import Decimal
@@ -18,6 +17,7 @@ import json
 from math import ceil, inf, isfinite, isnan
 import os
 from pathlib import Path
+import re
 from shutil import copy2, copytree, rmtree
 import sqlite3
 import stat
@@ -28,7 +28,7 @@ from threading import Event, local, Lock
 import time
 from types import MappingProxyType
 from uuid import uuid4
-from typing import BinaryIO, Literal, Protocol, cast, override
+from typing import BinaryIO, Literal, Protocol, TextIO, cast, override
 from zoneinfo import ZoneInfo
 
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, CountedInDailyLimit, DailyLimitScope,
@@ -1465,27 +1465,11 @@ def rows(row: dict[str, object], key: str) -> tuple[dict[str, object], ...]:
     return tuple(mapping(item) for item in cast(list[object], value))
 
 
-@dataclass
-class _LedgerRows:
-    """Keep immutable rows from the last valid ledger."""
-
-    observations: tuple[InstanceObservation, ...] = ()
-    reservations: dict[str, tuple[str, GateReservation]] = field(default_factory=dict)
-
-
-def _decode(row: dict[str, object], *, reuse: _LedgerRows | None = None) -> LedgerEvidence:
+def _decode(row: dict[str, object]) -> LedgerEvidence:
     if row.get("version") not in (1, LEDGER_VERSION):
         raise LedgerUnavailable("unsupported ledger version")
     observations: list[InstanceObservation] = []
-    previous = reuse.observations if reuse is not None else ()
-    for index, record in enumerate(rows(row, "observations")):
-        if index < len(previous):
-            saved = previous[index]
-            at = record.get("at")
-            if (type(at) is int and saved.at == at and saved.state == record.get("state")
-                    and saved.source == record.get("source")):
-                observations.append(saved)
-                continue
+    for record in rows(row, "observations"):
         state = text(record, "state")
         if state not in ("pending", "running", "stopping", "stopped", "shutting-down", "terminated", "unknown"):
             raise LedgerUnavailable("unknown instance state")
@@ -1557,21 +1541,8 @@ def _decode(row: dict[str, object], *, reuse: _LedgerRows | None = None) -> Ledg
         raise LedgerUnavailable('duplicate compute request identity')
     if sum(isinstance(r.resolution, ComputeUnconfirmed) for r in evidence.compute_requests) > 1:
         raise LedgerUnavailable('multiple unconfirmed compute requests')
-    reservations: dict[str, tuple[str, GateReservation]] = {}
     for item in rows(row, 'gate_reservations') if 'gate_reservations' in row else ():
-        attempt = text(item, 'attempt')
-        # JSON values with different types can compare equal in Python.
-        signature = repr(item) if reuse is not None else ''
-        if reuse is not None:
-            cached = reuse.reservations.get(attempt)
-            if cached is not None and cached[0] == signature:
-                evidence.gate_reservations.append(cached[1])
-                reservations[attempt] = cached
-                continue
-        reservation = _decode_gate_reservation(item, attempt)
-        evidence.gate_reservations.append(reservation)
-        if reuse is not None:
-            reservations[attempt] = (signature, reservation)
+        evidence.gate_reservations.append(_decode_gate_reservation(item, text(item, 'attempt')))
     if len({r.attempt for r in evidence.gate_reservations}) != len(evidence.gate_reservations):
         raise LedgerUnavailable('duplicate gate attempt')
     if 'gate_quota_refusals' in row:
@@ -1631,9 +1602,6 @@ def _decode(row: dict[str, object], *, reuse: _LedgerRows | None = None) -> Ledg
     if any(reading.period_end <= reading.period_start or reading.period_end > reading.at
            for reading in evidence.reconciliations):
         raise LedgerUnavailable("invalid Cost Explorer period")
-    if reuse is not None:
-        reuse.observations = tuple(observations)
-        reuse.reservations = reservations
     return evidence
 
 
@@ -5521,6 +5489,143 @@ def _read_spending_bytes(path: Path, version: _SpendingFileVersion) -> bytes:
     raise SpendingInputsChanged(f'{path.name} changed during the spending check')
 
 
+# The version 2 writer can put the version after the bookings. Read the members in file order.
+_SPENDING_JSON_SPACE = re.compile(r'[ \t\r\n]*')
+_GATE_START_FIELDS = frozenset({'version', 'epoch', 'revision', 'last_booking_number', 'spending_inputs', 'as_of',
+                                'gate_quota_refusals', 'shared_resources', 'spending_totals'})
+
+
+class _SpendingDocument:
+    """Read one JSON member or array row at a time."""
+
+    def __init__(self, stream: TextIO) -> None:
+        self.stream: TextIO = stream
+        self.content: str = ''
+        self.decoder: json.JSONDecoder = json.JSONDecoder()
+        self.position: int = 0
+        self.eof: bool = False
+
+    def more(self) -> None:
+        chunk = self.stream.read(65536)
+        self.eof = not chunk
+        self.content += chunk
+
+    def peek(self) -> str:
+        while True:
+            match = _SPENDING_JSON_SPACE.match(self.content, self.position)
+            assert match is not None
+            self.position = match.end()
+            if self.position < len(self.content) or self.eof:
+                return self.content[self.position:self.position + 1]
+            self.content = ''
+            self.position = 0
+            self.more()
+
+    def take(self, char: str) -> None:
+        if self.peek() != char:
+            raise LedgerUnavailable(f'Expected {char} in the cost ledger')
+        self.position += 1
+
+    def value(self) -> object:
+        _ = self.peek()
+        if self.position >= 65536:
+            self.content = self.content[self.position:]
+            self.position = 0
+        while True:
+            try:
+                value, end = cast(tuple[object, int], self.decoder.raw_decode(self.content, self.position))
+            except json.JSONDecodeError:
+                if self.eof:
+                    raise
+            else:
+                # A number can continue in the next chunk.
+                if self.eof or end + 2 < len(self.content) or self.content[end:end + 1] in (',', '}', ']'):
+                    self.position = end
+                    return value
+            self.more()
+
+    def items(self, end: str) -> Iterator[None]:
+        if self.peek() != end:
+            while True:
+                yield
+                if self.peek() == end:
+                    break
+                self.take(',')
+        self.take(end)
+
+
+def _read_gate_spending_document(path: Path, version: _SpendingFileVersion, *, pricing: bool = False,
+                                 keep_ended: Callable[[GateReservation], bool] | None = None,
+                                 ) -> tuple[dict[str, object], list[GateReservation]]:
+    """Read open bookings and, for a check, the ledger rows that affect its limits."""
+    with path.open(encoding='utf-8') as stream:
+        if _SpendingFileVersion.from_stat(os.fstat(stream.fileno())) != version:
+            raise SpendingInputsChanged(f'{path.name} changed during the spending check')
+        result = _select_gate_spending_rows(_SpendingDocument(stream), pricing, keep_ended)
+        if _SpendingFileVersion.from_stat(os.fstat(stream.fileno())) != version or _spending_file_version(path) != version:
+            raise SpendingInputsChanged(f'{path.name} changed during the spending check')
+    return result
+
+
+def _select_gate_spending_rows(reader: _SpendingDocument, pricing: bool,
+                               keep_ended: Callable[[GateReservation], bool] | None,
+                               ) -> tuple[dict[str, object], list[GateReservation]]:
+    document: dict[str, object] = {}
+    raw_open: list[dict[str, object]] = []
+    bookings: list[GateReservation] = []
+    has_ended = False
+    reader.take('{')
+    for _ in reader.items('}'):
+        field_name = reader.value()
+        if not isinstance(field_name, str):
+            raise LedgerUnavailable('The cost ledger field name must be text')
+        reader.take(':')
+        if field_name == 'gate_reservations':
+            attempts: set[str] = set()
+            raw_open.clear()
+            bookings.clear()
+            has_ended = False
+            reader.take('[')
+            for _ in reader.items(']'):
+                row = mapping(reader.value())
+                attempt = text(row, 'attempt')
+                if attempt in attempts:
+                    raise LedgerUnavailable('duplicate gate attempt')
+                attempts.add(attempt)
+                kind = text(mapping(row['state']), 'kind')
+                if kind in ('pending', 'running'):
+                    raw_open.append(row)
+                    bookings.append(_decode_gate_reservation(row, attempt))
+                elif kind in ('terminated', 'absent'):
+                    has_ended = True
+                    if keep_ended is not None:
+                        booking = _decode_gate_reservation(row, attempt)
+                        if keep_ended(booking):
+                            bookings.append(booking)
+                else:
+                    raise LedgerUnavailable('unknown gate reservation state')
+        elif reader.peek() == '[':
+            reader.take('[')
+            if pricing or field_name in _GATE_START_FIELDS:
+                document[field_name] = [reader.value() for _ in reader.items(']')]
+            else:
+                for _ in reader.items(']'):
+                    _ = reader.value()
+        else:
+            value = reader.value()
+            if pricing or field_name in _GATE_START_FIELDS:
+                document[field_name] = value
+    if reader.peek():
+        raise LedgerUnavailable('Unexpected data after the cost ledger')
+    if document.get('version') == _GATE_START_VERSION:
+        if has_ended:
+            raise LedgerUnavailable('invalid gate start bookings')
+        document['gate_reservations'] = raw_open
+    elif document.get('version') not in (1, LEDGER_VERSION):
+        raise LedgerUnavailable('unsupported ledger version')
+    return document, bookings
+
+
 @dataclass(frozen=True)
 class _ClosedGateCharge:
     original: GateReservation
@@ -5961,7 +6066,6 @@ class GateSpendingReader:
         self._book: CostLedger = CostLedger(directory)
         self._snapshot: _SpendingFileRead[LedgerEvidence] | None = None
         self._start_record: _GateStartRecord | None = None
-        self._ledger_rows: _LedgerRows = _LedgerRows()
         self._charge_files: dict[Path, _SpendingFileRead[_ChargeFileRead]] = {}
         self._pricing: _GatePricing = _GatePricing()
 
@@ -5971,33 +6075,61 @@ class GateSpendingReader:
             version = _SpendingFileVersion.from_stat(path.stat())
             saved = self._snapshot
             if saved is None or saved.version != version:
-                document = mapping(cast(object, json.loads(_read_spending_bytes(path, version))))
+                document, bookings = _read_gate_spending_document(path, version)
                 if document.get('version') == _GATE_START_VERSION:
-                    record = _GateStartRecord.decode(document)
+                    self._start_record = record = _GateStartRecord.decode(document)
                     state = LedgerEvidence(gate_reservations=[row.reservation for row in record.bookings],
                                            gate_quota_refusals=list(record.quota_refusals))
-                    self._start_record = record
                 else:
-                    state = _decode(document, reuse=self._ledger_rows)
+                    refusals = _decode_gate_quota_refusals(document) if 'gate_quota_refusals' in document else ()
+                    state = LedgerEvidence(gate_reservations=bookings, gate_quota_refusals=list(refusals))
                     self._start_record = None
-                attempts = {row.attempt for row in state.gate_reservations}
-                for attempt in self._pricing.closed.keys() - attempts:
-                    del self._pricing.closed[attempt]
                 saved = self._snapshot = _SpendingFileRead(version, state)
             source = saved.value
-            state = replace(source, observations=source.observations.copy(), prices=source.prices.copy(),
-                            inventories=source.inventories.copy(), reconciliations=source.reconciliations.copy(),
-                            events=source.events.copy(), decision=deepcopy(source.decision),
-                            compute_requests=source.compute_requests.copy(), gate_reservations=source.gate_reservations.copy(),
-                            hana_compute=source.hana_compute.copy(), hana_storage=source.hana_storage.copy(),
-                            hana_attempts=source.hana_attempts.copy(), gate_quota_refusals=source.gate_quota_refusals.copy(),
-                            gpu_closure_copies=source.gpu_closure_copies.copy())
-            _read_hana_exclusions(state, self._book.directory)
+            state = replace(source, gate_reservations=source.gate_reservations.copy(),
+                            gate_quota_refusals=source.gate_quota_refusals.copy())
             return GateSpendingSnapshot(state, saved.version, self._read_launch_history(), self._start_record)
         except SpendingInputsChanged:
             raise
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
             raise LedgerUnavailable(f"ledger evidence is unavailable: {error}") from error
+
+    def _legacy_spending_evidence(self, snapshot: GateSpendingSnapshot, settings: SpendingSettings,
+                                  now: int, readings: Sequence[ChargeRead], request: GateReservation) -> LedgerEvidence:
+        if _spending_file_version(self._book.path) != snapshot.version:
+            raise SpendingInputsChanged('Cost files changed during the spending check')
+        bills = _shown_bills(readings, now)
+        # A billed UTC day uses the bill for ended bookings. Keep the first day that still needs estimates.
+        start = _gate_spending_start(now, settings.accounting_zone)
+        while datetime.fromtimestamp(start, UTC).date().isoformat() in bills:
+            start += 86400
+        launches = snapshot.launch_history.index.rows
+        trials = set(_gate_trials((*snapshot.evidence.gate_reservations, request)))
+
+        def keep_ended(row: GateReservation) -> bool:
+            if isinstance(row.trial, GateTrialBudget) and row.trial.trial_id in trials:
+                return True
+            if not isinstance(row.state, GateTerminated):
+                return False
+            if not bills:
+                # With no bill, reconciliation can extend the fixed reserve calculation before this month.
+                return True
+            launch = launches.get(row.attempt)
+            at = launch.at if launch is not None else row.at
+            return max(at, row.state.at) >= start
+
+        document, rows_for_limits = _read_gate_spending_document(self._book.path, snapshot.version, pricing=True,
+                                                                 keep_ended=keep_ended)
+        state = _decode(document)
+        pending = {row.attempt: row for row in snapshot.evidence.gate_reservations}
+        for row in rows_for_limits:
+            if not gate_is_open(row):
+                state.gate_reservations.append(row)
+            elif (current := pending.pop(row.attempt, None)) is not None:
+                state.gate_reservations.append(current)
+        state.gate_reservations.extend(pending.values())
+        _read_hana_exclusions(state, self._book.directory)
+        return state
 
     def read_launch_history(self) -> GateLaunchHistory:
         """Read the journal without publishing its index."""
@@ -6198,6 +6330,10 @@ class GateSpendingReader:
             now = _gate_start_time(now, state.gate_reservations)
             state.gate_quota_refusals = list(record.quota_refusals)
             _read_hana_exclusions(state, self._book.directory)
+        else:
+            state = self._legacy_spending_evidence(snapshot, settings, now, readings, request)
+            for attempt in self._pricing.closed.keys() - {row.attempt for row in state.gate_reservations}:
+                del self._pricing.closed[attempt]
         _ = self._book.reconcile_gpu_closure_copies(state, now)
         pricing = self._pricing
         if pricing.minimum_seconds != settings.box_minimum_seconds:
@@ -6240,8 +6376,6 @@ class GateSpendingReader:
         self._require_current_inputs(snapshot)
         if inputs is not None and self._book.gate_start_inputs(settings_path) != inputs:
             raise SpendingInputsChanged('Cost files changed during the spending check')
-        if record is None and reason:
-            _ = state.gate_reservations.pop(proposed_index)
         if not save or record is None or inputs is None or reason:
             return _GateBookingProjection(reason)
         daily, monthly = _gate_start_totals(state, settings, now, fixed, readings, complete)

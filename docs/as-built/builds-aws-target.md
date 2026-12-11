@@ -759,6 +759,10 @@ The start record stores the closed charges for trials with open bookings.
 The worker uses that subtotal while the spending inputs match.
 A booking for a trial without a subtotal reads that trial's ended bookings from history.
 The deployed ledger still uses version 2.
+The spending snapshot reads the version 2 JSON one booking at a time and retains open bookings and quota refusals.
+A spending check reads pricing evidence from the same version and calculates the daily, monthly, and active trial totals.
+The check keeps ended bookings that can affect unbilled days or a trial in the check.
+With no bill, it keeps ended charges that can affect reconciliation.
 
 ### Current files for a gate run
 
