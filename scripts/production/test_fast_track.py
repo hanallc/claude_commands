@@ -92,24 +92,24 @@ class ChangedValueTests(unittest.TestCase):
             output.write(json.dumps(row) + "\\n")
 '''.replace("__HANG_GUARD__", str(TEST_HANG_GUARD_SECS))
 
-FIXTURE_GATE_RUNNER = '''from collections.abc import Sequence
-import json
+FIXTURE_GATE_RUNNER = '''import json
 import os
 from pathlib import Path
-import sys
 
 from scripts.production import gate
-from scripts.test_times.gate_record import NoGateTimeLimit
 
-def run_named_modules(repo: Path, names: Sequence[str], mode: gate.SuiteMode) -> gate.GateRun:
+run_suites = gate.run_suites
+
+def run_fixture_suites(repo, *args, selected, **options):
+    assert isinstance(selected, gate.NamedModules), selected
+    names = [Path(name).relative_to("scripts").as_posix() for name in selected.paths]
     with Path(os.environ["FAST_TRACK_TEST_EVENTS"]).open("a") as output:
-        output.write(json.dumps({"kind": "gate", "cwd": str(repo), "modules": list(names)}) + "\\n")
-    # Use the gate launcher and tripwires without live admission.
-    return gate.run_suites(repo, mode=mode, machine=gate.WholeMachine(),
-                           selected=gate.NamedModules(tuple("scripts/" + name for name in names)),
-                           time_limit=NoGateTimeLimit("named modules"))
+        output.write(json.dumps({"kind": "gate", "cwd": str(repo), "modules": names}) + "\\n")
+    # Run the selected modules with the fixture's per-module output.
+    options["machine"] = gate.WholeMachine()
+    return run_suites(repo, *args, selected=selected, **options)
 
-gate.run_named_modules = run_named_modules
+gate.run_suites = run_fixture_suites
 raise SystemExit(gate.main())
 '''
 GATE_FIXTURE = f'''import os
