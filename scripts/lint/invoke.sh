@@ -575,7 +575,8 @@ buildlog_execute_step_attempt() {
 
 # Save only the attempt's local state. The caller saves the callback state.
 buildlog_save_step_attempt() {
-    declare -p attempt_resume attempt_argv PATH attempt_memory_wait attempt_status attempt_log attempt_tty
+    local attempt_retry_step=$BUILDLOG_RETRY_STEP
+    declare -p attempt_resume attempt_argv PATH attempt_memory_wait attempt_status attempt_log attempt_tty attempt_retry_step
 }
 
 run_step_attempt() {
@@ -584,9 +585,11 @@ run_step_attempt() {
     local attempt_status=0 attempt_log="" attempt_tty=0
     local -a attempt_argv=("$@")
     if [[ -n "${buildlog_attempt_file:-}" ]]; then
+        local attempt_retry_step=0
         source "$buildlog_attempt_file" || return $?
         buildlog_attempt_file=""
         attempt_wait_status=$buildlog_attempt_result
+        BUILDLOG_RETRY_STEP=$attempt_retry_step
         set -- "${attempt_argv[@]}"
     fi
     case "$attempt_resume" in

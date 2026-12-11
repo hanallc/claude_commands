@@ -94,7 +94,11 @@ resume_here() {
 }
 build_hold_wait_local() { echo "hold $attempt_resume"; resume_here; }
 buildlog_wait_for_memory() { echo memory; resume_here; }
-buildlog_retry_unstarted_step() { echo "retry $attempt_status"; resume_here; }
+buildlog_retry_unstarted_step() {
+    echo "retry $attempt_status"
+    if [[ "${TEST_RETRY:-0}" == 1 && ! -f state ]]; then BUILDLOG_RETRY_STEP=1; fi
+    resume_here
+}
 if [[ -n "${CALLBACK_PID:-}" ]]; then
     [[ "$CALLBACK_PID" == "$$" && "$WAIT_END" == "step 1" ]] || exit 99
     buildlog_resume_step_attempt "$WAIT_RESUME" "${CALLBACK_STATUS:-0}" fake 'two words' ''
@@ -112,16 +116,18 @@ fi
                 ("retry", 0, ["end 47, waited 7"]),
                 ("retry", 76, []),
             )
+            wait_script = SCRIPTS / "lib" / "wait.sh"
+            wait_settings = (f"export TEST_WAIT_SCRIPT={quote(str(wait_script))} "
+                             + f"TEST_INTERVAL={TEST_HANG_GUARD_SECS}")
             for stage, callback_status, after_resume in cases:
                 with self.subTest(stage=stage, callback_status=callback_status):
                     if (root / "state").exists():
                         (root / "state").unlink()
                     if (root / "checked").exists():
                         (root / "checked").unlink()
-                    wait_script = SCRIPTS / "lib" / "wait.sh"
                     script = "\n".join((
-                        f"export TARGET={stage} TEST_WAIT_SCRIPT={quote(str(wait_script))}",
-                        f"export TEST_INTERVAL={TEST_HANG_GUARD_SECS} CALLBACK_STATUS={callback_status}",
+                        wait_settings,
+                        f"export TARGET={stage} CALLBACK_STATUS={callback_status}",
                         "exec bash attempt.sh",
                     ))
                     result = self.shell(script, root)
@@ -140,6 +146,14 @@ fi
                     self.assertEqual(result.stdout.splitlines(), expected)
                     self.assertTrue((root / "state").is_file())
                     self.assertEqual(list(root.glob("lint_invoke.*.log")), [])
+            (root / "state").unlink()
+            result = self.shell("\n".join((wait_settings, "export TARGET=retry TEST_RETRY=1",
+                                          "exec bash attempt.sh")), root)
+            self.assertEqual(result.returncode, 47, result.stdout + result.stderr)
+            attempt = ["+ fake two words ", "hold initial_hold", "begin", "memory",
+                       "run fake two words ", "retry 47"]
+            self.assertEqual(result.stdout.splitlines(), attempt * 2 + ["end 47, waited 7"])
+            self.assertEqual(list(root.glob("lint_invoke.*.log")), [])
 
     def test_clippy_fix_preserves_extra_lints_and_run_status(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
