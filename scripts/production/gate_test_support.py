@@ -560,7 +560,8 @@ class MergeGateFixture(unittest.TestCase):
         # prepared copy and placement. A gate under test then asks the caller's queue for a placement.
         # A test run from a session also inherits that session's owner, which the fixture queue cannot resolve.
         # The fixture gets the owner that a gate box gives a module.
-        for key in ("BASH_ENV", "STAFF_CONFIG", *CALLER_RUN_VARIABLES, *admission_records.OWNER_VARIABLES):
+        for key in ("BASH_ENV", "STAFF_CONFIG", admission_client.RESERVED_STEP_ENV, gate.GUEST_GATE_PARENT_PID,
+                    *CALLER_RUN_VARIABLES, *admission_records.OWNER_VARIABLES):
             _ = environment.pop(key, None)
         environment.update(admission_records.named_owner(environment, gate.GATE_MODULE_OWNER))
         environment.update(cls.fixture_configuration(configuration))

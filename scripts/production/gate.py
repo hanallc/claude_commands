@@ -1545,6 +1545,7 @@ def start_gate_job(suite: str, path: Path, argv: Sequence[str], repo: Path,
 
 
 GATE_MODULE_OWNER = "gate module"
+GUEST_GATE_PARENT_PID = "GATE_GUEST_PARENT_PID"
 _MODULE_CALLER_VARIABLES = frozenset({
     *copies.CALLER_ROUTE_VARIABLES,
     CODE_MODE_ENV, BERTH_SESSION_ENV, session_folder.FOLDER_ENV,
@@ -2511,6 +2512,8 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         deadline = began + time_limit.seconds if isinstance(time_limit, gate_record.GateTimeLimit) else float("inf")
         initial_hold_seconds = hold.seconds if hold is not None else 0.0
         environment = {**os.environ, "TMPDIR": str(temporary), "BUILDLOG_CALLER": mode.value}
+        if not shared and isinstance(suite_location, (GateBoxParent, MacLinuxGuestGateParent)):
+            environment[GUEST_GATE_PARENT_PID] = str(os.getpid())
         if placed:
             for name in ("BUILDLOG_PLACEMENT_FILE", "BUILDLOG_PLACEMENT_EPISODE", "BUILDLOG_PLACEMENT_SIDECAR"):
                 _ = environment.pop(name, None)
@@ -5366,9 +5369,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _ = scope.enter_context(first_step.report_parent_gate_targets(parent))
                 target = ParentGateAssignment()
             elif needs_placement and not args.prepared_copy:
-                if "GATE_PARENT_PID" in os.environ:
+                if guest_parent := os.environ.get(GUEST_GATE_PARENT_PID):
+                    from scripts.build_hold import build_hold
+
+                    ancestors = build_hold.caller_processes(build_hold.PROC_ROOT, os.getppid())
+                    if not any(str(process.pid) == guest_parent for process in ancestors):
+                        raise GateAssignmentRefused("The guest gate parent is stale or unavailable")
+                    target = ParentGateAssignment()
+                elif "GATE_PARENT_PID" in os.environ:
                     raise GateAssignmentRefused("The gate parent has no queue reservation")
-                return submit_committed_gate(git_files.locate(source).toplevel, arguments, args.modules)
+                else:
+                    return submit_committed_gate(git_files.locate(source).toplevel, arguments, args.modules)
             elif not args.nightly and not args.types_only:
                 target = checked_gate_target(args)
                 if test_mode and isinstance(target, NoGateAssignment):
