@@ -1269,14 +1269,13 @@ Git, executable stand-ins, and selected unit and child-handoff cases retain real
 
 ### Land line
 
-The showrunner records the producer's go for the exact commit with `add --approved-by` or `approve --by`.
-`list` shows why a row cannot enter a group.
-It shows `waits for approve` when the row needs approval.
-It adds `by <producer>` when it can find the linked List item's producer.
+The land line claims, tests and merges a row with no producer go.
+`add --approved-by` and `approve --by` still record a go for an exact commit; a group member keeps it only for that commit.
+`list` shows why a row cannot enter a group. It shows no `waits for approve` reason.
 `migrate` converts a free old row into one request per commit under the queue lock.
 Each request gets a stable ID when it enters the line.
 Migration gives each resulting request a new ID.
-The showrunner supplies the target and any missing invocation, then records approval for each exact commit.
+The showrunner supplies the target and any missing invocation.
 `next` is an alias for `claim-group`. It prints the group ID, or prints nothing when no rows qualify.
 A group ID holds the claim second and the first row's commit. When that ID exists, the group takes the next free second.
 `take-bump` saves the approved single checkpoint claim before it removes the row.
