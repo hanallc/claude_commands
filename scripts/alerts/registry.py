@@ -333,7 +333,7 @@ SECTIONS: tuple[Section, ...] = (
               "Recovered", ADMISSION),
         Alert(59, "Source refusal", "Admission refuses a source", NONE, "bob", _fixed("Once per key"), "—", ADMISSION),
         Alert(60, "Memory stop", "earlyoom or the OOM killer stops build steps", NONE, "bob, builds",
-              _fixed("Once per boot"), "—", "scripts/buildlog/memory_stop.py"),
+              _fixed("Each stop"), "—", "scripts/buildlog/memory_stop.py"),
         Alert(61, "Gate memory stop", "A gate module is stopped for memory", NONE, "sdlc", _fixed("Each stop"), "—",
               GATE),
         Alert(62, "Gate time limit", "A gate run reaches its time limit", NONE, "Run owner", _fixed("Once per repo"),

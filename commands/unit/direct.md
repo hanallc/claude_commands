@@ -145,7 +145,8 @@ Answer with `worker.py answer <name> --text "<answer>"`. Keep the same pass.
 An unexpected screen prompt ends no turn, and the director finds it only when it reads the pane.
 Exit 6 means busy before submission. Exit 7 means retained. Exit 8 means uncertain.
 A failed delivery command returns an error even when the transcript contains the prompt.
-A repeated launcher reads the receipt and returns without another prompt.
+Each assign call opens a new pass and submits its prompt, even when the prompt file ran before.
+An open pass with no delivered prompt recovers only through `worker.py restore`.
 Read-only pane reviewers post no board lines and run no suites.
 The director or a writer handles required board posts and suites.
 A pane worker has no in-turn compaction option.
@@ -153,7 +154,7 @@ Codex keeps its own full-window limit.
 
 The completion hook closes a worker pane after DONE. Shutdown retains the worker's row and native conversation.
 Restore resumes only conversations with active dispatches through `worker.py restore`. Idle workers stay closed until their next assign.
-Restore reads the role and active pass from the recorder, then reuses the saved launcher command.
+Restore reads the role and active pass from the recorder, then reruns the saved launcher command with `--retry-pass <pass id>`.
 It reads the transcript before input and never submits the same dispatch twice.
 An account move resumes an open or stopped worker on the new account in its same pane and closes no pane.
 An idle worker's next assign opens its conversation on the current role account.
@@ -235,7 +236,8 @@ turn's final line names which one**:
 `— holding: waiting on <what is running>` · `gate: <name>` · `decision: <question>` ·
 `blocked: <cause>` · `done: run summary emitted`
 
-In idle update mode (<IdleUpdate/>), a turn with no text for nate carries this line only.
+When you have no text for nate, end the turn with this status line only.
+When you wait for nate, let the List carry the result.
 
 The closed list:
 
@@ -545,10 +547,6 @@ Read `~/.claude/docs/direct/authorization.md` in full when an action needs user 
 
 @~/.claude/docs/decision_criteria.md
 
-Your text to nate while he is away follows this import:
-
-@~/.claude/docs/idle_update.md
-
 <DecisionRouting>
 For every decision raised by review, repair, or phase review:
 
@@ -556,7 +554,8 @@ For every decision raised by review, repair, or phase review:
   split, merge, or renumber phases; preserve scope, API, invariants, tests, and
   ownership. Update affected Work Orders and continue automatically.
 - If current-phase correctness has at least two buildable unresolved answers,
-  apply <DecisionEconomy/>; stop and ask only when the tradeoff survives it.
+  apply <DecisionEconomy/>; when the tradeoff survives it, a production unit files it
+  with `/unit:question`; a director with no parent showrunner asks the user. End the turn with `decision:`.
 - If only a later phase is affected, write a `**Pending decision:**` block using
   `~/.claude/docs/direct_plan_format.md`, report the deferral, and continue.
   That phase's pre-dispatch check will stop on it.

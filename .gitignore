@@ -22,6 +22,8 @@
 /config/models.conf.*
 !docs/
 !docs/**
+docs/plans/*.md.before-764
+docs/plans/item154-*.md
 docs/plans/*-log.md
 docs/plans/*-production-live.md
 !scripts/
