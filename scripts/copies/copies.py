@@ -56,6 +56,7 @@ from scripts.build_queue.admission_records import (
     ActiveGate, CopyAdmissionRefused as CopyAdmissionRefused, CopyError as CopyError, ItemRecord, checked_owner,
     copy_owner_admission, default_owner, precheck_copy_owner as precheck_copy_owner, recorded_owner as recorded_owner,
 )
+from scripts.production import item_refs
 from scripts.production.staff import CopyOwner, RoleCopyOwner, StaffCopyOwner, StaffRow, copy_owner
 from scripts.lib.build_steps import (
     GATE_PRELAUNCH_REFUSED_STATUS, GATE_SCRIPTS,
@@ -551,14 +552,12 @@ def delivery_job_item(revision: str) -> ItemRecord | None:
 
 
 def commit_job_item(message: str) -> ItemRecord | None:
-    from scripts.production import merge_records
-
     subject = message.partition("\n")[0]
     phase = re.fullmatch(r"Merge .+ phase (\S+)(?: shrink| as-built)? \([0-9a-f]+\) into \S+", subject)
-    items = merge_records.resolve_items("", (message,), (subject,))
+    items = item_refs.resolve_items("", (message,), (subject,))
     if len(items) == 1:
         return submitted_item(items[0])
-    if not items and phase and (item := merge_records.phase_item(phase[1])):
+    if not items and phase and (item := item_refs.phase_item(phase[1])):
         return ItemRecord(item, "PHASE")
     return None
 
@@ -633,11 +632,8 @@ def resolve_item(value: str | None, command: Sequence[str] = (), *, owner: str =
             return item
     if inherited is not None and inherited.item:
         return inherited
-    if phase:
-        from scripts.production.merge_records import phase_item
-
-        if item := phase_item(phase):
-            return ItemRecord(item, "PHASE")
+    if phase and (item := item_refs.phase_item(phase)):
+        return ItemRecord(item, "PHASE")
     if run is None and (reference := owner or os.environ.get("BUILDLOG_OWNER_STAFF_ID") or staff.caller_identity()):
         with suppress(staff.StaffUnreadable):
             row = staff.local_snapshot().owner_of(reference)
@@ -648,9 +644,7 @@ def resolve_item(value: str | None, command: Sequence[str] = (), *, owner: str =
 
         with suppress(ValueError, recorder_state.OldRecorderState):
             if phases := recorder_state.read_open_phase_ids(run):
-                from scripts.production.merge_records import phase_item
-
-                items = {item for name in phases if (item := phase_item(name))}
+                items = {item for name in phases if (item := item_refs.phase_item(name))}
                 if len(items) == 1:
                     return ItemRecord(items.pop(), "PHASE")
     if merge_source is not None and revision:
