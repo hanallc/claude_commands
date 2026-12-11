@@ -271,16 +271,18 @@ class MachineWatchTests(NotificationGuardedTestCase):
 
     def publish_view(self, waiting: tuple[float, ...], running: tuple[str, ...] = (), *,
                      eligibility: placement.HostEligibility = QUOTA_WAIT, backup_ready: bool = False,
-                     fresh_until: float = math.inf) -> None:
-        """Register claude-aws and publish a queue view: one claude-aws candidate for each wait start, and the target
-        of each running step. The config fixture leaves the scaler out of the targets."""
+                     fresh_until: float = math.inf, local_only: bool = False) -> None:
+        """Register the scaler and publish a queue view with one row for each wait."""
         _ = write_config_fixture(self.root / "config/build_targets.conf",
                                  "targets=claude-aws,mac,mac-linux,natedev\n")
         candidate = SimpleNamespace(destination=SimpleNamespace(target="claude-aws"), eligibility=eligibility)
         local = SimpleNamespace(destination=SimpleNamespace(target="natedev"),
             eligibility=placement.AllowedHost() if backup_ready else placement.TemporaryExclusion("off"))
+        candidates = (local,) if local_only else (candidate, local)
+        gate_targets = placement.GateTargets(("natedev",), (), caller_supplied=True) if local_only else None
         view = SimpleNamespace(
-            waiting=tuple(SimpleNamespace(since=since, placement_candidates=(candidate, local)) for since in waiting),
+            waiting=tuple(SimpleNamespace(since=since, placement_candidates=candidates, gate_targets=gate_targets)
+                          for since in waiting),
             running=tuple(SimpleNamespace(assignment_target=target) for target in running))
         published = SimpleNamespace(fresh_until=fresh_until, reading=SimpleNamespace(view=view))
         _ = self.enterContext(mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=published))
@@ -356,9 +358,9 @@ class MachineWatchTests(NotificationGuardedTestCase):
         _ = (holds / "nate").write_text("2026-11-23T00:00:00Z kernel update\n")
         self.assertFalse(mac_test.machine_switched_off("claude-aws"))
 
-    def test_aws_switched_off_sends_nothing(self) -> None:
+    def test_aws_switched_off_sends_nothing_while_a_backup_is_on(self) -> None:
         notice = self.notice("claude-aws")
-        self.publish_view((START,))
+        self.publish_view((START,), eligibility=placement.TemporaryExclusion("off"))
         self.assertFalse(mac_test.machine_switched_off("claude-aws"))
         _ = write_config_fixture(self.root / "config/build_targets.conf", "enabled.claude-aws=off\n")
         self.assertTrue(mac_test.machine_switched_off("claude-aws"))
@@ -366,6 +368,41 @@ class MachineWatchTests(NotificationGuardedTestCase):
             self.watch("claude-aws", now)
         self.assertEqual(self.commands, [])
         self.assertFalse((self.paths.state / "claude-aws.json").exists())
+
+    def test_all_gate_targets_off_sends_one_blocked_notice_per_receiver(self) -> None:
+        registry = self.root / "config/build_targets.conf"
+        notice = self.paths.state / "claude-aws.json"
+        for switch_closed in (True, False):
+            with self.subTest(switch_closed=switch_closed):
+                self.commands.clear()
+                self.texts.clear()
+                self.publish_view((START,), eligibility=placement.TemporaryExclusion("off"), local_only=not switch_closed)
+                _ = write_config_fixture(registry,
+                    "enabled.claude-aws=off\nenabled.natedev=off\nenabled.mac-linux=off\n" if switch_closed else
+                    "lanes.claude-aws.claude_commands=0\nlanes.natedev.claude_commands=0\nlanes.mac-linux.claude_commands=0\n"
+                    + "enabled.claude-aws=on\nenabled.natedev=on\nenabled.mac-linux=on\n")
+
+                self.watch("claude-aws", START)
+                self.watch("claude-aws", START + 60)
+                self.assertEqual(self.receivers(), ["bob", "builds"])
+                self.assertIn("has blocked steps for 0 min", self.texts[0])
+                self.assertIn("All gate targets are off.", self.texts[0])
+                self.assertEqual(self.option("--key"), f"machine-watch-claude-aws-{int(START)}")
+
+                _ = write_config_fixture(registry,
+                    "enabled.claude-aws=off\nenabled.natedev=on\nlanes.natedev.claude_commands=1\n")
+                self.watch("claude-aws", START + 120)
+                self.assertEqual(self.receivers(), ["bob", "builds"])
+                self.assertFalse(notice.exists())
+
+    def test_all_gate_targets_off_needs_a_fresh_wait(self) -> None:
+        registry = self.root / "config/build_targets.conf"
+        _ = write_config_fixture(registry, "enabled.claude-aws=off\nenabled.natedev=off\nenabled.mac-linux=off\n")
+        for waits, fresh_until in (((), math.inf), ((START,), START - 1)):
+            with self.subTest(waits=waits):
+                self.publish_view(waits, eligibility=placement.TemporaryExclusion("off"), fresh_until=fresh_until)
+                self.watch("claude-aws", START)
+                self.assertEqual(self.receivers(), [])
 
     def test_alert_66_switch_stops_the_aws_capacity_notice(self) -> None:
         config = self.root / "config"

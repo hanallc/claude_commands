@@ -483,7 +483,8 @@ Normal runs and the nightly job use the queue's target choice.
 
 Alert 66 includes the AWS wait reason.
 It sends at once for the daily limit or a retry limit when no backup can take the run.
-The machine watch clears its notice when the AWS switch is off.
+When every gate target is off, Alert 66 reports waiting gates as blocked at once.
+When another gate target is on, a closed AWS switch clears the AWS notice.
 A capacity refusal uses `excluded_notice_seconds`.
 
 The queue checks slot availability and daily spending room before it grants AWS.

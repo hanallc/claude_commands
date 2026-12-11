@@ -418,7 +418,27 @@ def newest_good_start() -> float:
     return evidence.get("last_good_at", 0.0) if evidence["kind"] == "refused" else 0.0
 
 
-def scaler_reading(target: ScalerTarget, now: float) -> Reading:
+ALL_GATE_TARGETS_OFF = "All gate targets are off"
+
+
+def blocked_gate_scalers(registry: conf.ConfigRead) -> tuple[str, ...]:
+    """Return the gate scalers in registry order when all gate lanes are closed."""
+    from scripts.build_targets import target_config
+    from scripts.build_targets.gate_targets import gate_reason_label
+
+    try:
+        targets = target_config.read_registered_targets(purpose=target_config.RegistryRead.STRICT_PLACEMENT,
+                                                        configuration=registry)
+        gates = tuple(target for target in targets if gate_reason_label(registry, target) is not None)
+        if all(isinstance(target_config.enabled_lane_limit(registry, target.name, "claude_commands", required=True),
+                          target_config.ClosedLane) for target in gates):
+            return tuple(target.name for target in gates if isinstance(target, target_config.ScalerTarget))
+    except conf.Unusable:
+        pass
+    return ()
+
+
+def scaler_reading(target: ScalerTarget, now: float, *, blocked_scalers: tuple[str, ...] = ()) -> Reading:
     """Read the published queue view, the same read as the Builds page (List 948).
 
     A running step clears waits that can recover without a person. A stale view keeps the saved state.
@@ -433,6 +453,17 @@ def scaler_reading(target: ScalerTarget, now: float) -> Reading:
     if published.fresh_until < now:
         return NO_CHANGE
     view = published.reading.view
+    if blocked_scalers:
+        blocked = [step.since for step in view.waiting
+                   if (step.gate_targets is not None and step.gate_targets.names)
+                   or any(candidate.destination.target in blocked_scalers
+                          and not isinstance(candidate.eligibility, placement.FixedExclusion)
+                          for candidate in step.placement_candidates)]
+        if not blocked:
+            return NO_OUTAGE
+        since = min(blocked)
+        return Outage(AwsStepsWait(len(blocked), (ALL_GATE_TARGETS_OFF,), True, since), since)
+
     running = any(step.assignment_target == target.name for step in view.running)
     starts: list[float] = []
     immediate_starts: list[float] = []
@@ -488,6 +519,8 @@ def cause_text(cause: Unusable | StepsWait | AwsStepsWait) -> str:
         return text if text.endswith(".") else text + "."
     waiting = mac_idle_alert.waiting_steps_text(cause.count)
     if isinstance(cause, AwsStepsWait):
+        if cause.reasons == (ALL_GATE_TARGETS_OFF,):
+            return f"{waiting}. {ALL_GATE_TARGETS_OFF}."
         reasons = " / ".join(display_field(reason).rstrip(".") for reason in cause.reasons)
         return f"{waiting} for it. AWS reports {reasons}." if reasons else f"{waiting} for it."
     return f"{waiting} for it, and nobody turned it off."
@@ -536,7 +569,7 @@ def notice_kind(transport: Transport,
 
 
 # The Machine down, Mac held but idle and AWS machine watch rows on the Alerts page (scripts/alerts/registry.py).
-# The machine switch enabled.<machine> is the one switch per machine: a machine that is off sends nothing.
+# The machine switch suppresses its notice unless every Claude gate target is off.
 MACHINE_DOWN_ALERT = 1
 HELD_IDLE_ALERT = 2
 AWS_ALERT = 66
@@ -625,8 +658,8 @@ def watch_idle_block(machine: str, paths: WatchPaths, now: float, notice: float)
 
 
 def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, settings: conf.ConfigRead) -> None:
-    """Apply the one rule to one machine."""
-    from scripts.build_targets.target_config import SshTarget, uses_legacy_mac_layout
+    """Apply the notice rule to one machine."""
+    from scripts.build_targets.target_config import ScalerTarget, SshTarget, uses_legacy_mac_layout
     from scripts.mac_test import mac_test
     from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 
@@ -638,9 +671,10 @@ def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, setti
             # A failed block check must not stop the outage notice below.
             print(f"Machine watch: {target.name} block check failed: {error}", file=sys.stderr)
     path = paths.state / f"{target.name}.json"
-    if mac_test.machine_switched_off(target.name):
-        # A switched-off machine ends a sent notice, so a new outage sends again when the switch is on.
-        # A block or a hold does not stop the notice: an outage with the switch on is an error (List 2531).
+    blocked_scalers = blocked_gate_scalers(settings) if isinstance(target, ScalerTarget) else ()
+    # Only the first scaler reports a block that affects the complete gate queue.
+    reports_block = bool(blocked_scalers and target.name == blocked_scalers[0])
+    if not reports_block and (mac_test.machine_switched_off(target.name) or target.name in blocked_scalers):
         path.unlink(missing_ok=True)
         return
     saved = read_notice(path, include_waiting_since=True)
@@ -656,7 +690,8 @@ def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, setti
         else:
             awaiting_guest_answer = True
     transport = transport_for(target)
-    reading = read_machine(target, transport, paths, now)
+    reading = (scaler_reading(target, now, blocked_scalers=blocked_scalers)
+               if reports_block and isinstance(target, ScalerTarget) else read_machine(target, transport, paths, now))
     if awaiting_guest_answer and (not isinstance(reading, Outage) or not isinstance(reading.cause, Unusable)):
         reading = Outage(Unusable("Builds could not connect to it (no fresh answer)"), FIRST_SEEN)
     if isinstance(reading, NoChange):
