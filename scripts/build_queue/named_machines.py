@@ -189,9 +189,14 @@ def _local_by_code(request: wire.PlacementRequest, reading: FixedReading | None)
 def only_local(reading: FixedReading) -> bool:
     """True when the reading allows no machine but natedev, and no exclusion is a failed read of the queue's files.
 
-    An empty reading or a failed read proves no local claim (bob 00:54, point 4).
+    An empty reading or a failed read proves no local claim (bob 00:54, point 4). A configuration with no local
+    target has no natedev, so it proves none either: a Mac-only guest still places its Mac steps.
     """
-    return not any(target != local_machine()
+    try:
+        local = local_machine()
+    except target_config.ConfigError:
+        return False
+    return not any(target != local
                    and (isinstance(eligibility, placement.AllowedHost) or eligibility.reason in READ_FAILURES)
                    for target, eligibility in reading.items())
 

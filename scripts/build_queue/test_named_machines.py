@@ -338,8 +338,11 @@ class NamedMachineServiceTests(unittest.TestCase):
                 case.role_for(unit)
                 route = target_config.LOCAL_CALLER if local else target_config.ANY_ELIGIBLE_TARGET
                 request = case.request(names=None, route=route, local_from_configuration=local)
+                # The step's repository is a configured repository: a local claim reads only those (bob 00:54, point 1).
                 with mock.patch.object(build_targets, "current_fixed_eligibility", return_value=reading), \
-                        mock.patch.object(named_machines, "local_machine", return_value="natedev"):
+                        mock.patch.object(named_machines, "local_machine", return_value="natedev"), \
+                        mock.patch.object(build_folders, "repo_word", return_value="hana"), \
+                        mock.patch.object(build_folders, "verified_main_checkouts", return_value={"hana": case.fixture.root}):
                     self.assertEqual(named_refusals(case.replies(request)), expected)
 
     def test_the_configured_default_and_a_producer_pass(self) -> None:
