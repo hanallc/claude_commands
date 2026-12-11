@@ -1406,8 +1406,9 @@ subprocess.run(["git", "commit", "-m", "Format the part"], check=True, timeout=T
         self.assertEqual(result.returncode, 1, self.last_batch_output)
         recovered = self.group()
         self.assertEqual(recovered.group_id, interrupted.group_id)
-        self.assertEqual(recovered.ledger, interrupted.ledger)
-        self.assertEqual(len(self.gates), previous_calls)
+        # The resume keeps the ledger and does not test alpha again. Plain halving tests beta alone after alpha.
+        self.assertEqual(recovered.ledger[:len(interrupted.ledger)], interrupted.ledger)
+        self.assertTrue(all(call.present == frozenset({"beta"}) for call in self.gates[previous_calls:]), self.gates[previous_calls:])
         self.outcomes(alpha=merge_bisect.Outcome.SENT_BACK, beta=merge_bisect.Outcome.SENT_BACK)
         with patch.dict("os.environ", {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
             self.assertEqual(land_queue.read_items(), [row])

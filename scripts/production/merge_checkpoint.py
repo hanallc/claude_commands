@@ -5135,25 +5135,15 @@ def _publish_group_part(batch: _GroupBatch, group: merge_group_record.GroupRecor
 
 def _group_return_log(group: merge_group_record.GroupRecord, plan: merge_bisect.Plan,
                       decision: merge_bisect.RowResult) -> str:
+    """The log of the run that sent the row back: a conflict, or the row alone on the tip with a stable failure."""
     if decision.conflict is not None:
         return str(_group_log(group, group.conflict_run_id(decision.conflict)))
 
-    main_run = merge_bisect._run(  # pyright: ignore[reportPrivateUsage]
-        plan, merge_bisect.Purpose.CONFIRM_MAIN, (decision.row,), on_main=True)
     history = merge_bisect._History(plan)  # pyright: ignore[reportPrivateUsage]
-    isolated = history.complete[plan.main_commit, main_run.rows, plan.scope]
-    if decision.outcome is merge_bisect.Outcome.NEEDS_REBASE:
-        return str(_group_log(group, group.evidence_id(isolated.run_id)))
-
-    tested = isolated.gate
-    if not decision.evidence <= merge_bisect._stable(history, tested):  # pyright: ignore[reportPrivateUsage]
-        # The planner also accepts a failure on the tip that adds only the row's ancestors to pinned main.
-        ancestors = tuple(row for row in main_run.rows if row != decision.row)
-        base = history.complete[plan.main_commit, ancestors, plan.scope].gate.commit
-        tested = next(observation.gate for (tip, rows, scope), observation in history.complete.items()
-                      if tip == base and scope == plan.scope and decision.row in rows
-                      and all(row in main_run.rows for row in rows)
-                      and decision.evidence <= merge_bisect._stable(history, observation.gate))  # pyright: ignore[reportPrivateUsage]
+    # Plain halving decides a row on the tip of the rows merged before it, not on pinned main.
+    tested = next(observation.gate for (_, rows, scope), observation in history.complete.items()
+                  if rows == (decision.row,) and scope == plan.scope
+                  and decision.evidence <= merge_bisect._stable(history, observation.gate))  # pyright: ignore[reportPrivateUsage]
     run_id = next(entry.run_id for entry in reversed(group.ledger)
                   if entry.tree == tested.tree and isinstance(entry.result, merge_bisect.Failed)
                   and any(entry.command == command and name in entry.result.names for command, name in decision.evidence))

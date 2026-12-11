@@ -286,10 +286,6 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Copy command output in fixed chunks.",
     ),
     InternalLiteral(
-        "scripts/production/merge_bisect.py", "SUBSET_CANDIDATE_LIMIT",
-        "Cap the subset candidates checked. The subset run limit awaits Nate's approval of merge_groups.subset_run_limit.",
-    ),
-    InternalLiteral(
         "scripts/production/merge_checkpoint.py", "BATCH_RESUME_MAX_BYTES",
         "Bound the bytes read from a saved batch record while the origin ledger is locked.",
     ),
