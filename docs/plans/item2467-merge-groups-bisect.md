@@ -503,3 +503,11 @@ Order: dwight, Dec 11 10:42 HKT, after morty's answer with nate's List 2607 word
 - P1-5: a row with no Change-Review line, or a closing row outside its scope, returns alone. The group continues.
 - P2-6: a direct batch claims its clear requested rows when one requested row fails its own check.
 - P2-7: the claim fetches the commits of ready rows, not only of approved rows.
+
+**Repair round 2** (dwight, Dec 11 13:08 HKT; astra review of a0341a86bc, /tmp/claude/astra/20261211T050322Z-2495017/review.md). Each fix has a test that fails first.
+- P1-1: a review list that was not written fails the publisher exit status, so the merge run cannot finish.
+- P1-2: a carried item with only a `Change-Review: none` line gets a text entry.
+- P1-3: an item cell names a carried item too. A checkpoint line with the same change title replaces the ancestor line.
+- P1-4: the conflict check reads the message of a delivered merge commit from Git.
+- P1-5: a row with review lines on a merge commit returns alone. The group continues.
+- P2-6: the gate jobs use the saved queue item of the row.

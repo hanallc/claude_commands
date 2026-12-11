@@ -114,6 +114,20 @@ class MergeRecordTests(unittest.TestCase):
         self.assertEqual(merge_records.delivery_items(self.repo, DeliveryKind.MERGE, tip, f"{merge}^1", phase="l6"),
                          ("L6",))
 
+    def test_an_item_named_phase_does_not_hide_a_different_trailer_on_a_delivered_merge_commit(self) -> None:
+        # astra round 2 P1-4 (List 2467): the incoming list has no merge commits, so the check reads the commit itself.
+        base = self.git("rev-parse", "HEAD")
+        _ = self.git("checkout", "-q", "-b", "unit-l6")
+        _ = self.commit("l6.txt", "work")
+        _ = self.git("checkout", "-q", "-b", "side", base)
+        _ = self.commit("side.txt", "side work")
+        _ = self.git("checkout", "-q", "unit-l6")
+        _ = self.git("merge", "-q", "--no-ff", "-m", "checkpoint(l6): phase l6\n\nChange-Review-Item: L9", "side")
+        source = self.git("rev-parse", "HEAD")
+        _ = self.git("checkout", "-q", "main")
+        with self.assertRaisesRegex(MergeRecordRefused, "names L9, but its phase l6 names L6"):
+            _ = merge_records.delivery_items(self.repo, DeliveryKind.MERGE, source, base, phase="l6", list_item="L6")
+
     def test_the_delivery_record_uses_the_checked_items_and_does_not_resolve_again(self) -> None:
         # A group checks the items of a row once. A later merge can carry an ancestor that names another item.
         source, merge = self.unit_merge("work for List 9\n\nChange-Review-Item: L5")

@@ -518,12 +518,27 @@ with patch.object(change_review, "publication_changes", side_effect=staff.StaffU
     raise SystemExit(merge_checkpoint._publish_review_command(sys.argv[2:]))
 """):
             result = self.run_checkpoint(checkpoint).process
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # A list that was not written fails the run, so the merge cannot finish without its entries (astra P1-1).
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("change review: failed", result.stdout)
         self.assertIn("retry after the repair", result.stdout)
         self.assertEqual(self.git("rev-parse", "HEAD"), merge)
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), merge)
         self.assert_entries_added(review, merge)
+
+    def test_a_list_write_failure_fails_the_merge_run(self) -> None:
+        # astra round 2 P1-1 (List 2467): the publisher exit status carries a list that was not written.
+        _, checkpoint = self.review_checkpoint("A change | Open it | Result")
+        with self.review_publisher("""\
+from pathlib import Path
+failed = change_review.ReviewListWriteFailed(Path(sys.argv[3]), [], OSError("disk full"))
+with patch.object(change_review, "list_ready_rows", side_effect=failed):
+    raise SystemExit(merge_checkpoint._publish_review_command(sys.argv[2:]))
+"""):
+            result = self.run_checkpoint(checkpoint).process
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("not written: disk full", result.stdout)
+        self.assertIn("publication exited 1", result.stdout + result.stderr)
 
     def test_handoff_reports_the_review_list_when_publication_fails(self) -> None:
         review, checkpoint = self.review_checkpoint("A change | Open it | Result")

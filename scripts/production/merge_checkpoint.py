@@ -67,7 +67,8 @@ def _publication_list(sources: Iterable[Path], record: staff.StaffSnapshot | Non
 def _write_publication_changes(repo: Path, production: Path, branch: str, doc: Path, report_unchanged: bool,
                                record: staff.StaffSnapshot | None,
                                known_producer: change_review.KnownMergeProducer | change_review.UnknownProducer,
-                               limit: change_review.ScanLimit | None = None) -> None:
+                               limit: change_review.ScanLimit | None = None) -> bool:
+    """Write the entries and report them. Return False when a list was not written (List 2467, astra P1-1)."""
     from scripts.production import change_review
 
     failure = ""
@@ -83,7 +84,7 @@ def _write_publication_changes(repo: Path, production: Path, branch: str, doc: P
         failure = f"{error.list_path} not written: {error}; retry after the repair"
     except (change_review.ChangeReviewError, OSError) as error:
         step_report.report("change review", "failed", f"{doc} not written: {error}; retry after the repair")
-        return
+        return False
     rows_by_list: dict[Path, list[str]] = {}
     for row in rows:
         rows_by_list.setdefault(row.list_path, []).append(row.markdown)
@@ -102,6 +103,7 @@ def _write_publication_changes(repo: Path, production: Path, branch: str, doc: P
                             + f"{limit.left} older merge(s) left for the next merge run"))
     if failure:
         step_report.report("change review", "failed", failure)
+    return not failure
 
 
 def _publish_review_command(arguments: list[str]) -> int:
@@ -125,6 +127,7 @@ def _publish_review_command(arguments: list[str]) -> int:
     record = replace(staff.StaffSnapshot.decode(payload), production=cast(bool, args.production_staff)) if payload else None
     production = cast(Path, args.production)
     report_unchanged = not cast(bool, args.quiet)
+    written = True
     for review_list in _publication_list(cast(list[Path], args.review_doc) or [production], record, report_unchanged):
         from scripts.production import change_review
 
@@ -134,9 +137,10 @@ def _publish_review_command(arguments: list[str]) -> int:
         seconds = cast(float | None, args.scan_seconds)
         required = frozenset(cast(list[str], args.require_merge))
         limit = change_review.ScanLimit(started + seconds, required) if seconds is not None else None
-        _write_publication_changes(cast(Path, args.repo), production, cast(str, args.branch), review_list.path,
-                                   report_unchanged, record, known, limit)
-    return 0
+        # A list that was not written fails the publication, so the merge run cannot finish without its entries.
+        written = _write_publication_changes(cast(Path, args.repo), production, cast(str, args.branch),
+                                             review_list.path, report_unchanged, record, known, limit) and written
+    return 0 if written else 1
 
 
 if __name__ == "__main__" and sys.argv[1:2] == ["--publish-review"]:
@@ -1067,6 +1071,9 @@ def change_review_commits(request: MergeRequest) -> list[change_review.Commit]:
     try:
         commits = change_review.unit_commits(request.production.checkout, request.commit, previous,
                                              request.production.merge_branch)
+    except change_review.MergeLinesRefused as error:
+        # A unit input fault returns this row alone; the other rows continue (List 2467, astra P1-5).
+        raise _MergeInputRefused("change review", "held", str(error), change_review.HELD_NEXT_STEP) from error
     except change_review.ChangeReviewError as error:
         raise checkpoint_gate.Stop("change review", "failed", str(error), "the showrunner will inspect the failed command") from error
     if refused := change_review.missing(commits):
@@ -1108,8 +1115,8 @@ def record_publication_changes(production: ProductionDocument, *, report_unchang
                                known_producer: change_review.KnownMergeProducer | change_review.UnknownProducer = change_review.UNKNOWN_PRODUCER) -> None:
     """Scan the destination branch after promotion and route rows by producer."""
     for review_list in _publication_list(review_docs or (production.doc,), record, report_unchanged):
-        _write_publication_changes(production.checkout, production.doc, production.merge_branch, review_list.path,
-                                   report_unchanged, record, known_producer)
+        _ = _write_publication_changes(production.checkout, production.doc, production.merge_branch, review_list.path,
+                                       report_unchanged, record, known_producer)
 
 
 def _publication_failure(production: ProductionDocument, review_docs: tuple[Path, ...],
@@ -1594,7 +1601,9 @@ def _merge_job_item(list_item: str | None, checkout: Path, commit: str, owner: s
 
 
 def _checkpoint_item(request: MergeRequest) -> ItemRecord:
-    return _merge_job_item(request.list_item, request.production.checkout, request.commit, request.unit.staff_id,
+    """The item of the gate jobs: the request item, else the first item that the queue row saved (astra P2-6)."""
+    list_item = request.list_item or (request.items[0] if request.items else None)
+    return _merge_job_item(list_item, request.production.checkout, request.commit, request.unit.staff_id,
                            phase=request.phase)
 
 

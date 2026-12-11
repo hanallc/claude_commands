@@ -31,6 +31,7 @@ from zoneinfo import ZoneInfo
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT_FLAG, OutsideDailyLimit,
                                            command_daily_limit)
 from scripts.build_queue import admission_client, admission_records, ci_cargo_front
+from scripts.copies import copies
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.production import delivery_store, land_queue, merge_checkpoint
 from scripts.direct import phase_reservation
@@ -341,6 +342,15 @@ class MergeCheckpointTests(MergeCheckpointFixture):
             with self.assertRaisesRegex(production_doc.Refusal, "The queue item L6 differs from --list-item L2467"):
                 _ = merge_checkpoint.validate_queued_checkpoint(
                     "alpha", "example", "production", line(plain, "--list-item", "L2467"), list_item="L6")
+
+    def test_the_gate_jobs_use_the_saved_queue_item(self) -> None:
+        # astra round 2 P2-6 (List 2467): a row with only the queue --item keeps that item for its gate jobs.
+        request = cast(merge_checkpoint.MergeRequest,
+                       mock.Mock(list_item=None, items=("L6",), commit="a" * 40, phase="2"))
+        with mock.patch.object(copies, "resolve_item",
+                               return_value=admission_records.ItemRecord("L6", "SUBMITTED")) as resolve:
+            self.assertEqual(merge_checkpoint._checkpoint_item(request).item, "L6")  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(resolve.call_args.args[0], "L6")
 
     def test_unnumbered_checkpoint_merge_keeps_the_item_for_ci(self) -> None:
         fixture_list_items(self.env, 2467)

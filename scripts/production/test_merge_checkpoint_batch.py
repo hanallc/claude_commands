@@ -2321,7 +2321,7 @@ class GroupBatchFixture(MergeCheckpointFixture):
 
     def row(self, unit: str, number: int, *, path: str = "", content: str = "Change\n",
             ancestor: GroupRow | None = None, additional_item: int | None = None, names_item: bool = True,
-            review_line: bool = True, subject: str = "") -> GroupRow:
+            review_line: bool = True, subject: str = "", review_text: str = "") -> GroupRow:
         path = path or f"src/{unit}-part.txt"
         fixture_list_items(self.env, number)
         image = registered_fixture_image(Path(self.env["REVIEW_LINKS_ROOT"]), "012345abcdef")
@@ -2341,7 +2341,8 @@ class GroupBatchFixture(MergeCheckpointFixture):
         _ = self.git("add", "--", path, cwd=folder)
         item = f"L{number}"
         trailer = f"Change-Review-Item: {item}\n" if names_item else ""
-        review = f"Change-Review: Change {unit} | Open the change | The change appears | image {image}"
+        review = review_text.replace("{image}", image) or (
+            f"Change-Review: Change {unit} | Open the change | The change appears | image {image}")
         message = f"{subject or f'Change {unit}'}\n\n{trailer}{review if review_line else ''}".rstrip()
         _ = self.git("commit", "-m", message, cwd=folder, fixture_trailer=False)
         if additional_item is not None:
@@ -2649,6 +2650,29 @@ class MergeGroupBatchTests(GroupBatchFixture):
         returned, = self.group().returns
         self.assertEqual(returned.row.commit, beta.commit)
         self.assertIn(f"{beta.commit[:8]} Change beta: no Change-Review line", returned.detail)
+
+    def test_a_row_with_review_lines_on_a_merge_commit_returns_alone_and_the_rest_merge(self) -> None:
+        # astra round 2 P1-5 (List 2467): review lines on a merge commit are a row input fault, not a group hold.
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2)
+        _ = self.git("checkout", "-q", "-b", "beta-side", self.start, cwd=self.other)
+        self.write(self.other, "src/beta-side.txt", "Side change\n")
+        _ = self.git("add", "--", "src/beta-side.txt", cwd=self.other)
+        _ = self.git("commit", "-m", "Side change\n\nChange-Review-Item: L2\nChange-Review: none — fixture",
+                     cwd=self.other, fixture_trailer=False)
+        _ = self.git("checkout", "-q", "beta-branch", cwd=self.other)
+        _ = self.git("merge", "--no-ff", "beta-side", "-m",
+                     "Merge the side\n\nChange-Review-Item: L2\nChange-Review: Side | Open the side | It appears",
+                     cwd=self.other)
+        _ = self.git("push", "origin", "beta-branch", cwd=self.other)
+        beta = beta._replace(commit=self.git("rev-parse", "HEAD", cwd=self.other))
+        self.group_rows["beta"] = beta
+        with self.gate(lambda _: self.red()):
+            _ = self.batch(alpha, beta)
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK)
+        returned, = self.group().returns
+        self.assertEqual(returned.row.commit, beta.commit)
+        self.assertIn("Make the merge again without the lines", returned.detail)
 
     def test_a_row_whose_list_item_and_trailer_differ_is_refused_at_add(self) -> None:
         alpha = self.row("alpha", 1)
@@ -3473,6 +3497,28 @@ if not changed.exists():
         # The carried L3 ancestor is not work of the checkpoint, so its change still goes on L3 in the same run.
         fixture_list_items(self.env, 1)
         gamma = self.row("gamma", 3)
+        alpha = self.row("alpha", 1, ancestor=gamma, subject="checkpoint(alpha): phase l1")
+        with self.gate(lambda _: self.red()):
+            result = self.batch(alpha, phase="l1")
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        self.assertEqual(sorted(item for item, _ in self.entries()), ["L1", "L3"], self.last_batch_output)
+
+    def test_a_checkpoint_tip_of_an_item_phase_gives_an_entry_to_a_carried_item_with_no_visible_change(self) -> None:
+        # astra round 2 P1-2 (List 2467): the carried L3 ancestor has only a Change-Review: none line.
+        # L3 has no delivery record, so the scan writes a text entry for L3 from that line.
+        fixture_list_items(self.env, 1)
+        gamma = self.row("gamma", 3, review_text="Change-Review: none — internal repair")
+        alpha = self.row("alpha", 1, ancestor=gamma, subject="checkpoint(alpha): phase l1")
+        with self.gate(lambda _: self.red()):
+            result = self.batch(alpha, phase="l1")
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        self.assertEqual(sorted(item for item, _ in self.entries()), ["L1", "L3"], self.last_batch_output)
+
+    def test_a_checkpoint_tip_of_an_item_phase_keeps_a_carried_item_named_in_an_item_cell(self) -> None:
+        # astra round 2 P1-3 (List 2467): the carried L3 ancestor names L3 only in the item cell of its line.
+        fixture_list_items(self.env, 1)
+        gamma = self.row("gamma", 3, names_item=False,
+                         review_text="Change-Review: Change gamma | Open the change | It appears | item L3 | image {image}")
         alpha = self.row("alpha", 1, ancestor=gamma, subject="checkpoint(alpha): phase l1")
         with self.gate(lambda _: self.red()):
             result = self.batch(alpha, phase="l1")

@@ -115,9 +115,10 @@ class DeliveryItemConflict(MergeRecordRefused):
     """The request item disagrees with the delivery metadata."""
 
 
-def _delivery_resolve(phase: str, incoming: Sequence[tuple[str, str, str]], subjects: Sequence[str], *,
+def _delivery_resolve(repo: Path, phase: str, incoming: Sequence[tuple[str, str, str]], subjects: Sequence[str], *,
                       list_item: str | None, commit: str, merge_message: str) -> tuple[str, ...]:
-    own = next((message for sha, _, message in incoming if sha == commit), "")
+    # The incoming list has no merge commits, so the delivered commit's own message comes from Git (astra P1-4).
+    own = _git(repo, "show", "-s", "--format=%B", commit, "--")
     try:
         return resolve_items(phase, [message for _, _, message in incoming], subjects, list_item=list_item,
                              commit=commit, merge_message=merge_message, own_message=own)
@@ -193,7 +194,7 @@ def delivery_items(repo: Path, kind: DeliveryKind, source: str, base: str, *, ph
     """The List items of a delivery; refuse before the merge when it names none."""
     source = _git(repo, "rev-parse", "--verify", f"{source}^{{commit}}").strip()
     incoming = _incoming(repo, source, base)
-    items = _delivery_resolve(phase, incoming, [subject, *(row[1] for row in incoming)],
+    items = _delivery_resolve(repo, phase, incoming, [subject, *(row[1] for row in incoming)],
                               list_item=list_item, commit=source, merge_message=subject)
     if not items:
         raise DeliveryInputRefused(refusal(kind, source))
@@ -221,7 +222,7 @@ def _plan_delivery(repo: Path, kind: DeliveryKind, source: str, base: str, merge
     incoming = _incoming(repo, source, base, merge)
     messages = [message for _, _, message in incoming]
     if not items:
-        items = _delivery_resolve(phase, incoming, [subject, *(row[1] for row in incoming)], list_item=list_item,
+        items = _delivery_resolve(repo, phase, incoming, [subject, *(row[1] for row in incoming)], list_item=list_item,
                                   commit=source, merge_message=subject)
     if not items and not kept:
         raise MergeRecordRefused(refusal(kind, source))

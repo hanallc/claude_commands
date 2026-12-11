@@ -566,6 +566,10 @@ def _reviewed_merge_refs_by_doc(repo: Path, productions: Callable[[], Iterable[P
     return refs
 
 
+class MergeLinesRefused(ChangeReviewError):
+    """A merge commit of the unit carries review lines. The unit makes the merge again; no machine fault."""
+
+
 def unit_commits(repo: Path, checkpoint: str, previous: str, merge_branch: str,
                  checked_from: int = CHECKED_FROM, *,
                  productions: Callable[[], Iterable[Path]] = registered_productions) -> list[Commit]:
@@ -584,7 +588,7 @@ def unit_commits(repo: Path, checkpoint: str, previous: str, merge_branch: str,
         if len(parents) < 2:
             commits.append(Commit(sha, message.partition("\n")[0], message, _files(repo, sha), int(stamp), ancestry))
         elif reason := merge_review_problem(message, is_merge=True):
-            raise ChangeReviewError(f"{sha[:SHORT]}: {reason}. Make the merge again without the lines")
+            raise MergeLinesRefused(f"{sha[:SHORT]}: {reason}. Make the merge again without the lines")
     return commits
 
 
@@ -604,17 +608,14 @@ def missing(commits: list[Commit]) -> list[str]:
     return [f"{commit.sha[:SHORT]} {commit.subject}: {reason}" for commit, reason in _uncovered_problems(commits)]
 
 
-def review_commits(commits: list[Commit]) -> list[Commit]:
-    """Keep all checkpoints and commits without a descendant checkpoint in this set.
-
-    A checkpoint replaces only the work of its own List items. An ancestor whose item trailer names other items
-    is carried work, so it stays (List 2467, astra P1-1).
-    """
-    replaced_by: dict[str, set[str]] = {}
+def _replacements(commits: list[Commit]) -> dict[str, tuple[set[str], set[str]]]:
+    """For each ancestor of a checkpoint: the List items and the change titles of its descendant checkpoints."""
+    replaced_by: dict[str, tuple[set[str], set[str]]] = {}
     for commit in commits:
         if not commit.subject.startswith("checkpoint("):
             continue
         items = named_work_items((commit.message,), ())
+        titles = {entry.change for entry in entries(commit.message) if isinstance(entry, Visible)}
         seen: set[str] = set()
         pending = list(commit.ancestry.get(commit.sha, ()))
         while pending:
@@ -622,18 +623,63 @@ def review_commits(commits: list[Commit]) -> list[Commit]:
             if ancestor in seen:
                 continue
             seen.add(ancestor)
-            replaced_by.setdefault(ancestor, set()).update(items)
+            replaced_items, replaced_titles = replaced_by.setdefault(ancestor, (set(), set()))
+            replaced_items.update(items)
+            replaced_titles.update(titles)
             pending.extend(commit.ancestry.get(ancestor, ()))
+    return replaced_by
 
-    def kept(commit: Commit) -> bool:
+
+def _carried_items(commit: Commit, replaced: tuple[set[str], set[str]]) -> frozenset[str]:
+    """The items of an ancestor that its descendant checkpoints do not replace (List 2467, astra P1-1 and P1-3).
+
+    A trailer or an item cell names the items. A checkpoint line with the same change title restates the
+    ancestor line with a corrected item, so the checkpoint replaces that ancestor.
+    """
+    items, titles = replaced
+    own = named_work_items((commit.message,), ())
+    changes = {entry.change for entry in entries(commit.message) if isinstance(entry, Visible)}
+    if changes and changes <= titles:
+        return frozenset()
+    return own - items
+
+
+def review_commits(commits: list[Commit]) -> list[Commit]:
+    """Keep all checkpoints and commits without a descendant checkpoint in this set.
+
+    A checkpoint replaces only the work of its own List items. An ancestor that names other items is carried
+    work, so it stays.
+    """
+    replaced_by = _replacements(commits)
+    return [commit for commit in commits if commit.subject.startswith("checkpoint(")
+            or commit.sha not in replaced_by or _carried_items(commit, replaced_by[commit.sha])]
+
+
+def carried_entries(commits: list[Commit], covered: Collection[str]) -> list[Commit]:
+    """A text entry for each carried item that has no visible line and no entry (List 2467, astra P1-2).
+
+    A carried ancestor with only a Change-Review: none line still gets an entry on its own item.
+    """
+    from scripts.production import delivery_store
+
+    replaced_by = _replacements(commits)
+    found: list[Commit] = []
+    added = set(covered)
+    for commit in commits:
         if commit.subject.startswith("checkpoint(") or commit.sha not in replaced_by:
-            return True
-        # Only a Change-Review-Item trailer marks carried work. A line with an item cell can be a line that the
-        # checkpoint restates with a corrected item.
-        own = {match[1].strip() for match in _WORK_ITEM_LINE.finditer(commit.message)}
-        return bool(own) and not own <= replaced_by[commit.sha]
-
-    return [commit for commit in commits if kept(commit)]
+            continue
+        lines = entries(commit.message)
+        if any(isinstance(entry, Visible) for entry in lines):
+            continue
+        hidden = next((entry for entry in lines if isinstance(entry, Invisible)), None)
+        if hidden is None:
+            continue
+        for item in sorted(_carried_items(commit, replaced_by[commit.sha]) - added):
+            added.add(item)
+            line = SEPARATOR.join((_record_cell(f"{delivery_store.NO_VISIBLE_CHANGE}: {hidden.why}"),
+                                   delivery_store.HIDDEN_CHECK, delivery_store.HIDDEN_SEE, f"item {item}", RECORD_CELL))
+            found.append(replace(commit, message=f"{commit.subject}\n\n{TRAILER}: {line}\n"))
+    return found
 
 
 def _checkpoint_entries(commits: list[Commit]) -> Iterable[tuple[Commit, Visible]]:
@@ -6357,6 +6403,7 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
             valid_commits = [commit for commit in review_commits(write_commits)
                              if not problem(commit.subject, commit.message, commit.files, timestamp=commit.timestamp)]
             valid_commits.extend(record_commits(merge, write_commits, _covered_items(valid_commits, checkpoint_items)))
+            valid_commits.extend(carried_entries(write_commits, _covered_items(valid_commits, checkpoint_items)))
         commits_by_sha = {commit.sha: commit for commit in commits}
         routed: dict[tuple[Path, Path], list[PublicationChange]] = {}
         merge_changes: dict[Path, list[PublicationChange]] = {}

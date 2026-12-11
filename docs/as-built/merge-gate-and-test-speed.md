@@ -1296,22 +1296,27 @@ Batch lines refuse `--bump`, `--from-child` and `--checkpoint`.
 A batch can contain one checkpoint.
 
 A merge uses the phase item first, then the commit trailers and subjects.
-An item-named phase refuses a delivered commit whose own trailer names another item.
+An item-named phase refuses a delivered commit whose own trailer names another item, also when that commit is a merge.
 The trailers of carried ancestors do not count for that check.
 A merge of a group row uses the saved items of the row.
 A group start resolves only a member that has no saved items, against the real base.
 A member whose items are not clear stays pending. Its merge refuses it, and the group returns that row alone.
 The other rows continue.
 A row with a commit that has no Change-Review line, or a closing row outside its scope, also returns alone.
+A row with review lines on a merge commit also returns alone.
 A machine or tool failure holds the group.
 It writes one `Change-Review-Item:` trailer for each item, also for an item-named phase.
+The gate jobs of a row use its request item, else the first item that the queue row saved.
 The delivery writer records these items and does not resolve again.
 A commit of another item that comes in through a row gets its change from the merge run scan, in the same run.
 A `checkpoint(...)` commit replaces only the review lines of ancestors on its own items.
-A carried ancestor that names another item keeps its line, and the line goes on the entry of that item.
+A carried ancestor that names another item, in a trailer or an item cell, keeps its line, and the line goes on the entry of that item.
+A checkpoint line with the same change title replaces the ancestor line.
+A carried item with only a `Change-Review: none` line and no entry gets a text entry: "No visible change: <why>".
 The scan reads the merges of its own run first, then the older merges.
 The scan starts no new older merge after half the publication deadline.
 It reports the number of older merges that it left for the next merge run.
+A review list that was not written fails the publication, and the merge run does not finish.
 Before the push, the group stops when a saved item has no delivery record.
 A row that main got through another delivery completes only after each of its saved items has a delivery record and an entry.
 The completion writes the missing records and entries.
