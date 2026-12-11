@@ -136,7 +136,7 @@ def refusal_content(title: str, refusal: update_registration.RefusalCard, *, too
             + '<div class="refusal-answers">' + ''.join(choices) + '</div>'
             + '<div class="refusal-footer"><details class="refusal-command"><summary>Refused command</summary>'
             + '<div class="refusal-code">' + tool
-            + page_frame.copy_code_block(refusal.command) + cut + '</div></details>'
+            + page_frame.copy_code_block(refusal.command) + '</div></details>' + cut
             + tools + '</div></div>')
 
 
@@ -339,7 +339,7 @@ REFUSAL_STYLE = '''
  white-space:pre-wrap;overflow-wrap:anywhere;font:14px/1.45 ui-monospace,monospace}
 .refusal-code pre code{font:inherit}
 .refusal-code .code-block [data-copy-code]{top:50%;transform:translateY(-50%)}
-.refusal-code .refusal-cut{margin-top:8px}
+.refusal-footer .refusal-cut{margin:0 0 4px;color:var(--ink-3);font-size:13px}
 [data-refusal-editor]{margin-top:12px}
 @container (max-width:440px){
  .refusal-answers{grid-template-columns:1fr}

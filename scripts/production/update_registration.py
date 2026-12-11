@@ -31,6 +31,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from enum import Enum, StrEnum
 from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, Protocol, TypedDict, cast, overload
+from types import ModuleType
 from zoneinfo import ZoneInfo
 
 if __name__ == "__main__":
@@ -64,7 +65,6 @@ from scripts.agents.remote import local_machine
 if TYPE_CHECKING:
     from scripts.console_text import check as console_text
     from scripts.notify import review
-    from scripts.production import the_list
 
 
 class InputError(Exception):
@@ -1656,8 +1656,6 @@ class RefusalQuestionAlreadyFiled(ValueError):
 def file_refusal_question(asker: staff.StaffRow, now: datetime, draft: RefusalQuestion, *,
                           refuse_open: bool = False) -> QuestionRecord:
     """Save a refusal card and file its Studio item."""
-    from scripts.production import the_list
-
     with staff.slot_operation(asker.id, asker.name):
         members = staff.snapshot()
         current = members.by_id(asker.id)
@@ -1666,7 +1664,7 @@ def file_refusal_question(asker: staff.StaffRow, now: datetime, draft: RefusalQu
         record, filename = _saved_refusal_question(current.id, draft.identity)
         if record is not None:
             if (refuse_open and not record.item.get("studio_filing_error")
-                    and not the_list.refusal_needs_filing(record)):
+                    and not _refusal_needs_filing(record)):
                 identity = _numbered_question_id(record) or record.path.stem
                 raise RefusalQuestionAlreadyFiled(
                     f"Question {identity} is open for this refusal. Withdraw it, then file again.")
@@ -1787,10 +1785,13 @@ def _closed_refusal_filing_error(record: QuestionRecord, identity: str) -> str:
     episode = item.get("permission_refusal_reopened_by", "")
     answered = any(event.who == "nate" and event.feedback_request_id == episode
                    and event.words.startswith(("answer: ", "feedback sent: ")) for event in events)
-    if not answered and ("list_withdrawal" in item or "permission_refusal_withdrawn" in item):
-        return ""
     if answered or "answered_at" in item:
         return f"Question {number} for this refusal has an answer. Act on it, then run resumed {identity}."
+    if _closed_by_nate(item):
+        # A close by nate ends the card for this refusal.
+        return f"nate closed question {number} for this refusal. File no new question for it."
+    if "list_withdrawal" in item or "permission_refusal_withdrawn" in item:
+        return ""
     # A legacy withdrawal named its closer. Bulk closure omitted the closer.
     if "closed_by" in item and not (events and events[-1].words == "work resumed"):
         return ""
@@ -1857,32 +1858,37 @@ def studio_filing_reason(error: Exception, *, reading: bool = False) -> StudioFi
     return StudioFilingReason.READ_LIST if reading else StudioFilingReason.SAVE_ITEM
 
 
-def refusal_studio_item(record: QuestionRecord, *, sources: list[Path] | None = None, require_receipt: bool = True
-                       ) -> tuple[investigation.ListDestination, the_list.ListItem] | None:
-    """Find the Studio item for a saved refusal."""
-    from scripts.production import the_list
+def _list_module() -> ModuleType:
+    # the_list imports this module, so it loads here when it is needed.
+    return import_module("scripts.production.the_list")
 
-    return the_list.refusal_studio_item(record, sources=sources, require_receipt=require_receipt)
+
+def _refusal_needs_filing(record: QuestionRecord) -> bool:
+    needs_filing = cast(Callable[[QuestionRecord], bool], _list_module().refusal_needs_filing)
+    return needs_filing(record)
+
+
+def _closed_by_nate(item: OutstandingItem) -> bool:
+    return item.get("closed_by") in (cast(str, _list_module().PAGE_SOURCE), "nate")
 
 
 def file_open_refusal_in_studio(record: QuestionRecord, members: staff.StaffSnapshot) -> None:
     """File an open refusal or finish a saved close in Studio."""
-    from scripts.production import the_list
-
     if "permission_refusals" not in record.item:
         return
     if record.status == "closed":
-        if record.item.get("closed_by") in (the_list.PAGE_SOURCE, "nate"):
-            if the_list.refusal_needs_filing(record):
+        if _closed_by_nate(record.item):
+            if _refusal_needs_filing(record):
                 _file_list_exchange(record, members, required=True)
         else:
-            _finish_refusal_studio_close(record, required=False, members=members)
+            _finish_refusal_studio_close(record, required=True, members=members)
         return
     reading = True
     try:
-        if the_list.refusal_needs_filing(record):
+        if _refusal_needs_filing(record):
             # Check the pending exchange before filing can change the List.
-            _ = the_list.pending_exchanges(staff_question_source_key(record))
+            read_pending = cast(Callable[[str], object], _list_module().pending_exchanges)
+            _ = read_pending(staff_question_source_key(record))
             reading = False
             _file_list_exchange(record, members, required=True)
     except (OSError, ValueError, RegistrationFailure) as error:

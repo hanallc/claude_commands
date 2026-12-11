@@ -685,7 +685,8 @@ class ReviewPageTests(unittest.TestCase):
         body, _ = self.refusal_studio_body(snapshot, review_items.question_record_key(record))
         self.assertEqual(body.count(b'<pre><code>'), 1)
         self.assertIn(f'<pre><code>{html.escape(command)}</code></pre>'.encode(), body)
-        self.assertLess(body.index(b'</pre>'), body.index(b'The command is cut.'))
+        # The cut note shows while the command section is closed.
+        self.assertLess(body.index(b'</details>'), body.index(b'The command is cut.'))
         self.assertLess(body.index(b'The command is cut.'), body.index(b'81 more characters are not shown.'))
         self.assertIn(b'<div class="refusal-tool">REPL</div>', body)
         self.assertIn(b'<details class="refusal-command"><summary>Refused command</summary>', body)

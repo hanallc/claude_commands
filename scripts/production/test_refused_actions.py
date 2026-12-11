@@ -456,7 +456,7 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertEqual(answered.status, "closed")
         self.assertNotIn("answered_at", answered.item)
         answered_text = answered.path.read_bytes()
-        saved_item = update_registration.refusal_studio_item(answered)
+        saved_item = the_list.refusal_studio_item(answered)
         self.assertIsNotNone(saved_item)
 
         with (staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
@@ -472,7 +472,7 @@ class RefusedActionTests(RefusedActionFixture):
                          f"Question {number} for this refusal has an answer. Act on it, then run resumed {identity}.\n")
         self.assertEqual(answered.path.read_bytes(), answered_text)
         self.assertEqual(self.questions(), [answered])
-        self.assertEqual(update_registration.refusal_studio_item(answered), saved_item)
+        self.assertEqual(the_list.refusal_studio_item(answered), saved_item)
         self.run_command("resumed", identity)
         self.assertEqual(self.pending(), "")
 
@@ -497,6 +497,25 @@ class RefusedActionTests(RefusedActionFixture):
         replacement, = [record for record in self.questions() if record.status == "open"]
         self.assertNotEqual(replacement.path, withdrawn.path)
         self.assertCountEqual(self.questions(), [withdrawn, replacement])
+
+    def test_a_close_by_nate_ends_the_card_for_the_refusal(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        self.scan()
+        self.file("move")
+        first, = self.questions()
+        route = the_list.exchange_reservation(review_items.question_record_key(first))
+        assert isinstance(route, the_list.ExchangeDestination)
+        withdrawal = update_registration.ListQuestionWithdrawal(
+            route.destination, PRODUCER.id, the_list.PAGE_SOURCE, "Close item",
+            datetime.fromtimestamp(NOW, timezone.utc), update_registration.WithdrawalListState.CHECK_LOG)
+        with update_registration.wrap_question_locks(first.owner):
+            closed = update_registration.save_list_question_withdrawal(first, withdrawal)
+        with (staff.supplied_snapshot(self.members), redirect_stdout(io.StringIO()),
+              redirect_stderr(io.StringIO()) as error):
+            self.assertEqual(refused_actions.main(self.file_words("move")), 1)
+        number = first.item.get("review_id", "")
+        self.assertEqual(error.getvalue(), f"nate closed question {number} for this refusal. File no new question for it.\n")
+        self.assertEqual(self.questions(), [closed])
 
     def test_reread_refreshes_pending_and_file_requires_withdrawal_of_the_open_card(self) -> None:
         self.call("move", "mv old new", NOW - MINUTE)
@@ -551,7 +570,7 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertIn("- **Leave it**: Keep the file here.", body)
         self.assertNotIn("mv old new", body)
         self.assertNotIn("The archive gets the file.", body)
-        self.assertIsNotNone(update_registration.refusal_studio_item(updated))
+        self.assertIsNotNone(the_list.refusal_studio_item(updated))
         with (staff.supplied_snapshot(self.members), redirect_stderr(io.StringIO()) as error):
             self.assertEqual(refused_actions.main(words), 1)
         self.assertIn(f"Question {updated.item.get('review_id')} is open for this refusal.", error.getvalue())
@@ -568,12 +587,12 @@ class RefusedActionTests(RefusedActionFixture):
             self.assertEqual(refused_actions.main(self.file_words("move")), 1)
         saved, = self.questions()
         self.assertNotIn("studio_filing_error", saved.item)
-        self.assertIsNone(update_registration.refusal_studio_item(saved))
+        self.assertIsNone(the_list.refusal_studio_item(saved))
 
         self.file("move")
 
         self.assertEqual(self.questions(), [saved])
-        self.assertIsNotNone(update_registration.refusal_studio_item(saved))
+        self.assertIsNotNone(the_list.refusal_studio_item(saved))
 
     def test_run_answer_label_requires_the_command_in_backticks(self) -> None:
         self.call("move", "mv old new", NOW - MINUTE)
@@ -1193,6 +1212,19 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertEqual([event.words for event in review_events.decode(
             self.questions()[0].item.get("review_log", ""))], ["work resumed"])
         self.assertEqual(self.pending(), "")
+
+    def test_a_failed_studio_update_of_a_resumed_card_raises(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        self.file("move")
+        with (staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
+              patch.object(the_list, "scan_list_records", side_effect=OSError("Cannot read the List.")),
+              redirect_stderr(io.StringIO())):
+            self.assertEqual(refused_actions.main(["resumed", self.identity("move")]), 1)
+        resumed, = self.questions()
+        self.assertEqual(resumed.status, "closed")
+        with (patch.object(the_list, "scan_list_records", side_effect=OSError("Cannot read the List.")),
+              self.assertRaisesRegex(OSError, "Cannot read the List.")):
+            update_registration.file_open_refusal_in_studio(resumed, self.members)
 
     def test_resume_all_closes_new_work_if_an_old_studio_update_fails(self) -> None:
         self.call("old", "mv old new", NOW - MINUTE)

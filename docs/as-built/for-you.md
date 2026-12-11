@@ -38,6 +38,8 @@ An identical request keeps the existing record.
 The refusal scan runs every minute on natedev.
 It sends one message per refusal to the unit and its showrunner.
 The message gives the command, the permission check reason, the refusal ID, and the commands for the unit.
+A Tool line names the tool when it is not Bash.
+A cut line follows the command when the command is cut.
 The scan releases its locks before it sends messages.
 The stall watch also reports unresolved permission stops through its existing report.
 
@@ -60,11 +62,18 @@ The card title asks one question. The first paragraph gives the action and why t
 The second paragraph gives the permission check reason.
 Each answer button sends its label to the unit. The text below the button gives the effect.
 Open Refused command to see the tool and command. Copy copies the command.
+The scan cuts a command after `refusal_command_chars` characters or `refusal_command_lines` lines in `config/stall_watch.conf`.
+The defaults are 2000 characters and 40 lines.
+A cut command shows "The command is cut. N more characters are not shown." below Refused command, also when the section is closed.
 Below the card, For you shows the time of the request and the Close item.
 When a send fails, the card stays and shows the delivery warning after each load.
 Ask question and Later open the right control on the Studio card.
 Escape closes the dialog and restores focus to the control in For you.
 The `owner.default` setting in `config/console.conf` assigns standalone questions to `sdlc`.
+
+Filing refuses a second card while a card for the refusal is open.
+Filing refuses a card after a card for the refusal has an answer, or after nate closed it.
+After a withdrawal by the unit or its producer, the unit can file a new card.
 
 ### Unreadable refusal questions
 
