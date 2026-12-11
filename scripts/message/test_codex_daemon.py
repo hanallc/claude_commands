@@ -189,6 +189,53 @@ class CodexDaemonTests(unittest.TestCase):
             ),
         )
 
+    def batch_receipt(self, turn_pages: list[dict[str, object]], *, queue: list[object] | None = None
+                      ) -> codex_daemon.BatchReceipt:
+        """Answer the queue read, then answer one turn page per request and leave later requests unanswered."""
+        def conversation(connection: socket.socket) -> None:
+            reply(connection, receive_frame(connection), {})
+            self.assertEqual(receive_frame(connection)["method"], "initialized")
+            listed = receive_frame(connection)
+            self.assertEqual(listed["method"], "thread/queue/list")
+            reply(connection, listed, {"data": queue or []})
+            try:
+                for page in turn_pages:
+                    request = receive_frame(connection)
+                    self.assertEqual(request["method"], "thread/turns/list")
+                    reply(connection, request, page)
+                _ = receive_frame(connection)
+                # Hold the request until the reader passes its deadline and closes the connection.
+                _ = receive_frame(connection)
+            except (EOFError, OSError):
+                return
+
+        socket_path = self.root / "receipt.sock"
+        with FakeDaemon(socket_path, conversation):
+            return codex_daemon.batch_received(socket_path, "thread", "message-review-1", "Report.", timeout=0.3)
+
+    def test_batch_receipt_after_every_turn_page_without_a_copy_is_absent(self) -> None:
+        pages: list[dict[str, object]] = [{"data": [{"items": []}], "nextCursor": "A"}, {"data": [{"items": []}]}]
+        self.assertIs(self.batch_receipt(pages), codex_daemon.BatchReceipt.ABSENT)
+
+    def test_batch_receipt_deadline_in_the_middle_of_the_turn_scan_is_unknown(self) -> None:
+        pages: list[dict[str, object]] = [{"data": [{"items": []}], "nextCursor": "A"}]
+        self.assertIs(self.batch_receipt(pages), codex_daemon.BatchReceipt.UNKNOWN)
+
+    def test_batch_receipt_repeated_turn_cursor_is_unknown(self) -> None:
+        pages: list[dict[str, object]] = [{"data": [], "nextCursor": "A"}, {"data": [], "nextCursor": "A"}]
+        self.assertIs(self.batch_receipt(pages), codex_daemon.BatchReceipt.UNKNOWN)
+
+    def test_batch_receipt_finds_the_copy_in_the_queue(self) -> None:
+        copy = {"clientUserMessageId": "message-review-1", "input": [{"type": "text", "text": "Report."}]}
+        self.assertIs(self.batch_receipt([], queue=[copy]), codex_daemon.BatchReceipt.RECEIVED)
+
+    def test_batch_receipt_with_no_listener_is_stopped(self) -> None:
+        stale = self.root / "stopped.sock"
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(stale))
+        self.assertIs(codex_daemon.batch_received(stale, "thread", "message-review-1", "Report.", timeout=0.3),
+                      codex_daemon.BatchReceipt.STOPPED)
+
     def test_daemon_socket_override_replaces_all_account_homes(self) -> None:
         chosen = self.root / "chosen.sock"
         self.assertEqual(codex_daemon.daemons({"ROSTER_CODEX_SOCKET": str(chosen)}),

@@ -22,6 +22,7 @@ class CellDependencies:
     """The source rows and immutable objects that supplied a cell result."""
 
     edges: tuple[tuple[str, str, str], ...]
+    tip_reads: str = ""
 
 
 class JudgmentCells:
@@ -33,32 +34,37 @@ class JudgmentCells:
         self.view: str = view
         self.used: set[tuple[str, str]] = set()
 
-    def result(self, rule: str, path: str, identity: str, available: Callable[[tuple[str, ...]], bool],
+    def result(self, rule: str, path: str, identity: Callable[[str], str | None], available: Callable[[tuple[str, ...]], bool],
                calculate: Callable[[], tuple[CellState, str]],
                dependencies: Callable[[], CellDependencies], *, crate: str, family: str | None,
                tier: str) -> tuple[CellState, str]:
         self.used.add((rule, path))
         key = json.dumps((self.facts.catalog, rule, path, self.view), separators=(",", ":"))
-        stored = cast(tuple[str, CellState, str, int, str] | None, self.connection.execute(
-            "SELECT input_identity,state,verdict,dirty_version,objects FROM refill_cells "
+        stored = cast(tuple[str, CellState, str, int, str, str] | None, self.connection.execute(
+            "SELECT input_identity,state,verdict,dirty_version,objects,tip_reads FROM refill_cells "
             + "WHERE consumer_key=?", (key,)).fetchone())
-        if stored is not None and stored[0] == identity and not stored[3]:
+        if stored is not None and not stored[3] and stored[0] == identity(stored[5]):
             objects = tuple(cast(list[str], json.loads(stored[4])))
             if available(objects):
                 return stored[1], stored[2]
         versions = self.facts.source_versions()
         result = calculate()
-        edges = dependencies().edges
+        reads = dependencies()
+        edges = reads.edges
+        current_identity = identity(reads.tip_reads)
+        if current_identity is None:
+            return result
         objects = tuple(sorted({source for kind, source, _ in edges if kind == "git_object"}))
         # A newer source mutation retains its dirty work.
         verified = available(objects)
         def publish() -> None:
             if versions == self.facts.source_versions() and verified:
-                _ = self.connection.execute(
-                    "INSERT OR REPLACE INTO refill_cells "
-                    + "(consumer_key,catalog,rule,path,view,input_identity,state,verdict,dirty_version,objects,crate,family,tier) "
-                    + "VALUES (?,?,?,?,?,?,?,?,0,?,?,?,?)",
-                    (key, self.facts.catalog, rule, path, self.view, identity, *result, json.dumps(objects), crate, family, tier))
+                state, verdict = result
+                self.facts.replace_row("refill_cells", {
+                    "consumer_key": key, "catalog": self.facts.catalog, "rule": rule, "path": path, "view": self.view,
+                    "input_identity": current_identity, "state": state, "verdict": verdict, "dirty_version": 0,
+                    "objects": json.dumps(objects), "crate": crate, "family": family, "tier": tier,
+                    "tip_reads": reads.tip_reads})
                 self.facts.dependencies("refill_cells", key, edges)
         self.facts.publish(publish)
         return result
