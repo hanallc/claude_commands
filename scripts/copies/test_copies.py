@@ -27,6 +27,7 @@ from scripts.agents import detached_runs
 from scripts.buildlog import record, store
 from scripts.buildlog.store import host_name
 from scripts.copies import copies
+from scripts.copies.copies_test_support import CALLER_RUN_VARIABLES
 from scripts.copies.workspace_test_support import registered_workspace
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.build_queue import admission_client, admission_records as records, execution_identity, first_step, placement, queue_wait
@@ -40,6 +41,8 @@ from scripts.accounts import accounts
 from scripts.direct import recorder_state
 from scripts.lib import build_folders, conf, copy_record, git_files, nix_env, process_start, scratch, session_call, session_folder, folder_publication
 from scripts.lib.build_copies_test_support import fixture_live_build_root, private_copy_config
+from scripts.lib.checkout_test_support import copy_test_runner
+from scripts.lib.python_startup.sitecustomize import TEST_RUNNER_FILES
 from scripts.lib.fork_test_support import ForkChild, ForkChildren
 from scripts.lint import folder_audit, tmp_sweep
 from scripts.lint.memory_test_support import ADMISSION_CONFIG_FIXTURE, write_config_fixture
@@ -4822,6 +4825,8 @@ with patch.object(subprocess, 'run', pause_clone):
             admit.assert_called_once()
 
     def test_gate_started_by_a_shell_in_a_copy_submits_its_commit(self) -> None:
+        copy_test_runner(self.source)
+        _ = self.git(self.source, "add", "--", *TEST_RUNNER_FILES)
         commit = self.commit_gate_script(f"""\
             import sys
             from pathlib import Path
@@ -4844,7 +4849,10 @@ with patch.object(subprocess, 'run', pause_clone):
                 submit_run.assert_called_once()
             raise SystemExit(result)
             """)
-        with mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "natedev"}):
+        environment = {key: value for key, value in os.environ.items()
+                       if key not in (*CALLER_RUN_VARIABLES, "GATE_PARENT_PID")}
+        environment["BUILDLOG_GATE_TARGETS"] = "natedev"
+        with mock.patch.dict(os.environ, environment, clear=True):
             result = self.cli("run", "--repo", str(self.source), "--commit", commit, "--item", "L2467",
                               "--", "sh", "-c", 'exec "$@"', "gate-shell", sys.executable,
                               "scripts/production/gate.py", "--tests-only")
