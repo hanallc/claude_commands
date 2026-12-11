@@ -4095,7 +4095,8 @@ placement_once() {
     [[ -z "${PINNED_TARGET:-}" ]] || placement_args+=(--pinned-refusals)
     # In an outage the client exits 69 at once; route_test waits in the shell and calls again.
     placement_args+=(--no-retry)
-    [[ -z "${PLACEMENT_OUTAGE_SINCE:-}" ]] || placement_args+=(--outage-since "$PLACEMENT_OUTAGE_SINCE")
+    [[ -z "${PLACEMENT_OUTAGE_SINCE:-}" ]] \
+        || placement_args+=(--outage-since "$PLACEMENT_OUTAGE_SINCE" --outage-noticed "$PLACEMENT_OUTAGE_NOTICED")
     PLACEMENT_CALL_NUMBER=$((${PLACEMENT_CALL_NUMBER:-0} + 1))
     local pending_wait="${VERIFY_WAIT_DIR:-$HOLD_WAIT_DIR}/placement-call-${BASHPID:-$$}.pending"
     local wait_result="$pending_wait/sample-$PLACEMENT_CALL_NUMBER"
@@ -4132,7 +4133,8 @@ placement_once() {
             left\ *)
                 printf '%s\n' "${line#left }"
                 buildlog_memory_event left ;;
-            outage$'\t'*) IFS=$'\t' read -r _ PLACEMENT_OUTAGE_SINCE PLACEMENT_OUTAGE_WAIT_S <<< "$line" ;;
+            outage$'\t'*)
+                IFS=$'\t' read -r _ PLACEMENT_OUTAGE_SINCE PLACEMENT_OUTAGE_WAIT_S PLACEMENT_OUTAGE_NOTICED <<< "$line" ;;
             refused$'\t'*)
                 local refusal=${line#*$'\t'}
                 if [[ "$refusal" == 'retry deadline has not passed'

@@ -128,16 +128,18 @@ PLACEMENT_OUTAGE_STATUS = 69
 class _OutageHandOff(Exception):
     """The service is unreachable and the caller's shell waits out the outage, so no Python process stays open in it."""
 
-    def __init__(self, since: float, reconnect_seconds: float) -> None:
-        super().__init__(since, reconnect_seconds)
+    def __init__(self, since: float, reconnect_seconds: float, noticed: float) -> None:
+        super().__init__(since, reconnect_seconds, noticed)
         self.since: float = since
         self.reconnect_seconds: float = reconnect_seconds
+        self.noticed: float = noticed
 
 
-@dataclass(frozen=True)
+@dataclass
 class _NoRetry:
-    """The wall time of the first failed call of this outage, or None when this call is the first."""
+    """The wall times of the outage start and of its last outage line; None when this call is the first."""
     since: float | None
+    noticed: float | None = None
 
 
 _no_retry: _NoRetry | None = None
@@ -145,6 +147,13 @@ _no_retry: _NoRetry | None = None
 
 def _continues_outage() -> bool:
     return _no_retry is not None and _no_retry.since is not None
+
+
+def _outage_last_line() -> float | None:
+    """The wall time of the last outage line when this call continues an outage; None otherwise."""
+    if _no_retry is None or _no_retry.since is None:
+        return None
+    return _no_retry.noticed if _no_retry.noticed is not None else _no_retry.since
 
 
 def _end_outage() -> None:
@@ -1123,13 +1132,19 @@ def _transport_failure(error: OSError, retry: AcquisitionRetry,
     if bound_outage and not isinstance(configuration, wire.CleanupTiming) and (
             restarted or isinstance(error, (FileNotFoundError, ConnectionRefusedError))):
         _begin_unreachable(retry, configuration)
-    if not restarted and not _continues_outage():
+    if not restarted:
         interval = (configuration.outage_notice_seconds if not isinstance(configuration, (wire.AcquisitionTiming, wire.CleanupTiming))
                     else configuration.silence_seconds)
-        if CLOCK.monotonic() - retry.last_outage_line >= interval:
+        # A call that continues an outage has no earlier line in this process: it reads the last line time from the shell.
+        last_line = _outage_last_line()
+        due = (time.time() - last_line >= interval if last_line is not None
+               else CLOCK.monotonic() - retry.last_outage_line >= interval)
+        if due:
             reason = "no socket" if isinstance(error, FileNotFoundError) else "connect refused" if isinstance(error, ConnectionRefusedError) else str(error)
             print(f"admission service unavailable: {reason}; waiting again", file=sys.stderr)
             retry.last_outage_line = CLOCK.monotonic()
+            if _no_retry is not None:
+                _no_retry.noticed = time.time()
     return restarted
 
 
@@ -1259,7 +1274,9 @@ def _control_reply(request: wire.Request, retry: AcquisitionRetry,
                 since = _no_retry.since if _no_retry.since is not None else time.time()
                 if time.time() - since >= configuration.unreachable_limit_seconds:
                     return deadline_reply(AcquisitionDeadline.UNREACHABLE)
-                raise _OutageHandOff(since, configuration.reconnect_seconds)
+                noticed = _no_retry.noticed if _no_retry.noticed is not None else since
+                # The first line of an outage prints before since is read; the outage starts at that line.
+                raise _OutageHandOff(min(since, noticed), configuration.reconnect_seconds, noticed)
             CLOCK.sleep(retry.bound(configuration.reconnect_seconds))
 
 
@@ -2516,6 +2533,7 @@ class ClientArguments(argparse.Namespace):
     once: bool = False
     no_retry: bool = False
     outage_since: float | None = None
+    outage_noticed: float | None = None
     reason: str = ""
     status: int = 0
     request_file: Path | None = None
@@ -2563,7 +2581,7 @@ def _release_placement_startup_lock() -> None:
 def _place_step(args: ClientArguments, output: WaitOutput) -> int:
     global _no_retry
     _release_placement_startup_lock()
-    _no_retry = _NoRetry(args.outage_since) if args.no_retry else None
+    _no_retry = _NoRetry(args.outage_since, args.outage_noticed) if args.no_retry else None
     output.local_reason = args.local_reason or output.local_reason
     if args.command == "cancel-placement":
         from scripts.build_queue import placement, admission_records as records
@@ -2789,7 +2807,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
     except _OutageHandOff as outage:
         # The episode stays queued; the shell calls again after the reconnect interval.
         keep_wait = True
-        print(f"outage\t{outage.since:.6f}\t{outage.reconnect_seconds:g}")
+        print(f"outage\t{outage.since:.6f}\t{outage.reconnect_seconds:g}\t{outage.noticed:.6f}")
         return PLACEMENT_OUTAGE_STATUS
     finally:
         if not keep_wait:
@@ -2849,6 +2867,8 @@ def main(argv: list[str] | None = None) -> int:
     # List 2710: in an outage, exit with PLACEMENT_OUTAGE_STATUS and let the shell wait; --outage-since continues it.
     _ = placement_parser.add_argument("--no-retry", action="store_true")
     _ = placement_parser.add_argument("--outage-since", type=float)
+    # The wall time of the last outage line, so a long outage still prints one at each outage_notice_seconds.
+    _ = placement_parser.add_argument("--outage-noticed", type=float)
     _ = placement_parser.add_argument("--wait-events", action="store_true")
     _ = placement_parser.add_argument("--pinned-refusals", action="store_true")
     _ = placement_parser.add_argument("argv", nargs=argparse.REMAINDER)
