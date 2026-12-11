@@ -692,6 +692,19 @@ class ReviewPageTests(unittest.TestCase):
         self.assertIn(b'<details class="refusal-command"><summary>Refused command</summary>', body)
         self.assertIn(b'>Close it</button><p>Run <code>review close</code>.</p>', body)
 
+    def test_the_refused_command_detail_is_closed_by_default(self) -> None:
+        unit = self.fixture.unit
+        draft = update_registration.RefusalQuestion(
+            f'{unit.id}/{unit.current_session}/refusal', 'The unit tried to close it.', 'review close 7',
+            'The action changes a shared record.', 'The user settled the question.',
+            (update_registration.RefusalAnswer('Close it', 'The question closes.'),
+             update_registration.RefusalAnswer('Leave it', 'The question stays open.')), 'Close the question?')
+        record = update_registration.file_refusal_question(unit, datetime.now(user_zone()), draft)
+        snapshot = review_page.build_snapshot(self.root)
+        body, _ = self.refusal_studio_body(snapshot, review_items.question_record_key(record))
+        tags = re.findall(rb'<details class="refusal-command"[^>]*>', body)
+        self.assertEqual(tags, [b'<details class="refusal-command">'])
+
     def test_unfiled_refusal_stays_a_native_question_in_review(self) -> None:
         members = staff.snapshot()
         with patch.object(answer_sources, 'file_saved_question', return_value=None):

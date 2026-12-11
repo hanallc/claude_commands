@@ -61,7 +61,8 @@ Run the following command from the staff session.
 The card title asks one question. The first paragraph gives the action and why the unit tried it.
 The second paragraph gives the permission check reason.
 Each answer button sends its label to the unit. The text below the button gives the effect.
-Open Refused command to see the tool and command. Copy copies the command.
+Write the question, the action, the reason and each effect as plain sentences.
+Refused command is closed by default. Open it to see the tool and command. Copy copies the command.
 The scan cuts a command after `refusal_command_chars` characters or `refusal_command_lines` lines in `config/stall_watch.conf`.
 The defaults are 2000 characters and 40 lines.
 A cut command shows "The command is cut. N more characters are not shown." below Refused command, also when the section is closed.

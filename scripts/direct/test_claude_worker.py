@@ -10,7 +10,6 @@ from dataclasses import dataclass
 import json
 import io
 import os
-import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -26,7 +25,7 @@ from scripts.accounts.nix_env_fake import installed_program
 from scripts.lib.helper_tree_test_support import copy_helpers
 
 from scripts.direct import worker_state
-from scripts.lib import models_registry, nix_env, session_folder
+from scripts.lib import build_folders, models_registry, nix_env, session_folder
 from scripts.direct import claude_worker
 from scripts.lib.test_models_registry import write_registry
 from scripts.message import sessions
@@ -37,6 +36,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.socket_test_support import ShortUnixSocket
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
+from scripts.lint.memory_test_support import FixtureConfigValues, config_environment
 
 
 BACKEND = '''import json, os, sys, socket
@@ -245,10 +245,10 @@ class NativeClaudeWorkerTests(StaffTestCase):
                   "sessionId": identity, "name": "fresh-impl", "entrypoint": "cli",
                   "messagingSocketPath": "", "updatedAt": 1, "formerNames": [], "tmux": ""}
         config = self.root / "config"
-        _ = shutil.copytree(CHECKOUT / "config", config)
+        config_env = config_environment(config, values=FixtureConfigValues.EXACT)
         _ = write_registry(config / "models.conf")
-        environment = {**os.environ, "CODEX_THREAD_ID": unit.id, "UNIT_RUN_DIR": str(run_dir),
-            "CONF_DIR": str(config), "UNIT_WORKER_POLL_SECS": "0",
+        environment = {**os.environ, **config_env, "CODEX_THREAD_ID": unit.id, "UNIT_RUN_DIR": str(run_dir),
+            "UNIT_WORKER_POLL_SECS": "0",
             "CLAUDE_BIN": str(backend), "CLAUDE_WORKER_SEND_SCRIPT": str(sender),
             "FIXTURE_CHECKOUT": str(CHECKOUT), "FIXTURE_NATIVE_ID": identity,
             "FIXTURE_BACKEND_LOG": str(backend_log), "FIXTURE_SENT": str(sent),
@@ -276,6 +276,21 @@ class NativeClaudeWorkerTests(StaffTestCase):
 
     def backend_calls(self) -> list[dict[str, object]]:
         return [cast(dict[str, object], json.loads(line)) for line in self.fixture.backend_log.read_text().splitlines()]
+
+    def test_fresh_worker_publishes_with_a_private_build_root(self) -> None:
+        session_root = self.root / "worker-session-folders"
+        session_root.mkdir()
+        # Keep the guard active without redirecting publication to the test run.
+        result = self.launch(**{
+            session_folder.ROOT_ENV: str(session_root),
+            build_folders.TEST_LIVE_BUILD_ROOT_ENV: str(build_folders.live_build_root()),
+            build_folders.TEST_RUN_FOLDER_ENV: "",
+            build_folders.GATE_MODULE_TEMP_DIR: "",
+        })
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(session_folder.folder_for(session_root, self.fixture.identity), session_root / "fresh-impl")
+        self.assertTrue(self.fixture.sent.is_file())
 
     def test_a_log_directory_uses_the_fallback_summary(self) -> None:
         log = self.root / "log-directory"
@@ -431,6 +446,8 @@ class NativeClaudeWorkerTests(StaffTestCase):
                 self.clear_worker(row)
 
     def test_fresh_claude_publication_precedes_work_for_each_parent_state(self) -> None:
+        with patch.dict(os.environ, self.fixture.environment):
+            self.assertEqual(build_folders.build_root(), (self.root / "config/build").resolve())
         _ = write_registry(models_registry.registry_path(self.fixture.environment),
                            {"compact_windows": {"worker": "200k"}}, update=True)
         root = self.root / "worker-session-folders"

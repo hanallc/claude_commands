@@ -356,6 +356,51 @@ window.setInterval=(fn,delay)=>delay===1000 ? (tick=fn,0) : realInterval(fn,dela
 
 
 class ForYouStudioTests(ListPageFixture):
+    def file_familyplan_refusal(self) -> update_registration.QuestionRecord:
+        production = self.root / "production.md"
+        _ = subprocess.run(["git", "init", "-q", "--initial-branch=main", str(self.root)], check=True)
+        _ = production.write_text("# Familyplan\n\n## Production Context\n- **Merge branch:** main\n")
+        owner = replace(OWNER, doc=staff.LiveDoc(local_machine(), production))
+        unit = staff.StaffRow(staff.StaffId(fixture_runtime_id("familyplan-unit")), "unit", "familyplan",
+                              staff.ReportsTo(owner.id), current_session=staff.StaffId(fixture_runtime_id("familyplan-session")),
+                              unit_type=staff.UnitDetails("direct"))
+        members = tuple(owner if row.id == owner.id else row for row in staff.snapshot().rows) + (unit,)
+        _ = (self.root / "staff.json").write_text(json.dumps({"schema": 1, "rows": [row.to_json() for row in members]}))
+        draft = update_registration.RefusalQuestion(
+            f"{unit.id}/{unit.current_session}/held-merges", "The unit tried to release the merge hold.",
+            "python3 - <<'PY'\n\nWhy the unit ran the command\n\nPY",
+            "The permission check blocked the request to release the hold.",
+            "The queued merges wait for the hold.",
+            (update_registration.RefusalAnswer("Release the hold", "The queued merges can continue."),
+             update_registration.RefusalAnswer("Keep the hold", "The queued merges stay paused.")),
+            "Release the merge hold?", tool="Bash")
+        return update_registration.file_refusal_question(unit, NOW, draft)
+
+    def test_filed_refusal_shows_plain_sentences_and_keeps_the_command_in_a_closed_detail(self) -> None:
+        record = self.file_familyplan_refusal()
+        saved = update_registration.read_question_record(record.path, record.owner).item.get("question", "")
+        self.assertIn("python3 - <<'PY'", saved)
+        with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
+                                      "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
+              patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
+              patch.object(review_submissions, "move_reply_proofs"),
+              self.studio_review_server() as origin,
+              closing(HTTPConnection(urlsplit(origin).netloc, timeout=15)) as connection):
+            connection.request("GET", for_you_page.PAGE_PATH)
+            response = connection.getresponse()
+            self.assertEqual(response.status, 200)
+            markup = response.read().decode()
+
+        self.assertIn("<h2>Release the merge hold?</h2>", markup)
+        self.assertIn("<p>The queued merges wait for the hold. The unit tried to release the merge hold.</p>", markup)
+        self.assertIn("<p>The permission check blocked the request to release the hold.</p>", markup)
+        self.assertIn(">Release the hold</button><p>The queued merges can continue.</p>", markup)
+        self.assertIn(">Keep the hold</button><p>The queued merges stay paused.</p>", markup)
+        detail = markup.index('<details class="refusal-command"><summary>Refused command</summary>')
+        self.assertNotIn('<details class="refusal-command" open', markup)
+        self.assertGreater(markup.index("python3 -"), detail)
+        self.assertGreater(markup.index('<div class="refusal-tool">Bash</div>'), detail)
+
     def test_clear_accepts_the_card_with_an_unknown_creation_time(self) -> None:
         store = ActionStore(self.root / "actions")
         action = store.add(title="Check the report", command="Go", machine="natedev", cwd="/fixture",
