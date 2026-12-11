@@ -13,37 +13,22 @@ fi
 unset DETACHED_FINISH_SOURCE_ROOT
 child=
 stopped=
-timer=
-timed_out=
+escalation=
 
 stop_command() {
     stopped=$1
     trap '' TERM INT HUP
-    [ -n "$child" ] && [ -z "$timer" ] || return 0
+    [ -n "$child" ] && [ -z "$escalation" ] || return 0
     stop_grace=$("$python" "${0%/*}/../lib/conf.py" get shutdown stop_grace_seconds) || stop_grace=0
     "$python" "${0%/*}/../lib/process_group.py" "$child" TERM 2>/dev/null ||
         kill -TERM "$child" 2>/dev/null || :
-    (
-        sleep "$stop_grace" &
-        sleeper=$!
-        trap 'kill -TERM "$sleeper" 2>/dev/null || :; exit 0' TERM
-        wait "$sleeper"
-        kill -ALRM "$$" 2>/dev/null
-    ) &
-    timer=$!
-}
-
-kill_command() {
-    [ -n "$stopped" ] && [ -n "$child" ] || return 0
-    "$python" "${0%/*}/../lib/process_group.py" "$child" KILL 2>/dev/null ||
-        kill -KILL "$child" 2>/dev/null || return 0
-    timed_out=137
+    "$python" "$script" escalate-stop "$record" "$$" "$child" "$stop_grace" &
+    escalation=$!
 }
 
 trap 'stop_command 143' TERM
 trap 'stop_command 130' INT
 trap 'stop_command 129' HUP
-trap 'kill_command' ALRM
 
 accept_status=0
 if [ -n "${VERIFY_SUPERVISOR_READY_FD:-}" ]; then
@@ -65,19 +50,20 @@ run_command() {
         if [ -n "$stopped" ]; then stop_command "$stopped"; fi
         wait "$child"
         status=$?
-        if [ -n "$stopped" ] && [ -z "$timed_out" ]; then
+        if [ -n "$stopped" ]; then
             # A trapped signal can interrupt wait before the child exits.
             wait "$child"
             waited=$?
             if [ "$waited" -ne 127 ]; then status=$waited; fi
         fi
-        child=
-        if [ -n "$timer" ]; then
-            kill -TERM "$timer" 2>/dev/null || :
-            wait "$timer" 2>/dev/null || :
-            timer=
+        if [ -n "$escalation" ]; then
+            # The group can still run after its leader exits.
+            wait "$escalation"
+            escalation_status=$?
+            if [ "$escalation_status" -eq 137 ]; then status=$escalation_status; fi
+            escalation=
         fi
-        if [ -n "$timed_out" ]; then status=$timed_out; fi
+        child=
     fi
     tmp=$(mktemp "${record%.json}.exit.XXXXXX") || exit 1
     if ! printf '%s\n' "$status" > "$tmp" || ! mv -f "$tmp" "${record%.json}.exit"; then

@@ -865,7 +865,14 @@ class WorkerCommandTests(unittest.TestCase):
         self.assert_restore_live_run(active=True)
 
     def test_restore_reports_a_saved_exit_while_finish_is_unavailable(self) -> None:
-        self.assert_restore_live_run(active=True, saved_exit=True)
+        for saved_exit in ("running", "finished", "scope launcher"):
+            with self.subTest(saved_exit=saved_exit):
+                case = WorkerCommandTests("runTest")
+                case.setUp()
+                try:
+                    case.assert_restore_live_run(active=True, saved_exit=saved_exit)
+                finally:
+                    _ = case.doCleanups()
         for cause in ("saved deferral", "orphan", "unidentified at reap", "unidentified at startup",
                       "assignment changes after reap", "pane closes during recovery",
                       "legacy result without the prompt", "result with unknown ownership"):
@@ -1591,10 +1598,11 @@ class WorkerCommandTests(unittest.TestCase):
         self.fixture.select_codex_account("codex2")
         return target
 
-    def assert_restore_live_run(self, *, active: bool, saved_exit: bool = False) -> None:
+    def assert_restore_live_run(self, *, active: bool,
+                                saved_exit: Literal["running", "finished", "scope launcher", "no exit"] = "no exit") -> None:
         from scripts.whoami import agent_accounts
 
-        opened = self.opened("saved-exit" if saved_exit else "active-run" if active else "idle-run")
+        opened = self.opened("saved-exit" if saved_exit != "no exit" else "active-run" if active else "idle-run")
         dispatch_id = ""
         if active:
             dispatch_id = progress_history.begin_dispatch(self.run_dir, slot=opened.row.name, phase="8", role="impl",
@@ -1606,8 +1614,11 @@ class WorkerCommandTests(unittest.TestCase):
         context = (f"Detached run {opened.row.name} remains live. "
                    + f"Result: {run}.json; log: {run}.log. Read it with: `cat -- {run}.json {run}.log`. "
                    + "Its result follows this worker after the move.")
-        if saved_exit:
+        if saved_exit in ("running", "finished"):
             context = (f"Detached run {opened.row.name} saved exit 23. Log: {run}.log. "
+                       + f"Read it with: `cat -- {run}.json {run}.log`.")
+        elif saved_exit == "scope launcher":
+            context = (f"Detached run {opened.row.name} is pending a launch without a scope. Log: {run}.log. "
                        + f"Read it with: `cat -- {run}.json {run}.log`.")
         backend = staff.backend(opened.row)
         assert isinstance(backend, staff.CodexBackend)
@@ -1617,8 +1628,15 @@ class WorkerCommandTests(unittest.TestCase):
               patch.object(agent_accounts, "codex_account_home", return_value=agent_accounts.CodexHomeHoldingLogin(
                   "codex2", target, "fixture")),
               patch.object(accounts, "account_directory_readiness", return_value=accounts.AccountDirectoryReady("fixture"))):
-            if saved_exit:
-                atomic_file.write_text_atomic(run.with_suffix(".exit"), "23\n")
+            if saved_exit != "no exit":
+                record_path = run.with_suffix(".json")
+                record = worker_lifecycle.read_json_object(record_path)
+                if saved_exit == "finished":
+                    record.update(status="finished", exit_code=23, delivery=detached_runs.ORPHAN_RESULT_PENDING)
+                elif saved_exit == "scope launcher":
+                    record["scope_attempted"] = True
+                atomic_file.write_text_atomic(record_path, json.dumps(record))
+                atomic_file.write_text_atomic(run.with_suffix(".exit"), "125\n" if saved_exit == "scope launcher" else "23\n")
             code = worker.restore(self.fixture.parent.id, account="codex2", only=frozenset({opened.row.id}))
         self.assertEqual(code, worker.ExitCode.OK)
         self.assertEqual(self.fixture.world.requests[-1][2]["CODEX_HOME"], str(target))

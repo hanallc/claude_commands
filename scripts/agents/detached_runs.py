@@ -149,7 +149,7 @@ _ENTRY_MODULES: Final = frozenset({
     "uuid", "warnings", "weakref", "zipimport", "zlib", "zoneinfo", "zoneinfo._common", "zoneinfo._tzpath",
 })
 
-START_MODULES: Final = _ENTRY_MODULES | frozenset({
+START_MODULES: Final = (_ENTRY_MODULES - {"scripts.direct.progress_history"}) | frozenset({
     "scripts.aws_target", "scripts.aws_target.gate_pin", "scripts.build_hold", "scripts.build_hold.override_guard",
     "scripts.build_hold.owning_session", "scripts.build_hold.shared_state_defaults",
     "scripts.build_queue.admission_records", "scripts.build_queue.execution_identity",
@@ -160,7 +160,7 @@ START_MODULES: Final = _ENTRY_MODULES | frozenset({
     "scripts.lib.session_call", "scripts.lib.suite_runners", "scripts.lib.test_phase", "scripts.mac_test",
     "scripts.mac_test.claim_state", "scripts.mac_test.mirror_root",
 })
-FINISH_MODULES: Final = _ENTRY_MODULES | {"scripts.astra.astra_roles"}
+FINISH_MODULES: Final = _ENTRY_MODULES | {"scripts.astra.astra_roles", "scripts.lint.style_review"}
 
 
 # Exit status of `start` when no worker or director owns the run: run the command attached.
@@ -2892,7 +2892,7 @@ def resume_context_for_staff(runs: Path, worker: staff.StaffId) -> tuple[str, ..
     """Include saved exits whose waiter can no longer finish them."""
     pending = {record["run_id"]: record for record in live_runs_for_staff(runs, frozenset({worker}))}
     for record in _registered_runs(runs, worker):
-        if (record["staff_id"] == worker and record["status"] == "running"
+        if (record["staff_id"] == worker and (record["status"] == "running" or _result_retry_pending(record))
                 and (runs / f"{record['run_id']}.exit").exists()):
             _ = pending.setdefault(record["run_id"], record)
     return tuple(_resume_run_context(runs, record) for record in pending.values())
@@ -2908,6 +2908,9 @@ def _resume_run_context(runs: Path, record: RunRecord) -> str:
     except (OSError, ValueError) as error:
         return f"Detached run {record['run_id']} has an unreadable exit status. Log: {log}. {error}"
     if status is not None:
+        if _scope_fallback_pending(record):
+            return (f"Detached run {record['run_id']} is pending a launch without a scope. Log: {log}. "
+                    + f"Read it with: `{command}`.")
         return f"Detached run {record['run_id']} saved exit {status}. Log: {log}. Read it with: `{command}`."
     return (f"Detached run {record['run_id']} remains live. Result: {path}; log: {log}. "
             + f"Read it with: `{command}`. Its result follows this worker after the move.")
@@ -4663,6 +4666,37 @@ def command_launch(args: argparse.Namespace) -> int:
         return 127
 
 
+def command_escalate_stop(args: argparse.Namespace) -> int:
+    """Send KILL to the saved command group if it survives TERM."""
+    path = Path(cast(str, args.record))
+    waiter, child = cast(int, args.waiter), cast(int, args.child)
+    if os.getppid() != waiter:
+        return 0
+    try:
+        with process_group.watch_process_exit(waiter, "detached waiter") as wait_for_exit:
+            if os.getppid() != waiter:
+                return 0
+            record = _read_record_if_present(path)
+            if record is None or record["pid"] != waiter or record.get("command_pid") != child:
+                return 0
+            group = _recorded_group(record)
+            if group is None or group.group != child or not _group_is_live(child):
+                return 0
+            try:
+                wait_for_exit(cast(float, args.grace))
+                return 0
+            except subprocess.TimeoutExpired:
+                pass
+            if os.getppid() != waiter or not _group_is_live(child):
+                return 0
+            if isinstance(_saved_process(child, group.started), (SavedProcessIdReused, process_start.Unreadable)):
+                return 0
+            process_group.send_process_group(child, signal.SIGKILL)
+    except ProcessLookupError:
+        return 0
+    return 137
+
+
 def command_to_exec(record: RunRecord, path: Path, environment: dict[str, str], prefix: list[str]) -> list[str]:
     """Prepare the command and its environment before exec."""
     from scripts.lib.python_startup.sitecustomize import startup_pythonpath
@@ -4779,6 +4813,10 @@ def _finish_without_owner(path: Path, record: RunRecord) -> bool:
     return True
 
 
+def _scope_fallback_pending(record: RunRecord) -> bool:
+    return bool(record.get("scope_attempted") and not _has_saved_cgroup(record) and not record.get("stop_reason"))
+
+
 def _finish_command(path: Path, *, first: bool, signaled: bool) -> int:
     """Finish the saved command or request one more attempt from the waiter."""
     with record_lock(path):
@@ -4790,7 +4828,7 @@ def _finish_command(path: Path, *, first: bool, signaled: bool) -> int:
             _ = record.setdefault("stop_reason", "the waiter received a signal")
             record["waiter_stop_requested"] = True
             write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
-        if first and record.get("scope_attempted") and not _has_saved_cgroup(record) and not record.get("stop_reason"):
+        if first and _scope_fallback_pending(record):
             # Do not record the failed scope as the command's exit.
             path.with_suffix(".exit").unlink(missing_ok=True)
             _ = record.pop("scope_attempted", None)
@@ -5022,6 +5060,12 @@ def main(argv: list[str] | None = None) -> int:
     _ = launch.add_argument("record")
     _ = launch.add_argument("--unscoped", action="store_true")
     launch.set_defaults(handler=command_launch)
+    escalate = verbs.add_parser("escalate-stop", help="kill the saved group if it survives the stop grace")
+    _ = escalate.add_argument("record")
+    _ = escalate.add_argument("waiter", type=int)
+    _ = escalate.add_argument("child", type=int)
+    _ = escalate.add_argument("grace", type=float)
+    escalate.set_defaults(handler=command_escalate_stop)
     finish = verbs.add_parser("finish", help="finish a command or attempt one result retry")
     _ = finish.add_argument("record")
     _ = finish.add_argument("--first-attempt", action="store_true")

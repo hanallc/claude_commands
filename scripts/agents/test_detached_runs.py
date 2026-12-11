@@ -7052,6 +7052,31 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 self.assertEqual(len(self.notices), 1)
 
     def test_finish_delivers_the_worker_result_and_releases_its_held_role(self) -> None:
+        entry = self.fixture.root / "measure-worker-finish.py"
+        root = Path(__file__).resolve().parents[2]
+        write_text_atomic(entry, f"""import sys
+sys.path.insert(0, {str(root)!r})
+from scripts.agents.test_detached_runs import PaneRunDeliveryTests
+case = PaneRunDeliveryTests("runTest")
+try:
+    case.setUp()
+    case.measure_worker_finish(prepare_only=(sys.argv[1] == "prepare"))
+finally:
+    case.doCleanups()
+""")
+        setup = module_budget.loaded_modules(entry, ["prepare"], os.environ)
+        full = module_budget.loaded_modules(entry, ["finish"], os.environ)
+        finish_imports = full - setup
+        self.assertIn("scripts.astra.astra_roles", finish_imports)
+        script = Path(detached_runs.__file__).resolve()
+        base = module_budget.loaded_modules(script, ["finish", str(self.fixture.root / "absent.json")], os.environ)
+        loaded = base | finish_imports
+        self.assertEqual(module_budget.extra_modules(loaded, detached_runs.FINISH_MODULES), [])
+        count = sum(module.startswith("scripts.") for module in loaded)
+        print(f"finish: {count} repo modules (CLI entry and imports after worker fixture setup)")
+
+    def measure_worker_finish(self, *, prepare_only: bool) -> None:
+        """Run finish with a private worker, pane, transcript and held role."""
         agent = test_worker.DispatchAgent(self.fixture)
         agent.pane_commands(self)
         row = self.fixture.worker("finish-held", family="codex")
@@ -7083,18 +7108,19 @@ class PaneRunDeliveryTests(unittest.TestCase):
 
         with (patch.dict(os.environ, {"ASTRA_ROLES_STATE": str(hold_root)}),
               self.fixture.world.process_starts(),
-              patch.object(detached_runs, "deliver_in_fresh_process", new=deliver_and_reply),
-              patch.object(astra_roles, "release", wraps=astra_roles.release) as release):
+              patch.object(detached_runs, "deliver_in_fresh_process", new=deliver_and_reply)):
             started = process_start.Started(self.fixture.world.processes[pid].started)
             held = astra_roles.hold("reviewer", astra_roles.ExecProcess(pid, started), row.id)
             self.assertNotIsInstance(held, astra_roles.HoldWorkerUnavailable)
             hold = hold_root / f"{row.id}.json"
             self.assertTrue(hold.is_file())
+            # Let the measured process count the import during finish.
+            del sys.modules["scripts.astra.astra_roles"]
+            delattr(import_module("scripts.astra"), "astra_roles")
+            if prepare_only:
+                return
             self.assertEqual(waiter_fixture.finish(path, 0), 0)
             self.assertFalse(hold.exists())
-        release.assert_called_once_with(row.id)
-        self.assertEqual(module_budget.extra_modules(frozenset({astra_roles.release.__module__}),
-                         detached_runs.FINISH_MODULES), [])
         self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], f"sent: worker {row.name} at {pane}")
         self.assertIn("phase 40: done", agent.notices[-1])
 

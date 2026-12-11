@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 from scripts.agents import detached_run_process, detached_run_record, detached_runs
 from scripts.agents.detached_wait_test_support import private_waiter
-from scripts.lib import conf, module_budget
+from scripts.lib import conf, module_budget, process_start
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.process_supervisor import launch
 from scripts.lint.memory_test_support import copy_config_file_fixture
@@ -68,11 +68,10 @@ class DetachedWaitTests(unittest.TestCase):
                     self.assertEqual(detached_runs.main(["start", "--session-dir", directory, "--", *command]), 0)
                 process, = processes
                 with process:
+                    path, = (root / detached_runs.DETACHED_RUNS_DIR).glob("*.json")
                     try:
                         self.assertTrue(select.select([ready_pipe], [], [], 20)[0])
                         self.assertEqual(ready_pipe.read(5), b"ready")
-                        runs = root / detached_runs.DETACHED_RUNS_DIR
-                        path, = runs.glob("*.json")
                         record = detached_run_record.read_detached_record(path)
                         self.assertIs(detached_run_process.supervisor_match(process.pid, path), True)
                         memory = module_budget.process_memory(process.pid)
@@ -84,17 +83,19 @@ class DetachedWaitTests(unittest.TestCase):
                         print(f"waiter memory: RSS {memory.rss_kb} KiB, Pss {memory.pss_kb} KiB, swap {memory.swap_kb} KiB")
                     finally:
                         _ = control_pipe.write(b"done\n")
-                        self.assertEqual(process.wait(timeout=30), 0)
+                        log = path.with_suffix(".log")
+                        self.assertEqual(process.wait(timeout=30), 0, log.read_text())
                 record = detached_run_record.read_detached_record(path)
                 self.assertEqual((record["status"], record.get("exit_code")), ("finished", 23))
                 self.assertEqual(record.get("delivery"), "nothing delivered: the run has no staff row")
                 self.assertIn("private output", path.with_suffix(".log").read_text())
 
     def test_verify_waiter_removes_its_pin_after_stop_or_interrupted_handover(self) -> None:
-        cases = ((signal.SIGTERM, False, False), (signal.SIGINT, False, False),
-                 (signal.SIGHUP, False, False), (signal.SIGTERM, True, False), (signal.SIGTERM, False, True))
-        for number, ignores_term, handover in cases:
-            with (self.subTest(number=number, ignores_term=ignores_term, handover=handover),
+        cases = ((signal.SIGTERM, "leader"), (signal.SIGINT, "leader"), (signal.SIGHUP, "leader"),
+                 (signal.SIGTERM, "resistant leader"), (signal.SIGTERM, "resistant descendant"),
+                 (signal.SIGTERM, "handover"))
+        for number, command in cases:
+            with (self.subTest(number=number, command=command),
                   tempfile.TemporaryDirectory(prefix="waiter-pin-", dir="/tmp") as directory):
                 root = Path(directory)
                 config = root / "conf"
@@ -105,10 +106,10 @@ class DetachedWaitTests(unittest.TestCase):
                     write_text_atomic(root / "staff.json", '{"schema": 2, "rows": []}')
                     for name in ("detached_runs.conf", "shutdown.conf"):
                         _ = copy_config_file_fixture(CONFIG.with_name(name), config / name)
-                    self.check_verify_waiter_stop(root, environment, number, ignores_term, handover)
+                    self.check_verify_waiter_stop(root, environment, number, command)
 
     def check_verify_waiter_stop(self, root: Path, environment: dict[str, str],
-                                 number: signal.Signals, ignores_term: bool, handover: bool) -> None:
+                                 number: signal.Signals, command: str) -> None:
         pin = root / "verify-scripts.fixture"
         source = root / "source"
         entry = Path("scripts/direct/verify.sh")
@@ -119,11 +120,12 @@ class DetachedWaitTests(unittest.TestCase):
             + 'assert sys.argv[1] != "finish"\n'
             + ("if sys.argv[1] == 'accept-pin':\n"
                + "    detached_runs.main(sys.argv[1:])\n"
-               + "    signal.raise_signal(signal.SIGTERM)\n" if handover else "")
+               + "    signal.raise_signal(signal.SIGTERM)\n" if command == "handover" else "")
             + "raise SystemExit(detached_runs.main(sys.argv[1:]))\n")
         _ = private_waiter(source / "scripts", production_import
             + "from pathlib import Path\n"
-            + 'Path(sys.argv[2]).with_suffix(".source-finish").touch()\n'
+            + 'record = Path(sys.argv[2])\n'
+            + 'record.with_suffix(".source-finish").write_text(record.with_suffix(".exit").read_text())\n'
             + "raise SystemExit(detached_runs.main(sys.argv[1:]))\n")
         for name in ("conf.py", "process_group.py"):
             _ = shutil.copy2(SCRIPT.parents[1] / "lib" / name, pin / "scripts/lib" / name)
@@ -131,8 +133,14 @@ class DetachedWaitTests(unittest.TestCase):
         ready, control = root / "ready", root / "control"
         os.mkfifo(ready)
         os.mkfifo(control)
-        write_text_atomic(pin / entry, ("trap '' TERM\n" if ignores_term else "") +
-                          'printf ready > "$1"\nread -r line < "$2"\n')
+        if command == "resistant descendant":
+            write_text_atomic(pin / entry, """trap 'exit 143' TERM
+sh -c 'trap "" TERM; printf "%s\n" "$$" > "$3"; printf ready > "$1"; read -r line < "$2"' fixture "$1" "$2" "$3" &
+wait
+""")
+        else:
+            write_text_atomic(pin / entry, ("trap '' TERM\n" if command == "resistant leader" else "") +
+                              'printf ready > "$1"\nread -r line < "$2"\n')
         commit = "a" * 40
         _ = (pin / ".verify-source").write_bytes(os.fsencode(source) + b"\0" + commit.encode() + b"\0")
         write_text_atomic(pin / ".verify-owner", f"{os.getpid()}\n")
@@ -143,7 +151,8 @@ class DetachedWaitTests(unittest.TestCase):
         record: detached_runs.RunRecord = {
             "run_id": path.stem, "status": "running", "session_dir": str(root), "worker": "fixture",
             "staff_id": "fixture", "label": "private Verify", "log": str(log),
-            "command": ["bash", str(source / entry), str(ready), str(control)], "started_at": time.time(),
+            "command": ["bash", str(source / entry), str(ready), str(control), str(root / "descendant")],
+            "started_at": time.time(),
             "pid": 0, "director_dir": str(root), "done_message_file": "", "shell_waiter": True,
         }
         write_text_atomic(path, json.dumps(record))
@@ -159,17 +168,27 @@ class DetachedWaitTests(unittest.TestCase):
             try:
                 self.assertTrue(select.select([acknowledgement], [], [], 20)[0])
                 self.assertEqual(acknowledgement.read(1), b"1", log.read_text())
-                if not handover:
+                if command != "handover":
                     self.assertTrue(select.select([ready_pipe], [], [], 20)[0], log.read_text())
                     self.assertEqual(ready_pipe.read(5), b"ready")
                     self.assertTrue((pin / ".detached").is_file())
+                    if command == "resistant descendant":
+                        descendant = int((root / "descendant").read_text())
+                        group = detached_run_record.read_detached_record(path).get("command_group")
+                        self.assertEqual(os.getpgid(descendant), group)
                     process.send_signal(number)
                 self.assertEqual(process.wait(timeout=20), 0, log.read_text())
+                if command == "resistant descendant":
+                    self.assertIsInstance(process_start.process_start(int((root / "descendant").read_text())),
+                                          (process_start.Gone, process_start.Zombie))
             finally:
                 _ = control_pipe.write(b"done\n")
         self.assertFalse(pin.exists())
-        self.assertTrue(path.with_suffix(".source-finish").exists())
-        self.assertEqual(detached_run_record.read_detached_record(path).get("exit_code"), 137 if ignores_term else 143)
+        status = 137 if command.startswith("resistant") else 143
+        self.assertEqual(path.with_suffix(".source-finish").read_text(), f"{status}\n")
+        self.assertFalse(path.with_suffix(".exit").exists())
+        saved = detached_run_record.read_detached_record(path)
+        self.assertEqual((saved["status"], saved.get("exit_code")), ("finished", status))
 
     def test_the_waiter_retries_when_the_first_finish_cannot_import(self) -> None:
         with tempfile.TemporaryDirectory(prefix="waiter-", dir="/tmp") as directory:
@@ -222,7 +241,7 @@ class DetachedWaitTests(unittest.TestCase):
                 self.assertIn("fixture completion import failed", log.read_text())
                 self.assertFalse(path.with_suffix(".exit").exists())
 
-    def test_cli_module_budgets(self) -> None:
+    def test_director_start_module_budget(self) -> None:
         with tempfile.TemporaryDirectory(prefix="waiter-", dir="/tmp") as directory:
             root = Path(directory)
             environment = {**os.environ, "BUILDLOG_SCOPE": "0", "XDG_STATE_HOME": str(root / "state"),
@@ -245,17 +264,7 @@ class DetachedWaitTests(unittest.TestCase):
                                + "raise SystemExit(23)", str(address)]
                     start_modules = module_budget.loaded_modules(SCRIPT, command, environment)
                     connection = ready.accept()[0]
-                    with connection:
-                        path, = (root / detached_runs.DETACHED_RUNS_DIR).glob("*.json")
-                        live = detached_run_record.read_detached_record(path)
-                        finish_record = root / detached_runs.DETACHED_RUNS_DIR / "module-fixture.json"
-                        live.update(run_id=finish_record.stem, pid=0, log=str(finish_record.with_suffix(".log")))
-                        write_text_atomic(finish_record, json.dumps(live))
-                        write_text_atomic(finish_record.with_suffix(".exit"), "23\n")
-                        finish_modules = module_budget.loaded_modules(SCRIPT, ["finish", str(finish_record)], environment)
-                        for verb, loaded, stated in (("start", start_modules, detached_runs.START_MODULES),
-                                                      ("finish", finish_modules, detached_runs.FINISH_MODULES)):
-                            with self.subTest(verb=verb):
-                                self.assertEqual(module_budget.extra_modules(loaded, stated), [])
-                                count = sum(module.startswith("scripts.") for module in loaded)
-                                print(f"{verb}: {count} repo modules")
+                    connection.close()
+                    self.assertEqual(module_budget.extra_modules(start_modules, detached_runs.START_MODULES), [])
+                    count = sum(module.startswith("scripts.") for module in start_modules)
+                    print(f"start: {count} repo modules")

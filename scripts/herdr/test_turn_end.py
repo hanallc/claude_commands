@@ -3500,8 +3500,12 @@ class TurnEndTests(unittest.TestCase):
                         if order == "stage changed":
                             passed = worker_panes.worker_pass(row, self.case.run_dir)
                             stage = pass_recorder.dispatch_delivery(passed)
+                            next_id = f"{stage.completion_id}-2"
+                            line = stage.line.replace(f"DONE {stage.completion_id}", f"DONE {next_id}")
                             progress_history.save_dispatch_delivery(self.case.run_dir, str(passed["instance_id"]),
-                                replace(stage, completion_id=f"{stage.completion_id}-2"))
+                                replace(stage, line=line, completion_id=next_id))
+                            self.case.agent.submitted.append((pane, line))
+                            self.case.agent.append(pane, "user", line)
                         if order == "terminal changed":
                             self.case.fixture.world.locations[pane]["terminal_id"] = "replacement-terminal"
                     self.case.fixture.world.locations[pane]["agent_status"] = "idle"
@@ -3547,8 +3551,7 @@ class TurnEndTests(unittest.TestCase):
                         saved = worker_lifecycle.read_json_object(path)
                         self.assertEqual(saved.get("delivery"), "deferred: worker is working")
                         self.assertIs(saved.get("completion_pending"), True)
-                        continue
-                    if order == "during turn":
+                    if changed or order == "during turn":
                         saved = cast(detached_runs.RunRecord, json.loads(path.read_text()))
                         self.assertTrue(saved.get("completion_pending"))
                         self.assertEqual(submitted, [])
@@ -3567,7 +3570,7 @@ class TurnEndTests(unittest.TestCase):
                     self.assertTrue(saved.get("completion_pending"))
                     self.case.agent.complete(pane)
                     self.assertEqual(self.case.finish(name), turn_end.TurnOutcome.DONE)
-                    if order == "during turn":
+                    if changed or order == "during turn":
                         self.assertEqual(waiter_fixture.finish(path, 143 if self_stop else 0), 0)
                     self.assertEqual(detached_runs.reap_orphans(str(self.case.run_dir)), [])
                     self.assertIs(worker_lifecycle.read_json_object(path).get("completion_pending"), False)
