@@ -1259,6 +1259,9 @@ A refusal releases that worker's claim and returns the same request ID without a
 The queue refuses approval or migration for a checkpoint with a live bump claim.
 A group skips checkpoints with live bump claims.
 `claim-group` selects compatible approved rows in line order by destination, branch, and policy.
+A merge run for one destination claims the first eligible rows of its own destination and branch.
+A row of another destination ahead of them holds none of them.
+A claim waits only for an unfinished group of its own destination and branch.
 Before it takes the queue lock, the queue fetches each unit branch whose commit the merge checkout lacks.
 Each fetch has the configured git step deadline. A failed fetch refuses only that row.
 `add` resolves the List items of a checkpoint row once, the way the merge does, and saves them on the row as `items`.
