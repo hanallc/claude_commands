@@ -7781,7 +7781,8 @@ const refresh = createPageRefresh(tick);
                 land_queue.add(f"{member.row.unit} 1", invocation=f"{member.line} --started __STARTED__",
                                destination="sdlc", branch="main", policy="full", item=member.item,
                                approved_by=member.approved_by)
-            with mock.patch.object(merge_checkpoint, "validate_queued_checkpoint", return_value=()):
+            with (mock.patch.object(merge_checkpoint, "validate_queued_checkpoint", return_value=()),
+                  mock.patch.object(merge_checkpoint, "queued_ancestry", return_value={})):
                 claim = land_queue.claim_group()
             assert claim is not None
             return merge_group_record.load(claim.group_id).update(main_commit=base, base_commit=base)
@@ -7938,7 +7939,8 @@ const refresh = createPageRefresh(tick);
         commit = "a" * 40
         land_queue.add("alpha 1", invocation=f"alpha 1 {commit} --started __STARTED__",
                        destination="sdlc", branch="main", policy="all", item="L2467", approved_by="fixture-producer")
-        with mock.patch.object(merge_checkpoint, "validate_queued_checkpoint", return_value=()):
+        with (mock.patch.object(merge_checkpoint, "validate_queued_checkpoint", return_value=()),
+              mock.patch.object(merge_checkpoint, "queued_ancestry", return_value={})):
             claim = land_queue.claim_group()
         assert claim is not None
         group = merge_group_record.load(claim.group_id)
