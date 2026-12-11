@@ -4034,8 +4034,84 @@ record_verify_step_plan() {
 }
 
 placement_once() {
+    finish_placement_request() {
+        local status=$1 wait_result=$2 pending_wait=$3 wait_folder_output=$4
+        local reply line route=""
+        HOLD_WAITER_PID=""
+        if [[ -n "${TREE_WATCH_DIR:-}" ]]; then
+            : > "$TREE_WATCH_DIR/state.tree_changed.workload"
+            cancel_tree_run
+        fi
+        PLACEMENT_CLIENT_ACTIVE=0
+        reply=$(< "$HOLD_WAIT_DIR/placement-reply") || return $?
+        if [[ -s "$wait_result" ]]; then
+            case "$status" in
+                0|2|"$LINT_LEFT_QUEUE_STATUS") publish_placement_wait "$pending_wait" ;;
+                78)
+                    if [[ -n "$wait_folder_output" ]]; then
+                        printf -v "$wait_folder_output" '%s' "$pending_wait"
+                    fi ;;
+            esac
+        fi
+        while IFS= read -r line; do
+            case "$line" in
+                first|holder\ *|resource\ *|memory-seconds\ *|provider\ *|retry\ *|disk\ *|done|left) buildlog_memory_event "$line" ;;
+                left\ *)
+                    printf '%s\n' "${line#left }"
+                    buildlog_memory_event left ;;
+                refused$'\t'*)
+                    local refusal=${line#*$'\t'}
+                    if [[ "$refusal" == 'retry deadline has not passed'
+                            && ( "${last_decline:-}" == unreachable || "${last_decline:-}" == busy ) ]]; then
+                        refusal=$last_decline
+                    fi
+                    if [[ ( "${MAC_ONLY:-0}" == 1 || "${PINNED_TARGET:-}" == mac )
+                            && ( "$refusal" == unreachable || "$refusal" == backoff || "$refusal" == busy
+                                || "$refusal" == 'retry deadline has not passed'
+                                || "$refusal" == 'the Mac must answer before the run can start' ) ]]; then
+                        case "$refusal" in
+                            'retry deadline has not passed') refusal=busy ;;
+                            'the Mac must answer before the run can start') refusal=unreachable ;;
+                        esac
+                        BUILDLOG_MAC=declined BUILDLOG_MAC_REASON=$refusal BUILDLOG_MAC_S=0
+                        # Give a waiting Mac-only step one probe before the backoff ends.
+                        if [[ "$refusal" == backoff && "$MAC_BACKOFF_PROBED" == 0 ]]; then
+                            MAC_BACKOFF_PROBED=1
+                            verify_helper "$BUILD_TARGETS_SCRIPT" probe-backoff --target mac || BUILDLOG_MAC_REASON=unreachable
+                        fi
+                        step_state waiting_mac
+                        return 78
+                    fi
+                    if [[ -n "${PINNED_TARGET:-}" ]]; then
+                        pinned_target_refuse "$refusal"
+                    fi
+                    if [[ "${LINT_MAC_FIX:-0}" == 1 ]]; then
+                        LAST_TARGET_OUTCOME=declined LAST_TARGET_REASON=$refusal
+                        status=$LINT_LEFT_QUEUE_STATUS
+                        continue
+                    fi
+                    BUILDLOG_MAC=declined BUILDLOG_MAC_REASON=$refusal BUILDLOG_MAC_S=0
+                    mac_only_refuse "$BUILDLOG_MAC_REASON" ;;
+                *) route=$line ;;
+            esac
+        done <<< "$reply"
+        if (( status != 0 )); then
+            placement_failed "$status"
+            return "$status"
+        fi
+        IFS=$'\t' read -r PLACEMENT_PROVIDER STEP_ASSIGNED_TARGET STEP_ASSIGNED_HOST STEP_ASSIGNED_SLOT \
+            PLACEMENT_EPISODE PLACEMENT_ATTEMPT <<< "$route"
+        local metadata
+        metadata=$(verify_helper "$BUILD_TARGETS_SCRIPT" assigned-info --assignment-file "$PLACEMENT_ASSIGNMENT_FILE") || {
+            status=$?
+            placement_failed "$status"
+            return "$status"
+        }
+        IFS=$'\t' read -r STEP_ASSIGNED_SETTINGS STEP_ASSIGNED_PLATFORM PLACEMENT_SESSION <<< "$metadata"
+        return 0
+    }
     local repository="${DOC_REPO_TOP:-$(git rev-parse --show-toplevel)}"
-    local token=none reply line route="" status=0 monitor=0 refresh_source=${1:-0}
+    local token=none status=0 monitor=0 refresh_source=${1:-0}
     local wait_folder_output=${2:-}
     local LINT_QUEUE_LEAVE_HOOK=${LINT_QUEUE_LEAVE_HOOK:-} BUILDLOG_MAC_IDLE_HOOK=""
     if [[ -z "${COPIES_STEP_SOURCE:-}" || "${STEP_WRITES_TREE:-0}" == 1 ]]; then LINT_QUEUE_LEAVE_HOOK=""; fi
@@ -4148,78 +4224,7 @@ placement_once() {
         cancel_tree_run
     fi
     wait "$HOLD_WAITER_PID" || status=$?
-    HOLD_WAITER_PID=""
-    if [[ -n "${TREE_WATCH_DIR:-}" ]]; then
-        : > "$TREE_WATCH_DIR/state.tree_changed.workload"
-        cancel_tree_run
-    fi
-    PLACEMENT_CLIENT_ACTIVE=0
-    reply=$(< "$HOLD_WAIT_DIR/placement-reply") || return $?
-    if [[ -s "$wait_result" ]]; then
-        case "$status" in
-            0|2|"$LINT_LEFT_QUEUE_STATUS") publish_placement_wait "$pending_wait" ;;
-            78)
-                if [[ -n "$wait_folder_output" ]]; then
-                    printf -v "$wait_folder_output" '%s' "$pending_wait"
-                fi ;;
-        esac
-    fi
-    while IFS= read -r line; do
-        case "$line" in
-            first|holder\ *|resource\ *|memory-seconds\ *|provider\ *|retry\ *|disk\ *|done|left) buildlog_memory_event "$line" ;;
-            left\ *)
-                printf '%s\n' "${line#left }"
-                buildlog_memory_event left ;;
-            refused$'\t'*)
-                local refusal=${line#*$'\t'}
-                if [[ "$refusal" == 'retry deadline has not passed'
-                        && ( "${last_decline:-}" == unreachable || "${last_decline:-}" == busy ) ]]; then
-                    refusal=$last_decline
-                fi
-                if [[ ( "${MAC_ONLY:-0}" == 1 || "${PINNED_TARGET:-}" == mac )
-                        && ( "$refusal" == unreachable || "$refusal" == backoff || "$refusal" == busy
-                            || "$refusal" == 'retry deadline has not passed'
-                            || "$refusal" == 'the Mac must answer before the run can start' ) ]]; then
-                    case "$refusal" in
-                        'retry deadline has not passed') refusal=busy ;;
-                        'the Mac must answer before the run can start') refusal=unreachable ;;
-                    esac
-                    BUILDLOG_MAC=declined BUILDLOG_MAC_REASON=$refusal BUILDLOG_MAC_S=0
-                    # Give a waiting Mac-only step one probe before the backoff ends.
-                    if [[ "$refusal" == backoff && "$MAC_BACKOFF_PROBED" == 0 ]]; then
-                        MAC_BACKOFF_PROBED=1
-                        verify_helper "$BUILD_TARGETS_SCRIPT" probe-backoff --target mac || BUILDLOG_MAC_REASON=unreachable
-                    fi
-                    step_state waiting_mac
-                    return 78
-                fi
-                if [[ -n "${PINNED_TARGET:-}" ]]; then
-                    pinned_target_refuse "$refusal"
-                fi
-                if [[ "${LINT_MAC_FIX:-0}" == 1 ]]; then
-                    LAST_TARGET_OUTCOME=declined LAST_TARGET_REASON=$refusal
-                    status=$LINT_LEFT_QUEUE_STATUS
-                    continue
-                fi
-                BUILDLOG_MAC=declined BUILDLOG_MAC_REASON=$refusal BUILDLOG_MAC_S=0
-                mac_only_refuse "$BUILDLOG_MAC_REASON" ;;
-            *) route=$line ;;
-        esac
-    done <<< "$reply"
-    if (( status != 0 )); then
-        placement_failed "$status"
-        return "$status"
-    fi
-    IFS=$'\t' read -r PLACEMENT_PROVIDER STEP_ASSIGNED_TARGET STEP_ASSIGNED_HOST STEP_ASSIGNED_SLOT \
-        PLACEMENT_EPISODE PLACEMENT_ATTEMPT <<< "$route"
-    local metadata
-    metadata=$(verify_helper "$BUILD_TARGETS_SCRIPT" assigned-info --assignment-file "$PLACEMENT_ASSIGNMENT_FILE") || {
-        status=$?
-        placement_failed "$status"
-        return "$status"
-    }
-    IFS=$'\t' read -r STEP_ASSIGNED_SETTINGS STEP_ASSIGNED_PLATFORM PLACEMENT_SESSION <<< "$metadata"
-    return 0
+    finish_placement_request "$status" "$wait_result" "$pending_wait" "$wait_folder_output"
 }
 
 start_routing_wait() {
