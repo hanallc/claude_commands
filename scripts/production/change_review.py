@@ -3200,33 +3200,41 @@ BACKFILL_CLOSER = "List 2649 backfill"
 
 def close_backfilled_entries(keys: Collection[tuple[str, str]], verdict: str, production: Path, day: date, *,
                              write: bool = True) -> list[str]:
-    """List 2649: move each open entry row of keys to Reviewed as the backfill tool, not as nate.
+    """Move matching open entries to Reviewed as the backfill tool.
 
-    keys holds (item, short merge) pairs. Only a row with the check words of a record entry and no verdict moves.
-    No verdict exchange runs, so no verdict message goes to a unit or a showrunner. Return the closed row ids;
-    without write, return the ids that would close and change nothing.
+    The keys contain item and short merge pairs.
+    A row must have the check words of a record entry and have no saved verdict.
+    Return the row IDs that close. In preview mode, return the IDs that would close.
     """
     folder = lists_directory()
     closed: list[str] = []
     for path in sorted(folder.glob(PREFIX + "*.md")) if folder.is_dir() else []:
         for row in review_snapshot(path).pending:
-            found = _HASH.search(row.get("Merged", ""))
-            if (found is None or (_plain(row.get(ITEM, "")), found[0][:SHORT]) not in keys
-                    or row.get("Verdict") or not record_entry(row.get(CHECK, ""))):
+            if not _backfill_candidate(row, keys):
                 continue
-            if not write or _edit(path, production, day, _backfill_close(path, row["#"], verdict, day),
+            if not write or _edit(path, production, day, _backfill_close(path, row["#"], keys, verdict, day),
                                   lambda _: f"backfill close {row['#']}"):
                 closed.append(f"{_owner(path)}/{row['#']}")
     return closed
 
 
-def _backfill_close(path: Path, row: str, verdict: str, day: date) -> Callable[[list[str]], bool]:
+def _backfill_candidate(row: Mapping[str, str], keys: Collection[tuple[str, str]]) -> bool:
+    found = _HASH.search(row.get("Merged", ""))
+    return (found is not None and (row.get(ITEM, ""), found[0][:SHORT]) in keys
+            and record_entry(row.get(CHECK, "")) and current_verdict(row).kind is ChangeVerdictKind.NONE)
+
+
+def _backfill_close(path: Path, row: str, keys: Collection[tuple[str, str]], verdict: str,
+                    day: date) -> Callable[[list[str]], bool]:
     def write(lines: list[str]) -> bool:
         columns, first, end = _table(path, lines, SECTION)
         index = next((index for index in range(first, end) if lines[index].startswith(f"| {row} |")), None)
         if index is None:
             return False
-        cells = dict(zip(columns, _table_cells(lines.pop(index), columns)))
+        cells = dict(zip(columns, _table_cells(lines[index], columns)))
+        if not _backfill_candidate({column: _plain(value) for column, value in cells.items()}, keys):
+            return False
+        _ = lines.pop(index)
         append_row_review_log(cells, review_events.ReviewLog(datetime.now(user_zone()), BACKFILL_CLOSER, f"closed: {verdict}"))
         _move_to_reviewed(path, lines, cells, verdict, day)
         return True
@@ -4538,18 +4546,74 @@ def row_merge(cells: dict[str, str]) -> RecordedMerge | MergeNotRecorded:
 
 
 LIST_VERDICT_MARK = 'list-verdict:'
+VALIDATION_FAULT_PREFIX = 'Check found a problem: '
 
 
-def linked_verdict(row: Mapping[str, str], *, attempt: str = '') -> str:
-    """Read the verdict of a linked change, including an open fault."""
+class ChangeVerdictKind(Enum):
+    NONE = 'none'
+    WORKS = 'works'
+    NOT_WORKS = 'not works'
+    BACKFILL_CLOSED = 'backfill closed'
+
+
+@dataclass(frozen=True)
+class CurrentChangeVerdict:
+    kind: ChangeVerdictKind
+    words: str
+
+
+NO_CHANGE_VERDICT = CurrentChangeVerdict(ChangeVerdictKind.NONE, '')
+
+
+def _is_linked_verdict(event: review_events.ReviewLog) -> bool:
+    return event.feedback_request_id.startswith(LIST_VERDICT_MARK)
+
+
+def _checked_verdict(words: str) -> CurrentChangeVerdict:
+    return CurrentChangeVerdict(ChangeVerdictKind.WORKS if lands(words) else ChangeVerdictKind.NOT_WORKS, words)
+
+
+def current_verdict(row: Mapping[str, str]) -> CurrentChangeVerdict:
+    """Read saved verdicts in log order and use the cell for a later standalone verdict."""
+    cell = row.get('Verdict', '')
+    if cell == WITHDRAWN:
+        return CurrentChangeVerdict(ChangeVerdictKind.NONE, cell)
+    verdict = NO_CHANGE_VERDICT
+    cell_is_logged = False
+    for event in review_events.decode(row.get('Review log', '')):
+        if _is_linked_verdict(event):
+            verdict = _checked_verdict(event.words)
+            cell_is_logged |= cell == event.words
+        elif event.words.startswith(WITHDRAWAL_PREFIX):
+            verdict = NO_CHANGE_VERDICT
+            cell_is_logged = False
+        elif event.who == BACKFILL_CLOSER:
+            words = event.words.removeprefix('closed: ')
+            cell_is_logged |= cell == words
+            # A backfill can close only a change with no verdict.
+            if verdict.kind is ChangeVerdictKind.NONE:
+                verdict = CurrentChangeVerdict(ChangeVerdictKind.BACKFILL_CLOSED, words)
+        elif event.words.startswith(VALIDATION_FAULT_PREFIX):
+            verdict = CurrentChangeVerdict(ChangeVerdictKind.NOT_WORKS, event.words.removeprefix(VALIDATION_FAULT_PREFIX))
+    if cell and not cell_is_logged:
+        return _checked_verdict(cell)
+    return verdict
+
+
+def linked_verdict_for_attempt(row: Mapping[str, str], attempt: str) -> str:
+    """Read the latest linked verdict for delivery recovery."""
     for event in reversed(review_events.decode(row.get('Review log', ''))):
-        if event.feedback_request_id.startswith(LIST_VERDICT_MARK):
-            if attempt:
-                return event.words if event.feedback_request_id == LIST_VERDICT_MARK + attempt else ''
-            if row.get('Verdict'):
-                break
-            return event.words
-    return '' if attempt else row.get('Verdict', '')
+        if _is_linked_verdict(event):
+            return event.words if event.feedback_request_id == LIST_VERDICT_MARK + attempt else ''
+    return ''
+
+
+def linked_verdict_words(row: Mapping[str, str]) -> str:
+    """Read the saved verdict for the linked change controls."""
+    if cell := row.get('Verdict'):
+        return cell
+    return next((event.words for event in reversed(review_events.decode(row.get('Review log', '')))
+                 if _is_linked_verdict(event)), '')
 
 
 def linked_reviewed_fault(row: Mapping[str, str]) -> bool:
@@ -4563,7 +4627,9 @@ def _retain_reviewed_fault(cells: dict[str, str], verdict: str, stamp: datetime)
     marker = LIST_VERDICT_MARK + 'standalone-' + uuid4().hex
     for index in range(len(events) - 1, -1, -1):
         event = events[index]
-        if event.feedback_request_id.startswith(LIST_VERDICT_MARK):
+        if _is_linked_verdict(event):
+            if event.words == verdict:
+                return
             break
         if event.words == verdict and event.who == 'nate' and not event.feedback_request_id:
             events[index] = replace(event, feedback_request_id=marker)
@@ -4618,7 +4684,7 @@ def reopen_linked_fault(path: Path, row: Mapping[str, str], production: Path) ->
     day = today()
     local_row = row['#']
     _ = _edit(path, production, day,
-              lambda lines: _write_linked_verdict(path, lines, local_row, row['Verdict'], day, None),
+              lambda lines: _write_linked_verdict(path, lines, local_row, linked_verdict_words(row), day, None),
               lambda _: f'reopen {local_row}')
 
 
@@ -4682,6 +4748,11 @@ def _verdict_write(
             cells[IMAGE] = ""
         if superseded:
             append_row_review_log(cells, review_events.ReviewLog(datetime.now(user_zone()), "nate", superseded))
+        if cells.get(ITEM) and cells.get("Review log"):
+            previous = current_verdict({"Review log": _plain(cells["Review log"])})
+            if previous.kind is not ChangeVerdictKind.NONE:
+                marker = LIST_VERDICT_MARK + "standalone-" + uuid4().hex
+                append_row_review_log(cells, review_events.ReviewLog(datetime.now(user_zone()), _caller_name(), verdict, marker))
         _move_to_reviewed(path, lines, cells, verdict, day)
         outcome, _, words = verdict.partition(":")
         if file_linked_report and outcome.strip().casefold() == "not works":
@@ -5597,7 +5668,7 @@ def _require_verdict_exchange(slots: delivery_state.DeliverySlots, verdict: str,
 
 def _validation_fault_event(production: Path, verdict: str) -> review_events.ReviewLog:
     owner = unit_lookup.doc_owner(production, staff.snapshot()).name
-    return review_events.ReviewLog(datetime.now(user_zone()), owner, "Check found a problem: "+verdict)
+    return review_events.ReviewLog(datetime.now(user_zone()), owner, VALIDATION_FAULT_PREFIX + verdict)
 
 
 @contextmanager

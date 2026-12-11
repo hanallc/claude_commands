@@ -236,7 +236,6 @@ with patch.object(change_review, "now", return_value=datetime.fromisoformat(os.e
                 if beta_already_published:
                     self.push = "git"
                     self.production_doc()
-                    # Only the interrupted run needs its own process: the kill stops it.
                     landed = invoke_checkpoint(["--production", "example", *batch_items["beta"]],
                                                self.env, self.checkout, self.root)
                     self.assertEqual(landed.returncode, 0, landed.stdout + landed.stderr)
@@ -333,7 +332,8 @@ os.kill(os.getppid(), signal.SIGKILL)
                 if partial:
                     self.executable(self.bin / "git", merge_wrapper.replace("__ON_MERGE__", ": > " + shlex.quote(str(merged_marker))))
                 resumed_args = ["--production", claim.destination, "--batch", str(claim.batch)]
-                result = invoke_checkpoint(resumed_args, self.env, self.checkout, self.root)
+                # The resumed batch can replace its process image.
+                result = self.invoke(resumed_args)
                 with patch.dict("os.environ", self.env):
                     recovered = merge_group_record.load(claim.group_id)
                     results_after = land_runs.last_results()
@@ -964,7 +964,7 @@ class MergeGroupRerunTests(group_tests.GroupBatchFixture):
         self.assertFalse(any(blocker in row.get("held_on", []) for row in queue))
 
     def test_return_notice_uses_the_changed_list_item(self) -> None:
-        beta = self.row("beta", 1, item_trailer=False)
+        beta = self.row("beta", 1, names_item=False)
         fixture_list_items(self.env, 2)
         changed = beta._replace(item="L2")
         run_gate = merge_checkpoint._run_group_gate  # pyright: ignore[reportPrivateUsage]
@@ -991,7 +991,7 @@ class MergeGroupRerunTests(group_tests.GroupBatchFixture):
         self.assertIn(f"send beta: phase 2 ({beta.commit[:12]}). List item L2.", result.stdout)
 
     def test_a_changed_list_item_resolves_the_saved_items_again_before_the_merge(self) -> None:
-        beta = self.row("beta", 1, item_trailer=False)
+        beta = self.row("beta", 1, names_item=False)
         fixture_list_items(self.env, 2)
         with self.gate(lambda _: self.red()):
             with patch.object(merge_checkpoint, "_run_group_gate", side_effect=Killed), self.assertRaises(Killed):

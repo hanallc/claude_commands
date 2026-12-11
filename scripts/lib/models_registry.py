@@ -19,13 +19,13 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, nullco
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from enum import StrEnum
+from enum import Enum, StrEnum
 from functools import partial
 from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, Protocol, TypedDict, cast, final
 
-from scripts.lib import conf, conf_reads, machines, registry_rows
+from scripts.lib import autocompact, conf, conf_reads, machines, registry_rows
 from scripts.production.development_roles import is_test_role
 from scripts.lib.registry_rows import COMPACT_ROLES as COMPACT_ROLES, CompactRole as CompactRole
 from scripts.lib.registry_rows import parse_registry as parse_registry
@@ -1399,6 +1399,15 @@ def _role_pin_correction(key: registry_rows.RoleKey) -> str:
 
 
 COMPACT_WINDOWS = "compact_windows"
+
+
+class AutomaticWindow(Enum):
+    AUTO = autocompact.AUTO
+
+
+CompactWindow = int | AutomaticWindow
+
+
 def _compact_role_choices() -> str:
     """List registry keys with the configured display names."""
     from scripts.lib import names
@@ -1429,7 +1438,6 @@ def compact_window_arguments(role: registry_rows.RoleKind, *, session_id: str = 
     if role == "unit" and unit_window:
         return ["--autocompact", unit_window]
     if role == "unit" and session_id:
-        from scripts.lib import autocompact
         try:
             recorded = autocompact.recorded(session_id)
         except (autocompact.BadAutocompact, OSError, UnicodeError) as error:
@@ -1470,7 +1478,6 @@ def compact_window_arguments(role: registry_rows.RoleKind, *, session_id: str = 
     setting = _setting_at_profile_keys(configuration, keys, "compact_window")
     if isinstance(setting, RoleSettingAbsent):
         return []
-    from scripts.lib import autocompact
     try:
         value = autocompact.checked(setting.value)
     except autocompact.BadAutocompact as error:
@@ -1488,8 +1495,6 @@ def compact_window_arguments(role: registry_rows.RoleKind, *, session_id: str = 
 
 def checked_compact_windows(text: str) -> dict[CompactRole, str]:
     """Read all role windows and reject invalid section headers and rows."""
-    from scripts.lib import autocompact
-
     seen: set[tuple[str, str]] = set()
     section_seen = False
     approved = registry_rows.approved_role_form(text)
@@ -1541,18 +1546,18 @@ def checked_compact_windows(text: str) -> dict[CompactRole, str]:
     return windows
 
 
-def save_compact_window(role: CompactRole, window: int) -> SavedRegistry:
+def save_compact_window(role: CompactRole, window: CompactWindow) -> SavedRegistry:
     """Validate the section and save one role through the shared registry writer."""
-    from scripts.lib import autocompact
-
-    value = autocompact.checked(str(window))
+    value = autocompact.AUTO if window is AutomaticWindow.AUTO else autocompact.checked(str(window))
     path = registry_path()
     before = registry_text(path)
     key = registry_rows.RoleKey(role, (), "compact_window").encoded()
     changes = [registry_rows.RowChange("roles", key, f"{key}={value}")]
 
     def edit(text: str) -> str:
-        _ = checked_compact_windows(text)
+        windows = checked_compact_windows(text)
+        if window is AutomaticWindow.AUTO and windows.get(role, autocompact.AUTO) == autocompact.AUTO:
+            return text
         if not roles_configured(text) or registry_rows.approved_role_form(text):
             return registry_rows.replay(text, [registry_rows.RowChange(COMPACT_WINDOWS, role, f"{role}={value}")], False)
         return registry_rows.replay_role_edits(text, changes)

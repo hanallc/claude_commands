@@ -678,19 +678,19 @@ def _quota_unit(unit: str) -> str:
     return f"{unit}-test-{scope}"
 
 
-def _start_detached(what: str, script: str, arguments: Callable[[], list[str]], *,
+def _start_detached(what: str, script: str | Callable[[], list[str]], arguments: Callable[[], list[str]] = list, *,
                     environment: tuple[str, ...] = (), unit_options: tuple[str, ...] = ()) -> bool:
     """Start one transient unit for a script; a failed start prints one line."""
     try:
         scripts = Path(__file__).resolve().parents[1]
+        child = [str(scripts / "lib/py"), str(scripts / script), *arguments()] if isinstance(script, str) else script()
         if quota_test_role():
             environment = (*_quota_child_environment(), *environment)
             unit_options = ("--expand-environment=no", *unit_options)
         command = [os.environ.get("SHUTDOWN_SYSTEMD_RUN", "systemd-run"), "--user", "--collect", "--quiet", "--no-block",
                    *unit_options,
                    "--working-directory=" + str(scripts.parent), *(f"--setenv={item}" for item in environment),
-                   "--", str(scripts / "lib/py"),
-                   str(scripts / script), *arguments()]
+                   "--", *child]
         result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"quota-alert: {what} failed: {' '.join(str(error).split())}")
@@ -729,7 +729,7 @@ def _broadcast_worker_mode(active: bool, *, stop_on_entry: bool) -> bool:
     for producer in producers:
         if test_role and not development_roles.is_test_role(producer):
             continue
-        _ = _start_detached(f"no-worker mode FYI to {producer}", "message/send.py", _fyi(producer, active))
+        _ = _start_detached(f"no-worker mode FYI to {producer}", _fyi(producer, active))
     if active and stop_on_entry:
         _start_worker_stop(["stop"])
     return started
@@ -766,10 +766,11 @@ def _worker_stop_due(state: State, *, mode_before: bool) -> bool:
 
 
 def _fyi(producer: str, active: bool) -> Callable[[], list[str]]:
-    def arguments() -> list[str]:
-        return [*(("--here",) if quota_test_role() else ()), "--to", producer, "--from", NO_WORKER_MODE_SENDER,
-                "--text", f"{NO_WORKER_MODE_FYI} {_worker_mode_text(active)}"]
-    return arguments
+    def command() -> list[str]:
+        return session_send.send_argv(*(("--here",) if quota_test_role() else ()), "--to", producer, "--from", NO_WORKER_MODE_SENDER,
+                                     "--text", f"{NO_WORKER_MODE_FYI} {_worker_mode_text(active)}",
+                                     urgent=False, python_interpreter=session_send.PYTHON_LAUNCHER)
+    return command
 
 
 def _start_no_worker_mode(state: State, readiness: agent_accounts.CodexWorkReadiness,
@@ -1347,6 +1348,11 @@ class TargetLoginRenewalFailed:
 
 
 @dataclass(frozen=True)
+class TargetLoginExpired:
+    """The available evidence confirms that the login ended."""
+
+
+@dataclass(frozen=True)
 class TargetAccountUnavailable:
     reason: str
 
@@ -1379,7 +1385,7 @@ class TargetIsCurrentAccount:
 
 BlockedHeadReason = (TargetReadingUnavailable | TargetAccountUnavailable | TargetAtOrBelowThreshold
                      | TargetUnresolvedRefusal | TargetPreparationRefused | TargetIsCurrentAccount
-                     | TargetLoginRenewalFailed | TargetHeldByShutdown | ClaudePaneMoveFailed)
+                     | TargetLoginRenewalFailed | TargetLoginExpired | TargetHeldByShutdown | ClaudePaneMoveFailed)
 
 
 def blocked_next_move_reason_key(reason: BlockedHeadReason) -> str:
@@ -1392,9 +1398,10 @@ def blocked_next_move_reason_key(reason: BlockedHeadReason) -> str:
 def blocked_next_move_line(group: str, target: str, _entry_id: str, reason: BlockedHeadReason) -> str:
     if isinstance(reason, TargetHeldByShutdown):
         return f"{group} 1 → {target} due, {reason.reason}"
+    if isinstance(reason, TargetLoginExpired):
+        return f"{group} 1 → {target} due, {target}'s login expired. {claude_login.step(target)}"
     if isinstance(reason, TargetLoginRenewalFailed):
-        return (f"{group} 1 → {target} due, {target}'s login expired, and a probe session on it failed "
-                f"({reason.detail}). {claude_login.step(target)}")
+        return f"{group} 1 → {target} due, {target}'s login state is unknown. A probe session failed ({reason.detail})."
     if isinstance(reason, TargetIsCurrentAccount):
         return f"{group} 1 → {target} due, {target} is already the current account"
     if isinstance(reason, ClaudePaneMoveFailed):
@@ -1952,7 +1959,7 @@ class RelayOnceKey:
 def relay(recipient: str, text: str, key: str | RelayOnceKey | None) -> str | None:
     """Deliver text to one session; None when it arrived, otherwise why not."""
     timeout = conf.read("accounts").whole("quota_relay_timeout_seconds") - KILL_GRACE
-    command = session_send.send_argv("--to", recipient, "--from", "quota_alert", "--timeout", str(timeout))
+    command = session_send.send_argv("--to", recipient, "--from", "quota_alert", "--timeout", str(timeout), urgent=False)
     if isinstance(key, RelayOnceKey):
         command.extend(("--key", key.value, "--once-per-key"))
     elif key:

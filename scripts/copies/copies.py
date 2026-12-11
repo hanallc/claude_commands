@@ -2184,7 +2184,7 @@ def _command_copy(
                     if isinstance(plan, admission_records.NoStepPlan):
                         plan = admission_records.StepPlan(1, 1)
                     _ = scope.enter_context(admission_client.declared_step(plan))
-                with gate_target_environment(assignments or {}, source):
+                with gate_target_environment(assignments or {}):
                     admitted = scope.enter_context(admission)
                 tree = scope.enter_context(standing(owner, source, policy, merge=merge, step=label,
                                                     hold_command=hold_command))
@@ -4387,27 +4387,22 @@ def gate_assignments(prefix: Sequence[str]) -> dict[str, str]:
 
 
 @contextmanager
-def gate_target_environment(assignments: Mapping[str, str], checkout: Path) -> Generator[None]:
-    """Read the command's target registry without changing the host folder policy."""
-    values = {key: assignments[key] for key in ("BUILDLOG_GATE_TARGETS",) if key in assignments}
-    if "CONF_DIR" in assignments or "HOME" in assignments:
-        config_text = assignments.get("CONF_DIR") or "~/.claude/config"
-        if "HOME" in assignments and (config_text == "~" or config_text.startswith("~/")):
-            config = Path(assignments["HOME"]) / config_text[2:]
+def gate_target_environment(assignments: Mapping[str, str]) -> Generator[None]:
+    """Apply the command's target names to placement.
+
+    Placement reads the host's target registry. A CONF_DIR or HOME in the command applies only to the gate,
+    so a private registry cannot switch AWS off for its own run (List 2576).
+    """
+    previous = os.environ.get("BUILDLOG_GATE_TARGETS")
+    if "BUILDLOG_GATE_TARGETS" in assignments:
+        os.environ["BUILDLOG_GATE_TARGETS"] = assignments["BUILDLOG_GATE_TARGETS"]
+    try:
+        yield
+    finally:
+        if previous is None:
+            _ = os.environ.pop("BUILDLOG_GATE_TARGETS", None)
         else:
-            config = Path(config_text).expanduser()
-        values["CONF_DIR"] = str(checkout / config)
-    previous = {key: os.environ.get(key) for key in values}
-    with build_folders.keep_host_folder_settings() if "CONF_DIR" in values else nullcontext():
-        os.environ.update(values)
-        try:
-            yield
-        finally:
-            for key, value in previous.items():
-                if value is None:
-                    _ = os.environ.pop(key, None)
-                else:
-                    os.environ[key] = value
+            os.environ["BUILDLOG_GATE_TARGETS"] = previous
 
 
 def supervised_command(words: list[str]) -> tuple[list[str], dict[str, str]]:
@@ -4566,7 +4561,7 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
             if command_program(command) in GATE_SCRIPTS:
                 _ = scope.enter_context(hold_gate_publication(absolute_gate_outputs({**os.environ, **assignments})))
             source_arguments = [part.replace("{tree}", str(source)) for part in command]
-            with gate_target_environment(assignments, source):
+            with gate_target_environment(assignments):
                 targets = first_step.gate_targets(source_arguments, source, args.targets)
                 if targets.names and not launches_copy_gate(command):
                     # Only the copy's own gate script takes the prepared handoff, so another gate cannot take AWS.
@@ -4676,7 +4671,7 @@ def run_gate_step(args: CopyArguments, command: Sequence[str]) -> int:
             command = expanded
         with ExitStack() as placement_scope:
             admitted = None
-            with gate_target_environment(assignments, source):
+            with gate_target_environment(assignments):
                 targets = first_step.gate_targets(command, source, args.targets)
                 if targets.names or not uses_parent_reservation(tuple(command)):
                     _ = placement_scope.enter_context(admission_client.declared_step(admission_records.StepPlan(1, 1)))
