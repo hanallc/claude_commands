@@ -5943,6 +5943,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         pressure_label = admission_records.pressure_text(pressure)
     elif isinstance(pressure, admission_records.PressureUnavailable):
         pressure_label = "unavailable: " + pressure.reason
+    registry = target_config.read_registry(repository_if_fixture_missing=True)
     page: MemoryPage = {
         "colors": configuration.colors,
         "staff_names": staff_display.registry(), "unit_open": staff_display.unit_open(),
@@ -5979,7 +5980,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             *guest_cleanup,
             *(f"Mac unplaced run: pid {run.pid}; {run.command}" for run in mac_reading.unplaced_runs)) if text),
         "targets": target_availability.availability_rows(snapshots, labels, zone),
-        "local_targets": [target.name for target in gate_targets.caller_gate_registry()
+        "local_targets": [target.name for target in gate_targets.caller_gate_registry(registry)
                           if isinstance(target, target_config.LocalTarget)],
         "cloud_slots_used": cloud_slots_used, "cloud_slots": cloud_slots,
         "tokens": tokens,
