@@ -3569,6 +3569,50 @@ if not changed.exists():
         self.assert_carried_entry(self.row(
             "gamma", 3, review_text="Change-Review: Change gamma | Open the change | It appears | after deploy | image {image}"))
 
+    def test_two_carried_commits_on_one_item_each_get_an_entry(self) -> None:
+        # astra round 4 P1-2 (List 2467 rule 1): an entry answers one (commit, item) pair, not the item.
+        fixture_list_items(self.env, 1)
+        gamma = self.row("gamma", 3, review_text="Change-Review: none — first repair")
+        delta = self.row("delta", 3, ancestor=gamma, path="src/delta-part.txt",
+                         review_text="Change-Review: none — second repair")
+        alpha = self.row("alpha", 1, ancestor=delta, subject="checkpoint(alpha): phase l1")
+        with self.gate(lambda _: self.red()):
+            result = self.batch(alpha, phase="l1")
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        text = self.review.read_text(encoding="utf-8")
+        self.assertIn("No visible change: first repair", text, self.last_batch_output)
+        self.assertIn("No visible change: second repair", text, self.last_batch_output)
+
+    def test_a_carried_commit_with_the_title_of_its_checkpoint_keeps_its_item(self) -> None:
+        # astra round 4 P1-3 (List 2467 rule 1): the checkpoint replaces only the items it names itself.
+        fixture_list_items(self.env, 1)
+        line = "Change-Review: Same change | Open the change | It appears | image {image}"
+        gamma = self.row("gamma", 3, review_text=line)
+        alpha = self.row("alpha", 1, ancestor=gamma, subject="checkpoint(alpha): phase l1", review_text=line)
+        with self.gate(lambda _: self.red()):
+            result = self.batch(alpha, phase="l1")
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        self.assertEqual(sorted(item for item, _ in self.entries()), ["L1", "L3"], self.last_batch_output)
+
+    def test_a_carried_merge_commit_trailer_gets_an_entry(self) -> None:
+        # astra round 4 P1-4 (List 2467 rule 1): a merge commit that the row carries names L3 in its trailer.
+        fixture_list_items(self.env, 1, 3)
+        gamma = self.row("gamma", 3, names_item=False, review_text="Change-Review: none — gamma part")
+        _ = self.git("merge", "--no-ff", gamma.commit, "-m",
+                     "Merge gamma\n\nChange-Review-Item: L3\nChange-Review: none — carried merge",
+                     cwd=self.unit, fixture_trailer=False)
+        alpha = self.row("alpha", 1, subject="checkpoint(alpha): phase l1")
+        with self.gate(lambda _: self.red()):
+            result = self.batch(alpha, phase="l1")
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        self.assertEqual(sorted(item for item, _ in self.entries()), ["L1", "L3"], self.last_batch_output)
+
+    def test_a_carried_line_whose_image_fails_still_gets_an_entry(self) -> None:
+        # astra round 4 P1-5 (List 2467 rule 1): a ready line counts only when its row is written.
+        fixture_list_items(self.env, 1)
+        self.assert_carried_entry(self.row(
+            "gamma", 3, review_text="Change-Review: Change gamma | Open the change | It appears | image fedcba987654"))
+
     def test_two_changes_on_one_list_item_get_distinct_entries(self) -> None:
         alpha = self.row("alpha", 1)
         beta = self.row("beta", 1)

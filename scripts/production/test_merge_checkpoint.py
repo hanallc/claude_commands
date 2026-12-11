@@ -39,7 +39,7 @@ from scripts.worktree import worktrees
 from scripts.production import showrunners
 from scripts.production import change_review, production_doc
 
-from scripts.lib import build_folders, conf_fixture, main_publish, output_sweep_request, scratch
+from scripts.lib import build_folders, conf_fixture, main_publish, output_sweep_request, scratch, step_report
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 
@@ -2503,6 +2503,51 @@ print("mac: fixture - sent" if "broadcast.py" in sys.argv[-1] else "rc=0")
                         self.assertTrue(any("broadcast.py" in command and text in command for command in commands), commands)
                     self.assertIsInstance(main_publish.read_queue(), main_publish.NoPendingMacPull)
 
+
+
+@final
+class PublicationFailureTests(unittest.TestCase):
+    """astra round 4 P1-1, P1-6 and P1-7 (List 2467 rule 1): a tool failure never lets a merge run finish."""
+
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.reports: list[tuple[str, str]] = []
+
+    @override
+    def setUp(self) -> None:
+        self.reports.clear()
+        def record(_step: str, state: str, text: str) -> None:
+            self.reports.append((state, text))
+
+        _ = self.enterContext(mock.patch.object(step_report, "report", side_effect=record))
+
+    def test_a_run_with_items_and_no_list_fails(self) -> None:
+        pair = change_review.RequiredPair(source="a" * 40, item="L3")
+        with (mock.patch.object(merge_checkpoint, "_publication_list", return_value=iter(())),
+              mock.patch.object(change_review, "merge_required_pairs", return_value=(pair,)),
+              mock.patch.object(sys, "stdin", new=mock.Mock(read=mock.Mock(return_value="")))):
+            status = merge_checkpoint._publish_review_command(  # pyright: ignore[reportPrivateUsage]
+                ["/repo", "/production.md", "production", "--require-merge", "b" * 40])
+        self.assertEqual(status, 1, self.reports)
+        self.assertIn("failed", [state for state, _ in self.reports])
+
+    def test_an_unconfirmed_list_write_fails_the_run(self) -> None:
+        unconfirmed = change_review.ReviewListDurabilityUnconfirmed(Path("/list.md"), [], OSError("sync failed"))
+        with mock.patch.object(change_review, "list_ready_rows", side_effect=unconfirmed):
+            written = merge_checkpoint._write_publication_changes(  # pyright: ignore[reportPrivateUsage]
+                Path("/repo"), Path("/production.md"), "production", Path("/list.md"), True, None,
+                change_review.UNKNOWN_PRODUCER)
+        self.assertFalse(written)
+        self.assertIn("failed", [state for state, _ in self.reports])
+
+    def test_unreadable_live_files_hold_the_group(self) -> None:
+        from scripts.lib import main_sync
+
+        with (mock.patch.object(main_sync, "live_file_conflicts",
+                                side_effect=production_doc.ProductionPathsError("document unreadable")),
+              self.assertRaises(checkpoint_gate.Stop) as stop):
+            merge_checkpoint.require_live_files_clear(Path("/checkout"), "c" * 40, "merge")
+        self.assertFalse(merge_checkpoint._row_refusal(stop.exception))  # pyright: ignore[reportPrivateUsage]
 
 if __name__ == "__main__":
     _ = unittest.main()

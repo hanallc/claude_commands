@@ -72,13 +72,13 @@ def _write_publication_changes(repo: Path, production: Path, branch: str, doc: P
     from scripts.production import change_review
 
     failure = ""
-    warning = ""
     try:
         rows = change_review.list_ready_rows(repo, production, branch, record=record, known_producer=known_producer,
                                              limit=limit)
     except change_review.ReviewListDurabilityUnconfirmed as error:
+        # The rows can lack their item links, so the run fails and the next merge run binds them (astra P1-6).
         rows = list(error.written_rows)
-        warning = f"{error.list_path}: durability unconfirmed after replacement ({error})"
+        failure = f"{error.list_path}: durability unconfirmed after replacement ({error}); retry after the repair"
     except change_review.ReviewListWriteFailed as error:
         rows = list(error.written_rows)
         failure = f"{error.list_path} not written: {error}; retry after the repair"
@@ -88,13 +88,11 @@ def _write_publication_changes(repo: Path, production: Path, branch: str, doc: P
     rows_by_list: dict[Path, list[str]] = {}
     for row in rows:
         rows_by_list.setdefault(row.list_path, []).append(row.markdown)
-    if not rows and not failure and not warning and report_unchanged:
+    if not rows and not failure and report_unchanged:
         rows_by_list[doc] = []
     for path, written in rows_by_list.items():
         step_report.report("change review", "ok",
                            f"{len(written)} row(s) added to {path}" + "".join(f"; {row}" for row in written))
-    if warning:
-        step_report.report("change review", "warning", warning)
     if limit is not None and limit.left:
         # A stopped scan is not a failure: it read the merges of this run, and the next merge run reads the older
         # merges this scan did not reach.
@@ -131,7 +129,9 @@ def _publish_review_command(arguments: list[str]) -> int:
     production = cast(Path, args.production)
     report_unchanged = not cast(bool, args.quiet)
     written = True
+    resolved = False
     for review_list in _publication_list(cast(list[Path], args.review_doc) or [production], record, report_unchanged):
+        resolved = True
         from scripts.production import change_review
 
         producer = cast(list[str] | None, args.producer)
@@ -143,7 +143,27 @@ def _publish_review_command(arguments: list[str]) -> int:
         # A list that was not written fails the publication, so the merge run cannot finish without its entries.
         written = _write_publication_changes(cast(Path, args.repo), production, cast(str, args.branch),
                                              review_list.path, report_unchanged, record, known, limit) and written
+    if not resolved:
+        written = _require_no_pairs(cast(Path, args.repo), cast(list[str], args.require_merge))
     return 0 if written else 1
+
+
+def _require_no_pairs(repo: Path, merges: Sequence[str]) -> bool:
+    """A merge of this run whose commits name items needs a list. With no list the run fails (astra P1-1)."""
+    from scripts.production import change_review
+
+    try:
+        named = sorted({pair.item for merge in dict.fromkeys(merges)
+                        for pair in change_review.merge_required_pairs(repo, merge)})
+    except (change_review.ChangeReviewError, OSError) as error:
+        step_report.report("change review", "failed", f"cannot read the items of this run: {error}; retry after the repair")
+        return False
+    if named:
+        step_report.report("change review", "failed",
+                           (f"no Change review list resolves for items {', '.join(named)} of this run; "
+                            + "name the list in the Change review line, then retry"))
+        return False
+    return True
 
 
 if __name__ == "__main__" and sys.argv[1:2] == ["--publish-review"]:
@@ -1987,21 +2007,31 @@ def pushed_state(production: ProductionDocument, checkpoint: str) -> PushedTip |
     return PushedTip(good(git(checkout, "rev-parse", remote), "push"))
 
 
-def live_file_refusal(checkout: Path, tip: str) -> str:
-    """Report conflicts with enrolled live files before publication."""
+def _live_file_conflicts(checkout: Path, tip: str) -> str:
+    """The conflicts with enrolled live files, as text. Raise ProductionPathsError when they cannot be read."""
     from scripts.lib.main_sync import live_file_conflicts
 
-    try:
-        conflicts = live_file_conflicts(checkout, tip)
-    except production_doc.ProductionPathsError as error:
-        return f"cannot verify live files: {error}"
-    if conflicts:
+    if conflicts := live_file_conflicts(checkout, tip):
         return "incoming tree conflicts with live production files\n" + "\n".join(map(str, conflicts))
     return ""
 
 
+def live_file_refusal(checkout: Path, tip: str) -> str:
+    """Report conflicts with enrolled live files before publication."""
+    try:
+        return _live_file_conflicts(checkout, tip)
+    except production_doc.ProductionPathsError as error:
+        return f"cannot verify live files: {error}"
+
+
 def require_live_files_clear(checkout: Path, tip: str, step: str) -> None:
-    if refusal := live_file_refusal(checkout, tip):
+    """Refuse a tree that conflicts with live files. A check that cannot read them is a tool failure (astra P1-7)."""
+    try:
+        refusal = _live_file_conflicts(checkout, tip)
+    except production_doc.ProductionPathsError as error:
+        raise _MachineHold(step, "held", f"cannot verify live files: {error}",
+                           "repair the registered production documents, then resume the merge") from error
+    if refusal:
         raise checkpoint_gate.Stop(step, "held", refusal, "remove the listed conflicts before publication")
 
 
