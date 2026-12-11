@@ -2046,10 +2046,12 @@ addEventListener('DOMContentLoaded', async () => {
 })();
 """}, session)
             self.assertNotIn("exceptionDetails", result, result)
-            screenshot.assert_called_once()
-            capture = cast(new_item_dialog.LivePageCapture, screenshot.call_args.args[2])
-            self.assertEqual(capture.request.place, settings_page.PAGE_PATH)
-            self.assertIn("<title>Settings</title>", capture.document)
+            # The patch is shared by every server in the process; keep only the Settings page captures.
+            captures = [call.args[2] for call in screenshot.call_args_list
+                        if isinstance(call.args[2], new_item_dialog.LivePageCapture)
+                        and call.args[2].request.place == settings_page.PAGE_PATH]
+            self.assertEqual(len(captures), 1, screenshot.call_args_list)
+            self.assertIn("<title>Settings</title>", captures[0].document)
 
     def test_settings_saves_at_once_and_changes_the_send_hold_time(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
@@ -15618,8 +15620,9 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertEqual(headers["cache-control"], "no-store")
         self.assertEqual(json.loads(body), {"available": True, "count": 2, "other_count": 1,
                                            "rebuild_machines": ["mac"], "rebuild_reasons": reasons})
-        read.assert_called_once_with(conf.path("statusline"), rebuild=None, include_running_revision=False,
-                                     include_status_reasons=True, watch=None)
+        read.assert_called_once_with(conf.path("statusline"), rebuild=None, members=None,
+                                     include_running_revision=False, include_status_reasons=True, watch=None,
+                                     read_only=False)
         partial = replace(snapshot, unavailable=(for_you.UnavailableSource("rebuild needs", "Bad record.", partial=True),))
         with patch.object(for_you, "read", return_value=partial):
             status, _, body = self.head("/console/for-you.json?view=count")
@@ -21055,6 +21058,11 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             self.assertEqual((status, json.loads(content)), (503, {"reason": "Max context could not be saved. Fixture disk error."}))
             self.assertEqual(registry.read_text(encoding="utf-8"), saved_text)
             self.assertIs(self.server.accounts_cache, cache)
+
+            status, content = self.post(accounts_page.PAGE_PATH, "context_role=unit&context_tokens=auto", origin=origin)
+            self.assertEqual((status, json.loads(content)), (200, {"state": "saved", "window": 0, "notice": ""}))
+            self.assertIs(cache.context_saves["unit"], models_registry.AutomaticWindow.AUTO)
+            self.assertNotIsInstance(cache.context_saves["unit"], int)
 
     def test_accounts_post_rejects_an_invalid_context_section_before_writing(self) -> None:
         registry = self.root / "models.conf"

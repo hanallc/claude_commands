@@ -48,6 +48,7 @@ The first line names the missing duty and gives the `agents duty move` command.
 | `settings-key-notices` | `settings.conf` `local_key_notice_to` |
 | `aws-spending-guard-alerts` | `send.conf` `failed_lookup_owners` entry for `aws-spending-guard` |
 | `vault-save-alerts` | Available for vault save alerts |
+| `build-reading-alerts` | The build queue alert for an unreadable memory reading |
 
 `Kind` is `Literal["showrunner", "unit", "worker", "producer", "session"]`.
 A session has `StaffRoot` as its parent.
@@ -303,8 +304,8 @@ The shared pane launch builder uses `set_home`.
 | `scripts/build_queue/build_queue.py` | read | caller_identity |
 | `scripts/build_queue/admission_records.py` | read | caller_identity |
 | `scripts/build_queue/admission_client.py` | read | snapshot, by_id, StaffId; resolve BUILDLOG_OWNER_STAFF_ID only when the caller has no session identity |
-| `scripts/build_queue/admission_service.py` | read | local_snapshot, by_member_reference, unit_by_worktree, by_worktree |
-| `scripts/build_queue/admission_test_support.py` | read | StaffRow; the fixture staff row that a machine permission test names (List 2602) |
+| `scripts/build_queue/admission_service.py` | read | local_snapshot, by_member_reference, unit_by_worktree, by_worktree; Duty names the build reading alert duty |
+| `scripts/build_queue/admission_test_support.py` | read | StaffId, StaffRow; the fixture holder of the build reading alert duty, and the fixture staff row that a machine permission test names (List 2602) |
 | `scripts/build_queue/named_machines.py` | read | local_snapshot, by_current_session, native_id, StaffRow; the staff kind of the Claude session on a queue caller's process chain (List 845) |
 | `scripts/build_queue/kill_action.py` | read | snapshot, by_current_session, parent_of. Find the run owner and the recipient for the Kill notice. |
 | `scripts/build_queue/memory_feed.py` | read | supplied_snapshot, StaffId, by_member_reference, by_id, unit_by_worktree, by_worktree |
@@ -346,7 +347,6 @@ The shared pane launch builder uses `set_home`.
 | `scripts/hooks/goal_card.py` | read | Reads staff.json for the current session. StaffRow.from_json, StaffSnapshot, active |
 | `scripts/hooks/herdr_tab_title.py` | read | snapshot |
 | `scripts/hooks/hook_dispatch.py` | read | local_by_current_session, StaffSnapshot, Paused, OpenRun. Reads the director's pause and run state. |
-| `scripts/hooks/idle_update.py` | read | StaffSnapshot and Kind (types); the prompt hook passes the row |
 | `scripts/hooks/post-tool-use-sendmessage-miss.py` | read | snapshot |
 | `scripts/hooks/review_hold_delivery.py` | read | StaffSnapshot (type), RetiredProducer; key_in gives a producer row its message group key |
 | `scripts/hooks/session-start-review-hold.py` | read | local_snapshot, StaffSnapshot; imports a legacy review hold of the session's producer row |
@@ -547,6 +547,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/agents/unit_staff_test_support.py` | read | staff.json path |
 | `scripts/statusline/adhoc_items.py` | read | local_by_current_session; keys the open review count file by the staff ID |
 | `scripts/statusline/assignment.py` | read | StaffRow.from_json, StaffSnapshot |
+| `scripts/statusline/codex_footer.py` | read | `record_path` supplies the local staff file path to the shared footer reader. |
 | `scripts/statusline/counts_row.py` | read | record_path, by_id, parent_of, StaffId (StaffRefused exception) |
 | `scripts/statusline/statusline.sh` | read | staff.json (shell) |
 | `scripts/style/add_style.py` | read | snapshot, LiveDoc, WrappedDoc |
@@ -575,7 +576,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/worktree/worktrees.py` | read | snapshot, StaffSnapshot, StaffAbsent, StaffRefused |
 | `~/rust/cargo-liner-handler/crates/cargo-handler/src/census/hierarchy.rs` | read | StaffFileReader reads staff.json (Rust, direct) |
 
-The table has 294 accessor rows (50 write, 243 read, and 1 owner).
+The table has 293 accessor rows (50 write, 242 read, and 1 owner).
 
 ## Approved copies
 
@@ -629,3 +630,12 @@ Several worktrees can share one Git repository.
 Staff, disk, and the ordinary Git registration cannot then prove which unit owns the destination.
 The native lock supplies this identity without a move journal.
 `staff.folder_move_path` and the folder move journal are removed.
+
+## List 2392 deployment cleanup
+
+After deployment, run this command once on each host that used the old prompt hook.
+The hook used the default state folder; give its absolute path.
+
+```sh
+rm -rf -- "$HOME/.local/state/conversation-pause/idle-update"
+```
