@@ -86,6 +86,7 @@ The showrunner records the producer's go for the exact commit.
 Run `land_queue.py list` to see which rows need migration.
 Ask the showrunner to run `migrate` and record each approval as described in `commands/showrunner/produce.md`.
 When the line is free, call `land_queue.py take-bump`.
+It returns a fix for an open `merge blocking` item first, then a bump row.
 Dispatch its arguments to `merge_checkpoint.py` as a single command.
 If no bump is ready, call `land_queue.py recover-group`.
 Use its group ID to resume an interrupted claim or retry a failure receipt.

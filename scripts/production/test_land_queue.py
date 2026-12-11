@@ -171,6 +171,29 @@ class LandQueueTests(unittest.TestCase):
         self.assertEqual(rows[0].get("item"), f"{former}/{item.id}")
         self.assertEqual(self._claimed_labels(land_queue.take_next()), ["builds fix", "builds ordinary"])
 
+    def test_take_bump_takes_a_red_main_fix_first_with_no_bump_flag(self) -> None:
+        self._private_list()
+        _ = the_list.add(OTHER.id, "A queued change", owner=RUNNER.id, source="test", changes={})
+        red = self._blocker("Main fails a test")
+        self._add_approved("urgent l1", "a" * 40, bump=True)
+        self._add_approved("builds ordinary", "b" * 40)
+        self._add_approved("builds fix", "c" * 40, item=red.id)
+        self.assertIn("builds fix: ccccccccc (red fix: next for take-bump)", land_queue.listing())
+
+        words = shlex.split(land_queue.take_bump())
+
+        self.assertEqual(words[4:], [*shlex.split(self._invocation("builds fix", "c" * 40, red.id)), "--bump"])
+        self.assertEqual(list(self._rows()), ["urgent l1", "builds ordinary"])
+
+    def test_a_closed_blocking_item_makes_no_red_fix(self) -> None:
+        self._private_list()
+        red = self._blocker("Main fails a test")
+        self._add_approved("builds fix", "c" * 40, item=red.id)
+        _ = the_list.close(OTHER.id, red.id, "The test passes.", source="test")
+
+        self.assertEqual(land_queue.take_bump(), "")
+        self.assertEqual(list(self._rows()), ["builds fix"])
+
     def test_next_releases_a_row_only_when_both_items_close(self) -> None:
         self._private_list()
         first = self._blocker("Main fails the first test")

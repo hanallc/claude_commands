@@ -367,6 +367,12 @@ def _open_blocking(row: the_list.ScannedListRow | None) -> bool:
     return row is not None and row.item.state != the_list.ItemState.CLOSED and _BLOCKING_TAG in row.item.tags
 
 
+def _red_fix(row: LineItem) -> bool:
+    """A row whose List item is an open merge blocking item fixes a red main."""
+    item: str = row.get("item", "")
+    return bool(item) and _open_blocking(_find_list_item(item))
+
+
 @lru_cache(maxsize=256)
 def _invocation_entry(invocation: str, *, bump: bool) -> BatchEntry:
     from scripts.production import merge_checkpoint
@@ -976,8 +982,10 @@ def take_bump(*, retry_filing: RetryFiling | None = None) -> str:
                               for group in groups.values() if group.step is not merge_group_record.Step.DONE
                               for member in group.members if member.outcome in (
                                   merge_bisect.Outcome.PENDING, merge_bisect.Outcome.HELD_WITH_ANCESTOR)}
-        for index, row in enumerate(items):
-            if (row.get("bump", False) and _ready(row) and (entry := _claim_request(row)) is not None
+        # nate, Dec 11: natemerge takes a fix for a red main first, with no bump add and no stop order.
+        ordered = sorted(enumerate(items), key=lambda pair: not _red_fix(pair[1]))
+        for index, row in ordered:
+            if ((row.get("bump", False) or _red_fix(row)) and _ready(row) and (entry := _claim_request(row)) is not None
                     and (*_target(row)[:2], entry.row) not in active_checkpoints and not held(row)):
                 claim = BumpClaim(row=row, merged=False, index=index, claim_id=secrets.token_hex(32))
                 _save_bump(claim)
@@ -1296,6 +1304,8 @@ def listing() -> str:
                 reason = f"held on {', '.join(names)}"
             elif item.get("bump"):
                 reason = "ready for take-bump"
+            elif _red_fix(item):
+                reason = "red fix: next for take-bump"
             elif recovery is not None:
                 reason = f"waits for recovery of group {recovery.group_id}"
             suffix = f" ({reason})" if reason else ""
