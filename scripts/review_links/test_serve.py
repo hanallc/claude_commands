@@ -17175,7 +17175,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             self.assertEqual((current.path.read_bytes(), archive.read_bytes()), before)
             sent.assert_not_called()
 
-    def test_studio_review_dialog_loads_attachments_from_the_linked_copy(self) -> None:
+    def test_studio_and_full_review_card_load_attachments_from_the_same_copy(self) -> None:
         from scripts.review_links.test_review_submissions import PNG
 
         case = self.review_fixture()
@@ -17212,11 +17212,14 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                 url = html.unescape(link)
                 self.assertEqual(self.request(url), HttpReply(200, 'image/png', png))
                 self.assertEqual(parse_qs(urlsplit(url).query)['list-copy'], [copy])
-            read.assert_not_called()
-            ordinary = html.unescape(review_page.attachment_url(key, image))
-            self.assertEqual(self.request(ordinary).status, 404)
-            read.reset_mock()
-            self.assertEqual(self.request(ordinary + '&list-copy=' + '0' * 20).status, 404)
+            review = self.request(review_page.card_url(key))
+            self.assertEqual(review.status, 200)
+            for reference in origin.images:
+                url = review_page.attachment_url(key, reference)
+                self.assertIn(f'src="{url}"'.encode(), review.body)
+                self.assertEqual(self.request(html.unescape(url)), HttpReply(200, 'image/png', png))
+            wrong_copy = html.unescape(review_page.attachment_url(key, image)) + '&list-copy=' + '0' * 20
+            self.assertEqual(self.request(wrong_copy).status, 404)
             read.assert_not_called()
 
     def test_studio_review_dialog_keeps_actions_after_an_edit_to_the_linked_file(self) -> None:
