@@ -479,12 +479,13 @@ class MergeCheckpointTests(MergeCheckpointFixture):
             subject="Checkpoint work\n\nChange-Review: none — fixture\nChange-Review-Item: L2467")
         before = self.git("rev-parse", "refs/heads/production", cwd=self.origin)
 
-        for phase, item in (("l2469", "L2469"), ("2", "L2467")):
+        # The commit names L2467. A phase that names another item refuses first (astra P1-4), then --list-item.
+        for phase, conflict in (("l2469", "its phase l2469 names L2469"), ("2", "--list-item is L2468")):
             with self.subTest(phase=phase):
                 result = self.run_checkpoint(checkpoint, "--list-item", "L2468", phase=phase)
 
                 self.assertEqual(result.process.returncode, 1, result.process.stdout + result.process.stderr)
-                self.assertIn(f"{checkpoint[:10]} names {item}, but --list-item is L2468; send it again with one item",
+                self.assertIn(f"{checkpoint[:10]} names L2467, but {conflict}; send it again with one item",
                               result.process.stdout)
                 self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.gate_checkout), before)
                 self.assertEqual(self.git("rev-parse", "refs/heads/production", cwd=self.origin), before)

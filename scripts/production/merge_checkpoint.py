@@ -1527,8 +1527,6 @@ def merge(request: MergeRequest, *, batch_checkout: BatchGateRun | NoBatchGateRu
     message = merge_message(request)
     try:
         items = request.items or request_items(request, "HEAD")
-        if request.items:
-            items = _items_not_merged(request, request.items, "HEAD")
     except merge_records.MergeRecordRefused as error:
         input_refused = isinstance(error, (merge_records.DeliveryInputRefused, merge_records.DeliveryItemConflict))
         stop = _MergeInputRefused if input_refused else checkpoint_gate.Stop
@@ -1565,25 +1563,10 @@ def merge(request: MergeRequest, *, batch_checkout: BatchGateRun | NoBatchGateRu
     return head
 
 
-def _items_not_merged(request: MergeRequest, saved: tuple[str, ...], base: str) -> tuple[str, ...]:
-    """The saved items that the merge still brings. An earlier row of the group can merge an ancestor first.
-
-    That ancestor keeps its items on its own merge, so the later merge does not name them again (List 2467).
-    """
-    from scripts.production import merge_records
-
-    try:
-        present = frozenset(request_items(request, base))
-    except merge_records.MergeRecordRefused:
-        return saved
-    return tuple(item for item in saved if item in present) or saved
-
-
 def record_resumed_merge(request: MergeRequest, merge_head: str) -> None:
     """Save missing delivery records before the push. A group row records the items that its group saved."""
-    items = _items_not_merged(request, request.items, f"{merge_head}^1") if request.items else request.items
     _record_checkpoint_delivery(request.production, request.commit, merge_head, phase=request.phase,
-                                list_item=request.list_item, items=items)
+                                list_item=request.list_item, items=request.items)
 
 
 def _record_checkpoint_delivery(production: ProductionDocument, source: str, merge_head: str, *,
@@ -4590,9 +4573,19 @@ def _save_missing_member_items(batch: _GroupBatch, group: merge_group_record.Gro
 
 
 def _with_member_items(batch: _GroupBatch, group: merge_group_record.GroupRecord) -> _GroupBatch:
-    """Give each request the List items that its row saved. The saved set is the only source for a group row."""
+    """Give each request the List items that its row saved. The saved set is the only source for a group row.
+
+    A group ancestor merges first and keeps its items on its own merge, so its descendant does not name them again.
+    """
     saved = {member.row: member.items for member in group.members}
-    return replace(batch, requests={row: request._replace(items=saved.get(row, request.items))
+    by_commit = {member.row.commit: member.items for member in group.members}
+    contains = group.contains or {}
+
+    def own(row: land_queue.BatchCommit, items: tuple[str, ...]) -> tuple[str, ...]:
+        carried = {item for ancestor in contains.get(row.commit, frozenset()) for item in by_commit.get(ancestor, ())}
+        return tuple(item for item in items if item not in carried) or items
+
+    return replace(batch, requests={row: request._replace(items=own(row, saved.get(row, request.items)))
                                     for row, request in batch.requests.items()})
 
 
