@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -84,3 +86,38 @@ class FileLockTests(unittest.TestCase):
                     raise RuntimeError("operation failed")
             with file_lock.exclusive(path, wait=False) as result:
                 self.assertIs(result, file_lock.LockResult.ACQUIRED)
+
+
+CHILD = """
+import os, sys
+from pathlib import Path
+from scripts.lib import file_lock
+path = Path(sys.argv[1])
+if os.environ.get(file_lock.HELD_FDS_ENV):
+    with file_lock.exclusive(path, wait=False) as access:
+        print(access.name, flush=True)
+else:
+    with file_lock.exclusive(path) as access:
+        os.environ[file_lock.HELD_FDS_ENV] = file_lock.held_fds_value()
+        print("held", flush=True)
+        _ = sys.stdin.readline()
+        os.execv(sys.executable, [sys.executable, "-c", sys.argv[2], *sys.argv[1:]])
+"""
+
+
+class HeldLockExecTests(unittest.TestCase):
+    def test_an_exec_keeps_the_lock_and_the_new_image_adopts_it(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "held.lock"
+            child = subprocess.Popen([sys.executable, "-c", CHILD, str(path), CHILD], stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, text=True, cwd=Path(__file__).parents[2])
+            self.addCleanup(child.kill)
+            assert child.stdout is not None and child.stdin is not None
+            self.assertEqual(child.stdout.readline(), "held\n")
+            with file_lock.exclusive(path, wait=False) as access:
+                self.assertIs(access, file_lock.LockResult.BUSY)
+            child.stdin.close()
+            out, _ = child.communicate(timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual((child.returncode, out), (0, "ACQUIRED\n"))
+            with file_lock.exclusive(path, wait=False) as access:
+                self.assertIs(access, file_lock.LockResult.ACQUIRED)

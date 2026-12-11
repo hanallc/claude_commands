@@ -11,7 +11,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TextIO
 
 
 PROC_LOCKS = "/proc/locks"
@@ -19,6 +19,51 @@ PROC_LOCKS = "/proc/locks"
 PROC_LOCKS_READS = 3
 # The pause between tries of a lock with a time limit; flock has no timed wait.
 LOCK_RETRY_SECONDS = 0.05
+
+
+# A process that execs scripts/lib/wait.sh keeps its held lock descriptors open. This variable lists them as
+# "fd:path fd:path", and the resumed process adopts each one instead of a new open of the path.
+HELD_FDS_ENV = "WAIT_HELD_FDS"
+
+# The locks that exclusive() holds now in this process: descriptor to path.
+_held: dict[int, Path] = {}
+# The descriptors inherited through HELD_FDS_ENV that no exclusive() has adopted yet, by device_key.
+_inherited: dict[str, int] | None = None
+
+
+def _inherited_fds() -> dict[str, int]:
+    global _inherited
+    if _inherited is None:
+        _inherited = {}
+        for entry in os.environ.get(HELD_FDS_ENV, "").split():
+            number, _, path = entry.partition(":")
+            descriptor = int(number)
+            status = os.fstat(descriptor)
+            key = f"{os.major(status.st_dev):02x}:{os.minor(status.st_dev):02x}:{status.st_ino}"
+            if key != device_key(path):
+                raise OSError(f"{HELD_FDS_ENV}: descriptor {descriptor} is not {path}")
+            _inherited[key] = descriptor
+    return _inherited
+
+
+def _open_for_lock(path: Path) -> TextIO:
+    """Open the path, or adopt the inherited descriptor that already holds its lock."""
+    inherited = _inherited_fds()
+    if inherited and path.exists() and (descriptor := inherited.pop(device_key(path), None)) is not None:
+        return os.fdopen(descriptor, "a", encoding="utf-8")
+    return path.open("a", encoding="utf-8")
+
+
+def held_fds_value() -> str:
+    """Make each held lock descriptor inheritable and name them for HELD_FDS_ENV."""
+    entries: list[str] = []
+    for descriptor, path in sorted(_held.items()):
+        text = str(path.resolve())
+        if any(character.isspace() for character in text):
+            raise OSError(f"{HELD_FDS_ENV} cannot name a path with white space: {text}")
+        os.set_inheritable(descriptor, True)
+        entries.append(f"{descriptor}:{text}")
+    return " ".join(entries)
 
 
 # The monotonic time at which a waiting exclusive() gives up; None waits with no limit.
@@ -105,7 +150,7 @@ def take_exclusive(path: Path) -> ExclusiveLock | Literal[LockResult.BUSY]:
 def exclusive(path: Path, *, wait: bool = True) -> Generator[LockResult]:
     """Release an acquired lock when the operation ends."""
     deadline = _wait_deadline.get() if wait else None
-    with path.open("a", encoding="utf-8") as stream:
+    with _open_for_lock(path) as stream:
         try:
             if deadline is None:
                 fcntl.flock(stream.fileno(), fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
@@ -116,9 +161,11 @@ def exclusive(path: Path, *, wait: bool = True) -> Generator[LockResult]:
                 raise
             yield LockResult.BUSY
             return
+        _held[stream.fileno()] = path
         try:
             yield LockResult.ACQUIRED
         finally:
+            del _held[stream.fileno()]
             fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
