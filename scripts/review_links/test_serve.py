@@ -15618,8 +15618,9 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertEqual(headers["cache-control"], "no-store")
         self.assertEqual(json.loads(body), {"available": True, "count": 2, "other_count": 1,
                                            "rebuild_machines": ["mac"], "rebuild_reasons": reasons})
-        read.assert_called_once_with(conf.path("statusline"), rebuild=None, include_running_revision=False,
-                                     include_status_reasons=True, watch=None)
+        read.assert_called_once_with(conf.path("statusline"), rebuild=None, members=None,
+                                     include_running_revision=False, include_status_reasons=True, watch=None,
+                                     read_only=False)
         partial = replace(snapshot, unavailable=(for_you.UnavailableSource("rebuild needs", "Bad record.", partial=True),))
         with patch.object(for_you, "read", return_value=partial):
             status, _, body = self.head("/console/for-you.json?view=count")

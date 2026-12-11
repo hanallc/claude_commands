@@ -987,6 +987,20 @@ class LandQueueTests(unittest.TestCase):
         self.assertEqual(recovered.batch.read_text(encoding="utf-8").splitlines(), [group.members[0].line])
         self.assertEqual(self._rows(), rows)
 
+    def test_recover_group_offers_a_saved_merge_input_refusal(self) -> None:
+        self._add_approved("first l1", "a" * 40)
+        self._add_approved("second l1", "b" * 40)
+        group = self._claim()
+        base = "1" * 40
+        group = group.begin(merge_group_record.Step.GATING, main_commit=base, base_commit=base)
+        hold = merge_group_record.Hold(merge_group_record.HoldReason.NO_VERDICT, (), merge_group_record.Release.RESEND)
+        reason = "merge bbbbbbbbbb names no List item; nothing was pushed. Fix: name the item, then send it again"
+        result = merge_bisect.GateResult("", "", (), {}, no_verdict=merge_bisect.NoVerdict(reason))
+        evidence = merge_group_record.Evidence(group.subset_id, base, merge_bisect.Purpose.BISECT, result)
+        held = group.begin(merge_group_record.Step.PLANNING, plan=group.start_plan(result), evidence=(evidence,), hold=hold)
+        self.assertEqual(self.run_line("recover-group"), (0, f"{held.group_id}\n", ""))
+        self.assertEqual(merge_group_record.load(held.group_id), held)
+
     def _phase_five_group(self) -> merge_group_record.GroupRecord:
         members = tuple(merge_group_record.Member(
             land_queue.BatchCommit(unit, "l1", commit), self._invocation(f"{unit} l1", commit, "L1"),
