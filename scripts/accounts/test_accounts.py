@@ -49,7 +49,7 @@ from zoneinfo import ZoneInfo
 
 from scripts.accounts.home_test_support import clear_notes_directory_cache, scratch_account_home, set_config_credits, write_account_settings
 from scripts.accounts.move_test_support import write_claude_move_credentials
-from scripts.accounts import account_faults, accounts, next_moves, refusal_watch, refusals, role_map, session_state
+from scripts.accounts import account_faults, accounts, next_moves, refusal_watch, refusals, role_map, session_state, status_note
 from scripts.accounts.nix_env_fake import FakeShellRefusal, fake_nix_loader, imports_with_nix_loader, installed_program
 from scripts.lib import atomic_file, conf, file_lock, process_start, session_folder, unit_runs
 from scripts.lib.process_stop import ProcessLifetime
@@ -9375,7 +9375,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
                         usage_read_outcome=outcome)], now)
                     reading = accounts.read_status(source=accounts.StoredUsageOnly())
                     note = next(note for note in reading.notes if "failed; login state unknown" in note)
-                    assert isinstance(note, account_faults.StatusNote)
+                    assert isinstance(note, status_note.StatusNote)
                     self.assertTrue(note.login_state_unknown)
                     faults = account_faults.faults(reading.notes, reading.hand_steps, mac_off=False)
                     self.assertNotIn(note.removeprefix("* "), [fault.note for fault in faults])

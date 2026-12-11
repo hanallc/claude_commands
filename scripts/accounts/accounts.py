@@ -57,7 +57,7 @@ from scripts.lib.user_zone import user_zone
 from scripts.whoami import agent_accounts  # noqa: E402
 from scripts.whoami import note_file, run_out  # noqa: E402
 from scripts.whoami import usage_store  # noqa: E402
-from scripts.accounts import account_faults, refusals  # noqa: E402
+from scripts.accounts import refusals, status_note  # noqa: E402
 from scripts.accounts import claude_login as claude_login_cli  # noqa: E402
 from scripts.accounts import moves, worker_names, role_map, session_state  # noqa: E402
 from scripts.accounts.refusals import (  # noqa: E402
@@ -8783,7 +8783,7 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
     for problem in problems:
         _observe_status_problem(problem)
     merged = merge_status_problems(problems)
-    notes: list[str] = [account_faults.StatusNote(render_status_problem(problem),
+    notes: list[str] = [status_note.StatusNote(render_status_problem(problem),
         login_state_unknown=problem.login_state_unknown) for problem in merged]
     hand_steps = tuple(render_status_problem(problem) for problem in merged if is_hand_step(problem))
     notes.extend(counts.problems)
