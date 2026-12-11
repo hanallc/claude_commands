@@ -320,8 +320,6 @@ def sweep() -> None:
 def main(arguments: list[str]) -> int:
     try:
         match arguments:
-            case ["start", pid]:
-                print(current_start(pid))
             case ["save", *words]:
                 print(save(words))
             case ["sweep"]:

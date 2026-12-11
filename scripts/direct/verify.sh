@@ -240,13 +240,30 @@
 
 set -euo pipefail
 
+verify_wait_owner_start() {
+    local pid=$1 row
+    if [[ "$OSTYPE" == darwin* ]]; then
+        row=$(LC_ALL=C TZ=UTC ps -p "$pid" -o lstart= -o stat=) || return $?
+        local identity='^[[:space:]]*([A-Z][a-z]{2} [A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4})[[:space:]]+([A-Za-z][A-Za-z0-9+<>-]*)[[:space:]]*$'
+        [[ "$row" =~ $identity && "${BASH_REMATCH[2]}" != Z* ]] || return 1
+        printf '%s\n' "${BASH_REMATCH[1]}"
+    else
+        local -a fields
+        IFS= read -r row < "${VERIFY_PROC_ROOT:-/proc}/$pid/stat" || return $?
+        [[ "$row" == *') '* ]] || return 1
+        IFS=' ' read -r -a fields <<< "${row##*) }"
+        [[ "${fields[0]:-}" == [RSDTtKWPI] && "${fields[19]:-}" =~ ^[0-9]+$ ]] || return 1
+        printf '%s\n' "${fields[19]}"
+    fi
+}
+
 if [[ -n "${WAIT_RESUME:-}" ]]; then
     resume_file=$WAIT_RESUME
     unset WAIT_RESUME
     if [[ ! -f "$resume_file" || ! -O "$resume_file" || -L "$resume_file" ]] || ! {
         IFS= read -r resume_owner && IFS= read -r resume_start
     } < "$resume_file" || [[ "$resume_owner" != "verify_wait_owner=$$" ]] ||
-        ! current_start=$("${BASH_SOURCE[0]%/*}/../lib/py" "${BASH_SOURCE[0]%/*}/verify_wait_state.py" start "$$" 2>/dev/null) ||
+        ! current_start=$(verify_wait_owner_start "$$" 2>/dev/null) ||
         [[ -z "$current_start" || "$resume_start" != "# verify_wait_start=$current_start" ]]; then
         printf 'verify.sh: cannot read the wait state for process %s\n' "$$" >&2
         exit 2
@@ -1564,6 +1581,32 @@ first_free_fd() {
     printf '%s\n' "$fd"
 }
 
+open_verify_wait_gate() {
+    local path=$1
+    mkfifo -- "$path" || return $?
+    VERIFY_WAIT_GATE_WRITE=$(first_free_fd 74)
+    if ! eval "exec $VERIFY_WAIT_GATE_WRITE<> "'"$path"'; then
+        rm -f -- "$path"
+        VERIFY_WAIT_GATE_WRITE=""
+        return 1
+    fi
+    VERIFY_WAIT_GATE_READ=$(first_free_fd 74)
+    if ! eval "exec $VERIFY_WAIT_GATE_READ< "'"$path"'; then
+        eval "exec $VERIFY_WAIT_GATE_WRITE>&-"
+        rm -f -- "$path"
+        VERIFY_WAIT_GATE_WRITE="" VERIFY_WAIT_GATE_READ=""
+        return 1
+    fi
+    rm -f -- "$path"
+}
+
+release_verify_wait_gate() {
+    [[ -n "${VERIFY_WAIT_GATE_WRITE:-}" ]] || return 0
+    printf '\n' >&"$VERIFY_WAIT_GATE_WRITE" || true
+    eval "exec $VERIFY_WAIT_GATE_WRITE>&-"
+    VERIFY_WAIT_GATE_WRITE=""
+}
+
 finish_verify_temp_allocation() {
     local latest_job=${!:-} pid=${VERIFY_SESSION_TEMP_PID:-} pending=${VERIFY_SESSION_TEMP_PENDING:-0}
     if [[ -z "$pid" && "$pending" == 1 && "$latest_job" != "$VERIFY_SESSION_TEMP_PREVIOUS_JOB" ]]; then
@@ -2089,13 +2132,21 @@ run_step() {
             RUN_STEP_LAUNCHING=1
             local step_worker="" step_result="" step_ready_fd="" step_stdout_fd step_stderr_fd
             local RUN_STEP_SUPERVISOR_PID=""
+            local VERIFY_WAIT_GATE_READ="" VERIFY_WAIT_GATE_WRITE=""
             if (( verify_can_handoff )) && [[ -r "$VERIFY_START_DIR/verify_wait_child.sh" ]]; then
                 step_worker=$(mktemp "$HOLD_WAIT_DIR/step-worker.XXXXXX") || return $?
                 step_result=$step_worker.status
+                if ! open_verify_wait_gate "$step_worker.start"; then
+                    rm -f -- "$step_worker"
+                    return 2
+                fi
                 if ! save_verify_wait_state "$step_worker" ||
-                    ! printf 'set -euo pipefail\nSECONDS=%q\nrun_local_step_child ' "$SECONDS" >> "$step_worker" ||
+                    ! printf 'set -euo pipefail\nIFS= read -r -u %s _ || exit 2\nexec %s<&-\n' \
+                        "$VERIFY_WAIT_GATE_READ" "$VERIFY_WAIT_GATE_READ" >> "$step_worker" ||
+                    ! printf 'SECONDS=%q\nrun_local_step_child ' "$SECONDS" >> "$step_worker" ||
                     ! printf '%q ' "$step_log" "$@" >> "$step_worker" ||
                     ! printf '\n' >> "$step_worker"; then
+                    eval "exec $VERIFY_WAIT_GATE_READ<&- $VERIFY_WAIT_GATE_WRITE>&-"
                     rm -f -- "$step_worker"
                     return 2
                 fi
@@ -2106,6 +2157,7 @@ run_step() {
                 step_ready_fd=$(first_free_fd 74)
                 set -m
                 eval "exec $step_ready_fd< "'<(
+                    eval "exec $VERIFY_WAIT_GATE_WRITE>&-"
                     if [[ -n "${VERIFY_SESSION_TEMP_FD:-}" ]]; then eval "exec $VERIFY_SESSION_TEMP_FD<&-"; fi
                     [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
                     VERIFY_GROUP_WAIT_PY="${VERIFY_SESSION_TEMP_FD:+$PY}" \
@@ -2114,9 +2166,10 @@ run_step() {
                         "$step_stdout_fd" "$step_stderr_fd" "$BASH" "$step_worker"
                 )'
                 RUN_STEP_SUPERVISOR_PID=$!
+                eval "exec $VERIFY_WAIT_GATE_READ<&-"
                 if [[ "$monitor" == 0 ]]; then set +m; fi
                 if ! IFS= read -r -u "$step_ready_fd" RUN_STEP_PID; then
-                    eval "exec $step_ready_fd<&- $step_stdout_fd>&- $step_stderr_fd>&-"
+                    eval "exec $step_ready_fd<&- $step_stdout_fd>&- $step_stderr_fd>&- $VERIFY_WAIT_GATE_WRITE>&-"
                     RUN_STEP_LAUNCHING=0
                     return 2
                 fi
@@ -2142,7 +2195,7 @@ run_step() {
             if [[ -n "$RUN_STEP_SUPERVISOR_PID" ]]; then
                 save_verify_step_context
                 local VERIFY_WAIT_STEP_WORKER=$step_worker
-                exec_verify_wait local-step "$RUN_STEP_SUPERVISOR_PID" "$step_result" || true
+                exec_verify_wait local-step "$RUN_STEP_SUPERVISOR_PID" "$step_result" || release_verify_wait_gate
                 wait_for_verify_child "$RUN_STEP_SUPERVISOR_PID" || status=$?
                 rm -f -- "$step_worker" "$step_result"
             else
@@ -4339,7 +4392,7 @@ save_verify_wait_state() (
     while IFS= read -r variable; do
         [[ "$variable" =~ ^[A-Z][A-Z0-9_]*$ ]] || continue
         case "$variable" in
-            BASH|BASH_*|BASHOPTS|BASHPID|DIRSTACK|EPOCHREALTIME|EPOCHSECONDS|EUID|FUNCNAME|GROUPS|HISTCMD|LINENO|OLDPWD|OPTIND|PIPESTATUS|PPID|RANDOM|SECONDS|SHELLOPTS|SHLVL|SRANDOM|UID|WAIT_RESUME|WAIT_END|WAIT_HELD_FDS)
+            BASH|BASH_*|BASHOPTS|BASHPID|DIRSTACK|VERIFY_WAIT_GATE_READ|VERIFY_WAIT_GATE_WRITE|EPOCHREALTIME|EPOCHSECONDS|EUID|FUNCNAME|GROUPS|HISTCMD|LINENO|OLDPWD|OPTIND|PIPESTATUS|PPID|RANDOM|SECONDS|SHELLOPTS|SHLVL|SRANDOM|UID|WAIT_RESUME|WAIT_END|WAIT_HELD_FDS)
                 continue ;;
         esac
         [[ "${!variable@a}" != *r* ]] || continue
@@ -4398,11 +4451,8 @@ exec_verify_wait() {
     local state_file finish stop wait_pid=$2
     local waiter="$VERIFY_START_DIR/../lib/wait.sh"
     [[ -r "$waiter" ]] || return 1
-    # The placement request can hold the helper lock until the wait ends.
-    local state_helper="$VERIFY_START_DIR/verify_wait_state.py"
     if [[ -z "${VERIFY_WAIT_OWNER_START:-}" ]]; then
-        VERIFY_WAIT_OWNER_START=$("$PY" "$state_helper" start "$$") || return $?
-        [[ -n "$VERIFY_WAIT_OWNER_START" ]] || return 1
+        VERIFY_WAIT_OWNER_START=$(verify_wait_owner_start "$$") || return $?
     fi
     state_file=$(mktemp "$HOLD_WAIT_DIR/resume-state.XXXXXX") || return $?
     local VERIFY_WAIT_SECONDS=$SECONDS VERIFY_WAIT_STARTED=${BASH_MONOSECONDS:-$EPOCHSECONDS}
@@ -4427,7 +4477,7 @@ exec_verify_wait() {
         local-step) child_group=$RUN_STEP_PID ;;
         mac-runner) child_runner=$MAC_RUNNER_PID ;;
     esac
-    if ! VERIFY_WAIT_RECOVERY_FILE=$("$PY" "$state_helper" save \
+    if ! VERIFY_WAIT_RECOVERY_FILE=$(verify_helper "$VERIFY_START_DIR/verify_wait_state.py" save \
             "$BUILDLOG_CALL_ID" "$$" "$VERIFY_WAIT_OWNER_START" "$VERIFY_WAIT_KIND" "$wait_pid" \
             "$child_group" "$child_runner" "${STEP_ASSIGNED_TARGET:-}" "${STEP_ASSIGNED_SETTINGS:-}" \
             "${VERIFY_REPO_ROOT:-$PWD}" "$HOLD_WAIT_DIR" "${PHASE_WAIT_SESSION:-}" "${TREE_WATCH_DIR:-}" \
@@ -4467,8 +4517,16 @@ exec_verify_wait() {
     if [[ -n "${VERIFY_SESSION_TEMP_FD:-}" ]]; then
         export WAIT_HELD_FDS="$VERIFY_SESSION_TEMP_FD:$VERIFY_SESSION_STEP_TEMP.lock"
     fi
+    local -a start_gate=()
+    if [[ -n "${VERIFY_WAIT_GATE_WRITE:-}" ]]; then
+        # Start the child after the waiter installs its signal traps.
+        local gate_start fd=$VERIFY_WAIT_GATE_WRITE
+        printf -v gate_start 'if [[ -z "${verify_gate_opened:-}" ]]; then printf "\n" >&%s; exec %s>&-; verify_gate_opened=1; fi' "$fd" "$fd"
+        start_gate=(--step "$gate_start")
+        stop="exec $fd>&-; verify_gate_opened=1; $stop"
+    fi
     # A timed read in wait.sh returns nonzero while the child is still active.
-    exec env -u SHELLOPTS "$BASH" "$waiter" --interval 0.05 --pid "$wait_pid" \
+    exec env -u SHELLOPTS "$BASH" "$waiter" --interval 0.05 --pid "$wait_pid" "${start_gate[@]}" \
         --on-stop "{ $stop; } 2>/dev/null || true" --finish "$finish"
 }
 
@@ -4665,10 +4723,19 @@ placement_once() {
     if (( ${VERIFY_STEP_NUMBERED:-1} == 0 )); then record_verify_step_plan || return $?; fi
     # A builtin wait lets the parent handle signals during a service outage.
     local placement_previous_job_pid=${!:-}
+    local VERIFY_WAIT_GATE_READ="" VERIFY_WAIT_GATE_WRITE=""
+    if [[ "${verify_can_handoff:-0}" == 1 ]]; then
+        open_verify_wait_gate "$reply_status_file.start" || return $?
+    fi
     PLACEMENT_CLIENT_ACTIVE=1
     [[ $- != *m* ]] || monitor=1
     set -m
     (
+        if [[ -n "$VERIFY_WAIT_GATE_READ" ]]; then
+            eval "exec $VERIFY_WAIT_GATE_WRITE>&-"
+            IFS= read -r -u "$VERIFY_WAIT_GATE_READ" _ || exit 2
+            eval "exec $VERIFY_WAIT_GATE_READ<&-"
+        fi
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
         reply_status=0
         BUILDLOG_PLACEMENT_WAIT_RESULT="$wait_result" \
@@ -4686,8 +4753,10 @@ placement_once() {
         printf 'group %s\n' "$HOLD_WAITER_PID" > "$TREE_WATCH_DIR/state.tree_changed.workload"
         cancel_tree_run
     fi
-    if [[ "${verify_can_handoff:-0}" == 1 && ! -s "$reply_status_file" ]]; then
-        exec_verify_wait placement-request "$HOLD_WAITER_PID" "$reply_status_file" "$wait_result" "$pending_wait" || true
+    if [[ -n "$VERIFY_WAIT_GATE_READ" ]]; then
+        eval "exec $VERIFY_WAIT_GATE_READ<&-"
+        exec_verify_wait placement-request "$HOLD_WAITER_PID" "$reply_status_file" "$wait_result" "$pending_wait" ||
+            release_verify_wait_gate
     fi
     wait "$HOLD_WAITER_PID" || status=$?
     if [[ -r "$reply_status_file" ]] && read -r reply_status < "$reply_status_file" && [[ "$reply_status" =~ ^[0-9]+$ ]]; then
