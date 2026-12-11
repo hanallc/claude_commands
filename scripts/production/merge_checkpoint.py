@@ -2743,7 +2743,7 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
         batch_log = request.scratch / f"merge_{request.commit[:7]}_test.log"
         batch_test_started = False
 
-        def retest(paths: tuple[str, ...], test_tip: str, *, main_moved: bool = False) -> None:
+        def retest(paths: tuple[str, ...], test_tip: str) -> None:
             nonlocal tests_green, batch_test_started
             if bump:
                 return
@@ -2770,12 +2770,7 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
                         tests_green = run_batch_tests(reference, paths, batch_rows, paths_for_row, batch_log, batch_checkout)
                 else:
                     with gate_wait(request.unit.worktree, request.phase, request.unit.name, request.commit):
-                        if main_moved and not isinstance(request.kind, CodeCheckpoint):
-                            tests_green = checkpoint_tests(production, paths, request.commit, request.merge_tests,
-                                                           request.flakes, request.scratch, test_tip, request.flaky_tests,
-                                                           before_merge_tip=before_merge_tip, ledger=request.parent_production,
-                                                           item=_checkpoint_item(request))
-                        elif isinstance(pushed, PushedTip):
+                        if isinstance(pushed, PushedTip):
                             tests_green = checkpoint_tests(request.production, paths, request.commit, request.merge_tests,
                                                            request.flakes, request.scratch, test_tip, request.flaky_tests,
                                                            before_merge_tip=pushed.tip, ledger=request.parent_production,
@@ -2810,7 +2805,7 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
                     finishing_published_row = isinstance(pushed, PushedTip) and (
                         promotion_done.exists() or isinstance(batch_checkout, BatchGateRun) and bool(batch_checkout.record.green_tip))
                     with tested_main_push(request.production, published_tip,
-                                          partial(retest, main_moved=True) if gate_rows else None,
+                                          retest if gate_rows else None,
                                           follow_main=not finishing_published_row,
                                           checkout_tip=test_tip, batch_checkout=batch_checkout) as candidate:
                         if isinstance(pushed, NotYetPushed) and not candidate.settings_only_merge and gate_rows:
