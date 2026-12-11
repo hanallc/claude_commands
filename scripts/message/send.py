@@ -165,7 +165,7 @@ from scripts.message.review_hold import (
     MESSAGE_LINE_BREAK, quote_sender_lines as quote_sender_lines, sent_line as sent_line,
 )
 from scripts.message.send_result import (
-    HANDOFF_HEADER, HandoffWait,
+    HANDOFF_HEADER, HANDOFF_UNREAD, HandoffWait,
     Outcome as Outcome, EXIT as EXIT, OUTCOME_HEADERS as OUTCOME_HEADERS,
     OutcomeHeader as OutcomeHeader, NoOutcomeHeader as NoOutcomeHeader, parse_outcome as parse_outcome,
     ConfirmedSendOutcome as ConfirmedSendOutcome, UnconfirmedSendOutcome as UnconfirmedSendOutcome,
@@ -373,6 +373,7 @@ KeyedMessage = TypedDict(
         "claude_recipient": NotRequired[QueuedClaudeMailbox],
         "send_order": NotRequired[int],
         "once_per_key": NotRequired[bool],
+        "review_recipient": NotRequired[str],
         "reference": NotRequired[push_reference.PushReference],
     },
 )
@@ -396,6 +397,7 @@ UnkeyedMessage = TypedDict(
         "claude_recipient": NotRequired[QueuedClaudeMailbox],
         "send_order": NotRequired[int],
         "once_per_key": NotRequired[bool],
+        "review_recipient": NotRequired[str],
         "reference": NotRequired[push_reference.PushReference],
     },
 )
@@ -864,6 +866,7 @@ class Message:
     message_kind: review_hold.SessionMessageKind = review_hold.SessionMessageKind.ORDINARY
     acceptance: SendAcceptance = field(default=OrdinarySendAcceptance(), compare=False, repr=False)
     review_ask: str = ""
+    review_queue_recipient: str = ""
 
     def __post_init__(self) -> None:
         if not self.shown_sender:
@@ -1527,7 +1530,7 @@ def _queued_message(value: object) -> QueuedMessage | None:
     key = values.get("key")
     if "shown_sender" in values and not isinstance(values["shown_sender"], str):
         return None
-    if "stable_recipient" in values and not isinstance(values["stable_recipient"], str):
+    if any(field in values and not isinstance(values[field], str) for field in ("stable_recipient", "review_recipient")):
         return None
     if "claude_recipient" in values and not _valid_queued_mailbox(values["claude_recipient"]):
         return None
@@ -1675,6 +1678,8 @@ def enqueue(message: Message, reason: str, at: datetime, *,
         entry["send_order"] = order.value
     if message.review_batch:
         entry["review_batch"] = True
+    if message.review_delivery and message.review_queue_recipient:
+        entry["review_recipient"] = message.review_queue_recipient
     if message.urgent:
         entry["urgent"] = True
     if message.once_per_key and message.key is not None:
@@ -2132,7 +2137,7 @@ DIRECTOR_FALLBACK_PREFIX = "director-fallback:"
 
 
 def is_once_accepted_skip(detail: str) -> bool:
-    return detail in (ONCE_ACCEPTED, "the earlier copy has confirmed delivery")
+    return detail in (ONCE_ACCEPTED, HANDOFF_UNREAD, "the earlier copy has confirmed delivery")
 
 
 def key_window_skip_reason(key: str, address: str, last: str, minutes: float) -> str:
@@ -2325,7 +2330,8 @@ def queued_pause_message(entry: QueuedMessage, identity: str) -> review_hold.Pau
     message = review_hold.ReviewMessage(entry.get("shown_sender", entry["from"]),
         sent,
         delivery_preview(entry["text"], urgent=entry.get("urgent", False)),
-        entry.get("sender_native_id", "unavailable"), key=entry["key"] or "", once_per_key=queued_once(entry))
+        entry.get("sender_native_id", "unavailable"), key=entry["key"] or "",
+        key_recipient=entry.get("review_recipient", ""), once_per_key=queued_once(entry))
     return review_hold.PauseHeldMessage.queued(message, identity)
 
 
@@ -2414,6 +2420,32 @@ def save_key_handoff(state: KeyState, slot: str, timestamp: str, wait: HandoffWa
         _ = state["pause_acceptance"].pop(slot, None)
         if not state["pause_acceptance"]:
             del state["pause_acceptance"]
+
+
+def settle_queue_waits_locked(entries: Iterable[QueuedMessage], owner: staff.StaffRow | None, *,
+                              wait: HandoffWait | None = None) -> None:
+    keyed = tuple(entry for entry in entries if (key := entry["key"])
+                  and (entry.get("review_recipient") or key.startswith("review:")))
+    if not keyed:
+        return
+    states = read_key_states(require_readable=True)
+    changed = False
+    for entry in keyed:
+        key = entry["key"]
+        assert key is not None
+        state = states.get(key)
+        if state is None:
+            continue
+        addresses = {entry["to"], _saved_mailbox_key(entry), entry.get("review_recipient", "")}
+        if owner is not None:
+            addresses.update((owner.id, staff_queue_key(owner.id)))
+        for address in addresses:
+            if ((stamp := state["last"].get(address)) is not None and stamp == entry["time"]
+                    and accepted_wait(state, address, stamp) is HandoffWait.QUEUED):
+                save_key_handoff(state, address, stamp, wait)
+                changed = True
+    if changed:
+        write_key_states(states)
 
 
 def result_wait(result: Result) -> HandoffWait | None:
@@ -3748,9 +3780,11 @@ class SocketQueueCheckpoint:
         if self.path.read_bytes() != self.content:
             raise OSError(f"socket queue changed during the drain: {self.path}")
 
-    def rewrite(self, remaining: list[QueueRow]) -> None:
+    def rewrite(self, remaining: list[QueueRow], *, delivered: QueuedMessage | None = None) -> None:
         with locked():
             self.check_current()
+            if delivered is not None:
+                settle_queue_waits_locked((delivered,), None)
             _rewrite_queue(self.path, remaining)
             self.content = b"".join(row.raw for row in remaining)
 
@@ -3766,11 +3800,11 @@ class SocketQueueCheckpoint:
 
 
 def finish_socket_reply(checkpoint: SocketQueueCheckpoint, remaining: list[QueueRow],
-                        row: ReadableQueueRow, line: str) -> None:
+                        row: ReadableQueueRow, line: str, *, delivered: bool = False) -> None:
     """Report and flush before the checkpoint removes the evidence a rerun needs."""
     print(line, flush=True)
     remaining.remove(row)
-    checkpoint.rewrite(remaining)
+    checkpoint.rewrite(remaining, delivered=row.message if delivered else None)
 
 
 def _saved_mailbox_key(entry: QueuedMessage) -> str:
@@ -3873,7 +3907,8 @@ def recover_socket_queues(registry: sessions.RegistryRead, at: datetime) -> tupl
                     f"UNCONFIRMED: stuck reply from {entry['time']} to {name} may have arrived; archived, not resent")
                 code = EXIT["failed"]
             elif outcome is SocketReplyOutcome.SENT:
-                finish_socket_reply(checkpoint, remaining, row, f"SENT: stuck reply from {entry['time']} to {name}")
+                finish_socket_reply(checkpoint, remaining, row, f"SENT: stuck reply from {entry['time']} to {name}",
+                                    delivered=True)
             else:
                 retry.append((row, stamp, identity))
         cutoff = at - timedelta(hours=24)
@@ -3918,6 +3953,8 @@ def recover_socket_queues(registry: sessions.RegistryRead, at: datetime) -> tupl
                     checkpoint.check_current()
                     row = checkpoint.save_identity(remaining, row, identity)
                     hold.keep((queued_pause_message(entry, identity),), at.timestamp())
+                    with locked():
+                        settle_queue_waits_locked((entry,), owner, wait=HandoffWait.RESUME)
                     if queued_once(entry) and entry["key"] is not None:
                         record_once(entry["key"])
                     finish_socket_reply(checkpoint, remaining, row, f"KEPT: held in {hold.path}")
@@ -3951,7 +3988,8 @@ def recover_socket_queues(registry: sessions.RegistryRead, at: datetime) -> tupl
                     code = EXIT["failed"]
                     continue
                 finish_socket_reply(checkpoint, remaining, row,
-                    f"SENT: stuck reply from {entry['time']} to {socket_sender(entry['to'], as_dict(entry)) or target.address}")
+                    f"SENT: stuck reply from {entry['time']} to {socket_sender(entry['to'], as_dict(entry)) or target.address}",
+                    delivered=True)
     if old_files:
         stamps = [stamp for _, file_stamps in old_files for stamp in file_stamps]
         with locked():
@@ -4041,15 +4079,15 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
         own = str(transfer.director.current_session)
         keys.append(f"session-{own}")
     owner_session = to[8:] if isinstance(to, str) and to.startswith("session:") else own
-    owner = transfer.director if transfer is not None else membership.by_current_session(owner_session)
-    if owner is not None:
-        keys.append(staff_queue_key(owner.id))
+    queue_owner = transfer.director if transfer is not None else membership.by_current_session(owner_session)
+    if queue_owner is not None:
+        keys.append(staff_queue_key(queue_owner.id))
     paths = list(dict.fromkeys(queue_path(key) for key in keys if key))
     stable_values = set(keys)
     native = to if isinstance(to, str) and to.startswith("session:") else f"session:{own}" if own else ""
     with ExitStack() as locks:
         hold: review_hold.DirectorPauseHold | review_hold.NoDirectorPause = review_hold.NoDirectorPause()
-        director = director_recipient(owner)
+        director = director_recipient(queue_owner)
         if transfer is not None:
             hold = transfer.hold
         elif isinstance(director, staff.StaffRow):
@@ -4160,6 +4198,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
                     continue
                 held.append(queued_pause_message(entry, receipts[id(entry)]))
             hold.keep(tuple(held), now().timestamp())
+            settle_queue_waits_locked(entries, queue_owner, wait=HandoffWait.RESUME)
             record_once_locked(entry["key"] for entry in entries
                                if entry["key"] is not None and queued_once(entry))
             entries = allowed
@@ -4176,6 +4215,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
             rendered = (json.dumps({"hookSpecificOutput": {"hookEventName": output.event, "additionalContext": text}})
                         if isinstance(output, CodexHookContext) else text)
             print(rendered, flush=True)
+        settle_queue_waits_locked(entries, queue_owner)
         for path, kept in rewrites:
             _rewrite_queue(path, kept)
         return text
@@ -6470,7 +6510,7 @@ def remote(message: Message, host: str, options: Options) -> Result:
         return Result("skipped", detail, failure, receiver)
     if options.delivery_id:
         if parsed.outcome == "skipped" and is_once_accepted_skip(detail):
-            return forwarded_handoff("skipped", ONCE_ACCEPTED, parsed.wait, failure, receiver)
+            return forwarded_handoff("skipped", detail, parsed.wait, failure, receiver)
         if parsed.outcome == "pending" and detail.startswith(_staff_delivery_uncertainty(options.delivery_id)):
             return Result("pending", detail, failure, receiver)
     if once_key is not None:
@@ -8068,14 +8108,16 @@ def review_handoff(key: str, address: str, staff_id: str, session: str) -> Hando
     batches = (review_hold.BatchRecipientKey(staff_id), review_hold.BatchRecipientKey.director(session))
     if any(review_hold.producer_key_is_saved(batch, key) for batch in batches):
         return HandoffWait.BATCH
+    if timestamp is None:
+        raise ValueError("No saved handoff record.")
     return None
 
 
 def _staff_accepted_skip(options: Options, owner: staff.StaffOwner, delivery_id: str) -> Result:
     # The shared receipt proves acceptance even if Send cannot read the wait.
-    accepted = Result("skipped", ONCE_ACCEPTED)
     if not options.review_delivery:
-        return accepted
+        return Result("skipped", ONCE_ACCEPTED)
+    accepted = Result("skipped", HANDOFF_UNREAD)
     address = (options.recipient_identity.name if isinstance(options.recipient_identity, LogicalRecipientIdentity)
                else staff_queue_key(owner.staff_id))
     key = options.key or delivery_id
@@ -9682,8 +9724,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                             + " so it is kept for it")
             assert isinstance(plan, SessionIdWithoutLiveRecipient)
             message.acceptance.start()
-            enqueue(replace(message, key=None if message.review_batch and not message.once_per_key
-                            else message.key), result.detail, started,
+            enqueue(replace(message, key=None if message.review_batch and not message.once_per_key else message.key,
+                            review_queue_recipient=stable.value), result.detail, started,
                     recipient=attempt_recipient, order=order, membership=membership, mailbox=plan.recipient)
             _save_transport_proof(message.acceptance, "accepted")
         elif isinstance(route, PaneWorkerRecipient):
@@ -9720,7 +9762,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                 queue_recipient = attempt.recipient
                 if isinstance(queue_recipient, RelayProcessRecipient):
                     return failure("failed", f"{relayed_result.detail}; {dead_socket_reason(message.to)}")
-                queued_message = replace(delivery_message, to=stable_mailbox_key(queue_recipient))
+                queued_message = replace(delivery_message, to=stable_mailbox_key(queue_recipient),
+                                         review_queue_recipient=stable.value)
                 if isinstance(relay_message.acceptance, StaffTransportAcceptance):
                     relay_message.acceptance.start()
                 enqueue(queued_message, relayed_result.detail, started, order=order,
@@ -9748,8 +9791,9 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                     f"no live session answers to {plan.address}, so it is kept under that name",
                 )
                 message.acceptance.start()
-                enqueue(message, result.detail, started, recipient=attempt_recipient, order=order,
-                        membership=membership, mailbox=plan.recipient, generation=plan.generation)
+                enqueue(replace(message, review_queue_recipient=stable.value), result.detail, started,
+                        recipient=attempt_recipient, order=order, membership=membership, mailbox=plan.recipient,
+                        generation=plan.generation)
                 _save_transport_proof(message.acceptance, "accepted")
                 if isinstance(plan.generation, session_staff.ProvedProcessGeneration):
                     log_route = ClaudeRoute("queue", "unresolved", time.monotonic() - claude_started)

@@ -3878,14 +3878,18 @@ For a removed picture it gives the picture id.
 The message includes the List id for a linked picture.
 
 A private answer record outside the picture folder saves the words, delivery key and recipients whose messages the transport accepted.
-The server checks for saved feedback during its maintenance pass.
-It uses the saved delivery key to send again to each recipient whose transport has yet to accept the words.
-An accepted pause hold completes the handoff for that recipient.
-If Send cannot confirm acceptance, Mockups keeps the draft and returns HTTP 202.
-The card shows the saved words and the pending status until the server confirms acceptance.
-A page refresh reads the result from the server.
+The server checks saved feedback during its maintenance pass.
+It uses the saved delivery key to send the words again.
+The server doubles the delay after each recovery attempt that still needs delivery.
+The recovery delay starts at 5 seconds and stops increasing at 300 seconds.
+To change the delays, set `mockups_recovery_initial_seconds` and `mockups_recovery_max_seconds` in `config/review_links.conf`.
+Put `# whole: 1..86400` above each setting.
+If the picture owner is unavailable, the server sends the feedback and the reason to the item's producer or the Mockups unit.
+If delivery fails after the save, Mockups returns HTTP 503 with a receipt for the saved words.
+The page clears the submitted draft and shows the saved words with their delivery status.
 Send uses the shared staff receipt to confirm acceptance if it cannot read the handoff on the recipient's machine.
-Mockups shows a wait only for a handoff that Send has yet to confirm.
+Mockups shows that picture's wait through refresh and reload.
+The wait clears when Send confirms delivery to the recipient.
 A repeat guard hold keeps the feedback pending until Send can retry it after the guard window.
 The message system releases the original words with the resume continuation.
 If a picture returns, the server uses its registration for new feedback and keeps the saved route for earlier feedback.

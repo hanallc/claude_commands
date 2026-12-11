@@ -11226,6 +11226,14 @@ with open(sys.argv[1], "a") as lock:
             self.assertEqual(reply.header.outcome, expected)
             self.assertIs(send_result.handoff_wait(reply.header), send_result.HandoffWait.QUEUED)
         self.assertEqual(len(self.relayed), 1)
+        self.assertIn("Use a darker border.", send.pending("session:recipient"))
+        with redirect_stdout(io.StringIO()) as output:
+            code = send.main(args)
+        reply = send_result.send_outcome(code, output.getvalue())
+        assert isinstance(reply, send_result.ConfirmedSendOutcome)
+        self.assertEqual(reply.header.outcome, "skipped")
+        self.assertIsNone(send_result.handoff_wait(reply.header))
+        self.assertEqual(len(self.relayed), 1)
 
     def test_managed_review_retry_reads_the_peer_handoff_after_a_lost_reply(self) -> None:
         _ = write_config_fixture(self.root / "config/staff.conf", "# range: 1..\ndelivery_receipt_days=7\n")
@@ -11287,6 +11295,8 @@ with open(sys.argv[1], "a") as lock:
         self.assertIs(send_result.handoff_wait(reply.header), send_result.HandoffWait.BATCH)
         self.assertEqual(no_peer.outcome, "skipped")
         self.assertEqual(local_only.outcome, "skipped")
+        self.assertEqual(no_peer.detail, send_result.HANDOFF_UNREAD)
+        self.assertEqual(local_only.detail, send_result.HANDOFF_UNREAD)
         self.assertIsNone(send.result_wait(no_peer))
         self.assertIsNone(send.result_wait(local_only))
         self.assertEqual(requests, ["--no-accounting", "review-handoff"])

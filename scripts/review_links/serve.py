@@ -5222,6 +5222,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         except question_record.AnswerRefused as error:
             self.browser_failure(400, str(error), error)
             return
+        except images.SavedAnswerAwaitingDelivery as error:
+            print(f"review-links browser answer: {error}", file=sys.stderr)
+            self.json_response(503, {"reason": str(error), "saved": True})
+            return
         except images.AnswerNotSent as error:
             self.browser_failure(503, str(error), error)
             return
@@ -5884,6 +5888,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.next_sweep: float = time.monotonic() + settings.number("snapshot_sweep_seconds")
         self.question_recovery: threading.Thread | None = None
         self.image_answer_recovery: threading.Thread | None = None
+        self.image_answer_retries: dict[tuple[str, str], images.FeedbackRetry] = {}
         self.alert_recovery: threading.Thread | None = None
         self.next_code_check: float = time.monotonic() + settings.number("code_check_seconds")
         self.module_stamps: dict[Path, tuple[int, int] | ModuleStampUnavailable] = loaded_module_stamps()
@@ -6430,6 +6435,10 @@ class ReviewLinksServer(ThreadingHTTPServer):
         if now >= self.next_code_check:
             settings = conf.read("review_links")
             self.next_code_check = now + settings.number("code_check_seconds")
+            if self.image_answer_recovery is None or not self.image_answer_recovery.is_alive():
+                self.image_answer_recovery = threading.Thread(
+                    target=images.recover_answers, args=(self.root, self.image_answer_retries, settings), daemon=True)
+                self.image_answer_recovery.start()
             stamps = loaded_module_stamps()
             for path, stamp in stamps.items():
                 if (stamp is ModuleStampUnavailable.UNREADABLE or stamp[0] >= STARTED_NS
@@ -6454,10 +6463,6 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 self.question_recovery = threading.Thread(
                     target=recover_questions, daemon=True)
                 self.question_recovery.start()
-            if self.image_answer_recovery is None or not self.image_answer_recovery.is_alive():
-                self.image_answer_recovery = threading.Thread(
-                    target=images.recover_answers, args=(self.root,), daemon=True)
-                self.image_answer_recovery.start()
             if (self.delivery_status.has_deferred_alerts()
                     and (self.alert_recovery is None or not self.alert_recovery.is_alive())):
                 self.alert_recovery = threading.Thread(

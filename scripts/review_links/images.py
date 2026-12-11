@@ -20,6 +20,7 @@ from enum import Enum
 from functools import cached_property, lru_cache
 from importlib import import_module
 from pathlib import Path
+from time import monotonic
 from types import MappingProxyType
 from typing import Literal, cast, override
 from urllib.parse import parse_qs
@@ -71,6 +72,10 @@ class ImageReview:
 
 class AnswerNotSent(Exception):
     """The server could not save or send the answer."""
+
+
+class SavedAnswerAwaitingDelivery(AnswerNotSent):
+    """The server has the words and will send them again."""
 
 
 @dataclass(frozen=True)
@@ -675,21 +680,14 @@ def _matches_answer_key(draft: _AnswerDraft, folder: Path, saved: image_store.Im
             or bool(attempt.get("owner_feedback") and draft.key(folder, "") == key))
 
 
-def _unconfirmed_waits(attempt: image_store.ImageAnswer) -> tuple[tuple[str, send_result.HandoffWait], ...]:
-    return tuple((recipient, wait) for recipient, wait in attempt.get("waits", {}).items()
-                 if recipient not in attempt["confirmed"])
-
-
 @dataclass
 class AnswerPageStatus:
     confirmed: dict[str, list[tuple[str, str | None, str]]] = field(default_factory=dict)
     waits: dict[str, tuple[tuple[str, send_result.HandoffWait], ...]] = field(default_factory=dict)
 
     def include(self, identity: str, token: str, attempt: image_store.ImageAnswer, draft: _AnswerDraft | None) -> None:
-        if waits := _unconfirmed_waits(attempt):
-            self.waits[identity] = waits
-        else:
-            _ = self.waits.pop(identity, None)
+        if waits := attempt.get("waits"):
+            self.waits[identity] = tuple(dict.fromkeys((*self.waits.get(identity, ()), *waits.items())))
         if draft is not None and attempt["recipients"] and not pending_answer_recipients(attempt):
             self.confirmed.setdefault(token, []).append((draft.action, draft.round_id, draft.words))
 
@@ -706,6 +704,7 @@ class AnswerPageStatus:
 class PendingFeedbackIndex:
     pending: dict[str, image_store.ImageAnswers]
     status: AnswerPageStatus
+    waiting: dict[str, tuple[str, ...]] = field(default_factory=dict)
     unread: tuple[str, ...] = ()
 
     @cached_property
@@ -714,7 +713,8 @@ class PendingFeedbackIndex:
 
 
 def _index_feedback(directory: Path, token: str, identities: Iterable[str],
-                    pending: dict[str, image_store.ImageAnswers], status: AnswerPageStatus) -> dict[str, str]:
+                    pending: dict[str, image_store.ImageAnswers], status: AnswerPageStatus,
+                    waiting: dict[str, tuple[str, ...]]) -> dict[str, str]:
     errors: dict[str, str] = {}
     for identity in identities:
         try:
@@ -729,6 +729,9 @@ def _index_feedback(directory: Path, token: str, identities: Iterable[str],
                     if not answer["recipients"] or pending_answer_recipients(answer)}
         if attempts:
             pending[identity] = {**saved, "attempts": attempts}
+        keys = tuple(key for key, answer in saved["attempts"].items() if key in attempts or answer.get("waits"))
+        if keys:
+            waiting[identity] = keys
     return errors
 
 
@@ -736,8 +739,9 @@ def _index_feedback(directory: Path, token: str, identities: Iterable[str],
 def _saved_feedback(directory: Path, token: str, _stamp: tuple[int, ...]) -> PendingFeedbackIndex:
     pending: dict[str, image_store.ImageAnswers] = {}
     status = AnswerPageStatus()
-    unread = _index_feedback(directory, token, image_store.saved_answer_ids(directory), pending, status)
-    return PendingFeedbackIndex(pending, status, tuple(unread))
+    waiting: dict[str, tuple[str, ...]] = {}
+    unread = _index_feedback(directory, token, image_store.saved_answer_ids(directory), pending, status, waiting)
+    return PendingFeedbackIndex(pending, status, waiting, tuple(unread))
 
 
 def page_feedback(directory: Path, token: str) -> tuple[PendingFeedbackIndex, dict[str, str]]:
@@ -752,8 +756,9 @@ def page_feedback(directory: Path, token: str) -> tuple[PendingFeedbackIndex, di
     # A file can become readable while the directory stamp stays the same.
     pending = saved.pending.copy()
     status = AnswerPageStatus(saved.status.confirmed.copy(), saved.status.waits.copy())
-    errors = _index_feedback(directory, token, saved.unread, pending, status)
-    return PendingFeedbackIndex(pending, status), errors
+    waiting = saved.waiting.copy()
+    errors = _index_feedback(directory, token, saved.unread, pending, status, waiting)
+    return PendingFeedbackIndex(pending, status, waiting), errors
 
 
 WAIT_WORDS: Mapping[send_result.HandoffWait, str] = MappingProxyType({
@@ -770,7 +775,7 @@ def _wait_text(members: staff.StaffSnapshot, waits: Iterable[tuple[str, send_res
 
 def _saved_attempt_html(identity: str, answer: image_store.ImageAnswer, members: staff.StaffSnapshot) -> str:
     words = html.escape(answer.get("words", answer["message"]))
-    waits = _wait_text(members, _unconfirmed_waits(answer))
+    waits = _wait_text(members, answer.get("waits", {}).items())
     status = html.escape("\n".join(filter(None, (waits, ANSWER_PENDING))))
     return (f'<section data-saved-image-answer><p class="image-answer-words">{words}</p>'
             + f'<p role="status" data-image-answer-pending="{identity}">{status}</p></section>')
@@ -1112,17 +1117,12 @@ def _saved_list_producer(list_records: ImageListRecords, saved: image_store.Imag
     return None
 
 
-def _feedback_owner(members: staff.StaffSnapshot, saved: image_store.ImageAnswers) -> staff.StaffId:
-    owner = staff.StaffId(saved["owner"])
-    return owner if members.by_id(owner) is not None else MOCKUPS_UNIT
-
-
 def _picture_answer(directory: Path, identity: str, answer: str, feedback: str, round_id: str | None,
                     retry_key: str | None, shown_producer: staff.StaffId | ImageRecipientReading,
                     shown_recipients: tuple[staff.StaffId, ...] | ImageRecipientReading,
                     shown_receiver: str | ImageRecipientReading, owner_reference: image_store.ImageAnswers | None,
                     *, check_only: bool
-                    ) -> tuple[str, image_store.ImageAnswers, ImageAnswerRoute]:
+                    ) -> tuple[str, image_store.ImageAnswers]:
     """Save the words and route before delivery."""
     folder = directory / identity
     try:
@@ -1234,7 +1234,6 @@ def _picture_answer(directory: Path, identity: str, answer: str, feedback: str, 
             except OSError as error:
                 raise AnswerNotSent(f"Could not save the answer on {list_item}: {error}. Try again.") from error
         if owner_feedback:
-            owner = _feedback_owner(members, saved)
             heading, _, words = attempt.get("words", attempt["message"]).partition("\n")
             lines = [f"{ANSWER_PREFIX}Feedback on picture {identity}."]
             if record is None:
@@ -1251,7 +1250,7 @@ def _picture_answer(directory: Path, identity: str, answer: str, feedback: str, 
             producer = owner
         attempt["recipients"] = list(answer_recipients(owner, producer))
         image_store.write_answers(directory, saved)
-    return key, saved, ImageAnswerRoute.resolve(members, pending_answer_recipients(attempt))
+    return key, saved
 
 
 def _recipient_name(members: staff.StaffSnapshot, identity: str) -> str:
@@ -1259,39 +1258,106 @@ def _recipient_name(members: staff.StaffSnapshot, identity: str) -> str:
 
 
 @dataclass(frozen=True)
+class ImageDeliveryAddress:
+    value: str
+    owned: bool = False
+
+
+@dataclass(frozen=True)
+class UnavailableImageRecipient:
+    reason: str
+
+
+def _image_delivery_address(members: staff.StaffSnapshot, recipient: staff.StaffId, key: str,
+                            *, waiting: bool) -> ImageDeliveryAddress | UnavailableImageRecipient:
+    if recipient == MOCKUPS_UNIT:
+        return ImageDeliveryAddress(MOCKUPS_UNIT)
+    row = members.by_id(recipient)
+    if row is None:
+        return UnavailableImageRecipient(f"{recipient} has no staff record.")
+    if is_test_role(row.name):
+        members = staff.authority_snapshot()
+    owner = page_frame.console_owner(members, recipient)
+    if isinstance(owner, staff.LegacyOwner):
+        if isinstance(owner.row.exited, staff.Exited):
+            return UnavailableImageRecipient(f"{row.name} has stopped.")
+        return ImageDeliveryAddress(f"session:{owner.row.current_session}")
+    if (isinstance(owner, staff.StaffOwner)
+            or not waiting and isinstance(owner, (staff.OwnerFenced, staff.OwnerStopped))
+            and staff.delivery_recorded(recipient, key)):
+        return ImageDeliveryAddress(f"{STAFF_PREFIX}{recipient}", owned=True)
+    return UnavailableImageRecipient(owner.reason)
+
+
+def _image_delivery_key(key: str, recipient: str, attempt: image_store.ImageAnswer) -> str:
+    return f"{key}:fallback:{recipient}" if recipient in attempt.get("redirected", {}) else key
+
+
+def _image_delivery_routes(directory: Path, saved: image_store.ImageAnswers, attempt: image_store.ImageAnswer,
+                           key: str, *, recheck_waits: bool) -> dict[staff.StaffId, ImageDeliveryAddress]:
+    members = staff.snapshot()
+    waits = attempt.get("waits", {})
+    routes: dict[staff.StaffId, ImageDeliveryAddress] = {}
+    confirmed = set(attempt["confirmed"])
+    recipients = tuple(staff.StaffId(recipient) for recipient in attempt["recipients"])
+    redirected = attempt.get("redirected", {}).copy()
+    changed = False
+    for recipient in recipients:
+        if recipient in confirmed and not (recheck_waits and recipient in waits):
+            continue
+        address = _image_delivery_address(members, recipient, _image_delivery_key(key, recipient, attempt),
+                                          waiting=recipient in waits)
+        if isinstance(address, ImageDeliveryAddress):
+            _ = routes.setdefault(recipient, address)
+            continue
+        producer = recipients[-1]
+        if producer == recipient and len(recipients) == 1 and (item_id := saved.get("list_item")):
+            item = ImageListRecords().read(saved, item_id)
+            if isinstance(item, the_list.ListItem):
+                producer = item.producer
+        fallback = producer if producer != recipient else MOCKUPS_UNIT
+        target = _image_delivery_address(members, fallback, key, waiting=False)
+        if isinstance(target, UnavailableImageRecipient):
+            fallback, target = MOCKUPS_UNIT, ImageDeliveryAddress(MOCKUPS_UNIT)
+        attempt["recipients"].remove(recipient)
+        if fallback not in attempt["recipients"]:
+            attempt["recipients"].append(fallback)
+        confirmed.difference_update((recipient, fallback))
+        _ = waits.pop(recipient, None)
+        _ = waits.pop(fallback, None)
+        prior_reason = redirected.pop(recipient, "")
+        redirected[fallback] = " ".join(filter(None, (redirected.get(fallback), prior_reason, address.reason)))
+        routes[fallback] = target
+        changed = True
+    if changed:
+        attempt["confirmed"] = sorted(confirmed)
+        attempt["redirected"] = redirected
+        image_store.write_answers(directory, saved)
+    return routes
+
+
+@dataclass(frozen=True)
 class ImageAnswerDelivery(change_page.OutboundReviewMessage):
+    routes: Mapping[staff.StaffId, ImageDeliveryAddress] = field(kw_only=True)
+    redirected: Mapping[str, str] = field(default_factory=dict[str, str])
+    prior_waits: Mapping[str, send_result.HandoffWait] = field(default_factory=dict[str, send_result.HandoffWait])
     waits: dict[staff.StaffId, send_result.HandoffWait] = field(default_factory=dict, compare=False)
 
     @override
     def send(self, recipient: staff.StaffId, sender: str, key: str) -> change_page.DeliveryOutcome:
-        members = staff.snapshot()
-        row = members.by_id(recipient)
-        staff_delivery = False
-        if recipient == MOCKUPS_UNIT:
-            address = MOCKUPS_UNIT
-        else:
-            if row is None:
-                raise RuntimeError(f"no staff record for {recipient}")
-            if is_test_role(row.name):
-                members = staff.authority_snapshot()
-            owner = page_frame.console_owner(members, recipient)
-            if isinstance(owner, staff.LegacyOwner):
-                address = f"session:{owner.row.current_session}"
-            elif isinstance(owner, staff.StaffOwner):
-                address = f"{STAFF_PREFIX}{recipient}"
-                staff_delivery = True
-            elif isinstance(owner, (staff.OwnerFenced, staff.OwnerStopped)) and staff.delivery_recorded(recipient, key):
-                address = f"{STAFF_PREFIX}{recipient}"
-                staff_delivery = True
-            else:
-                raise change_page.FinalSendFailure(owner.reason)
+        address = self.routes[recipient]
+        message = self.text
+        if reason := self.redirected.get(recipient):
+            key = f"{key}:fallback:{recipient}"
+            message += "\n\nMockups sent this feedback to you because a recipient is unavailable. " + reason
         try:
             result = change_page.send_message(
-                address, sender, self.text, key=key, recipient_key=recipient,
-                staff_delivery=staff_delivery,
+                address.value, sender, message, key=key, recipient_key=recipient,
+                staff_delivery=address.owned,
+                unread_handoff_pending=recipient in self.prior_waits,
                 on_handoff=lambda wait: self.waits.__setitem__(recipient, wait))
         except change_page.FinalSendFailure:
-            if staff_delivery and staff.delivery_recorded(recipient, key):
+            if address.owned and staff.delivery_recorded(recipient, key):
                 return change_page.DeliveryUnconfirmed()
             raise
         if result == "pending":
@@ -1304,7 +1370,8 @@ def send_answer(root: Path, identity: str, answer: str, feedback: str, *, round_
                 shown_producer: staff.StaffId | ImageRecipientReading = ImageRecipientReading.CURRENT,
                 shown_recipients: tuple[staff.StaffId, ...] | ImageRecipientReading = ImageRecipientReading.CURRENT,
                 shown_receiver: str | ImageRecipientReading = ImageRecipientReading.CURRENT,
-                owner_reference: image_store.ImageAnswers | None = None, check_only: bool = False
+                owner_reference: image_store.ImageAnswers | None = None, check_only: bool = False,
+                recovering: bool = False
                 ) -> ImageAnswerSent:
     """Send to each recipient that has yet to confirm this answer."""
     if not image_store.IDENTITY.fullmatch(identity):
@@ -1317,35 +1384,39 @@ def send_answer(root: Path, identity: str, answer: str, feedback: str, *, round_
     directory.mkdir(parents=True, exist_ok=True)
     with file_lock.exclusive(lock):
         try:
-            key, saved, route = _picture_answer(directory, identity, answer, feedback, round_id, retry_key,
-                                                shown_producer, shown_recipients, shown_receiver, owner_reference,
-                                                check_only=check_only)
+            key, saved = _picture_answer(directory, identity, answer, feedback, round_id, retry_key,
+                                         shown_producer, shown_recipients, shown_receiver, owner_reference,
+                                         check_only=check_only)
+            attempt = saved["attempts"][key]
+            delivery_key = key.partition("/")[0]
+            routes = _image_delivery_routes(directory, saved, attempt, delivery_key, recheck_waits=recovering or check_only)
         except OSError as error:
             raise AnswerNotSent(f"Could not save the picture answer: {error}. Try again.") from error
-    attempt = saved["attempts"][key]
-    delivery_key = key.partition("/")[0]
-    remaining = route.recipients
+    remaining = tuple(routes)
     failures: list[change_page.DeliveryFailure] = []
     pending: set[staff.StaffId] = set()
-    outbound = ImageAnswerDelivery(attempt["message"])
+    outbound = ImageAnswerDelivery(attempt["message"], routes=routes, redirected=attempt.get("redirected", {}),
+                                   prior_waits=attempt.get("waits", {}))
     if remaining:
         settings = conf.read("review_links")
         failures = change_page.send_with_retries(
-            SENDER, remaining, lambda: outbound, settings.whole("delivery_tries"),
+            SENDER, remaining, lambda: outbound, 1 if recovering else settings.whole("delivery_tries"),
             settings.number("delivery_pause_seconds"), key=delivery_key, pending_recipients=pending)
     failed = {failure.recipient for failure in failures}
     with file_lock.exclusive(lock):
         current = image_store.read_answers(directory, identity)
         delivery = current["attempts"][key]
         previously_confirmed = set(delivery["confirmed"])
-        attempted = set(remaining) - previously_confirmed
+        attempted = {recipient for recipient in remaining if recipient in delivery["recipients"]
+                     and _image_delivery_key(delivery_key, recipient, attempt)
+                     == _image_delivery_key(delivery_key, recipient, delivery)}
         confirmed = sorted(previously_confirmed | (attempted - failed - pending))
         missing = set(delivery["recipients"]) - set(confirmed)
         waiting = bool(missing) and missing <= pending
         saved_waits = delivery.get("waits", {})
         waits: dict[str, send_result.HandoffWait] = {
             recipient: wait for recipient, wait in saved_waits.items()
-            if recipient not in attempted or recipient in pending}
+            if recipient not in attempted or recipient in pending or recipient in failed}
         waits.update((recipient, wait) for recipient, wait in outbound.waits.items() if recipient in attempted)
         if delivery["confirmed"] != confirmed or delivery.get("pending", False) != waiting or waits != saved_waits:
             delivery["confirmed"] = confirmed
@@ -1379,21 +1450,42 @@ def send_answer(root: Path, identity: str, answer: str, feedback: str, *, round_
     members = staff.snapshot()
     reasons = [f"{_recipient_name(members, failure.recipient)} did not get the message ({failure.error})."
                for failure in failures if isinstance(failure.recipient, str) and failure.recipient in missing]
-    raise AnswerNotSent(" ".join((*reasons, "The server will send the saved feedback again.")))
+    raise SavedAnswerAwaitingDelivery(" ".join((*reasons, "The server will send the saved feedback again.")))
 
 
-def recover_answers(root: Path) -> None:
+@dataclass(frozen=True)
+class FeedbackRetry:
+    due: float
+    delay: float
+
+
+def recover_answers(root: Path, retries: dict[tuple[str, str], FeedbackRetry], settings: conf.ConfigRead) -> None:
     """Send saved feedback through the same delivery path as a form."""
     directory = images_root(root)
     if not directory.is_dir():
         return
-    pending, _ = page_feedback(directory, console_token(root))
-    for identity, saved in pending.pending.items():
-        for key in saved["attempts"]:
-            try:
-                _ = send_answer(root, identity, "", "", retry_key=key)
-            except (AnswerNotSent, OSError, ValueError, question_record.AnswerRefused) as error:
-                print(f"review-links image {identity}: {error}", file=sys.stderr)
+    index, _ = page_feedback(directory, console_token(root))
+    attempts = {(identity, key) for identity, keys in index.waiting.items() for key in keys}
+    for address in retries.keys() - attempts:
+        del retries[address]
+    if not attempts:
+        return
+    initial = settings.value("mockups_recovery_initial_seconds", conf.positive_whole_seconds, default=5.0)
+    limit = settings.value("mockups_recovery_max_seconds", conf.positive_whole_seconds, default=300.0)
+    for identity, key in sorted(attempts):
+        address = (identity, key)
+        previous = retries.get(address)
+        if previous is not None and monotonic() < previous.due:
+            continue
+        try:
+            result = send_answer(root, identity, "", "", retry_key=key, recovering=True)
+            if not result.pending and not result.waits:
+                _ = retries.pop(address, None)
+                continue
+        except Exception as error:
+            print(f"review-links image {identity}: {error}", file=sys.stderr)
+        delay = min(limit, initial if previous is None else previous.delay * 2)
+        retries[address] = FeedbackRetry(monotonic() + delay, delay)
 
 
 # The group index is as wide as its cells need above 900px, so no name or time wraps.
@@ -1549,9 +1641,14 @@ function showSavedWaits(root) {
   showImageResult([saved, sendNotice].filter(Boolean).join('\n'));
 }
 function feedbackReceipt(result) {
+  const waits = feedbackWaits(result);
+  if (waits) return waits;
   if (result.state === 'pending') return result.reason || answerPending;
   if (result.state === 'done' && result.accepted?.length)
     return 'Sent to ' + result.accepted.join(' and ') + '.';
+}
+function feedbackWaits(result) {
+  return (result?.waits || []).map(({recipient, wait}) => recipient + ' · ' + waitWords[wait]).join('\n');
 }
 const unconfirmedSend = """ + json.dumps(send_hold.MAY_HAVE_LEFT) + r""";
 const pictureStates = new Map();
@@ -1822,14 +1919,22 @@ async function submit(event) {
     checkingSend = false;
     if (!response.ok) {
       retryable = response.status >= 500;
-      const reason = await response.json().then(body => body.reason, () => '');
+      const result = await response.json().catch(() => null);
+      if (!question && result?.saved === true) {
+        if (state.revision === revision) clearDraft(state, form);
+        sendNotice = answerPending;
+        showSavedWaits(list);
+        hold.restore();
+        return;
+      }
+      const reason = result?.reason;
       checkingSend = reason === unconfirmedSend || response.headers.get('X-Send-Hold-Outcome') === 'missing';
       throw new Error(reason || 'HTTP ' + response.status);
     }
     const result = question ? {} : await response.json().catch(() => null);
     const completed = question || (response.status === 200 && result?.state === 'done');
     if (!question && image === lastAnswerImage && (completed || result?.state === 'pending')) {
-      sendWaits = completed ? '' : (result.waits || []).map(({recipient, wait}) => recipient + ' · ' + waitWords[wait]).join('\n');
+      sendWaits = feedbackWaits(result) || null;
     }
     sendNotice = completed ? '' : result?.reason || answerPending;
     showSavedWaits(list);
@@ -1872,7 +1977,7 @@ async function submit(event) {
       state.answerGeneration = serverGeneration;
       hold.hide();
     } else hold.restore();
-    const message = undone ? error.message : saveTimeoutWords(error) || 'Not sent: ' + error.message;
+    const message = undone ? error.message : saveTimeoutWords(error) || error.message;
     state.draftError = message;
     if (!checkingSend && (!retryable || undone) && !question && state.revision === revision) {
       state.draft.retryAction = undone ? retryAction : undefined;
