@@ -18732,6 +18732,45 @@ class MemoryTraceCaptureTests(unittest.TestCase):
                     self.assertEqual(files, [])
 
 
+class WatchdogBurstTest(unittest.TestCase):
+    """A burst of slow requests after a start keeps the systemd watchdog fed (builds 20:11 outage)."""
+
+    def test_a_burst_of_ten_slow_requests_gets_no_watchdog_kill(self) -> None:
+        fixture = self.enterContext(AdmissionFixture())
+        handle = fixture.server.handle_request
+
+        def slow(request: wire.Request, connection: service.Connection | service.NoConnection = service.NO_CONNECTION
+                 ) -> list[wire.Reply]:
+            fixture.clock.advance(3.5)
+            return handle(request, connection)
+
+        pings: list[float] = []
+
+        def notify(message: str) -> None:
+            if message == "WATCHDOG=1":
+                pings.append(fixture.clock.monotonic())
+
+        peers = [self.enterContext(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)) for _ in range(10)]
+        for peer in peers:
+            peer.connect(str(fixture.socket_path))
+            peer.sendall(wire.encode_request(wire.ViewRequest()).encode())
+        started = fixture.clock.monotonic()
+        turns: list[int] = []
+        with (mock.patch.dict(os.environ, {"WATCHDOG_USEC": "30000000"}),
+              mock.patch.object(fixture.server, "handle_request", side_effect=slow),
+              mock.patch.object(service, "_notify", side_effect=notify)):
+            while len(answered := select.select(peers, [], [], 0)[0]) < len(peers) and len(turns) < len(peers):
+                with fixture.loop_turn():
+                    fixture.server.run_once(0)
+                turns.append(len(answered))
+        self.assertEqual(len(select.select(peers, [], [], 0)[0]), len(peers))
+        # One turn stops after half the watchdog interval, so the burst takes more than one turn.
+        self.assertGreater(len(turns), 1)
+        times = [started, *pings]
+        gaps = [later - earlier for earlier, later in zip(times, times[1:])]
+        self.assertLessEqual(max(gaps), 15)
+
+
 class ServiceReloadTest(unittest.TestCase):
     """A producer or a showrunner reloads the service in place through the socket (List 1066)."""
 
