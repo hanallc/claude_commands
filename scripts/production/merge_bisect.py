@@ -103,9 +103,12 @@ class GateResult:
 
 @dataclass(frozen=True)
 class MergeConflict:
+    """A row that does not merge. A row with alone set does not merge on the run base by itself."""
+
     base_commit: str
     row_commits: tuple[str, ...]
     row: str
+    alone: bool = False
 
 
 @dataclass(frozen=True)
@@ -198,6 +201,7 @@ SUBSET_CANDIDATE_LIMIT = 64
 
 
 class _Stage(StrEnum):
+    WHOLE = "whole"
     MAIN = "main"
     BISECT = "bisect"
     CONFIRM_TIP = "confirm-tip"
@@ -285,6 +289,11 @@ def _ordered_rows(rows: tuple[str, ...], contains: Mapping[str, frozenset[str]])
     return tuple(ordered), MappingProxyType(ancestors)
 
 
+def merge_order(rows: tuple[str, ...], contains: Mapping[str, frozenset[str]]) -> tuple[str, ...]:
+    """The order in which the group gate merges its rows: each row after the rows it contains, else in the given order."""
+    return _ordered_rows(rows, contains)[0]
+
+
 def _split(rows: tuple[str, ...]) -> tuple[tuple[str, ...], ...]:
     middle = (len(rows) + 1) // 2
     return rows[:middle], rows[middle:]
@@ -356,7 +365,13 @@ def _record(plan: Plan, run: Run, result: GateResult | MergeConflict, *, reused:
     if isinstance(result, MergeConflict):
         if _key(plan, run) != (result.base_commit, result.row_commits) or result.row not in run.rows:
             raise ValueError("The conflict does not match the run.")
-        return replace(plan, conflicts=(*plan.conflicts, result))
+        plan = replace(plan, conflicts=(*plan.conflicts, result))
+        if not result.alone:
+            return plan
+        # The row goes back to its owner at once. The other pending rows run again as one whole run.
+        plan = _record_decision(plan, RowResult(result.row, Outcome.NEEDS_REBASE, conflict=result))
+        return replace(plan, stage=_Stage.WHOLE, parts=(), candidates=(), remaining=(),
+                       search=Search(runs_used=plan.search.runs_used))
     recorded = _record_gate(plan, run, result, reused=reused)
     if not result.complete and run.purpose is not Purpose.RECHECK:
         return replace(recorded, hold=Hold.HELD)
@@ -420,7 +435,7 @@ def published(plan: Plan, publish: Publish, tip: str) -> Plan:
     updated = replace(plan, base_commit=tip, action=None,
                       decided=(*plan.decided, *(RowResult(row, Outcome.MERGED) for row in publish.rows)))
     if plan.stage is not _Stage.BISECT:
-        if plan.stage is _Stage.MAIN:
+        if plan.stage in (_Stage.MAIN, _Stage.WHOLE):
             return _advance(replace(updated, stage=_Stage.RECHECK))
         updated = _restart_round(updated)
     return _advance(updated)
@@ -627,7 +642,8 @@ def _decision(plan: Plan, history: _History, row: str, main_run: Run, isolated: 
 def _record_decision(plan: Plan, decision: RowResult) -> Plan:
     descendants = tuple(RowResult(row, Outcome.HELD_WITH_ANCESTOR, with_rows=(decision.row,))
                         for row in plan.rows if row in _pending(plan) and decision.row in plan.contains[row]
-                        and decision.outcome is Outcome.SENT_BACK)
+                        and (decision.outcome is Outcome.SENT_BACK
+                             or decision.conflict is not None and decision.conflict.alone))
     return replace(plan, decided=(*plan.decided, decision, *descendants))
 
 
@@ -665,6 +681,18 @@ def _advance(plan: Plan) -> Plan:
     while True:
         pending = _pending(plan)
         match plan.stage:
+            case _Stage.WHOLE:
+                rows = tuple(row for row in plan.rows if row in pending)
+                if not rows:
+                    return plan
+                run = _run(plan, Purpose.BISECT, rows)
+                gate = _gate(plan, history, run)
+                if isinstance(gate, Run):
+                    return replace(plan, action=gate)
+                if isinstance(gate, _Observation) and gate.gate.green and history.executed(gate):
+                    return _offer(plan, run, gate)
+                plan = replace(plan, stage=_Stage.MAIN, parts=_split(rows) if len(rows) > 1 else (),
+                               candidates=rows if len(rows) == 1 else ())
             case _Stage.MAIN:
                 run = Run(Purpose.MAIN, plan.main_commit, ())
                 gate = _gate(plan, history, run, confirm=True)
@@ -856,6 +884,7 @@ class _ConflictJSON(TypedDict):
     base_commit: str
     row_commits: list[str]
     row: str
+    alone: NotRequired[bool]
 
 
 class _LedgerJSON(TypedDict):
@@ -965,11 +994,15 @@ def _read_run(data: _RunJSON) -> Run:
 
 
 def _conflict_json(conflict: MergeConflict) -> _ConflictJSON:
-    return {"base_commit": conflict.base_commit, "row_commits": list(conflict.row_commits), "row": conflict.row}
+    data: _ConflictJSON = {"base_commit": conflict.base_commit, "row_commits": list(conflict.row_commits),
+                           "row": conflict.row}
+    if conflict.alone:
+        data["alone"] = True
+    return data
 
 
 def _conflict(data: _ConflictJSON) -> MergeConflict:
-    return MergeConflict(data["base_commit"], tuple(data["row_commits"]), data["row"])
+    return MergeConflict(data["base_commit"], tuple(data["row_commits"]), data["row"], data.get("alone", False))
 
 
 def _ledger_json(entry: LedgerEntry) -> _LedgerJSON:
