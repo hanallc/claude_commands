@@ -3927,8 +3927,8 @@ class LedgerTests(CostFixture):
         partial = ledger.ChargeReadError(str(refusal), Decimal('0.01'))
         partial.__cause__ = refusal
         expected = key_refusal.KeyRefused('InvalidClientTokenId', at + 20, False)
-        self.replace('refresh_timeout_s', '45')
-        tick_timeout = conf.read(self.settings).whole('refresh_timeout_s')
+        self.replace('account_refresh_timeout_seconds', '45')
+        tick_timeout = conf.read(self.settings).whole('account_refresh_timeout_seconds')
         api = aws_target.AwsCli('fixture', 'us-east-2', 30,
                                 mock.Mock(return_value=subprocess.CompletedProcess([], 0, '{}', '')))
         cases = ((0, 0, 25, 1, None), (0, 25, 19, 0, None), (2, 25, 17, 0, None), (44, 0, None, 0, None),
@@ -4166,7 +4166,7 @@ class LedgerTests(CostFixture):
     def test_overdue_read_notice_uses_the_latest_attempt_and_keeps_the_last_good_time(self) -> None:
         self.replace('cost_explorer_interval_seconds', '60')
         self.replace('price_refresh_seconds', '60')
-        self.replace('refresh_interval_s', '45')
+        self.replace('account_refresh_interval_seconds', '45')
         good = instant('2026-01-15T18:00:00+00:00')
         failed = instant('2026-01-15T18:01:22+00:00')
         with self.book.transaction() as state:
@@ -4206,7 +4206,7 @@ class LedgerTests(CostFixture):
         self.assertEqual(self.book.path.read_bytes(), saved)
 
     def test_overdue_read_notice_respects_the_aws_switch_daily_limit_and_key_hold(self) -> None:
-        self.replace('refresh_interval_s', '5')
+        self.replace('account_refresh_interval_seconds', '5')
         self.costs({'cost_explorer_interval_seconds': '60', 'paid_calls.cost_explorer.daily_limit': '2'})
         now = self.start + 600
         _ = self.record_cost_read(self.start - 1)
@@ -4242,7 +4242,7 @@ class LedgerTests(CostFixture):
 
     def test_overdue_read_notice_sends_after_day_and_month_boundaries(self) -> None:
         self.replace('cost_explorer_interval_seconds', '60')
-        self.replace('refresh_interval_s', '5')
+        self.replace('account_refresh_interval_seconds', '5')
         sent = subprocess.CompletedProcess[str]([], 0, 'SENT: fixture', '')
         for boundary in ('2026-01-31T00:00:00+00:00', '2026-02-01T00:00:00+00:00'):
             midnight = instant(boundary)
@@ -4259,7 +4259,7 @@ class LedgerTests(CostFixture):
 
     def test_interrupted_overdue_read_notice_retries_after_day_and_month_boundaries(self) -> None:
         self.replace('cost_explorer_interval_seconds', '60')
-        self.replace('refresh_interval_s', '5')
+        self.replace('account_refresh_interval_seconds', '5')
         sent = subprocess.CompletedProcess[str]([], 0, 'SENT: fixture', '')
         for boundary in ('2026-01-31T00:00:00+00:00', '2026-02-01T00:00:00+00:00'):
             midnight = instant(boundary)
@@ -4277,7 +4277,7 @@ class LedgerTests(CostFixture):
 
     def test_overdue_watch_observes_grace_during_an_interrupted_refresh(self) -> None:
         self.replace('cost_explorer_interval_seconds', '60')
-        self.replace('refresh_interval_s', '5')
+        self.replace('account_refresh_interval_seconds', '5')
         now = self.start + 60
         good = self.start - 1
         _ = self.record_cost_read(good)
@@ -4467,7 +4467,7 @@ class LedgerTests(CostFixture):
 
     def test_overdue_watch_cancels_an_interrupted_notice_after_a_read_succeeds(self) -> None:
         self.replace('cost_explorer_interval_seconds', '60')
-        self.replace('refresh_interval_s', '5')
+        self.replace('account_refresh_interval_seconds', '5')
         midnight = instant('2026-02-01T00:00:00+00:00')
         at = midnight - 120
         _ = self.record_cost_read(at)

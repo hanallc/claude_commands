@@ -1277,6 +1277,8 @@ Each group record saves a claim sequence number. Recovery takes active groups in
 `recover-group` also finds groups held by a merge record refusal that identifies one checkpoint.
 The runner returns that checkpoint with the refusal and plans the remaining rows again.
 If published main contains a checkpoint, the group records it as merged and continues with the remaining checkpoints.
+A saved refusal does not return a row whose batch line changed; the group gates the new line.
+A List that reads as empty is a read fault: the group stays held and returns no row.
 Recovery restores each claim by request ID.
 `recover-group` and `run-group` rebuild a missing batch from the saved members, including for Phase 5 groups.
 `run-group` uses the saved batch and releases the rows when the group ends.
@@ -1349,7 +1351,10 @@ A red initial run starts the bisect planner.
 The planner checks pinned main with the same scope before it selects a part.
 It tests each part on the latest published tip.
 A test that needs confirmation uses the same tree.
-When main moves, the planner checks the new main first.
+When main moves, the group first runs `git merge-tree` for each pending row on the new base.
+A row that does not merge by itself goes back at once, before any gate.
+A main check has no rows, so it cannot find such a conflict.
+Then the planner checks the new main.
 A row that failed alone on any tree in the group is a candidate after the move.
 The planner confirms each such candidate on the new main before it tests the other rows.
 The split parts of the other pending rows stay, so the bisect does not start again.

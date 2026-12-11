@@ -1060,9 +1060,14 @@ Each role has a color swatch and a line of its busy sessions over the last 24 ho
 `scripts/accounts/role_activity.py` keeps those samples: the time and the busy count of each role.
 `role_activity.sample()` records one sample from the notes job's stored-usage status read, and the file keeps 24 hours.
 A gap longer than `role_activity.SAMPLE_GAP` (10 minutes) breaks the line. The notes job samples about every 2 minutes.
-The count columns are busy, idle and total. Each shows the total for the role across all accounts.
+The busy, idle, and total columns show counts for each role.
 A warning icon after the total names the paused and exited sessions of the role.
-`StatusRow.named_sessions_by_role` gives the staff name and state of each local session of a role.
+The code mode column follows total.
+It counts live local sessions in Code Mode for each role and for all roles in the total row.
+`scripts/agents/code_mode.py` uses `resume_mode()` to read the staff setting, launch environment, or transcript.
+The page gives the reader the live process environment when available.
+Focus or hover on a nonzero count to see the names in the same tooltip style as the warning icon.
+`StatusRow.named_sessions_by_role` gives the name, activity, and code mode status of each local session of a role.
 It is filled only for local sessions, and only when the read uses `include_models=True`.
 The count tooltip lists counts by account when any observed sessions run outside the selected account.
 The tooltip also lists accounts outside the selected account when their counts are unknown.

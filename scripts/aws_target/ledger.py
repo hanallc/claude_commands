@@ -4852,7 +4852,7 @@ class CostLedger:
         if isinstance(status, _CostReadStatus):
             if not status.last_attempt_at or status.reads_today(now) >= settings.cost_explorer_daily_limit:
                 return False
-            grace = COST_READ_OVERDUE_GRACE_INTERVALS * configuration.whole('refresh_interval_s')
+            grace = COST_READ_OVERDUE_GRACE_INTERVALS * configuration.whole('account_refresh_interval_seconds')
             due = status.last_attempt_at + settings.cost_explorer_interval_seconds + grace
             if now < due:
                 return False

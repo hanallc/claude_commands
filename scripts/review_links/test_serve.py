@@ -59,7 +59,8 @@ from scripts.accounts import login_sittings, moves
 from scripts.alerts import switch
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
-from scripts.build_queue import admission_wire, kill_action, memory_feed, memory_files
+from scripts.build_queue import admission_wire, kill_action, memory_feed, memory_files, scheduled_runs
+from scripts.build_queue.test_scheduled_runs import SYNC, TimerFixture, journal_run
 from scripts.disks import disks_page
 from scripts.for_you.action import ActionListItem, ActionStore, NoActionListItem, review_place
 from scripts.message import send_result, session_send
@@ -11968,8 +11969,9 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertTrue(response.body.endswith(list_page.STUDIO_DETAIL_END.encode()), response.body[-100:])
         for part in (b'Both layouts fit the list.', b'Use the compact layout.', b'Use the wide layout.',
                      b'so readers can see the controls.', b'Your words', b'>Answer</button>',
-                     b'>Ask question</button>', b'data-later-toggle>Later'):
+                     b'>Ask question</button>'):
             self.assertIn(part, response.body)
+        self.assertNotIn(b'data-later-toggle', response.body)
         self.assertNotIn(b'<dialog', response.body)
         self.assertEqual(self.request(fragment.replace(row.item.id, "L999")).status, 404)
         revision = re.search(rb'name="revision" value="([^"]+)"', response.body)
@@ -21337,6 +21339,69 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             self.assertEqual((status, json.loads(content)), (200, {"state": "saved"}))
             tune.assert_called_once()
 
+    def test_scheduled_run_logs_return_service_output_for_a_known_timer(self) -> None:
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        at = int(now.timestamp()) * 1_000_000
+        timer = TimerFixture((SYNC,))
+        timer.journal.extend(journal_run(SYNC, 1, now - timedelta(minutes=10)))
+        path = f"{scheduled_runs.LOG_PATH}?timer={SYNC}.timer&at={at}&before={at}&limit=2"
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(scheduled_runs, "subprocess", Mock(wraps=subprocess, run=timer.run))):
+            self.assertEqual(self.request(path, method="POST").status, 405)
+            self.assertEqual(self.request(path, method="HEAD").status, 405)
+            self.assertEqual(self.request(path, headers={"Origin": "http://other.invalid"}).status, 403)
+            self.assertEqual(timer.commands, [])
+            reply = self.request(path)
+        self.assertEqual(reply.status, 200, reply.body)
+        self.assertEqual(reply.headers.get("cache-control"), "no-store")
+        page = cast(scheduled_runs.LogPage, json.loads(reply.body))
+        self.assertEqual([run["id"] for run in page["runs"]], [f"{1:032x}"])
+        self.assertIn("--- production/test_fixture_1.py exit=0 ---", "\n".join(page["runs"][0]["lines"]))
+        self.assertIsNone(page["before"])
+
+    def test_scheduled_run_logs_refuse_unknown_timers_and_invalid_bounds(self) -> None:
+        at = int(time.time()) * 1_000_000
+        timer = TimerFixture(())
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(scheduled_runs, "subprocess", Mock(wraps=subprocess, run=timer.run))):
+            for name, before, limit in (
+                ("unknown.timer", at, 2),
+                (f"{SYNC}.timer", at + 1, 2),
+                (f"{SYNC}.timer", "../journal", 2),
+                (f"{SYNC}.timer", at, 11),
+            ):
+                with self.subTest(timer=name, before=before, limit=limit):
+                    query = urlencode({"timer": name, "at": at, "before": before, "limit": limit})
+                    reply = self.request(f"{scheduled_runs.LOG_PATH}?{query}")
+                    self.assertEqual(reply.status, 400, reply.body)
+            self.assertEqual(timer.commands, [])
+            reply = self.request(f"{scheduled_runs.LOG_PATH}?timer={SYNC}.timer&at={at}&before={at}&limit=2")
+        self.assertEqual(reply.status, 400, reply.body)
+        self.assertEqual(json.loads(reply.body), {"error": "Unknown scheduled timer."})
+        self.assertEqual(len(timer.commands), 1)
+        self.assertEqual(timer.commands[0][0], "systemctl")
+
+    def test_scheduled_run_logs_return_the_next_ten_older_invocations(self) -> None:
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        at = int(now.timestamp()) * 1_000_000
+        timer = TimerFixture((SYNC,))
+        for invocation in range(1, 14):
+            timer.journal.extend(journal_run(SYNC, invocation, now - timedelta(hours=14 - invocation)))
+        path = f"{scheduled_runs.LOG_PATH}?timer={SYNC}.timer&at={at}"
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(scheduled_runs, "subprocess", Mock(wraps=subprocess, run=timer.run))):
+            newest = self.request(f"{path}&before={at}&limit=2")
+            self.assertEqual(newest.status, 200, newest.body)
+            first = cast(scheduled_runs.LogPage, json.loads(newest.body))
+            self.assertEqual([run["id"] for run in first["runs"]], [f"{n:032x}" for n in (13, 12)])
+            older = self.request(f"{path}&before={first['before']}&limit=10")
+        self.assertEqual(older.status, 200, older.body)
+        second = cast(scheduled_runs.LogPage, json.loads(older.body))
+        self.assertEqual([run["id"] for run in second["runs"]], [f"{n:032x}" for n in range(11, 1, -1)])
+        self.assertLess(second["runs"][0]["end"], first["runs"][-1]["end"])
+        limits = [arg for cmd in timer.commands if "--reverse" in cmd for arg in cmd if arg.startswith("--lines=")]
+        self.assertEqual(limits, ["--lines=2", "--lines=10"])
+
     def test_builds_move_requires_the_owner_origin_token_and_bounded_body(self) -> None:
         from scripts.build_queue import admission_client, admission_protocol as admission, admission_records as records
 
@@ -21789,6 +21854,10 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             status, _ = self.post(path, urlencode(form), origin=origin,
                                   headers={send_hold.REPLAY_HEADER: "1", send_hold.REPLAY_PROOF_HEADER: "wrong"})
             self.assertEqual(status, 409)
+            other_page = {"page": "settings", "key": "github_unlock_days", "value": "7", "token": self.server.new_item_token}
+            status, body = self.post(path, urlencode(other_page), origin=origin, headers=headers)
+            self.assertEqual(status, 400, body)
+            self.assertIn(b"Use Undo on the Builds page.", body)
             for undo in (True, False):
                 hold = send_hold.new_hold_id()
                 status, body = self.post(path, urlencode(form), origin=origin,

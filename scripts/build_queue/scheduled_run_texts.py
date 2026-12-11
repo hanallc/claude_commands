@@ -1,0 +1,26 @@
+"""Display names and descriptions for user timers on natedev."""
+
+TIMER_TEXT = {
+    "claude-nightly.timer": ("Nightly check", "Checks Python types and runs the full test suite on origin/main."),
+    "claude-sync.timer": ("Claude sync", "Fast-forwards ~/.claude to origin/main when it can keep all local work."),
+    "usage-collect.timer": ("Usage collect", "Records model usage from the {mac_host} and {linux_host}."),
+    "codex-update.timer": ("Codex update", "Updates Codex when a newer release is available."),
+    "hanadocs-prioritize.timer": ("Hanadocs prioritize", "Updates the Hanadocs backlog ranking."),
+    "mac-nixos.timer": ("Mac nixos", "Delivers origin/main to the Mac and clears completed rebuild requests."),
+    "git-cleanup.timer": ("Git cleanup", "Cleans the shared Git stores one at a time."),
+    "setup-check.timer": ("Setup check", "Checks setup steps that Nix cannot declare."),
+    "agent-notes.timer": ("Agent notes", "Refreshes account notes, quota routing, and crash recovery."),
+    "buildlog.timer": ("Build report", "Shares build records with the Mac, records CI runs, and checks for Rust updates."),
+    "buildlog-disk.timer": ("Build disk sample", "Records disk usage on {linux_host} for the build report."),
+    "buildlog-sample.timer": ("Build memory sample", "Records build memory usage and stalls."),
+    "codex-catalog-sync.timer": ("Codex catalog sync", "Copies the Codex model list into models.conf."),
+    "context-economy.timer": ("Context economy", "Saves context measurements for the last complete week."),
+    "drkonqi-coredump-cleanup.timer": ("Crash dump cleanup", "Removes old KDE crash dumps."),
+    "drkonqi-sentry-postman.timer": ("KDE crash reports", "Processes queued KDE crash reports."),
+    "github-relock.timer": ("GitHub relock", "Locks GitHub credentials when the console unlock period ends."),
+    "hanadocs-push.timer": ("Hanadocs push", "Pushes the Hanadocs vault commits to origin."),
+    "herdr-upkeep.timer": ("Herdr upkeep", "Saves the shared Herdr layout and refreshes detection rules."),
+    "session-notifier.timer": ("Session notifier", "Delivers scheduled messages to sessions when they are due."),
+    "systemd-tmpfiles-clean.timer": ("Temporary file cleanup", "Removes temporary files according to the systemd rules."),
+    "ups-followup.timer": ("UPS follow-up", "Reminds the user to check the UPS BIOS setting."),
+}

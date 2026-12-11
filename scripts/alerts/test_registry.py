@@ -63,7 +63,7 @@ class RegistryTests(unittest.TestCase):
         config = Path(os.environ["CONF_DIR"])
         _ = write_config_fixture(config / "aws_target.conf", "cost_explorer_interval_seconds=60\nrefresh_interval_s=45\n")
         configs = registry.Configs()
-        cases = ((74, "1 min + 90 s", "aws_target.conf cost_explorer_interval_seconds + 2 × aws_target.conf refresh_interval_s"),
+        cases = ((74, "1 min + 90 s", "aws_target.conf cost_explorer_interval_seconds + 2 × aws_target.conf account_refresh_interval_seconds"),
                  (73, "—", ""))
         for number, threshold, source in cases:
             with self.subTest(alert=number):
