@@ -153,11 +153,15 @@ def _perform(part: Part) -> int:
         if part is Part.NOTES:
             for line in agent_notes.update(include_warnings=False):
                 print(line)
-            from scripts.accounts import account_faults, accounts, role_activity
+            from scripts.accounts import account_faults, accounts, forecast_log, role_activity
             # The notes are written. Any other error fails this part with its traceback, so a defect shows.
             now = datetime.now(timezone.utc)
             try:
                 reading = accounts.read_status(source=accounts.StoredUsageOnly())
+                try:
+                    forecast_log.sample(reading)
+                except Exception as error:
+                    print(f"forecast log: {' '.join(str(error).split())}")
                 role_activity.sample(reading, now)
             except (OSError, ValueError) as error:
                 print(f"role activity: {' '.join(str(error).split())}")

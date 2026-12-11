@@ -83,12 +83,28 @@ __PAGE_FRAME_STYLE__
 #build-limits > summary .name { color: var(--ink); }
 .build-limits-scroll { overflow-x: auto; margin-top: 9px; }
 .build-limits-table { width: 100%; min-width: 720px; border-collapse: collapse; table-layout: fixed; font-size: .875rem; }
+.build-limits-table:has(.build-target-switch) { min-width: 970px; }
 .build-limits-table th, .build-limits-table td { padding: 11px 14px; border: 1px solid var(--line); text-align: left; vertical-align: top; }
 .build-limits-table thead th { background: color-mix(in srgb, var(--line) 25%, var(--card)); }
 .build-limits-table thead th:first-child { width: 17%; }
 .build-limits-table tbody :is(th, td) { padding-block: 5px; vertical-align: middle; line-height: 20px; white-space: nowrap; }
 .build-limits-table tbody th { font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
 .build-limits-table .quiet th { font-weight: 400; }
+.build-limit-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.build-limit-heading > .machine { white-space: nowrap; }
+#build-limits .build-target-switch { flex: none; background: var(--bg); }
+#build-limits .build-limit-heading .build-target-switch button {
+  min-width: 35px; height: 24px; padding: 0 6px; font-size: .75rem; font-weight: 600;
+}
+#build-limits .build-target-switch button[data-target-state="on"][aria-pressed="true"] {
+  background: var(--filter-selected-bg); color: var(--filter-selected-ink);
+}
+#build-limits .build-target-switch button[data-target-state="off"][aria-pressed="true"] {
+  background: var(--line); color: var(--ink);
+}
+#build-limits .build-target-switch button:is(:disabled, [aria-disabled="true"]) { opacity: .55; cursor: default; }
+.build-limit-target-off .build-limit-control { opacity: .55; }
+#build-limits [aria-busy="true"]:is(.build-target-switch, .build-limit-control) { border-color: var(--accent); }
 .build-limit-cell { display: flex; align-items: center; gap: 10px; }
 .build-limit-cell > .build-limit-marks { flex-wrap: nowrap; gap: 6px; }
 .build-limit-control {
@@ -264,7 +280,7 @@ __PAGE_FRAME_STYLE__
 /* nate, 12-06 (List 2472): the run tooltip is narrow and stays inside the window.
    A long value (Work, Bump, Folder, Testing, Machine 1) wraps onto more lines, and a word never breaks.
    This replaces List 875 (each machine run on one line) and, here only, the List 1086 width of the longest line. */
-#tip[data-running] > .tip:not(.call-tip, :has(.program-memory)) { max-width: min(24rem, var(--tip-width, 24rem)); }
+#tip[data-running] > .tip:not(.call-tip, :has(.program-memory)) { max-width: min(376px, var(--tip-width, 376px)); }
 #tip[data-running] > .tip:not(.call-tip, :has(.program-memory)) > dd:not(.title) { white-space: normal; overflow-wrap: break-word; }
 /* Targets show the Machine column icons, with a gap that leaves room for each badge. */
 .tip dt.target-icons { align-self: center; }
@@ -2371,10 +2387,25 @@ function progressRows(row, data) {
 function bisectingGroup(group) {
   return Boolean(group.subset && (group.round > 1 || group.active < group.changes));
 }
+// dwight for nate, Dec 11 10:18 (List 2696): the line says what the current run tests, with the real counts.
 function mergeGroupTip(group) {
-  return bisectingGroup(group)
-    ? `Bisecting ${group.active} of ${group.changes} changes: ${group.merged} merged, ${group.sent_back} sent back`
-    : `Merge group of ${group.changes} changes`;
+  if (group.waiting) return `${group.changes} changes wait to merge as one group`;
+  const head = `Merge group of ${group.changes} changes`;
+  if (group.part === "all") return `${head}. This run tests all ${group.changes} together.`;
+  const counted = `${head}: ${group.merged} merged, ${group.sent_back} sent back.`;
+  const others = group.changes - group.merged - group.sent_back;
+  if (group.part === "main") return `${counted} This run tests main without them.`;
+  if (group.part === "search") return group.active === others
+    ? `${counted} This run tests the other ${others} together.`
+    : `${counted} This run tests ${group.active} of the other ${others} to find the change that fails.`;
+  return `${counted} The next part is in preparation.`;
+}
+// A merge group row names what it waits for: a release of a held group, its own next step, or the merge run that runs now.
+function mergeGroupWait(group, data) {
+  if (group.hold) return `a release by the merge unit: ${group.hold}`;
+  if (!group.waiting) return "the next step of its merge test run";
+  const running = data.walk?.find(row => row.merge_group && row.merge_group.id !== group.id && ownerText(row.unit));
+  return running ? `the merge test run of ${ownerText(running.unit)} that runs now` : "the merge unit to start its run";
 }
 function stepTooltip(key, data, {machineWaits = [], displayedAws} = {}) {
   const row = stepRow(key, data);
@@ -2416,7 +2447,16 @@ function stepTooltip(key, data, {machineWaits = [], displayedAws} = {}) {
   const title = group ? field(row.name, group.text, 'title')
     : stepTitle(row, row.kind === 'mac-unavailable' ? row.status : [state, duration].filter(Boolean).join(' '));
   const rows = [title];
+  if (row.merge_group && row.key?.startsWith('land-group:')) {
+    return [title, field('', mergeGroupTip(row.merge_group), 'caption'), field('Waits for', mergeGroupWait(row.merge_group, data))];
+  }
   if (row.merge_group) rows.push(field('', mergeGroupTip(row.merge_group), 'caption'));
+  if (waiting && recorded(row.failed_run_since)) {
+    rows.push(...groupRows([
+      field('Failed run wait', ago(row.failed_run_since, row.since)),
+      field('New run wait', ago(row.since, data.read_at)),
+    ]));
+  }
   // Each gate job carries a changes value. It is empty when the job only tests, and then the Changes line stays hidden.
   const gateJob = typeof row.changes === 'string';
   if (gateJob && !unavailable) rows.push(...detailRows('Work', row.about));
@@ -2508,7 +2548,7 @@ function machineRunRows(row, data) {
     field('', 'The run continued with the tests that had not passed', 'long')];
 }
 function tipDuration(key, row, data) {
-  const since = key.startsWith('wait:') ? row.since : row.started_at;
+  const since = key.startsWith('wait:') ? row.failed_run_since ?? row.since : row.started_at;
   return recorded(since) ? ago(since, data.read_at) : '';
 }
 function tooltipRows(key, rawData) {
@@ -2955,6 +2995,11 @@ function pageTooltipHtml(key, data) {
       field("Age", outsideQueueAge(row)), field("Current CPU", outsideQueueCpu(row)),
       field("CPU total", outsideQueueTotal(row))]) : "";
   }
+  if (key.startsWith("merge:")) {
+    const rowKey = key.slice("merge:".length);
+    const group = stepRow(rowKey, rowKey.startsWith("wait:") && displayedQueue ? displayedQueue : data)?.merge_group;
+    return group ? tipRowsHtml([field(mergeGroupTip(group), "", "title")]) : "";
+  }
   if (key.startsWith("call:")) {
     const rowKey = key.slice("call:".length);
     return callTooltipHtml(rowKey, rowKey.startsWith("wait:") && displayedQueue ? displayedQueue : data);
@@ -3249,15 +3294,44 @@ function macHeadingCount(words, used, kept) {
     <span>${esc(macClaimText(words, used, kept))}</span></div>`;
 }
 const laneSaves = new Map();
-const pendingLaneSaves = new Set();
+const pendingLaneSaves = new Map();
+const targetSaves = new Map();
 const hiddenLimitMetrics = new Set(["memory", "cloud", "money"]);
+
+function laneTarget(machine) {
+  return {aws: "claude-aws", mac_linux: "mac-linux"}[machine] ?? machine;
+}
+function laneData(data, machine) {
+  return data?.[machine === "hana-gpu" ? "hana_gpu" : machine];
+}
+function targetState(limits, machine) {
+  const target = laneTarget(machine);
+  const setting = limits.target_switches?.[target];
+  return pendingLaneSaves.get(setting?.key) ?? targetSaves.get(target)?.value ?? setting?.value;
+}
+function targetSwitch(limits, machine) {
+  const target = laneTarget(machine);
+  const setting = limits.target_switches?.[target];
+  if (!setting) return "";
+  const current = targetState(limits, machine);
+  const disabled = !setting.editable ? ' disabled="disabled"' : "";
+  const pending = pendingLaneSaves.has(setting.key);
+  const buttons = [["on", "On"], ["off", "Off"]].map(([value, label]) =>
+    `<button type="button" data-target-state="${value}" aria-pressed="${value === current}"${disabled}
+      ${pending ? 'aria-disabled="true"' : ""}>${label}</button>`);
+  return `<div class="machine-filter build-target-switch" role="group" aria-label="${esc(target)} availability"
+    data-lane-target="${esc(target)}" data-switch-key="${esc(setting.key)}" data-value="${esc(current ?? "")}"
+    ${pending ? 'aria-busy="true"' : ""}>${buttons.join("")}</div>`;
+}
 
 function laneControl(value, setting, label) {
   const pending = pendingLaneSaves.has(setting?.key);
   const step = (delta, text, action, atBound) => `<button type="button" data-step="${delta}"
     aria-label="${esc(action + " " + label)}"${!setting || atBound ? ' disabled="disabled"' : ""}
     ${pending ? 'aria-disabled="true"' : ""}>${text}</button>`;
-  return `<span class="build-limit-control"${setting ? ` data-lane-key="${esc(setting.key)}" data-value="${value}"` : ""}>
+  return `<span class="build-limit-control"${setting ? ` data-lane-key="${esc(setting.key)}" data-value="${value}"
+    data-lane-label="${esc(label)}"` : ""}
+    ${pending ? 'aria-busy="true"' : ""}>
     ${step(-1, "−", "Decrease", setting?.minimum != null && BigInt(value) <= BigInt(setting.minimum))}
     <span class="build-limit-value" aria-label="${esc(label + " " + value)}">${value}</span>
     ${step(1, "+", "Increase", setting?.maximum != null && BigInt(value) >= BigInt(setting.maximum))}
@@ -3296,7 +3370,7 @@ function sharesAwsGate(limits, machine, identity) {
   return machine === "aws" && limits.shared_aws_gate_repositories?.includes(identity);
 }
 function laneCell(limits, identity, machine, cell) {
-  if (limits[machine].off_repositories?.includes(identity)) return {...cell, limit:0};
+  if (limits[machine]?.off_repositories?.includes(identity)) return {...cell, limit:0};
   if (sharesAwsGate(limits, machine, identity)) {
     const cloud = limits.aws.shared.find(metric => metric.label === "cloud");
     return {...cell, limit:cloud?.limit, policy:"configured"};
@@ -3308,34 +3382,54 @@ function laneCell(limits, identity, machine, cell) {
 }
 function laneReading(limits, machine, identity) {
   const scope = sharesAwsGate(limits, machine, identity) ? "claude_commands" : identity;
-  const id = machine + ":" + scope;
-  const setting = limits.lane_settings?.[machine]?.[scope];
-  return {id, setting, saved:laneSaves.get(id)};
+  const editGroup = machine === "hana-gpu" && identity === "hana GPU tests" ? "aws" : machine;
+  const id = editGroup + ":" + scope;
+  const moved = machine === "aws" && identity === "hana GPU tests" && limits.target_switches?.["hana-gpu"];
+  const setting = moved ? null : limits.lane_settings?.[editGroup]?.[scope];
+  const pending = pendingLaneSaves.get(setting?.key);
+  const saved = moved ? null : pending == null ? laneSaves.get(id) : {value:pending};
+  const target = laneTarget(machine);
+  const off = targetState(limits, machine) === "off";
+  const stored = limits.stored_lane_quotas?.[target]?.[scope];
+  return {id, setting, saved, off, stored};
 }
 function gpuLimitCell(limits, machine) {
-  if (machine === "aws") return limits.aws_hana_gpu ?? {};
+  if (machine === "hana-gpu" || machine === "aws" && !limits.target_switches?.["hana-gpu"]) {
+    return limits.aws_hana_gpu ?? {};
+  }
   if (machine === "natedev") {
     return limits.natedev_hana_gpu ?? limits.repositories.find(row => row.name === "hana")?.natedev.gpu ?? {};
   }
-  return {limit:0};
+  return limits.target_switches?.[laneTarget(machine)] ? {} : {limit:0};
+}
+function tableLane(limits, machine, identity, source) {
+  const reading = laneReading(limits, machine, identity);
+  const {stored, off, saved} = reading;
+  const configured = limits.target_switches?.[laneTarget(machine)] && stored != null && !source.parent_lane_closed;
+  if (off || configured || machine === "hana-gpu" && identity !== "hana GPU tests") {
+    const quota = saved?.value ?? stored ?? null;
+    return {...reading, setting: off ? null : reading.setting,
+      cell: {...source, parent_lane_closed:false, limit:quota === "unlimited" ? null : quota,
+        policy:quota === "unlimited" ? "no_limit" : "configured"}};
+  }
+  return {...reading, cell:source};
 }
 function limitTooltipRows(key, limits) {
   if (!limits) return [];
   const [, kind, machine, ...parts] = key.split(":");
   const words = limits.words;
   if (kind === "unplaced") return limitWaitFields(limits.unplaced);
-  const data = limits[machine];
+  const data = laneData(limits, machine);
   if (!data) return [];
-  const name = {natedev: words.local, mac: words.mac, mac_linux: "mac-linux", aws: words.aws}[machine];
+  const name = machine === "aws" && !limits.target_switches?.["claude-aws"] ? words.aws : laneTarget(machine);
   const identity = parts.join(":");
   if (kind === "battery") {
     return data.battery ? [field("Battery", "", "title"), field("Status", batteryText(data.battery, words))] : [];
   }
   if (kind === "gpu") {
-    const gpu = gpuLimitCell(limits, machine);
-    const {setting, saved} = laneReading(limits, machine, identity);
-    if (machine !== "natedev" && machine !== "aws") return [];
-    const route = machine === "aws" ? [field("GPU runs", gpu.used ?? "—")] : [
+    if (!["natedev", "aws", "hana-gpu"].includes(machine)) return [];
+    const {cell:gpu, setting, saved} = tableLane(limits, machine, identity, gpuLimitCell(limits, machine));
+    const route = machine !== "natedev" ? [field("GPU runs", gpu.used ?? "—")] : [
       field("In use", gpu.used ?? words.not_available), field("GPU limit", words.gpu_limit)];
     return [field(identity, name, "title"), field("Limit", laneValue(gpu, setting, saved)),
       ...route, ...limitWaitFields(gpu.waits ?? {})];
@@ -3348,10 +3442,10 @@ function limitTooltipRows(key, limits) {
     const metric = data.shared.find(metric => metric.label === identity);
     return metric ? limitWaitFields(metric.waits) : [];
   }
-  const rowCell = limits.repositories.find(row => row.name === identity)?.[machine];
+  const row = limits.repositories.find(row => row.name === identity);
+  const rowCell = laneData(row, machine);
   if (!rowCell) return [];
-  const cell = laneCell(limits, identity, machine, rowCell);
-  const {setting, saved} = laneReading(limits, machine, identity);
+  const {cell, setting, saved} = tableLane(limits, machine, identity, laneCell(limits, identity, machine, rowCell));
   const {used, runs, merge_above, other, other_used, waits, note, verify_used, kept = 0} = cell;
   const limit = configuredLaneValue(cell, setting, saved);
   const shared = sharesAwsGate(limits, machine, identity);
@@ -3362,10 +3456,10 @@ function limitTooltipRows(key, limits) {
   const limitLabel = shared ? "Shared AWS gate limit" : machine === "aws" && identity === "hana" ? "CPU limit" : "Limit";
   const rows = [field(limitLabel, policyText), count,
     field("Verify runs", verify_used || ""),
-    staffField("Running", runs.filter(Boolean)),
-    staffField("Merge above limit", merge_above.filter(Boolean)),
-    field("Other running", other_used || ""), staffField("Other names", other.filter(Boolean)), field("Status", note),
-    ...limitWaitFields(waits)].filter(row => row.value);
+    staffField("Running", (runs ?? []).filter(Boolean)),
+    staffField("Merge above limit", (merge_above ?? []).filter(Boolean)),
+    field("Other running", other_used || ""), staffField("Other names", (other ?? []).filter(Boolean)), field("Status", note),
+    ...limitWaitFields(waits ?? {})].filter(row => row.value);
   return rows.length ? [field(identity, name, "title"), ...rows] : [];
 }
 let lastBuildLimitsHtml = "";
@@ -3379,6 +3473,9 @@ function renderBuildLimits(limits) {
       if (saved && limits.lane_read_at > saved.at) laneSaves.delete(key);
     }
   }
+  for (const [target, saved] of targetSaves) {
+    if (limits?.lane_read_at > saved.at) targetSaves.delete(target);
+  }
   const section = $("build-limits");
   section.hidden = !limits;
   if (!limits) return;
@@ -3386,16 +3483,22 @@ function renderBuildLimits(limits) {
   section.querySelector("summary .name").textContent = words.title;
   if (!section.open) return;
   const container = $("build-limits-content");
-  const machines = [["natedev", words.local]];
+  const machines = [];
+  if (limits.target_switches?.["hana-gpu"]) machines.push(["hana-gpu", "hana-gpu"]);
+  machines.push(["natedev", words.local]);
   if (limits.mac) machines.push(["mac", words.mac]);
-  if (limits.mac_linux) machines.push(["mac_linux", "mac-linux"]);
-  machines.push(["aws", words.aws]);
+  if (limits.mac_linux || limits.target_switches?.["mac-linux"]) machines.push(["mac_linux", "mac-linux"]);
+  machines.push(["aws", limits.target_switches?.["claude-aws"] ? "claude-aws" : words.aws]);
   const headings = machines.map(([key, name]) => {
-    const data = limits[key];
+    const data = laneData(limits, key) ?? {shared:[], waits:{}};
     const {unattributed, unattributed_kept = 0} = data;
     const waiting = machineLimitWaits(data).reduce((total, waits) => total + limitWaitCount(waits), 0);
-    return `<th scope="col"${data.unattributed_note ? ` data-tip="limit:machine:${key}"` : ""}><span class="machine" data-machine="${key === "mac_linux" ? name : key}">${esc(name)}</span>
-    ${data.state ? `<span class="build-limit-state">${esc(data.state)}</span>` : ""}
+    const color = key === "mac_linux" ? "mac-linux" : key;
+    const label = `<span class="machine" data-machine="${color}">${esc(name)}</span>`;
+    const state = data.state ? `<span class="build-limit-state">${esc(data.state)}</span>` : "";
+    const control = targetSwitch(limits, key);
+    return `<th scope="col"${data.unattributed_note ? ` data-tip="limit:machine:${key}"` : ""}>
+    ${control ? `<div class="build-limit-heading">${label}${control}</div>${state}` : label + state}
     ${buildLimitFacts(data, key, words)}
     ${!unattributed ? "" : key === "mac"
       ? macHeadingCount(words, unattributed, unattributed_kept)
@@ -3407,12 +3510,12 @@ function renderBuildLimits(limits) {
   const limitRow = (row, kind = "cell") =>
     `<tr${row.quiet ? ' class="quiet"' : ""}><th scope="row">${esc(row.name)}</th>
       ${machines.map(([key, name]) => {
-        const cell = kind === "gpu" ? gpuLimitCell(limits, key) : laneCell(limits, row.name, key, row[key]);
-        const {id, setting, saved} = laneReading(limits, key, row.name);
+        const source = kind === "gpu" ? gpuLimitCell(limits, key) : laneCell(limits, row.name, key, laneData(row, key) ?? {});
+        const {cell, id, setting, saved, off} = tableLane(limits, key, row.name, source);
         const label = `${row.name} on ${name}`;
         const shared = sharesAwsGate(limits, key, row.name);
         const route = shared ? "Shared" : "";
-        return `<td data-tip="${esc(`limit:${kind}:${key}:${row.name}`)}" data-lane-id="${esc(id)}">
+        return `<td data-tip="${esc(`limit:${kind}:${key}:${row.name}`)}" data-lane-id="${esc(id)}"${off ? ' class="build-limit-target-off"' : ""}>
           ${limitCell(cell, words, key, label, setting, saved, route)}</td>`;
       }).join("")}</tr>`;
   const hanaGpu = {name:"hana GPU tests"};
@@ -3436,10 +3539,14 @@ function renderBuildLimits(limits) {
   if (lastBuildLimitsHtml === html) return;
   const focus = container.ownerDocument?.activeElement;
   const focusCell = focus?.closest("td")?.dataset.tip;
+  const focusTarget = focus?.closest("[data-lane-target]")?.dataset.laneTarget;
   const scrollLeft = container.querySelector(".build-limits-scroll")?.scrollLeft ?? 0;
   container.innerHTML = html;
   container.querySelector(".build-limits-scroll").scrollLeft = scrollLeft;
-  if (focusCell) {
+  if (focusTarget) {
+    container.querySelector(`[data-lane-target="${CSS.escape(focusTarget)}"] [data-target-state="${focus.dataset.targetState}"]`)
+      ?.focus({preventScroll:true});
+  } else if (focusCell) {
     const control = container.querySelector(`[data-tip="${CSS.escape(focusCell)}"] .build-limit-control`);
     const button = control?.querySelector(`[data-step="${focus.dataset.step}"]:enabled`) ?? control?.querySelector("button:enabled");
     button?.focus({preventScroll:true});
@@ -3447,39 +3554,48 @@ function renderBuildLimits(limits) {
   lastBuildLimitsHtml = html;
 }
 
-async function saveLane(cell, key, value, shownValue) {
-  const {response,result} = await requestSettingSave({page:"builds", key, value, shown_value:shownValue});
-  if (typeof result.live_value === "string" && /^[0-9]+$/.test(result.live_value)
-      && Number.isFinite(result.live_read_at)) {
-    laneSaves.set(cell, {value:result.live_value, at:result.live_read_at});
-  }
-  if (!response.ok || result.state !== "saved") throw new Error(result.reason);
-  if (result.live_value == null) throw new Error("The live limit is unavailable.");
-}
-$("build-limits").addEventListener("toggle", () => renderBuildLimits(latest?.build_limits));
-$("build-limits-content").addEventListener("click", async event => {
-  const button = event.target.closest("button[data-step]");
-  if (!button || button.disabled) return;
-  const control = button.closest(".build-limit-control");
-  const key = control.dataset.laneKey;
-  if (!key || pendingLaneSaves.has(key)) return;
-  const cell = control.closest("td").dataset.laneId;
-  const shownValue = control.dataset.value;
-  const value = String(BigInt(shownValue) + BigInt(button.dataset.step));
-  pendingLaneSaves.add(key);
+async function saveBuildSetting({key, value, shownValue, results, id, undoText}) {
+  if (value === shownValue || pendingLaneSaves.has(key)) return;
   const status = $("build-limit-status");
   status.textContent = "";
+  pendingLaneSaves.set(key, value);
   renderBuildLimits(shownBuildLimits);
   try {
-    await saveLane(cell, key, value, shownValue);
+    const {response, result} = await requestSettingSave({page:"builds", key, value, shown_value:shownValue}, undoText);
+    const confirmed = result.live_value;
+    const valid = typeof confirmed === "string"
+      && (results === targetSaves ? ["on", "off"].includes(confirmed) : /^[0-9]+$/.test(confirmed));
+    if (!response.ok || result.state !== "saved" || !valid || !Number.isFinite(result.live_read_at)) {
+      throw new Error(result.reason);
+    }
+    results.set(id, {value:confirmed, at:result.live_read_at});
   } catch (error) {
-    status.textContent = error.message || "The limit could not be saved.";
+    if (!(error instanceof SendUndone)) status.textContent = error.message || "The change could not be saved.";
   } finally {
     pendingLaneSaves.delete(key);
     renderBuildLimits(shownBuildLimits);
     const tipKey = tips.key();
     if (tipKey?.startsWith("limit:")) tips.refresh(buildLimitTooltipHtml(tipKey, shownBuildLimits));
   }
+}
+$("build-limits").addEventListener("toggle", () => renderBuildLimits(latest?.build_limits));
+$("build-limits-content").addEventListener("click", async event => {
+  const button = event.target.closest("button[data-step], button[data-target-state]");
+  if (!button || button.disabled) return;
+  if (button.dataset.targetState) {
+    const {laneTarget:id, switchKey:key, value:shownValue} = button.closest(".build-target-switch").dataset;
+    const value = button.dataset.targetState;
+    await saveBuildSetting({key, value, shownValue, results:targetSaves, id, undoText:`Turn ${id} ${value}.`});
+    return;
+  }
+  const control = button.closest(".build-limit-control");
+  const key = control.dataset.laneKey;
+  if (!key || pendingLaneSaves.has(key)) return;
+  const id = control.closest("td").dataset.laneId;
+  const shownValue = control.dataset.value;
+  const value = String(BigInt(shownValue) + BigInt(button.dataset.step));
+  const label = control.dataset.laneLabel;
+  await saveBuildSetting({key, value, shownValue, results:laneSaves, id, undoText:`Set the lane for ${label} to ${value}.`});
 });
 
 const swapView = new Map();
@@ -3826,8 +3942,9 @@ new ResizeObserver(placeLimitLabels).observe($("gauges"));
 function rowAdd(name) {
   return `<button type="button" class="row-add" aria-label="New item for ${esc(name)}"><svg class="lucide lucide-plus" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg></button>`;
 }
-function mergeGroupButton(group) {
-  return `<button type="button" class="merge-group-icon" data-merge-group="${esc(group.id)}"
+function mergeGroupButton(group, rowKey) {
+  const hint = rowKey ? ` data-tip="merge:${esc(rowKey)}"` : "";
+  return `<button type="button" class="merge-group-icon" data-merge-group="${esc(group.id)}"${hint}
     aria-haspopup="dialog" aria-controls="merge-group-dialog" aria-label="${esc(mergeGroupTip(group))}">
     <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/>
     <circle cx="18" cy="18" r="3"/><path d="M6 9v6m0-6c0 6 7 9 9 9"/></svg>${esc(group.changes)}</button>`;
@@ -4829,7 +4946,7 @@ function renderWalk(d) {
     const step = `<span class="cell-text">${stepText(labels.step, waiting)}</span>`;
     tableRows.push(`<tr class="${className}"${hint}><td class="place"${look.stage ?? ""}>${esc(place)}</td><td class="done"${look.done ?? ""}>${esc(done)}</td>` +
       `<td class="duration"${look.duration ?? ""}>${esc(duration || "—")}</td><th scope="row" class="step"${labels.command && tip ? ` data-tip="call:${esc(tip)}"` : ""}>` +
-      (mergeGroup ? `<div class="merge-step">${step}${mergeGroupButton(mergeGroup)}</div>` : step) + "</th>" +
+      (mergeGroup ? `<div class="merge-step">${step}${mergeGroupButton(mergeGroup, tip)}</div>` : step) + "</th>" +
       target + (waiting ? "" : `<td class="vcpus">${typeof vcpus === "number" ? vcpus : "—"}</td>` +
         `<td class="cpu">${cpu}</td>`) +
       `<td class="row-action">${actionName ? rowAdd(actionName) : ""}</td>` +
@@ -4891,7 +5008,8 @@ function renderWalk(d) {
     const target = waitingTargetCell(w.targets?.length ? w.targets : w.machine ? [w.machine] : [],
       w.machine_waits?.length ? `machine:${tip}` : "", w.target_machine_kinds);
     const labels = queueRowLabels(w);
-    cells(place, labels, ago(w.since, d.read_at), w.pid, target, null, tip, rowClass, "—", w.name, "", "—", {}, w.merge_group);
+    cells(place, labels, ago(w.failed_run_since ?? w.since, d.read_at), w.pid, target, null, tip, rowClass,
+      "—", w.name, "", "—", {}, w.merge_group);
     const note = w.order_note
       || (["build hold", "build space", "the build in the same Cargo folder", "machine choice"].includes(w.why) ? w.reason : "");
     const showReason = w.place === 0 || w === firstNumberedWaiter || (place === "cloud" && w === d.waiters[0]) || w.show_reason;
