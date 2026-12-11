@@ -1237,6 +1237,43 @@ write_process(Path(os.environ["BUILDLOG_PROC"]), os.getpid(), parent=os.getppid(
         starts = [(event["suite"], event["module"]) for event in self.module_events() if event["event"] == "start"]
         self.assertEqual(starts, [("lib", "test_second.py"), ("lib", "test_second.py")])
 
+    def check_nested_guest_gate(self, location: gate.GateBoxParent | gate.MacLinuxGuestGateParent) -> None:
+        self.write(self.checkout / "scripts/hooks/test_first.py", SUITE_MODULE + '''
+    def test_nested_gate(self):
+        import subprocess
+
+        source = Path(os.environ["GATE_TEST_REPO"])
+        result = subprocess.run(
+            [str(source / "scripts/lib/py"), str(source / "scripts/production/gate.py"),
+             "--tests-only", "--module", "lib/test_second.py"],
+            capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+''')
+        selected = gate.NamedModules(("scripts/hooks/test_first.py",))
+        server = self.admission.server
+        with (mock.patch.dict(os.environ, self.environment, clear=True),
+              mock.patch.object(server, "handle_request", wraps=server.handle_request) as requests,
+              contextlib.redirect_stdout(io.StringIO())):
+            run = gate.run_suites(self.checkout, selected=selected, machine=gate.WholeMachine(),
+                                  suite_location=location,
+                                  time_limit=gate_record.NoGateTimeLimit("fixture"))
+        self.assertTrue(run.passed, run.jobs)
+        requests.assert_not_called()
+        starts = [(event["suite"], event["module"]) for event in self.module_events() if event["event"] == "start"]
+        self.assertCountEqual(starts, [("hooks", "test_first.py"), ("lib", "test_second.py")])
+
+    @gate_suites("hooks", "lib")
+    def test_aws_guest_reuses_the_parent_placement_for_a_nested_gate(self) -> None:
+        root = self.root / "aws-gate"
+        root.mkdir()
+        self.check_nested_guest_gate(gate.GateBoxParent(root))
+
+    @gate_suites("hooks", "lib")
+    def test_mac_linux_guest_reuses_the_parent_placement_for_a_nested_gate(self) -> None:
+        root = self.root / "mac-linux-gate"
+        root.mkdir()
+        self.check_nested_guest_gate(gate.MacLinuxGuestGateParent(root, Path(self.environment["HOME"])))
+
     def test_a_named_module_needs_tests_only(self) -> None:
         with contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit):
             _ = gate.main(["--repo", str(self.checkout), "--module", "hooks/test_first.py"])
