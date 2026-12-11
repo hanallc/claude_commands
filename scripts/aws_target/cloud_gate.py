@@ -7,7 +7,7 @@ except FileNotFoundError:
 
 import argparse
 import ast
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext, suppress
 from copy import copy
@@ -303,6 +303,65 @@ def gate_quota_capacity(directory: Path, snapshot: ledger.LedgerEvidence, now: f
     return GateQuotaCapacity(quotas, live, refused)
 
 
+def rank_live_gate_offers(
+    variants: Sequence[GateLaunchVariant], prices: Mapping[GateLaunchVariant, Decimal],
+    offer_policy: SpotPolicy, eligibility: run_cost.GateVariantEligibility,
+    placement_history: run_cost.PlacementRunHistory, quotas: GateQuotaCapacity, values: conf.ConfigRead, *,
+    launch_placements: dict[GateLaunchVariant, dict[str, object]] | None = None,
+    dropped_offers: dict[tuple[str, str, str], dict[str, object]] | None = None,
+) -> list[GateLaunchVariant]:
+    """Rank priced offers within the cap. Put offers in a capacity pause last."""
+    ranked = machines.ranked_offers(prices, offer_policy.types, offer_policy.cap,
+        instance_type=lambda variant: variant.instance_type, price=prices.__getitem__)
+    pauses = placement_history.capacity_pauses
+    quota_fit = {variant for variant in eligibility.variants if variant in prices
+                 and (variant.region, variant.zone) not in placement_history.interrupted_zones
+                 and not quotas.fit(variant, values).full}
+    if dropped_offers is not None:
+        ranked_keys = {(row.region, row.instance_type, row.zone) for row in ranked if row in quota_fit}
+        for variant in variants:
+            region, size, zone = variant.region, variant.instance_type, variant.zone
+            key = (region, size, zone)
+            if key in ranked_keys or key in dropped_offers:
+                continue
+            if (size, region) in eligibility.expired_types:
+                reason = 'expired_run'
+            elif (size, region) in eligibility.slow_box_seconds:
+                reason = 'slow_median'
+            elif (region, zone) in placement_history.interrupted_zones:
+                reason = 'interrupted_zone'
+            elif variant not in prices:
+                reason = 'no_live_price'
+            elif variant not in quota_fit:
+                reason = 'quota'
+            elif size not in offer_policy.types:
+                reason = 'type_disabled'
+            else:
+                reason = 'price_cap'
+            reading: dict[str, object] = {'region': region, 'instance_type': size, 'zone': zone, 'reason': reason}
+            if key in pauses:
+                reading['capacity_cooldown'] = True
+            dropped_offers[key] = reading
+    ready: list[GateLaunchVariant] = []
+    paused: list[GateLaunchVariant] = []
+    skipped: dict[ledger.GateCapacityPair, dict[str, object]] = {}
+    for variant in ranked:
+        if variant not in quota_fit:
+            continue
+        pair = variant.region, variant.instance_type, variant.zone
+        pause = pauses.get(pair)
+        if launch_placements is not None:
+            launch_placements[variant] = {'cheapest_zone': ranked[0].zone,
+                'skipped_capacity_pauses': [] if pause else list(skipped.values())}
+        if pause is not None:
+            skipped[pair] = {'region': variant.region, 'instance_type': variant.instance_type,
+                'availability_zone': variant.zone, 'pause_seconds': pause.seconds, 'pause_ends_at': pause.ends_at}
+            paused.append(variant)
+        else:
+            ready.append(variant)
+    return ready + paused
+
+
 def cpu_trial_policy(values: conf.ConfigRead, size: str) -> SpotPolicy:
     policy = gate_spot_policy(values)
     if size not in policy.types and (size not in CPU_TRIAL_VCPUS or machines.spec(size, values) is not None):
@@ -368,9 +427,9 @@ def availability(mode: gate.SuiteMode = gate.SuiteMode.GATE, daily_limit: DailyL
         checked_at = time.time()
         now = int(checked_at)
         quota_pause_seconds = values.whole('capacity_pause.maximum_seconds')
-        history = run_cost.read_placement_run_history(snapshot.launch_history, checked_at, values, policy,
-                                                       policy.text('region'))
-        eligible = run_cost.gate_variant_eligibility(variants, history.run_history.evidence, mode.value,
+        journal = snapshot.launch_history
+        timing = run_cost.read_gate_timing(journal, checked_at, policy)
+        eligible = run_cost.gate_variant_eligibility(variants, timing.evidence, mode.value,
                                                     max_gate_minutes=values.whole('max_gate_minutes'))
         if not eligible.variants:
             return Unavailable(NO_GATE_RUN_TIME_VARIANT)
@@ -380,8 +439,10 @@ def availability(mode: gate.SuiteMode = gate.SuiteMode.GATE, daily_limit: DailyL
                  and not fit.full and not fit.recently_refused]
         if not ready:
             return Unavailable('No gate variant has current Spot quota room')
-        if all((variant.region, variant.instance_type, variant.zone) in history.capacity_pauses
-               or (variant.region, variant.zone) in history.interrupted_zones for variant in ready):
+        placement_history = run_cost.read_placement_run_history(journal, checked_at, values, policy,
+                                                                policy.text('region'))
+        if all((variant.region, variant.instance_type, variant.zone) in placement_history.capacity_pauses
+               or (variant.region, variant.zone) in placement_history.interrupted_zones for variant in ready):
             return Unavailable('All gate variants with Spot quota room are in a zone pause')
         proposed = replace(ledger.gate_booking(values, 'placement-preview', now, now + values.whole('lifetime_minutes') * 60),
                            daily_limit=daily_limit)
@@ -1650,14 +1711,15 @@ class GateWorker:
                       live_prices: Sequence[ledger.RegionalSpotPrice] = (), *,
                       outside_daily_limit: bool = False,
                       request_expiry: int | None = None,
+                      gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED,
                       live_policy: SpotPolicy | None = None,
                       deferred_spot_variants: list[GateLaunchVariant] | None = None,
                       launch_placements: dict[GateLaunchVariant, dict[str, object]] | None = None,
                       dropped_offers: dict[tuple[str, str, str], dict[str, object]] | None = None) -> list[GateLaunchVariant]:
         """Prefer available capacity, then a type with few runs, then the lowest Spot USD per hour, then the type order.
 
-        A type with fewer than min_runs_per_instance_type finished runs of this kind in run_cost_days comes first, so
-        each type gets run evidence. A run outside the daily limit keeps the price order.
+        Live offers use the configured price cap. Other full runs prefer types with too few finished full runs.
+        Named runs and runs outside the daily limit keep the price order.
         Skip variants with a latest expiry or a median box time above max_gate_minutes."""
         values = settings()
         types = default_gate_types(values)
@@ -1668,20 +1730,17 @@ class GateWorker:
         quota_pause_seconds = values.whole('capacity_pause.maximum_seconds')
         with self._cli_timing.step('read_launch_history'):
             reader = ledger.GateSpendingReader(self.book.directory)
-            source = (reader.read_launch_history() if request_expiry is None else
-                      reader.read_ranking_launch_history(request_expiry, self.clock))
+            journal = (reader.read_launch_history() if request_expiry is None else
+                       reader.read_ranking_launch_history(request_expiry, self.clock))
         now = self.clock()
-        history = run_cost.read_placement_run_history(source, now, values, policy, self.api.region)
-        pauses = history.capacity_pauses
+        history = run_cost.read_gate_timing(journal, now, policy)
+        placement_history = run_cost.read_placement_run_history(journal, now, values, policy, self.api.region)
+        pauses = placement_history.capacity_pauses
         cap = values.whole('max_gate_minutes')
-        evidence = history.run_history.evidence
-        eligibility = run_cost.gate_variant_eligibility(variants, evidence, mode, max_gate_minutes=cap)
-        eligible: list[GateLaunchVariant] = []
-        for variant in eligibility.variants:
-            if (variant.region, variant.zone) not in history.interrupted_zones:
-                eligible.append(variant)
-            elif deferred_spot_variants is not None:
-                deferred_spot_variants.append(variant)
+        eligibility = run_cost.gate_variant_eligibility(variants, history.evidence, mode, max_gate_minutes=cap)
+        if deferred_spot_variants is not None:
+            deferred_spot_variants.extend(variant for variant in eligibility.variants
+                if (variant.region, variant.zone) in placement_history.interrupted_zones)
         for size, region in sorted(eligibility.expired_types):
             print(f'Cloud gate skips {size} in {region}: its latest run expired without a final result.', flush=True)
         for (size, region), box in sorted(eligibility.slow_box_seconds.items()):
@@ -1696,57 +1755,18 @@ class GateWorker:
         if live_policy is not None:
             live = {(row.region, row.instance_type, row.zone): row.usd_per_hour for row in live_prices}
             prices = run_cost.deployed_gate_prices(variants, live)
-            ranked = machines.ranked_offers(prices, live_policy.types, live_policy.cap,
-                instance_type=lambda variant: variant.instance_type, price=prices.__getitem__)
-            allowed = set(eligible)
-            quota_fit = {variant for variant in prices if variant in allowed and not quotas.fit(variant, values).full}
-            if dropped_offers is not None:
-                ranked_keys = {(row.region, row.instance_type, row.zone) for row in ranked if row in quota_fit}
-                for variant in variants:
-                    region, size, zone = variant.region, variant.instance_type, variant.zone
-                    key = (region, size, zone)
-                    if key in ranked_keys or key in dropped_offers:
-                        continue
-                    if (size, region) in eligibility.expired_types:
-                        reason = 'expired_run'
-                    elif (size, region) in eligibility.slow_box_seconds:
-                        reason = 'slow_median'
-                    elif (region, zone) in history.interrupted_zones:
-                        reason = 'interrupted_zone'
-                    elif variant not in prices:
-                        reason = 'no_live_price'
-                    elif variant not in quota_fit:
-                        reason = 'quota'
-                    elif size not in live_policy.types:
-                        reason = 'type_disabled'
-                    else:
-                        reason = 'price_cap'
-                    reading: dict[str, object] = {'region': region, 'instance_type': size, 'zone': zone, 'reason': reason}
-                    if key in pauses:
-                        reading['capacity_cooldown'] = True
-                    dropped_offers[key] = reading
-            ready: list[GateLaunchVariant] = []
-            paused: list[GateLaunchVariant] = []
-            skipped: dict[ledger.GateCapacityPair, dict[str, object]] = {}
+            ranked = rank_live_gate_offers(variants, prices, live_policy, eligibility, placement_history, quotas, values,
+                                           launch_placements=launch_placements, dropped_offers=dropped_offers)
             for variant in ranked:
-                if variant not in quota_fit:
-                    continue
-                pair = variant.region, variant.instance_type, variant.zone
-                pause = pauses.get(pair)
-                if launch_placements is not None:
-                    launch_placements[variant] = {'cheapest_zone': ranked[0].zone,
-                        'skipped_capacity_pauses': [] if pause else list(skipped.values())}
-                if pause is not None:
+                if (variant.region, variant.instance_type, variant.zone) in pauses:
                     print(f'Cloud gate tries {variant.instance_type} in {variant.zone} last during the capacity pause.',
                           flush=True)
-                    skipped[pair] = {'region': variant.region, 'instance_type': variant.instance_type,
-                        'availability_zone': variant.zone, 'pause_seconds': pause.seconds, 'pause_ends_at': pause.ends_at}
-                    paused.append(variant)
-                else:
-                    ready.append(variant)
-            return ready + paused
-        min_runs = 0 if outside_daily_limit else values.whole('min_runs_per_instance_type')
-        type_runs = run_cost.finished_runs_by_type(history.run_history, mode)
+            return ranked
+        eligible = [variant for variant in eligibility.variants
+                    if (variant.region, variant.zone) not in placement_history.interrupted_zones]
+        full_run = run_cost.is_full_gate_step(gate_job.step) if isinstance(gate_job, StepJob) else mode == 'gate'
+        min_runs = values.whole('min_runs_per_instance_type') if full_run and not outside_daily_limit else 0
+        type_runs = history.full_runs_by_type
         def capacity_order(variant: GateLaunchVariant) -> tuple[bool, bool, bool, bool]:
             key = (variant.region, variant.instance_type, variant.zone)
             fit = quotas.fit(variant)
@@ -1762,7 +1782,7 @@ class GateWorker:
         ranked = ([variant for _, variant in sorted(enumerate(eligible), key=order)] if prices
                   else sorted(eligible, key=capacity_order))
         if ranked and type_runs[first := ranked[0].instance_type] < min_runs:
-            print(f'Cloud gate places this run on {first}: it has {type_runs[first]} finished {mode} runs '
+            print(f'Cloud gate places this run on {first}: it has {type_runs[first]} finished test all runs '
                   + f'in run_cost_days; min_runs_per_instance_type={min_runs}.', flush=True)
         return ranked
 

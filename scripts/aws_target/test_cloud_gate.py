@@ -1769,6 +1769,22 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                              ['m7a.8xlarge', 'c7a.8xlarge', 'm7a.4xlarge'])
             self.assertEqual(args[args.index('--product-descriptions') + 1], 'Linux/UNIX')
 
+    def test_live_launch_records_the_interrupted_cheapest_zone(self) -> None:
+        worker, variants = self.live_price_fixture()
+        cheapest, selected = [row for row in variants if row.region == 'eu-south-2'][:2]
+        cloud_gate.append_launch(self.state, {'attempt': 'earlier', 'time': self.now - 1,
+            'result': run_cost.SPOT_INTERRUPTED_RESULT, 'region': cheapest.region,
+            'instance_type': cheapest.instance_type, 'availability_zone': cheapest.zone,
+            'error_code': 'Server.SpotInstanceTermination'}, gate_job=GATE_JOB_NOT_RECORDED)
+
+        self.assertEqual(worker.launch(self.folder, self.request, self.deployment), 'i-fixture')
+
+        launched, = (row for row in self.book.launches() if row.get('result') == 'launched')
+        self.assertEqual((launched['cheapest_zone'], launched['availability_zone']), (cheapest.zone, selected.zone))
+        saved = cloud_gate.read(self.folder / 'launch.json')
+        self.assertIn({'region': cheapest.region, 'instance_type': cheapest.instance_type,
+            'zone': cheapest.zone, 'reason': 'interrupted_zone'}, ledger.rows(saved, 'dropped_offers'))
+
     def test_launch_saves_the_aws_launch_time_from_the_reply(self) -> None:
         worker, _ = self.live_price_fixture()
         launch_time = '2026-01-15T00:01:00Z'
@@ -1929,8 +1945,13 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.gate_history([(slow, east, limit + 1), (slow, west, limit - 1)])
         self.variant_prices(variants, {})
         self.west_quota(31)
+        expired = {'attempt': 'expired', 'mode': 'gate', 'region': east, 'instance_type': large,
+                   'availability_zone': east + 'a'}
+        cloud_gate.append_launch(self.state, {**expired, 'time': self.now - limit, 'result': 'launched'},
+                                 gate_job=StepJob('test-all'))
+        cloud_gate.append_launch(self.state, {**expired, 'time': self.now - 1, 'result': 'expired'},
+                                 gate_job=GATE_JOB_NOT_RECORDED)
         for event, size, zone, code in (
-            ('expired', large, east + 'a', ''),
             (run_cost.SPOT_INTERRUPTED_RESULT, small, east + 'b', 'Server.SpotInstanceTermination'),
             ('refused', small, east + 'a', 'InsufficientInstanceCapacity'),
         ):
@@ -2266,11 +2287,15 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(ranked[:2], [variants[7], variants[0]])
         self.assertFalse(any('describe-spot-price-history' in command for command in self.fake.commands))
 
-    def gate_history(self, runs: Sequence[tuple[str, str, int]], refusals: Sequence[tuple[str, str, int]] = ()) -> None:
+    def gate_history(self, runs: Sequence[tuple[str, str, int]], refusals: Sequence[tuple[str, str, int]] = (), *,
+                     steps: Sequence[str] = ()) -> None:
         """Write finished runs (type, region, box seconds) and refused requests before each launch."""
         rows: list[dict[str, object]] = []
         for index, (size, region, box_s) in enumerate(runs):
             row: dict[str, object] = {'attempt': f'run-{index}', 'instance_type': size, 'region': region, 'mode': 'gate'}
+            step = steps[index] if steps else 'test-all'
+            if step:
+                row['gate_job'] = {'kind': 'StepJob', 'step': step, 'unit': '', 'branch': '', 'modules': 0}
             rows.extend(({**row, 'time': self.now - 7200 - box_s, 'result': 'launched'},
                          {**row, 'time': self.now - 7200, 'result': 'finished', 'gate_s': box_s - 60}))
         for index, (size, region, count) in enumerate(refusals):
@@ -2288,13 +2313,15 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.variant_prices(variants, {(row.region, row.instance_type, row.zone): rate for row in variants
             for size, rate in (('m7a.4xlarge', '.1'), ('c7a.8xlarge', '.3')) if row.instance_type == size})
         small = [('m7a.4xlarge', 'us-east-2', 600)] * 5
-        self.gate_history(small)
+        other = [('c7a.8xlarge', 'us-east-2', 600)] * 5 + [('m7a.8xlarge', 'us-east-2', 600)] * 5
+        self.gate_history(small + other, steps=['test-nightly', *(['test-all'] * 4),
+                                               *(['test-modules'] * 5), *([''] * 5)])
         with redirect_stdout(StringIO()) as output:
             ranked = worker.rank_variants(variants, 'gate')
         self.assertEqual((ranked[0].instance_type, ranked[1].instance_type), ('c7a.8xlarge', 'c7a.8xlarge'))
         self.assertEqual(ranked[-2:], [row for row in variants if row.instance_type == 'm7a.4xlarge'
                                        and row.region == 'us-west-2'])
-        self.assertIn('Cloud gate places this run on c7a.8xlarge: it has 0 finished gate runs in run_cost_days; '
+        self.assertIn('Cloud gate places this run on c7a.8xlarge: it has 0 finished test all runs in run_cost_days; '
                       + 'min_runs_per_instance_type=5.', output.getvalue())
         # A run outside the daily limit keeps the price order.
         with redirect_stdout(StringIO()) as output:
@@ -2304,6 +2331,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         # Gate runs do not count for another kind: no type has a test-affected run, so price decides.
         with redirect_stdout(StringIO()):
             self.assertEqual(worker.rank_variants(variants, 'test-affected')[0].instance_type, 'm7a.4xlarge')
+            self.assertEqual(worker.rank_variants(variants, 'gate', gate_job=StepJob('test-modules'))[0].instance_type,
+                             'm7a.4xlarge')
         # Each type at the minimum returns to the price order.
         large = [(size, 'us-east-2', 600) for size in ('c7a.8xlarge', 'm7a.8xlarge') for _ in range(5)]
         self.gate_history(small + large)
@@ -2318,7 +2347,9 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         # The third type is the cheapest per run, but its median gate time is one minute above the cap.
         self.variant_prices(variants, {(row.region, row.instance_type, row.zone): '.1' if row.instance_type == third else '.5'
                                        for row in variants})
-        self.gate_history([(first, 'us-east-2', cap - 60), (third, 'us-east-2', cap + 60)])
+        self.gate_history([(first, 'us-east-2', cap - 60), (third, 'us-east-2', cap + 60),
+                           (third, 'us-east-2', 60), (third, 'us-east-2', 60)],
+                          steps=['test-all', 'test-nightly', 'test-modules', ''])
         with redirect_stdout(StringIO()) as output:
             ranked = worker.rank_variants(variants, 'gate')
         # us-west-2 has no runs of the third type, so it uses the type's time in us-east-2 and is skipped too.
