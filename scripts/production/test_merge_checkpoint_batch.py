@@ -546,6 +546,8 @@ with open(sys.argv[1], "a") as lock:
                           else "publication exited 23")
                 report = f"change review: failed — {review}: {reason}"
                 self.assertIn(report, failed.stdout)
+                self.assertIn(f"{reason}; {merge_checkpoint.PUBLICATION_RETRY}", failed.stdout)
+                self.assertNotIn("resend the checkpoint", failed.stdout)
                 self.assertLess(failed.stdout.index("publisher output"), failed.stdout.index(report))
                 self.assert_entries_added(review, *self.git("rev-list", "--first-parent", "-n", "2", "HEAD").split())
                 completed = self.checkout / self.git("rev-parse", "--git-path", "checkpoint-completed")

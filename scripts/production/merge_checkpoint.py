@@ -1032,6 +1032,9 @@ def record_publication_changes(production: ProductionDocument, *, report_unchang
                                    report_unchanged, record, known_producer)
 
 
+PUBLICATION_RETRY = "nothing to resend: the merge is on main, and the next merge run publishes the missing review rows"
+
+
 def _publication_failure(production: ProductionDocument, review_docs: tuple[Path, ...],
                          record: staff.StaffSnapshot | None, reason: str) -> checkpoint_gate.Stop:
     paths: set[Path] = set()
@@ -1043,8 +1046,8 @@ def _publication_failure(production: ProductionDocument, review_docs: tuple[Path
         if path is not None:
             paths.add(path)
     targets = ", ".join(str(path) for path in sorted(paths)) or f"the Change review line in {production.doc}"
-    detail = f"{targets}: {reason}; retry after the repair"
-    return checkpoint_gate.Stop("change review", "failed", detail, "repair publication and resend the checkpoint")
+    # Publication runs after promotion, so the merge is already on main: a resend would find nothing to merge.
+    return checkpoint_gate.Stop("change review", "failed", f"{targets}: {reason}", PUBLICATION_RETRY)
 
 
 def _report_publisher_output(stream: IO[str], destination: IO[str]) -> None:

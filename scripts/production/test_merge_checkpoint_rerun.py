@@ -494,7 +494,7 @@ with patch.object(change_review, "publication_changes", side_effect=staff.StaffU
         review, checkpoint = self.review_checkpoint("A change | Open it | Result")
         _ = self.child_production()
         failure = checkpoint_gate.Stop("change review", "failed", f"{review}: publication exited 1",
-                                       "repair publication and resend the checkpoint")
+                                       merge_checkpoint.PUBLICATION_RETRY)
         with patch.object(merge_checkpoint, "publish_review_after_promotion", side_effect=failure):
             result = self.run_handoff(checkpoint)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
