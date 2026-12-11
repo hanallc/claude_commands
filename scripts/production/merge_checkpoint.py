@@ -1526,6 +1526,8 @@ def merge(request: MergeRequest, *, batch_checkout: BatchGateRun | NoBatchGateRu
     message = merge_message(request)
     try:
         items = request.items or request_items(request, "HEAD")
+        if request.items:
+            items = _items_not_merged(request, request.items, "HEAD")
     except merge_records.MergeRecordRefused as error:
         input_refused = isinstance(error, (merge_records.DeliveryInputRefused, merge_records.DeliveryItemConflict))
         stop = _MergeInputRefused if input_refused else checkpoint_gate.Stop
@@ -1562,10 +1564,25 @@ def merge(request: MergeRequest, *, batch_checkout: BatchGateRun | NoBatchGateRu
     return head
 
 
+def _items_not_merged(request: MergeRequest, saved: tuple[str, ...], base: str) -> tuple[str, ...]:
+    """The saved items that the merge still brings. An earlier row of the group can merge an ancestor first.
+
+    That ancestor keeps its items on its own merge, so the later merge does not name them again (List 2467).
+    """
+    from scripts.production import merge_records
+
+    try:
+        present = frozenset(request_items(request, base))
+    except merge_records.MergeRecordRefused:
+        return saved
+    return tuple(item for item in saved if item in present) or saved
+
+
 def record_resumed_merge(request: MergeRequest, merge_head: str) -> None:
     """Save missing delivery records before the push. A group row records the items that its group saved."""
+    items = _items_not_merged(request, request.items, f"{merge_head}^1") if request.items else request.items
     _record_checkpoint_delivery(request.production, request.commit, merge_head, phase=request.phase,
-                                list_item=request.list_item, items=request.items)
+                                list_item=request.list_item, items=items)
 
 
 def _record_checkpoint_delivery(production: ProductionDocument, source: str, merge_head: str, *,
