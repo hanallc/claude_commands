@@ -346,7 +346,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
 
     @gate_suites("hooks", "message")
     def test_targeted_selection_precedes_the_assigned_aws_route(self) -> None:
-        from scripts.aws_target import cloud_gate
+        from scripts.aws_target import cloud_gate_run
 
         _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "gate.conf", "scan_roots=\n")
         subject, base = self.prepare_affected_subject()
@@ -379,7 +379,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
                     (Path(self.environment["GATE_PASSED_DIR"]) / "passed-trees.jsonl").unlink()
                     for ref in self.git(self.checkout, "for-each-ref", "--format=%(refname)", "refs/remotes/origin").splitlines():
                         _ = self.git(self.checkout, "update-ref", "-d", ref)
-                expected_tree = cloud_gate.working_tree(self.checkout)[0]
+                expected_tree = cloud_gate_run.working_tree(self.checkout)[0]
                 routed: list[gate.AllModules | gate.TreeSelection] = []
 
                 def route(repo: Path, *, mode: gate.SuiteMode, full: bool,
@@ -412,7 +412,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
                 with (mock.patch.dict(os.environ, {**self.environment, "BUILDLOG_PREPARED_COPY": str(self.checkout)}),
                       mock.patch.object(copies, "take_prepared_gate_handoff", return_value=True),
                       mock.patch.object(gate, "current_gate_placement", return_value=aws),
-                      mock.patch.object(cloud_gate, "route", side_effect=route),
+                      mock.patch.object(cloud_gate_run, "route", side_effect=route),
                       mock.patch.object(gate, "select_affected", wraps=affected_modules.select_affected) as select_affected,
                       mock.patch.object(gate, "run_suites") as local,
                       contextlib.redirect_stdout(io.StringIO()) as output,
@@ -439,7 +439,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
                 self.assertEqual(self.module_events(), [])
                 if decline:
                     self.assertIn("AWS gate failed: fixture cloud unavailable", errors.getvalue())
-                    self.assertFalse(any(record["tree"] == cloud_gate.working_tree(self.checkout)[0]
+                    self.assertFalse(any(record["tree"] == cloud_gate_run.working_tree(self.checkout)[0]
                                          for record in self.pass_records()))
                 self.assertFalse(any(call["tool"] == "basedpyright" for call in self.calls()))
                 if change == "committed-subject":
@@ -449,7 +449,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
 
     @gate_suites("hooks")
     def test_cloud_gate_checks_the_checkout_after_each_return_path(self) -> None:
-        from scripts.aws_target import cloud_gate
+        from scripts.aws_target import cloud_gate_run
 
         local_result = gate.GateRun((), 1, 0, selection_certified=True)
         subject = self.checkout / "subject.txt"
@@ -459,7 +459,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
             return local_result
 
         with (mock.patch.dict(os.environ, self.environment),
-              mock.patch.object(cloud_gate, "route") as route,
+              mock.patch.object(cloud_gate_run, "route") as route,
               mock.patch.object(gate, "run_suites", return_value=local_result) as run_local,
               contextlib.redirect_stdout(io.StringIO())):
             self.assertIs(gate.run_gate_suites(self.checkout, target="natedev"), local_result)
@@ -472,7 +472,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
         remote = gate.GateRun((gate.GateJobResult("hooks", "test_first.py", 0, 1, ""),), 1, 0)
         aws = gate.placement_target(placed("claude-aws"))
         with (mock.patch.dict(os.environ, self.environment),
-              mock.patch.object(cloud_gate, "route", return_value=remote) as route,
+              mock.patch.object(cloud_gate_run, "route", return_value=remote) as route,
               mock.patch.object(gate, "run_suites", side_effect=run_changed_checkout) as run_types):
             with self.assertRaisesRegex(GateRefused, "^The checkout changed during the gate$"):
                 _ = gate.run_gate_suites(self.checkout, ("scripts",), target=aws)
@@ -483,24 +483,24 @@ class MergeGateSuitesTests(GateSuitesFixture):
 
         _ = self.git(self.checkout, "restore", "subject.txt")
         with (mock.patch.dict(os.environ, self.environment),
-              mock.patch.object(cloud_gate, "route", return_value=remote) as route):
+              mock.patch.object(cloud_gate_run, "route", return_value=remote) as route):
             self.assertIs(gate.run_gate_suites(self.checkout, target=aws), remote)
             route.side_effect = run_changed_checkout
             with self.assertRaisesRegex(GateRefused, "^The checkout changed during the gate$"):
                 _ = gate.run_gate_suites(self.checkout, target=aws)
 
         _ = self.git(self.checkout, "restore", "subject.txt")
-        working_tree = cloud_gate.working_tree(self.checkout)
+        working_tree = cloud_gate_run.working_tree(self.checkout)
         with (mock.patch.dict(os.environ, self.environment),
-              mock.patch.object(cloud_gate, "route", return_value=remote),
-              mock.patch.object(cloud_gate, "working_tree", side_effect=[
+              mock.patch.object(cloud_gate_run, "route", return_value=remote),
+              mock.patch.object(cloud_gate_run, "working_tree", side_effect=[
                   working_tree, affected_modules.GraphError("fixture final tree error")])):
             with self.assertRaisesRegex(GateRefused, "^fixture final tree error$"):
                 _ = gate.run_gate_suites(self.checkout, target=aws)
 
     @gate_suites("hooks")
     def test_targeted_returns_refuse_a_changed_checkout(self) -> None:
-        from scripts.aws_target import cloud_gate
+        from scripts.aws_target import cloud_gate_run
 
         subject = self.checkout / "subject.txt"
         selection = affected_modules.AffectedSelection(
@@ -511,7 +511,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
             for changed in (False, True):
                 with (self.subTest(reuse=reuse, types=types, changed=changed),
                       mock.patch.dict(os.environ, self.environment),
-                      mock.patch.object(cloud_gate, "route") as route,
+                      mock.patch.object(cloud_gate_run, "route") as route,
                       contextlib.redirect_stdout(io.StringIO())):
                     _ = self.git(self.checkout, "restore", "subject.txt")
 
@@ -549,7 +549,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
 
     @gate_suites("hooks")
     def test_refused_empty_selection_does_not_record_a_pass(self) -> None:
-        from scripts.aws_target import cloud_gate
+        from scripts.aws_target import cloud_gate_run
 
         head = self.git(self.checkout, "rev-parse", "HEAD")
         selection = affected_modules.AffectedSelection(
@@ -561,7 +561,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
             return selection
 
         with (mock.patch.dict(os.environ, self.environment),
-              mock.patch.object(cloud_gate, "route") as route,
+              mock.patch.object(cloud_gate_run, "route") as route,
               mock.patch.object(gate, "select_affected", return_value=selection) as select,
               contextlib.redirect_stdout(io.StringIO())):
             self.assertTrue(gate.run_gate_suites(self.checkout, mode=gate.SuiteMode.TARGETED,
@@ -580,7 +580,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
 
     @gate_suites("hooks")
     def test_empty_selection_history_keeps_the_validated_commit_and_branch(self) -> None:
-        from scripts.aws_target import cloud_gate
+        from scripts.aws_target import cloud_gate_run
 
         head = self.git(self.checkout, "rev-parse", "HEAD")
         tree = self.git(self.checkout, "rev-parse", "HEAD^{tree}")
@@ -598,7 +598,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
             _ = self.git(self.checkout, "checkout", "after-validation")
 
         with (mock.patch.dict(os.environ, self.environment),
-              mock.patch.object(cloud_gate, "route") as route,
+              mock.patch.object(cloud_gate_run, "route") as route,
               mock.patch.object(gate, "select_affected", return_value=selection),
               mock.patch.object(gate.PassedTreeLedger, "append_pass", autospec=True,
                                 side_effect=move_head_after_validation),
@@ -614,7 +614,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
 
     @gate_suites("hooks")
     def test_cloud_fallback_records_no_pass_when_the_checkout_changes_during_the_hold(self) -> None:
-        from scripts.aws_target import cloud_gate
+        from scripts.aws_target import cloud_gate_run
 
         added = self.checkout / "scripts/hooks/test_added.py"
 
@@ -624,7 +624,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
                 _ = self.commit(self.checkout, "Add a module during the build hold")
 
         with (mock.patch.dict(os.environ, self.environment),
-              mock.patch.object(cloud_gate, "route", return_value="fixture cloud unavailable"),
+              mock.patch.object(cloud_gate_run, "route", return_value="fixture cloud unavailable"),
               mock.patch.object(gate.BuildHoldWait, "wait_until_free", side_effect=change_tree_during_hold),
               contextlib.redirect_stdout(io.StringIO())):
             with self.assertRaisesRegex(GateRefused, "^The checkout changed during the gate$"):
@@ -636,7 +636,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
 
     @gate_suites("hooks")
     def test_cloud_fallback_records_no_pass_when_the_module_list_changes(self) -> None:
-        from scripts.aws_target import cloud_gate
+        from scripts.aws_target import cloud_gate_run
 
         added = self.checkout / "scripts/hooks/test_ignored.py"
         with (self.checkout / ".git/info/exclude").open("a") as excludes:
@@ -649,12 +649,12 @@ class MergeGateSuitesTests(GateSuitesFixture):
             return result
 
         with (mock.patch.dict(os.environ, self.environment),
-              mock.patch.object(cloud_gate, "route", return_value="fixture cloud unavailable"),
+              mock.patch.object(cloud_gate_run, "route", return_value="fixture cloud unavailable"),
               mock.patch.object(gate, "finish_gate_job", side_effect=add_module_after_job),
               contextlib.redirect_stdout(io.StringIO())):
-            original_tree = cloud_gate.working_tree(self.checkout)
+            original_tree = cloud_gate_run.working_tree(self.checkout)
             run = gate.run_gate_suites(self.checkout, target=gate.NO_GATE_ASSIGNMENT)
-            self.assertEqual(cloud_gate.working_tree(self.checkout), original_tree)
+            self.assertEqual(cloud_gate_run.working_tree(self.checkout), original_tree)
 
         self.assertTrue(added.is_file())
         self.assertTrue(run.passed)
@@ -662,11 +662,11 @@ class MergeGateSuitesTests(GateSuitesFixture):
 
     @gate_suites("hooks")
     def test_cloud_fallback_publishes_the_pass_only_after_final_validation(self) -> None:
-        from scripts.aws_target import cloud_gate
+        from scripts.aws_target import cloud_gate_run
 
         marker, notice = self.write_nightly_red_marker()
         subject = self.checkout / "subject.txt"
-        working_tree = cloud_gate.working_tree
+        working_tree = cloud_gate_run.working_tree
         calls = 0
 
         def change_before_final_check(repo: Path) -> tuple[str, set[str]]:
@@ -677,9 +677,9 @@ class MergeGateSuitesTests(GateSuitesFixture):
             return working_tree(repo)
 
         with (mock.patch.dict(os.environ, self.environment),
-              mock.patch.object(cloud_gate, "route", return_value="fixture cloud unavailable"),
+              mock.patch.object(cloud_gate_run, "route", return_value="fixture cloud unavailable"),
               contextlib.redirect_stdout(io.StringIO())):
-            with (mock.patch.object(cloud_gate, "working_tree", side_effect=change_before_final_check),
+            with (mock.patch.object(cloud_gate_run, "working_tree", side_effect=change_before_final_check),
                   self.assertRaisesRegex(GateRefused, "^The checkout changed during the gate$")):
                 _ = gate.run_gate_suites(self.checkout, target=gate.NO_GATE_ASSIGNMENT)
             self.assertEqual(self.pass_records(), [])
@@ -699,7 +699,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
 
     @gate_suites("hooks")
     def test_cloud_fallback_checks_the_tree_after_coverage_validation(self) -> None:
-        from scripts.aws_target import cloud_gate
+        from scripts.aws_target import cloud_gate_run
 
         marker, notice = self.write_nightly_red_marker()
         modules = discover_test_modules(self.checkout)
@@ -710,9 +710,9 @@ class MergeGateSuitesTests(GateSuitesFixture):
             return modules
 
         with (mock.patch.dict(os.environ, self.environment),
-              mock.patch.object(cloud_gate, "route", return_value="fixture cloud unavailable"),
+              mock.patch.object(cloud_gate_run, "route", return_value="fixture cloud unavailable"),
               mock.patch.object(gate, "discover_test_modules") as discover,
-              mock.patch.object(cloud_gate, "working_tree", wraps=cloud_gate.working_tree) as read_tree,
+              mock.patch.object(cloud_gate_run, "working_tree", wraps=cloud_gate_run.working_tree) as read_tree,
               contextlib.redirect_stdout(io.StringIO())):
             def discover_then_change(_repo: Path) -> list[tuple[str, Path]]:
                 if discover.call_count == 1:
@@ -731,13 +731,13 @@ class MergeGateSuitesTests(GateSuitesFixture):
 
     @gate_suites("hooks")
     def test_cloud_fallback_refuses_a_mixed_reset_after_clean_status(self) -> None:
-        from scripts.aws_target import cloud_gate
+        from scripts.aws_target import cloud_gate_run
 
         head = self.git(self.checkout, "rev-parse", "HEAD")
         self.write(self.checkout / "subject.txt", "contents of the second commit\n")
         second = self.commit(self.checkout, "Change the subject")
         _ = self.git(self.checkout, "checkout", "--detach", head)
-        working_tree = cloud_gate.working_tree
+        working_tree = cloud_gate_run.working_tree
         checked_git = gate.checked_git
         final_read = False
 
@@ -757,8 +757,8 @@ class MergeGateSuitesTests(GateSuitesFixture):
             return checked_git(repo, *args)
 
         with (mock.patch.dict(os.environ, self.environment),
-              mock.patch.object(cloud_gate, "route", return_value="fixture cloud unavailable"),
-              mock.patch.object(cloud_gate, "working_tree", side_effect=checkout_second_before_final_read) as read_tree,
+              mock.patch.object(cloud_gate_run, "route", return_value="fixture cloud unavailable"),
+              mock.patch.object(cloud_gate_run, "working_tree", side_effect=checkout_second_before_final_read) as read_tree,
               mock.patch.object(gate, "checked_git", side_effect=reset_before_head_tree),
               contextlib.redirect_stdout(io.StringIO())):
             with self.assertRaisesRegex(GateRefused, "^The checkout changed during the gate$"):
@@ -770,7 +770,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
 
     @gate_suites("hooks")
     def test_cloud_fallback_publishes_no_pass_when_the_index_changes_during_the_final_read(self) -> None:
-        from scripts.aws_target import cloud_gate
+        from scripts.aws_target import cloud_gate_run
 
         added = "ignored.txt"
         with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as excludes:
@@ -788,7 +788,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
             _ = self.git(self.checkout, "restore", "subject.txt")
 
         with (mock.patch.dict(os.environ, self.environment),
-              mock.patch.object(cloud_gate, "route", return_value="fixture cloud unavailable"),
+              mock.patch.object(cloud_gate_run, "route", return_value="fixture cloud unavailable"),
               mock.patch.object(git_index, "private_copy", side_effect=stage_and_restore_after_copy) as copy,
               contextlib.redirect_stdout(io.StringIO())):
             with self.assertRaisesRegex(GateRefused, "^The Git index changed during the checkout read$"):
@@ -800,16 +800,16 @@ class MergeGateSuitesTests(GateSuitesFixture):
 
     @gate_suites("hooks")
     def test_cloud_fallback_refuses_an_unreadable_tree_at_pass_publication(self) -> None:
-        from scripts.aws_target import cloud_gate
+        from scripts.aws_target import cloud_gate_run
 
         modules = discover_test_modules(self.checkout)
-        working_tree = cloud_gate.working_tree
+        working_tree = cloud_gate_run.working_tree
         for ledger_unavailable in (False, True):
             with (self.subTest(ledger_unavailable=ledger_unavailable),
                   mock.patch.dict(os.environ, self.environment),
-                  mock.patch.object(cloud_gate, "route", return_value="fixture cloud unavailable"),
+                  mock.patch.object(cloud_gate_run, "route", return_value="fixture cloud unavailable"),
                   mock.patch.object(gate, "discover_test_modules", return_value=modules) as discover,
-                  mock.patch.object(cloud_gate, "working_tree") as read_tree,
+                  mock.patch.object(cloud_gate_run, "working_tree") as read_tree,
                   contextlib.redirect_stdout(io.StringIO()) as output):
                 def read_after_coverage(repo: Path) -> tuple[str, set[str]]:
                     if discover.call_count == 2:
@@ -829,15 +829,15 @@ class MergeGateSuitesTests(GateSuitesFixture):
 
     @gate_suites("hooks")
     def test_cloud_fallback_keeps_the_marker_when_the_pass_append_fails(self) -> None:
-        from scripts.aws_target import cloud_gate
+        from scripts.aws_target import cloud_gate_run
 
         marker, notice = self.write_nightly_red_marker()
         path = Path(self.environment["GATE_PASSED_DIR"]) / "passed-trees.jsonl"
         path.mkdir(parents=True)
         with (mock.patch.dict(os.environ, self.environment),
-              mock.patch.object(cloud_gate, "route", return_value="fixture cloud unavailable"),
+              mock.patch.object(cloud_gate_run, "route", return_value="fixture cloud unavailable"),
               mock.patch.object(gate, "discover_test_modules", wraps=discover_test_modules) as discover,
-              mock.patch.object(cloud_gate, "working_tree", wraps=cloud_gate.working_tree) as read_tree,
+              mock.patch.object(cloud_gate_run, "working_tree", wraps=cloud_gate_run.working_tree) as read_tree,
               contextlib.redirect_stdout(io.StringIO()) as output):
             events = mock.Mock()
             events.attach_mock(discover, "discover")
@@ -860,7 +860,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
 
     @gate_suites("hooks")
     def test_cloud_fallback_accepts_matching_clean_dirty_and_index_only_sources(self) -> None:
-        from scripts.aws_target import cloud_gate
+        from scripts.aws_target import cloud_gate_run
 
         subject = self.checkout / "subject.txt"
         finish = gate.finish_gate_job
@@ -872,16 +872,16 @@ class MergeGateSuitesTests(GateSuitesFixture):
             return completed
 
         with (mock.patch.dict(os.environ, self.environment),
-              mock.patch.object(cloud_gate, "route", return_value="fixture cloud unavailable"),
+              mock.patch.object(cloud_gate_run, "route", return_value="fixture cloud unavailable"),
               contextlib.redirect_stdout(io.StringIO())):
-            clean_tree, dirty = cloud_gate.working_tree(self.checkout)
+            clean_tree, dirty = cloud_gate_run.working_tree(self.checkout)
             self.assertEqual(dirty, set())
             self.assertTrue(gate.run_gate_suites(self.checkout, full=True, target=gate.NO_GATE_ASSIGNMENT).passed)
             original, = self.pass_records()
             self.assertEqual(original["tree"], clean_tree)
 
             self.write(subject, "working contents stay dirty throughout the gate\n")
-            dirty_tree, dirty = cloud_gate.working_tree(self.checkout)
+            dirty_tree, dirty = cloud_gate_run.working_tree(self.checkout)
             self.assertNotEqual(dirty_tree, clean_tree)
             self.assertEqual(dirty, {"subject.txt"})
             self.assertTrue(gate.run_gate_suites(self.checkout, full=True, target=gate.NO_GATE_ASSIGNMENT).passed)
@@ -891,7 +891,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
             marker, notice = self.write_nightly_red_marker()
             with mock.patch.object(gate, "finish_gate_job", side_effect=stage_other_contents):
                 self.assertTrue(gate.run_gate_suites(self.checkout, full=True, target=gate.NO_GATE_ASSIGNMENT).passed)
-            self.assertEqual(cloud_gate.working_tree(self.checkout), (clean_tree, {"subject.txt"}))
+            self.assertEqual(cloud_gate_run.working_tree(self.checkout), (clean_tree, {"subject.txt"}))
             self.assertEqual(self.git(self.checkout, "diff", "--cached", "--name-only"), "subject.txt")
             self.assertTrue(gate.run_gate_suites(self.checkout, full=True, target=gate.NO_GATE_ASSIGNMENT).passed)
             self.assertEqual(marker.read_text(), notice)
@@ -899,7 +899,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
 
     @gate_suites("hooks")
     def test_assigned_aws_gate_accepts_a_staged_deletion_of_an_ignored_tracked_file(self) -> None:
-        from scripts.aws_target import cloud_gate
+        from scripts.aws_target import cloud_gate_run
 
         subject = self.checkout / "subject.txt"
         added = self.checkout / "ignored.txt"
@@ -921,10 +921,10 @@ class MergeGateSuitesTests(GateSuitesFixture):
             return remote
 
         with (mock.patch.dict(os.environ, self.environment),
-              mock.patch.object(cloud_gate, "route", side_effect=stage_deletion) as route,
+              mock.patch.object(cloud_gate_run, "route", side_effect=stage_deletion) as route,
               contextlib.redirect_stdout(io.StringIO())):
             self.assertIs(gate.run_gate_suites(self.checkout, target=aws), remote)
-            self.assertEqual(cloud_gate.working_tree(self.checkout),
+            self.assertEqual(cloud_gate_run.working_tree(self.checkout),
                              (self.git(self.checkout, "rev-parse", "HEAD^{tree}"), {"subject.txt"}))
             route.side_effect = commit_ignored_file
             with self.assertRaisesRegex(GateRefused, "^The checkout changed during the gate$"):
@@ -1062,7 +1062,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
               mock.patch.object(gate, "checked_gate_target", return_value="natedev"),
               mock.patch.object(self.admission.server, "reply_filter", observe),
               mock.patch.object(gate, "local_release_waiter", side_effect=release_fixture_hold),
-              mock.patch("scripts.aws_target.cloud_gate.route", side_effect=AssertionError("unexpected cloud route")),
+              mock.patch("scripts.aws_target.cloud_gate_run.route", side_effect=AssertionError("unexpected cloud route")),
               contextlib.redirect_stdout(output), contextlib.redirect_stderr(output)):
             try:
                 for _slot in range(2):
@@ -1113,7 +1113,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
         output = io.StringIO()
         with (mock.patch.dict(os.environ, self.environment),
               contextlib.ExitStack() as blocked, contextlib.redirect_stdout(output)):
-            _ = blocked.enter_context(mock.patch("scripts.aws_target.cloud_gate.route",
+            _ = blocked.enter_context(mock.patch("scripts.aws_target.cloud_gate_run.route",
                                                  side_effect=AssertionError("unexpected cloud route")))
             for name in ("PassedTreeLedger", "record_gate_run"):
                 _ = blocked.enter_context(mock.patch.object(gate, name, side_effect=AssertionError(name)))

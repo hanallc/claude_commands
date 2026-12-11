@@ -8266,7 +8266,7 @@ class PlacementRestartTests(unittest.TestCase):
 
 class AwsGateReportingTests(unittest.TestCase):
     def test_aws_machine_failure_keeps_placement_until_a_gate_reports_a_verdict(self) -> None:
-        from scripts.aws_target import cloud_gate, gate_dispatch, ledger
+        from scripts.aws_target import cloud_gate, cloud_gate_run, gate_dispatch, ledger
         from scripts.build_queue import first_step
         from scripts.build_queue.placement_test_support import (
             PlacementFixture, aws_gate_request, coordinator_holder, local_candidate, placement_request,
@@ -8299,8 +8299,8 @@ class AwsGateReportingTests(unittest.TestCase):
                     book.resolve_gate(folder.name, ledger.GateTerminated(int(fixture.clock.now()), "i-ended"))
 
                 # A failed last launch can follow other boxes that used the retry limit.
-                fault = (cloud_gate.CloudMachineFailure("The machine lost its verdict") if local else
-                         cloud_gate.CloudMachineFailure("The Spot interruption retry limit is reached", "aws_closed"))
+                fault = (cloud_gate_run.CloudMachineFailure("The machine lost its verdict") if local else
+                         cloud_gate_run.CloudMachineFailure("The Spot interruption retry limit is reached", "aws_closed"))
                 if not local:
                     cloud_gate.save(folder / "outcome.json", cloud_gate.worker_declined(fault))
                     settle_launch()
@@ -8356,20 +8356,20 @@ class AwsGateReportingTests(unittest.TestCase):
                         status = verdict
                     else:
                         if placed == assignment:
-                            dispatch = cloud_gate.AssignedCloudGate(binding, holder)
+                            dispatch = cloud_gate_run.AssignedCloudGate(binding, holder)
                             outcome = fault
                         else:
                             next_binding, _ = scaler_launch(fixture, request, placed)
-                            dispatch = cloud_gate.AssignedCloudGate(next_binding, coordinator_holder(placed))
+                            dispatch = cloud_gate_run.AssignedCloudGate(next_binding, coordinator_holder(placed))
                             ledger.CostLedger(next_binding.directory).resolve_gate(
                                 placed.attempt, ledger.GateTerminated(int(fixture.clock.now()), "i-replacement"))
-                            outcome = cloud_gate.CloudCompleted(run)
-                        with (mock.patch.object(cloud_gate, "begin_assigned_gate", return_value=dispatch),
-                              mock.patch.object(cloud_gate, "run", return_value=outcome)):
+                            outcome = cloud_gate_run.CloudCompleted(run)
+                        with (mock.patch.object(cloud_gate_run, "begin_assigned_gate", return_value=dispatch),
+                              mock.patch.object(cloud_gate_run, "run", return_value=outcome)):
                             try:
-                                result = cloud_gate.route(fixture.root, mode=gate_runner.SuiteMode.GATE, full=True,
+                                result = cloud_gate_run.route(fixture.root, mode=gate_runner.SuiteMode.GATE, full=True,
                                                          module_time_limit_s=10, assignment=placed)
-                            except cloud_gate.AwsGateUnavailable as error:
+                            except cloud_gate_run.AwsGateUnavailable as error:
                                 status = error.status
                             else:
                                 status = int(not result.passed)

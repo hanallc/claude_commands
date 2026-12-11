@@ -15,6 +15,7 @@ import argparse
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
+import ast
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -48,6 +49,10 @@ from scripts.message.session_send import send_argv
 from scripts.notify import push_texts
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.code_version import changed_since, loaded_source_paths, source_version
+
+from scripts.aws_target.controller_lock import ledger_writer
+
+LEDGER_WRITER_PROTOCOL = 3
 
 
 SNAPSHOT_ERROR_PATTERNS = (
@@ -1055,12 +1060,12 @@ def main() -> int:
     _ = parser.add_argument('--settings', type=Path)
     _ = parser.add_argument('--directory', type=Path)
     _ = parser.add_argument('--hours', type=float, help='Look back this many hours for gate-lock-timings (default: 24).')
-    _ = parser.add_argument('--apply', action='store_true', help='Apply the ledger migration (available in part 2b).')
+    _ = parser.add_argument('--apply', action='store_true', help='Apply the ledger migration.')
     args = parser.parse_args(namespace=RefreshArguments())
-    if args.apply:
-        parser.error('Ledger migration with --apply requires part 2b')
+    if args.apply and args.command != 'migrate-ledger':
+        parser.error('--apply requires migrate-ledger')
     if args.command == 'migrate-ledger':
-        return report_ledger_migration(args.directory, args.settings, int(time.time()))
+        return report_ledger_migration(args.directory, args.settings, int(time.time()), apply=args.apply)
     if args.command == 'gate-lock-timings':
         if args.hours <= 0 or not isfinite(args.hours * 3600):
             parser.error('--hours must be a finite positive number of hours')
@@ -1069,19 +1074,22 @@ def main() -> int:
         from scripts.aws_target.open_gates import report
         return report(args.directory, int(time.time()))
     if args.command == 'snapshot':
-        return hourly(args.settings, args.directory)
+        with ledger_writer(args.directory):
+            return hourly(args.settings, args.directory)
     if args.command == 'serve':
         return serve(args.settings, args.directory)
     if args.command == 'cpu-gate-image-check':
         if (isinstance(aws_switch('claude-aws', 'hana-gpu'), AwsOn)
                 and isinstance(key_refusal.read(args.directory), key_refusal.NoKeyRefusal)):
-            cpu_gate_image_alert_tick(args.settings, args.directory)
+            with ledger_writer(args.directory):
+                cpu_gate_image_alert_tick(args.settings, args.directory)
         return 0
     if args.command == 'cpu-gate-image-preview':
         count, failures = cpu_gate_image_check(conf.read(args.settings))
         print(cpu_gate_image_alert_text(failures) if failures else f'CPU gate images are in all {count} gate regions.')
         return 0
-    return controller_tick(args.settings, args.directory)
+    with ledger_writer(args.directory):
+        return controller_tick(args.settings, args.directory)
 
 
 class RefreshArguments(argparse.Namespace):
@@ -1094,10 +1102,19 @@ class RefreshArguments(argparse.Namespace):
         self.apply: bool = False
 
 
-def report_ledger_migration(directory: Path, settings_path: Path, now: int) -> int:
-    """Check a local ledger copy and report the installed writers that block migration."""
-    installed = Path.home() / '.claude' / 'scripts' / 'aws_target'
-    # These entry points share the installed ledger. Part 2b must enable their writes.
+def _has_ledger_writer_protocol(path: Path) -> bool:
+    try:
+        source = ast.parse(path.read_text(), filename=str(path))
+    except (OSError, ValueError, SyntaxError):
+        return False
+    for node in source.body:
+        if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == 'LEDGER_WRITER_PROTOCOL'
+                                                for target in node.targets):
+            return isinstance(node.value, ast.Constant) and node.value.value == LEDGER_WRITER_PROTOCOL
+    return False
+
+
+def _ledger_writer_blockers(installed: Path, *, require_all: bool) -> dict[str, str]:
     writers = {
         'aws_target.py': 'builder state, prices, inventories, bills, and limit notices',
         'aws_trial.py': 'CPU and paired trial bookings',
@@ -1108,15 +1125,37 @@ def report_ledger_migration(directory: Path, settings_path: Path, now: int) -> i
         'measurement.py': 'account bill refresh',
         'teardown.py': 'resource removal and inventory',
     }
+    shared = tuple(installed / name for name in ('ledger.py', 'controller_lock.py'))
+    shared_ready = all(_has_ledger_writer_protocol(path) for path in shared)
+    blockers = {str(installed / script): purpose for script, purpose in writers.items()
+                if (require_all or (installed / script).is_file())
+                and (not shared_ready or not _has_ledger_writer_protocol(installed / script))}
+    return blockers
+
+
+def report_ledger_migration(directory: Path, settings_path: Path, now: int, *, apply: bool = False) -> int:
+    """Compare a local copy or apply a verified migration to the selected folder."""
+    installed = Path.home() / '.claude' / 'scripts' / 'aws_target'
+
+    def verify_writers() -> None:
+        blockers = _ledger_writer_blockers(installed, require_all=True)
+        if blockers:
+            raise ledger.LedgerUnavailable('Install version 3 writers before migration. ' + ', '.join(blockers))
+
     try:
-        report, matches = ledger.CostLedger(directory.resolve()).gate_start_migration_report(
-            settings_path, conf.read_or_repository('cloud_gate'), now)
+        book = ledger.CostLedger(directory.resolve())
+        gate_settings = conf.read_or_repository('cloud_gate')
+        if apply:
+            report = book.apply_gate_start_migration(settings_path.resolve(), gate_settings, now,
+                                                     verify_writers=verify_writers)
+            matches = True
+        else:
+            report, matches = book.gate_start_migration_report(settings_path.resolve(), gate_settings, now)
     except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
-        print(f'Ledger migration dry run failed. {error}', file=sys.stderr)
+        operation = 'apply' if apply else 'dry run'
+        print(f'Ledger migration {operation} failed. {error}', file=sys.stderr)
         return 1
-    report['installed_writers_without_version_3'] = {
-        str(installed / script): purpose for script, purpose in writers.items() if (installed / script).is_file()
-    }
+    report['installed_writers_without_version_3'] = _ledger_writer_blockers(installed, require_all=apply)
     print(json.dumps(report, indent=2))
     return 0 if matches else 1
 

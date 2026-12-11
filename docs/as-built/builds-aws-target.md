@@ -353,6 +353,9 @@ Guest expiry and the AWS expiry function remain independent termination controls
 AWS failures can delay termination beyond the configured expiry and confirmation timeout.
 Gate units also use `ExecStopPost` with `cloud_gate --cleanup`.
 Trials and gate runs use the same attempt cleanup code in `cloud_gate.py`.
+The gate process routes a run through `cloud_gate_run.py`.
+The worker, cleanup and reconcile units run `cloud_gate.py`, which does not import the gate process code.
+The `scaler_reading` child reads availability from `gate_availability.py`, which imports only the code of that check.
 The caller records the exact unit name before it submits a worker or a cleanup command.
 A plain file in the attempt folder stores the registration.
 A detached run keeps a link to the registration in its runtime directory.
@@ -753,7 +756,18 @@ Confirmed termination retries use the same termination evidence.
 It checks the source locks to settle abandoned GPU copies in the comparison.
 It releases the reserve for an abandoned copy with no parts at risk.
 It reports the exact spending totals, admission decisions, and installed writers that need version 3 support.
-`--apply` requires part 2b.
+Version 3 account writes save an immutable revision in SQLite.
+The JSON record selects the current revision and marks spending totals stale after an account change.
+The writer checks the spending inputs before it replaces JSON.
+An archive allowance update uses the booking number and preserves the confirmed end facts.
+Install the version 3 writers and stop any processes that loaded older writer code before using `--apply`.
+The migration fences new writers and drains writers that hold the shared account lock.
+It saves a checksummed backup of version 2 and the inputs used to price it.
+It restores that backup into scratch space and runs the same comparison as the dry run.
+It publishes and syncs SQLite before it replaces `cost-ledger.json`.
+The JSON replacement selects version 3.
+If the final sync fails, the fence stays until a later apply verifies the published pair.
+Keep the verified version 2 backup for recovery.
 An older request uses the record's spending time if that time is later.
 The start record stores the closed charges for trials with open bookings.
 The worker uses that subtotal while the spending inputs match.
@@ -918,7 +932,7 @@ Each Merge tests entry must be gate.py; if one is not, the run stops before any 
 
 1. `first_step` puts the gate words in the placement request. Admission reads the scope from those words, so the wire does not change.
 2. Admission keeps one scaler reading and one spending answer for each scope type.
-3. `cloud_gate.run` writes the words in the worker request key `outside_daily_limit`.
+3. `cloud_gate_run.run` writes the words in the worker request key `outside_daily_limit`.
 4. The worker books the run with the scope. The ledger saves `outside_daily_limit` on the reservation only for a marked run.
 5. The daily count of every check leaves out the charges of marked runs (source `gate:<attempt>`). The guard does the same for open runs.
 
@@ -1423,6 +1437,10 @@ Reports and the AWS page read the checkpointed database when it is present and v
 They read newer rows from the journal and scan the journal if they cannot use the checkpoint.
 Reports and the AWS page never write to the state directory when reading launch history.
 The index selects recent rows by time and matches outcomes to launches by attempt ID.
+The index keeps one database row for each journal row, with its time, attempt, first launch and capacity fields.
+A read selects only the rows of its time window or its attempts through SQL.
+A run keeps no row in memory for each past start. It keeps only the journal rows after the indexed end.
+An index with the old layout fails the read, and the next ranking read rebuilds it from the journal.
 The index stores the file identity, end offset, and the offset and SHA-256 digest of the last complete indexed row.
 When the same file grows, the reader verifies that row before it decodes the new rows.
 The reader reads the source journal after a replacement, truncation, failed match, or index damage.

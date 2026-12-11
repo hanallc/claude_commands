@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from scripts.aws_target.gate_dispatch import GateDispatchBinding
     from scripts.aws_target.ledger import GateSpendingReader
 
-PROVIDER_MODULE = "scripts.aws_target.cloud_gate"
+PROVIDER_MODULE = "scripts.aws_target.gate_availability"
 UNAVAILABLE_PROVIDER = "AWS availability is unavailable"
 SPENDING_UNAVAILABLE = "AWS spending evidence is unavailable."
 _PYTHON = Path(__file__).resolve().parents[1] / "lib" / "py"

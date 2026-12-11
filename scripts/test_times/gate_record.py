@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import suppress
+from contextlib import closing, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum, auto
@@ -20,6 +20,7 @@ import sys
 import time
 from typing import Final, Literal, NotRequired, TypedDict, cast, get_args
 
+from scripts.buildlog import store
 from scripts.buildlog.store import CLOUD_GATE_SOURCE
 from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
@@ -854,6 +855,21 @@ def history_time_limit(connection: sqlite3.Connection, vcpus: int, modules: Sequ
     if medians:
         return GateTimeLimit(factor * max(max(medians), sum(medians) / jobs), factor)
     return NoGateTimeLimit(f"no passing module history for {vcpus} vCPUs")
+
+
+def read_time_limit(vcpus: int, modules: Sequence[str], jobs: int,
+                    targeted: bool) -> GateTimeLimit | NoGateTimeLimit:
+    """Read the report index and rebuild an index without the vCPU column."""
+    from scripts.buildlog import index
+
+    path = index.index_path()
+    if not path.exists() and not any(store.root().glob("*/*.jsonl")):
+        with closing(sqlite3.connect(":memory:")) as connection:
+            index.create_schema(connection)
+            return history_time_limit(connection, vcpus, modules, jobs, targeted)
+    _ = index.update()
+    with closing(sqlite3.connect(index.read_only_path_uri(path), uri=True)) as connection:
+        return history_time_limit(connection, vcpus, modules, jobs, targeted)
 
 
 def used_reads_due(connection: sqlite3.Connection, day_start: datetime) -> bool:

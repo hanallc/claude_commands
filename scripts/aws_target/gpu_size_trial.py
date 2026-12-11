@@ -46,7 +46,7 @@ from urllib.parse import quote
 from uuid import uuid4
 from xml.etree import ElementTree
 
-from scripts.aws_target import cloud_gate, ledger, machines, run_cost, s3_presign
+from scripts.aws_target import cloud_gate, cloud_gate_run, ledger, machines, run_cost, s3_presign
 from scripts.aws_target.aws_cli import AwsExecutor, aws_error_code, execute_command
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock, largest_gate_vcpus, spot_quota
 from scripts.aws_target.config import SpendingSettings, gate_deployment, money, read_settings, trial_spot_policy
@@ -70,6 +70,10 @@ from scripts.lib.process_group import _send_checked_group  # pyright: ignore[rep
 from scripts.mac_test import claim_state
 from scripts.production import gate
 from scripts.production.gate_modules import GateRefused
+
+from scripts.aws_target.controller_lock import ledger_writer
+
+LEDGER_WRITER_PROTOCOL = 3
 
 
 @dataclass(frozen=True)
@@ -2019,7 +2023,7 @@ def request_assigned_gpu_cleanup(trial: str) -> None:
         cloud_gate.start_reconcile_service(cloud_gate.reconcile_command(directory, start_only=True),
             cloud_gate.settings().number('api_timeout_s'), existing_unit='cloud-gate-reconcile')
     except (OSError, ValueError, RuntimeError, KeyError, TypeError, ArithmeticError, subprocess.SubprocessError) as error:
-        cloud_gate.warn_reconcile_start_once(trial, error)
+        cloud_gate_run.warn_reconcile_start_once(trial, error)
 
 
 def stop_assigned_gpu_service(trial: str) -> int:
@@ -2048,7 +2052,7 @@ def start_service(folder: Path, directory: Path, settings_path: Path,
         arguments = ['--worker', str(folder), '--directory', str(directory), '--settings', str(settings_path)]
         if assigned:
             arguments.append('--assigned')
-        command = cloud_gate.service_command('scripts.aws_target.gpu_size_trial', arguments, gpu_service_name(trial))
+        command = cloud_gate_run.service_command('scripts.aws_target.gpu_size_trial', arguments, gpu_service_name(trial))
         if assigned and 'BUILD_TARGETS_STATE_DIR' in os.environ:
             command.insert(1, f'--setenv=BUILD_TARGETS_STATE_DIR={target_config.build_targets_state_root()}')
         if isinstance(nextest_request(prepared.fields), HanaGpuRequest):
@@ -5746,17 +5750,8 @@ class GpuTrialWorker:
         if result.archive_region != ledger.text(request, 'archive_region'):
             raise ValueError('The stored archive has the wrong bucket region')
         allowance = ArchiveAllowance.from_fields(request['archive_allowance'])
-        with self.gates.book.transaction() as state:
-            for index, booking in enumerate(state.gate_reservations):
-                if booking.attempt == result.attempt:
-                    if result.archive_bytes > booking.root_gib * 1024**3:
-                        raise ValueError('The archive exceeds the booked root volume size')
-                    actual = allowance.for_size(result.archive_bytes)
-                    priced = (ledger.GateAllowance(actual, 'Hana archive measured size')
-                              if isinstance(booking.state, ledger.GateTerminated) else booking.booked_allowance)
-                    state.gate_reservations[index] = replace(booking, allowance_usd=actual, booked_allowance=priced)
-                    return
-            raise ValueError('The Hana archive has no booking')
+        self.gates.book.settle_archive_allowance(result.attempt, result.archive_bytes,
+                                                allowance.for_size(result.archive_bytes))
 
 
 def online_main(arguments: Sequence[str]) -> int:
@@ -5793,7 +5788,8 @@ def online_main(arguments: Sequence[str]) -> int:
             execution = gpu_execution_lock(controller, folder.name)
             regional = assigned and ((execution != controller and (execution / 'controller.lock').is_file())
                 or uses_regional_gpu_claim(folder.name))
-            with (regional_gpu_controller(controller, folder.name) if regional else control_lock(controller),
+            with (ledger_writer(directory),
+                  regional_gpu_controller(controller, folder.name) if regional else control_lock(controller),
                   held_trial(folder)):
                 wait_file = folder / GPU_INPUT_WAIT_NAME
                 try:
@@ -5821,8 +5817,9 @@ def online_main(arguments: Sequence[str]) -> int:
                 if isinstance(mode, HanaGpuRequest):
                     cloud_gate.save(cleanup_receipt(folder), {'trial': folder.name})
                 return 0
-        deployment = gate_deployment(directory / 'gate-deployment.json', api.region)
-        worker.execute(folder, deployment, assigned=assigned)
+        with ledger_writer(directory):
+            deployment = gate_deployment(directory / 'gate-deployment.json', api.region)
+            worker.execute(folder, deployment, assigned=assigned)
         return 0
     except (OSError, ValueError, KeyError, AwsUnavailable, subprocess.SubprocessError) as error:
         print('GPU size trial refused: ' + str(error), file=sys.stderr)

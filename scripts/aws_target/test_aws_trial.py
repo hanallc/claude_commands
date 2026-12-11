@@ -32,7 +32,7 @@ import unittest
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
-from scripts.aws_target import admin_secrets, aws_trial as trial, cloud_gate, gate_box, gate_source, ledger
+from scripts.aws_target import admin_secrets, aws_trial as trial, cloud_gate, cloud_gate_run, gate_box, gate_source, ledger
 from scripts.aws_target.ledger_test_support import CostFixture, install_aws_fixture_settings, override_fixture_settings, text_setting
 from scripts.aws_target.aws_target import AwsCli
 from scripts.build_queue.admission_jobs import StepJob
@@ -1123,7 +1123,7 @@ else:
 
     def guest(self, *, limit: float | None = None, private: bool = False, missing_package: bool = False
               ) -> tuple[dict[str, object], list[dict[str, object]]]:
-        from scripts.aws_target import gate_box, cloud_gate
+        from scripts.aws_target import cloud_gate, gate_box
         box = self.root / 'box'
         box.mkdir()
         guest_deadline_s = 600
@@ -1457,8 +1457,12 @@ printf '%s\\n' "$TRIAL_SERVICE_STATE"
     def test_paired_live_caller_reserves_and_launches(self) -> None:
         self.check_paired_caller('stays_live')
 
+    def test_paired_worker_reserves_and_settles_in_the_compact_ledger(self) -> None:
+        self.check_paired_caller('stays_live', compact=True)
+
     def check_paired_caller(self, caller_exit: Literal['before_reserve', 'after_reserve', 'after_first_launch',
-                                                     'stays_live'], *, closed_stderr: bool = False) -> None:
+                                                     'stays_live'], *, closed_stderr: bool = False,
+                            compact: bool = False) -> None:
         cohort = self.root / 'trials' / 'trial'
         attempts = ('first', 'second') if caller_exit == 'after_first_launch' else ('first',)
         second_decided = multiprocessing.get_context('fork').Event()
@@ -1473,6 +1477,11 @@ printf '%s\\n' "$TRIAL_SERVICE_STATE"
         book = ledger.CostLedger(self.state)
         book.record_inventory(ledger.ResourceInventory(int(time.time()),
             (ledger.PricedResource('fixture', Decimal(0)),), 'fixture'))
+        if compact:
+            staged = self.root / 'compact'
+            ledger.CostLedger.migrate_gate_start_copy(self.state, staged, self.settings, int(time.time()))
+            _ = (staged / ledger.GATE_BOOKING_HISTORY_NAME).replace(self.state / ledger.GATE_BOOKING_HISTORY_NAME)
+            _ = (staged / book.path.name).replace(book.path)
 
         def module(folder: Path, _directory: Path, _settings: Path, connection: trial.LaunchBarrier,
                    *, group: CloudGroup) -> None:
@@ -1669,12 +1678,12 @@ printf '%s\\n' "$TRIAL_SERVICE_STATE"
         trial_group = CloudGroup('trial', 3, now, Owner(1, 'fixture'))
         worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-1', 1), ledger.CostLedger(self.state),
             self.settings, sidecar, clock=lambda: now)
-        slot = cloud_gate.CloudReservation(sidecar)
+        slot = cloud_gate_run.CloudReservation(sidecar)
         events: list[object] = []
 
         @contextmanager
         def reserve(repo: Path, path: Path, job: gate.SuiteMode | StepJob, *,
-                    group: CloudGroup) -> Generator[cloud_gate.CloudReservation]:
+                    group: CloudGroup) -> Generator[cloud_gate_run.CloudReservation]:
             self.assertEqual((repo, path, job, group),
                 (folder, sidecar, trial.PAIRED_TRIAL_JOB, trial_group))
             yield slot
@@ -1699,7 +1708,7 @@ printf '%s\\n' "$TRIAL_SERVICE_STATE"
             return {'status': 'complete'}
 
         with (mock.patch.object(cloud_gate, 'GateWorker', return_value=worker),
-              mock.patch.object(cloud_gate, 'cloud_reservation', side_effect=reserve),
+              mock.patch.object(cloud_gate_run, 'cloud_reservation', side_effect=reserve),
               mock.patch.object(worker, 'execute', side_effect=execute),
               mock.patch.object(trial, 'cleanup_trial', return_value=True)):
             trial.paired_module(folder, self.state, self.settings, Barrier(), group=trial_group)
