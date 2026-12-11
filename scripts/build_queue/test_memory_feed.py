@@ -1571,6 +1571,18 @@ document.getElementById("result").textContent =
                                   for place in (1, 2)])
                 self.assertEqual([row.get("place") for row in rows], [1, 2])
 
+    def test_a_memory_wait_reason_shows_the_need_in_gib(self) -> None:
+        # List 2698: the row said "needs 17712046080.0 GiB" because the need went in as bytes.
+        base = with_wait_reason(captured_reading(), admission_records.NeedsMemory())
+        first, = base.view.waiting
+        first = replace(first, need=int(16.5 * admission_records.GIB))
+        reading = replace(base, view=replace(base.view, waiting=(first,)))
+        with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)):
+            page = memory_feed.reading()
+        row, = [row for row in page["waiters"] if row.get("pid") == first.pid]
+        self.assertRegex(str(row.get("reason")), r"^natedev: needs \d+\.\d GiB of memory; \d+\.\d GiB is free$")
+        self.assertIn(f"needs {row.get('need', 0.0):.1f} GiB of memory", str(row.get("reason")))
+
     def machine_move_pages(self) -> tuple[memory_feed.MemoryPage, memory_feed.MemoryPage]:
         base = with_wait_reason(captured_reading(), admission_records.NeedsMemory())
         first, = base.view.waiting
