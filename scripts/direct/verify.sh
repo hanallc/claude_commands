@@ -243,8 +243,11 @@ set -euo pipefail
 if [[ -n "${WAIT_RESUME:-}" ]]; then
     resume_file=$WAIT_RESUME
     unset WAIT_RESUME
-    if [[ ! -f "$resume_file" || ! -O "$resume_file" || -L "$resume_file" ]] ||
-        ! IFS= read -r resume_owner < "$resume_file" || [[ "$resume_owner" != "verify_wait_owner=$$" ]]; then
+    if [[ ! -f "$resume_file" || ! -O "$resume_file" || -L "$resume_file" ]] || ! {
+        IFS= read -r resume_owner && IFS= read -r resume_start
+    } < "$resume_file" || [[ "$resume_owner" != "verify_wait_owner=$$" ]] ||
+        ! current_start=$("${BASH_SOURCE[0]%/*}/../lib/py" "${BASH_SOURCE[0]%/*}/step_record.py" start "$$" 2>/dev/null) ||
+        [[ -z "$current_start" || "$resume_start" != "verify_wait_start=$current_start" ]]; then
         printf 'verify.sh: cannot read the wait state for process %s\n' "$$" >&2
         exit 2
     fi
@@ -4270,7 +4273,7 @@ save_verify_wait_state() (
         variables+=("$variable")
     done < <(compgen -v)
     {
-        printf 'verify_wait_owner=%s\n' "$$"
+        printf 'verify_wait_owner=%s\nverify_wait_start=%s\n' "$$" "${VERIFY_WAIT_OWNER_START:-}"
         declare -p exit_diagnostics "${variables[@]}"
         declare -f
     } > "$1"
@@ -4322,6 +4325,10 @@ exec_verify_wait() {
     local state_file finish stop wait_pid=$2
     local waiter="$VERIFY_START_DIR/../lib/wait.sh"
     [[ -r "$waiter" ]] || return 1
+    if [[ -z "${VERIFY_WAIT_OWNER_START:-}" ]]; then
+        VERIFY_WAIT_OWNER_START=$(verify_helper "$STEP_RECORD_SCRIPT" start "$$") || return $?
+        [[ -n "$VERIFY_WAIT_OWNER_START" ]] || return 1
+    fi
     state_file=$(mktemp "$HOLD_WAIT_DIR/wait-state.XXXXXX") || return $?
     local VERIFY_WAIT_SECONDS=$SECONDS VERIFY_WAIT_STARTED=${BASH_MONOSECONDS:-$EPOCHSECONDS}
     local VERIFY_WAIT_KIND=$1 VERIFY_WAIT_STATUS_PATH=$3 VERIFY_WAIT_SAMPLE_PATH=${4:-} VERIFY_WAIT_PENDING_PATH=${5:-}
