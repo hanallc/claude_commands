@@ -212,6 +212,7 @@ from scripts.build_targets.target_config import (
     SshTarget,
     WRITES_TREE,
     StepRoute,
+    local_target,
     read_targets,
 )
 from scripts.direct.step_selection import Pinned, ROUTED, TargetSelection
@@ -1689,14 +1690,6 @@ LOCAL_HOLD_WAIT: ContextVar[LocalHoldWait | NoActiveLocalHoldWait] = ContextVar(
 def wait_sleep(seconds: float) -> None:
     # Keep the existing wait boundary; its owner selects notifications or polling.
     LOCAL_HOLD_WAIT.get().wait(seconds)
-
-
-def local_target() -> LocalTarget:
-    """Return the one local target: the home machine, which runs the build queue."""
-    local = tuple(target for target in read_targets() if isinstance(target, LocalTarget))
-    if len(local) != 1:
-        raise ConfigError(f"targets: expected one local target, found {len(local)}")
-    return local[0]
 
 
 # wait-local's status when its leave hook found another target free: the call

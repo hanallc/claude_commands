@@ -3237,6 +3237,19 @@ def episode_constraints(first: placement.PlacementConstraints,
     return first
 
 
+def _linux_only_after_mac(target: str, constraints: placement.PlacementConstraints) -> bool:
+    """True when the macOS target skips Linux-only code of the package: the queue's own natedev-coverage check."""
+    from scripts.build_targets import build_targets
+
+    try:
+        registry = conf.read("build_targets")
+        targets = {item.name: item for item in target_config.read_targets(configuration=registry)}
+        return target in build_targets.local_followup_targets(constraints, targets, Path(constraints.repository),
+                                                                 constraints.package)
+    except (OSError, conf.Unusable):
+        return False
+
+
 class AdmissionServer:
     def __init__(self, state_dir: Path, clock: Clock, readings: Readings, proc: Proc, *,
                  fault: Callable[[str], None] = _no_fault, socket_path: Path | None = None,
@@ -3269,7 +3282,7 @@ class AdmissionServer:
             else _staff_member)
         # List 2602: the queue's own natedev-coverage check, which proves a Linux-only step after a Mac step.
         self.linux_only_after_mac: Callable[[str, placement.PlacementConstraints], bool] = (
-            linux_only_after_mac if linux_only_after_mac is not None else named_machines.linux_only_after_mac)
+            linux_only_after_mac if linux_only_after_mac is not None else _linux_only_after_mac)
         self.socket_path: Path = socket_path if socket_path is not None else wire.admission_socket_path()
         self.waiters: dict[str, WaitingAdmission] = {}
         self.verify_run_slots: dict[str, VerifyRunSlot] = {}

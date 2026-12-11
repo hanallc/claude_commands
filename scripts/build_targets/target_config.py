@@ -504,6 +504,14 @@ def read_targets(path: Path | None = None, *, selected: str = "", target_name: s
         purpose=purpose, configuration=configuration) if not isinstance(target, ScalerTarget))
 
 
+def local_target() -> LocalTarget:
+    """Return the one local target: the home machine, which runs the build queue."""
+    local = tuple(target for target in read_targets() if isinstance(target, LocalTarget))
+    if len(local) != 1:
+        raise ConfigError(f"targets: expected one local target, found {len(local)}")
+    return local[0]
+
+
 def read_registered_targets(path: Path | None = None, *, selected: str = "", target_name: str = "",
                             purpose: RegistryRead = RegistryRead.REQUIRE_SETTINGS_FILES,
                             configuration: conf.ConfigRead | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT

@@ -264,9 +264,7 @@ def writes_tree(request: wire.PlacementRequest) -> bool:
 
 def local_machine() -> str:
     """The machine that runs the queue: a local route of the caller's own choice names it."""
-    from scripts.build_targets import build_targets
-
-    return build_targets.local_target().name
+    return target_config.local_target().name
 
 
 def pinned_request(request: wire.PlacementRequest, permission: wire.MachinePermission
@@ -301,20 +299,6 @@ def fact_refusal(fact: target_config.StepFact, why: str) -> str:
 def fact_machine(fact: target_config.StepFact) -> str:
     """The machine a step fact sends a step to; a producer's permission for that machine also allows the fact."""
     return target_config.MAC_TARGET if fact == target_config.StepFact.MACOS else local_machine()
-
-
-def linux_only_after_mac(target: str, constraints: placement.PlacementConstraints) -> bool:
-    """True when the macOS target skips Linux-only code of the package: the queue's own natedev-coverage check."""
-    from scripts.build_targets import build_targets
-    from scripts.lib import conf
-
-    try:
-        registry = conf.read("build_targets")
-        targets = {item.name: item for item in target_config.read_targets(configuration=registry)}
-        return target in build_targets.local_followup_targets(constraints, targets, Path(constraints.repository),
-                                                                 constraints.package)
-    except (OSError, conf.Unusable):
-        return False
 
 
 def copy_of(copy: Sequence[str], parent: Sequence[str]) -> bool:
