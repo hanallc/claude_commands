@@ -170,6 +170,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "AWS sets the daily Spot placement configuration limit.",
     ),
     InternalLiteral(
+        "scripts/aws_target/ledger.py", "_GATE_START_TARGET_BYTES",
+        "Use the fixed 32 KiB size target for the compact gate record.",
+    ),
+    InternalLiteral(
         "scripts/aws_target/ledger.py", "_JOURNAL_BLOCK_BYTES",
         "Read the gate journal in 1 MiB blocks to bound the memory of one read.",
     ),

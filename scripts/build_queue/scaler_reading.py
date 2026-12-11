@@ -8,7 +8,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
-from functools import partial
 from importlib import import_module
 import os
 from pathlib import Path
@@ -84,14 +83,9 @@ def aws_gate_spending(bindings: tuple[GateDispatchBinding, ...], now: int, *,
     from scripts.lib import conf
 
     try:
-        if spending_reader is None:
-            book = aws_ledger.CostLedger(target_config.ssh_target_state_directory("aws").resolve())
-            evidence = book.read_snapshot()
-            decide = partial(book.gate_booking_refusal, evidence)
-        else:
-            snapshot = spending_reader.read_snapshot()
-            evidence = snapshot.evidence
-            decide = partial(spending_reader.gate_booking_refusal, snapshot)
+        reader = spending_reader or aws_ledger.GateSpendingReader(target_config.ssh_target_state_directory("aws").resolve())
+        snapshot = reader.read_snapshot()
+        evidence = snapshot.evidence
         booked = {row.attempt for row in evidence.gate_reservations if aws_ledger.gate_is_open(row)}
         values = conf.read_or_repository("cloud_gate")
         granted = aws_ledger.gate_booking(values, "placement-preview", now, now + values.whole("lifetime_minutes") * 60)
@@ -106,7 +100,7 @@ def aws_gate_spending(bindings: tuple[GateDispatchBinding, ...], now: int, *,
                 if record.state != "prelaunch" or any(folder.name in booked for folder in record.folders):
                     continue
             evidence.gate_reservations.append(replace(granted, attempt=binding.claim.claim_id))
-        reason = decide(account_settings_path(), replace(granted, daily_limit=daily_limit))
+        reason = reader.gate_booking_refusal(snapshot, account_settings_path(), replace(granted, daily_limit=daily_limit))
     except aws_ledger.SpendingInputsChanged as error:
         return placement.EvidenceNeeded(str(error))
     except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
