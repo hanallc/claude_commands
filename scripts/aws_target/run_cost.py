@@ -4,9 +4,9 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from enum import Enum
 import json
 from pathlib import Path
@@ -82,8 +82,6 @@ def scopes() -> tuple[RunScope, ...]:
             RunScope('test-affected', 'Targeted runs', 'targeted test', ('test-affected',)),
             RunScope('both', 'Both', 'run', KINDS))
 
-# AWS had no Spot box for this type and zone at this price.
-ZONE_REFUSALS = frozenset({'InsufficientInstanceCapacity', 'InsufficientSpotCapacity', 'SpotMaxPriceTooLow'})
 # The region has no Spot quota room.
 QUOTA_REFUSALS = frozenset({'MaxSpotInstanceCountExceeded', 'VcpuLimitExceeded'})
 
@@ -261,7 +259,7 @@ def box_hours(book: ledger.CostLedger, start: datetime, end: datetime, home: str
 
 
 def counted_gate_running_interval(reservation: ledger.GateReservation) -> tuple[int, int] | None:
-    """Select the interval to compare with the settled bill."""
+    """Select the billable running interval to compare with the settled bill."""
     if not isinstance(reservation.state, ledger.GateTerminated):
         return None
     end = reservation.termination_observed_at
@@ -271,14 +269,22 @@ def counted_gate_running_interval(reservation: ledger.GateReservation) -> tuple[
     start = reservation.running_started_at
     if start is None:
         start = reservation.guest_boot_at
-    return (start, end) if start is not None else None
+    if start is None:
+        return None
+    if reservation.termination_reason_code in ledger.SPOT_INTERRUPTION_CODES:
+        interrupted = reservation.spot_interruption_observed_at
+        if interrupted is None:
+            interrupted = end
+        if start <= interrupted < start + 3600:
+            return None
+    return start, end
 
 
 def _box_hours(snapshot: ledger.LedgerEvidence, start: datetime, end: datetime, home: str,
                builder: str) -> dict[DayKey, Decimal]:
-    """The recorded box hours of each type, region and UTC day in [start, end).
+    """The expected billable hours of each type, region and UTC day in [start, end).
 
-    Count each closed gate's running interval.
+    Count each closed gate's billable running interval.
     Count the builder from each running observation to the next other state."""
     hours: dict[DayKey, Decimal] = defaultdict(Decimal)
     def add(size: str, region: str, left: int, right: int) -> None:
@@ -409,6 +415,109 @@ class RunEvidence:
         return price * box / 3600 + refusals * self.refusal_wait_s * wait_usd_per_minute / 60
 
 
+def is_full_gate_step(step: str) -> bool:
+    return step in ('test-all', 'test-nightly')
+
+
+def recorded_gate_step(row: Mapping[str, object]) -> str:
+    """Group nightly with test-all. Return an empty string when the row has no step."""
+    job = row.get('gate_job')
+    if isinstance(job, Mapping):
+        step = cast(Mapping[str, object], job).get('step')
+        if isinstance(step, str):
+            return 'test-all' if is_full_gate_step(step) else step
+    return ''
+
+
+@dataclass(frozen=True)
+class RecordedGateOutcome:
+    instance_type: str
+    region: str
+    step: str
+    ended_at: Decimal
+    box_s: Decimal | NoBoxTimeMeasurement
+    finished: bool
+
+
+def recorded_gate_outcomes(journal: ledger.GateLaunchHistory, start: float, end: float,
+                           home: str) -> Iterator[RecordedGateOutcome]:
+    """Match recent outcomes to their launches, including launches before the window."""
+    for at, row in journal.window(start, end):
+        result = row.get('result')
+        if at >= end or result not in ('finished', EXPIRED_RESULT):
+            continue
+        launch = journal.launches.get(str(row.get('attempt', '')), {})
+        step = recorded_gate_step(launch) or recorded_gate_step(row)
+        size = launch.get('instance_type') or row.get('instance_type')
+        if step not in ('test-all', 'test-affected', 'test-modules') or not isinstance(size, str) or not size:
+            continue
+        ended_at = Decimal(str(row['time']))
+        box: Decimal | NoBoxTimeMeasurement = NoBoxTimeMeasurement()
+        if launch:
+            try:
+                seconds = ended_at - Decimal(str(launch['time']))
+                if seconds.is_finite() and seconds >= 0:
+                    box = seconds
+            except (InvalidOperation, KeyError):
+                pass
+        region = str(launch.get('region') or row.get('region') or home)
+        yield RecordedGateOutcome(size, region, step, ended_at, box, result == 'finished')
+
+
+@dataclass(frozen=True)
+class GateTiming:
+    journal: ledger.GateLaunchHistory
+    span: tuple[int, int]
+    home: str
+    evidence: RunEvidence
+    full_runs_by_type: Counter[str]
+
+
+class _GateTimingCache(local):
+    def __init__(self) -> None:
+        self.latest: GateTiming | None = None
+
+
+_gate_timing_cache = _GateTimingCache()
+
+
+def read_gate_timing(journal: ledger.GateLaunchHistory, now: float, policy: conf.ConfigRead) -> GateTiming:
+    """Read the timing evidence used by placement and pricing."""
+    start = now - policy.whole('run_cost_days') * 86400
+    span = journal.span(start, now)
+    home = policy.text('region')
+    cached = _gate_timing_cache.latest
+    if cached is not None and cached.journal is journal and cached.span == span and cached.home == home:
+        return cached
+    by_region: dict[tuple[str, str, str], list[Decimal]] = defaultdict(list)
+    by_type: dict[tuple[str, str], list[Decimal]] = defaultdict(list)
+    by_mode: dict[str, list[Decimal]] = defaultdict(list)
+    counts: Counter[str] = Counter()
+    last_finished: dict[tuple[str, str, str], Decimal] = {}
+    last_expired: dict[tuple[str, str, str], ExpiredGateRun] = {}
+    for run in recorded_gate_outcomes(journal, start, now, home):
+        if run.step == 'test-modules':
+            continue
+        mode = 'gate' if run.step == 'test-all' else run.step
+        key = run.instance_type, run.region, mode
+        if run.finished:
+            last_finished[key] = max(run.ended_at, last_finished.get(key, run.ended_at))
+            if run.step == 'test-all' and isinstance(run.box_s, Decimal):
+                counts[run.instance_type] += 1
+        elif key not in last_expired or last_expired[key].ended_at < run.ended_at:
+            last_expired[key] = ExpiredGateRun(run.ended_at, run.box_s)
+        if isinstance(run.box_s, Decimal):
+            by_region[key].append(run.box_s)
+            by_type[run.instance_type, mode].append(run.box_s)
+            by_mode[mode].append(run.box_s)
+    expiries = {key: expiry for key, expiry in last_expired.items()
+                if last_finished.get(key, expiry.ended_at) <= expiry.ended_at}
+    evidence = RunEvidence(by_region, by_type, by_mode, {}, {}, Decimal(0), expiries)
+    history = GateTiming(journal, span, home, evidence, counts)
+    _gate_timing_cache.latest = history
+    return history
+
+
 @dataclass(frozen=True)
 class GateRunEstimate:
     instance_type: str
@@ -517,9 +626,15 @@ def current_zone_prices(directory: Path, now: float, max_age: int) -> dict[tuple
 
 
 @dataclass(frozen=True)
+class CapacityPause:
+    seconds: int
+    ends_at: float
+
+
+@dataclass(frozen=True)
 class PlacementRunHistory:
-    """Zone cooldowns and run evidence for placement."""
-    cooling_zones: frozenset[tuple[str, str, str]]
+    """Active pauses and run evidence for placement."""
+    capacity_pauses: Mapping[ledger.GateCapacityPair, CapacityPause]
     interrupted_zones: frozenset[tuple[str, str]]
     run_history: GateRunHistory
 
@@ -546,34 +661,40 @@ class _RunHistoryCache(local):
 _run_history_cache = _RunHistoryCache()
 
 
-def finished_runs_by_type(history: GateRunHistory, mode: str) -> Counter[str]:
-    """Count the finished runs of each instance type for the run kind of mode."""
-    return Counter(run.instance_type for run in history.report.runs if run.mode == mode)
+def _capacity_pauses(journal: ledger.GateLaunchHistory, now: float, first: int, maximum: int
+                     ) -> dict[ledger.GateCapacityPair, CapacityPause]:
+    """Find active pauses without scanning older refusals."""
+    first = min(first, maximum)
+    max_doublings = ((maximum - 1) // first).bit_length()
+    pauses: dict[ledger.GateCapacityPair, CapacityPause] = {}
+    for pair, latest, count in journal.capacity_refusal_streaks(now - maximum, now, max_doublings + 1):
+        seconds = min(maximum, first << (count - 1))
+        ends_at = latest + seconds
+        if now < ends_at:
+            pauses[pair] = CapacityPause(seconds, ends_at)
+    return pauses
 
 
 def read_placement_run_history(source: Path | ledger.GateLaunchHistory, now: float, values: conf.ConfigRead,
                                policy: conf.ConfigRead, home: str) -> PlacementRunHistory:
     """Select recent rows and match their outcomes to launches from any time."""
-    cooldown_start = now - values.whole('capacity_cooldown_seconds')
     end = datetime.fromtimestamp(now, UTC)
     start = end - timedelta(days=policy.whole('run_cost_days'))
     journal = ledger.GateSpendingReader(source).read_launch_history() if isinstance(source, Path) else source
-    rows = journal.window(min(cooldown_start, start.timestamp()), max(now, end.timestamp()))
     span = journal.span(start.timestamp(), end.timestamp())
     saved = _run_history_cache.last
     if saved is not None and saved.journal is journal and saved.span == span and saved.home == home:
         history = saved.history
     else:
-        history = _gate_history(rows, journal.launches, start, end, home)
+        rows = journal.run_window(start.timestamp(), end.timestamp())
+        history = _gate_history(rows, journal.run_launches, start, end, home)
         _run_history_cache.last = _RunHistoryRead(journal, span, home, history)
-    recent = [row for at, row in rows if cooldown_start <= at <= now]
-    zones = frozenset(
-        (str(row.get('region', '')), str(row.get('instance_type', '')), str(row.get('availability_zone', '')))
-        for row in recent if row.get('result') == 'refused' and row.get('error_code') in ZONE_REFUSALS
-    )
+    maximum = values.whole('capacity_pause.maximum_seconds')
+    pauses = _capacity_pauses(journal, now, values.whole('capacity_pause.initial_seconds'), maximum)
     interrupted = frozenset((str(row.get('region', '')), str(row.get('availability_zone', '')))
-                            for row in recent if row.get('result') == SPOT_INTERRUPTED_RESULT)
-    return PlacementRunHistory(zones, interrupted, history)
+                            for _, row in journal.run_time_window(now - maximum, now)
+                            if row.get('result') == SPOT_INTERRUPTED_RESULT)
+    return PlacementRunHistory(pauses, interrupted, history)
 
 
 def deployed_gate_prices(
@@ -590,7 +711,7 @@ class GatePricingInputs:
     deployed: tuple[GateLaunchVariant, ...]
     prices: dict[GateLaunchVariant, Decimal]
     history: GateRunHistory
-    launch_records: tuple[Mapping[str, object], ...]
+    journal: ledger.GateLaunchHistory
 
 
 def read_gate_pricing_inputs(directory: Path, now: int, values: conf.ConfigRead,
@@ -600,7 +721,20 @@ def read_gate_pricing_inputs(directory: Path, now: int, values: conf.ConfigRead,
     zone_prices = current_zone_prices(directory, now, policy.whole('price_max_age_seconds')) if deployed else {}
     journal = ledger.GateSpendingReader(directory).read_launch_history()
     placement = read_placement_run_history(journal, now, values, policy, home)
-    return GatePricingInputs(deployed, deployed_gate_prices(deployed, zone_prices), placement.run_history, journal.records)
+    recorded = read_gate_timing(journal, now, policy).evidence
+    history = placement.run_history
+    evidence = history.evidence
+    # Keep the request counts and the timing evidence for the targeted scope.
+    timing = replace(
+        evidence,
+        by_region=({key: times for key, times in evidence.by_region.items() if key[-1] != 'gate'}
+                   | {key: times for key, times in recorded.by_region.items() if key[-1] == 'gate'}),
+        by_type=({key: times for key, times in evidence.by_type.items() if key[-1] != 'gate'}
+                 | {key: times for key, times in recorded.by_type.items() if key[-1] == 'gate'}),
+        by_mode={**evidence.by_mode, 'gate': recorded.by_mode.get('gate', [])},
+    )
+    return GatePricingInputs(deployed, deployed_gate_prices(deployed, zone_prices),
+                             replace(history, evidence=timing), journal)
 
 
 @dataclass(frozen=True)
@@ -677,7 +811,8 @@ class GateRunHistory:
 def read_gate_run_history(book: ledger.CostLedger, start: datetime, end: datetime, home: str) -> GateRunHistory:
     """Read the indexed outcomes and their launches."""
     journal = ledger.GateSpendingReader(book.directory).read_launch_history()
-    return _gate_history(journal.window(start.timestamp(), end.timestamp()), journal.launches, start, end, home)
+    return _gate_history(journal.run_window(start.timestamp(), end.timestamp()), journal.run_launches, start, end,
+                         home)
 
 
 def run_evidence(rows: Sequence[Mapping[str, object]], start: datetime, end: datetime, home: str) -> RunEvidence:
@@ -747,7 +882,7 @@ def _gate_history(rows: Iterable[tuple[float, Mapping[str, object]]],
                 by_region[outcome_key].append(box)
                 by_type[str(size), mode].append(box)
                 by_mode[mode].append(box)
-        elif result == 'refused' and row.get('error_code') in ZONE_REFUSALS | QUOTA_REFUSALS:
+        elif result == 'refused' and row.get('error_code') in ledger.GATE_ZONE_REFUSALS | QUOTA_REFUSALS:
             refused[key] += 1
     waits: list[Decimal] = []
     for events in attempts.values():

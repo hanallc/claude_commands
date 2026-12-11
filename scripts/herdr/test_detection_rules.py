@@ -217,13 +217,12 @@ class RefreshTests(unittest.TestCase):
 
 
 HERDR = shutil.which("herdr")
-LIVE_REMOTE = Path.home() / ".local" / "state" / "herdr" / "agent-detection" / "remote" / "claude.toml"
 
 
 @final
-@unittest.skipUnless(HERDR and LIVE_REMOTE.exists(), "needs herdr and its downloaded Claude rules")
+@unittest.skipUnless(HERDR, "needs herdr")
 class HerdrMatcherTests(unittest.TestCase):
-    """herdr's own matcher, on the downloaded rules and on the override built from them."""
+    """Check herdr's matcher with fixture rules and the override."""
 
     root: Path = Path()
 
@@ -232,15 +231,18 @@ class HerdrMatcherTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
+        remote = self.root / "state" / "herdr" / "agent-detection" / "remote" / "claude.toml"
+        remote.parent.mkdir(parents=True)
+        _ = remote.write_text(REMOTE, encoding="utf-8")
         override_file = self.root / "herdr" / "agent-detection" / "claude.toml"
         override_file.parent.mkdir(parents=True)
-        _ = override_file.write_text(detection_rules.built_rules(LIVE_REMOTE.read_text(encoding="utf-8")),
-                                     encoding="utf-8")
+        _ = override_file.write_text(detection_rules.built_rules(REMOTE), encoding="utf-8")
 
     def state(self, screen: list[str], *, fixed: bool) -> str:
         path = self.root / "screen.txt"
         _ = path.write_text("\n".join(screen) + "\n", encoding="utf-8")
-        environment = {**os.environ, "XDG_CONFIG_HOME": str(self.root if fixed else self.root / "none")}
+        environment = {**os.environ, "XDG_STATE_HOME": str(self.root / "state"),
+                       "XDG_CONFIG_HOME": str(self.root if fixed else self.root / "none")}
         result = subprocess.run([cast(str, HERDR), "agent", "explain", "--file", str(path), "--agent", "claude"],
                                 capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS, env=environment, check=True)
         return next(line for line in result.stdout.splitlines() if line.startswith("state:")).removeprefix("state: ")

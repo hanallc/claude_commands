@@ -748,19 +748,28 @@ The Build limits card follows the pressure pill and precedes the Target availabi
 The card starts closed.
 The Build limits table shows a lane box for each repository and target.
 The box shows the lane limit beside marks for runs, kept places, and waits.
+The columns are `hana-gpu`, natedev, `mac`, `mac-linux` and `claude-aws`.
+The `hana-gpu` column shows when `build_targets.conf` has `enabled.hana-gpu`. It shows the Hana CPU route runs on that target.
+The `mac-linux` column shows when the feed reads Mac Linux work or `enabled.mac-linux` exists.
 The `hana GPU tests` row shows the GPU test limit on natedev and AWS.
+
+Each column heading has an On and Off switch for `enabled.<target>` of that target.
+A switch shows when the setting exists. It is editable when its live value is valid and has no host override.
 The card omits Money today, Places, and Memory for builds.
 
 `BuildLimits.lane_settings` maps cells to existing settings in `build_targets.conf`.
 The editable cells are:
 
 - natedev repository limits with a whole number in `lanes.natedev.<repo>`.
+- Mac and Mac Linux repository limits in `lanes.mac.<repo>` and `lanes.mac-linux.<repo>`, while that target is on.
 - Hana GPU tests with `lanes.natedev.hana.gpu_tests` on natedev and `lanes.hana-gpu.hana.gpu_tests` on AWS.
 - AWS repositories that use the shared `lanes.claude-aws.claude_commands` limit.
 
 The controls require a valid live whole number and a setting without host overrides.
 The box shows — when the feed cannot read the limit.
-The box shows 0 when the lane is off or the target has no rule for it.
+The box shows 0 when the target has no rule for the lane.
+When a target switch is off, its column shows the stored lane counts, dimmed, and its lane controls are disabled.
+The stored counts come from the `lanes.<target>.<repo>` settings, so they return when the switch is on again.
 The shared AWS gate limit covers scaler assignments and direct cloud reservations.
 The configured default scaler route serves `claude_commands`.
 The feed also marks repositories with eligible scaler candidates, scaler assignments, or cloud reservations.
@@ -769,8 +778,8 @@ A Save in one shared cell updates all shared cells.
 The AWS Hana row shows the CPU route limit.
 The AWS Hana GPU tests cell reads its limit from `lanes.hana-gpu.hana.gpu_tests`.
 The AWS GPU tests cell counts only the provider claims that use the GPU test lane.
-The AWS GPU tests cell shows zero when the target switch is off or the total Hana lane is zero.
-The shared AWS gate cells show zero when their target switch is off.
+The AWS GPU tests cell shows its stored count, dimmed, when the target switch is off. It shows zero when the total Hana lane is zero.
+The shared AWS gate cells show their stored count, dimmed, when their target switch is off.
 These closures disable the Save controls until the target switch or total lane permits new work.
 The total Hana lane and the GPU test lane each default to four across all regions.
 AWS also applies `hana_gpu_runs_per_region`, which defaults to one, in each region.
@@ -778,6 +787,8 @@ The natedev Hana GPU tests cell shows the local GPU slot waits.
 The feed rebuilds the cell map when the configuration file stamp changes.
 The minus button stops at zero or at a higher minimum in the setting's bounds.
 Builds and Settings use the same browser function to send requests to `/console/tune`.
+A Builds Save of a lane limit or a target switch uses the send hold: the page holds the request and shows Undo.
+Undo cancels the request before it is sent. The console refuses a held tune request that is not from the Builds page.
 Each Builds request includes the displayed limit and the requested value.
 The console checks the displayed limit under the settings journal lock before it writes the new value.
 If the limit changed, the console returns the current value and leaves it in place.
@@ -814,6 +825,8 @@ A waiting row with several candidates shows each candidate's reason in its note 
 The feed reads the published placement evidence and uses the local memory decision only for a candidate with the `local` provider.
 When natedev must wait for an AWS answer, the row shows that wait as the reason for natedev.
 For example, the row shows `natedev: memory pressure · mac: busy` when both conditions apply.
+A wait for free memory on natedev is the row reason, for example `natedev: needs 15.2 GiB of memory; 9.5 GiB is free`. The candidate note then leaves out natedev, so the row says memory one time (List 2603).
+A follower behind that step reads `which waits for memory on natedev`.
 When a current Mac assignment blocks a candidate with an overlapping scope, the candidate names the run that holds the assignment.
 The reason marks cleanup when the submitting owner has ended or the final report shows pending cleanup.
 The queue sends the same reason to `PlacementWait` and the waiting row, including rows with only a Mac candidate.
@@ -1469,6 +1482,7 @@ The config reader resolves the margin once. Each reservation retains its selecte
 On natedev, the sampler also recognizes nextest test binaries under `build/<crate>/<hash>/out/`.
 It requires `--exact` for this layout so that nextest's test listing does not start the test phase.
 After tests start, need equals `max(test peak so far, stored test-phase need) × stored margin`, rounded up to a whole byte.
+The service keeps this charge on the reservation, and the history row carries it as `test_phase_charge_use`.
 A matching `test:1` progress window with a current swap-backed reading replaces that need with `window peak × stored margin`.
 The test peak so far does not raise it: the window peak covers the tests that remain, the same rule as a check step.
 Without a stored need or observed test window, need remains the full step estimate.
@@ -1795,6 +1809,9 @@ This includes `cargo mend`, which builds the workspace.
 The wrapper uses the first other cargo on PATH and keeps its arguments and exit status.
 Non-building commands such as `metadata`, `fmt` and `tree` run immediately in Bash, with no Python and no queue request.
 `test_cargo_wrapper.test_non_building_commands_start_with_no_python_and_no_queue_request` proves this.
+Before a building command, the wrapper reads `LoadState` and `ActiveState` of `sccache.service` with one `systemctl --user show` call.
+When the unit is loaded and not active, the wrapper runs `systemctl --user start sccache.service`. Its `ExecStartPre` stops a stray server first.
+Reason (List 890): a client that finds no server starts one in its own cgroup. That can be an agent pane with a memory limit, and a stop there ends the cache for all builds.
 A call already in `builds.slice` runs at once, unless it runs under `builds-detached.slice`.
 Such a call comes from a queued step or an editor scope, so it has no second queue place.
 A queued step or a reserved `queue_place` program of a detached run also runs its calls at once.
@@ -2103,11 +2120,16 @@ The command leaves the target held until release.
 `clear` and `drain` accept an optional positional target before their options.
 `release [target]` uses the same target form.
 The shared `default_target=natedev` key selects the target when the word is absent.
-Only natedev supports these commands.
-Mac, AWS, and `all` return exit 2 with `<command> <target> is not supported yet`.
-No unsupported command changes any target.
-Use `/build:mac block <why>` for a Mac hold.
-Use `/build:mac unblock` for its release.
+natedev and each configured SSH target (for example `mac` and `mac-linux`) support these commands.
+Each target keeps its own holder, release and enforcer records.
+An unknown name, AWS, or `all` returns exit 2 with `build_hold: unknown hold target <name>; valid targets: ...` and changes no target.
+A clear on an SSH target stops a Mac step that `verify.sh` runs through `offload.py` alone. The run and its steps on natedev and AWS go on.
+The run asks the queue for the stopped step again, and the step waits until the release.
+On `mac-linux`, the gate process holds the launch, so a clear stops the whole gate. A direct `offload.py` call also stops as a whole. Both get the restart notice.
+A runner that ignores TERM gets one KILL after `TERM_GRACE_SECONDS` plus `leftover_timeout_s`.
+A drain on an SSH target keeps the run of each started step there, by `BUILDLOG_RUN`. All steps and `verify.sh` calls of a kept run finish, as on natedev.
+The queue never waits for the release lock when it gives a launch permission. A busy lock answers `build hold changing`, and the runner asks again.
+Use `/build:mac block <why>` and `/build:mac unblock` for a Mac maintenance block.
 
 ### Step state publication
 
@@ -2340,11 +2362,10 @@ It changes nothing.
 
 **Target selection.** `clear`, `drain`, and `release` accept one optional positional target.
 The shared target reader supplies configured names and `default_target`.
-Only natedev acts in this delivery.
-Mac, AWS, and `all` print one unsupported-command line and return 2 without changing state.
+natedev and each configured SSH target act. `configured_hold_target` reads the name.
+An unknown name, AWS, and `all` print one unknown-target line and return 2 without changing state.
 The parser rejects `--target` and the trailing `target <name>` form.
-The retained remote helpers remain unreachable from these commands.
-`/build:mac block` and `/build:mac unblock` retain the Mac workflow.
+`/build:mac block` and `/build:mac unblock` retain the Mac maintenance workflow.
 
 **No-cycle release.** With no cycle, `release` calls `release_hold` under the lock; the last holder's line becomes `released, builds may resume. No hold cycle: broadcast this release to every session.`, and the command doc has the holder broadcast it with `/notify_top_level --here`. A cycle release's final line never carries that clause.
 
@@ -3061,8 +3082,8 @@ Pressure or unreadable pressure holds new starts and extra memory only while it 
 An unreadable pressure file shows `pressure unreadable: <path>` with a short error or `incomplete` when available.
 The client and the queue explanation retain the pressure failure reason.
 An unreadable host memory reading retains its recorded reason too.
-If an unreadable reading holds queued starts for `reading_alert_seconds`, currently 300 seconds, the service sends one message to `natedev`.
-The message names the path and the hold time. `natedev` owns machine recovery and any later phone alert.
+If an unreadable reading holds queued starts for `reading_alert_seconds`, currently 300 seconds, the service sends one message to the holder of the `build-reading-alerts` staff duty (`duty_alert.py`).
+The message names the path and the hold time. The duty holder owns machine recovery and any later phone alert.
 The service measures the hold with its clock. A daemon thread sends the message without delaying admission.
 The sender reuses `scripts.message.session_send.session_send_argv` with sender `build-admission` and sends the text through stdin.
 The `build-admission-reading` claim prevents repeated delivery during the same unreadable stretch.
@@ -3391,6 +3412,9 @@ Waiting rows have no machine value. Services lines do not change.
 The admission service admits each running step on its own machine. No per-row protocol field is added.
 `keep_aside_text` explains each admitted run's need, swap-backed use, slot bytes, and kept bytes.
 `RoomCheck.basis` records `Fits`, `StartsAlone`, `WithinSlot`, or `DoesNotFit` in the admission walk.
+When no run of ours is admitted, the first step starts without room (`StartsAlone`) only when its need is above total memory less the safety.
+Any other step waits with `DoesNotFit` until it fits the room, so memory that agents hold does not admit a step that earlyoom kills (List 2671).
+Free swap is not room: zram swap uses RAM, and on 2026-12-10 swap ran out before the kill.
 `admission_pass` records one `HeadCause` on `HeadAdmissionStatus`.
 `HeadExplanation` retains that cause for the view and release advice.
 The formatters read the captured cause and room without a second room calculation.
@@ -3403,7 +3427,7 @@ Otherwise, the next admission pass publishes the order and place numbers.
 The move makes an admission pass due at once.
 The next pass updates the wait reasons.
 A follower shows the Cargo folder wait when its blocker receives a grant and both steps share the folder.
-If the reply omits the reason for a blocker in place one, the caller uses “free memory”.
+If the reply omits the reason for a blocker in place one, the caller uses “memory on natedev”.
 No adaptive controller, fixed admission limit, order window, CI growth promise, or test-phase estimate worker remains.
 
 ### Progress memory profiles
@@ -3696,6 +3720,7 @@ Absent and unnamed waits stay in the full order.
 The page omits waits with no name source.
 Placement, memory admission, and continuation claims use the eligible rows in this order.
 The head-stall check uses the first waiter that can run on natedev.
+When no step of ours runs, the head-stall notice reads `app-agents.slice` and says "natedev memory is held outside the build queue: <GiB> in agent sessions." (List 2671).
 The grant pass shows a newly granted row in Waiting without a move handle.
 The first pass that counts its reservation shows the row in Running and includes the memory charge.
 When run times tie, the earlier step arrival comes first. PID breaks a tie in step arrival.
@@ -3737,3 +3762,37 @@ The move answer carries `answered_at`, the time the page server got the answer.
 The page applies each sent move to every new reading until a reading has `read_at` after its `answered_at`.
 A reading without the moved row ends that move. A refusal or a failed send ends it and shows the reason.
 The confirmation uses the table numbers, including the places of waits without handles.
+
+### Scheduled runs
+
+The Builds page shows one timeline row for each natedev user timer except `producer-batch-*` and `director-group-*`.
+It shows the last 24 hours by default. The second window shows the last seven days.
+Each green mark shows a passed invocation. Each red mark shows a failed invocation.
+The report combines overlapping marks at the display resolution and keeps exact run counts.
+Each row counts all invocations of the timer's service, including those from other triggers.
+A selected `Type=simple` service shows as running while systemd reports that invocation as active.
+Its start record does not count as a passed run. The timeline needs a completion record to count a result.
+The tooltip shows the job description, the systemd schedule, and the next run in the user’s time zone.
+The schedule also describes active path units that can start the same service.
+`scheduled_run_texts.py` holds the names and descriptions for the timers that the page shows.
+If a timer has no description, the page names that timer and shows the other jobs.
+
+The existing report refresh publishes the timeline in `report.json`.
+It uses three systemctl calls for timer inventory, timer and service properties, and active path units.
+The feed streams invocation boundaries from the journal and keeps seven days of results.
+It reads seven days of journal records for each new service. It reads retained services from the previous refresh time.
+`report_refresh_seconds` sets the refresh interval and the timeout for each systemctl and journalctl call.
+Its default is 300 seconds. A timed-out refresh shows an error in the card.
+The background task updates the marks for both time windows. The live memory refresh does not wait for it.
+
+A row selection requests the two newest excerpts from `/console/builds/scheduled-runs`.
+The route accepts same-origin GET requests on the Tailscale address.
+It rejects unknown timers and cursors outside the report's seven-day window.
+Each Load 10 more click requests up to ten older excerpts.
+When the timeline refreshes, the browser requests only the newest log for the selected timer.
+The browser keeps older excerpts it has already loaded.
+The log reader reads service output for each selected invocation.
+For a nightly invocation, the reader shows the test failure and result lines when available.
+It joins a failed nightly invocation to the main red result that finished during it.
+The reader gets the fixed time from a List item that records the exact nightly result ID.
+Time to fix starts at the failed invocation’s end. Missing assignment or closure data shows as `not recorded`.

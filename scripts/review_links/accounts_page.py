@@ -18,7 +18,7 @@ import sys
 import time
 from typing import Literal, TypedDict, cast
 
-from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, role_activity, session_state
+from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, refusals, role_activity, session_state
 from scripts.hooks import context_usage
 from scripts.lib import atomic_file, autocompact, conf, file_lock, live_settings, models_registry, registry_rows, waiting_rows
 from scripts.production import development_roles, staff
@@ -49,6 +49,11 @@ class CreditUseSaveFailed:
 @dataclass(frozen=True)
 class MoveInProgress:
     """An active move blocks a new Move now request."""
+
+
+@dataclass(frozen=True)
+class MoveCapacityRefused(Refused):
+    """The target has an empty quota window for this role."""
 
 
 QUOTA_CLEAR_FILE = ".accounts-quota-cleared.json"
@@ -310,18 +315,23 @@ def move_group_now(group: str, target: str) -> Saved | Refused | SaveFailed | Mo
     """Start the accounts hand move outside the request."""
     from scripts.agents import stop_resume
 
-    if group not in ("units", "showrunners", "producers", "workers"):
+    move_group = moves.claude_move_group(group)
+    if move_group is None and group != "workers":
         return Refused("Choose units, showrunners, producers, or workers.")
     try:
-        if group == "workers":
+        if move_group is None:
             accounts.validate_workers_move_target(target)
+            directory = None
         else:
-            _ = accounts.claude_account_dir(target)
+            directory = accounts.claude_account_dir(target)
     except accounts.AccountsError as error:
         return Refused(str(error))
     try:
         if any(move.active for move in moves.read_move_progress()):
             return MoveInProgress()
+        if (move_group is not None and directory is not None
+                and (refusal := accounts.stored_hand_move_capacity_refusal(move_group, target, directory))):
+            return MoveCapacityRefused(refusal.reason)
         _ = next_moves.read_next_moves()
         program = Path(quota_alert.__file__) if group == "workers" else Path(accounts.__file__)
         _ = stop_resume.detach(["console-group-move", group, target], "move",
@@ -415,15 +425,14 @@ def page_url() -> str:
     return PAGE_PATH
 
 
-def _spans(spans: list[accounts.BoardSpan], *, title: str = "") -> str:
+def _spans(spans: list[accounts.BoardSpan], *, attributes: str = "") -> str:
     parts: list[str] = []
-    tooltip = f' title="{html.escape(title, quote=True)}"' if title else ""
     for span in spans:
         color = accounts.account_color(span.get("color", ""))
         style = f' style="color:{color.css}"' if isinstance(color, accounts.AccountColor) else ""
         if "color_key" in span:
             style += f' data-color-text="{html.escape(span["color_key"], quote=True)}"'
-        parts.append(f'<span{tooltip} class="{span["tone"]}{" bold" if span["kind"] == "bold" else ""}"{style}>{html.escape(span["text"])}</span>')
+        parts.append(f'<span{attributes} class="{span["tone"]}{" bold" if span["kind"] == "bold" else ""}"{style}>{html.escape(span["text"])}</span>')
     return "".join(parts)
 
 
@@ -435,6 +444,12 @@ MoveTarget = tuple[str, str, str, accounts.BoardTone, str, accounts.BoardTone, s
 def _reset_text(at: datetime, zone: tzinfo) -> str:
     """Show a weekly reset time in the user zone, as the move dialog and the Next cell show it."""
     return next_moves.reset_minute(at).astimezone(zone).strftime(next_moves.RESET_TIME_FORMAT)
+
+
+def _default_move_measure(group: accounts.ClaudeGroup) -> next_moves.QuotaMeasure:
+    if refusals.FABLE_FAMILY in accounts.group_model_families(group):
+        return next_moves.QuotaMeasure.FABLE
+    return next_moves.QuotaMeasure.ALL_MODELS
 
 
 def _codex_workers_line(row: accounts.BoardRow, account: accounts.StatusRow) -> bool:
@@ -461,10 +476,13 @@ def _next_cell(row: accounts.BoardRow, account: accounts.StatusRow, move: NextMo
     pair_tip = (f"pair-auto-{account.label}", pair_text) if pair_text else None
     content = _next_text(move, labels, zone, pair_tip=pair_tip)
     if editable:
+        group = editable["group"]
+        default_measure = (f' data-move-default-measure="{_default_move_measure(group).value}"'
+                           if group != "workers" and move == "none" else "")
         auto = " data-move-auto" if _codex_workers_line(row, account) else ""
         content += (f'<button type="button" class="next-button" data-next-button data-next-target="{html.escape(target, quote=True)}" '
-                    + f'data-move-account="{html.escape(editable["account"], quote=True)}" data-move-group="{editable["group"]}"{auto} '
-                    + f'aria-label="Choose the next account for {editable["group"]}" aria-haspopup="dialog" aria-expanded="false">'
+                    + f'data-move-account="{html.escape(editable["account"], quote=True)}" data-move-group="{group}"{auto}{default_measure} '
+                    + f'aria-label="Choose the next account for {group}" aria-haspopup="dialog" aria-expanded="false">'
                     + page_frame.icon_svg("chevron-down") + '</button>')
     return content
 
@@ -547,7 +565,9 @@ ACCOUNT_COLUMNS = tuple(
         ("weekly reset", "right"), ("resets", "right"), ("Fable resets", "right"), ("credits", "right"), ("enabled", "left"),
     )
 )
-ROLE_COUNT_COLUMNS = ("busy", "idle", "total")
+ROLE_ACTIVITY_COLUMNS = ("busy", "idle", "total")
+CODE_MODE_COLUMN = "code mode"
+ROLE_COUNT_COLUMNS = (*ROLE_ACTIVITY_COLUMNS, CODE_MODE_COLUMN)
 DOCUMENT_ROLES = ("designer", "reviewer")
 # Paused and exited sessions are not running. They have no column: a warning icon after the role total names them.
 NOT_RUNNING_STATES: tuple[Literal["paused", "exited"], ...] = ("paused", "exited")
@@ -564,6 +584,9 @@ CONTEXT_RESERVE = context_usage.OUTPUT_RESERVE_TOKENS + context_usage.PRECOMPUTE
 CONTEXT_ROLES_BY_LABEL: dict[str, models_registry.CompactRole] = {f"{role}s": role for role in models_registry.COMPACT_ROLES}
 # Claude compaction records since Dec 2 show this window for sessions without a saved row.
 CLAUDE_DEFAULT_CONTEXT_WINDOW = 400_000
+CONTEXT_DEFAULT_TRIGGER = context_usage.trigger_tokens(CLAUDE_DEFAULT_CONTEXT_WINDOW)
+CONTEXT_DEFAULT_TIP = (f"Claude default: no saved value. Claude's {CLAUDE_DEFAULT_CONTEXT_WINDOW:,} window "
+                       f"compacts at about {CONTEXT_DEFAULT_TRIGGER:,}")
 CONTEXT_MAX = CONTEXT_MIN + (autocompact.HIGHEST - CONTEXT_RESERVE - CONTEXT_MIN) // CONTEXT_STEP * CONTEXT_STEP
 
 
@@ -590,22 +613,27 @@ class RoleCountsOnly(StrEnum):
 @dataclass(frozen=True)
 class ContextWindowSaved:
     role: models_registry.CompactRole
-    window: int
+    window: models_registry.CompactWindow
     notice: str = ""
 
 
 def save_context(role: str, tokens: str) -> ContextWindowSaved | Refused | SaveFailed:
     if role not in models_registry.COMPACT_ROLES:
         return Refused("Choose a role for max context.")
-    if re.fullmatch(r"[0-9]{6}", tokens) is None:
-        return Refused("Choose a max context in whole thousands.")
-    trigger = int(tokens)
-    if not CONTEXT_MIN <= trigger <= CONTEXT_MAX or trigger % 1_000:
-        return Refused(f"Choose a max context from {CONTEXT_MIN // 1_000}k to {CONTEXT_MAX // 1_000}k in whole thousands.")
     try:
-        saved = models_registry.save_compact_window(role, trigger + CONTEXT_RESERVE)
-        window = RoleContextWindows.from_registry(saved.text).windows.get(role)
-        if window is None:
+        requested: models_registry.CompactWindow
+        if tokens == autocompact.AUTO:
+            requested = models_registry.AutomaticWindow.AUTO
+        else:
+            if re.fullmatch(r"[0-9]{6}", tokens) is None:
+                return Refused("Choose a max context in whole thousands.")
+            trigger = int(tokens)
+            if not CONTEXT_MIN <= trigger <= CONTEXT_MAX or trigger % 1_000:
+                return Refused(f"Choose a max context from {CONTEXT_MIN // 1_000}k to {CONTEXT_MAX // 1_000}k in whole thousands.")
+            requested = trigger + CONTEXT_RESERVE
+        saved = models_registry.save_compact_window(role, requested)
+        window = RoleContextWindows.from_registry(saved.text).windows.get(role, models_registry.AutomaticWindow.AUTO)
+        if window is models_registry.AutomaticWindow.AUTO and requested is not models_registry.AutomaticWindow.AUTO:
             raise ValueError(f"The registry has no saved max context for {role}.")
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         return SaveFailed(f"Max context could not be saved. {error}")
@@ -753,13 +781,21 @@ def _weekly_reset_attributes(reading: accounts.StatusReading) -> dict[str, str]:
     return attributes
 
 
-def _account_login_title(login: str) -> str:
-    fallback = "No email in the login record"
+def _account_name(row: accounts.StatusRow, spans: list[accounts.BoardSpan]) -> str:
+    login = row.login
     try:
         _ = login.encode("utf-8")
     except UnicodeEncodeError:
-        return fallback
-    return login or fallback
+        login = ""
+    target = "account-login-" + html.escape(row.label, quote=True)
+    text_id = target + "-text"
+    description = html.escape(login or "No email in the login record", quote=True)
+    name = _spans(spans, attributes=f' id="{target}" data-login-trigger tabindex="0" aria-description="{description}"')
+    copy_icons = page_frame.COPY_ICONS.replace("\n", " ")
+    copy = (f'<button type="button" data-copy-text="{text_id}">{copy_icons}'
+            '<span data-copy-label aria-live="polite">Copy</span></button>') if login else ""
+    return (f'{name}<template><span class="tooltip account-login-tooltip" hidden>'
+            f'<span id="{text_id}">{description}</span>{copy}</span></template>')
 
 
 def _claude_credit_cell(credits: agent_accounts.ClaudeCreditUsage | agent_accounts.NoClaudeCreditReading) -> str:
@@ -898,7 +934,7 @@ def _shown_weekly_left(row: accounts.StatusRow, current: run_out.Reading | run_o
 
 
 def _shown_fable_left(row: accounts.StatusRow, measured_left: float, inputs: accounts.AccountUsageRateInputs) -> int | float:
-    measured = round(measured_left)
+    measured = round(measured_left, 1) if 0 < measured_left < 1 else round(measured_left)
     observation = row.fable_observation_time
     if not isinstance(observation, accounts.FableObservationTime) or not isinstance(observation.reset, datetime):
         return measured
@@ -916,11 +952,12 @@ def _shown_fable_left(row: accounts.StatusRow, measured_left: float, inputs: acc
     return round(estimated, 1)
 
 
-def _left_spans(spans: list[accounts.BoardSpan], weekly_left: float | None) -> list[accounts.BoardSpan]:
+def _left_spans(spans: list[accounts.BoardSpan], weekly_left: float | None, positive_balance: bool) -> list[accounts.BoardSpan]:
     """Show the weekly percent left with one decimal place."""
     if weekly_left is None:
         return spans
-    first: accounts.BoardSpan = {**spans[0], "text": f"{weekly_left:.1f}%"}
+    text = f"{weekly_left:.1f}%"
+    first: accounts.BoardSpan = {**spans[0], "text": "<0.1%" if positive_balance and text == "0.0%" else text}
     return [first, *spans[1:]]
 
 
@@ -951,6 +988,10 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         line.get("group", {}).get("group") == accounts.CODEX_ROLE
         for lines in rows_by_account.values() for line in lines)
     targets: list[MoveTarget] = []
+    move_refusals: dict[str, dict[accounts.ClaudeGroup, str]] = {}
+    role_families = {group: accounts.hand_move_model_families(group) for group in accounts.CLAUDE_GROUPS} if any(
+        row.tool == "claude" and row.fable_left_percent == 0 and row.weekly_left_percent != 0
+        for row in reading.rows) else {}
     workers_targets: list[MoveTarget] = []
     scheduled_targets: list[MoveTarget] = []
     for label, lines in rows_by_account.items():
@@ -960,12 +1001,14 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         fable = row.fable_left_percent if row.tool == "claude" and isinstance(row.fable_left_percent, (int, float)) else None
         shown_fable = _shown_fable_left(row, fable, rate_inputs) if fable is not None else None
         fable_left = f"{shown_fable}%" if shown_fable is not None else "—"
+        if shown_fable == 0 and fable is not None and fable > 0:
+            fable_left = "<0.1%"
         fable_text = "" if row.tool == "codex" else DASH
         if fable is not None:
             fable_tone = "success" if fable > 0 else "error" if fable == 0 else "default"
             dim = (isinstance(row.weekly_left_percent, (int, float)) and row.weekly_left_percent <= fable_dim_left)
             fable_text = (f'<span class="{fable_tone} fable-dim" title="{FABLE_DIM_TITLE.format(limit=fable_dim_left)}">'
-                          if dim else f'<span class="{fable_tone}">') + f'{fable_left}</span>'
+                          if dim else f'<span class="{fable_tone}">') + f'{html.escape(fable_left)}</span>'
         reset_count = row.limit_reset_count if isinstance(row.limit_reset_count, int) else None
         reset_count_text = DASH if reset_count is None else str(reset_count)
         fable_count = row.fable_reset_count if row.tool == "claude" and isinstance(row.fable_reset_count, int) else None
@@ -1002,7 +1045,8 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
                 empty = run_out.weekly_run_out(forecast, reset, current, now)
         empty_text = _empty_cell(empty, reading.zone, now, tone=left_tone, title=empty_title)
         rate_text = f"{rate:.1f}{rate_unit}" if rate is not None else _forecast_dash("No usage rate is available.")
-        left_spans = _left_spans(cells["left"], weekly_left)
+        weekly_positive = isinstance(row.weekly_left_percent, (int, float)) and row.weekly_left_percent > 0
+        left_spans = _left_spans(cells["left"], weekly_left, weekly_positive)
         left = _spans(left_spans)
         if alert := alerts.get(label):
             left = _quota_button(label, alert) + left
@@ -1036,6 +1080,15 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             credit_sort if isinstance(credit_sort, (int, float)) else None,
             "enabled": 1 if credit_use else None,
         }
+        if row.tool == "claude":
+            empty_families: frozenset[refusals.ModelFamily] = frozenset({refusals.FABLE_FAMILY}) if fable == 0 else frozenset()
+            denied: dict[accounts.ClaudeGroup, str] = {
+                group: refusal.reason for group in accounts.CLAUDE_GROUPS
+                if (refusal := accounts.hand_move_capacity_refusal(group, label, row.weekly_left_percent == 0,
+                                                                   empty_families, role_families.get(group, frozenset())))
+            }
+            if denied:
+                move_refusals[label] = denied
         color = accounts.account_color(labels[label].get("color", ""))
         weekly_reset = row.resets_at if isinstance(row.resets_at, datetime) and row.resets_at > now else None
         workers_target = workers_picker and accounts.has_move_target(label, row.tool)
@@ -1053,7 +1106,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
                 workers_targets.append(target)
             if scheduled_target:
                 scheduled_targets.append(target)
-        name = _spans(cells["label"], title=_account_login_title(row.login))
+        name = _account_name(row, cells["label"])
         account_start = (
             _cell(f'<span title="{dot}" aria-label="{dot}">{_spans(cells["dot"])}</span>')
             + f'<td class="left" data-account-name>{name}</td>'
@@ -1084,12 +1137,13 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             labels_in_row_order.append(label)
     steps = "".join(f"<li>{html.escape(note.removeprefix('* '))}</li>" for note in reading.hand_steps)
     targets_json = html.escape(json.dumps(targets), quote=True)
+    refusals_json = html.escape(json.dumps(move_refusals), quote=True)
     workers_targets_json = html.escape(json.dumps(workers_targets), quote=True)
     scheduled_targets_json = html.escape(json.dumps(scheduled_targets), quote=True)
     first = reading.first_next_moves
     percent = next_moves.format_next_move_percent(next_moves.console_next_move_percent())
-    # A reset entry offers the configured percent for the percent choice.
-    # Its time shows until it passes; the entry then waits for room, and the dialog offers the target's next reset.
+    # A reset entry uses the default threshold and measure for the percent choice.
+    # After the saved reset time passes, the dialog offers the target's next reset.
     next_settings: dict[next_moves.NextMoveGroup, list[str]] | None = None
     if isinstance(first, accounts.FirstNextMoveEntries):
         next_settings = {}
@@ -1097,7 +1151,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             if isinstance(entry, next_moves.ClaudeGroupMove) and isinstance(entry.at_reset, next_moves.TargetReset):
                 at = entry.at_reset.at
                 reset_fields = [at.isoformat(), _reset_text(at, reading.zone)] if at > now else ["", ""]
-                next_settings[group] = [percent, next_moves.QuotaMeasure.ALL_MODELS.value, *reset_fields]
+                next_settings[group] = [percent, _default_move_measure(entry.group).value, *reset_fields]
             else:
                 measure = entry.measure if isinstance(entry, next_moves.ClaudeGroupMove) else next_moves.QuotaMeasure.ALL_MODELS
                 next_settings[group] = [next_moves.format_next_move_percent(entry.at_percent), measure.value, "", ""]
@@ -1115,6 +1169,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
     return _split_card("Accounts", "accounts", "account", ACCOUNT_COLUMNS, rows, orders,
                        descending=descending,
                        attributes=(f' data-detail-columns="{ACCOUNT_DETAIL_COLUMNS}"'
+                                   + f' data-move-refusals="{refusals_json}"'
                                    + f' data-move-percent="{percent}" data-move-targets="{targets_json}"'
                                    + f' data-workers-targets="{workers_targets_json}" data-next-settings="{settings_json}"'
                                    + f' data-scheduled-targets="{scheduled_targets_json}"'
@@ -1146,6 +1201,15 @@ def _role_count_cell(row_id: str, assignments: list[tuple[str, accounts.BoardRow
         lines = [f"{label}: {line['cells'][key][0]['text'] or 'unknown'}" for label, line in assignments]
         attributes = _count_tooltip(f"role-count-{row_id}-{key}", value or key, lines, "data-role-counts")
     return f'<td class="right"{attributes}>{value}{after}</td>'
+
+
+def _role_code_mode_cell(row_id: str, names: Sequence[str]) -> str:
+    value = str(len(names))
+    if not names:
+        return _cell(value, "right")
+    listed = ", ".join(sorted(names, key=lambda name: (name.casefold(), name)))
+    tip = _tip_target(f"role-count-{row_id}-code-mode", "", "", value, f"{value} in code mode ({listed})")
+    return _cell(tip, "right")
 
 
 NotRunningNames = dict[str, list[str]]
@@ -1202,7 +1266,7 @@ def _less(spans: list[accounts.BoardSpan], count: int | None) -> list[accounts.B
 def _role_counts(row_id: str, assignments: list[tuple[str, accounts.BoardRow]], not_running: str, icon: str,
                  *, show_breakdown: bool) -> str:
     cells: list[str] = []
-    for key in ROLE_COUNT_COLUMNS:
+    for key in ROLE_ACTIVITY_COLUMNS:
         after = _not_running_slot(f"role-not-running-{row_id}", not_running, icon) if key == "total" else ""
         cells.append(_role_count_cell(row_id, assignments, key, show_breakdown=show_breakdown, after=after))
     return "".join(cells)
@@ -1277,35 +1341,38 @@ def _context_cell_markup(role: models_registry.CompactRole, current: int | None)
     value = context_usage.trigger_tokens(window)
     shown = (value + 500) // 1_000
     text = f"{shown}k"
-    if current is None:
-        tip = f"Claude default: no saved value. Claude's {window:,} window compacts at about {value:,}"
-    else:
-        tip = f"Saves {window:,} so the session compacts at {value:,}"
+    tip = CONTEXT_DEFAULT_TIP if current is None else f"Saves {window:,} so the session compacts at {value:,}"
     saved_window = "" if current is None else str(current)
     saved = _tip_target(f"context-value-{label}", "context-value",
                         f' data-context-value="{saved_window}"', text, tip)
     draft_value = shown * 1_000
-    draft_tip = f"Saves {draft_value + CONTEXT_RESERVE:,} so the session compacts at {draft_value:,}"
+    draft_tip = (CONTEXT_DEFAULT_TIP if current is None
+                 else f"Saves {draft_value + CONTEXT_RESERVE:,} so the session compacts at {draft_value:,}")
+    draft_tokens = autocompact.AUTO if current is None else str(value)
     draft = _tip_target(f"context-draft-{label}", "context-value",
-                        f' data-context-draft="{value}" aria-live="polite"', text, draft_tip)
+                        f' data-context-draft="{draft_tokens}" aria-live="polite"', text, draft_tip)
     at_min = " disabled" if value <= CONTEXT_MIN else ""
     at_max = " disabled" if value >= CONTEXT_MAX else ""
-    save_disabled = " disabled" if not CONTEXT_MIN <= draft_value <= CONTEXT_MAX else ""
+    default_disabled = " disabled" if current is None else ""
+    save_disabled = " disabled" if current is not None and not CONTEXT_MIN <= draft_value <= CONTEXT_MAX else ""
     return (f'<td class="right" data-context-cell="{role}">' + saved + f'<div data-context-editor="{role}">'
                  + f'<button type="button" class="mv-action" data-context-step="-1"'
                  + f' aria-label="Decrease max context for {label}"{at_min}>−</button>'
                  + draft
                  + f'<button type="button" class="mv-action" data-context-step="1"'
                  + f' aria-label="Increase max context for {label}"{at_max}>+</button>'
+                 + f'<button type="button" class="mv-action" data-context-default{default_disabled}>'
+                 + f'Default ({(CONTEXT_DEFAULT_TRIGGER + 500) // 1_000}k)</button>'
                  + f'<button type="button" class="mv-action" data-context-save{save_disabled}>Save</button></div></td>')
 
 
-def with_saved_context(page: bytes, role: models_registry.CompactRole, window: int) -> bytes:
+def with_saved_context(page: bytes, role: models_registry.CompactRole, window: models_registry.CompactWindow) -> bytes:
     """Update the cached cell for one confirmed save."""
     before, cell, remainder = page.partition(f'<td class="right" data-context-cell="{role}">'.encode())
     if not cell:
         return page
-    return before + _context_cell_markup(role, window).encode() + remainder.partition(b"</td>")[2]
+    current = None if window is models_registry.AutomaticWindow.AUTO else window
+    return before + _context_cell_markup(role, current).encode() + remainder.partition(b"</td>")[2]
 
 
 def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[str, accounts.BoardRow]]],
@@ -1318,9 +1385,12 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
     placements: list[list[accounts.AccountRowPlacement]] = []
     facts = {row.label: row for row in reading.rows}
     role_names = sorted(set(groups) | set(accounts.CLAUDE_GROUPS) | {accounts.CODEX_ROLE})
-    # With no worker capacity, leftover Codex processes are not workers: the row and the total count none.
+    # With no worker capacity, show zero counts for the worker and document roles.
     no_capacity: set[str] = {accounts.CODEX_ROLE, *DOCUMENT_ROLES} if worker_quota_state.no_worker_mode() else set()
     counted = {role: [] if role in no_capacity else groups.get(role, []) for role in role_names}
+    code_mode_names = {role: [session.name for label, _ in assignments
+                              for session in facts[label].named_sessions_by_role.get(role, ())
+                              if session.in_code_mode] for role, assignments in counted.items()}
     not_running = {role: _not_running(role, counted[role], facts) for role in role_names}
     all_counts = sum((counts for counts, _ in not_running.values()), Counter[str]())
     all_names = {state: [name for _, names in not_running.values() for name in names[state]]
@@ -1368,16 +1438,19 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
             primary = []
         count_cells = _role_counts(role, primary, _not_running_text(*_not_running(role, primary, facts)),
                                    icon, show_breakdown=show_breakdown)
+        code_mode = code_mode_names[role]
         values.append({"role": role.casefold(), "account": account_value,
                        "next": _next_sort_value(move),
-                       **{key: _role_count_total(assignments, key) for key in ROLE_COUNT_COLUMNS}})
+                       **{key: _role_count_total(assignments, key) for key in ROLE_ACTIVITY_COLUMNS},
+                       CODE_MODE_COLUMN: len(code_mode)})
         color = accounts.account_color(role_span[0].get("color", ""))
         line_color = color.css if isinstance(color, accounts.AccountColor) else ""
         group_rows = [accounts.AccountRowPlacement(index=len(rows), details=True)]
         placements.append(group_rows)
         rows.append("<tr>" + _cell(_spans(role_span)) + _cell(_swatch(role_span)) + _context_cell(role, context)
                     + _cell(_busy_line(role, line_color, samples, reading.checked_at, reading.zone), "left busy-cell")
-                    + _cell(name) + _cell(next_text, "left next-cell") + count_cells + "</tr>")
+                    + _cell(name) + _cell(next_text, "left next-cell") + count_cells
+                    + _role_code_mode_cell(role, code_mode) + "</tr>")
         for label, line in sorted(other_accounts, key=_role_assignment_order):
             account_span = labels[label].copy()
             _ = account_span.pop("color_key", None)
@@ -1388,14 +1461,17 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
             group_rows.append(accounts.AccountRowPlacement(index=len(rows), details=False))
             rows.append("<tr>" + _cell("") * 2 + (_cell("", "right") if context_column else "")
                         + _cell("") + _cell(_spans([account_span]))
-                        + _cell(_next_text("none", labels, reading.zone), "left next-cell") + count_cells + "</tr>")
+                        + _cell(_next_text("none", labels, reading.zone), "left next-cell") + count_cells
+                        + _cell("", "right") + "</tr>")
     cells = total["cells"]
     left_out = [assignment for role in no_capacity for assignment in groups.get(role, [])]
     rows.append('<tr data-summary>' + _cell(_spans(cells["label"])) + _cell("") * (5 if context_column else 4)
                 + "".join(_cell(_spans(_less(cells[key], _role_count_total(left_out, key)))
                                 + (_not_running_slot("role-not-running-total", all_text, icon)
                                    if key == "total" else ""), "right")
-                          for key in ROLE_COUNT_COLUMNS) + "</tr>")
+                          for key in ROLE_ACTIVITY_COLUMNS)
+                + _role_code_mode_cell("total", [name for names in code_mode_names.values() for name in names])
+                + "</tr>")
     orders = {key: [row for index in order for row in placements[index]]
               for key, order in _sort_orders(values, ROLE_COUNT_COLUMNS).items()}
     if not context_column:
@@ -1561,8 +1637,6 @@ def models_board(reading: accounts.StatusReading) -> str:
     colors = accounts.role_colors()
     table = accounts.models_board(reading, colors)
     jobs = tuple(role for role in DOCUMENT_ROLES if any(role in row.roles for row in reading.rows))
-    for role in jobs:
-        _add_model_job_column(table, reading, role)
     columns = (*accounts.MODEL_COLUMNS[:-1],
                *(accounts.BoardColumn(key=job, heading=job, align="right") for job in jobs),
                accounts.MODEL_COLUMNS[-1])
@@ -1580,43 +1654,6 @@ def models_board(reading: accounts.StatusReading) -> str:
             + 'data-detail-columns="0,1">'
             + f'<h2>Models</h2><div class="scroll"><table aria-label="Models"><thead><tr>{head}</tr></thead>'
             + f'<tbody>{rows}</tbody></table></div></section>')
-
-
-def _add_model_job_column(table: accounts.ModelsBoard, reading: accounts.StatusReading, role: str) -> None:
-    counts: Counter[tuple[str, str]] = Counter()
-    names: dict[tuple[str, str], list[str]] = {}
-    for row in reading.rows:
-        for model, count in row.models_by_role.get(role, Counter[accounts.ObservedSessionModel]()).items():
-            effort = model.effort + ("-launch" if model.launch_only else "")
-            counts[model.model, effort] += count
-        if role not in row.roles:
-            continue
-        index = row.roles.index(role)
-        activity = row.role_counts[index] if index < len(row.role_counts) else accounts.NoRoleCount()
-        if isinstance(activity, accounts.RoleSessionCounts):
-            counts["unknown", "-"] += activity.total - row.models_by_role.get(role, Counter()).total()
-        for model, sessions in row.model_names_by_role.get(role, {}).items():
-            key = ((model.model, model.effort + ("-launch" if model.launch_only else ""))
-                   if isinstance(model, accounts.ObservedSessionModel) else ("unknown", "-"))
-            names.setdefault(key, []).extend(sessions.names)
-    counts["total", ""] = counts.total()
-    names["total", ""] = [name for sessions in names.values() for name in sessions]
-    keys = [(row["model_name"], row["effort"]) for row in table.rows]
-    for row, key in zip(table.rows, keys):
-        row["cells"][role] = [accounts.BoardSpan(text=str(counts[key]), kind="fact",
-                                                tone="default" if counts[key] else "inactive")]
-        if sessions := names.get(key):
-            row["session_names"][role] = tuple(sorted(sessions, key=str.casefold))
-            row["session_names"]["total"] = tuple(sorted((*row["session_names"].get("total", ()), *sessions),
-                                                         key=str.casefold))
-    for suffix, descending in (("", True), ("-reverse", False)):
-        order: list[accounts.AccountRowPlacement] = []
-        previous = ""
-        for index in sorted(range(len(keys) - 1), key=lambda index: counts[keys[index]], reverse=descending):
-            name = keys[index][0]
-            order.append(accounts.AccountRowPlacement(index=index, details=name != previous))
-            previous = name
-        table.orders[role + suffix] = order
 
 
 def _step_markup(step: token_expiry.RenewalStep) -> str:
@@ -2253,17 +2290,26 @@ def _role_profiles(registry: str, revision: int | NextJobProfileRevision) -> str
             + '<p data-move-counts role="status"></p><ul data-move-result-rows></ul></section>')
 
 
-def _pilot_next_groups(record: staff.StaffSnapshot, snapshot: models_registry.RegistryReadSnapshot) -> tuple[str, ...]:
+def _pilot_next_groups(record: staff.StaffSnapshot, snapshot: models_registry.RegistryReadSnapshot,
+                       reading: accounts.StatusReading) -> tuple[str, ...]:
     """Identify the Next controls that need pilot data before they open."""
     groups = Counter(group for _, group, _, _ in moves.PROFILE_ROLES if group)
     profile_snapshot = models_registry.ReadOnlyProfileSnapshot(
         snapshot.path, snapshot.text, registry_rows.configuration_rows(snapshot.text), frozen_catalog=True)
+
+    def pilot_group(kind: staff.Kind, group: str) -> bool:
+        members = staff.active(record, kind)
+        if members:
+            return all(moves.is_test_profile_member(row, kind) for row in members)
+        return not any(isinstance(count, accounts.UnknownRoleCounts)
+                       or isinstance(count, accounts.RoleSessionCounts) and count.total
+                       for row in reading.rows for role, count in zip(row.roles, row.role_counts) if role == group)
+
     ready: list[str] = []
     for role, group, _, _ in moves.PROFILE_ROLES:
         if groups[group] != 1 or role not in ("unit", "showrunner", "producer"):
             continue
-        members = staff.active(record, role)
-        if not members or not all(moves.is_test_profile_member(row, role) for row in members):
+        if not pilot_group(role, group):
             continue
         owner = models_registry.resolve_profile_owner(role, "", record)
         try:
@@ -2271,10 +2317,22 @@ def _pilot_next_groups(record: staff.StaffSnapshot, snapshot: models_registry.Re
         except ValueError:
             continue
         ready.append(group)
-    workers = staff.active(record, "worker")
-    if workers and all(moves.is_test_profile_member(row, "worker") for row in workers):
+    if pilot_group("worker", "workers"):
         ready.append("workers")
     return tuple(ready)
+
+
+def _pilot_live_members(record: staff.StaffSnapshot) -> str:
+    kinds: tuple[staff.Kind, ...] = ("unit", "showrunner", "producer", "worker")
+    names: dict[str, list[str]] = {}
+    for kind in kinds:
+        for row in staff.active(record, kind):
+            if moves.is_test_profile_member(row, kind):
+                continue
+            names.setdefault(kind, []).append(row.name)
+            if kind == "worker" and isinstance(row.role, staff.KnownWorkerRole):
+                names.setdefault(row.role.value, []).append(row.name)
+    return '<div hidden data-pilot-live-members="' + html.escape(json.dumps(names), quote=True) + '"></div>'
 
 
 def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | DocumentJobDisplay = DocumentJobDisplay.LIVE_ROLES,
@@ -2291,8 +2349,8 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
     private_move = serve_move_form or not isinstance(document_jobs, DocumentJobDisplay) or isinstance(profile_revision, int)
     record = document_jobs if isinstance(document_jobs, staff.StaffSnapshot) else None
     pilot_enabled = serve_move_form and moves.is_profile_pilot_registry(snapshot.path)
-    pilot_groups = (_pilot_next_groups(record if record is not None else staff.initial_snapshot(), snapshot)
-                    if pilot_enabled else ())
+    pilot_record = (record if record is not None else staff.initial_snapshot()) if pilot_enabled else None
+    pilot_groups = _pilot_next_groups(pilot_record, snapshot, reading) if pilot_record is not None else ()
     if record is not None:
         document_jobs = _move_form_document_jobs(reading, record)
     if isinstance(document_jobs, accounts.LocalRoleSessions):
@@ -2309,11 +2367,13 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
     profiles = _role_profiles(snapshot.text, profile_revision) if private_move else ""
     move_dialog = MOVE_DIALOG.format(profile_fields=MOVE_PROFILE_FIELDS if private_move else "",
                                      preview=MOVE_PREVIEW if private_move else "")
+    with snapshot.share():
+        board = _board(reading, alerts, accounts.read_role_arrivals(history, reading.checked_at), context,
+                       pilot_groups=pilot_groups, pilot_enabled=pilot_enabled)
     body = (moves_board(history, reading.checked_at, reading.zone, retryable=retryable)
             + logins_board(reading)
             + github_unlock_board(reading, notice_days=accounts.github_unlock_notice_days())
-            + _board(reading, alerts, accounts.read_role_arrivals(history, reading.checked_at), context,
-                     pilot_groups=pilot_groups, pilot_enabled=pilot_enabled)
+            + board
             + profiles + models_board(reading) + tokens_board(reading))
     settings = conf.read("review_links")
     refresh_seconds = settings.number("page_refresh_seconds")
@@ -2327,6 +2387,8 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
         resets = {row.label: (reset.isoformat(), _reset_text(reset, reading.zone))
                   for row in reading.rows if (reset := accounts.profile_account_reset(row, reading.checked_at)) is not None}
         body += f'<div hidden data-profile-resets="{html.escape(json.dumps(resets), quote=True)}"></div>'
+    if pilot_record is not None:
+        body += _pilot_live_members(pilot_record)
     return page_frame.complete_detail(('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             + '<meta name="viewport" content="width=device-width,initial-scale=1"><title>Accounts</title>'
             + f'{STYLE}</head><body><main data-refresh-seconds="{refresh_seconds}"'
@@ -2336,7 +2398,7 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
             + page_frame.title("Accounts", "accounts", SCRIPT_VERSION)
             + f'<div data-accounts{endpoint}>{body}</div></main>' + POPUP + move_dialog + QUOTA_PANEL
             + moves_dialog(history, reading.zone, retryable=retryable) + active_faults(reading)
-            + '<div class="model-tooltip" hidden aria-hidden="true"></div>'
+            + '<div class="tooltip model-tooltip" hidden aria-hidden="true"></div>'
             + f"<script>{SCRIPT}</script></body></html>").encode())
 
 
@@ -2366,7 +2428,7 @@ def main() -> int:
     return 0
 
 
-STYLE = "<style>\n" + console_theme.CSS + page_frame.STYLE + setting_controls.SWITCH_STYLE + """
+STYLE = "<style>\n" + console_theme.CSS + console_theme.TOOLTIP_STYLE + page_frame.STYLE + setting_controls.SWITCH_STYLE + """
 h2{margin:16px 0 4px}
 [data-accounts] .card>h2:first-child{margin-top:0}
 .mv-head,.mv-line{margin:0 0 6px;font-size:.93rem}
@@ -2450,7 +2512,7 @@ scrollbar-color:var(--ink-2) var(--line);scrollbar-width:thin}
 min-width:24px;min-height:24px;margin-right:4px;padding:2px;border:0;border-radius:4px;
 background:none;color:var(--ink-3);cursor:pointer}
 [data-context-edit]:is(:hover,:focus-visible,[aria-pressed=true]){color:var(--ink)}
-[data-context-editor]{display:grid;grid-template-columns:auto 1fr auto auto;align-items:center;gap:5px}
+[data-context-editor]{display:grid;grid-template-columns:auto 1fr auto auto auto;align-items:center;gap:5px}
 [data-context-draft]{justify-self:end}
 [data-context-editor] .mv-action{margin:0;min-height:28px;padding-inline:9px}
 [data-context-editor] [data-context-step]{min-width:26px;padding-inline:0}
@@ -2464,12 +2526,20 @@ background:none;color:var(--ink-3);cursor:pointer}
 .not-running svg{width:14px;height:14px}
 /* The codex pair rows keep their tint in every sort; next to each other they show no line between them. */
 tr.auto-pair+tr.auto-pair td{border-top-color:transparent}
-.model-tooltip{position:fixed;width:max-content;padding:7px 11px;background:var(--model-tooltip-bg);
-color:var(--model-tooltip-ink);border-radius:6px;
-font-size:12px;font-weight:500;box-shadow:0 3px 12px #0002;z-index:5;white-space:pre;overflow:auto}
-""" + console_theme.palette("--model-tooltip-bg:#192339;--model-tooltip-ink:#fff",
-                          "--model-tooltip-bg:#e4eaf4;--model-tooltip-ink:#10151e",
-                          "--model-tooltip-bg:#ffffff;--model-tooltip-ink:#000000") + """.model-tooltip.role-counts{text-align:right;font-variant-numeric:tabular-nums}
+.account-login-tooltip{position:fixed;transform:translateY(-50%);width:max-content;max-width:calc(100vw - 8px);
+align-items:center;gap:10px;white-space:normal;overflow-wrap:anywhere}
+.account-login-tooltip:not([hidden]){display:flex}
+.account-login-tooltip::before{content:"";position:absolute;inset:0 100% 0 auto;width:10px}
+.account-login-tooltip[data-left]::before{inset:0 auto 0 100%}
+.account-login-tooltip button[data-copy-text]{display:inline-flex;align-items:center;flex:none;gap:5px;padding:4px 7px;
+font:inherit;line-height:18px;color:var(--tooltip-ink);background:var(--tooltip-bg);white-space:nowrap;
+border:1px solid color-mix(in srgb,var(--tooltip-ink) 55%,var(--tooltip-bg));border-radius:4px;cursor:pointer}
+.account-login-tooltip button[data-copy-text]:hover{background:color-mix(in srgb,var(--tooltip-ink) 10%,var(--tooltip-bg))}
+.account-login-tooltip button [hidden]{display:none}
+[data-login-trigger]:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.account-login-tooltip button[data-copy-text]:focus-visible{outline:2px solid var(--tooltip-ink);outline-offset:2px}
+.model-tooltip{position:fixed;width:max-content;white-space:pre;overflow:auto}
+.model-tooltip.role-counts{text-align:right;font-variant-numeric:tabular-nums}
 .model-tooltip.tip-text{white-space:normal;line-height:1.45}
 :is([data-model-sessions],[data-role-counts],[data-tip]):focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
 /* A tooltip word or icon is smaller than a cell, so its ring sits outside it. */
@@ -2580,6 +2650,7 @@ background:radial-gradient(circle,var(--accent) 0 3.2px,transparent 3.8px)}
 border-radius:6px;background:var(--bg);color:var(--ink);font:inherit;text-align:right}
 .move-when input::-webkit-inner-spin-button,.move-when input::-webkit-outer-spin-button{appearance:none}
 .move-hint{margin:0 0 12px;padding-top:10px;border-top:1px solid var(--line);color:var(--ink-2);line-height:1.45}
+.move-hint .error{color:var(--error)}
 .move-error{margin:0 0 12px;color:var(--error);overflow-wrap:anywhere}
 .move-actions{display:flex;align-items:center;gap:8px}
 .move-actions button{padding:5px 14px;border:1px solid var(--line);
@@ -2732,7 +2803,7 @@ MOVE_DIALOG = """<dialog class="move-dialog" aria-labelledby="move-title" data-m
 </div></div>
 </fieldset>
 {preview}
-<p class="move-hint" data-move-instructions><span data-move-hint></span></p>
+<p class="move-hint" data-move-instructions><span data-move-hint aria-live="polite"></span></p>
 <p class="move-error" role="alert" hidden data-move-error></p>
 <div class="move-actions">
 <button type="button" data-move-cancel>Cancel</button>
@@ -2743,9 +2814,12 @@ QUOTA_PANEL = ('<div class="quota-panel" id="quota-panel" role="dialog" aria-lab
                + '<strong id="quota-title"></strong><p data-quota-description></p>'
                + '<button type="button" data-quota-clear>Clear</button></div>')
 
-SCRIPT = page_frame.DETAIL_END_SCRIPT + page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + "(() => {\n" + (
-    f"const contextMin={CONTEXT_MIN}, contextMax={CONTEXT_MAX}, contextStep={CONTEXT_STEP}, contextReserve={CONTEXT_RESERVE};\n"
-    + f"const contextDefaultWindow={CLAUDE_DEFAULT_CONTEXT_WINDOW};\n"
+SCRIPT = (
+    page_frame.DETAIL_END_SCRIPT + page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT
+    + page_frame.COPY_SCRIPT + "(() => {\n"
+    + f"const contextMin={CONTEXT_MIN}, contextMax={CONTEXT_MAX}, contextStep={CONTEXT_STEP}, contextReserve={CONTEXT_RESERVE};\n"
+    + f"const contextDefaultTrigger={CONTEXT_DEFAULT_TRIGGER};\n"
+    + f"const contextAuto={json.dumps(autocompact.AUTO)}, contextDefaultTip={json.dumps(CONTEXT_DEFAULT_TIP)};\n"
 ) + r"""
 let view = document.querySelector('[data-accounts]');
 let contextSaving=false;
@@ -2755,37 +2829,41 @@ function contextSaveTip(value){
  const window=contextTokens.format(value+contextReserve);
  return `Saves ${window} so the session compacts at ${contextTokens.format(value)}`;
 }
-function setContextDraft(editor,value){
+function setContextDraft(editor,tokens){
  const draft=editor.querySelector('[data-context-draft]');
- draft.dataset.contextDraft=String(value);
+ const automatic=tokens===contextAuto;
+ const value=automatic ? contextDefaultTrigger : tokens;
+ draft.dataset.contextDraft=String(tokens);
  draft.textContent=`${contextShown(value)}k`;
  const shown=contextShown(value)*1000;
- draft.nextElementSibling.textContent=contextSaveTip(shown);
+ draft.nextElementSibling.textContent=automatic ? contextDefaultTip : contextSaveTip(shown);
  editor.querySelector('[data-context-step="-1"]').disabled=value<=contextMin;
  editor.querySelector('[data-context-step="1"]').disabled=value>=contextMax;
- editor.querySelector('[data-context-save]').disabled=shown<contextMin || shown>contextMax;
+ editor.querySelector('[data-context-default]').disabled=automatic;
+ editor.querySelector('[data-context-save]').disabled=!automatic && (shown<contextMin || shown>contextMax);
  showCountTooltip(hoveredCountCell ?? countCell(document.activeElement));
 }
 function restoreContextDraft(editor){
  const saved=editor.closest('td').querySelector('[data-context-value]');
- const window=Number(saved.dataset.contextValue || contextDefaultWindow);
- setContextDraft(editor,window-contextReserve);
+ const window=saved.dataset.contextValue;
+ setContextDraft(editor,window==='' ? contextAuto : Number(window)-contextReserve);
 }
-async function saveContext(editor,button,current){
+async function saveContext(editor,button,tokens){
  const fallback='Max context could not be saved.';
  const saved=editor.closest('td').querySelector('[data-context-value]');
  contextSaving=true;button.disabled=true;
  updates.abandon();showActionFailure(message);
  try{
-  const body=new URLSearchParams({context_role:editor.dataset.contextEditor,context_tokens:String(contextShown(current)*1000)});
+  const body=new URLSearchParams({context_role:editor.dataset.contextEditor,context_tokens:tokens});
   const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
    headers:{'Content-Type':'application/x-www-form-urlencoded'},body});
   const result=await response.json();
   if(!response.ok || result.state!=='saved' || !Number.isInteger(result.window)) throw new Error(result.reason || fallback);
-  const value=result.window-contextReserve;
-  saved.dataset.contextValue=String(result.window);
+  const automatic=result.window===0;
+  const value=automatic ? contextDefaultTrigger : result.window-contextReserve;
+  saved.dataset.contextValue=automatic ? '' : String(result.window);
   saved.textContent=`${contextShown(value)}k`;
-  saved.nextElementSibling.textContent=contextSaveTip(value);
+  saved.nextElementSibling.textContent=automatic ? contextDefaultTip : contextSaveTip(value);
   if(result.notice) showActionFailure(message,result.notice);
  }catch(error){
   showActionFailure(message,saveTimeoutWords(error) || error.message || fallback);
@@ -2795,7 +2873,7 @@ async function saveContext(editor,button,current){
 }
 document.addEventListener('click',event=>{
  const button=event.target instanceof Element
-  ? event.target.closest('[data-context-edit],[data-context-save],[data-context-step]') : null;
+  ? event.target.closest('[data-context-edit],[data-context-save],[data-context-step],[data-context-default]') : null;
  if(!button || button.disabled || contextSaving) return;
  if(button.hasAttribute('data-context-edit')){
   const table=button.closest('table');
@@ -2810,11 +2888,16 @@ document.addEventListener('click',event=>{
  }
  const editor=button.closest('[data-context-editor]');
  const draft=editor.querySelector('[data-context-draft]');
- const current=Number(draft.dataset.contextDraft);
+ const tokens=draft.dataset.contextDraft;
  if(button.hasAttribute('data-context-save')){
-  void saveContext(editor,button,current);
+  void saveContext(editor,button,tokens===contextAuto ? contextAuto : String(contextShown(Number(tokens))*1000));
   return;
  }
+ if(button.hasAttribute('data-context-default')){
+  setContextDraft(editor,contextAuto);
+  return;
+ }
+ const current=tokens===contextAuto ? contextDefaultTrigger : Number(tokens);
  const direction=Number(button.dataset.contextStep);
  const steps=(current-contextMin)/contextStep;
  const nextStep=direction>0 ? Math.floor(steps)+1 : Math.ceil(steps)-1;
@@ -2822,6 +2905,78 @@ document.addEventListener('click',event=>{
  setContextDraft(editor,value);
 });
 let newestRequest = 0;
+const loginTarget=node=>node instanceof Element
+ ? node.closest('[data-login-trigger],.account-login-tooltip')?.closest('[data-account-name]') : null;
+let loginCell=null, hoveredLoginCell=null;
+function positionLoginTooltip(){
+ if(!loginCell?.isConnected) return;
+ const trigger=loginCell.querySelector('[data-login-trigger]'), tip=loginCell.querySelector('.account-login-tooltip');
+ const box=trigger.getBoundingClientRect(), scroll=loginCell.closest('.scroll').getBoundingClientRect();
+ tip.hidden=box.bottom<=0 || box.top>=innerHeight || box.right<=scroll.left || box.left>=scroll.right;
+ if(tip.hidden) return;
+ const {width,height}=tip.getBoundingClientRect(), gap=10, margin=4;
+ const flip=box.right+gap+width>innerWidth-margin && box.left-gap-width>=margin;
+ const left=flip ? box.left-gap-width : box.right+gap;
+ tip.toggleAttribute('data-left',flip);
+ tip.style.left=Math.max(margin,Math.min(left,innerWidth-width-margin))+'px';
+ tip.style.top=Math.max(height/2+margin,Math.min(box.top+box.height/2,innerHeight-height/2-margin))+'px';
+}
+function showLoginTooltip(cell){
+ if(loginCell!==cell){
+  loginCell?.querySelector('.account-login-tooltip')?.remove();
+  loginCell=cell;
+  const template=cell?.querySelector('template');
+  if(template) template.after(template.content.cloneNode(true));
+ }
+ positionLoginTooltip();
+}
+function updateLoginTooltip(){
+ showLoginTooltip(loginTarget(document.activeElement) ?? hoveredLoginCell);
+}
+document.addEventListener('pointerover',event=>{
+ const cell=loginTarget(event.target);
+ if(cell && cell!==hoveredLoginCell){hoveredLoginCell=cell;updateLoginTooltip();}
+});
+document.addEventListener('pointerout',event=>{
+ const cell=loginTarget(event.target);
+ if(!cell || cell!==hoveredLoginCell || cell===loginTarget(event.relatedTarget)) return;
+ hoveredLoginCell=null;
+ updateLoginTooltip();
+});
+document.addEventListener('focusin',event=>{
+ const cell=loginTarget(event.target);
+ if(cell) showLoginTooltip(cell);
+});
+document.addEventListener('focusout',event=>{
+ const cell=loginTarget(event.target);
+ if(cell && cell!==loginTarget(event.relatedTarget)) queueMicrotask(()=>{
+  if(cell===loginCell && cell!==loginTarget(document.activeElement)) updateLoginTooltip();
+ });
+});
+document.addEventListener('keydown',event=>{
+ if(event.key!=='Escape' || !loginCell) return;
+ if(document.activeElement?.closest('.account-login-tooltip')) loginCell.querySelector('[data-login-trigger]').focus();
+ hoveredLoginCell=null;
+ showLoginTooltip(null);
+});
+addEventListener('scroll',positionLoginTooltip,{capture:true,passive:true});
+addEventListener('resize',positionLoginTooltip);
+function refreshedLoginCell(cell,fresh){
+ if(!cell) return null;
+ const trigger=cell.querySelector('[data-login-trigger]');
+ const received=fresh.querySelector('#'+CSS.escape(trigger.id));
+ if(received?.nextElementSibling?.innerHTML!==trigger.nextElementSibling.innerHTML) return null;
+ return loginTarget(received);
+}
+function keepLoginTooltip(fresh){
+ const nextCell=refreshedLoginCell(loginCell,fresh);
+ hoveredLoginCell=refreshedLoginCell(hoveredLoginCell,fresh);
+ if(!nextCell){showLoginTooltip(null);return;}
+ const tip=loginCell.querySelector('.account-login-tooltip');
+ // Keep the button that receives the pending Copy result.
+ loginCell=nextCell;
+ loginCell.append(tip);
+}
 const modelTooltip=document.querySelector('.model-tooltip');
 const countCell=node=>node instanceof Element ? node.closest('[data-model-sessions],[data-role-counts],[data-tip]') : null;
 // A sentence tooltip wraps at this width; a list tooltip keeps one line per item.
@@ -2984,10 +3139,11 @@ const moveRequests=new Map();
 const moveReceiptKey=receipt=>JSON.stringify([receipt.operation_id,receipt.member_id]);
 const moveReceipts=new Map();
 let moveDraft=null, movePreviewRequest=0;
-let moveDataReading=null;
+let moveDataReading=null, moveDataVersion=0;
 // The open dialog's targets and the group's saved choice.
 let moveButton=null, moveAccountButton=null, moveSaving=false, moveTargets=[];
 let moveSaved={target:'',reset:'',resetText:'',percent:''};
+let moveRefusals={};
 const pendingMoves=new Set();
 const pendingCreditChanges=new Set();
 let loginReading=false, loginReadError='';
@@ -3057,6 +3213,10 @@ function applySorts(){view.querySelectorAll('[data-sort-table]').forEach(applySo
 function chooseSort(header){
  if(hold()) return;
  const card=header.closest('[data-sort-table]'), name=card.dataset.sortTable;
+ if(name==='accounts'){
+  hoveredLoginCell=null;
+  showLoginTooltip(null);
+ }
  const column=sortKey(header), prior=sortChoices.get(name);
  const chosenSort={column,reverse:prior.column===column ? !prior.reverse : false};
  sortChoices.set(name,chosenSort);
@@ -3224,6 +3384,9 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   const top = scrollY;
   const creditAccount = document.activeElement?.dataset.creditAccount;
   const loginFocused = document.activeElement?.matches('[data-read-logins]');
+  const loginFocus = document.activeElement;
+  const loginTrigger = loginTarget(loginFocus)?.querySelector('[data-login-trigger]').id;
+  const copyFocused = loginFocus?.matches('[data-copy-text]');
   const restoreFocus = countCell(document.activeElement) ? restoreFocusAfterRefresh() : keepStepFocus() || keepMoveFocus();
   keepOpenSteps(fresh);
   renderMoveReceipts(fresh);
@@ -3231,12 +3394,13 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   if(page.querySelector('[data-page-facts][data-read-error]')){
    for(const cell of view.querySelectorAll('[data-context-cell]')){
     const received=fresh.querySelector(`[data-context-cell="${cell.dataset.contextCell}"]`);
-    if(received && !received.querySelector('[data-context-value]')?.dataset.contextValue){
+    if(received && !received.querySelector('[data-context-value]')){
      received.replaceWith(cell.cloneNode(true));
     }
    }
   }
   const moving = movePeriod();
+  keepLoginTooltip(fresh);
   view.replaceWith(fresh);view = fresh;
   if (movePeriod() !== moving) updates.restart();
   refreshMovesHistory(page);
@@ -3249,6 +3413,15 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   restoreFocus?.();
   if(creditAccount) creditSwitches(creditAccount)[0]?.focus({preventScroll:true});
   if(loginFocused) view.querySelector('[data-read-logins]')?.focus({preventScroll:true});
+  if(loginTrigger){
+   if(copyFocused && loginFocus.isConnected) loginFocus.focus({preventScroll:true});
+   else{
+    const trigger=document.getElementById(loginTrigger);
+    trigger?.focus({preventScroll:true});
+    if(copyFocused) loginTarget(trigger)?.querySelector('[data-copy-text]')?.focus({preventScroll:true});
+   }
+  }
+  positionLoginTooltip();
   showLoginReadError();
   showCountTooltip(countCell(document.activeElement));
   return pageRefreshFacts(page);
@@ -3364,9 +3537,6 @@ function moveClearLabel(){
 function moveChoiceFocus(){
  return moveChoices.querySelector(':checked') ?? moveChoices.querySelector('input:not(:disabled)');
 }
-function updateMoveSave(){
- moveSubmit.disabled=!moveUnavailable.hidden || !moveChoices.querySelector(':checked');
-}
 function moveChoice([label,left,color,tone,fable,fableTone],target,disabled=false){
  const choice=document.createElement('label'), radio=document.createElement('input');
  choice.className='move-choice';radio.type='radio';radio.name='target';radio.value=label;
@@ -3406,6 +3576,12 @@ function updateMoveWhen(){
 }
 function updateMoveHint(){
  const label=moveChoices.querySelector(':checked')?.value;
+ const when=moveWhen.querySelector('[name=when]:checked')?.value;
+ const group=moveAccountButton.dataset.moveGroup;
+ const refusal=when==='now' && moveRefusals[label]?.[group];
+ moveHint.classList.toggle('error',Boolean(refusal));
+ moveSubmit.disabled=!moveUnavailable.hidden || label===undefined || Boolean(refusal);
+ if(refusal){moveHint.textContent=refusal;return;}
  if(label===undefined){moveHint.replaceChildren('Choose an account or '+moveClearLabel()+'.');return;}
  if(!label){
   moveHint.replaceChildren(moveAccountButton.hasAttribute('data-move-auto')
@@ -3413,10 +3589,9 @@ function updateMoveHint(){
   return;
  }
  const name=text=>moveAccountName(text,moveTargets.find(([account])=>account===text)?.[2] ?? '');
- const when=moveWhen.querySelector('input[name=when]:checked')?.value;
  const source=moveWhen.querySelector('[data-move-source]');
  const measure=moveForm.elements.namedItem('measure').value==='fable' ? 'Fable' : 'all models';
- moveHint.replaceChildren('Save moves the '+moveAccountButton.dataset.moveGroup+' to ',name(label),
+ moveHint.replaceChildren('Save moves the '+group+' to ',name(label),
   ...(when==='now' ? [' now.'] : when==='reset' ? [' when ',name(label),' resets.']
    : [' when ',moveAccountName(source.textContent,source.style.color),' has '+movePercent.value+'% left of '+measure+'.']));
 }
@@ -3724,10 +3899,21 @@ function renderPilotMembers(rows,label){
   const row=document.createElement('li');
   row.textContent=member.name;row.dataset.moveMemberId=member.id;
   return row;
- }));
+ }),...pilotLiveMemberRows());
  movePreview.hidden=false;
  movePreviewRows.scrollTop=0;
  updateMoveScrollCue();
+}
+function pilotLiveMemberRows(){
+ if(!pilotEntry.scope.role || pilotEntry.member || pilotEntry.scope.profile_key) return [];
+ const source=view.querySelector('[data-pilot-live-members]');
+ const names=source ? JSON.parse(source.dataset.pilotLiveMembers)[pilotEntry.scope.role] ?? [] : [];
+ return names.map(name=>{
+  const row=document.createElement('li');
+  row.className='next-muted';row.dataset.moveLiveMember='';
+  row.textContent=name+' · live member';
+  return row;
+ });
 }
 function showMoveCapacityNote(message=''){
  const note=moveForm.querySelector('[data-move-capacity-note]');
@@ -3900,6 +4086,7 @@ function moveMemberRow(member,state=''){
 }
 async function previewMove(){
  if(!pilotEntry || moveSaving) return;
+ moveHint.classList.remove('error');
  const sequence=++movePreviewRequest;
  moveDraft=null;movePreview.hidden=true;moveError.hidden=true;
  const selection=pilotSelection();
@@ -3945,7 +4132,7 @@ async function previewMove(){
     row.append(profile);
    }
    return row;
-  }));
+  }),...pilotLiveMemberRows());
   describePilotMove(preview);
   if(pilotEntry.scope.profile_key){
    count.textContent='Next job';
@@ -4018,7 +4205,12 @@ function renderMoveReceipts(board=view){
  restore?.();
 }
 function readMoveReceipts(){
- moveDataReading ??= refreshMoveReceipts().finally(()=>{moveDataReading=null;});
+ if(!moveDataReading){
+  const version=moveDataVersion;
+  moveDataReading=refreshMoveReceipts(version).finally(()=>{
+   if(version===moveDataVersion) moveDataReading=null;
+  });
+ }
  return moveDataReading;
 }
 function renderQueuedProfiles(){
@@ -4037,10 +4229,14 @@ function renderQueuedProfiles(){
    ' when '+source+' has '+percent+'% left of '+(measure==='fable' ? 'Fable' : 'all models');
   row.textContent=name+' → '+profile+' · '+entry.to+timing+' ';
   if(entry.outcome==='refused') row.append(entry.reason || 'Move refused.');
-  else if(entry.started) row.append('Move started.');
   else{
-   cancel.type='button';cancel.textContent='Cancel move';cancel.dataset.cancelProfileNext=entry.id;
-   row.append(cancel);
+   if(entry.reason) row.append(entry.reason+' ');
+   if(entry.started){
+    if(!entry.reason) row.append('Move started.');
+   }else{
+    cancel.type='button';cancel.textContent='Cancel move';cancel.dataset.cancelProfileNext=entry.cancel_id ?? entry.id;
+    row.append(cancel);
+   }
   }
   return row;
  });
@@ -4060,14 +4256,14 @@ document.addEventListener('click',async event=>{
   button.disabled=false;
  }
 });
-async function refreshMoveReceipts(){
+async function refreshMoveReceipts(version){
  if(moveEndpoint){
   try{
    const response=await fetch(location.pathname+'?view=move-data',{cache:'no-store',signal:pageRequestSignal()});
    if(!response.ok) return;
    const {members,accounts,profiles,receipts,roles,model_labels,capacity,capacity_error,
     queued_profiles=[]}=await response.json();
-   if(moveButton || moveSaving) return;
+   if(version!==moveDataVersion || moveButton || moveSaving) return;
    Object.assign(moveEndpoint,{members,accounts,profiles,roles,model_labels,capacity,capacity_error,
     queued_profiles,ready:true});
    moveReceipts.clear();
@@ -4110,14 +4306,14 @@ function pilotRoleForGroup(group){
  if(!moveEndpoint?.ready || !group) return;
  if(group==='workers'){
   const profile=moveEndpoint.roles.find(role=>role.role==='impl' && role.editable)?.profile;
-  if(profile && moveEndpoint.members.some(member=>member.group===group))
+  if(profile)
    return {role:'worker',group,name:'workers',profile};
   return;
  }
  const roles=moveEndpoint.roles.filter(role=>role.group===group);
  if(roles.length!==1) return;
  const [role]=roles;
- if(role.editable && moveEndpoint.members.some(member=>member.role===role.role)) return role;
+ if(role.editable) return role;
 }
 function isPilotNext(button){
  return button.hasAttribute('data-next-button') &&
@@ -4128,11 +4324,13 @@ function pilotMoveTargets(){
 }
 function showAccountMove(){
  const card=view.querySelector('[data-move-targets]');
- const {moveAccount:account,moveGroup:group,nextTarget:target}=moveAccountButton.dataset;
+ const {moveAccount:account,moveGroup:group,nextTarget:target,moveDefaultMeasure}=moveAccountButton.dataset;
  const settings=JSON.parse(card.dataset.nextSettings), unavailable=settings===null;
+ moveRefusals=JSON.parse(card.dataset.moveRefusals);
  const targets=pilotEntry ? pilotMoveTargets() :
   JSON.parse(group==='workers' ? card.dataset.workersTargets : card.dataset.moveTargets);
- const [percent,measure,reset,resetText,defaultTarget]=settings?.[group] ?? [card.dataset.movePercent,'all-models','',''];
+ const [percent,measure,reset,resetText,defaultTarget]=settings?.[group] ??
+  [card.dataset.movePercent,moveDefaultMeasure ?? 'all-models','',''];
  const legacy=group==='workers' && target==='claude';
  const selectedTarget=legacy ? defaultTarget || undefined : target ?? '';
  const draft=pilotEntry?.groupDraft;
@@ -4175,8 +4373,6 @@ function showAccountMove(){
   moveForm.elements.namedItem('measure').value=draft?.measure ?? measure;
   moveTargets=targets;moveSaved={target:selectedTarget ?? '',reset,resetText,percent};
  }
- if(pilotEntry) moveSubmit.disabled=unavailable;
- else updateMoveSave();
  moveError.hidden=true;
  moveWhenChoice('percent').checked=true;
  updateMoveWhen();
@@ -4196,7 +4392,7 @@ function openMoveDialog(button){
   const role=moveEndpoint.roles.find(role=>role.role===group);
   if(role && pilotRoleForGroup(role.group)===role){
    moveAccountButton=[...view.querySelectorAll('[data-next-button]')]
-    .find(next=>next.dataset.moveGroup===role.group) ?? null;
+    .find(next=>next.dataset.moveGroup===role.group && isPilotNext(next)) ?? null;
   }
  }
  moveButton=button;button.setAttribute('aria-expanded','true');
@@ -4340,18 +4536,25 @@ document.addEventListener('click',event=>{
 document.addEventListener('click',async event=>{
  let button=event.target instanceof Element ? event.target.closest('[data-next-button],[data-move-profile-entry]') : null;
  if(!button || moveButton) return;
- if(moveEndpoint && !moveEndpoint.ready && isPilotNext(button)){
+ if(moveEndpoint && !moveEndpoint.ready && (isPilotNext(button) || button.hasAttribute('data-move-profile-entry'))){
   await readMoveReceipts();
-  if(!moveEndpoint.ready){
-   showActionFailure(message,'The Accounts move data could not be read. Try again.');
-   return;
-  }
   if(!button.isConnected){
    const group=button.dataset.moveGroup;
-   button=[...view.querySelectorAll('[data-next-button]')].find(next=>next.dataset.moveGroup===group);
+   button=button.hasAttribute('data-next-button') ?
+    [...view.querySelectorAll('[data-next-button]')].find(next=>next.dataset.moveGroup===group) : findProfileEntry(button.dataset);
   }
  }
- if(button && !moveButton) openMoveDialog(button);
+ if(button && !moveButton){
+  if(!moveEndpoint?.ready && button.hasAttribute('data-move-profile-entry')){
+   showActionFailure(message,'The Accounts move data could not be read.');
+   return;
+  }
+  openMoveDialog(button);
+  if(moveEndpoint && !moveEndpoint.ready && isPilotNext(button)){
+   showActionFailure(moveError,'The Accounts move data could not be read.');
+   positionMoveDialog();
+  }
+ }
 });
 document.addEventListener('keydown',event=>{
  const button=event.target instanceof Element ? event.target.closest('[data-next-button]') : null;
@@ -4377,7 +4580,6 @@ moveChoices.addEventListener('change',()=>{
   }
  }
  updateMoveWhen();
- if(!pilotEntry) updateMoveSave();
 });
 pilotEffort?.addEventListener('change',()=>{
  pilotEntry.account=moveChoices.querySelector(':checked:not(:disabled)')?.value;
@@ -4436,7 +4638,7 @@ moveDialog.addEventListener('keydown',event=>{
 });
 function showMoveFailure(now,busy,focus,reason){
  moveError.textContent=busy ? 'Another move is in progress. Try again when it ends.'
-  : now ? 'The move did not start. Try again.' : reason || 'The settings were not saved. Try again.';
+  : reason || (now ? 'The move did not start. Try again.' : 'The settings were not saved. Try again.');
  moveError.hidden=false;positionMoveDialog();focus.focus({preventScroll:true});
 }
 async function submitSharedMove(){
@@ -4495,6 +4697,10 @@ async function submitSharedMove(){
   if(refused) moveSubmit.disabled=true;
   moveSaving=false;moveForm.removeAttribute('aria-busy');
   if(accepted){
+   if(!when && (target.profile && !target.profile.startsWith(pilotEntry.family+':') ||
+    target.remove_override && membersChangeFamily(draft))){
+    moveEndpoint.ready=false;moveDataReading=null;moveDataVersion++;
+   }
    closeMoveDialog();
    void updates.refresh(true);
   }
@@ -4503,6 +4709,9 @@ async function submitSharedMove(){
    positionMoveDialog();moveSubmit.focus({preventScroll:true});
   }
  }
+}
+function membersChangeFamily({members}){
+ return members.some(({actual_profile,desired_profile})=>actual_profile?.split(':')[0]!==desired_profile?.split(':')[0]);
 }
 async function submitMoveDialog(){
  if(!moveButton || moveSaving || moveSubmit.disabled) return;
@@ -4536,6 +4745,7 @@ async function submitMoveDialog(){
  for(const control of controls) control.disabled=true;
  let accepted=false;
  let busy=false;
+ let capacityRefused=false;
  let reason='';
  try{
   const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
@@ -4543,7 +4753,11 @@ async function submitMoveDialog(){
   const result=await response.json();
   busy=now && response.status===409 && result?.state==='move-in-progress';
   accepted=response.ok && result?.state==='saved';
-  if(!now && !response.ok && typeof result?.reason==='string') reason=result.reason;
+  if(!response.ok && (!now || response.status===400) && typeof result?.reason==='string'){
+   reason=result.reason;
+   capacityRefused=now && result.state==='capacity-refused';
+   if(capacityRefused) (moveRefusals[target] ??= {})[group]=reason;
+  }
  }catch{
   // Use the action's message for a failed request.
  }finally{
@@ -4551,6 +4765,7 @@ async function submitMoveDialog(){
   updateMoveWhen();
   moveSaving=false;moveForm.removeAttribute('aria-busy');
   if(accepted){closeMoveDialog();void updates.refresh(true);}
+  else if(capacityRefused){positionMoveDialog();moveWhenChoice('now').focus({preventScroll:true});}
   else showMoveFailure(now,busy,focused,reason);
  }
 }

@@ -29,7 +29,7 @@ def _usage() -> str:
   agents duty list
   agents duty move DUTY --to STAFF
   agents rename OLD NEW [--to-doc PATH] [--to-branch NAME]
-  agents move SESSION_OR_GROUP ACCOUNT [--dry-run] [--why TEXT]
+  agents move SESSION_OR_GROUP ACCOUNT_OR_GROUP [--dry-run] [--why TEXT]
   agents reboot [--dry-run]
   agents restart [ACCOUNT] [--all] [--dry-run] [--only ID[,ID...]] [--here]
   agents stop SESSION [--dry-run] | --all [--dry-run] [--only ID[,ID...]] [--account ACCOUNT]
@@ -64,7 +64,7 @@ from typing import Literal, TypedDict, NamedTuple, NotRequired, cast
 from uuid import uuid4
 from urllib.parse import unquote, urlsplit
 
-from scripts.accounts import accounts, moves, role_map
+from scripts.accounts import accounts, moves, next_moves, role_map
 from scripts.build_hold import override_guard
 from scripts.buildlog import repository as build_repository
 from scripts.herdr import herdr_types
@@ -78,6 +78,7 @@ from scripts.lib import process_group, process_start, conf, berth_board, git_exc
 from scripts.lib.file_lock import exclusive
 from scripts.lib.conf import UseConfiguredValue
 from scripts.message import review_hold, sessions, session_send, send_budget, send_result
+from scripts.message.review_hold import retirement_journal_folder
 from scripts.production import (
     staff,
     staff_sources,
@@ -671,6 +672,16 @@ def _remote_keep_workers_check(identity: str, session: str) -> int:
     return 0
 
 
+def _finish_paused_profile_publication(row: staff.StaffRow) -> None:
+    group = moves.member_group(row)
+    pending = moves.paused_profile_publication(row.id, group)
+    if pending is None:
+        return
+    if pending.registry_host and pending.registry_host != next_moves.profile_registry_host():
+        raise ValueError(moves.PAUSED_PROFILE_PUBLICATION_PENDING)
+    accounts.replay_paused_profile(row.id, group, pending)
+
+
 def _lifecycle(options: CommandLine) -> int:
     from scripts.production import session_staff
 
@@ -688,6 +699,10 @@ def _lifecycle(options: CommandLine) -> int:
         matches = [member for member in record.rows if member.kind == "unit" and member.name == options.session]
         row = (record.by_member_reference(options.session)
                or (matches[0] if len(matches) == 1 else record.by_path(options.session)))
+        if row is None and options.command == "resume":
+            named = [member for member in record.rows if member.name == options.session]
+            if len(named) == 1 and moves.is_test_profile_member(named[0], named[0].kind):
+                row = named[0]
         rows = [row] if row is not None else []
         if not rows:
             if options.command == "resume":
@@ -708,6 +723,15 @@ def _lifecycle(options: CommandLine) -> int:
                 forwarded = _forward_resume(row, options)
                 if forwarded is not None:
                     code = max(code, forwarded)
+                    continue
+            if (not isinstance(row.worktree, staff.RemovedWorktree)
+                    and (isinstance(row.paused, staff.Paused) or isinstance(row.resume_pending, staff.ResumePending))
+                    and moves.is_test_profile_member(row, row.kind)):
+                try:
+                    _finish_paused_profile_publication(row)
+                except (OSError, ValueError, staff.StaffRefused, subprocess.TimeoutExpired) as error:
+                    print(f"{row.name}: {error}", file=sys.stderr)
+                    code = max(code, 1)
                     continue
             with ExitStack() as operation:
                 try:
@@ -732,13 +756,10 @@ def _lifecycle(options: CommandLine) -> int:
                 if ((isinstance(row.paused, staff.Paused) or isinstance(row.resume_pending, staff.ResumePending))
                         and moves.is_test_profile_member(row, row.kind)):
                     try:
-                        waiting = moves.paused_profile_publication_pending(row)
+                        if moves.paused_profile_operation(row.id, moves.member_group(row)):
+                            raise ValueError(moves.PAUSED_PROFILE_PUBLICATION_PENDING)
                     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
                         print(f"{row.name}: {error}", file=sys.stderr)
-                        code = max(code, 1)
-                        continue
-                    if waiting:
-                        print(f"{row.name}: {moves.PAUSED_PROFILE_PUBLICATION_PENDING}", file=sys.stderr)
                         code = max(code, 1)
                         continue
                 started: stop_resume.ClaudeUp | None = None
@@ -892,7 +913,8 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     _ = command.add_argument("new")
     _ = command.add_argument("--to-doc")
     _ = command.add_argument("--to-branch")
-    command = commands.add_parser("move", description="Move Claude sessions to <claudeN>.")
+    command = commands.add_parser("move", description="Move Claude sessions to <claudeN>.",
+                                  epilog="Use agents move ROLE ROLE to swap the accounts of two Claude roles.")
     _ = command.add_argument("session", metavar="SESSION_OR_GROUP")
     _ = command.add_argument("target", metavar="ACCOUNT")
     _ = command.add_argument("--dry-run", action="store_true")
@@ -1051,15 +1073,15 @@ def main(argv: list[str] | None = None) -> int:
     if arguments[:1] == ["_retire-production"] and (
             len(arguments) == 2 or len(arguments) == 3 and arguments[2] == "--legacy"):
         return retirement_production_command(staff.StaffId(arguments[1]), legacy=len(arguments) == 3)
-    if len(arguments) == 3 and arguments[0] == "_retire-list-owner":
+    if arguments[:1] == ["_retire-list-owner"] and (len(arguments) == 3 or arguments[3:] == ["--check"]):
         try:
-            identity, owner = map(staff.native_id, arguments[1:])
+            identity, owner = map(staff.native_id, arguments[1:3])
             record = staff.authority_snapshot()
             row = record.by_id(identity)
             parent = record.parent_of(row) if row is not None else None
             if row is None or row.kind != "unit" or parent is None or parent.kind != "showrunner" or parent.id != owner:
                 raise RetirementBeforeRemoval("The unit or its showrunner changed before the item and review row moves.")
-            retirement_move_list_items(identity, owner)
+            retirement_list_ownership(identity, owner, write=len(arguments) == 3)
             return 0
         except (RetirementBeforeRemoval, *RETIREMENT_IO_ERRORS) as error:
             print(error)
@@ -1093,8 +1115,15 @@ def main(argv: list[str] | None = None) -> int:
         except (RetirementDeferred, *RETIREMENT_IO_ERRORS) as error:
             print(error)
             return 1
+    if len(arguments) == 2 and arguments[0] == "_retire-check-mirrors":
+        with check_retirement_registries(staff.StaffId(arguments[1]), RetirementRegistries.HERE) as checked:
+            return MIRROR_CHECK_PENDING if checked is RetirementResult.PENDING else checked.code
     if len(arguments) == 2 and arguments[0] == "_retired-retry-journal":
         return retry_retirement_journal_here(arguments[1])
+    if len(arguments) == 2 and arguments[0] == "_recover-director-groups":
+        return recover_director_groups(staff.StaffId(arguments[1]))
+    if arguments == ["_scan-director-groups"]:
+        return scan_director_group_recovery()
     if len(arguments) == 3 and arguments[0] == "_keep-workers-check":
         return _remote_keep_workers_check(arguments[1], arguments[2])
     options = _parse_command(arguments)
@@ -1409,7 +1438,8 @@ def retirement_process_inside(pid: int, worktree: Path) -> bool:
         return pid in unit_move.processes_inside(worktree)
     return Path(f"/proc/{pid}/cwd").resolve(strict=True).is_relative_to(worktree.resolve())
 
-def retirement_stop_orphan(unit: RetiringUnit, pid: int, recorded_session_id: str = "", *, settings: conf.ConfigRead) -> list[str]:
+def retirement_stop_orphan(unit: RetiringUnit, pid: int, recorded_session_id: str = "", *,
+                           settings: conf.ConfigRead) -> list[str]:
     """Only a proven, isolated group of this stopped session can be ended."""
     duration = settings.number("retire_term_wait_seconds")
     operation_limit = worker_lifecycle.effective_deadline()
@@ -1426,33 +1456,14 @@ def retirement_stop_orphan(unit: RetiringUnit, pid: int, recorded_session_id: st
         observed = sessions.session_processes(session_id)
         if isinstance(observed, sessions.SessionLivenessUnknown) or observed.pids:
             raise RetirementRefused("the recorded session is live or unreadable")
-        # A group send must not reach a visitor or the caller. Only a leader whose
-        # whole group is positively owned and inside this worktree is eligible.
-        if os.getpgid(pid) != pid:
-            raise RetirementRefused("process does not lead an isolated group")
-        _ = process_group.check_process_group(pid)
-        retirement_members: list[tuple[int, str]] = []
-        for member in retirement_process_ids(settings=settings):
-            try:
-                if os.getpgid(member) != pid:
-                    continue
-                if not retirement_process_inside(member, unit.worktree) or retirement_process_session(member) != session_id:
-                    raise RetirementRefused(f"group member {member} has no worktree/session ownership")
-                birth = retirement_proc_start(member)
-                if not birth:
-                    raise RetirementRefused(f"group member {member} has no start time")
-                retirement_members.append((member, birth))
-            except ProcessLookupError:
-                continue
-        if not retirement_members or not any(member == pid for member, _ in retirement_members):
-            raise RetirementRefused("process group identity is unreadable")
+        members = retirement_orphan_members(unit, pid, session_id, settings=settings)
         observed = sessions.session_processes(session_id)
         if isinstance(observed, sessions.SessionLivenessUnknown) or observed.pids:
             raise RetirementRefused("the recorded session became live or unreadable")
         if any(retirement_proc_start(member) != birth or os.getpgid(member) != pid
                or retirement_process_session(member) != session_id
                or not retirement_process_inside(member, unit.worktree)
-               for member, birth in retirement_members) or retirement_proc_start(pid) != started:
+               for member, birth in members.items()) or retirement_proc_start(pid) != started:
             raise RetirementRefused("process identity changed before signal")
         if operation_limit != worker_lifecycle.NO_LOCK_DEADLINE and time.monotonic() >= operation_limit:
             raise worker_lifecycle.OperationDeadlineExpired("retirement operation deadline expired")
@@ -1480,6 +1491,94 @@ def retirement_stop_orphan(unit: RetiringUnit, pid: int, recorded_session_id: st
         return [f"{description}: still runs after SIGTERM"]
     print(f"stopped: {description} of session {session_id}")
     return []
+
+
+def retirement_orphan_members(unit: RetiringUnit, leader: int, session_id: str, *,
+                              settings: conf.ConfigRead) -> dict[int, str]:
+    """Prove that every member belongs to the session and uses the worktree."""
+    if os.getpgid(leader) != leader:
+        raise RetirementRefused("process does not lead an isolated group")
+    _ = process_group.check_process_group(leader)
+    members: dict[int, str] = {}
+    for pid in retirement_process_ids(settings=settings):
+        try:
+            if os.getpgid(pid) != leader:
+                continue
+            if not retirement_process_inside(pid, unit.worktree) or retirement_process_session(pid) != session_id:
+                raise RetirementRefused(f"group member {pid} has no worktree/session ownership")
+            started = retirement_proc_start(pid)
+            if not started:
+                raise RetirementRefused(f"group member {pid} has no start time")
+            members[pid] = started
+        except ProcessLookupError:
+            continue
+    if leader not in members:
+        raise RetirementRefused("process group identity is unreadable")
+    return members
+
+
+def retirement_session_owns_process(pid: int, roots: set[int]) -> bool:
+    seen: set[int] = set()
+    while pid > 1 and pid not in seen:
+        if pid in roots:
+            return True
+        seen.add(pid)
+        try:
+            pid = pane_record.process_parent(pid)
+        except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+            return False
+    return False
+
+
+def check_retirement_processes(unit: RetiringUnit, record: staff.StaffSnapshot,
+                               pane: RetiringPane | herdr.NoPane, *, settings: conf.ConfigRead) -> None:
+    inside = unit_move.processes_inside(unit.worktree) if unit.worktree.exists() else []
+    if not inside:
+        return
+    claims = retirement_live_claims(retirement_mac_claims(unit.worktree))
+    owned = {*(claim.pid for claim in claims),
+             *retirement_run_processes(unit.staff_member, inside, record=record, settings=settings)}
+    session_roots: set[int] = set()
+    director = unit.staff_member.current_session
+    director_stopped = False
+    for member in retirement_members(unit, record):
+        observed = sessions.session_processes(member.current_session)
+        if isinstance(observed, sessions.SessionProcesses):
+            session_roots.update(observed.pids)
+            if member.id == unit.staff_member.id:
+                director_stopped = bool(director and not observed.pids)
+        place = pane if member.id == unit.staff_member.id else retirement_pane(member, record)
+        if isinstance(place, RetiringPane):
+            try:
+                client = herdr.Herdr(place.session)
+                target = next((item for item in client.panes() if item["pane_id"] == place.pane
+                               and item.get("terminal_id") == place.terminal), None)
+                if target is not None:
+                    info = showrunner_pane_info(client, place.pane)
+                    foreground = herdr.foreground_pane_conversation(info, target)
+                    if (isinstance(foreground, pane_launch.ProvedPaneConversation)
+                            and foreground.identity == member.current_session):
+                        session_roots.add(foreground.pid)
+                        if type(shell := info.get("shell_pid")) is int:
+                            owned.add(shell)
+            except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError):
+                pass
+    for pid in inside:
+        if pid == os.getpid():
+            raise RetirementBeforeRemoval(f"Run retirement from outside {unit.worktree}.")
+        if pid in owned or retirement_idle_shell(pane, pid) or retirement_session_owns_process(pid, session_roots):
+            continue
+        try:
+            if not director_stopped or retirement_process_session(pid) != director:
+                raise RetirementRefused("no recorded session ownership")
+            owned.update(retirement_orphan_members(unit, os.getpgid(pid), director, settings=settings))
+            if pid not in owned:
+                raise RetirementRefused("process group identity changed")
+        except ProcessLookupError:
+            continue
+        except (OSError, ValueError, RetirementRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+            description = retirement_process_description(pid, settings=settings)
+            raise RetirementBeforeRemoval(f"{description} works inside {unit.worktree}; stop it first: {error}") from error
 
 def retirement_live_claims(claims: tuple[MacClaim, ...]) -> tuple[MacClaim, ...]:
     live: list[MacClaim] = []
@@ -1583,6 +1682,19 @@ class RetirementResult(Enum):
     @property
     def code(self) -> int:
         return int(self is RetirementResult.REFUSED)
+
+
+class RetirementRun(Enum):
+    CHECK = "retire-check"
+    RETIRE = "retire"
+
+
+class RetirementRegistries(Enum):
+    HERE = "here"
+    BOTH = "both"
+
+
+MIRROR_CHECK_PENDING = 2
 
 
 class RetirementDeferred(Exception):
@@ -2081,10 +2193,13 @@ class LocalUnitOutcome(TypedDict):
     worktree: str
     output: str
     cleanup_pending: NotRequired[bool]
+    retirement_started: NotRequired[bool]
+    retirement_reply_error: NotRequired[str]
     cleanup_refused: NotRequired[bool]
     work_kept: NotRequired[bool]
     active_retry: NotRequired[bool]
     publication_required: NotRequired[bool]
+    copy_cleanup_required: NotRequired[bool]
     retirement_removal: NotRequired[object]
 
 
@@ -2114,10 +2229,6 @@ def unit_machine_is_local(machine: str) -> bool:
     return machine.split(".", 1)[0].casefold() in {local_machine().split(".", 1)[0].casefold(), alias}
 
 
-def retirement_journal_folder() -> Path:
-    return Path(os.environ.get("SHUTDOWN_STATE_DIR", str(Path.home() / ".local/state/shutdown"))) / "retire-worktrees"
-
-
 def retirement_journal(row: staff.StaffRow) -> Path:
     return retirement_journal_folder() / f"{row.id}.json"
 
@@ -2143,6 +2254,9 @@ def unit_remote_command(action: str, row: staff.StaffRow, record: staff.StaffSna
             payload["origin"] = {"machine": origin.machine, "checkout": str(origin.checkout),
                                  "tip": origin.tip if isinstance(origin.tip, str) else None}
         status, output = run_remote(["_unit-local"], stdin=json.dumps(payload), limit=remote.WhileLinkAlive(kind="while link alive"))
+        if status == 255 and action == RetirementRun.CHECK.value:
+            print(f"Retirement checks are incomplete. Run agents retire {row.id} again.")
+            return result
         if status == 255:
             raise ValueError(f"cannot reach {location.machine} or read its command status")
         raw = cast(object, json.loads(output))
@@ -2157,6 +2271,7 @@ def unit_remote_command(action: str, row: staff.StaffRow, record: staff.StaffSna
             raise ValueError("remote unit result does not match the request")
         result["output"] = cast(str, fields["output"])
         result["cleanup_pending"] = fields.get("cleanup_pending") is True
+        result["retirement_started"] = fields.get("retirement_started") is True
         result["work_kept"] = fields.get("work_kept") is True
         if action == "retired-retry" and status == 0:
             active_retry = fields.get("active_retry")
@@ -2168,6 +2283,11 @@ def unit_remote_command(action: str, row: staff.StaffRow, record: staff.StaffSna
             if not isinstance(required, bool):
                 raise ValueError("remote command did not classify the checkout publication")
             result["publication_required"] = required
+        if action == RetirementRun.CHECK.value and "copy_cleanup_required" in fields:
+            copy_cleanup_required = fields["copy_cleanup_required"]
+            if not isinstance(copy_cleanup_required, bool):
+                raise ValueError("remote command did not classify copy cleanup")
+            result["copy_cleanup_required"] = copy_cleanup_required
         if action == "retired-remove" and status == 0:
             result["retirement_removal"] = fields.get("retirement_removal")
         result["code"] = status
@@ -2182,7 +2302,7 @@ def unit_remote_command(action: str, row: staff.StaffRow, record: staff.StaffSna
             report_retirement_cleanup(row, "Remote cleanup is incomplete", str(error))
             result["code"] = 0
             result["cleanup_pending"] = True
-        elif action == "retire":
+        elif action == RetirementRun.RETIRE.value:
             try:
                 current = staff.authority_snapshot()
             except RETIREMENT_IO_ERRORS as authority_error:
@@ -2192,29 +2312,37 @@ def unit_remote_command(action: str, row: staff.StaffRow, record: staff.StaffSna
             machine = alias.alias if isinstance(alias, remote.MachineAlias) else location.machine.split(".", 1)[0].casefold()
             if (current.by_id(row.id) is None and isinstance(receipt, staff.RetirementCheckoutClaim)
                     and receipt.machine == machine and receipt.recorded_path == location.path):
-                report_retirement_cleanup(row, "Remote cleanup is incomplete", str(error))
                 result["code"] = 0
                 result["cleanup_pending"] = True
+                result["retirement_started"] = True
+                result["retirement_reply_error"] = str(error)
             else:
                 raise RetirementBeforeRemoval(str(error)) from error
+        elif action == RetirementRun.CHECK.value:
+            raise RetirementBeforeRemoval(str(error)) from error
         else:
             print(f"anomaly: {row.name}: {' '.join(str(error).splitlines())}", file=sys.stderr)
     return result
 
 
-def retirement_staff(row: staff.StaffRow, expected: staff.StaffSnapshot) -> staff.StaffSnapshot:
+def retirement_staff(row: staff.StaffRow, expected: staff.StaffSnapshot, *,
+                     before_publish: bool = False) -> staff.StaffSnapshot:
     record = staff.authority_snapshot()
     current = record.by_id(row.id)
     if current is None or current.kind != "unit" or current.to_json() != row.to_json():
-        raise retirement_race(row, "The unit changed before retirement")
+        subject = "The unit or its production" if before_publish else "The unit"
+        raise retirement_race(row, f"{subject} changed before retirement")
     parent = record.parent_of(current)
     previous_parent = expected.parent_of(row)
     if (parent is None or parent.kind != "showrunner" or previous_parent is None
             or parent.to_json() != previous_parent.to_json()):
-        raise retirement_race(row, "The production changed before retirement")
+        subject = "The unit or its production" if before_publish else "The production"
+        raise retirement_race(row, f"{subject} changed before retirement")
     if {worker.id: worker.to_json() for worker in record.find(kind="worker", parent=row.id)} != {
             worker.id: worker.to_json() for worker in expected.find(kind="worker", parent=row.id)}:
         raise retirement_race(row, "The unit's workers changed before retirement")
+    if row.id in record.retirement_cleanup:
+        raise retirement_race(row, "The staff record does not confirm retirement")
     return record
 
 
@@ -2255,7 +2383,8 @@ def require_retirement_production(row: staff.StaffRow, parent: staff.StaffRow, m
         raise retirement_race(row, "The production changed before retirement")
 
 
-def retire_remote_unit(row: staff.StaffRow, record: staff.StaffSnapshot, fields: dict[str, object]) -> RetirementResult:
+def retire_remote_unit(row: staff.StaffRow, record: staff.StaffSnapshot, fields: dict[str, object],
+                       *, run: RetirementRun) -> tuple[RetirementResult, bool]:
     settings = conf.read("production")
     location = row.worktree
     if isinstance(location, staff.WorktreeUnfilled):
@@ -2290,7 +2419,9 @@ def retire_remote_unit(row: staff.StaffRow, record: staff.StaffSnapshot, fields:
         raise RetirementDeferred("worktree and retirement journal are absent; branch is unknown")
     production = Production(Path(), parent.name, merge_branch, checkout, Path(), ZoneInfo("UTC"), parent)
     unit = RetiringUnit(production, row.name, location.path, branch, row)
-    return retire_local_unit(unit, settings=settings, record=record, saved=saved, kept_work=kept_work)
+    copy_cleanup_required = retirement_removes_copies(saved)
+    retirement = retire_local_unit(unit, settings=settings, record=record, saved=saved, kept_work=kept_work, run=run)
+    return retirement, copy_cleanup_required
 
 
 def unit_local_command() -> int:
@@ -2372,11 +2503,17 @@ def unit_local_command() -> int:
                 result["cleanup_pending"] = retirement is RetirementResult.PENDING
                 result["cleanup_refused"] = retirement is RetirementResult.REFUSED
                 result["work_kept"] = retirement is RetirementResult.KEPT
-            elif fields["action"] == "retire":
+            elif fields["action"] in (RetirementRun.CHECK.value, RetirementRun.RETIRE.value):
+                run = RetirementRun(fields["action"])
                 with retirement_member_locks(row, record):
-                    retirement = retire_remote_unit(row, retirement_staff(row, record), fields)
+                    retirement, copy_cleanup_required = retire_remote_unit(
+                        row, retirement_staff(row, record), fields, run=run)
+                if run is RetirementRun.CHECK:
+                    result["copy_cleanup_required"] = copy_cleanup_required
                 result["code"] = retirement.code
                 result["cleanup_pending"] = retirement is RetirementResult.PENDING
+                result["retirement_started"] = (run is RetirementRun.RETIRE
+                                                and retirement in (RetirementResult.COMPLETE, RetirementResult.PENDING))
             else:
                 raise ValueError("unknown remote lifecycle action")
         except RetirementRace as error:
@@ -2393,7 +2530,7 @@ def unit_local_command() -> int:
             else:
                 report_retirement_deferred(row, str(error))
         except (RetirementRefused, *RETIREMENT_IO_ERRORS, staff.StaffNotFound) as error:
-            if fields["action"] == "retire":
+            if fields["action"] in (RetirementRun.CHECK.value, RetirementRun.RETIRE.value):
                 report_retirement_before_removal(row.id, str(error))
             elif fields["action"] == "retire-complete":
                 result["code"] = 0
@@ -2865,9 +3002,13 @@ def retry_retirement_journal_here(name: str) -> int:
         record = staff.authority_snapshot()
         if record.by_id(identity) is not None:
             raise staff.StaffRefused(f"{identity}: the staff row still exists")
-        completed = retirement_receipt(identity, record, kind="showrunner")
+        completed = retirement_receipt(identity, record)
         if not isinstance(completed, NoRetirementReceipt):
-            return retire_showrunner_here(completed)
+            if completed.kind == "showrunner":
+                return retire_showrunner_here(completed)
+            if isinstance(completed.worktree, staff.WorktreeUnfilled) or not unit_machine_is_local(completed.worktree.machine):
+                raise RetirementDeferred("the retirement journal belongs to another machine")
+            return retirement_complete(completed)
         if forget_retirement_journal(identity, identity):
             print(f"{identity}: retirement journal removed")
         return 0
@@ -2946,8 +3087,8 @@ def retirement_clear_worktree(unit: RetiringUnit, *, settings: conf.ConfigRead, 
     processes = unit.worktree.exists() and any(
         not retirement_idle_shell(pane, pid) for pid in unit_move.processes_inside(unit.worktree))
     if processes:
-        print(f"refused: live holds or processes remain in {unit.worktree}")
-        return RetirementResult.REFUSED
+        report_retirement_cleanup(row, "Checkout retained", f"live processes remain in {unit.worktree}")
+        return RetirementResult.PENDING
     if retirement_holds({member.id for member in owned}) or retirement_live_claims(retirement_mac_claims(unit.worktree)):
         report_retirement_cleanup(row, "Checkout retained", f"live holds or claims remain in {unit.worktree}")
         return RetirementResult.PENDING
@@ -2970,11 +3111,8 @@ def retirement_clear_worktree(unit: RetiringUnit, *, settings: conf.ConfigRead, 
     try:
         copies.remove_trees(str(row.id))
     except copies.RemoteMirrorKept as error:
-        if isinstance(row.worktree, staff.RemovedWorktree):
-            report_retirement_cleanup(row, "Copy cleanup is incomplete", str(error))
-            return RetirementResult.PENDING
-        print(f"refused: {error}")
-        return RetirementResult.REFUSED
+        report_retirement_cleanup(row, "Copy cleanup is incomplete", str(error))
+        return RetirementResult.PENDING
     except admission_records.CopyError as error:
         report_retirement_cleanup(row, "Copy cleanup is incomplete", str(error))
         return RetirementResult.PENDING
@@ -3038,25 +3176,74 @@ def retired_record_retry(row: staff.StaffRow, record: staff.StaffSnapshot) -> Re
 
 def retirement_move_list_items(previous: staff.StaffId, owner: staff.StaffId) -> None:
     """Move the retiring unit's List items and change-review rows on natedev."""
+    retirement_list_ownership(previous, owner, write=True)
+
+
+def retirement_list_ownership(previous: staff.StaffId, owner: staff.StaffId, *, write: bool) -> None:
     if sys.platform == "darwin":
-        status, output = run_remote(["_retire-list-owner", previous, owner])
+        arguments = ["_retire-list-owner", previous, owner]
+        if not write:
+            arguments.append("--check")
+        status, output = run_remote(arguments)
         if status:
-            raise RetirementBeforeRemoval(output.strip() or "Cannot move the unit's List items and review rows on natedev.")
+            raise RetirementBeforeRemoval(output.strip() or "Cannot check the unit's List items and review rows on natedev.")
         return
     from scripts.production import change_review, the_list
 
-    for entry in the_list.scan_list_records():
-        if entry.item.owner == previous:
-            _ = the_list.move_owner(entry.keeper, entry.item.id, previous, owner, source=producer_lifecycle.RETIRE_SOURCE)
+    entries = the_list.scan_list_records()
     try:
-        _ = change_review.move_producer(previous, owner, write=True)
+        _ = change_review.move_producer(previous, owner, write=write)
     except (change_review.ChangeReviewError, OSError, ValueError) as error:
         raise RetirementBeforeRemoval(str(error)) from error
+    if write:
+        for entry in entries:
+            if entry.item.owner == previous:
+                _ = the_list.move_owner(entry.keeper, entry.item.id, previous, owner, source=producer_lifecycle.RETIRE_SOURCE)
+
+
+def read_peer_retirement_mirrors(identity: staff.StaffId) -> tuple[int, str]:
+    seconds = min(remote.STANDARD_TIME_LIMIT["seconds"], retirement_seconds_remaining())
+    return run_remote(["_retire-check-mirrors", identity], limit={"kind": "time limit", "seconds": seconds})
+
+
+@contextmanager
+def check_retirement_registries(identity: staff.StaffId, registries: RetirementRegistries, *,
+                               copy_cleanup_required: bool = True
+                               ) -> Generator[RetirementResult]:
+    """Check the selected registries and hold the local mirror leases."""
+    if not copy_cleanup_required:
+        yield RetirementResult.COMPLETE
+        return
+    with ExitStack() as locks:
+        checked = RetirementResult.COMPLETE
+        try:
+            mirrors = locks.enter_context(copies.hold_retirement_mirror_leases(str(identity)))
+            if registries is RetirementRegistries.BOTH and (
+                    other_machine() != "mac"
+                    or any(remote.machine_alias(mirror.host) == remote.MachineAlias("mac") for mirror in mirrors)):
+                status, output = read_peer_retirement_mirrors(identity)
+                if status in (MIRROR_CHECK_PENDING, 255):
+                    raise copies.RemoteHostUnreachable("the peer mirror check is incomplete")
+                if status:
+                    raise copies.RemoteMirrorKept(output.strip().removeprefix("refused: ")
+                                                  or "the peer mirror check failed")
+        except copies.RemoteHostUnreachable:
+            print(f"Retirement is pending. Run agents retire {identity} again.")
+            checked = RetirementResult.PENDING
+        except copies.RemoteMirrorKept as error:
+            print(f"refused: {error}")
+            checked = RetirementResult.REFUSED
+        yield checked
+
+
+def retirement_removes_copies(saved: dict[str, object]) -> bool:
+    return saved.get("pane_only") is not True and saved.get("checkout_cleanup_complete") is not True
 
 
 def retire_local_unit(unit: RetiringUnit, *, settings: conf.ConfigRead,
                       record: staff.StaffSnapshot, saved: dict[str, object],
-                      kept_work: str = "") -> RetirementResult:
+                      kept_work: str = "", run: RetirementRun = RetirementRun.RETIRE,
+                      registries: RetirementRegistries = RetirementRegistries.HERE) -> RetirementResult:
     row = unit.staff_member
     pane_only = saved.get("pane_only") is True
     if not pane_only and isinstance(row.worktree, staff.RemovedWorktree) and os.path.lexists(unit.worktree):
@@ -3081,16 +3268,35 @@ def retire_local_unit(unit: RetiringUnit, *, settings: conf.ConfigRead,
             if isinstance(error, ProductionPathsError) and str(error).startswith("cannot read the staff record: "):
                 raise RetirementBeforeRemoval(str(error)) from error
             kept_work = str(error)
+    pane = retirement_pane_from_journal(row, saved) if saved else retirement_pane(row, record)
+    if not pane_only and not kept_work:
+        check_retirement_processes(unit, record, pane, settings=settings)
+    parent = record.parent_of(row)
+    assert parent is not None
+    retirement_list_ownership(row.id, parent.id, write=False)
+    with check_retirement_registries(
+            row.id, registries, copy_cleanup_required=retirement_removes_copies(saved)) as checked_mirrors:
+        if checked_mirrors is not RetirementResult.COMPLETE:
+            return checked_mirrors
+        _ = retirement_staff(row, record, before_publish=True)
+        if run is RetirementRun.CHECK:
+            return RetirementResult.COMPLETE
+        if not saved:
+            saved = {
+                "session": row.current_session, "worktree": str(unit.worktree),
+                "checkout": str(unit.production.checkout), "branch": unit.branch,
+                **retirement_pane_facts(pane),
+            }
+        return publish_unit_retirement(unit, settings=settings, record=record, saved=saved, kept_work=kept_work)
+
+
+def publish_unit_retirement(unit: RetiringUnit, *, settings: conf.ConfigRead, record: staff.StaffSnapshot,
+                            saved: dict[str, object], kept_work: str) -> RetirementResult:
+    row = unit.staff_member
     parent = record.parent_of(row)
     assert parent is not None
     previous_token = saved.get("cleanup_token")
     token = previous_token if isinstance(previous_token, str) else uuid4().hex
-    if not saved:
-        saved = {
-            "session": row.current_session, "worktree": str(unit.worktree),
-            "checkout": str(unit.production.checkout), "branch": unit.branch,
-            **retirement_pane_facts(retirement_pane(row, record)),
-        }
     workers = record.find(kind="worker", parent=row.id)
     if kept_work:
         saved["kept_work"] = kept_work
@@ -3162,9 +3368,12 @@ def run_retirement_cleanup(unit: RetiringUnit, record: staff.StaffSnapshot, save
     row = unit.staff_member
     try:
         require_retirement_receipt(row, token)
+        groups_delivered = release_retirement_groups(row)
         with staff.supplied_snapshot(record), worker_panes.defer_worker_anomalies():
             result = clean_retired_unit(unit, record, saved, token, settings=settings)
         if result is RetirementResult.COMPLETE:
+            if not groups_delivered:
+                return RetirementResult.PENDING
             save_retirement_completion(unit, {**saved, "cleanup_complete": True})
         return result
     except RetirementDeferred as error:
@@ -3175,6 +3384,133 @@ def run_retirement_cleanup(unit: RetiringUnit, record: staff.StaffSnapshot, save
         return RetirementResult.PENDING
 
 
+def release_retirement_groups(row: staff.StaffRow) -> bool:
+    from scripts.message import send
+
+    try:
+        send.release_retired_director_groups(row)
+    except RETIREMENT_IO_ERRORS as error:
+        report_retirement_cleanup(row, "Saved group delivery is incomplete", str(error))
+        return False
+    return True
+
+
+def release_saved_retirement_groups(identity: staff.StaffId, record: staff.StaffSnapshot) -> None:
+    """Retry only the group delivery from a local retirement journal."""
+    from scripts.message import send
+
+    try:
+        row = retirement_receipt(identity, record)
+        if isinstance(row, NoRetirementReceipt) or row.id != identity:
+            raise ValueError("the director's retirement journal is unavailable")
+        if row.kind == "showrunner":
+            saved = read_showrunner_retirement(row)
+            host = showrunner_retirement_machine(row)
+            if (not isinstance(saved, (PendingShowrunnerCleanup, CompletedShowrunnerCleanup))
+                    or not unit_machine_is_local(host)
+                    or record.retirement_cleanup.get(identity) != staff.ShowrunnerRetirementReceipt(saved.members.token, host)):
+                raise ValueError("the staff record does not confirm showrunner retirement")
+        else:
+            token = cleanup_journal(row).get("cleanup_token")
+            claim = record.retirement_cleanup.get(identity)
+            if (not isinstance(token, str) or _worktree_is_remote(row)
+                    or not isinstance(claim, staff.RetirementCheckoutClaim) or not unit_machine_is_local(claim.machine)):
+                raise ValueError("the local retirement journal has no staff receipt")
+            require_retirement_receipt(row, token)
+        send.release_retired_director_groups(row)
+    except (RetirementDeferred, RetirementRace) as error:
+        raise ValueError(str(error)) from error
+
+
+def scan_director_group_recovery() -> int:
+    from scripts.message import send
+
+    errors: list[str] = []
+    try:
+        scan = review_hold.scan_director_batches()
+        try:
+            scan.require_complete()
+        except review_hold.DirectorBatchScanIncomplete as error:
+            errors.append(str(error))
+        record = staff.authority_snapshot()
+        owners: set[staff.StaffId] = set()
+        for session, owner in scan.groups.items():
+            if isinstance(owner, review_hold.NoDirectorBatchOwner):
+                row = record.by_current_session(session)
+                if row is not None and row.kind in ("unit", "showrunner"):
+                    owners.add(row.id)
+            else:
+                owners.add(owner)
+        try:
+            journals = list(retirement_journal_folder().iterdir())
+        except FileNotFoundError:
+            journals = []
+        except OSError as error:
+            errors.append(str(error))
+            journals = []
+        for journal in journals:
+            if journal.suffix != ".json":
+                continue
+            identity = staff.StaffId(journal.stem)
+            receipt = record.retirement_cleanup.get(identity)
+            if not isinstance(receipt, (staff.RetirementCheckoutClaim, staff.ShowrunnerRetirementReceipt)):
+                continue
+            if not unit_machine_is_local(receipt.machine) or identity in owners:
+                continue
+            try:
+                saved = read_retirement_journal(journal)
+                if isinstance(saved, NoRetirementJournal):
+                    continue
+                row = staff.StaffRow.from_json(saved.get("completed_row"))
+                if row.id == identity and send.retired_director_groups_pending(identity, str(row.current_session)):
+                    owners.add(identity)
+            except RETIREMENT_IO_ERRORS as error:
+                errors.append(f"{identity}: {error}")
+        for identity in sorted(owners):
+            try:
+                review_hold.arm_director_group_retry(identity)
+            except OSError as error:
+                errors.append(str(error))
+        if not owners and not errors:
+            # Nothing waits, so the scan stops its own timer. Session start arms it again for a saved group.
+            review_hold.stop_director_group_scan()
+    except RETIREMENT_IO_ERRORS as error:
+        errors.append(str(error))
+    for message in errors:
+        print(f"director group scan: {message}", file=sys.stderr)
+    return int(bool(errors))
+
+
+def recover_director_groups(identity: staff.StaffId) -> int:
+    from scripts.message import send
+
+    try:
+        record = staff.authority_snapshot()
+        row = record.by_id(identity)
+        if row is not None:
+            result = send.recover_director_groups(row)
+            if result.outcome not in ("sent", "queued", "kept", "skipped"):
+                raise OSError(result.detail)
+        else:
+            if identity in record.retirement_cleanup:
+                release_saved_retirement_groups(identity, record)
+            else:
+                journal = read_retirement_journal(retirement_journal_folder() / f"{identity}.json")
+                current = ""
+                if not isinstance(journal, NoRetirementJournal):
+                    retired = staff.StaffRow.from_json(journal.get("completed_row"))
+                    if retired.id != identity:
+                        raise ValueError("the director's retirement journal names another owner")
+                    current = str(retired.current_session)
+                if send.retired_director_groups_pending(identity, current):
+                    raise OSError("the staff record does not confirm retirement for the saved groups")
+            review_hold.stop_director_group_retry(identity)
+    except RETIREMENT_IO_ERRORS as error:
+        print(f"director group for {identity}: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def clean_retired_unit(unit: RetiringUnit, record: staff.StaffSnapshot, saved: dict[str, object],
                        token: str, *, settings: conf.ConfigRead) -> RetirementResult:
     row = unit.staff_member
@@ -3183,7 +3519,7 @@ def clean_retired_unit(unit: RetiringUnit, record: staff.StaffSnapshot, saved: d
     except ValueError as error:
         report_retirement_cleanup(row, "Pane cleanup is unconfirmed", str(error))
         return RetirementResult.PENDING
-    if saved.get("pane_only") is not True and saved.get("checkout_cleanup_complete") is not True:
+    if retirement_removes_copies(saved):
         pane_workers, reasons = retirement_stop_members(row, record)
         if reasons:
             report_retirement_cleanup(row, "Session cleanup is incomplete", ". ".join(dict.fromkeys(reasons)))
@@ -3238,12 +3574,35 @@ def retirement_retire(unit: RetiringUnit, *, settings: conf.ConfigRead,
                 saved = retry_journal.facts
             else:
                 saved = active_retirement(row, current)
-            retirement = retire_local_unit(unit, settings=settings, record=current, saved=saved)
+            retirement = retire_local_unit(unit, settings=settings, record=current, saved=saved,
+                                           registries=RetirementRegistries.BOTH)
             if retirement is not RetirementResult.COMPLETE:
                 return retirement.code
     else:
+        return retire_forwarded_unit(unit, record)
+    return retirement_complete(row)
+
+
+def retire_forwarded_unit(unit: RetiringUnit, record: staff.StaffSnapshot) -> int:
+    row = unit.staff_member
+    checked = unit_remote_command(RetirementRun.CHECK.value, row, record, merge_branch=unit.production.merge_branch)
+    if checked["code"] or checked.get("cleanup_pending"):
+        return checked["code"]
+    with check_retirement_registries(
+            row.id, RetirementRegistries.HERE,
+            copy_cleanup_required=checked.get("copy_cleanup_required", True)) as checked_mirrors:
+        if checked_mirrors is not RetirementResult.COMPLETE:
+            return checked_mirrors.code
+        journal = retirement_journal(row)
+        journal_exists = os.path.lexists(journal)
         save_retirement_completion(unit, {})
-        outcome = unit_remote_command("retire", row, record, merge_branch=unit.production.merge_branch)
+        outcome = unit_remote_command(RetirementRun.RETIRE.value, row, record, merge_branch=unit.production.merge_branch)
+        if ((outcome["code"] or outcome.get("cleanup_pending")) and not outcome.get("retirement_started")
+                and not journal_exists):
+            if staff.authority_snapshot().by_id(row.id) is not None:
+                journal.unlink(missing_ok=True)
+        if error := outcome.get("retirement_reply_error"):
+            report_retirement_cleanup(row, "Remote cleanup is incomplete", error)
         if outcome["code"] or outcome.get("cleanup_pending"):
             return outcome["code"]
     return retirement_complete(row)
@@ -3342,6 +3701,8 @@ def finish_retirement_from_journal(row: staff.StaffRow) -> RetirementResult:
             result = run_retirement_cleanup(unit, record, saved, token, settings=settings)
             if result is not RetirementResult.COMPLETE:
                 return result
+        elif row.id in staff.authority_snapshot().retirement_cleanup and not release_retirement_groups(row):
+            return RetirementResult.PENDING
         try:
             staff.finish_unit_retirement(row.id, token)
             retirement_journal(row).unlink(missing_ok=True)
@@ -3666,6 +4027,7 @@ def finish_showrunner_retirement(saved: PendingShowrunnerCleanup | CompletedShow
     if authority.by_id(row.id) is not None or (
             receipt != expected and not (isinstance(saved, CompletedShowrunnerCleanup) and receipt is None)):
         raise ValueError("the staff record does not confirm showrunner retirement")
+    groups_delivered = receipt is None or release_retirement_groups(row)
     if isinstance(saved, PendingShowrunnerCleanup):
         with staff.supplied_snapshot(record), worker_panes.defer_worker_anomalies():
             pending, reasons = stop_showrunner_members(saved, record)
@@ -3675,6 +4037,8 @@ def finish_showrunner_retirement(saved: PendingShowrunnerCleanup | CompletedShow
             if not close_showrunner_terminals(row, pending.terminals):
                 return False
         save_showrunner_retirement(CompletedShowrunnerCleanup(members))
+    if not groups_delivered:
+        return False
     restart_members = [row.id, *(worker.id for worker in members.workers)]
     if not staff.is_owner():
         shutdown_record.forget([str(member) for member in restart_members])
@@ -3878,6 +4242,11 @@ def retirement_completion_for_reference(name: str, record: staff.StaffSnapshot) 
         if completed.kind == "showrunner":
             return retire_showrunner(completed)
         return retirement_complete(completed)
+    if isinstance(receipt, staff.RetirementCheckoutClaim) and not unit_machine_is_local(receipt.machine):
+        status, output = run_remote(["_retired-retry-journal", identity])
+        if output:
+            print(output, end="" if output.endswith("\n") else "\n")
+        return status
     if receipt is not None:
         if not os.path.lexists(retirement_journal_folder() / f"{identity}.json"):
             return missing_retirement_journal(identity, record).code
@@ -4850,7 +5219,7 @@ def rename_send_notice(recipient: str, key: str, text: str) -> None:
     """Use the shared transport with a sender that does not request shutdown."""
     result = subprocess.run(session_send.send_argv("--to", recipient, "--from", "agents rename",
         "--summary", "Unit director renamed", "--key", key,
-        "--repeat-minutes", str(100 * 365 * 24 * 60)),
+        "--repeat-minutes", str(100 * 365 * 24 * 60), urgent=False),
         input=text, capture_output=True, text=True, check=False, timeout=send_budget.seconds())
     outcome = send_result.send_outcome(result.returncode, result.stdout)
     if (not isinstance(outcome, send_result.ConfirmedSendOutcome)

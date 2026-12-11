@@ -15,9 +15,11 @@ import argparse
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
+import ast
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from enum import StrEnum
 import fcntl
 from functools import partial
 from importlib import import_module
@@ -39,7 +41,7 @@ from scripts.aws_target.aws_cli import KEY_REFUSED_CODES, aws_error_code
 from scripts.aws_target.aws_cli import AwsCli as AwsCli, AwsExecutor as AwsExecutor, AwsUnavailable as AwsUnavailable, execute_command as execute_command
 from scripts.aws_target.config import AwsOff, AwsOn, aws_switch, default_gate_types, read_settings
 from scripts.aws_target.controller_lock import control_lock as control_lock
-from scripts.build_targets.target_config import ssh_target_state_directory
+from scripts.build_targets.target_config import ssh_target_state_directory, target_enabled
 from scripts.for_you.action import ActionStore, ActionStoreError, PRICE_READ_REQUESTER, action_id
 from scripts.lib import conf
 from scripts.lib.file_lock import LockResult, exclusive
@@ -48,6 +50,10 @@ from scripts.message.session_send import send_argv
 from scripts.notify import push_texts
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.code_version import changed_since, loaded_source_paths, source_version
+
+from scripts.aws_target.controller_lock import ledger_writer
+
+LEDGER_WRITER_PROTOCOL = 3
 
 
 SNAPSHOT_ERROR_PATTERNS = (
@@ -70,6 +76,53 @@ BOB_RECIPIENT = 'staff:a898cb38-dbac-4751-b72b-d0b14ab9c38d'
 CPU_GATE_IMAGE_ALERT_STATE = 'cpu-gate-image-alert.json'
 CPU_GATE_IMAGE_ACTION = 'Run the CPU gate image step.'
 PRICE_READ_ACTION_KEY = 'aws-price-read'
+QUOTA_HISTORY_ACTION = 'servicequotas:ListRequestedServiceQuotaChangeHistoryByQuota'
+PLACEMENT_SCORE_ACTION = 'ec2:GetSpotPlacementScores'
+
+
+class ReadFailureCause(StrEnum):
+    PERMISSION = 'missing permission'
+    CREDENTIALS = 'no credentials'
+    TIMEOUT = 'timeout'
+    OTHER = 'other'
+
+
+@dataclass(frozen=True)
+class ReadFailure:
+    cause: ReadFailureCause
+    action: str = ''
+
+    def detail(self) -> str:
+        return f'{self.cause} ({self.action})' if self.action else str(self.cause)
+
+
+def read_failure(error: Exception, action: str = '') -> ReadFailure:
+    """Keep only the cause class and the denied AWS action."""
+    text = str(error)
+    code = aws_error_code(error) if isinstance(error, AwsUnavailable) else ''
+    if re.search(r'\b(?:AccessDenied(?:Exception)?|UnauthorizedOperation|not authorized|missing permission)\b',
+                 f'{code} {text}', re.IGNORECASE):
+        denied = re.search(r'\b(?:ec2|servicequotas|ce|sts):[A-Z][A-Za-z0-9]+\b', text)
+        return ReadFailure(ReadFailureCause.PERMISSION, denied[0] if denied else action)
+    if (code in KEY_REFUSED_CODES or text.partition('\n')[0].strip() in KEY_REFUSED_CODES or re.search(
+            r'no (?:AWS )?credentials|unable to locate credentials|partial credentials|credentials? (?:were )?not found'
+            + r'|NoCredentialsError|config profile .* could not be found|plan key is (?:locked|missing)',
+            text, re.IGNORECASE)):
+        return ReadFailure(ReadFailureCause.CREDENTIALS)
+    if (isinstance(error, TimeoutError | subprocess.TimeoutExpired) or re.search(
+            r'timeout|timed out|TimeoutExpired|deadline expired', text, re.IGNORECASE)):
+        return ReadFailure(ReadFailureCause.TIMEOUT)
+    return ReadFailure(ReadFailureCause.OTHER)
+
+
+def saved_read_failure(error: AwsUnavailable, code: str, fallback: str) -> str:
+    """Keep a safe code if it preserves the cause and its details."""
+    failure = read_failure(error)
+    if failure.cause is ReadFailureCause.OTHER:
+        return code or fallback
+    if code and not failure.action and read_failure(AwsUnavailable(code)).cause is failure.cause:
+        return code
+    return failure.detail()
 
 
 def largest_gate_vcpus(instance_types: tuple[str, ...]) -> int:
@@ -254,7 +307,8 @@ def read_spot_placement(api: AwsCli, request: ledger.SpotPlacementRequest, now: 
             scores[place] = ledger.SpotPlacementScore(place, ledger.instant(row, 'Score'))
         return ledger.SpotPlacementSample(request, now, tuple(scores.values()))
     except AwsUnavailable as error:
-        reason = aws_error_code(error, operation='GetSpotPlacementScores') or 'AWS request failed'
+        code = aws_error_code(error, operation='GetSpotPlacementScores')
+        reason = saved_read_failure(error, code, 'AWS request failed')
         return ledger.SpotPlacementFailure(request, now, reason)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         return ledger.SpotPlacementFailure(request, now, type(error).__name__)
@@ -377,9 +431,8 @@ def send_hours_gap(message: str, delivery_timeout: float) -> bool:
 
 
 def send_bob(sender: str, message: str, delivery_timeout: float, *, urgent: bool = False) -> bool:
-    flags = ('--urgent',) if urgent else ()
     command = send_argv('--to', BOB_RECIPIENT, '--from', sender,
-                        '--timeout', f'{delivery_timeout:g}', *flags, '--text', message)
+                        '--timeout', f'{delivery_timeout:g}', '--text', message, urgent=urgent)
     try:
         result = subprocess.run(command, capture_output=True, text=True, check=False,
                                 timeout=send_budget.seconds(delivery_timeout))
@@ -599,6 +652,10 @@ def hours_gap_notices(settings_path: Path, directory: Path, *, clock: Callable[[
     return status
 
 
+class QuotaHistoryCallFailed(RuntimeError):
+    """Carry a safe reason for a failed quota history call."""
+
+
 def read_snapshot_quota_requests(regions: tuple[str, ...], timeout: float,
                                  execute: AwsExecutor) -> tuple[quota_requests.RegionalQuotaRequests, ...]:
     """Collect independent quota request readings with the plan identity."""
@@ -608,7 +665,28 @@ def read_snapshot_quota_requests(regions: tuple[str, ...], timeout: float,
         return ()
     deadline = monotonic() + timeout
     missed_deadline = quota_requests.QuotaRequestsNotMeasured('The quota request history deadline expired.')
-    plan = plan_run.PlanRun(plan_identity.plan_credentials, execute, time.sleep)
+    known_codes = {'AccessDenied', 'AccessDeniedException', 'NoSuchResourceException',
+                   'ServiceException', 'ThrottlingException', 'TooManyRequestsException'}
+    unavailable = 'QuotaHistoryUnavailable'
+
+    def safe_reason(error: AwsUnavailable) -> str:
+        code = aws_error_code(error)
+        return saved_read_failure(error, code if code in known_codes else '', unavailable)
+
+    def execute_history(arguments: Sequence[str], *, capture_output: bool, text: bool, timeout: float,
+                        check: bool, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        # Classify the failure before the plan executor removes the CLI diagnostic.
+        try:
+            result = execute(arguments, capture_output=capture_output, text=text, timeout=timeout, check=check, env=env)
+        except (TimeoutError, subprocess.TimeoutExpired):
+            raise QuotaHistoryCallFailed(ReadFailureCause.TIMEOUT) from None
+        except AwsUnavailable as error:
+            raise QuotaHistoryCallFailed(safe_reason(error)) from None
+        if result.returncode:
+            raise QuotaHistoryCallFailed(safe_reason(AwsUnavailable(result.stderr)))
+        return result
+
+    plan = plan_run.PlanRun(plan_identity.plan_credentials, execute_history, time.sleep)
 
     def read(region: str, code: str) -> quota_requests.QuotaRequestReading:
         remaining = deadline - monotonic()
@@ -619,12 +697,10 @@ def read_snapshot_quota_requests(regions: tuple[str, ...], timeout: float,
             requests = quota_requests.read_quota_requests(api, code)
             reading: quota_requests.QuotaRequestReading = max(requests, key=lambda request: request.order_time,
                                                               default=quota_requests.NoQuotaRequest())
-        except Exception as error:
-            code_text = aws_error_code(error) if isinstance(error, AwsUnavailable) else ''
-            known_codes = {'AccessDenied', 'AccessDeniedException', 'NoSuchResourceException',
-                           'ServiceException', 'ThrottlingException', 'TooManyRequestsException'}
-            reading = quota_requests.QuotaRequestReadFailed(
-                code_text if code_text in known_codes else 'QuotaHistoryUnavailable')
+        except QuotaHistoryCallFailed as error:
+            reading = quota_requests.QuotaRequestReadFailed(str(error))
+        except Exception:
+            reading = quota_requests.QuotaRequestReadFailed(unavailable)
         return reading if monotonic() < deadline else missed_deadline
 
     workers = ThreadPoolExecutor(max_workers=8)
@@ -748,7 +824,8 @@ def snapshot(settings_path: Path, directory: Path, *, execute: AwsExecutor = exe
         def save_snapshot() -> None:
             if isinstance(streak, SnapshotFailureStreak):
                 output['failure_streak'] = streak.record()
-            write_text_atomic(directory / 'spot-prices.json', json.dumps(output, sort_keys=True) + '\n')
+            content = json.dumps(output, sort_keys=True) + '\n'
+            ledger.publish_spot_snapshot(directory, content)
 
         save_snapshot()
         try:
@@ -973,6 +1050,20 @@ def controller_tick(settings_path: Path, directory: Path, *, refresh: Callable[[
     return status
 
 
+def refresh_switch_on() -> bool:
+    """Check the live switches without recovery during the pause between ticks."""
+    registry = conf.read('build_targets')
+    if not isinstance(registry.settings, dict):
+        return False
+    for target in ('claude-aws', 'hana-gpu'):
+        try:
+            if target_enabled(registry, target):
+                return True
+        except conf.Unusable:
+            continue
+    return False
+
+
 def serve(settings_path: Path, directory: Path, *,
           run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
           pause: Callable[[float], None] = time.sleep, keep_running: Callable[[], bool] = lambda: True,
@@ -992,12 +1083,23 @@ def serve(settings_path: Path, directory: Path, *,
             print('aws_target: the installed code changed; exiting so systemd restarts the service', file=sys.stderr)
             return 1
         settings = conf.read(settings_path)
+        was_on = refresh_switch_on()
         try:
             _ = run([sys.executable, str(Path(__file__).resolve()), 'tick', '--settings', str(settings_path),
-                '--directory', str(directory)], timeout=settings.whole('refresh_timeout_s'), check=False, text=True)
+                '--directory', str(directory)], timeout=settings.whole('account_refresh_timeout_seconds'),
+                check=False, text=True)
         except (OSError, subprocess.SubprocessError) as error:
             print(f'aws_target: bounded tick failed: {type(error).__name__}', file=sys.stderr)
-        pause(settings.whole('refresh_interval_s'))
+        is_on = refresh_switch_on()
+        if is_on and not was_on:
+            continue
+        was_on = is_on
+        for _second in range(settings.whole('account_refresh_interval_seconds')):
+            pause(1)
+            is_on = refresh_switch_on()
+            if is_on and not was_on:
+                break
+            was_on = is_on
     return 0
 
 
@@ -1050,12 +1152,17 @@ def report_gate_locks(directory: Path, hours: float, now: float) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    _ = parser.add_argument('command', choices=('tick', 'snapshot', 'serve', 'open-gates',
+    _ = parser.add_argument('command', choices=('tick', 'snapshot', 'serve', 'open-gates', 'migrate-ledger',
                                                 'cpu-gate-image-check', 'cpu-gate-image-preview', 'gate-lock-timings'))
     _ = parser.add_argument('--settings', type=Path)
     _ = parser.add_argument('--directory', type=Path)
     _ = parser.add_argument('--hours', type=float, help='Look back this many hours for gate-lock-timings (default: 24).')
+    _ = parser.add_argument('--apply', action='store_true', help='Apply the ledger migration.')
     args = parser.parse_args(namespace=RefreshArguments())
+    if args.apply and args.command != 'migrate-ledger':
+        parser.error('--apply requires migrate-ledger')
+    if args.command == 'migrate-ledger':
+        return report_ledger_migration(args.directory, args.settings, int(time.time()), apply=args.apply)
     if args.command == 'gate-lock-timings':
         if args.hours <= 0 or not isfinite(args.hours * 3600):
             parser.error('--hours must be a finite positive number of hours')
@@ -1064,19 +1171,22 @@ def main() -> int:
         from scripts.aws_target.open_gates import report
         return report(args.directory, int(time.time()))
     if args.command == 'snapshot':
-        return hourly(args.settings, args.directory)
+        with ledger_writer(args.directory):
+            return hourly(args.settings, args.directory)
     if args.command == 'serve':
         return serve(args.settings, args.directory)
     if args.command == 'cpu-gate-image-check':
         if (isinstance(aws_switch('claude-aws', 'hana-gpu'), AwsOn)
                 and isinstance(key_refusal.read(args.directory), key_refusal.NoKeyRefusal)):
-            cpu_gate_image_alert_tick(args.settings, args.directory)
+            with ledger_writer(args.directory):
+                cpu_gate_image_alert_tick(args.settings, args.directory)
         return 0
     if args.command == 'cpu-gate-image-preview':
         count, failures = cpu_gate_image_check(conf.read(args.settings))
         print(cpu_gate_image_alert_text(failures) if failures else f'CPU gate images are in all {count} gate regions.')
         return 0
-    return controller_tick(args.settings, args.directory)
+    with ledger_writer(args.directory):
+        return controller_tick(args.settings, args.directory)
 
 
 class RefreshArguments(argparse.Namespace):
@@ -1086,6 +1196,65 @@ class RefreshArguments(argparse.Namespace):
         self.settings: Path = conf.path('aws_target')
         self.directory: Path = ssh_target_state_directory('aws')
         self.hours: float = 24
+        self.apply: bool = False
+
+
+def _has_ledger_writer_protocol(path: Path) -> bool:
+    try:
+        source = ast.parse(path.read_text(), filename=str(path))
+    except (OSError, ValueError, SyntaxError):
+        return False
+    for node in source.body:
+        if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == 'LEDGER_WRITER_PROTOCOL'
+                                                for target in node.targets):
+            return isinstance(node.value, ast.Constant) and node.value.value == LEDGER_WRITER_PROTOCOL
+    return False
+
+
+def _ledger_writer_blockers(installed: Path, *, require_all: bool) -> dict[str, str]:
+    writers = {
+        'aws_target.py': 'builder state, prices, inventories, bills, and limit notices',
+        'aws_trial.py': 'CPU and paired trial bookings',
+        'cloud_gate.py': 'gate bookings, launch evidence, and cleanup',
+        'deploy.py': 'deployment inventory and spending decisions',
+        'gate_dispatch.py': 'gate dispatch settlement',
+        'gpu_size_trial.py': 'GPU trial bookings, Hana records, and copy charges',
+        'measurement.py': 'account bill refresh',
+        'teardown.py': 'resource removal and inventory',
+    }
+    shared = tuple(installed / name for name in ('ledger.py', 'controller_lock.py'))
+    shared_ready = all(_has_ledger_writer_protocol(path) for path in shared)
+    blockers = {str(installed / script): purpose for script, purpose in writers.items()
+                if (require_all or (installed / script).is_file())
+                and (not shared_ready or not _has_ledger_writer_protocol(installed / script))}
+    return blockers
+
+
+def report_ledger_migration(directory: Path, settings_path: Path, now: int, *, apply: bool = False) -> int:
+    """Compare a local copy or apply a verified migration to the selected folder."""
+    installed = Path.home() / '.claude' / 'scripts' / 'aws_target'
+
+    def verify_writers() -> None:
+        blockers = _ledger_writer_blockers(installed, require_all=True)
+        if blockers:
+            raise ledger.LedgerUnavailable('Install version 3 writers before migration. ' + ', '.join(blockers))
+
+    try:
+        book = ledger.CostLedger(directory.resolve())
+        gate_settings = conf.read_or_repository('cloud_gate')
+        if apply:
+            report = book.apply_gate_start_migration(settings_path.resolve(), gate_settings, now,
+                                                     verify_writers=verify_writers)
+            matches = True
+        else:
+            report, matches = book.gate_start_migration_report(settings_path.resolve(), gate_settings, now)
+    except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
+        operation = 'apply' if apply else 'dry run'
+        print(f'Ledger migration {operation} failed. {error}', file=sys.stderr)
+        return 1
+    report['installed_writers_without_version_3'] = _ledger_writer_blockers(installed, require_all=apply)
+    print(json.dumps(report, indent=2))
+    return 0 if matches else 1
 
 
 if __name__ == '__main__':

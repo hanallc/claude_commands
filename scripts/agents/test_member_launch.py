@@ -22,12 +22,14 @@ from uuid import UUID, uuid4
 
 from scripts.accounts import accounts, moves, role_map
 from scripts.agents import clone_session, member_launch, pane_record, producer_creation, producer_lifecycle, remote, stop_resume
+from scripts.astra import astra_work
 from scripts.direct import claude_worker
 from scripts.herdr import herdr, pane_launch
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
+from scripts.hooks import codex_hooks
 from scripts.lib import agent_program, models_registry, nix_env, relaunch, session_folder
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.production import staff, worker_admission
+from scripts.production import document_job, staff, worker_admission
 
 
 _CODEX_FLAG = re.compile(r"--(?:sandbox|ask-for-approval|approval-policy|no-daemon|ephemeral)\b"
@@ -1193,6 +1195,36 @@ gpt-test=medium,high
                 self.assertNotEqual(argv[1], self.conversation)
                 self.assertEqual((argv[2:], home, key), (request, str(self.root / ".claude1"), "fixture-key"))
                 self.assertEqual(errors.getvalue(), "")
+
+    def test_document_job_in_a_unit_checkout_keeps_its_launch_profile(self) -> None:
+        folder = self.root / "document-job"
+        folder.mkdir()
+        home = self.root / ".claude1"
+        brief = astra_work.DocumentBrief(self.row.id, "review", "reviewer", "", str(self.unit), "Review.", (), ())
+        profile = astra_work.JobProfile("claude", "fable", "high", "", "claude1")
+        job = astra_work.reserve_document_job(folder, brief, profile)
+        with (patch.object(accounts, "claude_account_dir", return_value=home),
+              patch.object(codex_hooks, "document_job_hooks", return_value=folder / "job-settings.json")):
+            environment, arguments = document_job.document_job_launch_options(job, folder)
+
+        with self.subTest("member resolution"):
+            resolved = member_launch.launch_member("claude", arguments, environment, self.unit, "fixture-machine")
+            self.assertIsInstance(resolved, member_launch.LaunchWithoutStaff)
+        self.assertEqual(member_launch.launch_member("claude", [], {}, self.unit, "fixture-machine"), self.row)
+        self.assertEqual(member_launch.launch_member("claude", arguments, {**environment, "STAFF_ID": self.row.id},
+                                                     self.unit, "fixture-machine"), self.row)
+
+        with (chdir(self.unit), patch.object(moves, "member_pin", return_value=moves.FollowMemberGroup()),
+              patch.object(os, "execvpe") as execute, redirect_stderr(io.StringIO()) as errors):
+            _ = accounts.exec_prepared_agent("claude", str(self.program), arguments, environment)
+        execute.assert_called_once()
+        program, argv, launch_environment = cast(tuple[str, list[str], dict[str, str]], execute.call_args.args)
+        self.assertEqual(program, str(self.program))
+        self.assertEqual(argv[:2], [program, "--session-id"])
+        self.assertEqual(argv[3:], arguments)
+        self.assertEqual(argv[3:7], ["--model", "fable", "--effort", "high"])
+        self.assertEqual(launch_environment["CLAUDE_CONFIG_DIR"], str(home))
+        self.assertEqual(errors.getvalue(), "")
 
     def test_nix_codex_exec_uses_the_configured_producer_account_and_settings(self) -> None:
         row = replace(self.row, kind="producer")
