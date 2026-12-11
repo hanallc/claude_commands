@@ -165,7 +165,7 @@ from scripts.production.gate_modules import GateRefused
 from scripts.production.investigation import ListDestination
 from scripts.production.land_queue import BlockingCause as BlockingCause, FiledBlockingItem
 from scripts.worktree import worktree_records, worktrees
-from scripts.lib import land_main, main_publish, main_push_lock, origin_deletion, process_group, scratch, waiting_rows
+from scripts.lib import land_main, main_publish, main_push_lock, origin_deletion, process_group, process_stop, scratch, waiting_rows
 from scripts.lib.main_push_lock import merge_lock
 from scripts.lib.main_sync import IN_PROGRESS
 from scripts.production.showrunners import owner_for
@@ -2509,6 +2509,15 @@ class GateScope:
     unit: str
     prefix: tuple[str, ...]
 
+    def environment(self, environment: Mapping[str, str]) -> dict[str, str]:
+        """The gate environment. A gate in its own scope is outside the caller's run slice, so it drops that slice.
+
+        The AWS gate controller refuses a caller whose run slice names a slice that does not hold it.
+        """
+        if not self.unit:
+            return dict(environment)
+        return {key: value for key, value in environment.items() if key != process_stop.DETACHED_SLICE_ENV}
+
 
 def gate_scope(merge_head: str) -> GateScope:
     """Start the gate in its own scope under builds.slice, so the end of the caller's run does not stop it.
@@ -2575,7 +2584,7 @@ def start_gate(request: MergeRequest, paths: tuple[str, ...], merge_head: str, t
                         [*scope.prefix,
                          PYTHON, str(Path(__file__).with_name("bump_gate.py").resolve()), "--record", str(path)],
                         cwd=request.production.checkout, stdin=subprocess.DEVNULL,
-                        stdout=output, stderr=subprocess.STDOUT, start_new_session=True, env=environment,
+                        stdout=output, stderr=subprocess.STDOUT, start_new_session=True, env=scope.environment(environment),
                     )
                     record["scope"] = scope.unit
                     record["pid"] = process.pid
