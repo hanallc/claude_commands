@@ -3406,6 +3406,14 @@ def run_tree(run: merge_bisect.Run, scope: frozenset[str], checkout: Path, *,
         with log.open("a", encoding="utf-8") as output:
             _ = output.write(f"Prepare {run.purpose} on {base}\n")
             _ = good(git(checkout, "switch", "--detach", "--no-overwrite-ignore", base), "prepare group")
+            # A row that does not merge on the base by itself goes back alone. Only a conflict between rows splits a run.
+            for row, commit in zip(run.rows, commits, strict=True):
+                alone = git(checkout, "merge-tree", "--write-tree", "--name-only", base, commit)
+                _ = output.write(f"Merge check {commit} alone exit={alone.returncode}\n")
+                if alone.returncode == 1:
+                    _ = output.write(f"{failure_detail(alone)}\n")
+                    return merge_bisect.MergeConflict(run.base_commit, commits, row, alone=True)
+                _ = good(alone, "prepare group")
             for row, commit in zip(run.rows, commits, strict=True):
                 checked = git(checkout, "merge-tree", "--write-tree", "--name-only", "HEAD", commit)
                 _ = output.write(f"Merge check {commit} exit={checked.returncode}\n")
@@ -5112,7 +5120,10 @@ def _return_group_decisions(batch: _GroupBatch, group: merge_group_record.GroupR
                 detail = f"Red tests {', '.join(failures)}. Repair the tests and send a new checkpoint."
             else:
                 with_rows = ", ".join(plan.row_commits[row][:12] for row in decision.with_rows)
-                detail = (f"Conflicts with {with_rows} now on main. Rebase on main and send again."
+                detail = (f"Conflicts with main {decision.conflict.base_commit[:12]} by itself. "
+                          + "Merge main into it and send a new tip."
+                          if decision.conflict is not None and decision.conflict.alone else
+                          f"Conflicts with {with_rows} now on main. Rebase on main and send again."
                           if decision.conflict is not None else
                           f"Passes on main. Fails with {with_rows} now on main. Rebase on main and send again.")
             saved = merge_group_record.ReturnEntry(member.row, member.item, failures, log,

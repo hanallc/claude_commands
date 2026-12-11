@@ -546,6 +546,35 @@ class MergeBisectTests(unittest.TestCase):
         self.assertEqual([action.rows for action in fixture.publications], [("C",), ("A", "B")])
         self._outcomes(plan, C=bisect.Outcome.MERGED, A=bisect.Outcome.MERGED, B=bisect.Outcome.MERGED)
 
+    def test_a_row_that_conflicts_with_main_by_itself_returns_and_the_others_run_whole(self) -> None:
+        alone = bisect.MergeConflict(_MAIN, ("A", "B", "C"), "B", alone=True)
+        fixture = _GateTable(("A", "B", "C"))
+        plan = bisect.start(fixture.rows, fixture.contains, _MAIN, _SCOPE, alone)
+        self.assertEqual(plan.conflicts, (alone,))
+        self.assertEqual(plan.decided, (bisect.RowResult("B", bisect.Outcome.NEEDS_REBASE, conflict=alone),))
+        self.assertEqual(bisect.next_action(plan), bisect.Run(bisect.Purpose.BISECT, _MAIN, ("A", "C")))
+        plan = fixture.finish(plan)
+        self.assertEqual([action.rows for action in fixture.publications], [("A", "C")])
+        self.assertEqual(fixture.runs_for(bisect.Purpose.MAIN), [])
+        self._outcomes(plan, A=bisect.Outcome.MERGED, B=bisect.Outcome.NEEDS_REBASE, C=bisect.Outcome.MERGED)
+        self.assertEqual(bisect.Plan.from_json(_json_round_trip(plan.to_json())), plan)
+
+    def test_a_descendant_of_a_row_that_conflicts_by_itself_is_held_with_it(self) -> None:
+        alone = bisect.MergeConflict(_MAIN, ("A", "B", "C"), "B", alone=True)
+        fixture = _GateTable(("A", "B", "C"), contains={"C": frozenset({"B"})})
+        plan = bisect.start(fixture.rows, fixture.contains, _MAIN, _SCOPE, alone)
+        self.assertEqual(bisect.next_action(plan), bisect.Run(bisect.Purpose.BISECT, _MAIN, ("A",)))
+        plan = fixture.finish(plan)
+        self._outcomes(plan, A=bisect.Outcome.MERGED, B=bisect.Outcome.NEEDS_REBASE,
+                       C=bisect.Outcome.HELD_WITH_ANCESTOR)
+
+    def test_a_red_whole_run_after_a_lone_conflict_starts_the_search(self) -> None:
+        alone = bisect.MergeConflict(_MAIN, ("A", "B", "C"), "B", alone=True)
+        fixture = _GateTable(("A", "B", "C"), bad={"C": "X"})
+        plan = fixture.finish(bisect.start(fixture.rows, fixture.contains, _MAIN, _SCOPE, alone))
+        self.assertEqual(len(fixture.runs_for(bisect.Purpose.MAIN)), 1)
+        self._outcomes(plan, A=bisect.Outcome.MERGED, B=bisect.Outcome.NEEDS_REBASE, C=bisect.Outcome.SENT_BACK)
+
     def test_distinct_conflicts_need_one_observation_each(self) -> None:
         on_main = _conflict(_MAIN, ("A",), "A")
         on_tip = _conflict("M+B", ("A",), "A")

@@ -1086,6 +1086,7 @@ class _ConflictJSON(TypedDict):
     base_commit: str
     row_commits: list[str]
     row: str
+    alone: NotRequired[bool]
 
 
 class _FailureKeyJSON(TypedDict):
@@ -1288,7 +1289,8 @@ def _read(path: Path) -> GroupRecord:
         failure_items=tuple(FailureItem(_failure_key(item["key"]), item["receipt"]) for item in data["failure_items"]),
         required_failure_items=tuple(_failure_key(key) for key in data["required_failure_items"]),
         contains=contains,
-        conflicts=tuple(bisect.MergeConflict(conflict["base_commit"], tuple(conflict["row_commits"]), conflict["row"])
+        conflicts=tuple(bisect.MergeConflict(conflict["base_commit"], tuple(conflict["row_commits"]), conflict["row"],
+                                             conflict.get("alone", False))
                         for conflict in data["conflicts"]),
         scope=frozenset(data["scope"]),
         returns=tuple(_return_entry(entry) for entry in data["returns"]),

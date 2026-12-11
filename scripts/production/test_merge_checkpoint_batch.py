@@ -3316,6 +3316,25 @@ if not changed.exists():
         self.assertIn(f"Merge check {beta.commit} exit=0\n", log)
         self.assertNotIn(f"Merge check {alpha.commit} ", log)
 
+    def test_a_row_that_conflicts_with_main_by_itself_returns_and_the_others_merge_whole(self) -> None:
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2, path="src/shared.txt", content="Beta\n")
+        delta = self.row("delta", 3)
+        main = self.push_main_change("src/shared.txt", "Main\n")
+
+        with self.gate(lambda _: self.red()):
+            _ = self.batch(alpha, beta, delta)
+
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.NEEDS_REBASE,
+                      delta=merge_bisect.Outcome.MERGED)
+        # Main adds src/shared.txt, so the marker of beta shows in every gate.
+        self.assertEqual([call.present for call in self.gates], [frozenset({"alpha", "beta", "delta"})])
+        group = self.group()
+        returned, = group.returns
+        self.assertEqual(returned.row.commit, beta.commit)
+        self.assertEqual(returned.detail, f"Conflicts with main {main[:12]} by itself. Merge main into it and send a new tip.")
+        self.assertIn(f"Merge check {beta.commit} alone exit=1\n", Path(returned.log).read_text(encoding="utf-8"))
+
     def test_conflict_return_cites_the_run_that_found_the_conflict(self) -> None:
         alpha = self.row("alpha", 1, path="src/shared.txt", content="Alpha\n")
         beta = self.row("beta", 2, path=alpha.path, content="Beta\n")
