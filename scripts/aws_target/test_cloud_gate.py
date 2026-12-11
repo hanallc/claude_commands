@@ -8653,7 +8653,10 @@ print('200', end='')
                     arguments = shlex.split(cleanup[0].split('=', 2)[2])
                     expected = (['--paired-cleanup', str(folder)] if paired else
                                 ['--cleanup' if value == '--worker' else value for value in options])
-                    self.assertEqual(arguments, [sys.executable, '-m', module, *expected])
+                    waiter = [sys.executable, '-I', '-S', str(Path(cloud_gate.__file__).with_name('gate_fork_waiter.py')),
+                              '--memory-max-mib', '256']
+                    self.assertEqual(arguments, [sys.executable, '-m', module, *expected] if paired
+                                     else [*waiter, module, *expected])
                     self.check_controller_stop(command, arguments, unit, folder, stop_timeout, result, paired=paired)
 
     def check_controller_stop(self, command: Sequence[str], cleanup: Sequence[str], unit: str, folder: Path,
@@ -8744,7 +8747,7 @@ print('200', end='')
                         if paired:
                             status = aws_trial.paired_cleanup_main(cleanup[3:], self.settings, self.state)
                         else:
-                            with mock.patch.object(sys, 'argv', list(cleanup[2:])):
+                            with mock.patch.object(sys, 'argv', list(cleanup[cleanup.index('scripts.aws_target.cloud_gate'):])):
                                 status = cloud_gate.main()
                         self.assertEqual(status, 0)
                 return subprocess.CompletedProcess(list(arguments), 0, '', '')

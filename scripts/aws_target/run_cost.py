@@ -580,13 +580,13 @@ def read_placement_run_history(source: Path | ledger.GateLaunchHistory, now: flo
     if saved is not None and saved.journal is journal and saved.span == span and saved.home == home:
         history = saved.history
     else:
-        rows = journal.window(start.timestamp(), end.timestamp())
-        history = _gate_history(rows, journal.launches, start, end, home)
+        rows = journal.run_window(start.timestamp(), end.timestamp())
+        history = _gate_history(rows, journal.run_launches, start, end, home)
         _run_history_cache.last = _RunHistoryRead(journal, span, home, history)
     maximum = values.whole('capacity_pause.maximum_seconds')
     pauses = _capacity_pauses(journal, now, values.whole('capacity_pause.initial_seconds'), maximum)
     interrupted = frozenset((str(row.get('region', '')), str(row.get('availability_zone', '')))
-                            for _, row in journal.time_window(now - maximum, now)
+                            for _, row in journal.run_time_window(now - maximum, now)
                             if row.get('result') == SPOT_INTERRUPTED_RESULT)
     return PlacementRunHistory(pauses, interrupted, history)
 
@@ -605,7 +605,7 @@ class GatePricingInputs:
     deployed: tuple[GateLaunchVariant, ...]
     prices: dict[GateLaunchVariant, Decimal]
     history: GateRunHistory
-    launch_records: tuple[Mapping[str, object], ...]
+    launch_records: Sequence[Mapping[str, object]]
 
 
 def read_gate_pricing_inputs(directory: Path, now: int, values: conf.ConfigRead,
@@ -692,7 +692,8 @@ class GateRunHistory:
 def read_gate_run_history(book: ledger.CostLedger, start: datetime, end: datetime, home: str) -> GateRunHistory:
     """Read the indexed outcomes and their launches."""
     journal = ledger.GateSpendingReader(book.directory).read_launch_history()
-    return _gate_history(journal.window(start.timestamp(), end.timestamp()), journal.launches, start, end, home)
+    return _gate_history(journal.run_window(start.timestamp(), end.timestamp()), journal.run_launches, start, end,
+                         home)
 
 
 def run_evidence(rows: Sequence[Mapping[str, object]], start: datetime, end: datetime, home: str) -> RunEvidence:
