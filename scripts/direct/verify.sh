@@ -247,7 +247,7 @@ if [[ -n "${WAIT_RESUME:-}" ]]; then
         IFS= read -r resume_owner && IFS= read -r resume_start
     } < "$resume_file" || [[ "$resume_owner" != "verify_wait_owner=$$" ]] ||
         ! current_start=$("${BASH_SOURCE[0]%/*}/../lib/py" "${BASH_SOURCE[0]%/*}/step_record.py" start "$$" 2>/dev/null) ||
-        [[ -z "$current_start" || "$resume_start" != "verify_wait_start=$current_start" ]]; then
+        [[ -z "$current_start" || "$resume_start" != "# verify_wait_start=$current_start" ]]; then
         printf 'verify.sh: cannot read the wait state for process %s\n' "$$" >&2
         exit 2
     fi
@@ -2766,14 +2766,19 @@ phase_wait_finish() {
     fi
 }
 phase_wait_finish_all() {
-    local file id
+    local file id status=0
     [[ -n "$HOLD_WAIT_DIR" ]] || return 0
     for file in "$HOLD_WAIT_DIR"/phase-wait.* "$HOLD_WAIT_DIR"/phase-close.*; do
         [[ -s "$file" ]] || continue
         read -r id < "$file"
-        verify_helper "$PHASE_WAIT_RECORDER" finish-wait --session-dir "$PHASE_WAIT_SESSION" --wait-id "$id" \
-            || printf 'verify.sh: wait history NotRecorded: cannot close %s\n' "$id" >&2
+        if verify_helper "$PHASE_WAIT_RECORDER" finish-wait --session-dir "$PHASE_WAIT_SESSION" --wait-id "$id"; then
+            rm -f -- "$file"
+        else
+            status=1
+            printf 'verify.sh: wait history NotRecorded: cannot close %s\n' "$id" >&2
+        fi
     done
+    return "$status"
 }
 
 # Record only blocked admission. An immediate grant creates no wait.
@@ -2929,13 +2934,15 @@ interrupt_hold_wait() {
 }
 
 finish_hold_wait() {
-    phase_wait_finish_all
+    local phase_status=0
+    phase_wait_finish_all || phase_status=$?
     collect_hold_wait
     if [[ -n "${TOKEN_WAIT_ENTRY:-}" ]]; then rm -f -- "$TOKEN_WAIT_ENTRY" "$TOKEN_WAIT_ENTRY.superseded"; fi
     if [[ -n "$HOLD_WAIT_DIR" ]]; then
-        if (( ${1:-0} == 0 )); then
+        if (( ${1:-0} == 0 && phase_status == 0 )); then
             remove_tool_folder "hold-wait folder removal" "$HOLD_WAIT_DIR"
-        else
+            if [[ ! -e "$HOLD_WAIT_DIR" ]]; then VERIFY_WAIT_FOLDER_CLOSED=1; fi
+        elif [[ -z "${VERIFY_WAIT_RECOVERY_FILE:-}" ]]; then
             find "$HOLD_WAIT_DIR" -mindepth 1 -maxdepth 1 \
                 ! -name ssh-reservation ! -name ssh-reservation.identity -exec rm -rf -- {} + || true
         fi
@@ -4273,7 +4280,7 @@ save_verify_wait_state() (
         variables+=("$variable")
     done < <(compgen -v)
     {
-        printf 'verify_wait_owner=%s\nverify_wait_start=%s\n' "$$" "${VERIFY_WAIT_OWNER_START:-}"
+        printf 'verify_wait_owner=%s\n# verify_wait_start=%s\n' "$$" "${VERIFY_WAIT_OWNER_START:-}"
         declare -p exit_diagnostics "${variables[@]}"
         declare -f
     } > "$1"
@@ -4345,8 +4352,18 @@ exec_verify_wait() {
             return 1
         fi
     fi
-    # Save the state while the placement client still owns its group.
-    if ! save_verify_wait_state "$state_file"; then
+    local child_group="" child_runner=""
+    case "$VERIFY_WAIT_KIND" in
+        local-step) child_group=$RUN_STEP_PID ;;
+        mac-runner) child_runner=$MAC_RUNNER_PID ;;
+    esac
+    if ! VERIFY_WAIT_RECOVERY_FILE=$(verify_helper "$VERIFY_START_DIR/verify_wait_state.py" save \
+            "$BUILDLOG_CALL_ID" "$$" "$VERIFY_WAIT_OWNER_START" "$VERIFY_WAIT_KIND" "$wait_pid" \
+            "$child_group" "$child_runner" "${STEP_ASSIGNED_TARGET:-}" "${STEP_ASSIGNED_SETTINGS:-}" \
+            "${VERIFY_REPO_ROOT:-$PWD}" "$HOLD_WAIT_DIR" "${PHASE_WAIT_SESSION:-}" "${TREE_WATCH_DIR:-}" \
+            "${STEP_RECORD_PATH:-}" "${STEP_STATE_PATH:-}" "${TOKEN_WAITER_FILE:-}" "${VERIFY_SESSION_STEP_TEMP:-}" \
+            "${BOARD_DIR:-}" "${BOARD_SLOT:-}" "${MAC_RESULT_FILE:-}") ||
+        ! save_verify_wait_state "$state_file"; then
         if [[ -n "$VERIFY_WAIT_HELPER_INPUT" ]]; then
             exec {VERIFY_WAIT_HELPER_INPUT}>&- {VERIFY_WAIT_HELPER_OUTPUT}<&-
         fi
@@ -5291,6 +5308,9 @@ finish_run() {
     RUN_LOG=""
 }
 
+if [[ -d "${XDG_STATE_HOME:-$HOME/.local/state}/verify/waits" ]]; then
+    verify_helper "$VERIFY_START_DIR/verify_wait_state.py" sweep || true
+fi
 HOLD_WAIT_DIR="$(verify_helper "$BUILD_FOLDERS_SCRIPT" tool --tool verify --owner-pid "$$")"
 # A compiling step in a numbered copy names the copy's Cargo target folder here.
 STEP_COPY_TARGET_FILE="$HOLD_WAIT_DIR/step-copy-target"
@@ -6221,8 +6241,10 @@ verify_cleanup() {
     if [[ "${ACTIVITY_ACTIVE}" -eq 1 ]]; then
         finish_activity "${status}"
     fi
-    if ! release_token && (( EXIT_STATUS == 0 )); then
-        EXIT_STATUS=1
+    local token_released=1
+    if ! release_token; then
+        token_released=0
+        if (( EXIT_STATUS == 0 )); then EXIT_STATUS=1; fi
     fi
     [[ -z "${TOKEN_WAIT_FILE:-}" ]] || rm -f "$TOKEN_WAIT_FILE" "${TOKEN_WAIT_FILE}.given_back"
     if [[ -n "${PLACEMENT_EPISODE:-}" && "$PLACEMENT_OUTCOME" != unresolved ]]; then
@@ -6230,6 +6252,9 @@ verify_cleanup() {
             --reason "verify ended" >/dev/null 2>&1 || true
     fi
     remove_step_record
+    if [[ "${VERIFY_WAIT_FOLDER_CLOSED:-0}" == 1 && "$token_released" == 1 && -n "${VERIFY_WAIT_RECOVERY_FILE:-}" ]]; then
+        rm -f -- "$VERIFY_WAIT_RECOVERY_FILE"
+    fi
     [[ -z "${VERIFY_HELPER_LOCK:-}" ]] || rm -f -- "$VERIFY_HELPER_LOCK"
 }
 
