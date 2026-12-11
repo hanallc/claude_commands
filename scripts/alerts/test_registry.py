@@ -16,8 +16,8 @@ REPOSITORY = Path(__file__).resolve().parents[2]
 
 
 def setting_files() -> set[str]:
-    return {part.file for alert in registry.alerts() for part in (*alert.threshold, *alert.repeats)
-            if isinstance(part, registry.Setting)}
+    return {part.file for alert in registry.alerts() for part in (*alert.threshold, *alert.repeats, alert.goes_to)
+            if isinstance(part, (registry.Setting, registry.ConfigText))}
 
 
 class RegistryTests(unittest.TestCase):
@@ -81,6 +81,21 @@ class RegistryTests(unittest.TestCase):
         for unit, value, shown in cases:
             with self.subTest(unit=unit, value=value):
                 self.assertEqual(registry.shown_value(unit, value), shown)
+
+    def test_aws_launch_problem_uses_the_configured_duty_route(self) -> None:
+        aws = next(section for section in registry.SECTIONS if section.title == "AWS")
+        launch_problem = next(alert for alert in aws.alerts if alert.number == 70)
+        configs = registry.Configs()
+        self.assertEqual(launch_problem.name, "AWS launch problem")
+        self.assertEqual(registry.row_text(launch_problem.starts, configs),
+                         "AWS refuses a test run for a cause other than no capacity")
+        self.assertEqual(registry.parts_text(launch_problem.threshold, configs), "—")
+        self.assertEqual(launch_problem.goes_to, registry.DutyRoute("aws_target", "notification_recipient"))
+        self.assertEqual(registry.parts_text(launch_problem.repeats, configs), "Once per open cause")
+        self.assertEqual(launch_problem.clears, "bob clears the line")
+        self.assertEqual(launch_problem.program, "scripts/aws_target/launch_watch.py")
+        self.assertIsInstance(launch_problem.sender, registry.Built)
+        self.assertIs(launch_problem.switch, registry.Switch.ON)
 
     def test_the_memory_stop_repeats_each_stop(self) -> None:
         # memory_stop.py keys each message by its journal entry, so every stop sends one.

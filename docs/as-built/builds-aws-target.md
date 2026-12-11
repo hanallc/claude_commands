@@ -743,6 +743,39 @@ The controller launches no retry box for that result.
 It marks the result as consumed so a new gate run can launch.
 If the result is missing or names another attempt, the controller treats the box as lost.
 
+### AWS launch problems
+
+The minute `buildlog sample` submits the AWS launch watch to the user service manager on natedev with `systemd-run --no-block`.
+The watch reads complete rows of `cloud-gate-launches.jsonl` in the AWS build-targets state folder.
+It skips `launched`, `finished` and `expired` rows.
+It skips cloud gate capacity errors, capacity fallbacks, `daily_limit` and `Spot capacity unavailable`.
+The result, error code and reason identify a cause.
+The watch replaces quoted values in the reason with `<word>`.
+
+`aws-launch-problems.json` saves the journal position, open causes, clear times and pending notices.
+The watch checks the journal inode and size.
+It hashes up to 4096 bytes before the saved position.
+If the inode changes, the size decreases, or the bytes differ, the watch reads from the start and counts unseen row occurrences.
+The journal is append-only. The watch assumes that older rows stay fixed.
+Each open cause holds the count, first and last time, steps, a sample row, its unit when available and any mark.
+The watch removes AWS identifiers before it saves the cause and its sample.
+When Alert 70 is on, the first row queues one notice for the duty in `aws_target.notification_recipient`.
+The default duty is `aws-notices`.
+If the duty has no holder, the watch sends the notice to the console owner when available.
+The notice omits the sample row.
+The service sends pending notices in order and uses the default delivery budget from `send.delivery_timeout`.
+The service checks that the cause is open and the notice token still matches before each send.
+The service releases the state lock before it sends the notice.
+The next watch retries failed sends.
+Repeats increase the count.
+
+1. Run `scripts/lib/py scripts/aws_target/launch_problems.py mark <key> --bug L<N>` to record a bug.
+2. Run `scripts/lib/py scripts/aws_target/launch_problems.py mark <key> --duplicate L<N>` to mark a duplicate.
+3. Run `scripts/lib/py scripts/aws_target/launch_problems.py clear <key>` to remove the cause.
+
+Only rows with a time later than the clear time can open a cleared cause.
+Causes stay open until someone clears them.
+
 ### Compact ledger staging
 
 The staged version 3 `cost-ledger.json` holds open bookings, quota refusals, and spending totals.

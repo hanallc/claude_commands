@@ -53,6 +53,12 @@ class LinuxAlias:
 
 
 @dataclass(frozen=True)
+class ConfigText:
+    file: str
+    key: str
+
+
+@dataclass(frozen=True)
 class DutyRoute:
     """The existing setting that names the duty for this alert."""
 
@@ -88,7 +94,7 @@ class Alert:
     name: str
     starts: str | LinuxAlias
     threshold: tuple[Part, ...]
-    goes_to: str | LinuxAlias | DutyRoute
+    goes_to: str | LinuxAlias | ConfigText | DutyRoute
     repeats: tuple[Part, ...]
     clears: str
     program: str
@@ -131,9 +137,15 @@ class Configs:
         return next((entry.alias for entry in workstations if entry.platform == "linux"), "—")
 
 
-def row_text(value: str | LinuxAlias, configs: Configs) -> str:
+def row_text(value: str | LinuxAlias | ConfigText, configs: Configs) -> str:
     if isinstance(value, LinuxAlias):
         return value.before + configs.linux_alias + value.after
+    if isinstance(value, ConfigText):
+        settings = configs.file(value.file)
+        if settings is None:
+            return "—"
+        found = settings.origin(value.key, str)
+        return "—" if isinstance(found, conf.UnavailableValue) else found.value
     return value
 
 
@@ -390,6 +402,10 @@ SECTIONS: tuple[Section, ...] = (
         Alert(69, "AWS page read failed", "An AWS read on the page fails", NONE,
               DutyRoute("aws_target", "notification_recipient"), _fixed("One group per publish"), "Next good read",
               "scripts/alerts/aws_reads.py"),
+        Alert(70, "AWS launch problem", "AWS refuses a test run for a cause other than no capacity",
+              NONE, DutyRoute("aws_target", "notification_recipient"), _fixed("Once per open cause"),
+              "bob clears the line",
+              "scripts/aws_target/launch_watch.py"),
     )),
     Section("Accounts and keys", (
         Alert(29, "Low quota", "An account is near its limit", (Setting("showrunners", "threshold_percent", Unit.PERCENT),),

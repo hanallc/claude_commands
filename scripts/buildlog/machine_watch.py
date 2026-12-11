@@ -647,10 +647,15 @@ def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, setti
 
 
 def watch_once(paths: WatchPaths, now: float) -> None:
-    """Run the Mac idle watch, each machine check, and the AWS cost read check."""
+    """Check AWS launch refusals, Mac idle state, build machines and overdue AWS cost reads."""
+    from scripts.aws_target import launch_watch
     from scripts.aws_target.ledger import CostLedger
     from scripts.build_targets.target_config import ssh_target_state_directory
 
+    try:
+        launch_watch.start(launch_watch.state_directory())
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"Machine watch: AWS launch watch failed: {error}", file=sys.stderr)
     try:
         mac_idle.watch_once(paths.mac, now)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
