@@ -936,6 +936,15 @@ class MachinePermissionTests(unittest.TestCase):
         self.assertTrue(saved.candidates)
         self.assertEqual({candidate.destination.target for candidate in saved.candidates}, {"mac"})
 
+    def test_the_client_returns_the_permission_that_the_service_gave(self) -> None:
+        # builds 17:50 (dwight): the client called the granted answer invalid after the service had saved the permission.
+        self.case.role_for(named_machines.ProducerCaller("bob"))
+        until = self.case.fixture.clock.now() + 3600
+        with self.case.fixture.serving(), redirect_stderr(io.StringIO()):
+            reply = client.allow_machine("builds", "mac", until, "Mac proof for List 2602")
+        self.assertEqual(reply, wire.MachinePermissionGranted("builds", "mac", until))
+        self.assertIn(str(self.showrunner.id), self.case.fixture.server.machine_permissions)
+
     def test_a_repeat_send_passes_as_the_first_send_and_takes_no_permission_again(self) -> None:
         # bob 00:54, point 2: the repeat send keeps the pinned route and candidates of the first send.
         _ = self.allow()

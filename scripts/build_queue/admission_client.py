@@ -177,7 +177,7 @@ type DeadlineStop = AcquisitionDeadline | CheckerFailure
 type CheckDeadline = Callable[[], DeadlineStop | None]
 type AdmissionRequest = wire.AdmitRequest | wire.LaunchRequest | wire.ServiceEstimateRequest
 type AdmissionReply = wire.Admitted | wire.LaunchAdmitted | wire.Refused
-type CallReply = AdmissionReply | wire.Ok | wire.BuildHistoryReply | LeftQueue | wire.Assignment | wire.LocalPlacementGranted | wire.PlacementWait | wire.DispatchStatus | wire.FirstAuthorization | status_wire.PlacementStatusReply
+type CallReply = AdmissionReply | wire.Ok | wire.MachinePermissionGranted | wire.BuildHistoryReply | LeftQueue | wire.Assignment | wire.LocalPlacementGranted | wire.PlacementWait | wire.DispatchStatus | wire.FirstAuthorization | status_wire.PlacementStatusReply
 
 
 @dataclass
@@ -973,7 +973,7 @@ def _call(request: wire.Request, on_wait: Callable[[wire.Wait], None],
           refresh: Callable[[], wire.AdmitRequest | wire.LaunchRequest] | None = None,
           *, attempt: Callable[[], None] = _no_attempt_hook, report_refusal: bool = True,
           configuration: records.MemoryConfig | wire.AcquisitionTiming | wire.CleanupTiming | ReadConfigurationAtUse = READ_CONFIGURATION_AT_USE
-          ) -> wire.Admitted | wire.LaunchAdmitted | wire.Refused | wire.Ok | wire.BuildHistoryReply | LeftQueue | wire.Assignment | wire.LocalPlacementGranted | wire.PlacementWait | wire.DispatchStatus | wire.FirstAuthorization | status_wire.PlacementStatusReply:
+          ) -> CallReply:
     def refuse(reason: str, *, checker: bool = False) -> wire.Refused:
         return _refused(reason, checker=checker) if report_refusal else wire.Refused(reason)
 
@@ -1198,6 +1198,11 @@ def _control_reply(request: wire.Request, retry: AcquisitionRetry,
                         if isinstance(reply, wire.Wait):
                             continue
                         raise CheckerFailure("invalid build history generation answer")
+                    if isinstance(request, wire.MachinePermissionRequest):
+                        # The service saves the permission, then answers with its end (builds 17:50, dwight's allow-machines).
+                        if isinstance(reply, wire.MachinePermissionGranted):
+                            return reply
+                        raise CheckerFailure("invalid machine permission answer")
                     if isinstance(reply, wire.Ok):
                         return reply
                     raise CheckerFailure("invalid admission answer")
@@ -2828,7 +2833,7 @@ def main(argv: list[str] | None = None) -> int:
         _ = words_parser.add_argument("--words", default=wire.WORDS_NOT_GIVEN, help="the user's words")
     allow_parser = subcommands.add_parser(
         "allow-machine", help="a producer pins the next run of one staff member to one machine (List 2602)")
-    _ = allow_parser.add_argument("member", help="the staff member whose next run goes to the machine")
+    _ = allow_parser.add_argument("member", help="the staff member whose next run goes to the machine: a staff id, a current session id or one exact name")
     _ = allow_parser.add_argument("machine", help="the machine name")
     _ = allow_parser.add_argument("--until", required=True, help="HH:MM today or YYYY-MM-DD HH:MM in the user's zone; an unused permission ends then")
     _ = allow_parser.add_argument("words", help="the reason in words")
