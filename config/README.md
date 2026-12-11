@@ -663,7 +663,10 @@ A second stack update then removes the old image permission.
 Then the command deletes the saved gate image, its snapshot, and its cost row.
 Last, it deletes the former builder image, its snapshot, and `image.json`.
 A repeat after a partial removal continues from the live state. A repeat after a full removal changes nothing.
-`aws_target.py serve` reads `refresh_interval_s` between account refresh ticks. `refresh_timeout_s` bounds each tick process.
+`aws_target.py serve` starts a tick at once.
+`account_refresh_interval_seconds` sets the pause between ticks.
+The service checks the AWS switches each second and ends the pause when AWS turns on.
+`account_refresh_timeout_seconds` limits each tick process.
 `remote.py serve` reads `interruption_poll_s` between remote checks.
 The [runbook](../docs/plans/builds-aws-runbook.md) gives the deployment and activation steps.
 
@@ -698,7 +701,6 @@ Confirmed delivery prevents further attempts.
 `aws_target.py tick`, `start`, and `stop` serialize lifecycle actions under `controller.lock`.
 `controller.json` retains instance evidence, action intent, capacity retry time, and the drain deadline.
 `instance_type=m7a.4xlarge` selects the Spot price history.
-`refresh_interval_s` sets the interval between account refresh ticks.
 `aws_timeout_s=30` bounds each AWS command. `snapshot_max_age_s=60` bounds queue evidence.
 The controller reads only the saved admission snapshot and excludes rows that left for a local execution slot.
 `permission_ttl_s=90` bounds remote spending permission.
