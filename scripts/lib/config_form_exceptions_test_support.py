@@ -445,6 +445,7 @@ KEY_FORM_KEYS: tuple[KeyException, ...] = tuple(
             "about.verify-final",
             "about.verify-lint",
             "about.verify-test",
+            "names.evidence-run",
             "names.fast-track",
             "names.hand-made",
             "names.test-affected",
