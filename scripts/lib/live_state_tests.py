@@ -151,6 +151,8 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
          'pid = os.getppid()'),
         ("test_reservation_pending_release_does_not_skip_admission",
          'pid = os.getppid()'),
+        ("test_in_reservation_needs_the_scope_that_the_sidecar_names",
+         'pid = os.getppid()'),
     )),
     *kept_sites("scripts/build_queue/test_admission_service.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
                 "Kill the fake ssh child that the service under test started; the child sends its PID on the test socket.", (
