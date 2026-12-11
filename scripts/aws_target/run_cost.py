@@ -605,7 +605,7 @@ class GatePricingInputs:
     deployed: tuple[GateLaunchVariant, ...]
     prices: dict[GateLaunchVariant, Decimal]
     history: GateRunHistory
-    launch_records: tuple[Mapping[str, object], ...]
+    launch_records: Sequence[Mapping[str, object]]
 
 
 def read_gate_pricing_inputs(directory: Path, now: int, values: conf.ConfigRead,
