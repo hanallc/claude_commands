@@ -2961,6 +2961,11 @@ function pageTooltipHtml(key, data) {
       field("Age", outsideQueueAge(row)), field("Current CPU", outsideQueueCpu(row)),
       field("CPU total", outsideQueueTotal(row))]) : "";
   }
+  if (key.startsWith("merge:")) {
+    const rowKey = key.slice("merge:".length);
+    const group = stepRow(rowKey, rowKey.startsWith("wait:") && displayedQueue ? displayedQueue : data)?.merge_group;
+    return group ? tipRowsHtml([field(mergeGroupTip(group), "", "title")]) : "";
+  }
   if (key.startsWith("call:")) {
     const rowKey = key.slice("call:".length);
     return callTooltipHtml(rowKey, rowKey.startsWith("wait:") && displayedQueue ? displayedQueue : data);
@@ -3832,8 +3837,9 @@ new ResizeObserver(placeLimitLabels).observe($("gauges"));
 function rowAdd(name) {
   return `<button type="button" class="row-add" aria-label="New item for ${esc(name)}"><svg class="lucide lucide-plus" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg></button>`;
 }
-function mergeGroupButton(group) {
-  return `<button type="button" class="merge-group-icon" data-merge-group="${esc(group.id)}"
+function mergeGroupButton(group, rowKey) {
+  const hint = rowKey ? ` data-tip="merge:${esc(rowKey)}"` : "";
+  return `<button type="button" class="merge-group-icon" data-merge-group="${esc(group.id)}"${hint}
     aria-haspopup="dialog" aria-controls="merge-group-dialog" aria-label="${esc(mergeGroupTip(group))}">
     <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/>
     <circle cx="18" cy="18" r="3"/><path d="M6 9v6m0-6c0 6 7 9 9 9"/></svg>${esc(group.changes)}</button>`;
@@ -4835,7 +4841,7 @@ function renderWalk(d) {
     const step = `<span class="cell-text">${stepText(labels.step, waiting)}</span>`;
     tableRows.push(`<tr class="${className}"${hint}><td class="place"${look.stage ?? ""}>${esc(place)}</td><td class="done"${look.done ?? ""}>${esc(done)}</td>` +
       `<td class="duration"${look.duration ?? ""}>${esc(duration || "—")}</td><th scope="row" class="step"${labels.command && tip ? ` data-tip="call:${esc(tip)}"` : ""}>` +
-      (mergeGroup ? `<div class="merge-step">${step}${mergeGroupButton(mergeGroup)}</div>` : step) + "</th>" +
+      (mergeGroup ? `<div class="merge-step">${step}${mergeGroupButton(mergeGroup, tip)}</div>` : step) + "</th>" +
       target + (waiting ? "" : `<td class="vcpus">${typeof vcpus === "number" ? vcpus : "—"}</td>` +
         `<td class="cpu">${cpu}</td>`) +
       `<td class="row-action">${actionName ? rowAdd(actionName) : ""}</td>` +
