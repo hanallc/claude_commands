@@ -128,6 +128,19 @@ class WaitShellTests(unittest.TestCase):
         out, _ = wait.communicate(timeout=SETTLE_LIMIT_S)
         self.assertEqual(out, "step 1\n")
 
+    def test_the_stop_command_gets_the_signal_and_a_later_step_keeps_it(self) -> None:
+        for number, status in ((signal.SIGHUP, 129), (signal.SIGINT, 130), (signal.SIGTERM, 143)):
+            with self.subTest(signal=number.name):
+                marker = self.make_folder() / "stopped"
+                step = f"test ! -e {marker} || (exit 17)"
+                on_stop = f"echo \"on-stop $WAIT_END\"; touch {marker}"
+                wait = self.start("--interval", "3", "--step", step, "--on-stop", on_stop)
+                self.settle(wait.pid)
+                wait.send_signal(number)
+                out, _ = wait.communicate(timeout=SETTLE_LIMIT_S)
+                name = number.name.removeprefix("SIG")
+                self.assertEqual((wait.returncode, out), (status, f"on-stop stopped {name}\n"))
+
     def test_bad_arguments_exit_2(self) -> None:
         for arguments in (("--interval", "1"), ("--pid", "1"), ("--interval", "1", "--pid", "1", "--other", "x")):
             with self.subTest(arguments=arguments):

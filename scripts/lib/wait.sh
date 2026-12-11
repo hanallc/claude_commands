@@ -14,6 +14,7 @@
 #   --finish COMMAND  replace this process with COMMAND at the end (exec).
 # A COMMAND is one string in shell words, for example from python shlex.join.
 # COMMAND gets WAIT_END: "ended", "stopped INT", "stopped HUP", "stopped TERM" or "step <status>".
+# The --on-stop COMMAND gets WAIT_END "stopped <signal>". After a stop, the end stays "stopped <signal>".
 # With no --finish, the exit status is 0 after "ended", 128 plus the signal number after "stopped"
 # and the step status after "step".
 set -u
@@ -91,7 +92,7 @@ while :; do
             *) status=143 ;;
         esac
         if [[ -n "$on_stop" ]]; then
-            eval "$on_stop"
+            WAIT_END="$end" eval "$on_stop"
         fi
     fi
     print_new_lines
@@ -99,8 +100,10 @@ while :; do
         eval "$step"
         step_status=$?
         if (( step_status )); then
-            end="step $step_status"
-            status=$step_status
+            if (( ! stopped )); then
+                end="step $step_status"
+                status=$step_status
+            fi
             break
         fi
     fi
