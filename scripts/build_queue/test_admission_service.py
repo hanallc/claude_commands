@@ -16731,6 +16731,24 @@ class AdmissionConfigurationTests(unittest.TestCase):
                 self.assertEqual(output.getvalue(), (
                     "admission request BuildHistoryRequest: wall=0.500s cpu=0.125s\n" if limit == 0.25 else ""))
 
+    def test_a_slow_request_line_names_the_sampled_stack(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.configure(request_slow_seconds=0.05)
+            fixture.server.run_once(0)
+
+            def slow_placement_work(request: wire.Request, connection: service.Connection | service.NoConnection
+                                    ) -> list[wire.Reply]:
+                del request, connection
+                time.sleep(0.4)
+                fixture.clock.advance(0.4)
+                return [wire.BuildHistoryReply(0)]
+
+            output = io.StringIO()
+            with mock.patch.object(fixture.server, "_handle_request", side_effect=slow_placement_work), redirect_stderr(output):
+                _ = fixture.server.handle_request(wire.BuildHistoryRequest())
+            self.assertRegex(output.getvalue(), r"^admission request BuildHistoryRequest: wall=0\.400s cpu=\S+ "
+                             + r"samples \d+: \d+x test_admission_service\.py:slow_placement_work:\d+ < ")
+
     def test_bad_request_timing_limit_logs_once_and_keeps_requests_and_cleanup_available(self) -> None:
         with AdmissionFixture() as fixture:
             grant = only_admitted(fixture.server.handle_request(fixture.request()))

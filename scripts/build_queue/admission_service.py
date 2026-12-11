@@ -5,7 +5,7 @@ try:
 except FileNotFoundError:
     pass
 
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Collection, Generator, Iterable, Mapping, Sequence
 from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
@@ -55,6 +55,7 @@ from scripts.build_queue import admission_records as records
 from scripts.build_queue import ci_job_start
 from scripts.build_queue import named_machines
 from scripts.build_queue import placement
+from scripts.build_queue import stack_sampler
 from scripts.build_queue import step_estimator
 from scripts.build_queue import progress_profile as progress
 from scripts.build_queue import remote_use
@@ -3344,6 +3345,8 @@ class AdmissionServer:
         self.configuration: gate.UsableAdmissionConfiguration | gate.UnusableAdmissionConfiguration = gate.UnusableAdmissionConfiguration("configuration not read")
         self.last_usable_configuration: records.MemoryConfig | NoPass = NoPass()
         self.request_slow_seconds: float = float("inf")
+        # Started at the first request that a finite slow limit times; it names where a slow request spends its time.
+        self.stack_sampler: stack_sampler.StackSampler | None = None
         self.caller_versions: dict[str, str] = {}
         self.slots: dict[str, records.RunSlot] = {}
         self.ended_step_plans: dict[str, wire.RunIdentity] = {}
@@ -10269,18 +10272,33 @@ done
         if self.stopped or isinstance(self.pending_reload, PendingReload):
             return []
         started, cpu_started = self.clock.monotonic(), time.thread_time()
+        sampler = self._begin_stack_sample()
         try:
             replies = self._handle_request(request, connection)
             return [] if self.stopped else replies
         finally:
+            stacks = sampler.end() if sampler is not None else Counter[tuple[str, ...]]()
             if not self.stopped:
-                self._log_request_timing(request, started, cpu_started)
+                self._log_request_timing(request, started, cpu_started, stacks)
 
-    def _log_request_timing(self, request: wire.Request, started: float, cpu_started: float) -> None:
+    def _begin_stack_sample(self) -> stack_sampler.StackSampler | None:
+        """Watch the outermost request when a slow limit is set; a nested request keeps the outer watch."""
+        if math.isinf(self.request_slow_seconds):
+            return None
+        if self.stack_sampler is None:
+            self.stack_sampler = stack_sampler.StackSampler()
+        if self.stack_sampler.watch is not None:
+            return None
+        self.stack_sampler.begin(self.request_slow_seconds)
+        return self.stack_sampler
+
+    def _log_request_timing(self, request: wire.Request, started: float, cpu_started: float,
+                            stacks: Counter[tuple[str, ...]]) -> None:
         wall = self.clock.monotonic() - started
         if wall > self.request_slow_seconds:
             cpu = time.thread_time() - cpu_started
-            print(f"admission request {type(request).__name__}: wall={wall:.3f}s cpu={cpu:.3f}s",
+            samples = f" samples {stacks.total()}: {stack_sampler.sample_summary(stacks)}" if stacks else ""
+            print(f"admission request {type(request).__name__}: wall={wall:.3f}s cpu={cpu:.3f}s{samples}",
                   file=sys.stderr, flush=True)
 
     def _report_parent_gate(self, request: status_wire.ParentGateTargets,
@@ -11436,6 +11454,8 @@ done
             recoveries = tuple(self.mac_disk_recoveries.values())
         self.stopped = True
         self.alerts.close()
+        if self.stack_sampler is not None:
+            self.stack_sampler.close()
         for worker in self.host_targets.values():
             worker.close()
         self.scaler_reader.close()
