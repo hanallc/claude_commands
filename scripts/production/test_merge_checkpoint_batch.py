@@ -2884,6 +2884,40 @@ class MergeGroupBatchTests(GroupBatchFixture):
         self.assertTrue(any(run.purpose is merge_bisect.Purpose.SUBSET and run.base_commit == main
                             for run in current.evidence), self.last_batch_output)
 
+    def test_a_main_move_returns_a_row_that_no_longer_merges_before_any_gate(self) -> None:
+        # List 2467 (group 7, Dec 11): after each main move the group ran only a main check, which has no rows, so a row
+        # that no longer merged on main never went back. The move now checks each pending row and returns it at once.
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2, path="src/shared.txt", content="Beta\n")
+        delta = self.row("delta", 3)
+        # Main adds the file of beta, so beta conflicts with it; the file also marks the new main in each gate.
+        fixed = beta.path
+        self.extra_markers.add(fixed)
+
+        moved: list[str] = []
+
+        def gate(call: GroupGateCall) -> tuple[int, str]:
+            # On the new main the file of beta is the file of main, so the marker of beta shows in each gate.
+            members = call.present - {fixed, *(["beta"] if moved else [])}
+            if not members or moved and members == frozenset({"alpha", "delta"}):
+                return self.red()
+            return self.red(GROUP_X)
+
+        with self.gate(gate), patch.object(merge_checkpoint, "_subset_run_limit", return_value=1):
+            _ = self.batch(alpha, beta, delta)
+            previous = self.group()
+            assert previous.hold is not None
+            main = self.push_main_change(fixed, "Main\n")
+            moved.append(main)
+            _ = self.batch(alpha, beta, delta)
+        group = self.group()
+        self.assertEqual(group.group_id, previous.group_id)
+        returned = next(entry for entry in group.returns if entry.row.commit == beta.commit)
+        self.assertEqual(returned.detail, f"Conflicts with main {main[:12]} by itself. Merge main into it and send a new tip.")
+        self.assertIn(f"Merge check on main move: {beta.commit} on ", Path(returned.log).read_text(encoding="utf-8"))
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.NEEDS_REBASE,
+                      delta=merge_bisect.Outcome.MERGED)
+
     def test_unrelated_legacy_batch_does_not_stop_green_group_parts(self) -> None:
         alpha = self.row("alpha", 1)
         beta = self.row("beta", 2)

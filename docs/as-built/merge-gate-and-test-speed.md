@@ -1349,7 +1349,10 @@ A red initial run starts the bisect planner.
 The planner checks pinned main with the same scope before it selects a part.
 It tests each part on the latest published tip.
 A test that needs confirmation uses the same tree.
-When main moves, the planner checks the new main first.
+When main moves, the group first runs `git merge-tree` for each pending row on the new base.
+A row that does not merge by itself goes back at once, before any gate.
+A main check has no rows, so it cannot find such a conflict.
+Then the planner checks the new main.
 A row that failed alone on any tree in the group is a candidate after the move.
 The planner confirms each such candidate on the new main before it tests the other rows.
 The split parts of the other pending rows stay, so the bisect does not start again.
