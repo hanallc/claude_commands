@@ -41,6 +41,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 from bisect import bisect_left, bisect_right
 from collections import Counter, deque
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
@@ -6034,8 +6035,11 @@ class _ScannedMerges:
         """A recorded merge whose rows are all still on its lists."""
         return merge in self.done and self._complete(*self.done[merge])
 
-    def save(self, failed: Collection[Path]) -> None:
-        """Append each finished merge whose lists committed and whose rows are complete; a short line is written whole."""
+    def save(self, failed: Collection[Path]) -> int:
+        """Append each finished merge whose lists committed and whose rows are complete; a short line is written whole.
+
+        Return the count of merges added to the record.
+        """
         self._rows.clear()
         self._links = None
         lines: list[str] = []
@@ -6051,6 +6055,24 @@ class _ScannedMerges:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with self.path.open("a", encoding="utf-8") as saved:
                 _ = saved.write("".join(lines))
+        return len(lines)
+
+
+@dataclass
+class ScanLimit:
+    """List 2607: the time after which a readiness scan starts no new merge, and the counts of the scan.
+
+    The publisher runs under a deadline that kills it, and a killed scan saves no record. A scan that stops by
+    itself commits its lists and saves its record, so the next scan reads only the merges this scan did not reach.
+    """
+
+    stop_at: float
+    read: int = 0
+    recorded: int = 0
+    left: int = 0
+
+    def over(self) -> bool:
+        return time.monotonic() >= self.stop_at
 
 
 class _Exclusions:
@@ -6153,11 +6175,12 @@ def list_ready_rows(repo: Path, production: Path, merge_branch: str, *,
                     review_list: Path | None = None, record: staff.StaffSnapshot | None = None,
                     selection: ReadinessScan | CompletedStep | AddBeforePush = _READINESS_SCAN,
                     known_producer: KnownMergeProducer | UnknownProducer = UNKNOWN_PRODUCER,
-                    rehearsal: ListRehearsal | None = None) -> list[WrittenReviewRow]:
+                    rehearsal: ListRehearsal | None = None, limit: ScanLimit | None = None) -> list[WrittenReviewRow]:
     """Add live changes on origin/main, or release one completed step of one merge.
 
     Try the vault lock once per list after the scan. Report each list that could not be committed.
     A rehearsal writes the same rows to its copies of the lists (List 2649).
+    A limit applies only to a scan that keeps a record; without the record a stopped scan would lose its place.
     """
     commits = _ReadinessCommits()
     # A scan to the production's own lists reads only the merges whose rows are not all written (List 2607).
@@ -6165,12 +6188,14 @@ def list_ready_rows(repo: Path, production: Path, merge_branch: str, *,
                if isinstance(selection, ReadinessScan) and review_list is None and rehearsal is None else None)
     try:
         rows = _scan_ready_rows(repo, production, merge_branch, review_list, record, selection, known_producer, commits,
-                                rehearsal, scanned)
+                                rehearsal, scanned, limit if scanned is not None else None)
     finally:
         commits.commit()
         commits.report()
     if scanned is not None:
-        scanned.save({*commits.failures, *commits.unbound})
+        recorded = scanned.save({*commits.failures, *commits.unbound})
+        if limit is not None:
+            limit.recorded = recorded
     return rows
 
 
@@ -6223,7 +6248,7 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
                      record: staff.StaffSnapshot | None, selection: ReadinessScan | CompletedStep | AddBeforePush,
                      known_producer: KnownMergeProducer | UnknownProducer, commit_report: _ReadinessCommits,
                      rehearsal: ListRehearsal | None = None,
-                     scanned: _ScannedMerges | None = None) -> list[WrittenReviewRow]:
+                     scanned: _ScannedMerges | None = None, limit: ScanLimit | None = None) -> list[WrittenReviewRow]:
     repo = repo.expanduser().resolve()
     # Opus read tip 2c, point 5: add_changes fetched origin main already, inside the main push lock.
     if not isinstance(selection, AddBeforePush):
@@ -6275,7 +6300,10 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
                         merge_branch if isinstance(selection, ReadinessScan) else None)
     checkpoints = _recorded_checkpoints(record)
     recorded = {sha: (checkpoint.producer, checkpoint.unit) for sha, checkpoint in checkpoints.items()}
-    for entry in merges:
+    for index, entry in enumerate(merges):
+        if limit is not None and limit.over():
+            limit.read, limit.left = index, len(merges) - index
+            break
         merge, subject = entry.split("\t", 1)
         if any(subject.endswith(f" into {ref.removeprefix('origin/')}") for ref in outside_refs) or merge in foreign:
             # Another production reviews this merge, so this scan has nothing to write for it.
@@ -6387,6 +6415,9 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
                 close_confirmed_hidden(target, written, merge, production, stamp.date())
         if scanned is not None and merge not in waiting:
             scanned.finished.append((merge, short, tuple(dict.fromkeys(path for path, _ in routed))))
+    else:
+        if limit is not None:
+            limit.read = len(merges)
     if isinstance(selection, CompletedStep) and not matched_step:
         raise ChangeReviewError(f"{selection.merged}: no change waits for step {selection.step!r}; no row added")
     return rows

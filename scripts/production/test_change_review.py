@@ -2783,6 +2783,33 @@ class ReadyListTests(ProducerFixture):
         self.assertIn(waits, merges)
         self.assertNotIn(done, merges)
 
+    def test_two_stopped_scans_then_a_short_scan_add_each_change_one_time(self) -> None:
+        """List 2607: a scan that stops at its limit keeps its place; the next scan goes on from the next merge."""
+        shot = self.root / "shot.png"
+        _ = shot.write_bytes(b"fixture image")
+        identity = image_store.register_change(shot)
+        names = ("Oldest", "Middle", "Newest")
+        for name in names:
+            _ = self.merge_change(f"Change-Review: {name} | Read | {name} result | image {identity}",
+                                  branch=f"{name.lower()}-branch")
+        self.promote()
+
+        def changes() -> list[str]:
+            return [row["Change"] for row in change_review.pending(self.listing)]
+
+        limits: list[change_review.ScanLimit] = []
+        for added in (["Oldest"], ["Oldest", "Middle"]):
+            limit = change_review.ScanLimit(0.0)
+            with mock.patch.object(change_review.ScanLimit, "over", side_effect=[False, True]):
+                _ = change_review.list_ready_rows(self.repo, self.doc, "integration", limit=limit)
+            self.assertEqual(changes(), added)
+            limits.append(limit)
+        self.assertEqual([(limit.read, limit.recorded, limit.left) for limit in limits], [(1, 1, 2), (1, 1, 1)])
+        last = change_review.ScanLimit(float("inf"))
+        _ = change_review.list_ready_rows(self.repo, self.doc, "integration", limit=last)
+        self.assertEqual(changes(), list(names))
+        self.assertEqual((last.read, last.left), (1, 0))
+
     def test_list_ready_and_live_copy_images_page_ids_without_removing_the_sources(self) -> None:
         images = self.root / "links" / image_store.IMAGES_FOLDER
         single = self.root / "single.png"
