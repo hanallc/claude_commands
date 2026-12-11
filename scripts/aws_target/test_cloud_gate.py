@@ -7658,8 +7658,8 @@ print('200', end='')
                 self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
                 if not holder_has_result:
                     return 0
-            run = gate.GateRun(tuple(gate.GateJobResult(suite, path.name, 1, 1, 'fixture failure')
-                                     for suite, path in self.modules), 1, 1)
+            jobs = tuple(gate.GateJobResult(suite, path.name, 1, 1, 'fixture failure') for suite, path in self.modules)
+            run = gate.GateRun(jobs, 1, 1, executions=jobs)
             fake.result = {key: request[key] for key in ('attempt', 'commit', 'tree')}
             fake.result.update(host='fixture-guest', verdict='fail', gate=gate_box.encode_run(run),
                 record=gate_box.completion_record(run, folder.name, ledger.text(request, 'commit'),
