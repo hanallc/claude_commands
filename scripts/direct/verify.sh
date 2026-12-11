@@ -4404,7 +4404,7 @@ exec_verify_wait() {
         VERIFY_WAIT_OWNER_START=$("$PY" "$state_helper" start "$$") || return $?
         [[ -n "$VERIFY_WAIT_OWNER_START" ]] || return 1
     fi
-    state_file=$(mktemp "$HOLD_WAIT_DIR/wait-state.XXXXXX") || return $?
+    state_file=$(mktemp "$HOLD_WAIT_DIR/resume-state.XXXXXX") || return $?
     local VERIFY_WAIT_SECONDS=$SECONDS VERIFY_WAIT_STARTED=${BASH_MONOSECONDS:-$EPOCHSECONDS}
     local VERIFY_WAIT_KIND=$1 VERIFY_WAIT_STATUS_PATH=$3 VERIFY_WAIT_SAMPLE_PATH=${4:-} VERIFY_WAIT_PENDING_PATH=${5:-}
     local VERIFY_WAIT_HELPER_INPUT="" VERIFY_WAIT_HELPER_OUTPUT=""
@@ -4566,8 +4566,8 @@ placement_once() {
     local repository="${DOC_REPO_TOP:-$(git rev-parse --show-toplevel)}"
     local token=none status=0 monitor=0 refresh_source=${1:-0}
     local wait_folder_output=${2:-}
-    local LINT_QUEUE_LEAVE_HOOK=${LINT_QUEUE_LEAVE_HOOK:-} BUILDLOG_MAC_IDLE_HOOK=""
-    if [[ -z "${COPIES_STEP_SOURCE:-}" || "${STEP_WRITES_TREE:-0}" == 1 ]]; then LINT_QUEUE_LEAVE_HOOK=""; fi
+    local queue_leave_hook=${LINT_QUEUE_LEAVE_HOOK:-}
+    if [[ -z "${COPIES_STEP_SOURCE:-}" || "${STEP_WRITES_TREE:-0}" == 1 ]]; then queue_leave_hook=""; fi
     local parent_run=${BUILDLOG_RUN:-}
     if [[ -z "$PLACEMENT_EPISODE" ]]; then
         PLACEMENT_STEP_NUMBER=$((PLACEMENT_STEP_NUMBER + 1))
@@ -4606,7 +4606,6 @@ placement_once() {
     PLACEMENT_OUTCOME=""
     # route_test released any token before placement; a local grant takes it.
     if [[ "${TOKEN_USED:-0}" == 1 ]]; then token=after-grant; fi
-    export LINT_QUEUE_LEAVE_HOOK BUILDLOG_MAC_IDLE_HOOK
     local placement_args=(place-step --once --wait-events --episode "$PLACEMENT_EPISODE" --since "$PLACEMENT_SINCE"
         --pid "${BUILDLOG_FIRST_STEP_PID:-${PLACEMENT_OWNER_PID:-$$}}" --repo-root "$repository" --package "$PKG"
         --kind "$CMD" --source-key "$PLACEMENT_SOURCE_KEY" --session-id "$PLACEMENT_SESSION"
@@ -4635,8 +4634,9 @@ placement_once() {
     [[ "${MAC_ONLY:-0}" == 0 ]] || placement_args+=(--mac-only)
     if [[ -n "${BUILDLOG_FIRST_STEP_REQUEST:-}" ]]; then
         if (( ${VERIFY_STEP_NUMBERED:-1} == 0 )); then record_verify_step_plan || return $?; fi
-        verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" "${placement_args[@]}" \
-            --token none --request-file "$BUILDLOG_FIRST_STEP_REQUEST" -- "${PLACEMENT_COMMAND[@]}"
+        LINT_QUEUE_LEAVE_HOOK=$queue_leave_hook BUILDLOG_MAC_IDLE_HOOK="" \
+            verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" "${placement_args[@]}" \
+                --token none --request-file "$BUILDLOG_FIRST_STEP_REQUEST" -- "${PLACEMENT_COMMAND[@]}"
         return $?
     fi
     if [[ -n "${BUILDLOG_FIRST_STEP_ASSIGNMENT:-}" ]]; then
@@ -4672,6 +4672,7 @@ placement_once() {
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
         reply_status=0
         BUILDLOG_PLACEMENT_WAIT_RESULT="$wait_result" \
+            LINT_QUEUE_LEAVE_HOOK=$queue_leave_hook BUILDLOG_MAC_IDLE_HOOK="" \
             verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" "${placement_args[@]}" -- "${PLACEMENT_COMMAND[@]}" || reply_status=$?
         # Publish the status after the helper writes the reply.
         if printf '%d\n' "$reply_status" > "$reply_status_file.new"; then
