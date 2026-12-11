@@ -2037,6 +2037,32 @@ class LedgerTests(CostFixture):
         self.assertEqual(previous.resources, (ledger.PricedResource('retained-storage', Decimal(2)),))
         self.assertEqual(current.resources, (*previous.resources, ledger.PricedResource('gate-shared', Decimal(3))))
 
+    def test_spot_interruption_survives_the_start_record_and_booking_history(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        interrupted_at = self.start + 600
+        instance = 'i-spot'
+        running = ledger.GateReservation('spot', self.start, self.start + 3600, Decimal(1), Decimal(0),
+            ledger.GateRunning(instance), instance_type='m7a.4xlarge', region='us-east-2')
+        with self.book.transaction() as state:
+            state.gate_reservations.append(running)
+        staging = self.root / 'staging'
+        self.book.stage_gate_start(staging, self.settings, interrupted_at)
+        book = ledger.CostLedger(staging)
+
+        observation = ledger.GateRuntimeObservation(interrupted_at, 'shutting-down', 'Server.SpotInstanceTermination')
+        book.record_gate_runtime(running.attempt, instance, observation)
+        [saved] = book.read_open_gate_evidence().gate_reservations
+        self.assertEqual(saved.spot_interruption_observed_at, interrupted_at)
+
+        outcome = ledger.GateTerminated(interrupted_at + 60, instance)
+        book.resolve_gate(running.attempt, outcome, settings_path=self.settings)
+        self.assertEqual(book.read_open_gate_evidence().gate_reservations, [])
+        ended = book.read_gate_booking(running.attempt)
+        assert ended is not None
+        self.assertEqual(ended.state, outcome)
+        self.assertEqual(ended.spot_interruption_observed_at, interrupted_at)
+
     def test_migration_refuses_source_live_and_existing_targets(self) -> None:
         live = self.root / 'targets' / 'aws'
         existing = self.root / 'existing'
@@ -4298,6 +4324,34 @@ class SpotPriceEvidenceTests(CostFixture):
         expected = tuple(reversed(ledger.all_gate_launches(self.state)))
         self.assertEqual(snapshot.records, expected)
         self.assertEqual(set(snapshot.index.rows), {'first', 'second'})
+
+    def test_ranking_history_keeps_capacity_streaks_when_rows_are_appended(self) -> None:
+        path = ledger.CostLedger(self.state).launch_history_path
+        reader = ledger.GateSpendingReader(self.state)
+        pair = ('us-east-2', 'c7a.4xlarge', 'us-east-2a')
+        offer = {'region': pair[0], 'instance_type': pair[1], 'availability_zone': pair[2]}
+        launched = {**offer, 'time': 90, 'attempt': 'first-launch', 'result': 'launched'}
+        refused = {**offer, 'result': 'refused', 'error_code': 'InsufficientInstanceCapacity'}
+        store.append_line(path, launched)
+        for at in range(100, 200):
+            store.append_line(path, {**refused, 'time': at})
+        before = reader.read_ranking_launch_history(300, lambda: 200)
+        self.assertEqual(tuple(before.capacity_refusal_streaks(190, 200, 6)), ((pair, 199, 6),))
+        self.assertEqual(tuple(before.capacity_refusal_streaks(190, 200, 18)), ((pair, 199, 18),))
+
+        store.append_line(path, {**launched, 'time': 200, 'attempt': 'late-launch', 'launched_at': 197.5})
+        store.append_line(path, {**refused, 'time': 201})
+        store.append_line(path, {**launched, 'time': 202})
+        with mock.patch.object(json, 'loads', wraps=json.loads) as decode:
+            current = reader.read_ranking_launch_history(300, lambda: 202)
+            self.assertEqual(decode.call_count, 3)
+
+        expected = ((pair, 201, 3),)
+        self.assertEqual(tuple(current.capacity_refusal_streaks(190, 202, 18)), expected)
+        self.assertEqual(tuple(before.capacity_refusal_streaks(190, 200, 6)), ((pair, 199, 6),))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            cold = pool.submit(reader.read_ranking_launch_history, 300, lambda: 202).result()
+        self.assertEqual(tuple(cold.capacity_refusal_streaks(190, 202, 18)), expected)
 
     def test_cold_report_reader_leaves_valid_and_damaged_launch_indexes_untouched(self) -> None:
         path = ledger.CostLedger(self.state).launch_history_path

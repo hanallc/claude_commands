@@ -429,7 +429,8 @@ def run(state: Path) -> int:
                 _ = notify(push_texts.user_send_argv(push, key=ALERT_KEY, self_clearing=True, send_script=send_script))
             return 1
         if not alert.is_symlink() and alert.is_file() and notify(session_send.send_argv(
-                "retire", "--to", "user", "--from", ALERT_SENDER, "--key", ALERT_KEY, send_script=send_script)):
+                "retire", "--to", "user", "--from", ALERT_SENDER, "--key", ALERT_KEY, send_script=send_script,
+                urgent=False)):
             alert.unlink(missing_ok=True)
         return 0
 

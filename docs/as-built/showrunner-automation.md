@@ -355,7 +355,14 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      Git checks both paths in a rename. A batch skips tests when every checkpoint meets this rule.
      Main changes that join the merge do not affect this decision. The push and promotion checks still apply.
      When tests run, the merge selects every changed path from before the checkpoint merge through the prepared tip.
-     Packages run through `verify.sh test`, and changed examples run through `verify.sh example`.
+     Packages that can use the same Cargo workspace root share one Verify step list and one queue place.
+     For example, the gate runs `verify.sh test alpha + test beta` from their workspace root.
+     Verify logs each package's exit status. The gate uses that status to name the failed package.
+     A package with its own Cargo configuration below the workspace root runs from its package folder.
+     A standalone package runs from its package folder. A separate workspace gets its own Verify call.
+     A bump gate uses the same joined command to prepare admission and run the first group from the checkout root.
+     When the first group needs another folder, Verify requests admission from that folder.
+     Changed examples run through `verify.sh example`.
      Then each configured Merge tests command runs without a shell.
      Gate commands run through `copies.py run --repo <checkout> --commit <tested tip> -- <command>`.
      The gate uses the copy path for `--checkout` and the normal target selection.
@@ -1010,6 +1017,9 @@ Other state changes receive one refusal line.
 3. Mark its answer read with `investigation.py read --id I<n>`.
 4. List waiting investigations with `investigation.py list`.
 5. Include read investigations with `investigation.py list --all`.
+6. Remove an entry from Review with `investigation.py remove --id I<n>`. Use `--owner <staff ID>` for an entry that a descendant owns.
+
+The remove command keeps the native record as List evidence. It refuses a missing entry or an entry outside the caller's staff chain.
 
 Answer and read commands accept `--owner <staff id>` to select another owner's record.
 The native answer command accepts an initial investigation answer without a Review exchange.

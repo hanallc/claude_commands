@@ -382,9 +382,8 @@ def send_hours_gap(message: str, delivery_timeout: float) -> bool:
 
 
 def send_bob(sender: str, message: str, delivery_timeout: float, *, urgent: bool = False) -> bool:
-    flags = ('--urgent',) if urgent else ()
     command = send_argv('--to', BOB_RECIPIENT, '--from', sender,
-                        '--timeout', f'{delivery_timeout:g}', *flags, '--text', message)
+                        '--timeout', f'{delivery_timeout:g}', '--text', message, urgent=urgent)
     try:
         result = subprocess.run(command, capture_output=True, text=True, check=False,
                                 timeout=send_budget.seconds(delivery_timeout))
