@@ -1443,41 +1443,69 @@ The card expires after `accounts_moves_shown_after_end_minutes`, which defaults 
 
 ### Profile pilot
 
-The pilot view at `?view=move-form` uses the same dialog for profile changes and account moves.
-The Role profiles card lists the configured role defaults and test members.
-The Accounts table and the matching Role profiles line open the same pilot form after the pilot data loads.
-Next opens the existing account form immediately for groups outside the pilot.
-Each test member has its own Move control.
-The listener enables role default changes when `ACCOUNTS_PROFILE_PILOT_REGISTRY` names its active registry.
-The installed registry cannot serve as the pilot registry.
-A role change applies the new default to test members that inherit it.
-A member change saves a named row in `config/models.conf` through the registry resolver.
-Remove deletes the named row and uses the inherited profile.
-Named designer and reviewer changes supply the profile for the next job.
+Open Accounts with `?view=move-form` to use the pilot.
+Set `ACCOUNTS_PROFILE_PILOT_REGISTRY` to the absolute path of the active registry to allow role default changes.
+The listener rejects the installed registry for pilot changes.
 
-The family, model, and effort identify the destination profile.
-The Accounts picker lists account capacity for the chosen model and selects the destination.
-An editable role default can list account capacity when the test roster is empty.
-The list includes the picker's fallback when it selects one without fresh readings.
+**Next** in the Accounts table and **Move** on the Role profiles line open the same dialog for a pilot group of test members.
+An empty pilot group uses the same dialog with an empty member list.
+For groups outside the pilot, including groups with live members, **Next** opens the account form immediately.
+**Move** on the Role profiles line sends only test member requests for these groups.
+If Accounts cannot read the pilot data, **Next** opens the account form and shows the read error inside it.
+
+**Move to** lists the configured Claude and Codex destinations together.
+Search **Model** across both families and select an effort.
+The model determines the family. The dialog has no **Family** field.
+With the current profile selected, choosing an account in the other family selects a profile for that family.
+For a profile change set to **Now**, the dialog disables accounts that cannot run the selected model.
+The available accounts include the account that the picker selects as a fallback.
+If the selected account becomes unavailable, the dialog clears that selection.
+For a scheduled profile change, accounts in the model's family remain selectable even if they have no capacity now.
 Fable rows show the percent left in the Fable weekly window.
-The profile preview binds the member IDs, registry revision and destination.
-Accounts saves the original request and result in `profile-move-requests` beside the move journal.
-The publication record lets another listener recover the original request.
-The setting `profile_publication.peer_timeout_seconds` limits that read to 5 seconds by default.
-Move results show pending status until the controller can prove the destination or save a terminal result.
 
-When a Claude group profile stays the same, Save sends the existing account move request.
-Save can move now, schedule a move at a percent or reset, or clear the first scheduled move.
-The form lists the group's test members in the current family.
-A Codex pilot group uses Now and sends the scoped account request.
-The queue schedules moves to Codex accounts only for the aggregate workers group.
-A family, model, or effort change shows only Now and sends a profile move request.
-Restoring the original profile restores the previous account and timing choices.
-Member moves and worker role moves keep their exact scope and use Now.
-For a scoped account move, the controller selects test members in the destination family, including members with profile overrides.
-The preview shows the destination account and the profile each member keeps.
-The form checks for account changes in the preview. Save uses the same preview.
-The aggregate workers line uses the existing account controls.
+Keep the current profile and select an account in the same family for an account-only move.
+A Claude group moving to a Claude account uses the existing account form timing and requests.
+The aggregate workers group also uses those requests for account-only moves.
+These controls can also clear the first scheduled account move.
+A Codex group outside the aggregate workers group offers only **Now** for an account-only move.
+A scoped account move includes test members in the destination family. Each member keeps its profile, including any override.
+Restoring the current profile restores the account and timing choices.
+
+A profile change can run **Now**, at the destination account's weekly reset, or at a quota percent.
+A percent trigger uses the group's current account or the selected member's current account.
+The **Fable** measure requires a Claude trigger account. The account-only workers queue uses **all models**.
+The profile queue can schedule either family for a pilot group.
+
+The preview lists live members of the selected role. Its count and profile request include only test members.
+A role default applies to test members that inherit it.
+Each test member has a **Move** control. Saving a member profile writes a named override in the active registry.
+**Remove** deletes the override and restores the inherited profile.
+The named designer and reviewer controls set the profile for the next job.
+
+The preview binds the member IDs, registry revision, and destination.
+Accounts stores the original request and result in `profile-move-requests` beside the move journal.
+A second listener can read the publication record to recover the request.
+The `profile_publication.peer_timeout_seconds` setting limits that read to five seconds by default.
+**Save** checks the same request if the move or schedule result is unavailable.
+After an immediate family switch, the next pilot form waits for fresh data and shows the current profile.
+Move results stay pending until the controller can verify the destination or record a final result.
+**Resume** finishes publication when the receipt is on the local host and names the same registry.
+**Resume** uses the action in the staged pin and starts the member with the new profile after publication.
+If the receipt is missing, is on another host, or names a different registry, the member stays paused.
+
+The queue saves the registry host and path with each scheduled profile move.
+The registry host uses the same controller as **Now** when the move is due.
+The refusal watcher starts the `accounts-queued-profile-moves` systemd user service for due moves.
+If `systemd-run` is unavailable, the watcher starts a detached process.
+For a reset trigger, the controller waits for a quota reading from after the reset before it checks capacity.
+A lack of capacity or a busy staff row leaves the move pending for retry.
+This includes quota loss at the launch check.
+The profile queue uses the account queue's destination checks.
+If these checks refuse a destination before the move starts, the queue records the reason and ends the move.
+**Queued profile moves** shows the pending reason or final refusal. **Cancel move** is available before the controller accepts the request.
+The queue runs and cancels each scope separately when profile requests share an ID.
+The queue log preserves invalid rows and repeated rows for the same ID and scope.
+An account move retains its ID if a profile move uses the same ID.
 
 ## Token end dates
 

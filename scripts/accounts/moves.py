@@ -110,18 +110,54 @@ _PAUSED_PROFILE_PINS = "paused_profile_pins"
 PAUSED_PROFILE_PUBLICATION_PENDING = "The paused profile move is pending. Retry the move before resuming the member."
 
 
-def paused_profile_publication_pending(row: staff.StaffRow) -> bool:
-    """Check whether the test member can resume."""
+@dataclass(frozen=True)
+class PausedProfilePublication:
+    operation: str
+    action: MemberPinAction | None = None
+    registry_host: str = ""
+
+    def __post_init__(self) -> None:
+        if (not re.fullmatch(r"[a-f0-9]{32}", self.operation)
+                or self.registry_host and not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", self.registry_host)):
+            raise ValueError(PAUSED_PROFILE_PUBLICATION_PENDING)
+
+
+def paused_profile_publication(member: staff.StaffId, group: role_map.Role) -> PausedProfilePublication | None:
+    """Read the receipt location and the action of a staged profile pin."""
+    if not role_map.is_role_map_host():
+        arguments = ("member-pin-read", member, group, "test-role")
+        try:
+            data = role_map.ssh_role_map((*arguments, "paused-profile-route")).strip()
+        except role_map.RemoteCommandRefused as error:
+            if not development_pin_command_unsupported(error):
+                raise
+            operation = paused_profile_operation(member, group)
+            return PausedProfilePublication(operation) if operation else None
+        return _decode_paused_profile_publication(_json_object(cast(object, json.loads(data)))) if data else None
+    path = role_map.groups_file()
+    pending = _member_pins(path, _member_pin_document(path), _PAUSED_PROFILE_PINS).get(member)
+    return _decode_paused_profile_publication(_json_object(pending)) if pending is not None else None
+
+
+def _decode_paused_profile_publication(fields: dict[str, object]) -> PausedProfilePublication:
+    operation, action, host = fields.get("operation"), fields.get("action"), fields.get("registry_host", "")
+    if not isinstance(operation, str) or not isinstance(host, str) or action not in (None, "move", "profile"):
+        raise ValueError(PAUSED_PROFILE_PUBLICATION_PENDING)
+    return PausedProfilePublication(operation, MemberPinAction(action) if isinstance(action, str) else None, host)
+
+
+def paused_profile_operation(member: staff.StaffId, group: role_map.Role) -> str:
+    """Read the operation for a staged profile pin."""
     if role_map.is_role_map_host():
-        path = role_map.groups_file()
-        return row.id in _member_pins(path, _member_pin_document(path), _PAUSED_PROFILE_PINS)
+        publication = paused_profile_publication(member, group)
+        return publication.operation if publication is not None else ""
     try:
-        _ = member_pin(row.id, member_group(row), test_pin=True)
+        return role_map.ssh_role_map(("member-pin-read", member, group, "test-role", "paused-profile")).strip()
     except role_map.RemoteCommandRefused as error:
-        if str(error) == f"accounts: {PAUSED_PROFILE_PUBLICATION_PENDING}":
-            return True
-        raise
-    return False
+        if not development_pin_command_unsupported(error):
+            raise
+        _ = member_pin(member, group, test_pin=True)
+        return ""
 
 
 def _pin_selection(path: Path, groups: dict[str, object], group: role_map.Role) -> MemberPinSelection:
@@ -229,10 +265,10 @@ def member_pin(staff_id: staff.StaffId, group: role_map.Role, *,
 class PausedProfilePin:
     operation: str
     stage: bool
+    registry_host: str | None = None
 
     def __post_init__(self) -> None:
-        if not re.fullmatch(r"[a-f0-9]{32}", self.operation):
-            raise ValueError("Invalid paused profile move.")
+        _ = PausedProfilePublication(self.operation, registry_host=self.registry_host or "")
 
 
 def pin_member(staff_id: staff.StaffId, group: role_map.Role, target: str, *, test_pin: bool,
@@ -249,9 +285,14 @@ def pin_member(staff_id: staff.StaffId, group: role_map.Role, target: str, *, te
         arguments = ("member-pin-write", staff_id, group, label)
         if paused_profile is not None:
             phase = "stage" if paused_profile.stage else "publish"
-            return role_map.ssh_role_map(
-                (*arguments, "test-role", "paused-profile", action.value, phase, paused_profile.operation)
-            ).strip() != "changed"
+            request = (*arguments, "test-role", "paused-profile", action.value, phase, paused_profile.operation)
+            if paused_profile.stage:
+                try:
+                    return role_map.ssh_role_map((*request, machines.this_machine())).strip() != "changed"
+                except role_map.RemoteCommandRefused as error:
+                    if not development_pin_command_unsupported(error):
+                        raise
+            return role_map.ssh_role_map(request).strip() != "changed"
         if test_pin:
             try:
                 response = role_map.ssh_role_map((*arguments, "test-role", action.value, expected_revision)).strip()
@@ -324,9 +365,12 @@ def _stage_or_publish_paused_pin(path: Path, document: dict[str, object], member
         return False
     requested = {"operation": paused.operation, "group": group, "label": label, "action": action.value}
     saved = pending.get(member)
-    if saved is not None and saved != requested:
+    if saved is not None and any(_json_object(saved).get(key) != value for key, value in requested.items()):
         raise ValueError("The member has a different paused profile move.")
     if paused.stage:
+        if saved is not None:
+            return True
+        requested["registry_host"] = role_map.ROLE_MAP_HOST if paused.registry_host is None else paused.registry_host
         pending[member] = requested
         document[_PAUSED_PROFILE_PINS] = pending
         write_text_atomic(path, json.dumps(document, sort_keys=True) + "\n")
@@ -1045,6 +1089,16 @@ class ProfileSubmission:
     result: str = ""
     owner: ClaimOwner | None = None
     progress: str = ""
+    registry: str = ""
+    pilot: bool | None = None
+
+    def request_target(self) -> tuple[ProfileMoveScope, ProfileMoveTarget]:
+        """Read the original scope and target from a receipt."""
+        match cast(object, json.loads(self.inputs)):
+            case [str(role), str(member), str(model), str(effort), str(account), bool(remove)]:
+                return ProfileMoveScope(role, member), ProfileMoveTarget(model, effort, account, remove)
+            case _:
+                raise ValueError("invalid profile move inputs")
 
 
 def _profile_submission_path(request_id: str) -> Path:
@@ -1052,8 +1106,10 @@ def _profile_submission_path(request_id: str) -> Path:
     return store_file().parent / "profile-move-requests" / f"{key}.json"
 
 
-def queued_profile_request_id(registry: Path, entry_id: str) -> str:
-    identity = json.dumps(("queued profile move", str(registry), entry_id))
+def queued_profile_request_id(registry: Path, entry_id: str, *, scope: ProfileMoveScope | None = None,
+                              host: str = "") -> str:
+    key = ("queued profile move", str(registry), entry_id)
+    identity = json.dumps(key if scope is None else (*key, host, scope.role, scope.member))
     return sha256(identity.encode()).hexdigest()
 
 
@@ -1084,10 +1140,12 @@ def _decode_profile_submission(fields: dict[str, object]) -> ProfileSubmission:
     saved_id, saved_inputs, saved_preview_id = fields.get("request_id"), fields.get("inputs"), fields.get("preview_id")
     operation, preview, result = fields.get("operation_id"), fields.get("preview"), fields.get("result", "")
     progress = fields.get("progress", "")
+    registry, pilot = fields.get("registry", ""), fields.get("pilot")
     pid, start = fields.get("pid"), fields.get("start")
     if (not isinstance(saved_id, str) or not isinstance(saved_inputs, str) or not isinstance(saved_preview_id, str)
             or not isinstance(operation, str) or not re.fullmatch(r"[a-f0-9]{32}", operation)
-            or not isinstance(preview, str) or not isinstance(result, str) or not isinstance(progress, str)):
+            or not isinstance(preview, str) or not isinstance(result, str) or not isinstance(progress, str)
+            or not isinstance(registry, str) or pilot is not None and not isinstance(pilot, bool)):
         raise ValueError("invalid profile move submission")
     if type(pid) is int and isinstance(start, str):
         owner = ClaimOwner(pid, start)
@@ -1095,7 +1153,8 @@ def _decode_profile_submission(fields: dict[str, object]) -> ProfileSubmission:
         owner = None
     else:
         raise ValueError("invalid profile move owner")
-    return ProfileSubmission(saved_id, saved_inputs, saved_preview_id, operation, preview, result, owner, progress)
+    return ProfileSubmission(saved_id, saved_inputs, saved_preview_id, operation, preview, result, owner, progress,
+                             registry, pilot)
 
 
 def profile_submissions() -> Generator[ProfileSubmission]:
@@ -1178,6 +1237,10 @@ def _write_profile_submission(saved: ProfileSubmission) -> None:
         fields.update(pid=saved.owner.pid, start=saved.owner.start)
     if saved.progress:
         fields["progress"] = saved.progress
+    if saved.registry:
+        fields["registry"] = saved.registry
+    if saved.pilot is not None:
+        fields["pilot"] = saved.pilot
     write_text_atomic(_profile_submission_path(saved.request_id), json.dumps(fields), new_file_mode=0o600)
 
 
@@ -1191,7 +1254,11 @@ def claim_profile_submission(request_id: str, inputs: str, preview_id: str, prev
     with (admission if admission is not None else nullcontext()), claim_lock():
         saved = read_profile_submission(request_id, inputs, preview_id, digest=digest)
         if saved is None:
-            saved = ProfileSubmission(request_id, inputs, preview_id, operation_id or uuid4().hex, preview)
+            from scripts.lib import models_registry
+
+            registry = models_registry.registry_path()
+            saved = ProfileSubmission(request_id, inputs, preview_id, operation_id or uuid4().hex, preview,
+                                      registry=str(registry.absolute()), pilot=is_profile_pilot_registry(registry))
         if not saved.result:
             if saved.owner is not None and _claim_owner_is_live(saved.owner):
                 raise ValueError("the profile move request is in progress")

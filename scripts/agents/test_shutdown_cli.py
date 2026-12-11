@@ -1650,7 +1650,8 @@ class RetireUnitTests(ShutdownRepositoryFixture):
         self.assertEqual(session_staff.production_members(record)["alpha"], ())
         observed = session_staff.group_labeled_sessions((), record=record, sources=session_staff.MemberSources(()))
         listing = live_units.units_in("alpha", observed)
-        rendered = unit_phases.table(listing, {}, snapshot=record, census_read=census.Census((), (), ()))
+        rendered = unit_phases.table(listing, {}, snapshot=record, census_read=census.Census((), (), ()),
+                                     repository=self.checkout)
         self.assertEqual(rendered.splitlines(), [
             "working 0 · waiting to merge 0 · waiting on other work 0 · idle 0 · 0 units",
         ])

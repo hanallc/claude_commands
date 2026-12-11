@@ -2290,17 +2290,26 @@ def _role_profiles(registry: str, revision: int | NextJobProfileRevision) -> str
             + '<p data-move-counts role="status"></p><ul data-move-result-rows></ul></section>')
 
 
-def _pilot_next_groups(record: staff.StaffSnapshot, snapshot: models_registry.RegistryReadSnapshot) -> tuple[str, ...]:
+def _pilot_next_groups(record: staff.StaffSnapshot, snapshot: models_registry.RegistryReadSnapshot,
+                       reading: accounts.StatusReading) -> tuple[str, ...]:
     """Identify the Next controls that need pilot data before they open."""
     groups = Counter(group for _, group, _, _ in moves.PROFILE_ROLES if group)
     profile_snapshot = models_registry.ReadOnlyProfileSnapshot(
         snapshot.path, snapshot.text, registry_rows.configuration_rows(snapshot.text), frozen_catalog=True)
+
+    def pilot_group(kind: staff.Kind, group: str) -> bool:
+        members = staff.active(record, kind)
+        if members:
+            return all(moves.is_test_profile_member(row, kind) for row in members)
+        return not any(isinstance(count, accounts.UnknownRoleCounts)
+                       or isinstance(count, accounts.RoleSessionCounts) and count.total
+                       for row in reading.rows for role, count in zip(row.roles, row.role_counts) if role == group)
+
     ready: list[str] = []
     for role, group, _, _ in moves.PROFILE_ROLES:
         if groups[group] != 1 or role not in ("unit", "showrunner", "producer"):
             continue
-        members = staff.active(record, role)
-        if not members or not all(moves.is_test_profile_member(row, role) for row in members):
+        if not pilot_group(role, group):
             continue
         owner = models_registry.resolve_profile_owner(role, "", record)
         try:
@@ -2308,10 +2317,22 @@ def _pilot_next_groups(record: staff.StaffSnapshot, snapshot: models_registry.Re
         except ValueError:
             continue
         ready.append(group)
-    workers = staff.active(record, "worker")
-    if workers and all(moves.is_test_profile_member(row, "worker") for row in workers):
+    if pilot_group("worker", "workers"):
         ready.append("workers")
     return tuple(ready)
+
+
+def _pilot_live_members(record: staff.StaffSnapshot) -> str:
+    kinds: tuple[staff.Kind, ...] = ("unit", "showrunner", "producer", "worker")
+    names: dict[str, list[str]] = {}
+    for kind in kinds:
+        for row in staff.active(record, kind):
+            if moves.is_test_profile_member(row, kind):
+                continue
+            names.setdefault(kind, []).append(row.name)
+            if kind == "worker" and isinstance(row.role, staff.KnownWorkerRole):
+                names.setdefault(row.role.value, []).append(row.name)
+    return '<div hidden data-pilot-live-members="' + html.escape(json.dumps(names), quote=True) + '"></div>'
 
 
 def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | DocumentJobDisplay = DocumentJobDisplay.LIVE_ROLES,
@@ -2328,8 +2349,8 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
     private_move = serve_move_form or not isinstance(document_jobs, DocumentJobDisplay) or isinstance(profile_revision, int)
     record = document_jobs if isinstance(document_jobs, staff.StaffSnapshot) else None
     pilot_enabled = serve_move_form and moves.is_profile_pilot_registry(snapshot.path)
-    pilot_groups = (_pilot_next_groups(record if record is not None else staff.initial_snapshot(), snapshot)
-                    if pilot_enabled else ())
+    pilot_record = (record if record is not None else staff.initial_snapshot()) if pilot_enabled else None
+    pilot_groups = _pilot_next_groups(pilot_record, snapshot, reading) if pilot_record is not None else ()
     if record is not None:
         document_jobs = _move_form_document_jobs(reading, record)
     if isinstance(document_jobs, accounts.LocalRoleSessions):
@@ -2366,6 +2387,8 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
         resets = {row.label: (reset.isoformat(), _reset_text(reset, reading.zone))
                   for row in reading.rows if (reset := accounts.profile_account_reset(row, reading.checked_at)) is not None}
         body += f'<div hidden data-profile-resets="{html.escape(json.dumps(resets), quote=True)}"></div>'
+    if pilot_record is not None:
+        body += _pilot_live_members(pilot_record)
     return page_frame.complete_detail(('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             + '<meta name="viewport" content="width=device-width,initial-scale=1"><title>Accounts</title>'
             + f'{STYLE}</head><body><main data-refresh-seconds="{refresh_seconds}"'
@@ -3116,7 +3139,7 @@ const moveRequests=new Map();
 const moveReceiptKey=receipt=>JSON.stringify([receipt.operation_id,receipt.member_id]);
 const moveReceipts=new Map();
 let moveDraft=null, movePreviewRequest=0;
-let moveDataReading=null;
+let moveDataReading=null, moveDataVersion=0;
 // The open dialog's targets and the group's saved choice.
 let moveButton=null, moveAccountButton=null, moveSaving=false, moveTargets=[];
 let moveSaved={target:'',reset:'',resetText:'',percent:''};
@@ -3876,10 +3899,21 @@ function renderPilotMembers(rows,label){
   const row=document.createElement('li');
   row.textContent=member.name;row.dataset.moveMemberId=member.id;
   return row;
- }));
+ }),...pilotLiveMemberRows());
  movePreview.hidden=false;
  movePreviewRows.scrollTop=0;
  updateMoveScrollCue();
+}
+function pilotLiveMemberRows(){
+ if(!pilotEntry.scope.role || pilotEntry.member || pilotEntry.scope.profile_key) return [];
+ const source=view.querySelector('[data-pilot-live-members]');
+ const names=source ? JSON.parse(source.dataset.pilotLiveMembers)[pilotEntry.scope.role] ?? [] : [];
+ return names.map(name=>{
+  const row=document.createElement('li');
+  row.className='next-muted';row.dataset.moveLiveMember='';
+  row.textContent=name+' · live member';
+  return row;
+ });
 }
 function showMoveCapacityNote(message=''){
  const note=moveForm.querySelector('[data-move-capacity-note]');
@@ -4098,7 +4132,7 @@ async function previewMove(){
     row.append(profile);
    }
    return row;
-  }));
+  }),...pilotLiveMemberRows());
   describePilotMove(preview);
   if(pilotEntry.scope.profile_key){
    count.textContent='Next job';
@@ -4171,7 +4205,12 @@ function renderMoveReceipts(board=view){
  restore?.();
 }
 function readMoveReceipts(){
- moveDataReading ??= refreshMoveReceipts().finally(()=>{moveDataReading=null;});
+ if(!moveDataReading){
+  const version=moveDataVersion;
+  moveDataReading=refreshMoveReceipts(version).finally(()=>{
+   if(version===moveDataVersion) moveDataReading=null;
+  });
+ }
  return moveDataReading;
 }
 function renderQueuedProfiles(){
@@ -4190,10 +4229,14 @@ function renderQueuedProfiles(){
    ' when '+source+' has '+percent+'% left of '+(measure==='fable' ? 'Fable' : 'all models');
   row.textContent=name+' → '+profile+' · '+entry.to+timing+' ';
   if(entry.outcome==='refused') row.append(entry.reason || 'Move refused.');
-  else if(entry.started) row.append('Move started.');
   else{
-   cancel.type='button';cancel.textContent='Cancel move';cancel.dataset.cancelProfileNext=entry.id;
-   row.append(cancel);
+   if(entry.reason) row.append(entry.reason+' ');
+   if(entry.started){
+    if(!entry.reason) row.append('Move started.');
+   }else{
+    cancel.type='button';cancel.textContent='Cancel move';cancel.dataset.cancelProfileNext=entry.cancel_id ?? entry.id;
+    row.append(cancel);
+   }
   }
   return row;
  });
@@ -4213,14 +4256,14 @@ document.addEventListener('click',async event=>{
   button.disabled=false;
  }
 });
-async function refreshMoveReceipts(){
+async function refreshMoveReceipts(version){
  if(moveEndpoint){
   try{
    const response=await fetch(location.pathname+'?view=move-data',{cache:'no-store',signal:pageRequestSignal()});
    if(!response.ok) return;
    const {members,accounts,profiles,receipts,roles,model_labels,capacity,capacity_error,
     queued_profiles=[]}=await response.json();
-   if(moveButton || moveSaving) return;
+   if(version!==moveDataVersion || moveButton || moveSaving) return;
    Object.assign(moveEndpoint,{members,accounts,profiles,roles,model_labels,capacity,capacity_error,
     queued_profiles,ready:true});
    moveReceipts.clear();
@@ -4263,14 +4306,14 @@ function pilotRoleForGroup(group){
  if(!moveEndpoint?.ready || !group) return;
  if(group==='workers'){
   const profile=moveEndpoint.roles.find(role=>role.role==='impl' && role.editable)?.profile;
-  if(profile && moveEndpoint.members.some(member=>member.group===group))
+  if(profile)
    return {role:'worker',group,name:'workers',profile};
   return;
  }
  const roles=moveEndpoint.roles.filter(role=>role.group===group);
  if(roles.length!==1) return;
  const [role]=roles;
- if(role.editable && moveEndpoint.members.some(member=>member.role===role.role)) return role;
+ if(role.editable) return role;
 }
 function isPilotNext(button){
  return button.hasAttribute('data-next-button') &&
@@ -4349,7 +4392,7 @@ function openMoveDialog(button){
   const role=moveEndpoint.roles.find(role=>role.role===group);
   if(role && pilotRoleForGroup(role.group)===role){
    moveAccountButton=[...view.querySelectorAll('[data-next-button]')]
-    .find(next=>next.dataset.moveGroup===role.group) ?? null;
+    .find(next=>next.dataset.moveGroup===role.group && isPilotNext(next)) ?? null;
   }
  }
  moveButton=button;button.setAttribute('aria-expanded','true');
@@ -4493,18 +4536,25 @@ document.addEventListener('click',event=>{
 document.addEventListener('click',async event=>{
  let button=event.target instanceof Element ? event.target.closest('[data-next-button],[data-move-profile-entry]') : null;
  if(!button || moveButton) return;
- if(moveEndpoint && !moveEndpoint.ready && isPilotNext(button)){
+ if(moveEndpoint && !moveEndpoint.ready && (isPilotNext(button) || button.hasAttribute('data-move-profile-entry'))){
   await readMoveReceipts();
-  if(!moveEndpoint.ready){
-   showActionFailure(message,'The Accounts move data could not be read. Try again.');
-   return;
-  }
   if(!button.isConnected){
    const group=button.dataset.moveGroup;
-   button=[...view.querySelectorAll('[data-next-button]')].find(next=>next.dataset.moveGroup===group);
+   button=button.hasAttribute('data-next-button') ?
+    [...view.querySelectorAll('[data-next-button]')].find(next=>next.dataset.moveGroup===group) : findProfileEntry(button.dataset);
   }
  }
- if(button && !moveButton) openMoveDialog(button);
+ if(button && !moveButton){
+  if(!moveEndpoint?.ready && button.hasAttribute('data-move-profile-entry')){
+   showActionFailure(message,'The Accounts move data could not be read.');
+   return;
+  }
+  openMoveDialog(button);
+  if(moveEndpoint && !moveEndpoint.ready && isPilotNext(button)){
+   showActionFailure(moveError,'The Accounts move data could not be read.');
+   positionMoveDialog();
+  }
+ }
 });
 document.addEventListener('keydown',event=>{
  const button=event.target instanceof Element ? event.target.closest('[data-next-button]') : null;
@@ -4647,6 +4697,10 @@ async function submitSharedMove(){
   if(refused) moveSubmit.disabled=true;
   moveSaving=false;moveForm.removeAttribute('aria-busy');
   if(accepted){
+   if(!when && (target.profile && !target.profile.startsWith(pilotEntry.family+':') ||
+    target.remove_override && membersChangeFamily(draft))){
+    moveEndpoint.ready=false;moveDataReading=null;moveDataVersion++;
+   }
    closeMoveDialog();
    void updates.refresh(true);
   }
@@ -4655,6 +4709,9 @@ async function submitSharedMove(){
    positionMoveDialog();moveSubmit.focus({preventScroll:true});
   }
  }
+}
+function membersChangeFamily({members}){
+ return members.some(({actual_profile,desired_profile})=>actual_profile?.split(':')[0]!==desired_profile?.split(':')[0]);
 }
 async function submitMoveDialog(){
  if(!moveButton || moveSaving || moveSubmit.disabled) return;

@@ -64,7 +64,7 @@ from typing import Literal, TypedDict, NamedTuple, NotRequired, cast
 from uuid import uuid4
 from urllib.parse import unquote, urlsplit
 
-from scripts.accounts import accounts, moves, role_map
+from scripts.accounts import accounts, moves, next_moves, role_map
 from scripts.build_hold import override_guard
 from scripts.buildlog import repository as build_repository
 from scripts.herdr import herdr_types
@@ -672,6 +672,16 @@ def _remote_keep_workers_check(identity: str, session: str) -> int:
     return 0
 
 
+def _finish_paused_profile_publication(row: staff.StaffRow) -> None:
+    group = moves.member_group(row)
+    pending = moves.paused_profile_publication(row.id, group)
+    if pending is None:
+        return
+    if pending.registry_host and pending.registry_host != next_moves.profile_registry_host():
+        raise ValueError(moves.PAUSED_PROFILE_PUBLICATION_PENDING)
+    accounts.replay_paused_profile(row.id, group, pending)
+
+
 def _lifecycle(options: CommandLine) -> int:
     from scripts.production import session_staff
 
@@ -689,6 +699,10 @@ def _lifecycle(options: CommandLine) -> int:
         matches = [member for member in record.rows if member.kind == "unit" and member.name == options.session]
         row = (record.by_member_reference(options.session)
                or (matches[0] if len(matches) == 1 else record.by_path(options.session)))
+        if row is None and options.command == "resume":
+            named = [member for member in record.rows if member.name == options.session]
+            if len(named) == 1 and moves.is_test_profile_member(named[0], named[0].kind):
+                row = named[0]
         rows = [row] if row is not None else []
         if not rows:
             if options.command == "resume":
@@ -709,6 +723,15 @@ def _lifecycle(options: CommandLine) -> int:
                 forwarded = _forward_resume(row, options)
                 if forwarded is not None:
                     code = max(code, forwarded)
+                    continue
+            if (not isinstance(row.worktree, staff.RemovedWorktree)
+                    and (isinstance(row.paused, staff.Paused) or isinstance(row.resume_pending, staff.ResumePending))
+                    and moves.is_test_profile_member(row, row.kind)):
+                try:
+                    _finish_paused_profile_publication(row)
+                except (OSError, ValueError, staff.StaffRefused, subprocess.TimeoutExpired) as error:
+                    print(f"{row.name}: {error}", file=sys.stderr)
+                    code = max(code, 1)
                     continue
             with ExitStack() as operation:
                 try:
@@ -733,13 +756,10 @@ def _lifecycle(options: CommandLine) -> int:
                 if ((isinstance(row.paused, staff.Paused) or isinstance(row.resume_pending, staff.ResumePending))
                         and moves.is_test_profile_member(row, row.kind)):
                     try:
-                        waiting = moves.paused_profile_publication_pending(row)
+                        if moves.paused_profile_operation(row.id, moves.member_group(row)):
+                            raise ValueError(moves.PAUSED_PROFILE_PUBLICATION_PENDING)
                     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
                         print(f"{row.name}: {error}", file=sys.stderr)
-                        code = max(code, 1)
-                        continue
-                    if waiting:
-                        print(f"{row.name}: {moves.PAUSED_PROFILE_PUBLICATION_PENDING}", file=sys.stderr)
                         code = max(code, 1)
                         continue
                 started: stop_resume.ClaudeUp | None = None
