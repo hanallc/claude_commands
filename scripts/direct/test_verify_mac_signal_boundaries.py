@@ -68,11 +68,13 @@ class VerifyMacSignalBoundariesTests(VerifyMacOffloadFixture):
             + tee_gate
             + r'''before_mac_runner() {
     if [[ "$BASHPID" == "$$" ]]; then
-        if [[ "$TEST_SIGNAL_BEFORE_PID" == 1 && "$BASH_COMMAND" == 'MAC_RUNNER_PID=$!' ]]; then
+        if [[ "$TEST_SIGNAL_BEFORE_PID" == 1 && ( "$BASH_COMMAND" == 'MAC_RUNNER_PID=$!' ||
+                "$BASH_COMMAND" == 'IFS= read -r -u "$mac_ready_fd" MAC_RUNNER_PID' ) ]]; then
             trap - DEBUG
             printf 'before:%s\n' "${MAC_RUNNER_PID:-unassigned}" > "$TEST_PID_BOUNDARY"
             "$TEST_REAL_PYTHON" "$TEST_WAIT_HELPER" "$TEST_CONTINUE_PARENT"
-        elif [[ "$TEST_SIGNAL_BEFORE_PID" == 0 && "$BASH_COMMAND" == 'wait "$MAC_RUNNER_PID"' ]]; then
+        elif [[ "$TEST_SIGNAL_BEFORE_PID" == 0 && ( "$BASH_COMMAND" == 'wait "$MAC_RUNNER_PID"' ||
+                "$BASH_COMMAND" == 'exec_verify_wait mac-runner '* ) ]]; then
             trap - DEBUG
             printf 'after:%s\n' "$MAC_RUNNER_PID" > "$TEST_PID_BOUNDARY"
         fi

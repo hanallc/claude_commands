@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Report the child PID and keep its exit status after Verify execs.
+set -u
+
+status_file=$1
+separate_group=$2
+output_fd=$3
+error_fd=$4
+shift 4
+
+if [[ "$separate_group" == 1 ]]; then set -m; else set +m; fi
+"$@" <&0 >&"$output_fd" 2>&"$error_fd" &
+child_pid=$!
+set +m
+printf '%s\n' "$child_pid"
+exec 1>&-
+eval "exec $output_fd>&- $error_fd>&-"
+
+status=0
+wait "$child_pid" 2>/dev/null || status=$?
+if printf '%d\n' "$status" > "$status_file.new"; then
+    mv -f -- "$status_file.new" "$status_file" || true
+fi
+exit "$status"

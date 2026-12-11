@@ -2987,6 +2987,9 @@ find_mac_runner_pid() {
     # Set the caller's runner_pid without a subshell, which would lose job state.
     local latest_job=${!:-}
     runner_pid=$MAC_RUNNER_PID
+    if [[ -z "$runner_pid" && -n "${mac_ready_fd:-}" ]]; then
+        IFS= read -r -u "$mac_ready_fd" runner_pid || true
+    fi
     if [[ -z "$runner_pid" && "$MAC_RUNNER_LAUNCHING" == 1 && "$latest_job" != "$MAC_RUNNER_PRIOR_JOB" ]]; then
         runner_pid=$latest_job
     fi
@@ -3259,6 +3262,9 @@ forward_mac_runner_signal() {
     trap - INT TERM HUP
     if [[ -n "$runner_pid" ]]; then
         collect_child "$runner_pid" "$signal_name"
+        if [[ -n "${MAC_RUNNER_SUPERVISOR_PID:-}" ]]; then
+            wait "$MAC_RUNNER_SUPERVISOR_PID" 2>/dev/null || true
+        fi
     fi
     if [[ "${STEP_ASSIGNED_TARGET:-}" == hana-gpu ]]; then stop_assigned_gpu_unit; fi
     if [[ -n "$MAC_RESULT_FILE" ]]; then
@@ -3286,6 +3292,25 @@ remote_step_kind() {
 }
 
 try_mac_test() {
+    exec_mac_runner() {
+        eval "exec $runner_stdout_fd>&- $runner_stderr_fd>&-"
+        if [[ -n "${VERIFY_SESSION_TEMP_FD:-}" ]]; then eval "exec $VERIFY_SESSION_TEMP_FD<&-"; fi
+        [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
+        if [[ -n "$MAC_SOURCE_ROOT" && "$runner_root" == "$MAC_SOURCE_ROOT" ]]; then
+            if [[ "$runner" != /* ]]; then runner=$PWD/$runner; fi
+            cd -- "$runner_root" || exit $?
+        fi
+        if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 1 && "${TOKEN_HELD:-0}" == 1 ]]; then
+            export VERIFY_STEP_OWNER_SOURCE="$STEP_OWNER_PY" VERIFY_PROCESS_GROUP_LIB="$VERIFY_LIVE_SCRIPTS/lib"
+            VERIFY_PY_HELPER=STEP_OWNER_PY exec_verify_live_python -c "$STEP_OWNER_PY" \
+                "$BOARD_DIR/locks/cargo.d" "${TOKEN_OWNER_PID:-$$}" "${VERIFY_LIVE_PY:-$PY}" "$runner" "${runner_args[@]}"
+        elif [[ -z ${VERIFY_MAC_ENVIRONMENT[0]+set} ]]; then
+            exec_verify_live_python "$runner" "${runner_args[@]}"
+        else
+            VERIFY_PY_HELPER=VERIFY_MAC_ENV_PY exec_verify_live_python -c "$VERIFY_MAC_ENV_PY" "$runner" "${runner_args[@]}" \
+                3< <(printf '%s\0' "${VERIFY_MAC_ENVIRONMENT[@]}")
+        fi
+    }
     finish_mac_runner_wait() {
         local runner_status=$1
         if [[ -n "${TREE_WATCH_DIR:-}" ]]; then
@@ -3308,165 +3333,192 @@ try_mac_test() {
         MAC_RUNNER_PID=""
         release_wait_claim || return $?
     }
-    local selected_target selected_is_mac=0
-    LAST_TARGET_OUTCOME="" LAST_TARGET_REASON=""
-    selected_target=$(target_for_settings "$1")
-    if [[ "$(target_platform "$selected_target")" == macos ]]; then selected_is_mac=1; fi
-    if [[ "$selected_is_mac" == 1 ]]; then step_state waiting_mac; else step_state waiting_ssh "$selected_target"; fi
-    MAC_PASSED=0
-    local caller_traps
-    caller_traps="$(trap -p INT TERM HUP)"
-    trap 'forward_mac_runner_signal INT 130' INT
-    trap 'forward_mac_runner_signal TERM 143' TERM
-    trap 'forward_mac_runner_signal HUP 129' HUP
-    REMOTE_BUILD_TARGET_DIR=""
-    local runner_status result_status result_text="" result_word="" result_reason="" mac_owns_watch=0
-    local result_seconds="" result_holder="" result_fetch=failed result_usable=0 name
-    MAC_FIX_RESULT=""
-    local runner_root=${STEP_REMOTE_REPO_ROOT:-${DOC_REPO_TOP:-$(git rev-parse --show-toplevel)}}
-    local runner_args=(run --repo-root "$runner_root"
-        --package "$PKG" --call-id "$BUILDLOG_CALL_ID" --settings "$1"
-        --assignment-file "$PLACEMENT_ASSIGNMENT_FILE")
-    runner_args+=(--target "$selected_target")
-    if [[ -n "${BUILDLOG_RUN:-}" ]]; then runner_args+=(--run-id "$BUILDLOG_RUN"); fi
-    if [[ -s "$HOLD_WAIT_DIR/ssh-reservation" ]]; then
-        local reserved_target reserved_settings
-        IFS=$'\t' read -r reserved_target reserved_settings < "$HOLD_WAIT_DIR/ssh-reservation"
-        if [[ "$reserved_target" != "$selected_target" || "$reserved_settings" != "$1" ]]; then
-            return 0
+    local runner_status=0 result_status result_text="" result_word="" result_reason=""
+    local result_seconds="" result_holder="" result_fetch=failed result_usable=0
+    if [[ "${VERIFY_WAIT_RESTORING:-0}" == 1 && "$VERIFY_WAIT_KIND" == mac-runner ]]; then
+        VERIFY_WAIT_RESTORING=0
+        eval "$VERIFY_WAIT_MAC"
+        if [[ ! -r "$VERIFY_WAIT_STATUS_PATH" ]] || ! read -r runner_status < "$VERIFY_WAIT_STATUS_PATH" ||
+            [[ ! "$runner_status" =~ ^[0-9]+$ ]]; then
+            runner_status=2
         fi
-        local claim_id episode attempt claim_session
-        IFS=$'\t' read -r claim_id episode attempt claim_session < "$HOLD_WAIT_DIR/ssh-reservation.identity"
-        runner_args+=(--claim-owner-pid $$ --claim-id "$claim_id" --episode "$episode" --attempt "$attempt"
-            --claim-session "$claim_session")
-    fi
-    if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 0 ]] && declare -F release_token >/dev/null; then
-        release_token || return $?
-    fi
-    if [[ "$MAC_VERB" != nextest ]]; then runner_args+=(--verb "$MAC_VERB"); fi
-    local remote_kind
-    remote_kind=$(remote_step_kind)
-    runner_args+=(--kind "$remote_kind")
-    if [[ "$CMD" == doc && -n "$MAC_SOURCE_ROOT" ]]; then
-        runner_args+=(--source-root "$MAC_SOURCE_ROOT")
-    fi
-    if [[ "${2:-}" == busy || "${2:-}" == blocked ]]; then
-        runner_args+=(--last-decline "$2")
-    fi
-    local MAC_ENV_NAMES=( ${MAC_ENV_NAMES[@]+"${MAC_ENV_NAMES[@]}"} )
-    local VERIFY_MAC_ENVIRONMENT=( ${VERIFY_MAC_ENVIRONMENT[@]+"${VERIFY_MAC_ENVIRONMENT[@]}"} )
-    if [[ "$CMD" == final && "$MAC_VERB" == nextest ]]; then
-        for name in ${VERIFY_TEST_ENVIRONMENT[@]+"${VERIFY_TEST_ENVIRONMENT[@]}"}; do
-            MAC_ENV_NAMES+=("${name%%=*}")
-            VERIFY_MAC_ENVIRONMENT+=("$name")
-        done
-    fi
-    for name in ${MAC_ENV_NAMES[@]+"${MAC_ENV_NAMES[@]}"}; do runner_args+=(--env "$name"); done
-    if [[ "$MAC_FETCH_GIVEN" == 1 ]]; then runner_args+=(--fetch "$MAC_FETCH"); fi
-    MAC_RESULT_FILE="$(mktemp)"
-    runner_args+=(--result "$MAC_RESULT_FILE")
-    if [[ "$FILTER_RUN" -eq 1 ]]; then
-        runner_args+=(--filter-run)
-    fi
-    if [[ "$MAC_VERB" == nextest ]]; then
-        runner_args+=(-- "${NEXTEST_ARGS[@]}")
+        rm -f -- "$mac_worker" "$VERIFY_WAIT_STATUS_PATH" || true
     else
-        runner_args+=(-- "${MAC_VERB_ARGS[@]}")
-    fi
-
-    if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 1 ]]; then
-        export BUILDLOG_TARGET=natedev
-    else
-        export BUILDLOG_TARGET="$selected_target"
-    fi
-    # A Mac pass is recorded like a natedev one, judged on the tree as it was
-    # when the Mac run began, with the output it printed.
-    if [[ "$CMD" == test && -z "$TREE_WATCH_PID" ]]; then
-        start_tree_watch
-        mac_owns_watch=1
-    elif [[ -n "${CACHE_DIR}" && -z "$TREE_WATCH_PID" ]]; then
-        set_verdict_keys
-    fi
-    MAC_LOG_FILE="$(mktemp "$HOLD_WAIT_DIR/mac-output.XXXXXX")"
-    # Both tee processes inherit this descriptor before a signal removes the file.
-    # A free descriptor keeps an inherited lease descriptor open; a fixed number can close it.
-    MAC_LOG_FD=$(first_free_fd 74)
-    eval "exec $MAC_LOG_FD>>"'"$MAC_LOG_FILE"'
-    if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 1 ]]; then step_state on_natedev
-    elif [[ "$selected_is_mac" == 1 ]]; then step_state on_mac
-    else step_state on_ssh "$selected_target"; fi
-    # Apply forwarded values in Python. Bash can make these names readonly or arrays.
-    # The pipe preserves bytes and keeps values outside argv.
-    local VERIFY_MAC_ENV_PY='
-import os
-import runpy
-import sys
-
-with open(3, "rb") as handoff:
-    for entry in handoff.read().split(b"\0"):
-        if entry:
-            name, value = entry.split(b"=", 1)
-            os.environb[name] = value
-sys.argv = sys.argv[1:]
-runpy.run_path(sys.argv[0], run_name="__main__")
-'
-    local runner="$MAC_RUNNER"
-    if [[ "$selected_target" == hana-gpu ]]; then
-        runner="${LIVE_BUILD_TARGETS_SCRIPT:-$BUILD_TARGETS_SCRIPT}"
-        if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 0 ]]; then
-            HANA_GPU_COST_ARGS+=(--assignment "$PLACEMENT_EPISODE" "$PLACEMENT_ATTEMPT")
+        local selected_target selected_is_mac=0
+        LAST_TARGET_OUTCOME="" LAST_TARGET_REASON=""
+        selected_target=$(target_for_settings "$1")
+        if [[ "$(target_platform "$selected_target")" == macos ]]; then selected_is_mac=1; fi
+        if [[ "$selected_is_mac" == 1 ]]; then step_state waiting_mac; else step_state waiting_ssh "$selected_target"; fi
+        MAC_PASSED=0
+        local caller_traps
+        caller_traps="$(trap -p INT TERM HUP)"
+        trap 'forward_mac_runner_signal INT 130' INT
+        trap 'forward_mac_runner_signal TERM 143' TERM
+        trap 'forward_mac_runner_signal HUP 129' HUP
+        REMOTE_BUILD_TARGET_DIR=""
+        local mac_owns_watch=0 name
+        MAC_FIX_RESULT=""
+        local runner_root=${STEP_REMOTE_REPO_ROOT:-${DOC_REPO_TOP:-$(git rev-parse --show-toplevel)}}
+        local runner_args=(run --repo-root "$runner_root"
+            --package "$PKG" --call-id "$BUILDLOG_CALL_ID" --settings "$1"
+            --assignment-file "$PLACEMENT_ASSIGNMENT_FILE")
+        runner_args+=(--target "$selected_target")
+        if [[ -n "${BUILDLOG_RUN:-}" ]]; then runner_args+=(--run-id "$BUILDLOG_RUN"); fi
+        if [[ -s "$HOLD_WAIT_DIR/ssh-reservation" ]]; then
+            local reserved_target reserved_settings
+            IFS=$'\t' read -r reserved_target reserved_settings < "$HOLD_WAIT_DIR/ssh-reservation"
+            if [[ "$reserved_target" != "$selected_target" || "$reserved_settings" != "$1" ]]; then
+                return 0
+            fi
+            local claim_id episode attempt claim_session
+            IFS=$'\t' read -r claim_id episode attempt claim_session < "$HOLD_WAIT_DIR/ssh-reservation.identity"
+            runner_args+=(--claim-owner-pid $$ --claim-id "$claim_id" --episode "$episode" --attempt "$attempt"
+                --claim-session "$claim_session")
         fi
-        runner_args=(run-hana-gpu --assignment-file "$PLACEMENT_ASSIGNMENT_FILE"
-            --repo-root "$runner_root" --package "$PKG"
-            --result-file "$MAC_RESULT_FILE" --kind "$remote_kind"
-            ${GPU_RUN_FLAGS[@]+"${GPU_RUN_FLAGS[@]}"} -- "${PLACEMENT_COMMAND[@]}")
-    fi
-    local runner_stdout_fd runner_stderr_fd runner_stdout_pid runner_stderr_pid
-    runner_stdout_fd=$(first_free_fd 74)
-    eval "exec $runner_stdout_fd> "'>(
-        [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-        exec tee -a "/dev/fd/$MAC_LOG_FD"
-    )'
-    runner_stdout_pid=${!:-}
-    runner_stderr_fd=$(first_free_fd 74)
-    eval "exec $runner_stderr_fd> "'>(
-        eval "exec $runner_stdout_fd>&-"
-        [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-        exec tee -a "/dev/fd/$MAC_LOG_FD" >&2
-    )'
-    runner_stderr_pid=${!:-}
-    MAC_RUNNER_PRIOR_JOB=${!:-}
-    MAC_RUNNER_LAUNCHING=1
-    (
-        eval "exec $runner_stdout_fd>&- $runner_stderr_fd>&-"
-        if [[ -n "${VERIFY_SESSION_TEMP_FD:-}" ]]; then eval "exec $VERIFY_SESSION_TEMP_FD<&-"; fi
-        [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-        if [[ -n "$MAC_SOURCE_ROOT" && "$runner_root" == "$MAC_SOURCE_ROOT" ]]; then
-            if [[ "$runner" != /* ]]; then runner=$PWD/$runner; fi
-            cd -- "$runner_root" || exit $?
+        if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 0 ]] && declare -F release_token >/dev/null; then
+            release_token || return $?
         fi
-        if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 1 && "${TOKEN_HELD:-0}" == 1 ]]; then
-            export VERIFY_STEP_OWNER_SOURCE="$STEP_OWNER_PY" VERIFY_PROCESS_GROUP_LIB="$VERIFY_LIVE_SCRIPTS/lib"
-            VERIFY_PY_HELPER=STEP_OWNER_PY exec_verify_live_python -c "$STEP_OWNER_PY" \
-                "$BOARD_DIR/locks/cargo.d" "${TOKEN_OWNER_PID:-$$}" "${VERIFY_LIVE_PY:-$PY}" "$runner" "${runner_args[@]}"
-        elif [[ -z ${VERIFY_MAC_ENVIRONMENT[0]+set} ]]; then
-            exec_verify_live_python "$runner" "${runner_args[@]}"
+        if [[ "$MAC_VERB" != nextest ]]; then runner_args+=(--verb "$MAC_VERB"); fi
+        local remote_kind
+        remote_kind=$(remote_step_kind)
+        runner_args+=(--kind "$remote_kind")
+        if [[ "$CMD" == doc && -n "$MAC_SOURCE_ROOT" ]]; then
+            runner_args+=(--source-root "$MAC_SOURCE_ROOT")
+        fi
+        if [[ "${2:-}" == busy || "${2:-}" == blocked ]]; then
+            runner_args+=(--last-decline "$2")
+        fi
+        local MAC_ENV_NAMES=( ${MAC_ENV_NAMES[@]+"${MAC_ENV_NAMES[@]}"} )
+        local VERIFY_MAC_ENVIRONMENT=( ${VERIFY_MAC_ENVIRONMENT[@]+"${VERIFY_MAC_ENVIRONMENT[@]}"} )
+        if [[ "$CMD" == final && "$MAC_VERB" == nextest ]]; then
+            for name in ${VERIFY_TEST_ENVIRONMENT[@]+"${VERIFY_TEST_ENVIRONMENT[@]}"}; do
+                MAC_ENV_NAMES+=("${name%%=*}")
+                VERIFY_MAC_ENVIRONMENT+=("$name")
+            done
+        fi
+        for name in ${MAC_ENV_NAMES[@]+"${MAC_ENV_NAMES[@]}"}; do runner_args+=(--env "$name"); done
+        if [[ "$MAC_FETCH_GIVEN" == 1 ]]; then runner_args+=(--fetch "$MAC_FETCH"); fi
+        MAC_RESULT_FILE="$(mktemp)"
+        runner_args+=(--result "$MAC_RESULT_FILE")
+        if [[ "$FILTER_RUN" -eq 1 ]]; then
+            runner_args+=(--filter-run)
+        fi
+        if [[ "$MAC_VERB" == nextest ]]; then
+            runner_args+=(-- "${NEXTEST_ARGS[@]}")
         else
-            VERIFY_PY_HELPER=VERIFY_MAC_ENV_PY exec_verify_live_python -c "$VERIFY_MAC_ENV_PY" "$runner" "${runner_args[@]}" \
-                3< <(printf '%s\0' "${VERIFY_MAC_ENVIRONMENT[@]}")
+            runner_args+=(-- "${MAC_VERB_ARGS[@]}")
         fi
-    ) >&"$runner_stdout_fd" 2>&"$runner_stderr_fd" &
-    MAC_RUNNER_PID=$!
-    MAC_RUNNER_LAUNCHING=0
-    eval "exec $runner_stdout_fd>&- $runner_stderr_fd>&-"
-    if [[ -n "${TREE_WATCH_DIR:-}" ]]; then
-        printf 'child %s\n' "$MAC_RUNNER_PID" > "$TREE_WATCH_DIR/state.tree_changed.workload"
-        cancel_tree_run
-    fi
-    if wait "$MAC_RUNNER_PID"; then
-        runner_status=0
-    else
-        runner_status=$?
+
+        if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 1 ]]; then
+            export BUILDLOG_TARGET=natedev
+        else
+            export BUILDLOG_TARGET="$selected_target"
+        fi
+        # A Mac pass is recorded like a natedev one, judged on the tree as it was
+        # when the Mac run began, with the output it printed.
+        if [[ "$CMD" == test && -z "$TREE_WATCH_PID" ]]; then
+            start_tree_watch
+            mac_owns_watch=1
+        elif [[ -n "${CACHE_DIR}" && -z "$TREE_WATCH_PID" ]]; then
+            set_verdict_keys
+        fi
+        MAC_LOG_FILE="$(mktemp "$HOLD_WAIT_DIR/mac-output.XXXXXX")"
+        # Both tee processes inherit this descriptor before a signal removes the file.
+        # A free descriptor keeps an inherited lease descriptor open; a fixed number can close it.
+        MAC_LOG_FD=$(first_free_fd 74)
+        eval "exec $MAC_LOG_FD>>"'"$MAC_LOG_FILE"'
+        if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 1 ]]; then step_state on_natedev
+        elif [[ "$selected_is_mac" == 1 ]]; then step_state on_mac
+        else step_state on_ssh "$selected_target"; fi
+        # Apply forwarded values in Python. Bash can make these names readonly or arrays.
+        # The pipe preserves bytes and keeps values outside argv.
+        local VERIFY_MAC_ENV_PY='
+    import os
+    import runpy
+    import sys
+
+    with open(3, "rb") as handoff:
+        for entry in handoff.read().split(b"\0"):
+            if entry:
+                name, value = entry.split(b"=", 1)
+                os.environb[name] = value
+    sys.argv = sys.argv[1:]
+    runpy.run_path(sys.argv[0], run_name="__main__")
+    '
+        local runner="$MAC_RUNNER"
+        if [[ "$selected_target" == hana-gpu ]]; then
+            runner="${LIVE_BUILD_TARGETS_SCRIPT:-$BUILD_TARGETS_SCRIPT}"
+            if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 0 ]]; then
+                HANA_GPU_COST_ARGS+=(--assignment "$PLACEMENT_EPISODE" "$PLACEMENT_ATTEMPT")
+            fi
+            runner_args=(run-hana-gpu --assignment-file "$PLACEMENT_ASSIGNMENT_FILE"
+                --repo-root "$runner_root" --package "$PKG"
+                --result-file "$MAC_RESULT_FILE" --kind "$remote_kind"
+                ${GPU_RUN_FLAGS[@]+"${GPU_RUN_FLAGS[@]}"} -- "${PLACEMENT_COMMAND[@]}")
+        fi
+        local runner_stdout_fd runner_stderr_fd runner_stdout_pid runner_stderr_pid
+        runner_stdout_fd=$(first_free_fd 74)
+        eval "exec $runner_stdout_fd> "'>(
+            [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
+            exec tee -a "/dev/fd/$MAC_LOG_FD"
+        )'
+        runner_stdout_pid=${!:-}
+        runner_stderr_fd=$(first_free_fd 74)
+        eval "exec $runner_stderr_fd> "'>(
+            eval "exec $runner_stdout_fd>&-"
+            [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
+            exec tee -a "/dev/fd/$MAC_LOG_FD" >&2
+        )'
+        runner_stderr_pid=${!:-}
+        MAC_RUNNER_PRIOR_JOB=${!:-}
+        MAC_RUNNER_LAUNCHING=1
+        local mac_wait_file="" mac_worker=""
+        local MAC_RUNNER_SUPERVISOR_PID="" mac_ready_fd=""
+        if [[ "${verify_can_resume_placement:-0}" == 1 && -r "$VERIFY_START_DIR/verify_wait_child.sh" ]]; then
+            mac_worker=$(mktemp "$HOLD_WAIT_DIR/mac-worker.XXXXXX") || return $?
+            mac_wait_file="$mac_worker.status"
+            {
+                printf 'set -euo pipefail\n'
+                declare -p runner_stdout_fd runner_stderr_fd runner_root runner runner_args VERIFY_MAC_ENVIRONMENT \
+                    VERIFY_LIVE_SCRIPTS STEP_OWNER_PY BOARD_DIR TOKEN_OWNER_PID MAC_SOURCE_ROOT VERIFY_SESSION_TEMP_FD \
+                    VERIFY_EXIT_STDERR_FD HANA_GPU_LOCAL_LINT TOKEN_HELD VERIFY_MAC_ENV_PY VERIFY_LIVE_PY \
+                    VERIFY_LIVE_REAL_PY PY VERIFY_PY_TRACE VERIFY_TRACE_REAL_PY 2>/dev/null || true
+                declare -f exec_mac_runner exec_verify_live_python close_verify_exit_stderr
+                printf 'exec_mac_runner\n'
+            } > "$mac_worker" || return $?
+            exec {mac_ready_fd}< <(
+                if [[ -n "${VERIFY_SESSION_TEMP_FD:-}" ]]; then eval "exec $VERIFY_SESSION_TEMP_FD<&-"; fi
+                [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
+                exec "$BASH" "$VERIFY_START_DIR/verify_wait_child.sh" "$mac_wait_file" 0 \
+                    "$runner_stdout_fd" "$runner_stderr_fd" "$BASH" "$mac_worker"
+            )
+            MAC_RUNNER_SUPERVISOR_PID=$!
+            IFS= read -r -u "$mac_ready_fd" MAC_RUNNER_PID || return $?
+            exec {mac_ready_fd}<&-
+            mac_ready_fd=""
+        else
+            (exec_mac_runner) >&"$runner_stdout_fd" 2>&"$runner_stderr_fd" &
+            MAC_RUNNER_PID=$!
+        fi
+        MAC_RUNNER_LAUNCHING=0
+        eval "exec $runner_stdout_fd>&- $runner_stderr_fd>&-"
+        if [[ -n "${TREE_WATCH_DIR:-}" ]]; then
+            printf 'child %s\n' "$MAC_RUNNER_PID" > "$TREE_WATCH_DIR/state.tree_changed.workload"
+            cancel_tree_run
+        fi
+        if [[ -n "$MAC_RUNNER_SUPERVISOR_PID" ]]; then
+            local VERIFY_WAIT_MAC
+            VERIFY_WAIT_MAC=$(declare -p selected_target selected_is_mac caller_traps mac_owns_watch runner_stdout_pid runner_stderr_pid mac_worker)
+            if [[ ! -s "$mac_wait_file" ]]; then
+                exec_verify_wait mac-runner "$MAC_RUNNER_SUPERVISOR_PID" "$mac_wait_file" || true
+            fi
+            wait "$MAC_RUNNER_SUPERVISOR_PID" || runner_status=$?
+            rm -f -- "$mac_worker" "$mac_wait_file" || true
+        elif wait "$MAC_RUNNER_PID"; then
+            runner_status=0
+        else
+            runner_status=$?
+        fi
     fi
     finish_mac_runner_wait "$runner_status" || return $?
 
@@ -4118,6 +4170,13 @@ continue_verify_wait() {
     if [[ "$end" == stopped\ * && "$VERIFY_WAIT_KIND" == token-* ]]; then
         token_wait_interrupted "${end#stopped }"
     fi
+    if [[ "$VERIFY_WAIT_KIND" == mac-runner ]]; then
+        case "$end" in
+            'stopped INT') forward_mac_runner_signal INT 130 ;;
+            'stopped HUP') forward_mac_runner_signal HUP 129 ;;
+            'stopped TERM') forward_mac_runner_signal TERM 143 ;;
+        esac
+    fi
     case "$end" in
         'stopped INT') verify_interrupted 2 ;;
         'stopped HUP') verify_interrupted 1 ;;
@@ -4164,13 +4223,18 @@ exec_verify_wait() {
     fi
     printf -v finish '%q ' env "WAIT_RESUME=$state_file" "$BASH" \
         "$VERIFY_START_DIR/${VERIFY_ENTRY_SCRIPT##*/}" "${VERIFY_ENTRY_ARGS[@]}"
-    printf -v stop '%q ' "${STEP_RECORD_SCRIPT%/*}/../lib/py" "${STEP_RECORD_SCRIPT%/*}/../lib/process_group.py" \
-        "$wait_pid" TERM
+    if [[ "$VERIFY_WAIT_KIND" == mac-runner ]]; then
+        printf -v stop 'case "$WAIT_END" in "stopped HUP") kill -HUP %q ;; *) kill -TERM %q ;; esac' \
+            "$MAC_RUNNER_PID" "$MAC_RUNNER_PID"
+    else
+        printf -v stop '%q ' "${STEP_RECORD_SCRIPT%/*}/../lib/py" "${STEP_RECORD_SCRIPT%/*}/../lib/process_group.py" \
+            "$wait_pid" TERM
+    fi
     if [[ -n "${VERIFY_SESSION_TEMP_FD:-}" ]]; then
         export WAIT_HELD_FDS="$VERIFY_SESSION_TEMP_FD:$VERIFY_SESSION_STEP_TEMP.lock"
     fi
     exec "$BASH" "$waiter" --interval 0.05 --pid "$wait_pid" \
-        --on-stop "$stop 2>/dev/null || true" --finish "$finish"
+        --on-stop "{ $stop; } 2>/dev/null || true" --finish "$finish"
 }
 
 placement_once() {
@@ -4557,12 +4621,14 @@ route_test() {
     while :; do
         if [[ -n "${TREE_WATCH_DIR:-}" ]]; then cancel_tree_run; fi
         local placement_status=0 admission=0 placement_wait_folder="" group_signal=""
-        local resuming_token=0
-        if [[ "${VERIFY_WAIT_RESTORING:-0}" == 1 && "$VERIFY_WAIT_KIND" == token-* ]]; then
-            resuming_token=1
-            admission=$VERIFY_WAIT_ADMISSION
+        local resuming_token=0 resuming_mac=0
+        if [[ "${VERIFY_WAIT_RESTORING:-0}" == 1 ]]; then
+            case "$VERIFY_WAIT_KIND" in
+                token-*) resuming_token=1; admission=$VERIFY_WAIT_ADMISSION ;;
+                mac-runner) resuming_mac=1; admission=$VERIFY_WAIT_ADMISSION ;;
+            esac
         fi
-        if (( ! resuming_token )); then
+        if (( ! resuming_token && ! resuming_mac )); then
             if [[ "${VERIFY_WAIT_RESTORING:-0}" == 1 ]]; then
                 admission=$VERIFY_WAIT_ADMISSION
             else
@@ -4658,65 +4724,71 @@ route_test() {
             fi
             return "$token_status"
         fi
-        if [[ "${TOKEN_USED:-0}" == 1 ]]; then
-            verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" report-prerequisite --assignment-file "$PLACEMENT_ASSIGNMENT_FILE" \
-                --token after-grant >/dev/null || return $?
-        fi
-        local STEP_REMOTE_REPO_ROOT=${DOC_REPO_TOP:-$(git rev-parse --show-toplevel)}
-        # Direct doc keeps its own repository as the runner's repo root.
-        if [[ -n "${VERIFY_COPY_SOURCE:-}" && ( "$STEP_ASSIGNED_TARGET" == hana-gpu || -f "$MAC_RUNNER" ) ]]; then
-            if [[ "$PLACEMENT_PROVIDER" == ssh && "$STEP_ASSIGNED_PLATFORM" == linux &&
-                    ( "$CMD" != doc || "$VERIFY_COPY_SOURCE" == "${COPIES_STEP_SOURCE:-}" ) ]]; then
-                doc_checkout "$VERIFY_COPY_SOURCE" "$VERIFY_COPY_TREE" "${COPIES_STEP_REPOSITORY:-$VERIFY_COPY_SOURCE}" \
-                    ${COPIES_STEP_GIT_DIR:+"$COPIES_STEP_GIT_DIR"} || return $?
-                STEP_REMOTE_REPO_ROOT=$MAC_SOURCE_ROOT
-            elif [[ "$CMD" != doc && "$VERIFY_COPY_TREE" != "$VERIFY_COPY_HEAD" ]]; then
-                doc_checkout "$VERIFY_COPY_SOURCE" "$VERIFY_COPY_TREE" || return $?
-                STEP_REMOTE_REPO_ROOT=$MAC_SOURCE_ROOT
-            fi
-        fi
-        if [[ "$STEP_ASSIGNED_TARGET" != hana-gpu ]]; then
-            local claim_status=0
-            local -a reservation_words=(--assignment-file "$PLACEMENT_ASSIGNMENT_FILE"
-                --repo-root "$STEP_REMOTE_REPO_ROOT" --package "$PKG"
-                --kind "$(remote_step_kind)" --pid $$ --reservation-file "$HOLD_WAIT_DIR/ssh-reservation"
-                --claim-identity-file "$HOLD_WAIT_DIR/ssh-reservation.identity")
-            verify_helper "$BUILD_TARGETS_SCRIPT" reserve "${reservation_words[@]}" || claim_status=$?
-            if (( claim_status != 0 && claim_status != 13 )); then
-                local recovered=78
-                while (( recovered == 78 )); do
-                    recovered=0
-                    verify_helper "$BUILD_TARGETS_SCRIPT" recover-reservation "${reservation_words[@]}" || recovered=$?
-                    if (( recovered == 78 )); then wait_for_claim_recovery || return $?; fi
-                done
-                if (( recovered == 0 || recovered == 13 )); then
-                    claim_status=$recovered
-                elif (( recovered != 1 )); then
-                    step_close_checkout || true
-                    return "$recovered"
-                fi
-            fi
-            if (( claim_status != 0 && claim_status != 13 )); then
-                step_close_checkout || return $?
-                local claim_reason=state
-                if (( claim_status == 11 )); then claim_reason=busy; fi
-                if (( claim_status == 10 )); then claim_reason=blocked; fi
-                verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" claim-failed --assignment-file "$PLACEMENT_ASSIGNMENT_FILE" \
-                    --reason "$claim_reason" || return $?
-                if [[ -n "$PINNED_TARGET" && "$claim_reason" != busy ]]; then
-                    if (( claim_status == 1 )) && [[ "$STEP_ASSIGNED_PLATFORM" == linux ]]; then
-                        pinned_target_refuse 'admission changed'
-                    fi
-                    pinned_target_refuse "$claim_reason"
-                fi
-                continue
-            fi
-        fi
         local runner_status=0 TOKEN_RENEWER_PID=""
-        if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 1 ]]; then
-            acquire_token local || return $?
-            record_token_wait
-            start_token_renewer || pinned_target_refuse 'the cargo token expired before local lint'
+        if (( ! resuming_mac )); then
+            if [[ "${TOKEN_USED:-0}" == 1 ]]; then
+                verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" report-prerequisite --assignment-file "$PLACEMENT_ASSIGNMENT_FILE" \
+                    --token after-grant >/dev/null || return $?
+            fi
+            local STEP_REMOTE_REPO_ROOT=${DOC_REPO_TOP:-$(git rev-parse --show-toplevel)}
+            # Direct doc keeps its own repository as the runner's repo root.
+            if [[ -n "${VERIFY_COPY_SOURCE:-}" && ( "$STEP_ASSIGNED_TARGET" == hana-gpu || -f "$MAC_RUNNER" ) ]]; then
+                if [[ "$PLACEMENT_PROVIDER" == ssh && "$STEP_ASSIGNED_PLATFORM" == linux &&
+                        ( "$CMD" != doc || "$VERIFY_COPY_SOURCE" == "${COPIES_STEP_SOURCE:-}" ) ]]; then
+                    doc_checkout "$VERIFY_COPY_SOURCE" "$VERIFY_COPY_TREE" "${COPIES_STEP_REPOSITORY:-$VERIFY_COPY_SOURCE}" \
+                        ${COPIES_STEP_GIT_DIR:+"$COPIES_STEP_GIT_DIR"} || return $?
+                    STEP_REMOTE_REPO_ROOT=$MAC_SOURCE_ROOT
+                elif [[ "$CMD" != doc && "$VERIFY_COPY_TREE" != "$VERIFY_COPY_HEAD" ]]; then
+                    doc_checkout "$VERIFY_COPY_SOURCE" "$VERIFY_COPY_TREE" || return $?
+                    STEP_REMOTE_REPO_ROOT=$MAC_SOURCE_ROOT
+                fi
+            fi
+            if [[ "$STEP_ASSIGNED_TARGET" != hana-gpu ]]; then
+                local claim_status=0
+                local -a reservation_words=(--assignment-file "$PLACEMENT_ASSIGNMENT_FILE"
+                    --repo-root "$STEP_REMOTE_REPO_ROOT" --package "$PKG"
+                    --kind "$(remote_step_kind)" --pid $$ --reservation-file "$HOLD_WAIT_DIR/ssh-reservation"
+                    --claim-identity-file "$HOLD_WAIT_DIR/ssh-reservation.identity")
+                verify_helper "$BUILD_TARGETS_SCRIPT" reserve "${reservation_words[@]}" || claim_status=$?
+                if (( claim_status != 0 && claim_status != 13 )); then
+                    local recovered=78
+                    while (( recovered == 78 )); do
+                        recovered=0
+                        verify_helper "$BUILD_TARGETS_SCRIPT" recover-reservation "${reservation_words[@]}" || recovered=$?
+                        if (( recovered == 78 )); then wait_for_claim_recovery || return $?; fi
+                    done
+                    if (( recovered == 0 || recovered == 13 )); then
+                        claim_status=$recovered
+                    elif (( recovered != 1 )); then
+                        step_close_checkout || true
+                        return "$recovered"
+                    fi
+                fi
+                if (( claim_status != 0 && claim_status != 13 )); then
+                    step_close_checkout || return $?
+                    local claim_reason=state
+                    if (( claim_status == 11 )); then claim_reason=busy; fi
+                    if (( claim_status == 10 )); then claim_reason=blocked; fi
+                    verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" claim-failed --assignment-file "$PLACEMENT_ASSIGNMENT_FILE" \
+                        --reason "$claim_reason" || return $?
+                    if [[ -n "$PINNED_TARGET" && "$claim_reason" != busy ]]; then
+                        if (( claim_status == 1 )) && [[ "$STEP_ASSIGNED_PLATFORM" == linux ]]; then
+                            pinned_target_refuse 'admission changed'
+                        fi
+                        pinned_target_refuse "$claim_reason"
+                    fi
+                    continue
+                fi
+            fi
+            if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 1 ]]; then
+                acquire_token local || return $?
+                record_token_wait
+                start_token_renewer || pinned_target_refuse 'the cargo token expired before local lint'
+            fi
+        fi
+        if [[ "${verify_can_resume_placement:-0}" == 1 ]]; then
+            VERIFY_WAIT_ROUTE=$(declare -p last_decline wait_reason wait_holder refresh_source)
+            VERIFY_WAIT_ADMISSION=$admission
         fi
         try_reserved_target "$last_decline" || runner_status=$?
         if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 1 ]]; then stop_token_renewer; fi
