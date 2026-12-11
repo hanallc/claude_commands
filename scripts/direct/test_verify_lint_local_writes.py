@@ -18,7 +18,7 @@ class VerifyLintLocalWritesTests(VerifyStepRoutesFixture):
         invoke = script.parent.parent / "lint/invoke.sh"
         function = "invoke_mend() {" if tool == "mend" else "invoke_clippy_fix() {"
         self.assertIn(function, invoke.read_text())
-        commands = (("if lint_rewrite invoke_mend --workspace --fix ", "invoke_mend --workspace --fix ")
+        commands = (("VERIFY_STEP_CONTINUATION=finish_lint_mend lint_rewrite invoke_mend --workspace --fix ", "invoke_mend --workspace --fix ")
                     if tool == "mend" else ("lint_rewrite invoke_clippy_fix --workspace ",))
         hold = 'printf held > "$BUILD_HOLD_DIR/other"'
         original = script.read_text()

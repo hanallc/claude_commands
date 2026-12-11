@@ -174,7 +174,7 @@ class VerifyTokenMemoryHistoryTests(VerifyTokenWaitFixture):
 observe_attempt_status() {
     if [[ "${FUNCNAME[1]:-}" == buildlog_exec && ! -e "$TEST_TOKEN_RELEASED" ]]; then
         : > "$TEST_TOKEN_RELEASED"
-        bash "$TEST_BOARD" release "$UNIT_RUN_DIR" impl cargo --pid $$ >/dev/null 2>&1
+        bash "$TEST_BOARD" release "$UNIT_RUN_DIR" impl cargo --pid "${TOKEN_OWNER_PID:-$$}" >/dev/null 2>&1
     fi
     if [[ "${FUNCNAME[1]:-}" == run_step_attempt && "$BASH_COMMAND" == 'buildlog_retry_unstarted_step "$@"' ]]; then
         printf '%s\\n' "$attempt_status" >> "$TEST_ATTEMPT_STATUSES"

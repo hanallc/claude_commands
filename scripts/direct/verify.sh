@@ -246,7 +246,7 @@ if [[ -n "${WAIT_RESUME:-}" ]]; then
     if [[ ! -f "$resume_file" || ! -O "$resume_file" || -L "$resume_file" ]] || ! {
         IFS= read -r resume_owner && IFS= read -r resume_start
     } < "$resume_file" || [[ "$resume_owner" != "verify_wait_owner=$$" ]] ||
-        ! current_start=$("${BASH_SOURCE[0]%/*}/../lib/py" "${BASH_SOURCE[0]%/*}/step_record.py" start "$$" 2>/dev/null) ||
+        ! current_start=$("${BASH_SOURCE[0]%/*}/../lib/py" "${BASH_SOURCE[0]%/*}/verify_wait_state.py" start "$$" 2>/dev/null) ||
         [[ -z "$current_start" || "$resume_start" != "# verify_wait_start=$current_start" ]]; then
         printf 'verify.sh: cannot read the wait state for process %s\n' "$$" >&2
         exit 2
@@ -2099,24 +2099,28 @@ run_step() {
                     rm -f -- "$step_worker"
                     return 2
                 fi
-                exec {step_stdout_fd}>&1 {step_stderr_fd}>&2
+                step_stdout_fd=$(first_free_fd 74)
+                eval "exec $step_stdout_fd>&1"
+                step_stderr_fd=$(first_free_fd 74)
+                eval "exec $step_stderr_fd>&2"
+                step_ready_fd=$(first_free_fd 74)
                 set -m
-                exec {step_ready_fd}< <(
+                eval "exec $step_ready_fd< "'<(
                     if [[ -n "${VERIFY_SESSION_TEMP_FD:-}" ]]; then eval "exec $VERIFY_SESSION_TEMP_FD<&-"; fi
                     [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
                     VERIFY_GROUP_WAIT_PY="${VERIFY_SESSION_TEMP_FD:+$PY}" \
                         VERIFY_GROUP_WAIT_SCRIPT="$BUILD_HELPER_ROOT/direct/verify_temp.py" \
                         exec "$BASH" "$VERIFY_START_DIR/verify_wait_child.sh" "$step_result" 1 \
                         "$step_stdout_fd" "$step_stderr_fd" "$BASH" "$step_worker"
-                )
+                )'
                 RUN_STEP_SUPERVISOR_PID=$!
                 if [[ "$monitor" == 0 ]]; then set +m; fi
                 if ! IFS= read -r -u "$step_ready_fd" RUN_STEP_PID; then
-                    exec {step_ready_fd}<&- {step_stdout_fd}>&- {step_stderr_fd}>&-
+                    eval "exec $step_ready_fd<&- $step_stdout_fd>&- $step_stderr_fd>&-"
                     RUN_STEP_LAUNCHING=0
                     return 2
                 fi
-                exec {step_ready_fd}<&- {step_stdout_fd}>&- {step_stderr_fd}>&-
+                eval "exec $step_ready_fd<&- $step_stdout_fd>&- $step_stderr_fd>&-"
                 step_ready_fd=""
             else
                 set -m
@@ -3116,6 +3120,7 @@ stop_assigned_gpu_unit() {
 finish_hana_gpu_cost() {
     [[ "${HANA_GPU_COST_ACTIVE:-0}" == 1 ]] || return 0
     HANA_GPU_COST_ACTIVE=0
+    declare -g HANA_GPU_COST_ACTIVE=0
     local cost
     if [[ ${#HANA_GPU_COST_ARGS[@]} == 0 ]]; then
         cost='0 USD, no box launched'
@@ -3647,15 +3652,16 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 declare -f exec_mac_runner exec_verify_live_python close_verify_exit_stderr
                 printf 'exec_mac_runner\n'
             } > "$mac_worker" || return $?
-            exec {mac_ready_fd}< <(
+            mac_ready_fd=$(first_free_fd 74)
+            eval "exec $mac_ready_fd< "'<(
                 if [[ -n "${VERIFY_SESSION_TEMP_FD:-}" ]]; then eval "exec $VERIFY_SESSION_TEMP_FD<&-"; fi
                 [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
                 exec "$BASH" "$VERIFY_START_DIR/verify_wait_child.sh" "$mac_wait_file" 0 \
                     "$runner_stdout_fd" "$runner_stderr_fd" "$BASH" "$mac_worker"
-            )
+            )'
             MAC_RUNNER_SUPERVISOR_PID=$!
             IFS= read -r -u "$mac_ready_fd" MAC_RUNNER_PID || return $?
-            exec {mac_ready_fd}<&-
+            eval "exec $mac_ready_fd<&-"
             mac_ready_fd=""
         else
             (exec_mac_runner) >&"$runner_stdout_fd" 2>&"$runner_stderr_fd" &
@@ -4393,7 +4399,7 @@ exec_verify_wait() {
     local waiter="$VERIFY_START_DIR/../lib/wait.sh"
     [[ -r "$waiter" ]] || return 1
     if [[ -z "${VERIFY_WAIT_OWNER_START:-}" ]]; then
-        VERIFY_WAIT_OWNER_START=$(verify_helper "$STEP_RECORD_SCRIPT" start "$$") || return $?
+        VERIFY_WAIT_OWNER_START=$(verify_helper "$VERIFY_START_DIR/verify_wait_state.py" start "$$") || return $?
         [[ -n "$VERIFY_WAIT_OWNER_START" ]] || return 1
     fi
     state_file=$(mktemp "$HOLD_WAIT_DIR/wait-state.XXXXXX") || return $?
@@ -4402,12 +4408,14 @@ exec_verify_wait() {
     local VERIFY_WAIT_HELPER_INPUT="" VERIFY_WAIT_HELPER_OUTPUT=""
     # Bash closes its coprocess descriptors at exec. Open a new copy of each pipe.
     if [[ -n "${VERIFY_HELPER_INPUT:-}" && -n "${VERIFY_HELPER_OUTPUT:-}" ]]; then
-        if ! exec {VERIFY_WAIT_HELPER_INPUT}>"/dev/fd/$VERIFY_HELPER_INPUT"; then
+        VERIFY_WAIT_HELPER_INPUT=$(first_free_fd 74)
+        if ! eval "exec $VERIFY_WAIT_HELPER_INPUT> "'"/dev/fd/$VERIFY_HELPER_INPUT"'; then
             rm -f -- "$state_file"
             return 1
         fi
-        if ! exec {VERIFY_WAIT_HELPER_OUTPUT}<"/dev/fd/$VERIFY_HELPER_OUTPUT"; then
-            exec {VERIFY_WAIT_HELPER_INPUT}>&-
+        VERIFY_WAIT_HELPER_OUTPUT=$(first_free_fd 74)
+        if ! eval "exec $VERIFY_WAIT_HELPER_OUTPUT< "'"/dev/fd/$VERIFY_HELPER_OUTPUT"'; then
+            eval "exec $VERIFY_WAIT_HELPER_INPUT>&-"
             rm -f -- "$state_file"
             return 1
         fi
@@ -4426,7 +4434,7 @@ exec_verify_wait() {
             "${BOARD_DIR:-}" "${BOARD_SLOT:-}" "${MAC_RESULT_FILE:-}") ||
         ! save_verify_wait_state "$state_file"; then
         if [[ -n "$VERIFY_WAIT_HELPER_INPUT" ]]; then
-            exec {VERIFY_WAIT_HELPER_INPUT}>&- {VERIFY_WAIT_HELPER_OUTPUT}<&-
+            eval "exec $VERIFY_WAIT_HELPER_INPUT>&- $VERIFY_WAIT_HELPER_OUTPUT<&-"
         fi
         rm -f -- "$state_file"
         return 1

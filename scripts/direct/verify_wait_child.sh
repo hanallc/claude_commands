@@ -9,7 +9,10 @@ error_fd=$4
 shift 4
 
 if [[ "$separate_group" == 1 ]]; then set -m; else set +m; fi
-"$@" <&0 >&"$output_fd" 2>&"$error_fd" &
+(
+    eval "exec $output_fd>&- $error_fd>&-"
+    exec "$@"
+) <&0 >&"$output_fd" 2>&"$error_fd" &
 child_pid=$!
 set +m
 printf '%s\n' "$child_pid"

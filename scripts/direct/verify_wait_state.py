@@ -232,15 +232,9 @@ def recorded_path(data: dict[str, str], key: str) -> tuple[Path, os.stat_result]
 def release_board_token(data: dict[str, str]) -> None:
     if not data["board"] or not data["slot"]:
         return
-    try:
-        holder = (Path(data["board"]) / "locks/cargo.d/holder_pid").read_text().strip()
-    except FileNotFoundError:
-        return
-    if holder != data["owner"]:
-        return
-    # The board checks under its guard that the holder has ended.
     result = subprocess.run(
-        ["bash", str(Path(__file__).with_name("board.sh")), "release", data["board"], data["slot"], "cargo"],
+        ["bash", str(Path(__file__).with_name("board.sh")), "release", data["board"], data["slot"], "cargo",
+         "--stopped-pid", data["owner"]],
         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, check=False)
     if result.returncode:
         raise ValueError("cannot release the stopped Verify call's cargo token")
@@ -326,6 +320,8 @@ def sweep() -> None:
 def main(arguments: list[str]) -> int:
     try:
         match arguments:
+            case ["start", pid]:
+                print(current_start(pid))
             case ["save", *words]:
                 print(save(words))
             case ["sweep"]:
