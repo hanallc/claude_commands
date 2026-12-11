@@ -3411,7 +3411,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 1 && "${TOKEN_HELD:-0}" == 1 ]]; then
             export VERIFY_STEP_OWNER_SOURCE="$STEP_OWNER_PY" VERIFY_PROCESS_GROUP_LIB="$VERIFY_LIVE_SCRIPTS/lib"
             VERIFY_PY_HELPER=STEP_OWNER_PY exec_verify_live_python -c "$STEP_OWNER_PY" \
-                "$BOARD_DIR/locks/cargo.d" "$$" "${VERIFY_LIVE_PY:-$PY}" "$runner" "${runner_args[@]}"
+                "$BOARD_DIR/locks/cargo.d" "${TOKEN_OWNER_PID:-$$}" "${VERIFY_LIVE_PY:-$PY}" "$runner" "${runner_args[@]}"
         elif [[ -z ${VERIFY_MAC_ENVIRONMENT[0]+set} ]]; then
             exec_verify_live_python "$runner" "${runner_args[@]}"
         else
@@ -4941,6 +4941,7 @@ if [[ -z "${BOARD_DIR}" && -z "${BOARD_SLOT}" && -n "${UNIT_SESSION_DIR:-}" ]]; 
 fi
 # TOKEN_USED: this run takes the token. TOKEN_HELD: it holds the token now. The
 # token is released during holds and remote work.
+TOKEN_OWNER_PID=$$
 TOKEN_USED=0
 TOKEN_HELD=0
 # A step routed to the Mac skips its first token acquisition.
@@ -4981,7 +4982,7 @@ token_wait_interrupted() {
     if [[ -n "$TOKEN_WAITER_PID" ]]; then
         collect_child "$TOKEN_WAITER_PID" TERM
     fi
-    bash "${BOARD_HELPER}" release "${BOARD_DIR}" "${BOARD_SLOT}" cargo --pid $$ >/dev/null 2>&1 || true
+    bash "${BOARD_HELPER}" release "${BOARD_DIR}" "${BOARD_SLOT}" cargo --pid "${TOKEN_OWNER_PID:-$$}" >/dev/null 2>&1 || true
     [[ -z "$TOKEN_WAIT_ENTRY" ]] || rm -f -- "$TOKEN_WAIT_ENTRY" "$TOKEN_WAIT_ENTRY.superseded"
     TOKEN_WAIT_INTERRUPTED=1
     eval "$TOKEN_CALLER_TRAPS"
@@ -5032,7 +5033,7 @@ supersede_older_waiters() {
         pid=${name##*.}
         stamp=${name%.*}
         stamp=${stamp##*.}
-        [[ "$pid" =~ ^[0-9]+$ && "$stamp" =~ ^[0-9]+$ && "$pid" != "$$" ]] || continue
+        [[ "$pid" =~ ^[0-9]+$ && "$stamp" =~ ^[0-9]+$ && "$pid" != "${TOKEN_OWNER_PID:-$$}" ]] || continue
         if ! kill -0 "$pid" 2>/dev/null; then
             rm -f -- "$file" "$file.superseded"
         elif (( 10#$stamp < 10#$own )) && token_waiter_runs_verify "$pid"; then
@@ -5069,7 +5070,7 @@ count_token_waiters_ahead() {
         pid=${name##*.}
         stamp=${name%.*}
         stamp=${stamp##*.}
-        [[ "$pid" =~ ^[0-9]+$ && "$stamp" =~ ^[0-9]+$ && "$pid" != "$$" ]] || continue
+        [[ "$pid" =~ ^[0-9]+$ && "$stamp" =~ ^[0-9]+$ && "$pid" != "${TOKEN_OWNER_PID:-$$}" ]] || continue
         if ! token_waiter_runs_verify "$pid"; then
             rm -f -- "$file" "$file.superseded"
         elif (( 10#$stamp < 10#$TOKEN_WAITER_OWN_STAMP )); then
@@ -5087,7 +5088,7 @@ token_wait_note() {
     if [[ -r "${BOARD_DIR}/locks/cargo.d/holder_pid" ]]; then
         holder_pid=$(< "${BOARD_DIR}/locks/cargo.d/holder_pid")
     fi
-    if [[ "$holder_pid" == "$$" ]]; then
+    if [[ "$holder_pid" == "${TOKEN_OWNER_PID:-$$}" ]]; then
         who="this call holds it (pid $holder_pid)"
     elif [[ -n "$holder" ]]; then
         who="$holder (pid ${holder_pid:-unknown}) holds it"
@@ -5121,7 +5122,7 @@ check_token_supersession() {
     [[ -n "$TOKEN_WAIT_ENTRY" && -f "$TOKEN_WAIT_ENTRY.superseded" ]] || return 0
     token_wait_clock
     TOKEN_WAIT_S=$(( TOKEN_CLOCK_NOW - started ))
-    bash "${BOARD_HELPER}" release "${BOARD_DIR}" "${BOARD_SLOT}" cargo --pid $$ >/dev/null 2>&1 || true
+    bash "${BOARD_HELPER}" release "${BOARD_DIR}" "${BOARD_SLOT}" cargo --pid "${TOKEN_OWNER_PID:-$$}" >/dev/null 2>&1 || true
     rm -f -- "$TOKEN_WAIT_ENTRY" "$TOKEN_WAIT_ENTRY.superseded"
     trap - INT TERM HUP
     printf 'verify.sh: superseded by a newer %s call; this call ran nothing. Read the newer call'"'"'s result: nothing failed and nothing needs a repair.\n' "$CMD"
@@ -5162,7 +5163,7 @@ acquire_token() {
     # A step's subshell has no traps of its own, though trap -p there prints
     # the parent's: restoring those would run the parent's cleanup in the step.
     TOKEN_CALLER_TRAPS=""
-    if [[ "${BASHPID:-$$}" == "$$" ]]; then
+    if [[ "${BASHPID:-$$}" == "${TOKEN_OWNER_PID:-$$}" ]]; then
         TOKEN_CALLER_TRAPS="$(trap -p INT TERM HUP)"
     fi
     trap 'token_wait_interrupted INT' INT
@@ -5178,9 +5179,9 @@ acquire_token() {
     fi
     local status
     while :; do
-        if [[ "${BASHPID:-$$}" == "$$" && -n "${TREE_WATCH_DIR:-}" ]]; then cancel_tree_run; fi
+        if [[ "${BASHPID:-$$}" == "${TOKEN_OWNER_PID:-$$}" && -n "${TREE_WATCH_DIR:-}" ]]; then cancel_tree_run; fi
         check_token_supersession "$started"
-        kill -0 "$$" 2>/dev/null || token_wait_orphaned
+        kill -0 "${TOKEN_OWNER_PID:-$$}" 2>/dev/null || token_wait_orphaned
         if [[ -n "$TOKEN_WAIT_HOLD_CHECK" ]]; then
             local hold_status=0
             "$TOKEN_WAIT_HOLD_CHECK" || hold_status=$?
@@ -5207,7 +5208,7 @@ acquire_token() {
             (
                 [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
                 exec bash "${BOARD_HELPER}" acquire "${BOARD_DIR}" "${BOARD_SLOT}" cargo \
-                    --pid $$ --hold "$TOKEN_HOLD_S" --wait 3
+                    --pid "${TOKEN_OWNER_PID:-$$}" --hold "$TOKEN_HOLD_S" --wait 3
             ) >/dev/null 2>&1 &
             TOKEN_WAITER_PID=$!
             status=0
@@ -5253,7 +5254,7 @@ if [[ -n "${BOARD_DIR}" && -n "${BOARD_SLOT}" && -f "${BOARD_HELPER}" ]]; then
     mkdir -p "$TOKEN_WAITERS_DIR"
     TOKEN_WAITER_STAMP=${EPOCHREALTIME:-$(date +%s).000000}
     TOKEN_WAITER_OWN_STAMP=${TOKEN_WAITER_STAMP/[.,]/}
-    TOKEN_WAITER_FILE="${TOKEN_WAITERS_DIR}/${TOKEN_WAITER_PREFIX}.${TOKEN_WAITER_OWN_STAMP}.$$"
+    TOKEN_WAITER_FILE="${TOKEN_WAITERS_DIR}/${TOKEN_WAITER_PREFIX}.${TOKEN_WAITER_OWN_STAMP}.$TOKEN_OWNER_PID"
     supersede_older_waiters
 fi
 
@@ -5343,7 +5344,7 @@ buildlog_write_step() {
 renew_token() {
     local status=0
     bash "${BOARD_HELPER}" renew "${BOARD_DIR}" "${BOARD_SLOT}" cargo \
-        --pid "${1:-$$}" --hold "$TOKEN_HOLD_S" >/dev/null 2>&1 || status=$?
+        --pid "${1:-${TOKEN_OWNER_PID:-$$}}" --hold "$TOKEN_HOLD_S" >/dev/null 2>&1 || status=$?
     # Status 2 means the guard cannot confirm ownership. Continue renewal.
     (( status == 0 || status == 2 ))
 }
@@ -5385,7 +5386,7 @@ start_token_renewer() {
         # Replace the fork so the renewer does not keep Verify's functions and variables.
         exec "$BASH" -euo pipefail -c "$(declare -f collect_child renew_token wait_for_token_renewal)
 wait_for_token_renewal \"\$@\"" verify-token-renewer \
-            "$$" "$renew_parent" "$BOARD_HELPER" "$BOARD_DIR" "$BOARD_SLOT" "$TOKEN_HOLD_S" "$TOKEN_RENEW_S"
+            "${TOKEN_OWNER_PID:-$$}" "$renew_parent" "$BOARD_HELPER" "$BOARD_DIR" "$BOARD_SLOT" "$TOKEN_HOLD_S" "$TOKEN_RENEW_S"
     ) &
     TOKEN_RENEWER_PID=$!
 }
@@ -5419,7 +5420,7 @@ buildlog_exec() {
             VERIFY_WAIT_STEP_GROUP="${VERIFY_SESSION_TEMP_FD:+1}" \
             VERIFY_PY_HELPER=STEP_OWNER_PY buildlog_exec_unowned env VERIFY_PROCESS_GROUP_LIB="$(dirname -- "${STEP_RECORD_SCRIPT:-$BOARD_HELPER}")/../lib" \
                 VERIFY_STEP_OWNER_SOURCE="$STEP_OWNER_PY" "$PY" -c "$STEP_OWNER_PY" \
-                "${BOARD_DIR}/locks/cargo.d" "$$" "$@" || step_status=$?
+                "${BOARD_DIR}/locks/cargo.d" "${TOKEN_OWNER_PID:-$$}" "$@" || step_status=$?
         stop_token_renewer
         return "$step_status"
     else
@@ -5457,7 +5458,7 @@ release_token() {
         if [[ "${TOKEN_HELD}" -eq 1 ]]; then
             (
                 [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-                exec bash "${BOARD_HELPER}" release "${BOARD_DIR}" "${BOARD_SLOT}" cargo --pid $$
+                exec bash "${BOARD_HELPER}" release "${BOARD_DIR}" "${BOARD_SLOT}" cargo --pid "${TOKEN_OWNER_PID:-$$}"
             ) >/dev/null 2>&1 || true
         fi
         TOKEN_HELD=0
@@ -5466,7 +5467,7 @@ release_token() {
     local release_status=0
     (
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-        exec bash "${BOARD_HELPER}" release "${BOARD_DIR}" "${BOARD_SLOT}" cargo --pid $$
+        exec bash "${BOARD_HELPER}" release "${BOARD_DIR}" "${BOARD_SLOT}" cargo --pid "${TOKEN_OWNER_PID:-$$}"
     ) >/dev/null || release_status=$?
     # An ownership identity change permits reclaim. Preserve the original step result.
     (( release_status == 0 || release_status == 3 )) || return "$release_status"
