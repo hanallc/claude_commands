@@ -643,6 +643,10 @@ The page renders these controls with the following functions.
 Go reads the request token from `GET /console/tune`.
 `POST /console/tune` accepts the fields `page`, `key`, `value`, and `token`.
 The POST requires a same-origin Origin header and the current request token.
+A Builds request uses the send hold: the console holds it, returns HTTP 202 and shows Undo on the page.
+The console saves a held request when the hold ends. Undo cancels it before the save.
+The console refuses a held request from any other page with HTTP 400.
+A replay of a held request needs the hold replay proof in place of the request token.
 `console_tune.SETTINGS` registers allowed page and key pairs with the target document, range and step.
 The server validates exact decimal steps from the minimum.
 It refuses pairs absent from the table.
@@ -1496,6 +1500,7 @@ Investigations offer Mark read and Send feedback in that group.
 Proposals and efficiencies offer Approve, Decline and Send feedback in that group.
 A plan backlog proposal has no issue to hold an answer, so it offers only Later; the user answers it in chat.
 Cards with actions offer Ask question in the return group and **Later** in its own group.
+A question card has no Later; the user answers it at once (List 2412).
 The menu has three presets.
 
 1. **1 hour** adds `later_soon_minutes` to the current time. The label follows the setting.
