@@ -3270,7 +3270,8 @@ with copies.remote_step_source(Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4])
         return 2
     fi
     lease_fd=$(first_free_fd 74)
-    if ! eval "exec $lease_fd>&$writer"; then
+    # Open the pipe again so Bash keeps it open across exec.
+    if ! eval "exec $lease_fd>\"/dev/fd/$writer\""; then
         step_close_checkout stop
         return 2
     fi
@@ -4196,7 +4197,7 @@ try_reserved_target() {
         return 0
     fi
     local status=0 current_tree
-    if [[ "$CMD" == doc ]]; then
+    if [[ "$CMD" == doc && ! ( "${VERIFY_WAIT_RESTORING:-0}" == 1 && "$VERIFY_WAIT_KIND" == mac-runner ) ]]; then
         if [[ -z "${MAC_SOURCE_ROOT:-}" ]]; then
             doc_checkout "$DOC_REPO_TOP" "$DOC_TREE" || return $?
         fi
