@@ -1458,6 +1458,11 @@ def tree_failed_after(tree: str, since: datetime) -> bool:
     from scripts.buildlog import index
 
     try:
+        gate_record.flush_pending_invalidations()
+        pending = gate_record.pending_invalidations()
+        if pending is None or any(entry["tree"] == tree for entry in pending):
+            print("A module pass invalidation is not yet in the build log; tests are not reused", flush=True)
+            return True
         _ = index.update()
         with closing(sqlite3.connect(index.read_only_path_uri(index.index_path()), uri=True)) as connection:
             return gate_record.module_failed_after(connection, tree, since)
@@ -1852,6 +1857,12 @@ def recorded_module_passes(paths: Sequence[str], place: str, *, refresh: bool) -
     from scripts.buildlog import index
 
     try:
+        gate_record.flush_pending_invalidations()
+        pending = gate_record.pending_invalidations()
+        if pending is None:
+            print("Module passes unavailable: the kept invalidations are unreadable", file=sys.stderr, flush=True)
+            return ()
+        kept = {module for entry in pending for module in entry["modules"]}
         path = index.index_path()
         if refresh:
             if not path.exists() and not any(store.root().glob("*/*.jsonl")):
@@ -1860,7 +1871,8 @@ def recorded_module_passes(paths: Sequence[str], place: str, *, refresh: bool) -
         elif not path.exists():
             return ()
         with closing(index.read_only()) as connection:
-            return index.latest_module_passes(connection, paths, place)
+            proof = index.latest_module_passes(connection, paths, place)
+        return tuple(entry for entry in proof if (entry.module.suite, entry.module.module) not in kept)
     except (conf.Unusable, OSError, sqlite3.Error, ValueError) as error:
         print(f"Module passes unavailable: {' '.join(str(error).split())}", file=sys.stderr, flush=True)
         return ()

@@ -594,18 +594,20 @@ GATE_TIMING_TABLES = tuple(table for table in GATE_TABLES if table != "gate_reus
 
 VIEWS: dict[str, tuple[str, str]] = {
     "gate_clean_passes": (
-        "latest clean pass per input key with no unstable attempt or pass invalidation from the same or a later time",
+        "latest clean pass per input key; a failure of the same key, or a pass invalidation, that ends after the pass starts voids it",
         """SELECT m.run_id, m.suite, m.module, m.input_key, m.started_at, m.config_reads, m.used_reads_set
 FROM gate_modules AS m
 WHERE m.reuse_evidence = 'clean'
 AND NOT EXISTS (
     SELECT 1 FROM module_pass_invalidations AS bad
     WHERE bad.suite = m.suite AND bad.module = m.module
-    AND (bad.at IS NULL OR julianday(bad.at) >= julianday(m.started_at)))
+    AND (bad.at IS NULL OR julianday(bad.at) >= julianday(coalesce(m.module_started_at, m.started_at))))
 AND NOT EXISTS (
     SELECT 1 FROM gate_modules AS bad
     WHERE bad.suite = m.suite AND bad.module = m.module AND bad.reuse_evidence = 'unstable'
-    AND bad.started_at >= m.started_at)
+    AND bad.input_key = m.input_key
+    AND julianday(coalesce(bad.module_ended_at, bad.started_at))
+        >= julianday(coalesce(m.module_started_at, m.started_at)))
 AND NOT EXISTS (
     SELECT 1 FROM gate_modules AS newer
     WHERE newer.suite = m.suite AND newer.module = m.module AND newer.input_key = m.input_key
@@ -1223,7 +1225,8 @@ def add_gate_run(connection: sqlite3.Connection, record: dict[str, object], src:
         if evidence == "clean" and (input_key is None or used_reads_set is None or config_reads is None
                                     or module.get("attempt") != 1 or module.get("status") != 0
                                     or module.get("restart") or module.get("times_missing") or module.get("stop_reason")):
-            evidence = "unstable"
+            # An incomplete pass proves nothing; it is no failure, so it voids no other pass.
+            evidence = None
         insert(connection, "gate_modules", pick({**module, **parent,
                                                 "module_started_at": module.get("started_at"),
                                                 "module_ended_at": module.get("ended_at"),

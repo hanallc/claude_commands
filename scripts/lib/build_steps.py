@@ -349,6 +349,4 @@ RECORDED_STEP_NAMES = StepNames(MappingProxyType({}))
 
 
 def read_step_names() -> StepNames:
-    settings = {f"names.{EVIDENCE_RUN_STEP}": "evidence run"}
-    settings.update(conf.read_or_repository("build_steps").values())
-    return StepNames(MappingProxyType(settings))
+    return StepNames(MappingProxyType(dict(conf.read_or_repository("build_steps").values())))

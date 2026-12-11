@@ -5570,7 +5570,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         _ = index.update()
         with closing(index.read_only()) as database:
             self.assertEqual(database.execute(
-                'SELECT reuse_evidence, input_key FROM gate_modules').fetchall(), [('unstable', None)])
+                'SELECT reuse_evidence, input_key FROM gate_modules').fetchall(), [(None, None)])
             self.assertEqual(database.execute('SELECT input_key FROM gate_clean_passes').fetchall(), [])
 
     def test_import_omits_legacy_deadline_rows_for_unstarted_modules(self) -> None:

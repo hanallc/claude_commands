@@ -1651,7 +1651,7 @@ esac
         record = gate_box.completion_record(decoded, "attempt", "commit", "tree", "fixture-host", 9, 15, "gate")
         complete, incomplete = ledger.rows(record, "modules")
         self.assertEqual((complete["reuse_evidence"], complete["input_key"], complete["used_reads"]), ("clean", key, reads))
-        self.assertEqual(incomplete["reuse_evidence"], "unstable")
+        self.assertNotIn("reuse_evidence", incomplete)
 
     def test_aws_selection_records_the_assignment(self) -> None:
         from scripts.production.gate_routes import ModuleCoverage

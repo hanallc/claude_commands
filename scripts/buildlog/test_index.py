@@ -614,11 +614,30 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(self.rows("SELECT run_id FROM gate_modules WHERE run_id = 'reused'"), [])
 
         store.append_line(self.host_file, {**run, "id": "red", "started_at": "2026-11-06T12:00:00Z", "modules": [
-            {**clean, "input_key": earlier, "status": 1, "reuse_evidence": "unstable"}]})
+            {**clean, "input_key": latest, "status": 1, "reuse_evidence": "unstable"}]})
         self.assertEqual(index.update(), 1)
         with closing(index.read_only()) as connection:
             self.assertEqual(index.latest_module_passes(connection, paths, self.host_file.parent.name), ())
-            self.assertEqual(index.latest_module_passes(connection, paths, "aws"), ())
+            remote, = index.latest_module_passes(connection, paths, "aws")
+        # A red voids only the passes of its own input key.
+        self.assertEqual(remote.module.source_run, "cloud")
+
+    def test_a_failure_voids_a_pass_of_its_key_that_started_before_the_failure_ended(self) -> None:
+        key, other_key = ("6:" + char * 64 for char in "de")
+        clean: Record = {**gate_run()["modules"][0], "status": 0, "restart": "", "failures": 0, "tests": [],
+                         "config_reads": [], "used_reads": ["first.py"], "reuse_evidence": "clean"}
+        run: Record = {**gate_run(), "kind": "gate_run", "v": 1, "dirty": False}
+        passed = {**clean, "input_key": key, "started_at": "2026-11-04T12:00:00Z", "ended_at": "2026-11-04T12:01:00Z"}
+        slow_red = {**clean, "input_key": key, "status": 1, "reuse_evidence": "unstable",
+                    "started_at": "2026-11-04T11:00:00Z", "ended_at": "2026-11-04T12:30:00Z"}
+        other_red = {**slow_red, "input_key": other_key, "ended_at": "2026-11-05T12:00:00Z"}
+        self.write(self.host_file, {**run, "id": "pass", "started_at": "2026-11-04T12:00:00Z", "modules": [passed]},
+                   {**run, "id": "other", "started_at": "2026-11-04T11:00:00Z", "modules": [other_red]})
+        self.assertEqual(index.update(), 2)
+        self.assertEqual(self.rows("SELECT run_id FROM gate_clean_passes"), [("pass",)])
+        store.append_line(self.host_file, {**run, "id": "slow", "started_at": "2026-11-04T11:00:00Z", "modules": [slow_red]})
+        self.assertEqual(index.update(), 1)
+        self.assertEqual(self.rows("SELECT run_id FROM gate_clean_passes"), [])
 
     def test_clean_pass_requires_verified_used_reads(self) -> None:
         clean: Record = {**gate_run()["modules"][0], "status": 0, "restart": "", "failures": 0, "tests": [],
@@ -628,7 +647,7 @@ class IndexTests(unittest.TestCase):
                                     "host": "test-host", "modules": [clean]})
         self.assertEqual(index.update(), 1)
         self.assertEqual(self.rows("SELECT run_id FROM gate_clean_passes"), [])
-        self.assertEqual(self.rows("SELECT reuse_evidence FROM gate_modules"), [("unstable",)])
+        self.assertEqual(self.rows("SELECT reuse_evidence FROM gate_modules"), [(None,)])
 
     def test_a_named_red_invalidates_every_key_for_that_module(self) -> None:
         first, second = ("5:" + char * 64 for char in "ab")

@@ -2985,7 +2985,7 @@ fi
         self.assertIsInstance(result, GateRun, result)
         self.assertEqual(progress_profile.read_counter(sidecar), progress_profile.ProgressCounter('modules', 2, 3))
 
-    def test_cancelled_named_guest_invalidates_modules_without_a_complete_pass(self) -> None:
+    def test_cancelled_named_guest_invalidates_only_the_failed_module(self) -> None:
         third = self.repo / 'scripts/fixture/test_waiting.py'
         third.touch()
         _ = self.git('add', 'scripts/fixture/test_waiting.py')
@@ -3003,8 +3003,7 @@ fi
 
         rows = [row for path in Path(os.environ['BUILDLOG_DIR']).glob('*/*.jsonl') for row in store.locked_rows(path)]
         invalidation, = [row for row in rows if row.get('kind') == 'module_pass_invalidation']
-        self.assertEqual(invalidation['modules'], [{'suite': 'fixture', 'module': 'test_second.py'},
-                                                  {'suite': 'fixture', 'module': 'test_waiting.py'}])
+        self.assertEqual(invalidation['modules'], [{'suite': 'fixture', 'module': 'test_second.py'}])
         self.assertFalse(any(row.get('kind') == 'gate_run' for row in rows))
 
     def guest_dispatch(self) -> mac_linux.GuestGateDispatch:

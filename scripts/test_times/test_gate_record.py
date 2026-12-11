@@ -65,14 +65,38 @@ class GateRecordTests(unittest.TestCase):
 
         partial = replace(first, times={**times, "tests": []})
         red = replace(first, status=1)
-        for attempts in ([red], [red, first], [red, partial], [first, red], [partial],
-                         [replace(first, times=gate_record.NoModuleTimes("missing"))],
-                         [replace(first, times={**times, "read_audit_incomplete": True})],
-                         [replace(first, restart="hold")], [replace(first, stop_reason="tripwire")],
-                         [replace(first, stop_reason="memory stop")], [replace(first, stop_reason="time limit")]):
+        # A real failure is unstable, and so is each later attempt of that module in the run.
+        # A restart, a stop that is no module result, or an incomplete record proves nothing.
+        for attempts, expected in (
+                ([red], ["unstable"]), ([red, first], ["unstable", "unstable"]),
+                ([red, partial], ["unstable", "unstable"]), ([first, red], ["clean", "unstable"]),
+                ([replace(red, stop_reason="tripwire")], ["unstable"]),
+                ([replace(red, stop_reason="memory limit")], ["unstable"]),
+                ([replace(red, stop_reason="killed: still running after 600 s, the module time limit")], ["unstable"]),
+                ([partial], [None]), ([replace(first, times=gate_record.NoModuleTimes("missing"))], [None]),
+                ([replace(first, times={**times, "read_audit_incomplete": True})], [None]),
+                ([replace(red, restart="hold"), first], [None, "clean"]),
+                ([replace(red, stop_reason="time limit"), first], [None, "clean"]),
+                ([replace(red, stop_reason="gate stopped before the module finished")], [None])):
             with self.subTest(attempts=attempts):
                 rows = gate_record.module_runs(attempts, 2)
-                self.assertEqual([row.get("reuse_evidence") for row in rows], ["unstable"] * len(attempts))
+                self.assertEqual([row.get("reuse_evidence") for row in rows], expected)
+
+    def test_a_failed_invalidation_write_stops_reuse_until_a_write_works(self) -> None:
+        with mock.patch.object(store, "append_line", side_effect=OSError("fixture store is full")), \
+                mock.patch.object(gate_record, "report_not_written"):
+            gate_record.write_pass_invalidations([("demo", "test_example.py")], tree="t" * 40)
+        pending = gate_record.pending_invalidations()
+        assert pending is not None
+        self.assertEqual([(entry["tree"], entry["modules"]) for entry in pending], [("t" * 40, [("demo", "test_example.py")])])
+        gate_record.flush_pending_invalidations()
+        self.assertEqual(gate_record.pending_invalidations(), ())
+        written = [cast(dict[str, object], json.loads(line))
+                   for path in sorted(self.buildlog.glob("*/*.jsonl")) for line in path.read_text().splitlines()]
+        self.assertEqual([(row["tree"], row["modules"]) for row in written],
+                         [("t" * 40, [{"suite": "demo", "module": "test_example.py"}])])
+        _ = (self.buildlog / "pending-pass-invalidations.json").write_text("not json")
+        self.assertIsNone(gate_record.pending_invalidations())
 
     def test_time_limits_use_passing_history_on_the_same_vcpu_count(self) -> None:
         _ = write_config_fixture(self.config / "gate.conf", "gate_time_limit_factor=2")

@@ -737,6 +737,7 @@ Commits and checkout paths may differ.
 The runner prints `tests reused from <short tree> (<user-zone time>, <source>, <checkout>)` and marks each suite `OK reused`.
 Explicit type checks, settings, ancestry, production doc checks, and change-review checks still run.
 A dirty tree records no reusable pass.
+A passing run with a flake (a module that failed and then passed alone) or with a reused saved module pass records no whole-tree pass.
 Without exact reuse, a targeted test selects affected modules as described below.
 `--full` bypasses reuse.
 A red nightly marker bypasses whole-tree reuse and saved module passes only for full gate runs.
@@ -873,16 +874,40 @@ The gate caps each diagnostic line at 512 bytes.
 
 ### Evidence run
 
+Main has no saved module passes; it reuses only the whole-tree pass above.
+This change adds one more reuse: a full checkpoint gate reads saved module passes.
+It applies when the selection is all modules, the tree is clean, `--full` is not given and no full run is required.
+On AWS the request builder in `cloud_gate.py` reads passes of earlier AWS runs.
+On natedev the gate reads passes of earlier runs on the same host.
+Each saved pass must have the same module and the same input key as the module now.
+A module whose key matches skips its run; every other module runs.
+A pass is saved only by a run that records its reads: the daily used-reads run on AWS, the evidence run, or a gate started with `RECORD_USED_READS=1`.
+With no such run on a host, that host reuses no saved module pass.
 A full checkpoint gate checks for a finished evidence run when a saved module pass is available.
 The same-tree pass uses the passed-tree rules above.
 `--full` runs every module without using saved passes from earlier gates.
 The evidence run must start at or after midnight of the user day that `evidence.max_age_days` in `config/gate.conf` names; the shipped value 1 is the previous day.
-With AWS off, no evidence run finishes. After that time a natedev gate uses no saved module passes; the same-tree pass rules still apply.
+With AWS off, no evidence run finishes. After that time the gate uses no saved module passes; the same-tree pass rules still apply.
 A finished red evidence run counts. An aborted run or a run that reaches its time limit does not count.
 Without a recent evidence run, the gate prints `reuse: off (no evidence run since <date>)` once and runs the full selection.
-An unstable attempt or a pass invalidation blocks older saved passes for its module across trees.
+When the user zone cannot be read, the gate prints `reuse: off (user zone unavailable)` and runs the full selection.
+
+An attempt is unstable when it is a real failure of its module:
+- a non-zero exit, or a kill by the module time limit, a memory stop or a tripwire;
+- a pass with a failed or error test;
+- a later attempt of a module that failed earlier in the same run (a flake).
+
+A hold restart, the run time limit, a cancel and a gate stop make no attempt unstable.
+An incomplete record (no times, an incomplete read audit, or a lost AWS box) proves nothing and voids nothing.
+An unstable attempt voids the saved passes of its module that have the same input key.
+It voids a pass that started before the unstable attempt ended.
+A pass invalidation is a failure with no timing record; it voids the saved passes of its module for all keys.
+When an invalidation cannot be written to the build log, the gate keeps it in `pending-pass-invalidations.json` in the build log folder.
+A kept invalidation stops reuse of its modules and of its tree until a later gate writes it.
 Reuse for an input key requires a clean first attempt with that key in a later run.
-A whole-tree pass is not reused when the build log index has a later failed module or pass invalidation on that tree.
+A whole-tree pass is not reused when the build log index has a later failed module or pass invalidation on that tree, from any host.
+The stops that count are the ones that make an attempt unstable.
+When the build log index cannot be read, the gate reuses no whole-tree pass and runs its selection.
 
 The daily used-reads run is the only regular gate that records used reads and module inputs.
 An evidence run or a run that requests recording also records them.

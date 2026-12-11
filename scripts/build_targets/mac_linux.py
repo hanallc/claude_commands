@@ -3117,11 +3117,12 @@ def run_remote(repo: Path, settings: GuestSettings, source: CandidateSource, req
     progress = dispatch.module_progress
     if (isinstance(first_error, (KeyboardInterrupt, SystemExit)) and request.get('named_modules')
             and (dispatch.started == armed or (progress is not None and progress.finished))):
-        passed = progress.passed if progress is not None else {}
+        # Only a module that failed before the cancel voids its passes; a cancelled module proves nothing.
+        failed = progress.failed if progress is not None else set[str]()
         with cancellation.defer_cleanup_signals():
             gate_record.write_pass_invalidations(
                 (suite, name) for _, suite, name in (path.split('/', 2) for path in source.modules)
-                if f'{suite}/{name}' not in passed)
+                if f'{suite}/{name}' in failed)
     if isinstance(verdict, MacLinuxGateRun) and (first_error is None or isinstance(first_error, Exception)):
         if not end.proven:
             dispatch.end_unproven = end.unreachable()

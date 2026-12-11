@@ -1,7 +1,6 @@
 """Read module times and append gate runs to the build log."""
 from __future__ import annotations
 
-from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -564,25 +563,28 @@ def keep_module_read_audit(times: ModuleTimes, *, transport: bool) -> None:
         times["read_audit"] = {"used_reads": times["used_reads"], "config_reads": times["config_reads"]}
 
 
-def module_reuse_evidence(job: Execution, attempts: int) -> Literal["clean", "unstable"] | None:
+def stop_counts(stop_reason: str) -> bool:
+    """Count a kill by the module time limit, a memory stop and a tripwire as a module result."""
+    return stop_reason in ("", "tripwire", "memory limit") or stop_reason.startswith("killed:")
+
+
+def module_reuse_evidence(job: Execution, *, failed_before: bool) -> Literal["clean", "unstable"] | None:
+    """Name a module result as reuse proof: unstable for a real failure, None when the attempt proves nothing."""
     if (job.suite, job.module) == TYPE_CHECK_JOB or isinstance(job.times, TimingNotApplicable):
         return None
-    if attempts > 1 or job.status or job.restart or job.stop_reason:
-        return "unstable"
+    if job.restart or not stop_counts(job.stop_reason):
+        return None
     times = job.times
-    if not isinstance(job.wall_clock, WallClockSpan):
-        # AWS can report a pass from a lost box without a record of the attempt.
-        return "unstable" if isinstance(times, dict) and "input_key" in times else None
-    if (job.wall_clock.ended_at < job.wall_clock.started_at or isinstance(times, NoModuleTimes)
-            or times.get("read_audit_incomplete") or times["failures"] or times["errors"]
-            or any(test["status"] in FAILED_STATUSES for test in times["tests"])):
+    if job.status or failed_before or (isinstance(times, dict) and (
+            times["failures"] or times["errors"] or any(test["status"] in FAILED_STATUSES for test in times["tests"]))):
         return "unstable"
-    if "used_reads" in times and len(times["tests"]) < times["tests_run"]:
-        return "unstable"
-    if valid_module_key(times.get("input_key")):
-        if "read_audit" in times or ("used_reads" in times and "config_reads" in times):
-            return "clean"
-        return "unstable"
+    if (not isinstance(job.wall_clock, WallClockSpan) or job.wall_clock.ended_at < job.wall_clock.started_at
+            or isinstance(times, NoModuleTimes) or times.get("read_audit_incomplete")
+            or ("used_reads" in times and len(times["tests"]) < times["tests_run"])):
+        return None
+    if valid_module_key(times.get("input_key")) and (
+            "read_audit" in times or ("used_reads" in times and "config_reads" in times)):
+        return "clean"
     return None
 
 
@@ -590,7 +592,7 @@ def module_runs(executions: Sequence[Execution], slow_test_s: float) -> list[Mod
     """Keep each attempt and select its test times with one threshold."""
     from scripts.buildlog import store
 
-    totals = Counter((job.suite, job.module) for job in executions)
+    failed: set[tuple[str, str]] = set()
     attempts: dict[tuple[str, str], int] = {}
     modules: list[ModuleRun] = []
     for job in executions:
@@ -609,8 +611,10 @@ def module_runs(executions: Sequence[Execution], slow_test_s: float) -> list[Mod
             module["ended_at"] = store.utc_iso(job.wall_clock.ended_at)
         if job.stop_reason:
             module["stop_reason"] = job.stop_reason
-        if evidence := module_reuse_evidence(job, totals[key]):
+        if evidence := module_reuse_evidence(job, failed_before=key in failed):
             module["reuse_evidence"] = evidence
+        if job.status and not job.restart and stop_counts(job.stop_reason):
+            failed.add(key)
         if not isinstance(job.times, (NoModuleTimes, TimingNotApplicable)):
             times = job.times
             audit = times.get("read_audit")
@@ -720,8 +724,7 @@ def module_failed_after(connection: sqlite3.Connection, tree: str, since: dateti
     """Check the build log index for a test module failure on this tree after the pass.
 
     A failure outside a gate timing record, or a clean-tree gate run that ended later with a red module,
-    counts. A kill by the module time limit, a memory stop and a tripwire count.
-    A hold restart, the run time limit and the type check do not count.
+    counts. stop_counts names the stops that count. A hold restart and the type check do not count.
     """
     stamp = since.astimezone(UTC).isoformat()
     return connection.execute(
@@ -738,23 +741,95 @@ def module_failed_after(connection: sqlite3.Connection, tree: str, since: dateti
     ).fetchone() is not None
 
 
+class PendingInvalidation(TypedDict):
+    tree: str
+    at: str
+    modules: list[tuple[str, str]]
+
+
+def _pending_invalidations_path() -> Path:
+    from scripts.buildlog import store
+
+    return store.root() / "pending-pass-invalidations.json"
+
+
+def pending_invalidations() -> tuple[PendingInvalidation, ...] | None:
+    """Read invalidations that the build log did not take; None when the file is unreadable, which stops all reuse."""
+    try:
+        data = cast(object, json.loads(_pending_invalidations_path().read_text()))
+    except FileNotFoundError:
+        return ()
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, list):
+        return None
+    pending: list[PendingInvalidation] = []
+    for item in cast(list[object], data):
+        if not isinstance(item, dict):
+            return None
+        entry = cast(dict[str, object], item)
+        tree, at, modules = entry.get("tree"), entry.get("at"), entry.get("modules")
+        if not isinstance(tree, str) or not isinstance(at, str) or not isinstance(modules, list):
+            return None
+        pairs: list[tuple[str, str]] = []
+        for pair in cast(list[object], modules):
+            if not isinstance(pair, list) or len(cast(list[object], pair)) != 2:
+                return None
+            suite, module = cast(list[object], pair)
+            if not isinstance(suite, str) or not isinstance(module, str):
+                return None
+            pairs.append((suite, module))
+        pending.append({"tree": tree, "at": at, "modules": pairs})
+    return tuple(pending)
+
+
+def _append_invalidation(entry: PendingInvalidation) -> None:
+    from scripts.buildlog import record, store
+
+    epoch = time.time()
+    host = store.host_name()
+    store.append_line(store.host_file(host, epoch), {
+        "kind": "module_pass_invalidation", "v": record.RECORD_VERSION, "id": record.new_id(host, epoch),
+        "tree": entry["tree"], "at": entry["at"],
+        "modules": [{"suite": suite, "module": module} for suite, module in entry["modules"]],
+    })
+
+
+def flush_pending_invalidations() -> None:
+    """Write each kept invalidation to the build log; the file goes when all are written."""
+    pending = pending_invalidations()
+    if not pending:
+        return
+    try:
+        for entry in pending:
+            _append_invalidation(entry)
+        _pending_invalidations_path().unlink(missing_ok=True)
+    except Exception as error:
+        report_not_written(error, record_name="kept module pass invalidation")
+
+
 def write_pass_invalidations(modules: Iterable[tuple[str, str]], *, tree: str = "", at: float | None = None) -> None:
-    """Record failed or incomplete modules that have no timing record."""
+    """Record failed or incomplete modules that have no timing record.
+
+    When the build log write fails, the invalidation is kept in a file in the build log folder. A kept
+    invalidation stops reuse of its modules, and of its tree, until a later write takes it.
+    """
     failures = sorted(set(modules))
     if not failures:
         return
+    entry: PendingInvalidation = {"tree": tree, "at": datetime.fromtimestamp(time.time() if at is None else at, UTC).isoformat(),
+                                  "modules": failures}
     try:
-        from scripts.buildlog import record, store
-
-        epoch = time.time()
-        host = store.host_name()
-        store.append_line(store.host_file(host, epoch), {
-            "kind": "module_pass_invalidation", "v": record.RECORD_VERSION, "id": record.new_id(host, epoch),
-            "tree": tree, "at": datetime.fromtimestamp(epoch if at is None else at, UTC).isoformat(),
-            "modules": [{"suite": suite, "module": module} for suite, module in failures],
-        })
+        _append_invalidation(entry)
     except Exception as error:
         report_not_written(error, record_name="module pass invalidation")
+        try:
+            path = _pending_invalidations_path()
+            kept = list(pending_invalidations() or ())
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_text_atomic(path, json.dumps([*kept, entry]))
+        except OSError as kept_error:
+            report_not_written(kept_error, record_name="kept module pass invalidation")
 
 
 def write_gate_folder_event(event: GateFolderStart | GateFolderEnd, *, report_failure: bool = True) -> None:
