@@ -6,6 +6,7 @@ except FileNotFoundError:
     pass
 
 import argparse
+from collections import Counter
 from collections.abc import Callable, Generator, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext, suppress
@@ -1353,12 +1354,14 @@ class GateWorker:
                       request_expiry: int | None = None,
                       live_policy: SpotPolicy | None = None,
                       deferred_spot_variants: list[GateLaunchVariant] | None = None,
-                      launch_placements: dict[GateLaunchVariant, dict[str, object]] | None = None) -> list[GateLaunchVariant]:
+                      launch_placements: dict[GateLaunchVariant, dict[str, object]] | None = None,
+                      placement: run_cost.GatePlacement | None = None) -> list[GateLaunchVariant]:
         """Prefer available capacity, then a type with few runs, then the lowest Spot USD per hour, then the type order.
 
         A type with fewer than min_runs_per_instance_type finished runs of this kind in run_cost_days comes first, so
         each type gets run evidence. A run outside the daily limit keeps the price order.
-        Skip variants with a latest expiry or a median box time above max_gate_minutes."""
+        Skip variants with a latest expiry or a median box time above max_gate_minutes.
+        Without a placement from the controller, read it from the launch history."""
         values = settings()
         types = default_gate_types(values)
         def type_rank(variant: GateLaunchVariant) -> int:
@@ -1366,27 +1369,29 @@ class GateWorker:
         policy = conf.read(self.settings_path)
         max_age = policy.whole('price_max_age_seconds')
         quota_pause_seconds = values.whole('capacity_pause.maximum_seconds')
-        with self._cli_timing.step('read_launch_history'):
-            reader = ledger.GateSpendingReader(self.book.directory)
-            source = (reader.read_launch_history() if request_expiry is None else
-                      reader.read_ranking_launch_history(request_expiry, self.clock))
-        now = self.clock()
-        history = run_cost.read_placement_run_history(source, now, values, policy, self.api.region)
-        pauses = history.capacity_pauses
         cap = values.whole('max_gate_minutes')
-        evidence = history.run_history.evidence
-        eligibility = run_cost.gate_variant_eligibility(variants, evidence, mode, max_gate_minutes=cap)
+        if placement is None:
+            with self._cli_timing.step('read_launch_history'):
+                reader = ledger.GateSpendingReader(self.book.directory)
+                source = (reader.read_launch_history() if request_expiry is None else
+                          reader.read_ranking_launch_history(request_expiry, self.clock))
+            placement = read_gate_placement(source, variants, mode, values, policy, self.api.region, self.clock())
+        now = self.clock()
+        # A saved placement can be older than the request, so an ended pause no longer counts.
+        pauses = {pair: pause for pair, pause in placement.capacity_pauses.items() if pause.ends_at > now}
         eligible: list[GateLaunchVariant] = []
-        for variant in eligibility.variants:
-            if (variant.region, variant.zone) not in history.interrupted_zones:
+        for variant in placement.eligible(variants):
+            if (variant.region, variant.zone) not in placement.interrupted_zones:
                 eligible.append(variant)
             elif deferred_spot_variants is not None:
                 deferred_spot_variants.append(variant)
-        for size, region in sorted(eligibility.expired_types):
+        offered = {(variant.instance_type, variant.region) for variant in variants}
+        for size, region in sorted(placement.expired_types & offered):
             print(f'Cloud gate skips {size} in {region}: its latest run expired without a final result.', flush=True)
-        for (size, region), box in sorted(eligibility.slow_box_seconds.items()):
-            print(f'Cloud gate skips {size} in {region}: its median gate time {run_cost.median_run_time([box])} '
-                  + f'is above max_gate_minutes={cap}.', flush=True)
+        for (size, region), box in sorted(placement.slow_box_seconds.items()):
+            if (size, region) in offered:
+                print(f'Cloud gate skips {size} in {region}: its median gate time {run_cost.median_run_time([box])} '
+                      + f'is above max_gate_minutes={cap}.', flush=True)
         try:
             snapshot = self.book.read_open_gate_evidence()
         except ledger.LedgerUnavailable:
@@ -1420,7 +1425,7 @@ class GateWorker:
                     ready.append(variant)
             return ready + paused
         min_runs = 0 if outside_daily_limit else values.whole('min_runs_per_instance_type')
-        type_runs = run_cost.finished_runs_by_type(history.run_history, mode)
+        type_runs = Counter(placement.finished_runs)
         def capacity_order(variant: GateLaunchVariant) -> tuple[bool, bool, bool, bool]:
             key = (variant.region, variant.instance_type, variant.zone)
             fit = quotas.fit(variant)
@@ -1552,8 +1557,10 @@ class GateWorker:
         history_mode = CPU_TRIAL_MODE if self.cpu_trial_type else mode
         deferred_spot_variants: list[GateLaunchVariant] = []
         launch_placements: dict[GateLaunchVariant, dict[str, object]] = {}
+        saved_placement = request.get(GATE_PLACEMENT)
         eligible = self.rank_variants(candidates, history_mode, live_prices, request_expiry=expires,
-            live_policy=offer_policy, deferred_spot_variants=deferred_spot_variants, launch_placements=launch_placements)
+            live_policy=offer_policy, deferred_spot_variants=deferred_spot_variants, launch_placements=launch_placements,
+            placement=None if saved_placement is None else run_cost.GatePlacement.from_payload(ledger.mapping(saved_placement)))
         if not eligible:
             if self.clock() >= expires:
                 return decline_without_launch(CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH))
@@ -2309,6 +2316,29 @@ def validate_result(row: dict[str, object], request: dict[str, object], *, insta
 
 # Each box that ended with no gate result: its times, whether AWS ended it, and its kept passes.
 LOST_BOXES = 'lost_boxes'
+# The controller saves the placement facts in the request, so a worker reads no launch history.
+GATE_PLACEMENT = 'gate_placement'
+
+
+def read_gate_placement(history: ledger.GateLaunchHistory, variants: Sequence[GateLaunchVariant], mode: str,
+                        values: conf.ConfigRead, policy: conf.ConfigRead, home: str, now: float) -> run_cost.GatePlacement:
+    """Read the placement facts of one run kind from the launch history."""
+    placement = run_cost.read_placement_run_history(history, now, values, policy, home)
+    return run_cost.gate_placement(placement, variants, mode, max_gate_minutes=values.whole('max_gate_minutes'))
+
+
+def controller_placement(directory: Path, deployment: dict[str, object], mode: str, settings_path: Path,
+                         now: float) -> run_cost.GatePlacement:
+    """Read the placement facts of every deployed gate variant once in the controller."""
+    values = settings()
+    policy = conf.read(settings_path)
+    try:
+        variants = run_cost.deployed_gate_variants(deployment, gate_spot_policy(values).types).variants
+    except (KeyError, TypeError, ValueError):
+        # The worker declines a broken deployment with its own reason.
+        variants = ()
+    history = ledger.GateSpendingReader(directory).read_launch_history()
+    return read_gate_placement(history, variants, mode, values, policy, policy.text('region'), now)
 
 
 def kept_passes(request: dict[str, object]) -> dict[str, tuple[str, float]]:

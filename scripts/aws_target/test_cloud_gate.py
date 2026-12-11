@@ -2101,6 +2101,28 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(worker.rank_variants(variants, 'gate', prices, live_policy=policy),
                          [cheapest, next_cheapest, cheaper, dearer])
 
+    def test_saved_placement_ranks_without_the_launch_history(self) -> None:
+        worker, variants = self.steering_fixture()
+        cheapest, dearer, cheaper, next_cheapest = variants[:4]
+        cloud_gate.append_launch(self.state, {'attempt': 'earlier', 'time': self.now, 'result': 'refused',
+            'region': cheapest.region, 'instance_type': cheapest.instance_type, 'availability_zone': cheapest.zone,
+            'error_code': 'InsufficientInstanceCapacity'}, gate_job=GATE_JOB_NOT_RECORDED)
+        prices = tuple(ledger.RegionalSpotPrice(variant.region, variant.zone, variant.instance_type,
+                                               Decimal(price), int(self.now))
+                       for variant, price in ((cheapest, '.10'), (dearer, '.50'), (cheaper, '.30'), (next_cheapest, '.20')))
+        policy = SpotPolicy(machines.listed('cpu'), Decimal('0.80'))
+        saved = cloud_gate.controller_placement(self.state, self.deployment, 'gate', worker.settings_path, self.now)
+        placement = run_cost.GatePlacement.from_payload(ledger.mapping(cast(object, json.loads(json.dumps(saved.payload())))))
+        self.assertEqual(placement, saved)
+        with (mock.patch.object(ledger.GateSpendingReader, 'read_launch_history', side_effect=AssertionError),
+              mock.patch.object(ledger.GateSpendingReader, 'read_ranking_launch_history', side_effect=AssertionError),
+              redirect_stdout(StringIO())):
+            self.assertEqual(worker.rank_variants(variants, 'gate', prices, live_policy=policy, placement=placement),
+                             [next_cheapest, cheaper, dearer, cheapest])
+            self.advance(cloud_gate.settings().whole('capacity_pause.initial_seconds'))
+            self.assertEqual(worker.rank_variants(variants, 'gate', prices, live_policy=policy, placement=placement),
+                             [cheapest, next_cheapest, cheaper, dearer])
+
     def test_live_launch_uses_the_only_offer_during_its_capacity_pause(self) -> None:
         worker, variants = self.steering_fixture()
         variant = variants[0]
