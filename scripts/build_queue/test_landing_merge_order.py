@@ -153,7 +153,7 @@ class LandingMergeOrderTests(unittest.TestCase):
         self.assertTrue(result.rows[expected_order.index(continuations[0].owner.pid)].decision.reused_slot)
 
     def test_report_discloses_older_sessions_are_not_counted(self) -> None:
-        self.assertIn("The report excludes older sessions for unmarked landing tests.", gate.landing_wait_report(
+        self.assertIn("The report excludes older sessions for unmarked pre-merge tests.", gate.landing_wait_report(
             self.fixture.state_dir, self.fixture.clock.now()).splitlines())
 
     def test_landing_gate_marks_admission_and_end(self) -> None:
@@ -213,8 +213,8 @@ class LandingMergeOrderTests(unittest.TestCase):
                 self.assertEqual(landing_waits.main(["--since", since]), 0)
                 self.assertEqual(output.getvalue().splitlines(), [
                     "Group\tCount\tMedian (s)\tMax (s)",
-                    "Landing tests\t2\t14.0\t16.0",
-                    "Landing tests before (by session)\t1\t30.0\t30.0",
+                    "Pre-merge tests\t2\t14.0\t16.0",
+                    "Pre-merge tests before (by session)\t1\t30.0\t30.0",
                     "Unit steps\t2\t15.0\t20.0",
-                    "The report excludes older sessions for unmarked landing tests.",
+                    "The report excludes older sessions for unmarked pre-merge tests.",
                 ])

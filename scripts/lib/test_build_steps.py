@@ -22,9 +22,9 @@ class GateJobTests(unittest.TestCase):
         unit = staff.StaffRow(staff.StaffId("00000000-0000-4000-8000-000000000103"),
                               "producer", "ordinary", staff.StaffRoot(), current_session=ordinary)
         cases = (
-            ("first full run", (), "1000", landing, "test-landing"),
-            ("base check", ("--module", "lib/example"), "1000", landing, "test-landing"),
-            ("batch retry", (), "1000", landing, "test-landing"),
+            ("first full run", (), "1000", landing, "pre-merge-test"),
+            ("base check", ("--module", "lib/example"), "1000", landing, "pre-merge-test"),
+            ("batch retry", (), "1000", landing, "pre-merge-test"),
             ("unit run", (), "", ordinary, "test-all"),
             ("dead land", (), "900", landing, "test-all"),
             ("non-natemerge land", (), "1000", ordinary, "test-all"),

@@ -1068,7 +1068,7 @@ def admitted_gate_job(request: wire.AdmitRequest, proc: Path, *,
                       keep_landing_label: bool = True) -> StepJob | GateJobNotRecorded:
     """Keep the request's gate job or read the local caller's command."""
     recorded = request.identity.job
-    if isinstance(recorded, StepJob) and (keep_landing_label or recorded.step != "test-landing"):
+    if isinstance(recorded, StepJob) and (keep_landing_label or recorded.step != "pre-merge-test"):
         return recorded
     step = request.profile.step
     if step in ("gate", "test-affected"):
@@ -1081,10 +1081,10 @@ def admitted_gate_job(request: wire.AdmitRequest, proc: Path, *,
 def record_ordinary_job(row: records.Waiter, request: wire.AdmitRequest | wire.LaunchRequest, proc: Path) -> None:
     """Record the job without a landing label from the request."""
     recorded = request.identity.job
-    if isinstance(recorded, StepJob) and recorded.step == "test-landing":
+    if isinstance(recorded, StepJob) and recorded.step == "pre-merge-test":
         _ = row.pop("what", None)
     job = admitted_gate_job(request, proc, keep_landing_label=False) if isinstance(request, wire.AdmitRequest) else recorded
-    if isinstance(job, StepJob) and job.step != "test-landing":
+    if isinstance(job, StepJob) and job.step != "pre-merge-test":
         row["job"] = job
     else:
         _ = row.pop("job", None)
@@ -1117,7 +1117,7 @@ def landing_test(request: wire.AdmitRequest | wire.LaunchRequest, proc: Path,
     if not isinstance(lineage, process_lineage.ConfirmedCallerLineage) or owner not in lineage.processes:
         return OrdinaryTest()
     job = admitted_gate_job(request, proc)
-    if not isinstance(job, StepJob) or job.step not in ("test-all", "test-modules", "test-landing"):
+    if not isinstance(job, StepJob) or job.step not in ("test-all", "test-modules", "pre-merge-test"):
         return OrdinaryTest()
     land = land_runs.natemerge_land(proc, lineage.processes - {owner})
     if isinstance(land, land_runs.NoNatemergeLand):
@@ -4872,7 +4872,7 @@ class AdmissionServer:
         if isinstance(identity.verify, records.VerifyCall):
             row["verify"] = identity.verify
         if isinstance(landing, LandingTest):
-            row["job"] = StepJob("test-landing")
+            row["job"] = StepJob("pre-merge-test")
         else:
             record_ordinary_job(row, request, self.proc.path)
         if identity.gate_targets is not None:

@@ -3154,7 +3154,7 @@ class ProbeBeforeRegistrationWorker(service.HostEvidenceWorker):
 
 class LandingTestTests(unittest.TestCase):
     ALL_TESTS: ClassVar[StepJob] = StepJob("test-all")
-    LANDING_TEST: ClassVar[StepJob] = StepJob("test-landing")
+    LANDING_TEST: ClassVar[StepJob] = StepJob("pre-merge-test")
 
     def gate_request(self, fixture: AdmissionFixture, job: StepJob | GateJobNotRecorded = ALL_TESTS,
                      *, step: str = "gate", repository: str = "claude_commands") -> wire.AdmitRequest:
@@ -3181,7 +3181,7 @@ class LandingTestTests(unittest.TestCase):
             _ = fixture.enter_context(mock.patch.object(land_runs, "natemerge_land", side_effect=verify_land))
         return replace(request, identity=replace(request.identity, job=job), profile=replace(request.profile, repo=repository))
 
-    def test_landing_test_checks_the_land_session_and_the_socket_peer_owner(self) -> None:
+    def test_pre_merge_test_checks_the_land_session_and_the_socket_peer_owner(self) -> None:
         merge_member = staff.StaffRow(land_runs.NATEMERGE_STAFF_ID, "producer", "natemerge", staff.StaffRoot(),
                                       current_session=staff.StaffId("merge-session"))
         worker = staff.StaffRow(staff.StaffId("land-worker"), "worker", "land", staff.ReportsTo(merge_member.id),

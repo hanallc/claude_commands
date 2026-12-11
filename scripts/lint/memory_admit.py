@@ -3199,10 +3199,10 @@ def landing_wait_report(directory: Path, since: float) -> str:
         elif step.unit or any(member.kind == "unit" for member in staff_chain):
             unit.append(wait)
     lines = ["Group\tCount\tMedian (s)\tMax (s)"]
-    for group, waits in (("Landing tests", landing), ("Landing tests before (by session)", before), ("Unit steps", unit)):
+    for group, waits in (("Pre-merge tests", landing), ("Pre-merge tests before (by session)", before), ("Unit steps", unit)):
         stats = f"{median(waits):.1f}\t{max(waits):.1f}" if waits else "-\t-"
         lines.append(f"{group}\t{len(waits)}\t{stats}")
-    lines.append("The report excludes older sessions for unmarked landing tests.")
+    lines.append("The report excludes older sessions for unmarked pre-merge tests.")
     return "\n".join(lines)
 
 

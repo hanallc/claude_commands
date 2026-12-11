@@ -118,9 +118,10 @@ SCRIPT_SUFFIXES = frozenset({".awk", ".bash", ".fish", ".js", ".lua", ".mjs", ".
                              ".sh", ".ts", ".zsh"})
 VERIFY_VERBS = frozenset({"check", "test", "lint", "doc", "build", "example", "final", "example-test"})
 RECORDED_VERBS = VERIFY_VERBS | CARGO_BUILD_VERBS | {"cargo", "fmt", "sweep", "taplo", "rust-analyzer",
-    "gate", "integrate", "test-all", "test-landing", "test-modules",
+    "gate", "integrate", "test-all", "pre-merge-test", "test-modules",
     "test-affected", "test-nightly", "fast-track", "toolchain-trial", "promote", HAND_MADE.step}
-QUEUE_STEP_DISPLAY = {"run": "cargo run", "test-modules": "test named", HAND_MADE.step: "hand made"}
+QUEUE_STEP_DISPLAY = {"run": "cargo run", "test-modules": "test named", "pre-merge-test": "pre-merge test",
+                      HAND_MADE.step: "hand made"}
 GATE_SCRIPTS = frozenset({"gate.py"})
 GATE_STEPS = frozenset({"gate", "test-affected"})
 # A known AWS fault prevented a verdict. Request placement after settlement.
@@ -315,7 +316,7 @@ def gate_job_from_process(step: str, process: Path, *, start_time: str = "",
 
 
 def process_command_job(argv: Sequence[str], process: Path, *, start_time: str = "") -> StepJob | OtherCommand:
-    """Name a gate test as a landing test if a verified ancestor runs the land."""
+    """Name a gate test as a pre-merge test if a verified ancestor runs the land."""
     job = command_job(argv)
     if (not isinstance(job, StepJob) or job.step not in ("test-all", "test-modules")
             or command_program(argv) != "gate.py"):
@@ -331,7 +332,7 @@ def process_command_job(argv: Sequence[str], process: Path, *, start_time: str =
     from scripts.production import land_runs
 
     if not isinstance(land_runs.natemerge_land(proc, lineage.processes), land_runs.NoNatemergeLand):
-        return StepJob("test-landing")
+        return StepJob("pre-merge-test")
     return job
 
 

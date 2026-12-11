@@ -1,4 +1,4 @@
-"""Report memory waits for landing tests and unit steps."""
+"""Report memory waits for pre-merge tests and unit steps."""
 
 from __future__ import annotations
 

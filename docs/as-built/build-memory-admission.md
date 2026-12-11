@@ -2968,8 +2968,9 @@ The service imports old files once.
 A failed cleanup logs its path and retains its record.
 Each later finalization attempt uses the same guard, so other admissions continue.
 
-#### Landing test mark
+#### Pre-merge test mark
 
+A pre-merge test is a gate test of a change before the merge tool puts it on main.
 For a direct admission request, the service reads the PID from the socket credentials.
 For a placement request, it uses the verified coordinator process.
 The peer must be the request owner or one of its descendants.
@@ -2982,21 +2983,21 @@ A waiting gate returns to ordinary status when its land proof ends.
 Run `scripts/lib/py -m scripts.production.landing_waits --since <time>` for the memory wait report.
 Use Unix seconds or an ISO 8601 time with a UTC offset.
 The report counts steps that arrived at or after that time and have a complete memory wait.
-It prints count, median, and maximum in seconds for verified landing tests and unit steps.
+It prints count, median, and maximum in seconds for verified pre-merge tests and unit steps.
 For an unmarked `gate`, the report uses the staff chain of a matching current session.
-Inferred landing tests appear in the row `Landing tests before (by session)`.
+Inferred pre-merge tests appear in the row `Pre-merge tests before (by session)`.
 The report excludes older sessions because the staff record retains only current sessions.
 
-The landing test mark changes only two records:
-1. The queue row has the job `test-landing`. The Builds page shows it as `test landing` (`names.test_landing` and `about.test_landing` in `config/build_steps.conf`).
+The pre-merge test mark changes only two records:
+1. The queue row has the job `pre-merge-test`. The Builds page shows it as `pre-merge test` (`names.pre_merge_test` and `about.pre_merge_test` in `config/build_steps.conf`).
 2. The `admitted`, `left`, `ended` and `token_gap` queue events have `landing_merge: true`.
 
-The mark gives no queue priority, no reservation and no target. A landing test takes and gives a held place like each other test run.
+The mark gives no queue priority, no reservation and no target. A pre-merge test takes and gives a held place like each other test run.
 
 The check costs time in the service loop. Each new gate request reads its process lineage and the land records.
-On each pass, each waiting landing test reads its land process again, and with a live land, the staff record.
+On each pass, each waiting pre-merge test reads its land process again, and with a live land, the staff record.
 Measured on natedev on 2026-12-10: 10 waiting gates cost about 2.9 ms for the process and land reads, and about 1.8 ms more for 10 staff reads with a live land.
-A landing test goes through placement like each other gate run.
+A pre-merge test goes through placement like each other gate run.
 
 ### Mac disk floor
 
