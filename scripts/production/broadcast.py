@@ -389,9 +389,12 @@ def _eligible_recipient(entry: roster.RosterEntry, message_kind: SessionMessageK
         if isinstance(entry.reach, roster.Messageable):
             return bool(entry.reach.address)
         if entry.role == "worker":
+            if entry.reach.reason == "blind reviewer":
+                return False
             status = entry.status.partition(";")[0].partition(":")[0]
-            return (bool(_native_id(entry)) and entry.reach.reason != "blind reviewer"
-                    and status not in ("closed", "stopped", "dead", "exited", "between turns", "unknown", "incomplete"))
+            if status in ("unknown", "incomplete"):
+                return True
+            return bool(_native_id(entry)) and status not in ("closed", "stopped", "dead", "exited", "between turns")
         if entry.kind == "codex" and not entry.name:
             return bool(_native_id(entry))
         return True

@@ -589,7 +589,8 @@ The group type stays separate from the roster's `Role` because flags overlap.
 An ordinary broadcast omits workers whose reach is `CannotReceiveMessages`.
 An announcement selects running sessions.
 It attempts a verified route even if the worker status or Codex session name is unknown.
-It counts sessions with no route and workers the roster proves closed on the gray line.
+The gray line counts omitted sessions, including workers the roster proves closed.
+The announcement reports workers with unknown or incomplete evidence as `not reached` if they have no verified route.
 It reports unavailable producers, showrunners and unit directors as `not reached`.
 The same filter applies to delivery and empty-group checks.
 The roster keeps these rows for direct sends and other readers.

@@ -1724,10 +1724,6 @@ class BroadcastTests(unittest.TestCase):
                           reach=roster.CannotReceiveMessages("between turns"))
         blind = replace(entry("blind", "session:blind", role="worker"), status="running",
                         reach=roster.CannotReceiveMessages("blind reviewer"))
-        uncertain = [replace(entry(name, f"session:{name}", role="worker"), status=status,
-                             reach=roster.CannotReceiveMessages(status))
-                     for name, status in (("unknown worker", "unknown; pane w1:p3: process evidence is unavailable"),
-                                          ("incomplete worker", "incomplete: pane evidence is incomplete"))]
         held = replace(entry("held", "", role="astra-designer", kind="codex"), status="RoleOpen",
                        reach=roster.CannotReceiveMessages("held role; add pending messages through design_roles.py"),
                        assignment=roster.HeldDesignRole("designer", "/fixture/design"),
@@ -1735,17 +1731,37 @@ class BroadcastTests(unittest.TestCase):
         reviewer = replace(held, name="reviewer", role="astra-reviewer",
                            assignment=roster.HeldDesignRole("reviewer", "/fixture/design"),
                            reach=roster.Messageable("codex:reviewer"))
-        self.rows = [worker, stopped, blind, *uncertain, reviewer]
+        self.rows = [worker, stopped, blind, reviewer]
         self.peer_rows = [replace(row, machine="mac") for row in (waiting, held)]
         code, output, errors = self.run_main("--announcement", "--all", "Update", here=False, terminal=True)
         self.assertEqual((code, errors), (0, ""), output)
         self.assertEqual(set(self.sent_texts()), {"worker:run/running"})
         self.assertEqual(self.peer_sends(), [])
         self.assertEqual([line for line in output.splitlines() if "not sent" in line],
-                         ["\033[90m7 sessions not sent (no error)\033[0m"])
+                         ["\033[90m5 sessions not sent (no error)\033[0m"])
         self.assertNotIn("Sessions not reached", output)
-        for row in (stopped, blind, *uncertain, waiting, held, reviewer):
+        for row in (stopped, blind, waiting, held, reviewer):
             self.assertNotIn(row.name, output)
+
+    def test_announcement_reports_workers_with_uncertain_roster_evidence(self) -> None:
+        unknown = "unknown; pane w1:p3: process evidence is unavailable"
+        incomplete = "incomplete: pane evidence is incomplete"
+        self.rows = [entry("running", "worker:run/running", role="worker"),
+                     replace(entry("local worker", "", role="worker"), status=unknown,
+                             reach=roster.CannotReceiveMessages(unknown))]
+        self.peer_rows = [replace(entry("peer worker", "", role="worker"), machine="mac", status=incomplete,
+                                  reach=roster.CannotReceiveMessages(incomplete))]
+        code, output, errors = self.run_main("--announcement", "--workers", "Update", here=False)
+        self.assertEqual((code, errors), (1, ""), output)
+        self.assertEqual(list(self.sent_texts()), ["worker:run/running"])
+        self.assertEqual(self.peer_sends(), [])
+        self.assertIn(f"  local worker - not reached: {unknown}", output.splitlines())
+        self.assertIn(f"  mac: peer worker - not reached: {incomplete}", output.splitlines())
+        self.assertEqual(output.splitlines()[-2:], [
+            f"Sessions not reached - local worker ({unknown}) | mac: peer worker ({incomplete})",
+            "Sent to 1 sessions.",
+        ])
+        self.assertNotIn("not sent (no error)", output)
 
     def test_announcement_attempts_an_open_worker_when_agent_status_is_unknown(self) -> None:
         open_worker = replace(entry("open", "worker:run/open", role="worker"), status="unknown; pane w1:p1")
@@ -1887,7 +1903,8 @@ class BroadcastTests(unittest.TestCase):
                     code, output, errors = self.run_main("--announcement", flag, "Update")
                     self.assertEqual(code, 1, output + errors)
                     reason = "the roster cannot identify recipients while staff membership is unreadable"
-                    self.assertIn(f"{group} ({reason})", output)
+                    self.assertEqual(output.splitlines()[-2],
+                                     f"Sessions not reached - {group} ({reason}) | fixture (staff membership: unreadable staff)")
                     self.assertIn("Sent to 0 sessions.", output.splitlines())
         self.assertEqual(set(self.sent_texts()), {"session:id-hana", "session:id-trunk"})
 
