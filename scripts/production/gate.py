@@ -1413,21 +1413,6 @@ def stop_gate_jobs(jobs: Sequence[RunningGateJob]) -> None:
     reap_stopped_gate_jobs(jobs)
 
 
-def read_time_limit(vcpus: int, modules: Sequence[str], jobs: int,
-                    targeted: bool) -> gate_record.GateTimeLimit | gate_record.NoGateTimeLimit:
-    """Read the report index and rebuild an index without the vCPU column."""
-    from scripts.buildlog import index
-
-    path = index.index_path()
-    if not path.exists() and not any(store.root().glob("*/*.jsonl")):
-        with closing(sqlite3.connect(":memory:")) as connection:
-            index.create_schema(connection)
-            return gate_record.history_time_limit(connection, vcpus, modules, jobs, targeted)
-    _ = index.update()
-    with closing(sqlite3.connect(index.read_only_path_uri(path), uri=True)) as connection:
-        return gate_record.history_time_limit(connection, vcpus, modules, jobs, targeted)
-
-
 def used_reads_due() -> bool:
     """Read the report index: an AWS merge gate records used reads until the first green one of the day."""
     from scripts.buildlog import index
@@ -2379,7 +2364,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         print_module_record(f"Runner: {len(modules)} modules, whole machine, {max_running_jobs} CPUs")
     if isinstance(time_limit, gate_record.ReadGateTimeLimit):
         try:
-            time_limit = read_time_limit(
+            time_limit = gate_record.read_time_limit(
                 os.cpu_count() or 1, [str(path.relative_to(repo)) for _, path in modules],
                 max_running_jobs, mode is SuiteMode.TARGETED and not full)
         except conf.Unusable as error:
@@ -4916,8 +4901,8 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
         return run_suites(repo, types, module_time_limit_s, source=source, full=full, mode=mode)
 
     def cloud_route() -> AssignedCloudGateRoute:
-        # Only a routed run imports cloud_gate. A named module run on natedev does not route, so it skips this cost.
-        return cast(AssignedCloudGateRoute, cast(object, import_module('scripts.aws_target.cloud_gate')))
+        # Only a routed run imports cloud_gate_run. A named module run on natedev does not route, so it skips this cost.
+        return cast(AssignedCloudGateRoute, cast(object, import_module('scripts.aws_target.cloud_gate_run')))
 
     def run_local_subset(paths: tuple[str, ...], types: Sequence[str]) -> GateRun:
         return run_suites(repo, types, module_time_limit_s, source=source, full=full,

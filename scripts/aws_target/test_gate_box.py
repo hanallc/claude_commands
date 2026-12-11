@@ -27,7 +27,7 @@ from typing import Self, TextIO, cast, override
 import unittest
 from unittest import mock
 
-from scripts.aws_target import aws_trial, cloud_gate, gate_box, gate_source, ledger, s3_presign
+from scripts.aws_target import aws_trial, cloud_gate, cloud_gate_run, gate_box, gate_source, ledger, s3_presign
 from scripts.aws_target import test_aws_trial as trial_tests
 from scripts.aws_target.test_aws_trial import unpack_boot_script as unpack_boot_script
 from scripts.aws_target.ledger_test_support import write_gate_config
@@ -1558,9 +1558,9 @@ esac
                             **keys, "head": "head", "mode": mode, "modules": ["scripts/fixture/test_one.py"], "split": split,
                         }
                         with (mock.patch.object(gate, "checked_git", return_value="head"),
-                              mock.patch.object(cloud_gate, "import_record") as import_record):
-                            result = cloud_gate.run_service(folder, folder, request, (), lambda _: 0, ledger.CostLedger(folder))
-                        self.assertIsInstance(result, cloud_gate.CloudCompleted)
+                              mock.patch.object(cloud_gate_run, "import_record") as import_record):
+                            result = cloud_gate_run.run_service(folder, folder, request, (), lambda _: 0, ledger.CostLedger(folder))
+                        self.assertIsInstance(result, cloud_gate_run.CloudCompleted)
                         import_record.assert_called_once_with(folder, {**saved, "record": {**guest_record, "selection": selection}})
 
     def test_result_round_trip_preserves_reruns_and_test_failures(self) -> None:

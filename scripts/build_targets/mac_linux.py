@@ -559,14 +559,14 @@ def runner_commit(repo: Path) -> str:
 
 
 def checkout_source(repo: Path) -> CheckoutSource:
-    from scripts.aws_target import cloud_gate
+    from scripts.aws_target import cloud_gate_run
     from scripts.production.gate import checked_git
 
     check_repository(repo)
     runner = runner_commit(repo)
     head = checked_git(repo, 'rev-parse', 'HEAD')
     origin_main = checked_git(repo, 'rev-parse', '--verify', f'{ORIGIN_MAIN}^{{commit}}')
-    tree, dirty = cloud_gate.working_tree(repo)
+    tree, dirty = cloud_gate_run.working_tree(repo)
     origin_url = checked_git(repo, 'remote', 'get-url', 'origin')
     origin = urlsplit(origin_url)
     if origin.password or origin.query or ('://' in origin_url and origin.username):
@@ -3492,7 +3492,7 @@ def route(repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float
     The assignment is the one the gate checked at its start. The route consumes its launch permission.
     A None module limit uses the configured full-run limit.
     """
-    from scripts.aws_target import cloud_gate
+    from scripts.aws_target import cloud_gate_run
     from scripts.build_queue import admission_records, mac_run, placement
     from scripts.build_queue.execution_identity import attempt_key
     from scripts.build_queue.snapshot_codec import UNKNOWN_CALLER
@@ -3622,8 +3622,8 @@ def route(repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float
                 # Staff names cannot be canonical UUIDs.
                 unit = str(uuid5(NAMESPACE_URL, f'{TARGET}:gate-copy-owner:{name}'))
         source = candidate_source(repo, selected)
-        if not cloud_gate.accepts_suite_mode(repo, source.commit, mode):
-            raise GateRefused(cloud_gate.old_candidate_reason(mode))
+        if not cloud_gate_run.accepts_suite_mode(repo, source.commit, mode):
+            raise GateRefused(cloud_gate_run.old_candidate_reason(mode))
         relative_type_dirs = [(repo / name).resolve().relative_to(repo).as_posix() for name in type_dirs]
         guest_attempt = _placed_guest_attempt(attempt_key(assignment.episode, assignment.attempt))
         request = GuestRequest(attempt=guest_attempt, commit=source.commit, tree=source.tree,
@@ -3666,7 +3666,7 @@ def route(repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float
                                  FullBundle(BundleReason.GUEST_LACKS_PREREQUISITE), dispatch)
         status = 0 if run.passed else next((job.returncode for job in run.jobs if job.returncode), 1)
         checkout_changed = (gate.checked_git(repo, 'rev-parse', 'HEAD') != source.head
-                            or cloud_gate.working_tree(repo)[0] != source.tree)
+                            or cloud_gate_run.working_tree(repo)[0] != source.tree)
         completion = placement.AttemptCompleted((status or 1) if checkout_changed else status)
         if checkout_changed:
             return GuestGateBlocked('the checkout changed during the guest run')

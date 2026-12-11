@@ -23,7 +23,7 @@ from unittest import mock
 import unittest
 from zoneinfo import ZoneInfo
 
-from scripts.aws_target import aws_trial, config, ledger, spend
+from scripts.aws_target import aws_trial, config, ledger, measurement, spend, teardown
 from scripts.aws_target.controller_lock import control_lock
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit
 from scripts.aws_target.ledger_test_support import (
@@ -1331,7 +1331,7 @@ class LedgerTests(CostFixture):
         counts = cast(MutableMapping[str, int], launches.value.index.counts)
         with self.assertRaises(TypeError):
             counts[day] = 10
-        rows = cast(MutableMapping[str, object], launches.value.index.rows)
+        rows = cast(MutableMapping[str, object], cast(object, launches.value.index.rows))
         with self.assertRaises(TypeError):
             del rows[request.attempt]
 
@@ -1857,6 +1857,185 @@ class LedgerTests(CostFixture):
         self.assertEqual([row.attempt for row in migrated.read_open_gate_evidence().gate_reservations], ['pending'])
         with self.assertRaisesRegex(ledger.LedgerUnavailable, 'unsupported ledger version'):
             ledger.CostLedger.migrate_gate_start_copy(output, self.root / 'second', self.settings, now)
+
+    def test_compact_account_writes_keep_builder_state_and_invalidate_totals(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        folder = self.root / 'compact'
+        self.book.stage_gate_start(folder, self.settings, self.start)
+        book = ledger.CostLedger(folder)
+        before = book.path.read_bytes()
+        at = self.start + 60
+        request = ledger.ComputeRequest(at, 'test-stack', 'us-east-2', Decimal('0.5'), 'request')
+        book.record_compute_request(request)
+        self.assertEqual(book.pending_compute_requests(), (request,))
+        with self.assertRaisesRegex(ledger.LedgerUnavailable, 'outstanding compute request'):
+            book.record_compute_request(request)
+        book.resolve_compute_request(request, ledger.ComputeInstanceConfirmed(at, 'i-test'))
+        book.observe(ledger.InstanceObservation(at, 'running', 'fixture'))
+        book.record_price(ledger.PriceSample(at, Decimal('0.1'), 'fixture'))
+        book.record_inventory(ledger.ResourceInventory(at, (ledger.PricedResource('disk', Decimal(1)),), 'fixture'))
+        saved = book.read_snapshot()
+        self.assertEqual(saved.observations[-1].state, 'running')
+        self.assertEqual(saved.prices[-1].usd_per_hour, Decimal('0.1'))
+        self.assertEqual(saved.inventories[-1].resources[0].name, 'disk')
+        self.assertEqual(book.pending_compute_requests(), ())
+        record = book.read_open_gate_evidence().gate_start_record
+        assert record is not None
+        self.assertTrue(record.account_revision)
+        self.assertEqual(record.spending_inputs, 'stale')
+        self.assertIsNone(record.shared)
+        self.assertNotEqual(book.path.read_bytes(), before)
+
+    def test_compact_account_input_conflict_leaves_the_previous_revision_visible(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        folder = self.root / 'compact'
+        self.book.stage_gate_start(folder, self.settings, self.start)
+        book = ledger.CostLedger(folder)
+        original = book.read_snapshot()
+        before = book.path.read_bytes()
+        save = ledger._GateBookingHistory.write_account  # pyright: ignore[reportPrivateUsage]
+
+        def change_prices(history: ledger._GateBookingHistory, epoch: str,  # pyright: ignore[reportPrivateUsage]
+                          document: dict[str, object]) -> str:
+            revision = save(history, epoch, document)
+            ledger.write_spot_prices(folder, ())
+            return revision
+
+        with mock.patch('scripts.aws_target.ledger._GateBookingHistory.write_account', change_prices):
+            with self.assertRaises(ledger.SpendingInputsChanged):
+                book.record_price(ledger.PriceSample(self.start, Decimal('0.1'), 'fixture'))
+        self.assertEqual(book.path.read_bytes(), before)
+        self.assertEqual(book.read_snapshot(), original)
+        book.record_price(ledger.PriceSample(self.start, Decimal('0.2'), 'fixture'))
+        self.assertEqual(book.read_snapshot().prices[-1].usd_per_hour, Decimal('0.2'))
+
+    def test_compact_account_keeps_hana_evidence_and_ends_archive_allowance_by_booking(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        at = self.start + 60
+        ended = ledger.GateTerminated(at, 'i-hana')
+        with self.book.transaction() as state:
+            state.gate_reservations.append(ledger.GateReservation('archive', self.start, at + 3600,
+                Decimal(1), Decimal('0.03'), root_gib=20, region='us-east-2', state=ended))
+        folder = self.root / 'compact'
+        ledger.CostLedger.migrate_gate_start_copy(self.state, folder, self.settings, at)
+        book = ledger.CostLedger(folder)
+        before = book.read_open_gate_evidence().gate_start_record
+        assert before is not None
+        compute = ledger.HanaComputeExposure(at, at + 3600, 2, Decimal('0.5'), region='us-east-2')
+        storage = ledger.HanaStorageExposure(at, Decimal(1))
+        fence = ledger.HanaLifecycleFence(at, 2)
+        key = ledger.HanaAttemptKey('episode', 'attempt', 'claim', ledger.HanaHostGeneration('deploy', 'start', 'boot'))
+        attempt = ledger.HanaAttemptCharge(key, ledger.LogicalStepLink('call', 'episode'), 1, 2, 3, at, at + 1, ())
+        with book.transaction() as state:
+            state.hana_compute.append(compute)
+            state.hana_storage.append(storage)
+            state.hana_lifecycle_fence = fence
+            state.hana_attempts.append(attempt)
+        with self.assertRaisesRegex(ValueError, 'exceeds the booked root volume'):
+            book.settle_archive_allowance('archive', 21 * 1024**3, Decimal('0.01'))
+        book.settle_archive_allowance('archive', 1024, Decimal('0.01'))
+        state = book.read_snapshot()
+        self.assertEqual((state.hana_compute, state.hana_storage, state.hana_attempts), ([compute], [storage], [attempt]))
+        self.assertEqual(state.hana_lifecycle_fence, fence)
+        booking = book.read_gate_booking('archive')
+        assert booking is not None
+        self.assertEqual(booking.state, ended)
+        self.assertEqual(booking.booked_allowance, ledger.GateAllowance(Decimal('0.01'), 'Hana archive measured size'))
+        self.assertEqual(book.gate_claim_reservations('archive'), (booking,))
+        previous = ledger._GateBookingHistory(folder).ended_attempt(before, 'archive')  # pyright: ignore[reportPrivateUsage]
+        assert previous is not None
+        self.assertEqual(previous.allowance_usd, Decimal('0.03'))
+
+    def test_compact_gpu_copy_progress_and_abandoned_part_settlement(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        folder = self.root / 'compact'
+        self.book.stage_gate_start(folder, self.settings, self.start)
+        book = ledger.CostLedger(folder)
+        request = ledger.GpuClosureCopy('copy', ledger.GateTrialBudget('trial', Decimal(2)), 'bucket', 'key',
+            ledger.GpuBundleTransfer(100, Decimal('0.10')), self.start, COUNTED_IN_DAILY_LIMIT,
+            route=ledger.GpuClosureCopyRoute('us-west-2', 'us-east-2'))
+        with book.gpu_input_uploads('us-east-2', 'key', trial='trial', action='copy', clock=lambda: self.start):
+            saved = book.reserve_gpu_closure_copy(self.settings, request)
+            self.assertIsInstance(saved, ledger.GpuClosureCopy)
+            book.start_gpu_closure_copy_part(request.identity, 60, self.start + 1)
+            book.finish_gpu_closure_copy_part(request.identity, 60, self.start + 2)
+        with book.gpu_input_uploads('us-east-2', 'key', trial='trial', action='copy', clock=lambda: self.start + 3):
+            settled, = book.read_snapshot().gpu_closure_copies
+        self.assertEqual(settled.state, ledger.GpuClosureCopyCompleted(self.start + 3))
+        self.assertEqual(settled.transfer, ledger.GpuBundleTransfer(60, Decimal('0.06')))
+        self.assertEqual(settled.part_transfers, (ledger.GpuClosureCopyPartTransfer(self.start + 2, 60),))
+
+    def test_compact_bill_retries_local_reconciliation_and_preserves_read_limit(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        self.costs({'paid_calls.cost_explorer.daily_limit': '1', 'cost_explorer_lookback_days': '1'})
+        folder = self.root / 'compact'
+        self.book.stage_gate_start(folder, self.settings, self.start)
+        book = ledger.CostLedger(folder)
+        now = self.start + 86401
+        bill = ledger.ChargeRead('2026-01-15', now, self.start, self.start + 86400, Decimal(2), Decimal(0), Decimal('0.01'))
+        save = ledger._GateBookingHistory.write_account  # pyright: ignore[reportPrivateUsage]
+        changed = False
+
+        def change_once(history: ledger._GateBookingHistory, epoch: str,  # pyright: ignore[reportPrivateUsage]
+                        document: dict[str, object]) -> str:
+            nonlocal changed
+            revision = save(history, epoch, document)
+            if book.bill_paths() and not changed:
+                changed = True
+                ledger.write_spot_prices(folder, ())
+            return revision
+
+        def fetch(_start: int, _end: int) -> tuple[ledger.ChargeRead, ...]:
+            self.assertEqual(book.read_snapshot().cost_explorer_reads, [now])
+            return (bill,)
+
+        read = mock.Mock(wraps=fetch)
+        with (mock.patch('scripts.aws_target.ledger._GateBookingHistory.write_account', change_once),
+              mock.patch.object(ledger, 'send_read_limit_notice', return_value=True) as notice):
+            _ = measurement.read_charges(self.settings, folder, now, read)
+            _ = measurement.read_charges(self.settings, folder, now + 1, read)
+            read.assert_called_once()
+            notice.assert_called_once()
+        self.assertTrue(changed)
+        state = book.read_snapshot()
+        self.assertEqual(state.cost_explorer_reads, [now])
+        reconciliation, = state.reconciliations
+        self.assertEqual((reconciliation.usd, reconciliation.query_usd), (Decimal(2), Decimal('0.01')))
+
+    def test_compact_guard_and_booking_refusal_persist_their_decision_and_notice(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        self.costs({'daily_limit_usd': '1'})
+        folder = self.root / 'compact'
+        self.book.stage_gate_start(folder, self.settings, self.start)
+        book = ledger.CostLedger(folder)
+        decision = book.guard(self.settings, 'deployment', self.start)
+        self.assertIsInstance(decision, ledger.SpendingAllowed)
+        self.assertTrue(book.decision_is_current(decision))
+        for attempt in ('first', 'second'):
+            request = ledger.GateReservation(attempt, self.start, self.start + 3600, Decimal(2), Decimal(0),
+                                             region='us-east-2')
+            self.assertEqual(book.reserve_gate(self.settings, request), ledger.GateCapReached('daily_limit'))
+        with book.locked_snapshot() as snapshot:
+            self.assertEqual(snapshot.decision, ledger.decision_record(decision))
+            event, = snapshot.events
+        self.assertEqual(event.delivery, ledger.DeliveryState.DELIVERED)
+        self.assertEqual([notice.event_id for notice in self.limit_notices], ['daily:2026-01-15'])
+
+    def test_shared_resource_writer_preserves_inventory_in_the_compact_account(self) -> None:
+        self.inventory(self.start, '2')
+        self.observe(self.start, 'stopped')
+        folder = self.root / 'compact'
+        self.book.stage_gate_start(folder, self.settings, self.start)
+        teardown.record_gate_shared_cost(folder, lambda: self.start + 1, Decimal(3), pause=lambda _seconds: None)
+        previous, current = ledger.CostLedger(folder).read_snapshot().inventories
+        self.assertEqual(previous.resources, (ledger.PricedResource('retained-storage', Decimal(2)),))
+        self.assertEqual(current.resources, (*previous.resources, ledger.PricedResource('gate-shared', Decimal(3))))
 
     def test_spot_interruption_survives_the_start_record_and_booking_history(self) -> None:
         self.inventory(self.start)
@@ -4046,7 +4225,6 @@ class SpotPriceEvidenceTests(CostFixture):
             rewritten = reader.read_launch_history()
             self.assertEqual(decode.call_count, 8)
             self.assertEqual(rewritten.launches['third']['instance_type'], 'c7a.4xlarge')
-            # The rewrite changed a row in place. The old snapshot keeps no rows and refuses it.
             with self.assertRaises(ledger.SpendingInputsChanged):
                 _ = current.launches['third']
 
@@ -4062,7 +4240,9 @@ class SpotPriceEvidenceTests(CostFixture):
         with path.open('a') as stream:
             _ = stream.write('\n' + json.dumps(second) + '\n')
         with mock.patch.object(json, 'loads', wraps=json.loads) as decode:
-            self.assertEqual(tuple(reader.read_launch_history().records), (first, second))
+            updated = reader.read_launch_history()
+            self.assertEqual(decode.call_count, 2)
+            self.assertEqual(tuple(updated.records), (first, second))
             self.assertEqual(decode.call_count, 4)
 
     def test_journal_rebuilds_after_the_last_indexed_row_changes_before_growth(self) -> None:
@@ -4081,7 +4261,6 @@ class SpotPriceEvidenceTests(CostFixture):
         store.append_line(path, {'time': 4, 'result': 'refused'})
 
         self.assertEqual(path.stat().st_ino, inode)
-        # The history keeps no rows. A row digest makes the old snapshot refuse the changed row.
         with self.assertRaises(ledger.SpendingInputsChanged):
             _ = before.launches['changed']
         with ThreadPoolExecutor(max_workers=1) as pool:
@@ -4143,7 +4322,7 @@ class SpotPriceEvidenceTests(CostFixture):
               closing(sqlite3.connect(index_path.resolve())) as connection):
             fcntl.flock(lock, fcntl.LOCK_EX)
             self.assertEqual(connection.execute('PRAGMA journal_mode').fetchone(), ('wal',))
-            connection.execute('UPDATE segments SET rows = ?', (b'{"time": 15}\n',)).close()
+            connection.execute('UPDATE rows SET slim = ?', ('{"time": 15}',)).close()
             pending = pool.submit(ledger.GateSpendingReader(self.state).read_launch_history)
             snapshot = pending.result(timeout=2)
 
@@ -4170,7 +4349,7 @@ class SpotPriceEvidenceTests(CostFixture):
         store.append_line(path, {**launched, 'time': 202})
         with mock.patch.object(json, 'loads', wraps=json.loads) as decode:
             current = reader.read_ranking_launch_history(300, lambda: 202)
-            self.assertEqual(decode.call_count, 6)
+            self.assertEqual(decode.call_count, 3)
 
         expected = ((pair, 201, 3),)
         self.assertEqual(tuple(current.capacity_refusal_streaks(190, 202, 18)), expected)
@@ -4241,10 +4420,11 @@ class SpotPriceEvidenceTests(CostFixture):
         error.sqlite_errorcode = sqlite3.SQLITE_CORRUPT_INDEX
         connect = sqlite3.connect
 
-        def open_index(database: str | Path, *, timeout: float, uri: bool = False) -> sqlite3.Connection:
-            if uri:
+        def open_index(database: str | Path, *, timeout: float = 5, uri: bool = False,
+                       check_same_thread: bool = True) -> sqlite3.Connection:
+            if uri and database != ':memory:':
                 raise error
-            return connect(database, timeout=timeout)
+            return connect(database, timeout=timeout, uri=uri, check_same_thread=check_same_thread)
 
         with (mock.patch.object(sqlite3, 'connect', side_effect=open_index),
               ThreadPoolExecutor(max_workers=1) as pool):
@@ -4273,7 +4453,7 @@ class SpotPriceEvidenceTests(CostFixture):
                         _ = index.write_bytes(b'damaged launch index')
                     else:
                         with closing(sqlite3.connect(index)) as connection, connection:
-                            connection.execute('UPDATE segments SET rows = ?', (b'{"time": 15}\n',)).close()
+                            connection.execute('UPDATE rows SET slim = ?', ('{"time": 15}',)).close()
                     expected = tuple(reversed(ledger.all_gate_launches(self.state)))
                     snapshot = pool.submit(reader.read_ranking_launch_history, 60, lambda: 30).result()
                     self.assertEqual(tuple(snapshot.records), expected)
