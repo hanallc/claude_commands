@@ -783,7 +783,7 @@ The current and base graphs share one cache read and one cache update.
 The selector extracts missing base facts only when it builds the base graph for a removed Python file.
 The parent reads the missing source text and sorts it by length, longest first.
 The parent assigns each path to the slice with the lowest total text length.
-`affected.extract.processes` sets the worker count. `config/gate.conf` sets this value to eight.
+`affected_tests.extract.processes` sets the worker count. `config/gate.conf` sets this value to eight.
 The parent starts all workers before it sends any source text.
 Each worker receives its slice and sends one list of indexed results through its own pipe.
 The worker code and the fact extractor are in `scripts/production/source_facts.py`, so a spawn worker imports only that module.
@@ -808,7 +808,7 @@ The selection skips records from `mac-linux`.
 A changed config file selects each module that reads it in its source or in its config read record. A module with no record is selected.
 A folder scan that the source facts cannot resolve, such as an `os.walk` over a computed folder, matches every changed file.
 A module with both a folder scan record and a content read record uses those records in place of its unresolved scans.
-The newest full run with records must be inside `affected.record_max_age_hours` (`config/gate.conf`, 48 hours).
+The newest full run with records must be inside `affected_tests.record_max_age_hours` (`config/gate.conf`, 48 hours).
 With older records or no such full run, a tree with an unresolved scan runs the full suite.
 The reason is `read records are <h> h old; limit 48 h` or `no full run has read records`.
 A replay supplies its own records and always uses them.
@@ -836,25 +836,17 @@ Types, admission, isolated reruns, and later checks on the merge keep their exis
 **Nightly.** `gate.py --nightly --merge-branch B [--production <showrunner name>] [--checkout DIR]` fetches `origin/B`.
 It uses the production's standing checkout through `copies.standing(owner, repo, copies.CommittedSource(commit))`.
 It runs all test modules and basedpyright over `NIGHTLY_TYPE_DIRS`, which names `scripts` and includes hooks.
-The 03:00 timer calls this path.
-Each green exit sends `nightly.result`.
-An exit before the checks end sends `nightly.not_run` and tells the production owner.
+When a run ends without a result, the gate tells the production owner.
+For `main`, the gate can also send `nightly.not_run`.
 This covers a failed fetch, a refused copy, a guest that took no run, and an interrupt.
-The result names the branch, finish time, type result and full test result.
-The failure push shows `Nightly check did not run`, the reason, and the next run time in the user's time zone.
+`nightly.not_run` shows `Nightly check did not run`, the reason, and the next run time in the user's time zone.
 The gate reads the schedule from `claude-nightly.timer`.
 The gate limits the reason so the next run time and footer fit in the push.
-Both pushes use need `note` and the key `nightly-result`.
-The gate sends the failure push without an action line.
-The timer keeps the `github-warmup` action line when GitHub credentials are cold.
-Silence keeps only the newest push on that key and delivers it when silence ends.
-The gate reads `nightly_result_push` and `nightly_result_modules` from `config/gate.conf` at use.
-`nightly_result_push=off` disables all nightly result pushes. The default is `on`.
-Only a run of `main` sends these pushes, for `--nightly` and for the daily type check.
-A run of another branch is a test run: the gate prints that it sent no push, and the production owner still gets each notice.
-`nightly_result_modules=8` limits the failed test modules named before `and N more`.
-A push failure does not change the gate result, marker or showrunner notice.
-The timer script handles notifications for failures before `gate.py` starts.
+`nightly.not_run` uses need `note` and the key `nightly-result`.
+Silence keeps the newest push on that key and delivers it when silence ends.
+The gate omits the action line. The timer sends its own push with the `github-warmup` action when GitHub credentials are cold.
+The gate reads `nightly_result_push` from `config/gate.conf` before it sends either nightly push.
+The default is `on`. Use `off` to disable the gate's nightly pushes.
 The checkout retains its ignored build files and holds the copies busy lock during the run.
 The caller's local branches, HEAD and edits stay unchanged.
 Git disables terminal credential prompts and uses SSH batch mode.
@@ -865,8 +857,7 @@ The marker records the tree, UTC time and failed modules.
 While the marker exists, every full gate run uses all modules until one passes.
 An unreadable marker also requires all modules in full gate runs.
 A failure of only the type check removes an existing marker and does not require full test runs.
-Every red nightly waits for the result lock before it saves its result.
-It then notifies the production owner through the existing messaging path.
+The gate sends the production owner a notice when the nightly run fails.
 `nightly_owner` selects the owner for both the standing checkout and the notice.
 The gate sends each author unit its own type diagnostics.
 Git blame identifies the commit for each diagnostic on the tested tree.
@@ -876,11 +867,11 @@ The gate skips main integration receipts and commits already present in the merg
 The gate reads the receipt file without a lock and skips incomplete rows.
 The gate uses the producer ID saved for the merge.
 When the merge has no producer record, the gate matches the receipt's plan to a unit under the production owner.
-When every diagnostic reaches its author and the tests pass, the gate assigns the result to the unit with the most diagnostics.
 Each unit notice shows up to 20 diagnostic lines and counts any omitted lines.
 The gate caps each diagnostic line at 512 bytes.
 
 **Daily type check.** `copies.py basedpyright --repo DIR --production <showrunner> [--branch B]` type checks `origin/B` through the queue. The default branch is `main`.
+The `claude-nightly.service` job runs this command on `main` at 03:00.
 It fetches `origin/B` with no credential prompt.
 It runs `./scripts/lib/py scripts/production/gate.py --types-only --merge-branch B --production <showrunner>` in a copy of that commit.
 The copy's own gate script lets the queue place the run on AWS.
@@ -897,10 +888,10 @@ The AWS result check accepts one type check job only when the request names `typ
 Other AWS gate runs check types on natedev, as before.
 When an AWS box returns no type check (no tools, a failed install, or an unread natedev version), natedev runs it after the box result.
 The Mac Linux guest refuses the run when it cannot install the type checker, for example when `type_checker_heap_mib` is not usable.
-A green run sends `nightly.result`, with the tests shown as `not part of this check`.
-A red run uses the nightly red path: each author unit gets its type diagnostics, and the production owner gets the notice.
-The notice says that the run checks types only. A types-only red does not write or remove the full-required marker.
-A run with no result sends `nightly.not_run` and tells the production owner.
+A successful type check sends no result push.
+The gate sends type diagnostics to the author units and a failure notice to the production owner.
+A type-only failure leaves the full-required marker as it is.
+A run with no result follows the `nightly.not_run` rules above.
 The owner notice names the job, the error line and the log place.
 The log place is `journalctl [--user] -u <service>` from `/proc/self/cgroup`, or the process id outside a service.
 These runs have no result: a failed fetch, a refused or failed copy, a refused placement, a gate failure before the check ends, and a placement exit.
@@ -909,23 +900,19 @@ The queue reads the gate job of the `copies.py basedpyright` owner as its gate c
 The notice names the files and gives a `basedpyright` command.
 When the file list exceeds 512 bytes, the notice shows part of the list and gives the command for all of `scripts`.
 The notice to the production owner also shows up to 20 lines from the list of author units and their diagnostics.
-`${GATE_STATE_DIR:-~/.local/state/gate}/nightly-red/<id>.json` stores each red result.
-The record holds the branch, tree, finish time, failure lines, receipt time, assignment, push acceptance, and last owner alert.
+Only a failed type check on `main` from `claude-nightly.service` creates a row in `${GATE_STATE_DIR:-~/.local/state/gate}/nightly-red/<id>.json`.
+The record stores the branch, tree, finish time, failure lines, receipt time, assignment, push state, and last owner alert.
 The receipt time records successful delivery to the production owner.
-An unconfirmed notice keeps its receipt state empty.
-When a result needs manual assignment, the notice names the failed test files and includes the result ID.
-After assignment, run `gate.py nightly-assigned --result ID --unit UNIT`.
+When all diagnostics reach their authors, the gate assigns the result to the unit with the most diagnostics.
+When the result needs manual assignment, the production owner receives the result ID.
+Record the assignment with `gate.py nightly-assigned --result ID --unit UNIT`.
 The command accepts a unit director of any production.
 `UNIT` accepts the staff ID, a `<production>/<unit>` path, or the name of an sdlc unit.
 The command confirms receipt if the original notice has no delivery confirmation.
-It saves the assignment before it sends `nightly.assigned`.
-The push shows the title `Nightly check failed` and one body line that names the assigned unit.
-A rerun prints `unchanged` after the sender accepts the push.
-Both automatic and manual assignment send a user push.
-The push names the assignee when the receipt is confirmed.
-If automatic assignment has no confirmed receipt, the push shows the nightly result without a receipt time.
-An unassigned red result never sends a user push.
-`gate.py nightly-check` alerts the production owner when an unassigned result reaches its deadline.
+An assignment prevents any future push for that result.
+`gate.py nightly-check` sends one `nightly.result` push for each failure that stays unassigned through the assignment window.
+The push shows the title `Nightly check failed`.
+The check processes due pushes before it alerts the production owner about unassigned results.
 The alert repeats once in each later deadline window until the fix is assigned.
 `nightly_assign_minutes=30` sets that window in `config/gate.conf`.
 The alert uses the key `gate-nightly-unassigned:<id>` and names the `nightly-assigned` command.
@@ -933,13 +920,11 @@ A failed alert stays due, and the next check sends it again.
 The existing `scripts/maintenance/herdr_upkeep.py` job runs this check every 120 seconds.
 It checks results before it restores terminal sessions.
 Assignment and the check use the same file lock.
-A failed push keeps the result pending.
-The next `nightly-check` retries the push for each assigned result with pending delivery.
-Each red result uses the key `nightly-result:<id>`.
+If a push fails, the next check retries it while the result stays unassigned.
+Each result push uses need `note` and a separate key, `nightly-result:<id>`.
 The sender suppresses a second accepted push for the complete `datetime` range.
 This also prevents another push when the gate cannot save its acceptance state.
 Silence retains each red result separately.
-Green and not-run pushes keep the existing `nightly-result` key.
 The type-failure notice includes the first 20 diagnostic lines, the count of omitted lines, and the checker summary.
 Without a calling session, the gate finds the registered production for the merge branch to select its standing checkout.
 `--production <showrunner name>` can name the production explicitly.
@@ -1327,6 +1312,9 @@ A filing failure holds the undecided checkpoints before publication.
 The group records a return separately from a delivery.
 
 Resend the same batch to resume its saved group.
+After each group gate or publication attempt, the runner loads the installed code and resumes the saved group.
+The runner reuses the saved gate result unless the base or gate policy changed.
+It retains the merge lock across this reload.
 A resumed publication checks origin before it retries a push.
 An accepted push resumes at promotion or completion.
 A search limit resumes from the saved position when main and the base are the same.
@@ -1409,6 +1397,10 @@ New files can be selected.
 The command applies the patch with `git apply --3way`.
 It sends the selected test modules and changed Python imports to the queue in one `gate.py --tests-only` call.
 The gate runs the tests and imports from the candidate commit.
+Each attempt uses `check_time_limit_seconds` for the queue wait and the gate run together.
+At the limit, Fast Track sends SIGTERM to the gate and waits up to `GATE_CLEANUP_SECONDS`.
+If the gate stays active, Fast Track sends SIGKILL to its process group.
+The copy stays reserved until gate recovery finishes.
 The gate uses the assigned target's limits and checks the tripwire markers.
 An empty test helper can pass discovery.
 A failed package import fails the gate.

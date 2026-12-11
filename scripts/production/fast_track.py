@@ -8,12 +8,13 @@ except FileNotFoundError:
     pass
 
 import argparse
-from collections.abc import Generator
-from contextlib import contextmanager
+from collections.abc import Callable, Generator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 import fcntl
 import fnmatch
+from functools import partial
 import hashlib
 import json
 import locale
@@ -21,13 +22,15 @@ import os
 from pathlib import Path
 import re
 import shlex
+import signal
 import subprocess
 import sys
+import threading
 import time
 from typing import Literal, TypedDict, cast
 from uuid import uuid4
 
-from scripts.lib import build_folders, conf
+from scripts.lib import build_folders, cancellation, conf, process_group
 from scripts.lib.copy_record import CopyError
 from scripts.lib.command_locks import COMMAND_LOCKS
 from scripts.lib.atomic_file import write_text_atomic
@@ -36,6 +39,8 @@ from scripts.production.gate_modules import FAST_TRACK_IMPORTS, read_import_path
 
 
 CHECK_ENV_EXCLUSIONS = ("PYTHONUNBUFFERED", "REFUSAL_WATCH_INVENTORY", "STAFF_OPERATION_FD")
+CHECK_LIMIT_REFUSAL = "over the fast-track time limit; use the normal path"
+GATE_CLEANUP_SECONDS = 10
 
 
 class Refused(Exception):
@@ -50,6 +55,7 @@ class PublishedFailure(Exception):
 class FastTrackLimits:
     max_changed_lines: int
     max_files: int
+    check_time_limit_seconds: float
     max_push_attempts: int
     refused_paths: tuple[str, ...]
 
@@ -117,6 +123,7 @@ def limits(settings_read: conf.ConfigRead) -> FastTrackLimits:
     return FastTrackLimits(
         max_changed_lines=settings_read.whole("max_changed_lines"),
         max_files=settings_read.whole("max_files"),
+        check_time_limit_seconds=settings_read.number("check_time_limit_seconds"),
         max_push_attempts=settings_read.whole("max_push_attempts"),
         refused_paths=settings_read.words("refused_paths"),
     )
@@ -361,35 +368,93 @@ def mark_reviewed(unit: str, commits: list[str], review_pass: str) -> None:
                 save_attempt(path, attempt)
 
 
-def check_modules(repo: Path, commit: str, owner: str, modules: set[Path], imports: tuple[str, ...]) -> None:
+def wait_for_check_gate(process: subprocess.Popen[str], tree: Path, terminate: Callable[[], None], *,
+                        deadline: float, state: Path) -> int:
+    try:
+        status = process.wait(timeout=max(0, deadline - time.monotonic()))
+    except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+        with cancellation.defer_cleanup_signals():
+            terminate()
+            try:
+                _ = process.wait(timeout=GATE_CLEANUP_SECONDS)
+            except subprocess.TimeoutExpired:
+                with suppress(ProcessLookupError):
+                    process_group.send_process_group(process.pid, signal.SIGKILL)
+                _ = process.wait()
+            recover_check_gate(tree, state)
+        if isinstance(error, KeyboardInterrupt):
+            raise
+        raise Refused(CHECK_LIMIT_REFUSAL) from error
+    if time.monotonic() >= deadline:
+        recover_check_gate(tree, state)
+        raise Refused(CHECK_LIMIT_REFUSAL)
+    return status
+
+
+def recover_check_gate(tree: Path, state: Path) -> None:
+    identity = hashlib.sha256(os.fsencode(tree.resolve())).hexdigest()
+    recovery_directory = state / "active-runs" / identity
+    if recovery_directory.is_dir():
+        from scripts.production import gate as gate_runner
+        from scripts.production.gate_modules import GateRefused
+
+        try:
+            gate_runner.recover_gate_directory(recovery_directory, own_directory=recovery_directory)
+        except (OSError, GateRefused) as error:
+            raise Refused(f"fast-track time limit; gate cleanup failed: {error}") from error
+
+
+def check_modules(repo: Path, commit: str, owner: str, modules: set[Path], imports: tuple[str, ...],
+                  deadline: float) -> None:
     from scripts.build_queue.first_step import FirstStepRefused
     from scripts.copies import copies
+    from scripts.production import land_runs
 
-    gate_script = "scripts/production/gate.py"
-    if imports and "FAST_TRACK_IMPORTS" not in (repo / gate_script).read_text(encoding="utf-8"):
-        raise Refused("The candidate gate cannot check imports. Merge main first.")
-    command = ["./scripts/lib/py", gate_script, "--tests-only"]
+    command = ["./scripts/lib/py", "scripts/production/gate.py", "--tests-only"]
     for module in sorted(modules):
         if not module.is_relative_to("scripts") or len(module.parts) < 3:
             raise Refused(f"test module must be in a suite folder under scripts/: {module}")
         command.extend(("--module", module.relative_to("scripts").as_posix()))
     args = copies.CopyArguments(repo=str(repo), owner=owner)
+    state = land_runs.state_dir().resolve()
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise Refused(CHECK_LIMIT_REFUSAL)
+    timer = threading.Timer(min(remaining, threading.TIMEOUT_MAX), signal.pthread_kill,
+                            (threading.get_ident(), signal.SIGTERM))
     excluded = {key: os.environ.pop(key) for key in CHECK_ENV_EXCLUSIONS if key in os.environ}
     try:
-        assignments = {FAST_TRACK_IMPORTS: json.dumps(imports)} if imports else None
-        status = copies.run_copy(args, command, copies.CommittedSource(commit), copies.NO_MERGE,
-                                 assignments=assignments)
+        assignments = {"GATE_STATE_DIR": str(state)}
+        if imports:
+            assignments[FAST_TRACK_IMPORTS] = json.dumps(imports)
+        # Install the handler before the timer can stop copy preparation.
+        with copies.term_ends_run():
+            try:
+                cancellation.start_masked_thread(timer)
+                status = copies.run_copy(args, command, copies.CommittedSource(commit), copies.NO_MERGE,
+                                         assignments=assignments,
+                                         wait_for_gate=partial(wait_for_check_gate, deadline=deadline, state=state))
+            finally:
+                with cancellation.defer_cleanup_signals():
+                    timer.cancel()
+                    if timer.ident is not None:
+                        timer.join()
     except copies.RunTerminated as error:
+        if time.monotonic() >= deadline:
+            raise Refused(CHECK_LIMIT_REFUSAL) from error
         raise Refused("the queued fast check was stopped") from error
     except FirstStepRefused as error:
         raise Refused(" ".join(str(error).splitlines())) from error
     finally:
         os.environ.update(excluded)
+    if time.monotonic() >= deadline:
+        raise Refused(CHECK_LIMIT_REFUSAL)
     if status:
         raise Refused(f"fast check failed (exit {status}): {' '.join(command)}")
 
 
 def fast_check(repo: Path, commit: str, owner: str, paths: list[str], config: FastTrackLimits) -> None:
+    deadline = time.monotonic() + config.check_time_limit_seconds
     check_paths(paths, config)
     python_paths = [Path(p) for p in paths if p.endswith(".py")]
     try:
@@ -403,7 +468,7 @@ def fast_check(repo: Path, commit: str, owner: str, paths: list[str], config: Fa
         for pattern in (f"test_{path.stem}.py", f"test_{path.stem}_*.py"):
             modules.update(p.relative_to(repo) for p in (repo / path.parent).glob(pattern))
     if modules or imports:
-        check_modules(repo, commit, owner, modules, imports)
+        check_modules(repo, commit, owner, modules, imports, deadline)
 
 
 def drop_recovery_refs(runner: GitRunner, repo: Path, prefix: str) -> None:

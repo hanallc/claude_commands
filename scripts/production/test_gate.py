@@ -56,8 +56,9 @@ from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.process_start import Gone, Started, Zombie, process_start
 from scripts.lib.socket_test_support import short_socket_address_examples
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import change_review, gate, promotion, staff
-from scripts.production.gate_modules import GateRefused, discover_test_modules
+from scripts.production.gate_modules import FAST_TRACK_IMPORTS, GateRefused, discover_test_modules
 from scripts.production.test_change_review import ProducerFixture
 from scripts.production.staff_test_support import (
     build_fixture_sessions, fixture_member, fixture_unit_location, isolated_source_readers, isolated_staff_file, source_environment,
@@ -1442,6 +1443,34 @@ Path({str(marker)!r}).write_text(merge)
         run.assert_called_once()
         self.assertIn("Change-Review-Item: L2467", self.git(self.checkout, "log", "-1", "--format=%B"))
 
+    def test_natedev_type_check_uses_the_configured_node_heap(self) -> None:
+        config = Path(self.environment["CONF_DIR"]) / "gate.conf"
+        _ = write_config_fixture(config, "type_checker_heap_mib=7168\n")
+        checker = self.bin / "node-options-checker"
+        self.write(checker, '#!/bin/sh\nprintf "%s\\n" "$NODE_OPTIONS" "0 errors, 0 warnings, 0 notes"\n')
+        checker.chmod(0o755)
+        self.environment["GATE_BASEDPYRIGHT"] = str(checker)
+        self.environment["NODE_OPTIONS"] = "--no-warnings"
+
+        result = self.run_gate("--types-only")
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("\n--no-warnings --max-old-space-size=7168\n", result.stdout)
+
+    def test_natedev_type_reservation_covers_the_configured_node_heap(self) -> None:
+        config = Path(self.environment["CONF_DIR"]) / "gate.conf"
+        _ = write_config_fixture(config, "type_checker_heap_mib=7168\n")
+        peaks = Path(self.environment["GATE_STATE_DIR"]) / "types_peak_mib.json"
+        gate.save_measures(peaks, {"scripts": 4500.0})
+
+        with mock.patch.object(gate.SampledRSSAdmission, "reserve", autospec=True,
+                               side_effect=gate.SampledRSSAdmission.reserve) as reserve:
+            result = self.run_gate("--types-only")
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        reserve.assert_called_once()
+        self.assertEqual(reserve.call_args.args[2], 7424)
+
     def test_only_a_main_checkpoint_push_submits_the_sweep(self) -> None:
         def publish_legacy(args: gate.GateArguments) -> Path:
             args.legacy_direct_main = args.merge_branch == "main"
@@ -1910,6 +1939,21 @@ gate.run_gate_suites = fail_suites
         self.assert_all_modules_started()
         self.assertRegex(result.stdout, r"(?m)^folder_from_the_checkout: OK \d+\.\d+s$")
         self.assertEqual(self.pass_records()[0]["suites"], ["folder_from_the_checkout"])
+
+    def test_natedev_import_failure_fails_the_prepared_gate(self) -> None:
+        path = "scripts/hooks/broken.py"
+        self.write(self.checkout / path, 'raise RuntimeError("fixture import failure")\n')
+        with (mock.patch.dict(self.environment, {"BUILDLOG_PREPARED_COPY": str(self.checkout),
+                                                 FAST_TRACK_IMPORTS: json.dumps([path]),
+                                                 "GATE_PYTHON": sys.executable}),
+              mock.patch.object(copies, "take_prepared_gate_handoff", return_value=True),
+              mock.patch.object(gate, "current_gate_placement", return_value=placed("natedev"))):
+            result = self.run_gate("--tests-only")
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 1, output)
+        self.assertIn(f"Python import failed: {path}", output)
+        self.assertIn("RuntimeError: fixture import failure", output)
+        self.assert_gate_released()
 
     @gate_suites("alpha", "beta", "gamma")
     def test_guest_report_prints_failure_tails_and_pending_modules(self) -> None:

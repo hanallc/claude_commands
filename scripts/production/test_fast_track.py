@@ -26,9 +26,10 @@ import unittest
 from unittest.mock import patch
 
 from scripts.lib import build_folders, conf, zone
-from scripts.build_queue import admission_client, admission_wire, first_step, placement, queue_place
+from scripts.build_queue import admission_client, admission_wire, first_step, placement
 from scripts.build_targets import gate_targets
 from scripts.direct.wait_for_test_state import wait_until
+from scripts.lib.process_supervisor import run as managed_run
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.production.merge_checkpoint_test_support import MergeCheckpointFixture
@@ -43,6 +44,7 @@ COMMAND = REPOSITORY / "scripts/production/fast_track.py"
 FAST_TRACK_LIMITS = {
     "max_changed_lines": "# whole: 1..\n",
     "max_files": "# whole: 1..\n",
+    "check_time_limit_seconds": "# range: 5e-324..\n",
     "max_push_attempts": "# whole: 1..\n",
     "fetch_lock_attempts": "# whole: 1..\n",
     "fetch_lock_wait_seconds": "# range: 0..\n",
@@ -94,6 +96,8 @@ class ChangedValueTests(unittest.TestCase):
 FIXTURE_GATE_RUNNER = '''import json
 import os
 from pathlib import Path
+import signal
+import subprocess
 import sys
 
 from scripts.aws_target import cloud_gate
@@ -112,13 +116,16 @@ def checked_gate_target(args):
 def run_guest(repo, *, assignment, selected, mode, module_time_limit_s, **options):
     destination = assignment.destination
     assert destination.target == "claude-aws"
-    request = cloud_gate.prepare_request(repo, Path(os.environ["FAST_TRACK_TEST_CONTROL"]) / "aws-request",
+    control = Path(os.environ["FAST_TRACK_TEST_CONTROL"])
+    request = cloud_gate.prepare_request(repo, control / "aws-request",
                                          mode, module_time_limit_s, selected=selected)
     with Path(os.environ["FAST_TRACK_TEST_EVENTS"]).open("a") as output:
         output.write(json.dumps({"kind": "gate", "cwd": str(repo),
                                  "modules": [name.removeprefix("scripts/") for name in request["modules"]],
                                  "imports": request.get("imports", []), "commit": request["commit"],
                                  "target": destination.target, "provider": destination.provider}) + "\\n")
+    if (control / "stall-gate").exists():
+        return stall_gate(repo, control)
     run = gate.run_suites(repo, mode=mode, machine=gate.WholeMachine(),
                           selected=gate.SelectedModules(tuple(request["modules"])),
                           imports=read_import_paths(request.get("imports", [])),
@@ -126,6 +133,26 @@ def run_guest(repo, *, assignment, selected, mode, module_time_limit_s, **option
                           time_limit=NoGateTimeLimit("the fixture has no gate history"))
     cloud_gate.validate_run_modules(run, request)
     return run
+
+def stall_gate(repo, control):
+    def record_term(number, frame):
+        (control / "gate-received-term").touch()
+
+    signal.signal(signal.SIGTERM, record_term)
+    worker = (
+        "import ctypes, os, signal, sys; from pathlib import Path; "
+        "ctypes.CDLL(None).prctl(1, 0, 0, 0, 0); "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "signal.alarm(int(os.environ['FAST_TRACK_FIXTURE_ALARM_SECS'])); "
+        "Path(sys.argv[1]).write_text(str(os.getpid())); signal.pause()"
+    )
+    subprocess.Popen([sys.executable, "-c", worker, str(control / "gate-group.pid")],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    job = gate.start_gate_job("sample", repo / "scripts/sample/test_item.py",
+                              [sys.executable, "-c", worker, str(control / "module-group.pid")],
+                              repo, dict(os.environ), control / "stalled-module.log")
+    job.process.wait()
+    raise AssertionError("The gate outlasted its cleanup limit")
 
 cloud_gate.route = run_guest
 gate.checked_gate_target = checked_gate_target
@@ -142,7 +169,7 @@ os.execv(shim, [shim, "-c", {FIXTURE_GATE_RUNNER!r}, "--repo", checkout, *sys.ar
 
 @contextmanager
 def fixture_queue() -> Generator[None]:
-    def place(request: admission_wire.PlacementRequest, _reason: str, **_options: object) -> admission_wire.Assignment:
+    def place(request: admission_wire.PlacementRequest) -> admission_wire.Assignment | admission_wire.PlacementWait:
         candidate, = request.constraints.candidates
         destination = candidate.destination
         if destination.target != "claude-aws" or destination.provider != "scaler":
@@ -152,14 +179,24 @@ def fixture_queue() -> Generator[None]:
             raise AssertionError(f"Expected the default AWS target: {targets}")
         if not isinstance(candidate.eligibility, placement.AllowedHost):
             raise AssertionError(f"The AWS target is not eligible: {candidate.eligibility}")
+        control = Path(os.environ["FAST_TRACK_TEST_CONTROL"])
+        if (control / "hold-placement").exists():
+            _ = (control / "waiting-episode").write_text(request.episode)
+            return admission_wire.PlacementWait(request.episode, request.since, 1, ())
         return admission_wire.Assignment(placement.PlacementAssignment(
             request.episode, "fixture-attempt", destination, request.constraints.source_key,
             request.owner, request.constraints.session, request.since,
         ))
 
+    def cancel(request: admission_wire.CancelPlacement) -> admission_wire.Ok:
+        control = Path(os.environ["FAST_TRACK_TEST_CONTROL"])
+        if (control / "hold-placement").exists():
+            _ = (control / "cancelled-episode").write_text(request.episode)
+        return admission_wire.Ok()
+
     with (patch.object(gate_targets, "is_claude_gate_source", return_value=True),
-          patch.object(queue_place, "wait_for_placement", side_effect=place),
-          patch.object(admission_client, "cancel_placement", return_value=admission_wire.Ok()),
+          patch.object(admission_client, "acquire_placement", side_effect=place),
+          patch.object(admission_client, "cancel_placement", side_effect=cancel),
           patch.object(admission_client, "_call", side_effect=AssertionError("Unexpected live queue request"))):
         yield
 
@@ -168,11 +205,32 @@ def fixture_cli(*arguments: str) -> list[str]:
     launcher = f"""import sys
 sys.path.insert(0, {str(REPOSITORY)!r})
 from scripts.production import fast_track
-from scripts.production.test_fast_track import fixture_queue
-with fixture_queue():
+from scripts.production.test_fast_track import fixture_gate_recovery, fixture_queue
+with fixture_queue(), fixture_gate_recovery():
     raise SystemExit(fast_track.main())
 """
     return [sys.executable, "-IB", "-c", launcher, *arguments]
+
+
+@contextmanager
+def fixture_gate_recovery() -> Generator[None]:
+    control = Path(os.environ["FAST_TRACK_TEST_CONTROL"])
+    if not (control / "stall-gate").exists():
+        yield
+        return
+    from scripts.production import gate
+
+    recover = gate.recover_gate_directory
+
+    def observe(directory: Path, *, own_directory: Path) -> None:
+        record, = directory.glob("*.json")
+        saved = cast(dict[str, str], json.loads(record.read_text()))
+        tree = Path(saved["repo"])
+        recover(directory, own_directory=own_directory)
+        _ = (control / "copy-state-after-recovery").write_text(build_folders.build_folder_state(tree))
+
+    with patch.object(gate, "recover_gate_directory", observe):
+        yield
 
 
 CHECK_PROBE = '''import fcntl
@@ -403,6 +461,17 @@ class FastTrackTests(MergeCheckpointFixture):
             output.write('{"kind":"second-test"}\\n')
 ''',
             "scripts/sample/test_unrelated.py": "raise AssertionError('full suite ran')\n",
+            "scripts/sample/retired.py": "VALUE = 'unused'\n",
+            "scripts/sample/test_retired.py": '''import os
+from pathlib import Path
+from threading import Event
+import unittest
+
+class RetiredTests(unittest.TestCase):
+    def test_slow_check(self):
+        Path(os.environ["FAST_TRACK_TEST_CONTROL"], "test-started").touch()
+        Event().wait(60)
+''',
             "scripts/production/gate.py": GATE_FIXTURE,
         }.items():
             self.write(self.checkout, path, content)
@@ -442,6 +511,7 @@ class FastTrackTests(MergeCheckpointFixture):
         _ = self.env.pop("FAST_TRACK_TEST_RECORD_GIT", None)
         self.settings = {
             "max_changed_lines": 100, "max_files": 10,
+            "check_time_limit_seconds": 120,
             "max_push_attempts": 2, "fetch_lock_attempts": 3, "fetch_lock_wait_seconds": 0,
             "refused_paths": ["scripts/production/add_unit.py", "scripts/production/gate.py",
                               "scripts/production/staff.py", "scripts/agents/*.py", "private-hooks/", "**/staff.json"],
@@ -516,8 +586,8 @@ enabled.mac-linux=off
 
     def command(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         if process_boundary_for_case(self):
-            return subprocess.run(fixture_cli(*arguments), cwd=self.unit,
-                                  env=self.env, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+            return managed_run(fixture_cli(*arguments), cwd=self.unit, env=self.env,
+                               timeout=TEST_HANG_GUARD_SECS)
         if (self.control / "stop-git").exists():
             return self.interrupted_command(arguments)
         return self.invoke_command(arguments)
@@ -1397,6 +1467,7 @@ enabled.mac-linux=off
         valid = self.settings.copy()
         invalid: dict[str, list[object]] = {
             "max_changed_lines": [0, -1, 1.5, "many", True], "max_files": [0, -1, 1.5, "many", True],
+            "check_time_limit_seconds": [0, -1, "1e400", "many", True],
             "max_push_attempts": [0, -1, 1.5, "many", True], "refused_paths": ["", "   "],
         }
         for key, values in invalid.items():
@@ -1466,6 +1537,85 @@ enabled.mac-linux=off
         self.assertEqual(result.stderr, "fast-track: No eligible gate target. The queue is closed.\n")
 
     @process_boundary
+    def test_check_limit_cancels_the_queue_wait(self) -> None:
+        self.settings["check_time_limit_seconds"] = 10
+        self.save_config()
+        (self.control / "hold-placement").touch()
+        self.change_module()
+        result = self.fast_track()
+        self.assert_refused(result)
+        self.assertEqual(result.stderr, "fast-track: over the fast-track time limit; use the normal path\n")
+        episode = (self.control / "waiting-episode").read_text()
+        self.assertEqual((self.control / "cancelled-episode").read_text(), episode)
+        self.assertEqual(self.observations("gate"), [])
+
+    @process_boundary
+    def test_check_limit_stops_test_modules_without_imports(self) -> None:
+        self.settings["check_time_limit_seconds"] = 20
+        self.save_config()
+        path = "scripts/sample/retired.py"
+        (self.unit / path).unlink()
+        result = self.fast_track(path)
+        self.assert_refused(result, "over the fast-track time limit; use the normal path")
+        run, = self.observations("gate")
+        self.assertEqual(run["modules"], ["sample/test_retired.py"])
+        self.assertEqual(run["imports"], [])
+        self.assertTrue((self.control / "test-started").exists())
+        self.assertEqual(self.build_folder_state(Path(str(run["cwd"]))), "free")
+
+    @unittest.skipUnless(sys.platform == "linux", "Gate recovery requires Linux")
+    @process_boundary
+    def test_check_time_limit_recovers_a_module_group_when_the_gate_stalls(self) -> None:
+        self.assert_stalled_gate_recovers(self.env["GATE_STATE_DIR"])
+
+    @unittest.skipUnless(sys.platform == "linux", "Gate recovery requires Linux")
+    @process_boundary
+    def test_check_time_limit_recovers_a_gate_with_relative_state(self) -> None:
+        self.assert_stalled_gate_recovers("gate-state")
+
+    def assert_stalled_gate_recovers(self, state: str) -> None:
+        self.env["GATE_STATE_DIR"] = state
+        self.env["FAST_TRACK_FIXTURE_ALARM_SECS"] = str(2 * TEST_HANG_GUARD_SECS)
+        self.settings["check_time_limit_seconds"] = 20
+        self.save_config()
+        (self.control / "stall-gate").touch()
+        self.change_module()
+        result = self.fast_track()
+        self.assert_refused(result, "over the fast-track time limit; use the normal path")
+        self.assertTrue((self.control / "gate-received-term").exists())
+        self.assert_check_process_exited(self.control / "gate-group.pid")
+        self.assert_check_process_exited(self.control / "module-group.pid")
+        recovery_root = self.unit / state / "active-runs"
+        self.assertTrue(recovery_root.is_dir())
+        self.assertEqual(list(recovery_root.glob("*/*.json")), [])
+        run, = self.observations("gate")
+        self.assertEqual((self.control / "copy-state-after-recovery").read_text(), "held")
+        self.assertEqual(self.build_folder_state(Path(str(run["cwd"]))), "free")
+
+    @unittest.skipUnless(sys.platform == "linux", "The exit check requires Linux")
+    @process_boundary
+    def test_check_limit_stops_a_running_import(self) -> None:
+        self.settings["check_time_limit_seconds"] = 20
+        self.save_config()
+        pid_file = self.control / "import.pid"
+        path = "scripts/sample/hang.py"
+        self.write(self.unit, path, f"""import os
+from pathlib import Path
+import signal
+
+signal.alarm({2 * TEST_HANG_GUARD_SECS})
+Path({str(pid_file)!r}).write_text(str(os.getpid()))
+signal.pause()
+""")
+        result = self.fast_track(path)
+        self.assert_refused(result, "over the fast-track time limit; use the normal path")
+        run, = self.observations("gate")
+        self.assertEqual(run["modules"], [])
+        self.assertEqual(run["imports"], [path])
+        self.assert_check_process_exited(pid_file)
+        self.assertEqual(self.build_folder_state(Path(str(run["cwd"]))), "free")
+
+    @process_boundary
     def test_gate_tripwire_markers_prevent_the_push(self) -> None:
         path = "scripts/sample/test_added.py"
         for marker, detail in (("build-tool-calls.jsonl", "a test started real cargo"),
@@ -1523,6 +1673,9 @@ signal.pause()
 ''')
         result = self.fast_track(path)
         self.assert_refused(result, "still running after 5 s, the module time limit")
+        self.assert_check_process_exited(pid_file)
+
+    def assert_check_process_exited(self, pid_file: Path) -> None:
         self.assertTrue(pid_file.exists(), "the limit must stop a running check")
         pid = int(pid_file.read_text())
 
@@ -1533,7 +1686,10 @@ signal.pause()
                 return True
 
         if not exited():
-            descriptor = os.pidfd_open(pid)
+            try:
+                descriptor = os.pidfd_open(pid)
+            except ProcessLookupError:
+                return
             try:
                 readable, _, _ = select.select([descriptor], [], [], TEST_HANG_GUARD_SECS)
                 self.assertTrue(readable, "the check descendant survived the limit")

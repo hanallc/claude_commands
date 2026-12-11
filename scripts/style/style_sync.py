@@ -134,6 +134,7 @@ def sync_notice(address: str, target: str, branch: str, tip: str) -> None:
         "--text", f"branch point {branch} moved to {tip[:7]}; sync.",
         "--key", f"style-sync:{target}",
         "--timeout", str(SEND_SECONDS), python_interpreter=PYTHON,
+        urgent=False,
     ), capture_output=True, text=True, check=False, timeout=send_budget.seconds(SEND_SECONDS))
     outcome = send_result.send_outcome(sent.returncode, sent.stdout)
     if isinstance(outcome, send_result.ConfirmedSendOutcome):
@@ -809,6 +810,7 @@ def handoff_notice(name: str, parent: str, checkpoint: str) -> HandoffDelivery:
     result = subprocess.run(session_send.send_argv("--to", address, "--from", name,
         "--text", f"hand-off {checkpoint}",
         "--timeout", str(SEND_SECONDS), python_interpreter=PYTHON,
+        urgent=False,
     ), capture_output=True, text=True, check=False, timeout=send_budget.seconds(SEND_SECONDS))
     outcome = send_result.send_outcome(result.returncode, result.stdout)
     if isinstance(outcome, send_result.ConfirmedSendOutcome):
@@ -895,6 +897,7 @@ def wake_waiters(repo: Path, ticket_id: str) -> None:
                 result = subprocess.run(session_send.send_argv("--to", address, "--from", name,
                     "--text", f"ticket {ticket_id} merged; refill.",
                     "--timeout", str(SEND_SECONDS), python_interpreter=PYTHON,
+                    urgent=False,
                 ), capture_output=True, text=True, check=False, timeout=send_budget.seconds(SEND_SECONDS))
                 if result.returncode:
                     raise Refusal(f"send.py: {failure_detail(result)}")

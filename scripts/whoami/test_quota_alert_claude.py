@@ -140,7 +140,9 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
 
         with (isolated_hard_stop(),
               mock.patch.object(accounts, "is_mac_stop_authority", return_value=False),
-              mock.patch.object(accounts, "move_target_sign_in", return_value=destination),
+              mock.patch.object(accounts, "move_target_sign_in",
+                                return_value=accounts.MoveTargetSignedIn(
+                                    destination, agent_accounts.LoginEndKnown(self.now + timedelta(days=7)))),
               mock.patch.object(accounts, "live_group_members", return_value={"units": [member]}),
               mock.patch.object(accounts, "move_sessions", return_value=()) as move):
             _ = self.alert([note], self.now, selection=selection)

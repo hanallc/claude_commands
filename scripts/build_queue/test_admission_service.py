@@ -9918,7 +9918,7 @@ class RoomAndSlotTests(unittest.TestCase):
         for hold, client_reason in (
             ("pressure", "memory pressure"),
             ("spacing", "another step just started; the queue waits a few seconds between starts"),
-            ("memory", "free memory"),
+            ("memory", "memory on natedev"),
             ("expired", "estimate expired"),
             ("unreadable", "memory reading unavailable"),
         ):
@@ -14957,23 +14957,36 @@ class CutoverServiceTests(unittest.TestCase):
                 self.assertEqual(row["test_phase_charge_use"], evidence)
                 self.assertFalse(fixture.server.reservations)
 
+    def owner_exit(self, fixture: AdmissionFixture, request: wire.AdmitRequest) -> None:
+        fixture.proc.kill(request.owner)
+        record = fixture.server.reservations[request.episode]
+        scope = Path(Path(record.sidecar).read_text())
+        _ = (scope / "cgroup.procs").write_text("")
+        _ = (scope / "cgroup.events").write_text("populated 0\n")
+        fixture.clock.advance(1)
+        fixture.server.run_once(0)
+
+    def test_the_pass_keeps_the_test_phase_charge_and_the_history_row_shows_it(self) -> None:
+        with AdmissionFixture() as fixture:
+            request, grant, _phase, need = self.phase_grant(fixture)
+            selected_at = fixture.clock.now()
+            _ = fixture.server.run_pass()
+            evidence: test_phase.TestPhaseChargeUse = {"bytes": math.ceil(3 * GIB * need.margin),
+                "selected_at": selected_at, "reservation_id": grant.reservation,
+                "need": gate.test_phase_need_record(need)}
+            self.assertEqual(fixture.server.reservations[request.episode].charge_use, evidence)
+            fixture.clock.advance(1)
+            _ = fixture.server.run_pass()
+            self.assertEqual(fixture.server.reservations[request.episode].charge_use, evidence)
+            self.owner_exit(fixture, request)
+            row, = fixture.history()
+            self.assertEqual(row["test_phase_charge_use"], evidence)
+
     def test_ramp_owner_exit_records_the_peak_without_inventing_charge_evidence(self) -> None:
         with AdmissionFixture() as fixture:
             request, grant, phase, need = self.phase_grant(fixture)
-            _ = fixture.server.run_pass()
-            inputs = fixture.server.last_inputs
-            assert isinstance(inputs, records.QueueInputs)
-            self.assertEqual(len(inputs.running), 2)
-            memory, = (step for step in inputs.running if gate.running_has_reservation(step))
-            self.assertEqual(memory.promise, 11 * GIB)
             self.assertIsInstance(fixture.server.reservations[request.episode].charge_use, test_phase.NoTestPhaseChargeUse)
-            fixture.proc.kill(request.owner)
-            record = fixture.server.reservations[request.episode]
-            scope = Path(Path(record.sidecar).read_text())
-            _ = (scope / "cgroup.procs").write_text("")
-            _ = (scope / "cgroup.events").write_text("populated 0\n")
-            fixture.clock.advance(1)
-            fixture.server.run_once(0)
+            self.owner_exit(fixture, request)
             row, = fixture.history()
             self.assertEqual((row["outcome"], row["test_phase_peak_bytes"]), ("owner_gone", 3 * GIB))
             self.assertEqual(gate.read_test_phase_need(row["test_phase_need"]), need)
