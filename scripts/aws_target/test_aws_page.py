@@ -733,6 +733,7 @@ class AwsPageSpendCardTests(unittest.TestCase):
                 self.assertEqual(today_readout['total_usd'], f'${Decimal(today_total):.2f}')
                 self.assertEqual(past_readout['total_usd'], f'${Decimal(past_total):.2f}')
                 self.assertEqual(month_tile.get('period'), '2026-12')
+                self.assertNotIn('inside', month_tile)
                 self.assertEqual(month_tile.get('readout'), {
                     'kind': 'month', 'total_usd': f'${card.total():.2f}', 'runs': 2, 'per_run': per_run})
 
@@ -1159,6 +1160,8 @@ class AwsCombinedTableTests(PageCostFixture):
     const monthTotal = cents(month.querySelector(".tile-row.total .n"));
     check(monthCosts.reduce((sum, cost) => sum + cost, 0) === monthTotal, "The month costs add up to the Total row");
     check(monthTotal === cents(month.querySelector(".tile-total .tile-usd")), "The month Total row matches the headline");
+    const monthLabels = [...month.querySelectorAll(".tile-parts .tile-part")].map(label => label.innerText);
+    check(monthLabels.join("|") === "6 runs", "The month headline shows the run count without a daily limit label");
     check(note(today).includes("estimate of the $20.00 daily limit"), "Today gives the estimate and daily limit");
     check(note(yesterday).includes("AWS bill so far (it can still change), of the $70.00 daily limit (the highest limit that day)"),
           "Yesterday gives the bill so far and that day's highest limit");

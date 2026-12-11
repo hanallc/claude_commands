@@ -112,8 +112,9 @@ class SpendTile(TypedDict):
     status: NotRequired[Literal['no spend day yet', 'no billed day yet']]
     # nate's words for the runs outside the daily limit; absent on a day with none.
     title: NotRequired[str]
-    # The label under `usd`, and the amount outside the daily limit beside it; absent on a card with no spend.
+    # Only day tiles label their headline amount as inside the daily limit.
     inside: NotRequired[str]
+    # Tiles with spend carry the amount outside the daily limit.
     outside: NotRequired['OutsidePart']
     # The Spend card uses these rows on load and refresh.
     breakdown: NotRequired[list['SpendRow']]
@@ -559,10 +560,7 @@ def card_tile(label: str, card: aws_spend.CardSpend, note: str, words: Sequence[
     if month_total is not None:
         breakdown.append({'label': outside['label'], 'usd': outside['usd'], 'kind': 'outside'})
     breakdown.append({'label': 'Total', 'usd': total, 'kind': 'total'})
-    tile: SpendTile = {
-        'label': label, 'usd': total, 'note': note, 'inside': 'inside the daily limit',
-        'outside': outside, 'breakdown': breakdown,
-    }
+    tile: SpendTile = {'label': label, 'usd': total, 'note': note, 'outside': outside, 'breakdown': breakdown}
     if words:
         tile['title'] = 'Outside the daily limit: ' + '; '.join(words)
     return tile
@@ -592,6 +590,7 @@ def day_tile(label: str, day: str, spend: aws_spend.Spend, *, past: bool = False
     card = unrounded.rounded()
     tile = card_tile(label, card, f'UTC {day}, {of_limit}. {runs}', outside.words)
     total_runs = max(found.runs, outside.runs)
+    tile['inside'] = 'inside the daily limit'
     tile['period'] = day
     tile['readout'] = {'kind': 'day', 'inside_runs': total_runs - outside.runs, 'outside_runs': outside.runs,
                        'runs': total_runs, 'total_usd': f'${card.total():.2f}',
