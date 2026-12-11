@@ -20,7 +20,7 @@ import time
 import unittest
 from unittest import mock
 from pathlib import Path, PurePosixPath
-from typing import final
+from typing import final, override
 from scripts.production.cli_fixture import production_paths
 from scripts.agents import pane_record
 from zoneinfo import ZoneInfo
@@ -30,7 +30,7 @@ from scripts.lib import land_main, main_publish
 from scripts.message import sessions
 
 from scripts.production.merge_checkpoint import promote, request_from
-from scripts.production import behavior_check, gate, merge_checkpoint, production_doc, promotion, showrunners, staff
+from scripts.production import behavior_check, gate, land_queue, merge_checkpoint, production_doc, promotion, showrunners, staff
 from scripts.production.staff_test_support import isolated_staff_file
 from scripts.agents import remote
 from scripts.production import change_review
@@ -629,6 +629,32 @@ class MergeCheckpointTests(MergeCheckpointFixture):
 
     def test_mac_promotion_failure_still_runs_and_reports_the_bump_gate(self) -> None:
         self.assert_bump_gate_survives_promotion_failure(mac_failure=True)
+
+    def test_mac_promotion_failure_completes_the_bump_claim(self) -> None:
+        self.prepare_bump_gate(red=False, blocked=False)
+        self.promotions = str(self.promote) + ", mac " + str(self.root / "mac-installed")
+        _ = (self.state / "mac-rc").write_text("1\n")
+        self.production_doc()
+        finished: list[bool] = []
+
+        @final
+        class Claim(land_queue.BumpExecution):
+            @override
+            def finish(self, *, refused: bool = False) -> None:
+                finished.append(refused)
+
+        @contextmanager
+        def held(claim_id: str, _arguments: list[str]) -> Generator[land_queue.BumpExecution]:
+            yield Claim(claim_id, ("example", "production"))
+
+        with mock.patch.object(land_queue, "run_bump_claim", side_effect=held):
+            result = self.run_checkpoint(self.checkpoint(), "--bump", "--bump-claim", "c" * 64)
+        self.assertEqual(result.process.returncode, 1, result.process.stdout)
+        self.assertIn("promote: failed", result.process.stdout)
+        tip = self.git("rev-parse", "production", cwd=self.origin)
+        _ = self.wait_bump_gate_runs(1)
+        _ = self.wait_bump_result(tip)
+        self.assertEqual(finished, [False])
 
     def assert_promotion_releases_lock_before_notices_and_mac(self, *, handoff: bool) -> None:
         self.promotions = str(self.promote) + ", mac " + str(self.root / "mac-installed")
