@@ -6683,9 +6683,18 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
 
             saved_items = {saved.item for saved in delivery_store.records_for_merge(merge)}
             pairs, sources = required_pairs(repo, merge, write_commits, saved_items)
-            listed = frozenset(_list_items_api().change_backfill_records().items)
-            missing = missing_pairs(pairs, sources, settled, listed)
-            if missing:
+            try:
+                listed = frozenset(_list_items_api().change_backfill_records().items)
+            except (ChangeReviewError, OSError, ValueError) as error:
+                # An unreadable List leaves the pairs unproven: a merge run that needs this merge holds, and a
+                # plain scan reports the List item elsewhere.
+                if limit is not None and merge in limit.required:
+                    problem_text = f"{short}: cannot read the List to check entries: {error}"
+                    print(f"change review: {problem_text}", file=sys.stderr)
+                    limit.incomplete.append(problem_text)
+                listed = None
+            missing = [] if listed is None else missing_pairs(pairs, sources, settled, listed)
+            if missing and listed is not None:
                 entries_now: list[PublicationChange] = []
                 for pair, entry in pair_entries(missing, sources):
                     # Each entry is its own publication, so no checkpoint of the merge replaces it.
