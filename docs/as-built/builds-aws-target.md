@@ -1381,6 +1381,10 @@ Reports and the AWS page read the checkpointed database when it is present and v
 They read newer rows from the journal and scan the journal if they cannot use the checkpoint.
 Reports and the AWS page never write to the state directory when reading launch history.
 The index selects recent rows by time and matches outcomes to launches by attempt ID.
+The index keeps one database row for each journal row, with its time, attempt, first launch and capacity fields.
+A read selects only the rows of its time window or its attempts through SQL.
+A run keeps no row in memory for each past start. It keeps only the journal rows after the indexed end.
+An index with the old layout fails the read, and the next ranking read rebuilds it from the journal.
 The index stores the file identity, end offset, and the offset and SHA-256 digest of the last complete indexed row.
 When the same file grows, the reader verifies that row before it decodes the new rows.
 The reader reads the source journal after a replacement, truncation, failed match, or index damage.

@@ -1784,8 +1784,9 @@ class GateWorker:
         unreachable: set[str] = set()
         refused_pools = {
             ledger.SpotQuotaPool(ledger.text(row, 'region'), ledger.spot_quota_class(ledger.text(row, 'instance_type')))
-            for row in (ledger.GateSpendingReader(self.book.directory).read_launch_history().records if resuming else ())
-            if row.get('attempt') == attempt and row.get('result') == 'refused'
+            for row in (ledger.GateSpendingReader(self.book.directory).read_launch_history().attempt_rows(attempt)
+                        if resuming else ())
+            if row.get('result') == 'refused'
             and row.get('error_code') in run_cost.QUOTA_REFUSALS
         }
         fresh_assignment = request.get('placement_claim') is not None

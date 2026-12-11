@@ -309,7 +309,9 @@ class GateRunPricingTests(ledger_test_support.CostFixture):
         launch = {**expiry, 'time': start - 55, 'result': 'launched', 'region': region}
         path = ledger.CostLedger(self.state).launch_history_path
         _ = path.write_text(json.dumps(expiry) + '\n')
-        with patch.object(json, 'loads', wraps=json.loads) as decode:
+        # Count journal line decodes. The index rows are read again for each window.
+        journal_row = ledger._journal_row  # pyright: ignore[reportPrivateUsage]
+        with patch.object(ledger, '_journal_row', wraps=journal_row) as decode:
             unmatched = run_cost.read_placement_run_history(self.state, now, values, policy, home)
             self.assertEqual(decode.call_count, 1)
             self.assertIn((size, home, mode), unmatched.run_history.evidence.latest_expiries)
