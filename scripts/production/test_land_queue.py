@@ -129,8 +129,6 @@ class LandQueueTests(unittest.TestCase):
         self.assertEqual(self._rows()[label]["batch"], batch)
         self.assertEqual(self.run_line("migrate", "--label", label, "--destination", "example",
                                        "--branch", "production", "--policy", "full"), (0, "", ""))
-        self.assertEqual(self.run_line("next"), (0, "", ""))
-        self._approve(label, commit)
         status, output, error = self.run_line("next")
         self.assertEqual((status, error), (0, ""))
         group = merge_group_record.load(output.strip())
@@ -580,6 +578,7 @@ class LandQueueTests(unittest.TestCase):
         returned = self._rows()[label]
         self.assertEqual(returned["commits"], [commit])
         self.assertIsNone(returned.get("approval"))
+        self.assertFalse(returned.get("bump"))
         land_queue.withdraw(label)
         self.assertNotIn(label, self._rows())
 
@@ -690,8 +689,6 @@ class LandQueueTests(unittest.TestCase):
         self.assertEqual((status, output), (1, ""))
         self.assertIn("commit", error)
         self.assertFalse(self._rows()[label].get("approval"))
-        self.assertIsNone(land_queue.claim_group())
-        self._approve(label, commit)
         self.assertEqual(self._claim().members[0].row.commit, commit)
 
     def test_add_records_the_producers_approval_for_its_commit(self) -> None:
@@ -730,7 +727,7 @@ class LandQueueTests(unittest.TestCase):
 
         self.assertEqual([(member.row.commit, member.approved_by) for member in group.members], [("a" * 40, "")])
 
-    def test_list_shows_approval_waits_after_other_holds_close(self) -> None:
+    def test_list_shows_no_wait_after_other_holds_close(self) -> None:
         self._private_list()
         label, commit = "unit l1", "a" * 40
         item = the_list.add(OTHER.id, "A queued change", owner=RUNNER.id, source="test", changes={"producer": OTHER.id})
@@ -744,10 +741,6 @@ class LandQueueTests(unittest.TestCase):
 
         _ = the_list.close(OTHER.id, blocker.id, "The test passes.", source="test")
 
-        self.assertEqual(self.run_line("list"),
-                         (0, f"1. unit l1: aaaaaaaaa (waits for approve by {OTHER.name})\n"
-                             + legacy, ""))
-        self._approve(label, commit)
         self.assertEqual(self.run_line("list"), (0, "1. unit l1: aaaaaaaaa\n" + legacy, ""))
 
     def test_replacing_a_free_row_clears_its_approval(self) -> None:
@@ -762,8 +755,6 @@ class LandQueueTests(unittest.TestCase):
         self.assertEqual(row.get("item"), "L2")
         self.assertEqual(row.get("invocation"), self._invocation(label, changed, "L2"))
         self.assertIsNone(row.get("approval"))
-        self.assertIsNone(land_queue.claim_group())
-        self._approve(label, changed)
         (member,) = self._claim().members
         self.assertEqual((member.row.commit, member.item), (changed, "L2"))
 
@@ -1221,7 +1212,7 @@ class LandQueueTests(unittest.TestCase):
 
         self.assertEqual(self._rows(), before)
 
-    def test_migrate_splits_a_legacy_batch_and_requires_each_approval(self) -> None:
+    def test_migrate_splits_a_legacy_batch_into_rows(self) -> None:
         first, second = "c" * 40, "d" * 40
         first_line = self._invocation("alpha l1", first, "L1")
         second_line = self._invocation("beta l2", second, "L2")
@@ -1241,12 +1232,8 @@ class LandQueueTests(unittest.TestCase):
         before = path.read_bytes(), path.stat().st_ino
         self.assertEqual(self.run_line(*migration), (0, "", ""))
         self.assertEqual((path.read_bytes(), path.stat().st_ino), before)
-        self.assertIsNone(land_queue.claim_group())
 
-        self._approve(label, first)
-
-        self.assertEqual([member.row.commit for member in self._claim().members], [first])
-        self.assertIsNone(self._rows()["example batch-2"].get("approval"))
+        self.assertEqual([member.row.commit for member in self._claim().members], [first, second])
 
     def test_phase_five_line_migrates_and_recovers_before_the_next_claim(self) -> None:
         group = self._phase_five_group()

@@ -830,7 +830,7 @@ def claim_group(*, retry_filing: RetryFiling | None = None, destination: tuple[s
         rows = [(row, entry) for row, entry in eligible if _target(row) == target]
         selected: set[BatchCommit] = {entry.row for _, entry in rows} if destination == target[:2] else set()
         if missing := [request.commit for request in requested if request not in selected]:
-            raise Refusal(f"Checkpoints that wait for a go or are outside the next group: {', '.join(missing)}.")
+            raise Refusal(f"Checkpoints outside the next group: {', '.join(missing)}.")
         if not rows:
             return None
         if recovery := _recoverable_group(groups):
@@ -935,7 +935,8 @@ class BumpExecution:
                 _save_bump({**claim, "merged": True})
                 return
             row = claim["row"]
-            returned: LineItem = {**row, "request_id": _request_id(row), "approval": None}
+            # A refused bump waits in the line as an ordinary row, so take-bump does not run it again at once.
+            returned: LineItem = {**row, "request_id": _request_id(row), "approval": None, "bump": False}
             if any(item["label"] == row["label"] for item in items):
                 returned["label"] = f"{row['label']}-{self.claim_id}"
             _save_bump({**claim, "returned": returned})
