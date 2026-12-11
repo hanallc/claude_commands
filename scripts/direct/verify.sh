@@ -2975,6 +2975,7 @@ cancel_tree_run() {
     local runner_pid status=$TREE_CHANGED_STATUS
     find_mac_runner_pid
     stop_tree_watch
+    if [[ "${PLACEMENT_CLIENT_ACTIVE:-0}" == 1 ]]; then interrupt_hold_wait; fi
     if [[ -n "$runner_pid" ]]; then
         # offload.py's TERM handler stops the remote run and releases its claim.
         collect_child "$runner_pid" TERM
@@ -4147,11 +4148,12 @@ placement_once() {
         cancel_tree_run
     fi
     wait "$HOLD_WAITER_PID" || status=$?
-    HOLD_WAITER_PID="" PLACEMENT_CLIENT_ACTIVE=0
+    HOLD_WAITER_PID=""
     if [[ -n "${TREE_WATCH_DIR:-}" ]]; then
         : > "$TREE_WATCH_DIR/state.tree_changed.workload"
         cancel_tree_run
     fi
+    PLACEMENT_CLIENT_ACTIVE=0
     reply=$(< "$HOLD_WAIT_DIR/placement-reply") || return $?
     if [[ -s "$wait_result" ]]; then
         case "$status" in
