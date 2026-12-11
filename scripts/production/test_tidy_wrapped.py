@@ -27,6 +27,7 @@ from scripts.lib.showrunner_state import state_root
 from scripts.buildlog import record as buildlog_record
 from scripts.notify import review as notify_review
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
+from scripts.lib.fork_test_support import forked_main
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production.staff_test_support import (
@@ -76,6 +77,10 @@ def process_paths(environment: Mapping[str, str]) -> Generator[None]:
 
 def production(status: str) -> str:
     return f"# Example\n\n> **Status: PRODUCTION — {status}.** One line.\n"
+
+
+def new_session() -> None:
+    _ = os.setsid()
 
 
 class TidyWrappedTests(unittest.TestCase):
@@ -844,7 +849,11 @@ class TidyWrappedTests(unittest.TestCase):
         mirror = copies.RemoteMirror(str(self.owner("done").id), copies.SelectedRepository("hana"), "mac",
                                      str(self.root / "mirrors/done"), "done-session")
         with local_mirror_removal_transport(self.root):
-            self.assertEqual(publish_mirror(mirror), 0)
+            # A test runner such as bwrap shares this process group, and the mirror record keeps the
+            # group of its publisher. A publisher in its own session leaves no runner in the lease group.
+            published = forked_main(lambda: publish_mirror(mirror), ["publish"], dict(os.environ), Path.cwd(),
+                                    timeout=TEST_HANG_GUARD_SECS, prepare=new_session)
+            self.assertEqual(published.returncode, 0, published.stdout + published.stderr)
             _ = tidy_wrapped.tidy("done", doc)
         self.assertFalse(Path(mirror.path).exists())
         self.assertFalse(copies.remote_record_path(mirror).exists())

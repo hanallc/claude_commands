@@ -3383,12 +3383,9 @@ def _scan_mirror_uses(prefixes: tuple[str, ...]) -> MirrorProcessScan:
     platform = sys.platform
     if platform == "linux":
         uses = tmp_sweep.process_paths("/proc", prefixes)
-        if isinstance(uses, tmp_sweep.ProcessUsesKnown) and uses.unreadable_cwd_pids:
-            # A sandbox such as bwrap hides the cwd of this process's own parents. They wait for this
-            # process, so they do not hold a mirror; only another unreadable member keeps the lease group.
-            ancestors = process_start.running_ancestor_starts().keys()
+        if isinstance(uses, tmp_sweep.ProcessUsesKnown):
             for pid in uses.unreadable_cwd_pids:
-                if pid in ancestors:
+                if pid == os.getpid():
                     continue
                 try:
                     unreadable_groups.add(os.getpgid(pid))

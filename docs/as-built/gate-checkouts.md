@@ -370,7 +370,6 @@ It classifies mirrors while it holds these leases.
 It releases busy mirrors and reports them as protected.
 `local_mirror_lease` scans after it acquires its own lease.
 An unreadable process in the recorded process group keeps the mirror busy.
-A parent of the checking process does not count: a sandbox such as bwrap hides the cwd of its parents.
 An unavailable scan also keeps the mirror busy.
 The lsof scanner accepts output only with exit status 0 or 1.
 Every other status makes the scan unavailable.
