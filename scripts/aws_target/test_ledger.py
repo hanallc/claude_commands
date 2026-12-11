@@ -4163,7 +4163,8 @@ class SpotPriceEvidenceTests(CostFixture):
             notes.clear()
             self.assertEqual(first['notes'], [{'message': 'original'}])
             second, = reader.read_snapshot().recent_launches(5, 11)
-            self.assertEqual(second, first)
+            # Each read decodes a new private row from the journal.
+            self.assertEqual(second, {'time': 10, 'notes': [{'message': 'original'}]})
             self.assertEqual(tuple(reader.read_snapshot().recent_launches(11, 21)), ())
             self.assertEqual(decode.call_count, 4)
             write_text_atomic(path, '{"time": 20, "notes": ["new"]}\n')
@@ -4242,6 +4243,7 @@ class SpotPriceEvidenceTests(CostFixture):
             updated = reader.read_launch_history()
             self.assertEqual(decode.call_count, 2)
             self.assertEqual(tuple(updated.records), (first, second))
+            self.assertEqual(decode.call_count, 4)
 
     def test_journal_rebuilds_after_the_last_indexed_row_changes_before_growth(self) -> None:
         path = ledger.CostLedger(self.state).launch_history_path
