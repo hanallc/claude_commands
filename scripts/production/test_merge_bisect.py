@@ -730,6 +730,27 @@ class MergeBisectTests(unittest.TestCase):
         self.assertEqual({(event.entry.tree, event.state.name) for event in bisect.results(plan).events},
                          {("first-tree", "UNEXPLAINED"), ("part-tree", "INTERMITTENT")})
 
+    def test_main_move_keeps_a_row_that_failed_alone_as_a_candidate(self) -> None:
+        # Group 7 (Dec 11): main moved before the confirm runs, and each move dropped the row that failed alone.
+        # The row then never returned. A move keeps it and checks it on the new main first; the split parts stay.
+        fixture = _GateTable(("A", "B", "C", "D"), bad={"A": "X"})
+        plan = fixture.start()
+        while "A" not in plan.candidates:
+            action = bisect.next_action(plan)
+            assert isinstance(action, bisect.Run)
+            plan = fixture.observe(plan, action)
+        fixture.in_base["N"] = frozenset()
+        boundary = len(fixture.runs)
+        moved = bisect.main_moved(plan, "N", _SCOPE)
+        self.assertEqual(moved.candidates, ("A",))
+        plan = fixture.finish(moved)
+        self.assertEqual([(record.run.purpose, record.run.rows) for record in fixture.runs[boundary:]],
+                         [(bisect.Purpose.MAIN, ()), (bisect.Purpose.CONFIRM_MAIN, ("A",)),
+                          (bisect.Purpose.CONFIRM_MAIN, ("A",)), (bisect.Purpose.BISECT, ("B",)),
+                          (bisect.Purpose.BISECT, ("C", "D"))])
+        self._outcomes(plan, A=bisect.Outcome.SENT_BACK, B=bisect.Outcome.MERGED, C=bisect.Outcome.MERGED,
+                       D=bisect.Outcome.MERGED)
+
     def test_main_move_discards_publication_and_checks_new_main_first(self) -> None:
         fixture = _GateTable(("A", "B"), table={
             (_MAIN, ("A", "B")): (_red("X"),),
