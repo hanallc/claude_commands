@@ -3064,6 +3064,7 @@ class LedgerTests(CostFixture):
 
     def test_overdue_read_notice_uses_the_latest_attempt_and_keeps_the_last_good_time(self) -> None:
         self.replace('cost_explorer_interval_seconds', '60')
+        self.replace('price_refresh_seconds', '60')
         self.replace('refresh_interval_s', '45')
         good = instant('2026-01-15T18:00:00+00:00')
         failed = instant('2026-01-15T18:01:22+00:00')
