@@ -3509,7 +3509,7 @@ def _select_observed_phase(
         refused_tickets.add(ticket_id)
 
     def assign_for_refill(ticket_id: str) -> bool:
-        if ledger.assign_refill_ticket(ticket_id, branch):
+        if ledger.assign_refill_ticket(ticket_id, branch) is None:
             return True
         refused_tickets.add(ticket_id)
         return False
@@ -4035,19 +4035,7 @@ def _discard_finished_phases(ledger: style_ledger.Ledger, plan: Path, original: 
     return text
 
 
-class _DecisionReadsDiffer(Exception):
-    """The refill needs a new selection from the Python writer."""
-
-
 def _next_phase(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch) -> NextPhase:
-    try:
-        return _next_phase_attempt(unit, plan, repo, run)
-    except _DecisionReadsDiffer:
-        return _next_phase_attempt(unit, plan, repo, run, python_only=True)
-
-
-def _next_phase_attempt(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch, *,
-                        python_only: bool = False) -> NextPhase:
     plan, repo = plan.expanduser().resolve(), repo.expanduser().resolve()
     resolver = session_staff.RowResolver(staff.snapshot())
     config = style_config.config_for_unit(unit, resolver.record)
@@ -4101,13 +4089,9 @@ def _next_phase_attempt(unit: str, plan: Path, repo: Path, run: Path | NoWorkerD
                     restore_ticket_worker(run, row.worktree, plan, ticket["id"], paths)
                 else:
                     times.call("publication", restore_ticket_worker, run, row.worktree, plan, ticket["id"], paths)
-        if not python_only and style_config.refill_selection() == style_config.ReaderSource.RUST:
-            try:
-                return _rust_next_phase(RustRefill(ledger, row, config, doc, plan, repo, text, settings.first_files, limit),
-                                        resolver.record, at_capacity=len(assigned) >= limit)
-            except style_next_adapter.RefillNeedsReselection:
-                # The Python selector parks refused findings before it creates a new ticket.
-                pass
+        if style_config.refill_selection() == style_config.ReaderSource.RUST:
+            return _rust_next_phase(RustRefill(ledger, row, config, doc, plan, repo, text, settings.first_files, limit),
+                                    resolver.record, at_capacity=len(assigned) >= limit)
         waiting = tuple(ticket for ticket in opened if ticket["state"] == "checkpointed")
         if len(waiting) >= 2:
             ticket = waiting[0]
@@ -4294,33 +4278,47 @@ def _rust_next_phase(refill: RustRefill, record: staff.StaffSnapshot, *, at_capa
 
     with style_ledger.refill_lock(refill.repo):
         if at_capacity:
-            unread = style_next_adapter.BoardNotRead()
             state = _selection_state(ledger, row, refill.config, refill.doc, refill.repo, refill.first_files,
-                                     refill.limit, lambda: unread, record)
+                                     refill.limit, style_next_adapter.BoardNotRead(), record)
+        else:
+            state = state_with_board()
+        refused_new_work: dict[str, str] = {}
+        while True:
             reply = style_next_adapter.run_cargo_style("next", refill.repo, ledger.database, unit, state)
             # A ticket can leave assignment before Rust reads it. Read the board if selection needs it.
-            if unread.required_by(reply):
-                reply = style_next_adapter.run_cargo_style("next", refill.repo, ledger.database, unit,
-                                                           state_with_board())
-        else:
-            reply = style_next_adapter.run_cargo_style("next", refill.repo, ledger.database, unit,
-                                                       state_with_board())
-        observed = style_next_adapter.observation(reply["observed"])
-        if times is None:
-            return _publish_rust_reply(refill, reply, observed)
-        return times.call("publication", _publish_rust_reply, refill, reply, observed)
+            if isinstance(state.board, style_next_adapter.BoardNotRead) and state.board.required_by(reply):
+                state = state_with_board()
+                continue
+            observed = style_next_adapter.observation(reply["observed"])
+            added = {style_reader.json_text(ticket["id"]): json.dumps(
+                         {key: value for key, value in ticket.items() if key != "id"}, sort_keys=True)
+                     for effect in style_next_adapter.reply_list(reply, "effects") if effect["kind"] == "ticket_add"
+                     for ticket in (style_reader.json_object(effect["row"]),)}
+            # A new ticket can request the same work under a different ID after a drop.
+            repeated_refusal = next((refused_new_work[work] for work in added.values() if work in refused_new_work), None)
+            try:
+                if times is None:
+                    return _publish_rust_reply(refill, reply, observed, repeated_refusal=repeated_refusal)
+                return times.call("publication", _publish_rust_reply, refill, reply, observed, repeated_refusal=repeated_refusal)
+            except style_next_adapter.RefillNeedsReselection as refusal:
+                if refusal.ticket in added:
+                    refused_new_work[added[refusal.ticket]] = str(refusal)
+                state = state_with_board()
 
 
-def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: style_next_adapter.Observation) -> NextPhase:
+def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: style_next_adapter.Observation, *,
+                        repeated_refusal: str | None = None) -> NextPhase:
     ledger, row = refill.ledger, refill.row
     context = style_next_adapter.EffectContext(ledger, row.worktree)
     branch_point = refill.config.route.branch_point
     phase_files: dict[Path, bytes] = {}
+    digests = (style_next_adapter.DecisionDigests(ledger.database)
+               if isinstance(observed.ledger_revision, style_next_adapter.PresentLedgerRevision) else None)
     with ledger.selection_write():
         live = style_next_adapter.live_observation(refill.repo, ledger, branch_point, row.branch)
         reported = reply.get("decisions_read")
         if reported is None:
-            raise _DecisionReadsDiffer
+            raise style_next_adapter.StaleSelection("stale selection: cargo style next omitted its decision reads")
         reads: list[style_next_adapter.DecisionInput] = []
         unit = str(row.staff_id)
         families = refill.config.assignment(row.unit).families
@@ -4330,22 +4328,26 @@ def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: 
         try:
             _ = _refill_decisions(style_config.proposals_folder(refill.doc), ledger.unit_name(unit), reads=reads, direct=direct)
         except (OSError, Refusal, UnicodeError) as error:
-            raise _DecisionReadsDiffer from error
-        if not style_next_adapter.decisions_match(reported, reads):
-            raise _DecisionReadsDiffer
+            raise style_next_adapter.StaleSelection(f"stale selection: cannot verify cargo style decision reads: {error}") from error
+        if not style_next_adapter.decisions_match(reported, reads, digests=digests):
+            raise style_next_adapter.StaleSelection("stale selection: cargo style decision reads differ from the current inputs")
         style_next_adapter.check_current(observed, live)
+        if repeated_refusal is not None:
+            return WaitingForSync(0, f"cargo style selected the same refused work again ({repeated_refusal})")
         style_next_adapter.apply_effects(context, style_next_adapter.reply_list(reply, "effects"))
         for note in style_next_adapter.reply_list(reply, "notes"):
             print(_note_line(note))
         outcome = _rust_outcome(reply, refill, write=phase_files.__setitem__)
     for path, content in phase_files.items():
         atomic_write(path, content)
+    if digests is not None:
+        digests.save()
     return outcome
 
 
 def _selection_state(ledger: style_ledger.Ledger, row: UnitWorktree, config: style_config.StyleRepositoryConfig,
                      doc: Path, repo: Path, first_files: frozenset[str], limit: int,
-                     read_board: Callable[[], style_next_adapter.SelectionBoard],
+                     read_board: Callable[[], style_next_adapter.SelectionBoard] | style_next_adapter.BoardNotRead,
                      record: staff.StaffSnapshot) -> style_next_adapter.SelectionState:
     """The production inputs of one unit that `cargo style next` and `cargo style queue` read."""
     unit = str(row.staff_id)
@@ -4355,9 +4357,14 @@ def _selection_state(ledger: style_ledger.Ledger, row: UnitWorktree, config: sty
     families = config.assignment(row.unit).families
     scopes = family_pilot_scopes(doc, repo)
     times = style_next_adapter.next_stage_times.get()
-    holders = (unit_file_holders(repo, doc, ledger, unit) if times is None
-               else times.call("dirty_paths", unit_file_holders, repo, doc, ledger, unit))
-    board = read_board() if times is None else times.call("board", read_board)
+    if isinstance(read_board, style_next_adapter.BoardNotRead):
+        # A boardless reply ends before selection reads the files that other units hold.
+        holders: dict[str, frozenset[str]] = {}
+        board = read_board
+    else:
+        holders = (unit_file_holders(repo, doc, ledger, unit) if times is None
+                   else times.call("dirty_paths", unit_file_holders, repo, doc, ledger, unit))
+        board = read_board() if times is None else times.call("board", read_board)
     return style_next_adapter.SelectionState(
         unit=style_next_adapter.UnitIdentity(unit, row.unit, row.branch),
         branch_point=config.route.branch_point,

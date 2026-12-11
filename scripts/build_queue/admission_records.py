@@ -2859,7 +2859,8 @@ def behind_place(reason: BehindHead, waiting: Sequence[WaitingStep], *,
                 BlockerAbsentFromView())
 
 
-FREE_MEMORY_WAIT = "free memory"
+# List 2603: name the machine; "free memory" alone does not say what the step waits for.
+LOCAL_MEMORY_WAIT = "memory on natedev"
 
 
 def blocking_waiter_text(label: str, phrase: str = "") -> str:
@@ -2919,7 +2920,7 @@ def reason_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingStep]) -> 
         case NeedsMemory(attempt=RetryAfterMemoryStop()):
             return "retry after a memory stop: no room"
         case NeedsMemory():
-            return FREE_MEMORY_WAIT
+            return LOCAL_MEMORY_WAIT
         case placement.CargoFolderWait():
             return placement.CARGO_FOLDER_WAIT_REASON
         case GpuSlotWait():
