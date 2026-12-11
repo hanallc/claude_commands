@@ -21,6 +21,7 @@ from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
+from itertools import chain
 from pathlib import Path
 from threading import get_ident
 from time import time
@@ -29,7 +30,7 @@ from urllib.parse import quote, unquote
 from uuid import uuid4
 
 from scripts.lib import conf, file_lock, operation_deadline
-from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.lib.user_zone import user_zone
 
 if TYPE_CHECKING:
@@ -228,15 +229,17 @@ def review_batch_recipient(key: BatchRecipientKey) -> str:
 
 def migrated_batch_owner(session: str, unit: str) -> str | None:
     """Find the staff ID for a timer that names the old batch."""
-    paths = _legacy_hold_directory().glob(f"{MIGRATED_BATCH_PREFIX}*:{quote(session, safe='')}.json")
-    for path in paths:
+    separate = _legacy_hold_directory().glob(f"{MIGRATED_BATCH_PREFIX}*:{quote(session, safe='')}.json")
+    merged = (path for path in _batch_directory().glob("[!.]*.json")
+              if path.stem != session and not path.name.startswith(DIRECTOR_BATCH_PREFIX))
+    for path in chain(separate, merged):
         try:
             with read_and_format_review(path):
-                timer = _read_state(path).timer
+                timer = _read_batch_record(path).get("timer")
         except ReviewFileError as error:
             report_review_error(error)
             continue
-        if isinstance(timer, ScheduledProducerTimer) and timer.unit == unit:
+        if isinstance(timer, dict) and cast(dict[str, object], timer).get("unit") == unit:
             return review_batch_recipient(LegacyReviewHoldKey(path.stem))
     return None
 
@@ -382,6 +385,7 @@ class RecipientBatchState:
     wait: BatchWait = BatchWait.GROUP
     generation: DirectorBatchGeneration | NoDirectorBatchGeneration = NoDirectorBatchGeneration.UNPROVED
     director_owner: StaffId | NoDirectorBatchOwner = NoDirectorBatchOwner.UNSAVED
+    merged_sources: tuple[str, ...] = ()
 
     @property
     def committed(self) -> tuple[ReviewMessage, ...]:
@@ -537,7 +541,8 @@ def _decode_state(path: Path, value: dict[str, object]) -> RecipientBatchState:
                               DirectorBatchGeneration(pid, started)
                               if isinstance(pid, int) and isinstance(started, str)
                               else NoDirectorBatchGeneration.UNPROVED,
-                              StaffId(owner) if isinstance(owner, str) and owner else NoDirectorBatchOwner.UNSAVED)
+                              StaffId(owner) if isinstance(owner, str) and owner else NoDirectorBatchOwner.UNSAVED,
+                              tuple(cast(list[str], value.get("merged_sources", []))))
 
 
 def read_review_messages(value: object) -> tuple[ReviewMessage, ...]:
@@ -573,6 +578,8 @@ def _write_state(path: Path, state: RecipientBatchState) -> None:
         record["generation"] = asdict(state.generation)
     if not isinstance(state.director_owner, NoDirectorBatchOwner):
         record["director_owner"] = state.director_owner
+    if state.merged_sources:
+        record["merged_sources"] = list(state.merged_sources)
     write_text_atomic(path, json.dumps(record), new_file_mode=0o600)
 
 
@@ -601,10 +608,8 @@ class SeparateBatchReservations(ValueError):
     """The batches have different receipts for their active reservations."""
 
 
-def merge_legacy_hold(source: Path, target: Path, *, dry_run: bool) -> None:
-    """Combine pending review messages under the migration command's locks."""
-    incoming = _migration_batch_state(source)
-    current = _migration_batch_state(target)
+def _merged_batch_state(source: Path, current: RecipientBatchState, incoming: RecipientBatchState
+                        ) -> RecipientBatchState:
     releasing = current.releasing
     if isinstance(releasing, NoReservedMessageBatch):
         releasing = incoming.releasing
@@ -616,9 +621,6 @@ def merge_legacy_hold(source: Path, target: Path, *, dry_run: bool) -> None:
     for transfer in (*current.paused, *incoming.paused):
         if paused.setdefault(transfer.receipt, transfer) != transfer:
             raise ValueError("the batches have different pause transfers for the same receipt")
-    if dry_run:
-        return
-
     staged = replace(current, releasing=releasing, paused=tuple(paused.values()))
     saved = Counter(json.dumps(asdict(message), sort_keys=True) for message in staged.saved)
     messages = list(staged.messages)
@@ -630,8 +632,32 @@ def merge_legacy_hold(source: Path, target: Path, *, dry_run: bool) -> None:
             messages.append(message)
     prompts = tuple(value for value in (current.typed_at, incoming.typed_at) if isinstance(value, float))
     typed_at = max(prompts, default=NoTypedPrompt.UNRECORDED)
-    _write_state(target, replace(staged, typed_at=typed_at, messages=tuple(messages),
-                                 ready=current.ready or incoming.ready))
+    return replace(staged, typed_at=typed_at, messages=tuple(messages), ready=current.ready or incoming.ready)
+
+
+def merge_legacy_hold(source: Path, target: Path, *, dry_run: bool) -> None:
+    """Combine pending review messages under the migration command's locks."""
+    incoming = _migration_batch_state(source)
+    current = _migration_batch_state(target)
+    receipt = f"{source.name}:{hashlib.sha256(source.read_bytes()).hexdigest()}"
+    state = current
+    if receipt not in current.merged_sources:
+        state = _merged_batch_state(source, current, incoming)
+        if dry_run:
+            return
+        if isinstance(incoming.timer, ScheduledProducerTimer) and (
+                not isinstance(state.timer, ScheduledProducerTimer) or not _timer_active(state.timer.unit)):
+            state = replace(state, timer=incoming.timer)
+        state = replace(state, merged_sources=(*state.merged_sources, receipt))
+        _write_state(target, state)
+    if dry_run:
+        return
+    if isinstance(incoming.timer, ScheduledProducerTimer):
+        state = _schedule_pending(BatchRecipientKey(target.stem), state, time())
+    source.unlink()
+    # Keep the merge receipt until the source removal is durable.
+    sync_folder(source.parent)
+    _write_state(target, replace(state, merged_sources=tuple(item for item in state.merged_sources if item != receipt)))
 
 
 def kept_once(key: str) -> bool:

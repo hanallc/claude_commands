@@ -3084,6 +3084,93 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                     self.assertEqual(send.main(callback.callback), send.EXIT["skipped"], output.getvalue())
                 self.assertEqual(self.relayed[start:], deliveries)
 
+    def test_merge_arms_a_staff_timer_for_the_session_batch(self) -> None:
+        at = self.producer_batch()
+        member = replace(self.staff_rows.pop("recipient"), id=staff.StaffId("fixed-recipient"))
+        self.staff_rows[member.id] = member
+        target = review_hold.BatchRecipientKey(member.id).state_path
+        target.parent.mkdir(parents=True)
+        _ = target.write_text("{}", encoding="utf-8")
+        source = review_hold.BatchRecipientKey(member.current_session)
+        report = review_hold.ReviewMessage("fixture", at.timestamp(), "Report with a session timer.")
+        with review_hold.pause_lock(member.id):
+            _ = review_hold.keep_producer_message(source, report, urgent=False)
+        timers = FakeProducerTimers(self.root)
+        old, = timers.active_callbacks()
+        self.assertEqual(old.callback[1], member.current_session)
+
+        with mock.patch.object(sys, "argv", ["migrate_legacy.py"]), redirect_stdout(io.StringIO()):
+            migrate_legacy.main()
+
+        callback, = timers.active_callbacks()
+        self.assertEqual(callback.callback, ["release-producer-batch", member.id, callback.unit])
+        with mock.patch.object(send, "now", return_value=at + timedelta(minutes=1)), redirect_stdout(io.StringIO()):
+            self.assertEqual(send.main(callback.callback), send.EXIT["sent"])
+        delivered, = self.relayed
+        self.assertEqual(self.batch_text(delivered).count(report.text), 1)
+
+    def test_merge_keeps_the_old_timer_if_the_staff_timer_cannot_start(self) -> None:
+        at = self.producer_batch()
+        member = replace(self.staff_rows.pop("recipient"), id=staff.StaffId("fixed-recipient"))
+        self.staff_rows[member.id] = member
+        target = review_hold.BatchRecipientKey(member.id).state_path
+        target.parent.mkdir(parents=True)
+        _ = target.write_text("{}", encoding="utf-8")
+        source = review_hold.BatchRecipientKey(member.current_session)
+        report = review_hold.ReviewMessage("fixture", at.timestamp(), "Report with a fallback timer.")
+        with review_hold.pause_lock(member.id):
+            _ = review_hold.keep_producer_message(source, report, urgent=False)
+        timers = FakeProducerTimers(self.root)
+        old, = timers.active_callbacks()
+
+        (self.root / "refuse-producer-timer").touch()
+        with (mock.patch.object(sys, "argv", ["migrate_legacy.py"]),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
+            migrate_legacy.main()
+        self.assertEqual(timers.active_callbacks(), [old])
+
+        session = "recipient-after-timer-clear"
+        self.session(session, session)
+        del self.staff_rows[session]
+        self.staff_rows[member.id] = replace(member, current_session=staff.StaffId(session))
+        with (mock.patch.object(send, "now", return_value=at + timedelta(minutes=1)),
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO())):
+            self.assertEqual(send.main(old.callback), send.EXIT["sent"], output.getvalue())
+        delivered, = self.relayed
+        self.assertEqual(self.batch_text(delivered).count(report.text), 1)
+        self.assertEqual(timers.active_callbacks(), [])
+
+    def test_merge_retry_after_a_failed_unlink_does_not_repeat_a_release(self) -> None:
+        at = self.producer_batch().timestamp()
+        member = replace(self.staff_rows.pop("recipient"), id=staff.StaffId("fixed-recipient"))
+        self.staff_rows[member.id] = member
+        target = review_hold.BatchRecipientKey(member.id)
+        source = review_hold.BatchRecipientKey(member.current_session).state_path
+        reports = (*write_legacy_hold(target.state_path, at, report_for="staff batch"),
+                   *write_legacy_hold(source, at, report_for="session batch"))
+        unlink = Path.unlink
+
+        def refuse_source(path: Path, missing_ok: bool = False) -> None:
+            if path == source:
+                raise OSError("fixture refused source unlink")
+            unlink(path, missing_ok=missing_ok)
+
+        with mock.patch.object(sys, "argv", ["migrate_legacy.py"]):
+            with mock.patch.object(Path, "unlink", new=refuse_source), redirect_stdout(io.StringIO()) as output:
+                migrate_legacy.main()
+            self.assertIn("fixture refused source unlink", output.getvalue())
+            self.assertTrue(source.exists())
+            self.assertEqual(send.release_producer_batch(target).outcome, "sent")
+            with redirect_stdout(io.StringIO()):
+                migrate_legacy.main()
+
+        self.assertFalse(source.exists())
+        again = send.release_producer_batch(target)
+        self.assertEqual(again.outcome, "skipped", again.detail)
+        delivered, = self.relayed
+        for report in reports:
+            self.assertEqual(self.batch_text(delivered).count(report), 1)
+
     def test_clear_retries_the_previous_sessions_legacy_hold_by_staff_id(self) -> None:
         from scripts.hooks import staff_session_identity
 
