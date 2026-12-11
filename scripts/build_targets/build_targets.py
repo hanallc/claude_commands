@@ -388,7 +388,7 @@ def command_status(probe: bool = False) -> int:
     if alert is not None:
         print(f"\033[1;31m{alert}\033[0m" if sys.stdout.isatty() else alert)
     for name, state in states:
-        guest = guest_slot_status(state, labels) if name == "mac-linux" else ""
+        guest = guest_slot_status(state, labels) if name == "mac-linux" and not isinstance(state, Held) else ""
         if guest:
             print(guest)
             continue

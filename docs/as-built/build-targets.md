@@ -204,13 +204,22 @@ Without a matching row, `target_platform` returns no answer and status 1.
 ### Holds: `scripts/build_hold/build_hold.py`
 
 `build_hold.py clear|drain|release [target]` reads its default from `default_target` in `config/build_targets.conf`.
-The shared target reader resolves configured target names.
-Only natedev supports these commands in this delivery.
-Mac, AWS, and `all` return exit 2 with `<command> <target> is not supported yet`.
-No unsupported selection changes any target.
+The shared target reader resolves configured local and SSH targets, including `natedev`, `mac`, and `mac-linux`.
+An unknown or unsupported name returns exit 2 and lists the valid names.
 The commands have no `--target` option or trailing `target <name>` form.
-Use `/build:mac block <why>` and `/build:mac unblock` for the Mac.
-The retained remote helpers remain unreachable from these three commands.
+The Mac maintenance block remains available through `/build:mac block` and `/build:mac unblock`.
+
+SSH holds use the same holder files and release cycles in `~/.local/state/build-hold-targets/<target>/`.
+The queue reads each hold before placement and checks it again under the release lock before it grants launch permission.
+A pinned step waits at its queue position. A step with more options can use an available target.
+For SSH targets, the enforcer reads the launch holder of each started step from the saved placement records.
+A queued step needs no stop: the queue gives it no launch permission while the target is held.
+Clear stops a Mac step that `verify.sh` runs through `offload.py` alone. The run asks the queue for the step again after the release.
+The `mac-linux` launch holder is the gate process itself, so clear stops the whole gate. A direct `offload.py` call also stops as a whole.
+A run that stops as a whole gets the restart notice, as on natedev.
+The runner runs the provider's normal cancellation and cleanup when it receives TERM.
+The enforcer waits `TERM_GRACE_SECONDS` plus `leftover_timeout_s` for the exit, then sends one KILL.
+Drain keeps the run of each started step by `BUILDLOG_RUN`, as on natedev, so each later `verify.sh` call of the run passes.
 
 `clear` stops existing queued gates and running builds outside the hold's allow rules.
 `drain` keeps existing runs that work until they finish, also between their steps; a run that only waits waits for the release.
@@ -388,7 +397,7 @@ The runner, the claim and the block are covered in [mac-test-offload.md](mac-tes
 
 | Command | Script | Role |
 | --- | --- | --- |
-| `/build:hold` | `build_hold.py` | Clear or drain natedev with Nate's verified words. Release, check for quiet, or show holds. Use `/build:mac block` for the Mac. |
+| `/build:hold` | `build_hold.py` | Clear or drain a named target with Nate's verified words. Release a named target or check for quiet. `/build:status` shows the holds by target. |
 | `/build:mac` | `mac_test.py` | Block a target with Nate's verified words. Unblock the target, settle and show its state, or audit Mac packages. |
 | `/build:status` | `build_targets.py status [--probe]` | Reads each target's state and kept claims. Shows the holder's showrunner and unit when its session is known. |
 | `/build:bump <selector>`, `/build:bump clear [unit]` | `build_queue.py` | Saves a unit priority change with the user's words. A bare command prints usage and the Builds page link. |
@@ -685,7 +694,7 @@ Explicit task copy removal rechecks the task under the removal lock. A hold on a
 - `BUILDLOG_TARGET` becomes `mac` when a Mac attempt starts, before the claim is decided; it names where the call was when it ended, not proof that tests ran there.
 - A launch without a session waits while any holder file exists. A staff caller maps its current session to its fixed hold key. An explicit holder outside staff keeps its given key.
 - `holders_in_force`, `home_holds` and local hold checks use present holder files, never cycle release fields. A damaged cycle cannot admit a waiter; removing the last holder file permits it even when that cycle remains damaged.
-- `parse_hold_target` runs as argparse's `type=`, so an exception other than `ConfigError` or `UnicodeError` from `read_targets` prints a traceback. A non-UTF-8 config reaches the caller as `conf.Unusable`, which names the file.
+- `configured_hold_target` reads the hold target after argparse. A `ConfigError`, `OSError` or `UnicodeError` from the target config prints `build_hold: <error>` and returns 2.
 - `mac_test.py unblock` matches the stored holder key. Human-readable lines resolve that key to the current staff name when possible.
 - Installed hold and claim writers must use compatible code. A running waiter retains the code that it started.
 - The build log carries two Mac host names (`Mac` and `Nates-MacBook-Pro-2023`), so report code selects the Mac as `host <> 'natedev'`, never by one name. The `scripts/buildlog/buildlog` wrapper runs the installed copy; check worktree report code with `~/.claude/scripts/lib/py scripts/buildlog/cli.py` and `BUILDLOG_DIR` on a scratch copy of the log.
