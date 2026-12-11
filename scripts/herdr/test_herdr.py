@@ -162,6 +162,9 @@ def codex_foreground_cases(
     def process_stat(pid: int) -> list[str]:
         if pid in (457, 458):
             return ["S", "456" if pid == 457 else "1"]
+        if pid == 456 and not proc_has_codex_arguments:
+            # A live pid 456 in the test host must not supply the omitted Codex arguments.
+            raise FileNotFoundError(errno.ENOENT, "fixture Codex process is absent")
         return read_stat(pid)
 
     with (patch.dict(os.environ, {"HERDR_PLATFORM": "linux"}),
