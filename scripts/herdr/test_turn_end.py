@@ -3540,7 +3540,8 @@ class TurnEndTests(unittest.TestCase):
                         self.assertEqual(len(self.case.agent.notices), notices)
                     else:
                         status = waiter_fixture.run_and_finish(path, retry=False)
-                        self.assertIn(status, (0, detached_runs.FINISH_RETRY))
+                        expected = detached_runs.FINISH_RETRY if changed or order == "during turn" else 0
+                        self.assertEqual(status, expected)
                     if changed:
                         self.assertEqual(submitted, [])
                         saved = worker_lifecycle.read_json_object(path)
@@ -3566,6 +3567,8 @@ class TurnEndTests(unittest.TestCase):
                     self.assertTrue(saved.get("completion_pending"))
                     self.case.agent.complete(pane)
                     self.assertEqual(self.case.finish(name), turn_end.TurnOutcome.DONE)
+                    if order == "during turn":
+                        self.assertEqual(waiter_fixture.finish(path, 143 if self_stop else 0), 0)
                     self.assertEqual(detached_runs.reap_orphans(str(self.case.run_dir)), [])
                     self.assertIs(worker_lifecycle.read_json_object(path).get("completion_pending"), False)
                 self.assertEqual(self.case.reply.read_text(), self.case.agent.replies[-1] + "\n")

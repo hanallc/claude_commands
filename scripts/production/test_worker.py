@@ -863,6 +863,9 @@ class WorkerCommandTests(unittest.TestCase):
 
     def test_restore_resumes_a_stopped_busy_worker_with_live_runs_and_exact_context(self) -> None:
         self.assert_restore_live_run(active=True)
+
+    def test_restore_reports_a_saved_exit_while_finish_is_unavailable(self) -> None:
+        self.assert_restore_live_run(active=True, saved_exit=True)
         for cause in ("saved deferral", "orphan", "unidentified at reap", "unidentified at startup",
                       "assignment changes after reap", "pane closes during recovery",
                       "legacy result without the prompt", "result with unknown ownership"):
@@ -1588,10 +1591,10 @@ class WorkerCommandTests(unittest.TestCase):
         self.fixture.select_codex_account("codex2")
         return target
 
-    def assert_restore_live_run(self, *, active: bool) -> None:
+    def assert_restore_live_run(self, *, active: bool, saved_exit: bool = False) -> None:
         from scripts.whoami import agent_accounts
 
-        opened = self.opened("active-run" if active else "idle-run")
+        opened = self.opened("saved-exit" if saved_exit else "active-run" if active else "idle-run")
         dispatch_id = ""
         if active:
             dispatch_id = progress_history.begin_dispatch(self.run_dir, slot=opened.row.name, phase="8", role="impl",
@@ -1603,6 +1606,9 @@ class WorkerCommandTests(unittest.TestCase):
         context = (f"Detached run {opened.row.name} remains live. "
                    + f"Result: {run}.json; log: {run}.log. Read it with: `cat -- {run}.json {run}.log`. "
                    + "Its result follows this worker after the move.")
+        if saved_exit:
+            context = (f"Detached run {opened.row.name} saved exit 23. Log: {run}.log. "
+                       + f"Read it with: `cat -- {run}.json {run}.log`.")
         backend = staff.backend(opened.row)
         assert isinstance(backend, staff.CodexBackend)
         target = self.select_restore_account()
@@ -1611,6 +1617,8 @@ class WorkerCommandTests(unittest.TestCase):
               patch.object(agent_accounts, "codex_account_home", return_value=agent_accounts.CodexHomeHoldingLogin(
                   "codex2", target, "fixture")),
               patch.object(accounts, "account_directory_readiness", return_value=accounts.AccountDirectoryReady("fixture"))):
+            if saved_exit:
+                atomic_file.write_text_atomic(run.with_suffix(".exit"), "23\n")
             code = worker.restore(self.fixture.parent.id, account="codex2", only=frozenset({opened.row.id}))
         self.assertEqual(code, worker.ExitCode.OK)
         self.assertEqual(self.fixture.world.requests[-1][2]["CODEX_HOME"], str(target))

@@ -3,6 +3,9 @@
 import json
 import os
 from pathlib import Path
+import select
+import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -18,6 +21,7 @@ from scripts.lib import conf, module_budget
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.process_supervisor import launch
 from scripts.lint.memory_test_support import copy_config_file_fixture
+from scripts.message.process_test_support import fixture_descendant_programs
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
 
@@ -25,11 +29,6 @@ from scripts.production.staff_test_support import fixture_member, isolated_staff
 SCRIPT = Path(detached_runs.__file__).resolve()
 CONFIG = SCRIPT.parents[2] / "config/detached_runs.conf"
 
-
-
-def waiter_children(pid: int) -> list[str]:
-    """Read the children of the fixture waiter."""
-    return Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
 
 
 class DetachedWaitTests(unittest.TestCase):
@@ -45,16 +44,16 @@ class DetachedWaitTests(unittest.TestCase):
             environment["CONF_DIR"] = str(config_dir)
             config_file = config_dir / CONFIG.name
             staff_path = root / "staff.json"
+            ready = root / "ready"
+            control = root / "control"
+            os.mkfifo(ready)
+            os.mkfifo(control)
             with (isolated_staff_file(staff_path, environment), patch.dict(os.environ, environment),
                   patch.object(detached_runs, "caller_from_environment",
                                return_value=detached_runs.DirectorCaller("fixture", staff.StaffId("fixture"))),
-                  socket.socket(socket.AF_UNIX) as ready):
+                  ready.open("r+b", buffering=0) as ready_pipe, control.open("r+b", buffering=0) as control_pipe):
                 _ = copy_config_file_fixture(CONFIG, config_file)
                 write_text_atomic(staff_path, json.dumps({"schema": 2, "rows": []}))
-                address = root / "ready"
-                ready.bind(str(address))
-                ready.listen()
-                ready.settimeout(20)
                 processes: list[subprocess.Popen[bytes]] = []
                 start = detached_runs._launch_supervisor  # pyright: ignore[reportPrivateUsage]
 
@@ -63,32 +62,114 @@ class DetachedWaitTests(unittest.TestCase):
                     processes.append(process)
                     return process
 
-                command = [sys.executable, "-c", "import socket,sys\n"
-                           + "with socket.socket(socket.AF_UNIX) as peer:\n"
-                           + "    peer.connect(sys.argv[1])\n"
-                           + "    peer.recv(1)\n"
-                           + "print('private output')\nsys.exit(23)", str(address)]
+                command = ["sh", "-c", 'printf ready > "$1"; read -r line < "$2"; printf "private output\\n"; exit 23',
+                           "fixture-command", str(ready), str(control)]
                 with patch.object(detached_runs, "_launch_supervisor", side_effect=capture):
                     self.assertEqual(detached_runs.main(["start", "--session-dir", directory, "--", *command]), 0)
                 process, = processes
                 with process:
-                    connection = ready.accept()[0]
-                    with connection:
+                    try:
+                        self.assertTrue(select.select([ready_pipe], [], [], 20)[0])
+                        self.assertEqual(ready_pipe.read(5), b"ready")
                         runs = root / detached_runs.DETACHED_RUNS_DIR
                         path, = runs.glob("*.json")
                         record = detached_run_record.read_detached_record(path)
                         self.assertIs(detached_run_process.supervisor_match(process.pid, path), True)
                         memory = module_budget.process_memory(process.pid)
-                        children = waiter_children(process.pid)
-                        self.assertEqual(children, [str(record.get("command_pid"))])
+                        descendants = fixture_descendant_programs(process)
+                        self.assertIn(record.get("command_pid"), descendants)
+                        self.assertFalse([name for name in descendants.values() if "python" in name.lower()], descendants)
                         limit = conf.read(config_file).number("wait_memory_limit_kb")
                         self.assertLessEqual(memory.pss_kb + memory.swap_kb, limit)
                         print(f"waiter memory: RSS {memory.rss_kb} KiB, Pss {memory.pss_kb} KiB, swap {memory.swap_kb} KiB")
-                    self.assertEqual(process.wait(timeout=30), 0, path.with_suffix(".log").read_text())
+                    finally:
+                        _ = control_pipe.write(b"done\n")
+                        self.assertEqual(process.wait(timeout=30), 0)
                 record = detached_run_record.read_detached_record(path)
                 self.assertEqual((record["status"], record.get("exit_code")), ("finished", 23))
                 self.assertEqual(record.get("delivery"), "nothing delivered: the run has no staff row")
                 self.assertIn("private output", path.with_suffix(".log").read_text())
+
+    def test_verify_waiter_removes_its_pin_after_stop_or_interrupted_handover(self) -> None:
+        cases = ((signal.SIGTERM, False, False), (signal.SIGINT, False, False),
+                 (signal.SIGHUP, False, False), (signal.SIGTERM, True, False), (signal.SIGTERM, False, True))
+        for number, ignores_term, handover in cases:
+            with (self.subTest(number=number, ignores_term=ignores_term, handover=handover),
+                  tempfile.TemporaryDirectory(prefix="waiter-pin-", dir="/tmp") as directory):
+                root = Path(directory)
+                config = root / "conf"
+                config.mkdir()
+                environment = {**os.environ, "BUILDLOG_SCOPE": "0", "XDG_STATE_HOME": str(root / "state"),
+                               "CONF_DIR": str(config), "PYTHONPATH": str(SCRIPT.parents[2])}
+                with isolated_staff_file(root / "staff.json", environment):
+                    write_text_atomic(root / "staff.json", '{"schema": 2, "rows": []}')
+                    for name in ("detached_runs.conf", "shutdown.conf"):
+                        _ = copy_config_file_fixture(CONFIG.with_name(name), config / name)
+                    self.check_verify_waiter_stop(root, environment, number, ignores_term, handover)
+
+    def check_verify_waiter_stop(self, root: Path, environment: dict[str, str],
+                                 number: signal.Signals, ignores_term: bool, handover: bool) -> None:
+        pin = root / "verify-scripts.fixture"
+        source = root / "source"
+        entry = Path("scripts/direct/verify.sh")
+        production_import = f"sys.argv[0] = {str(SCRIPT)!r}\nfrom scripts.agents import detached_runs\n"
+        waiter = private_waiter(pin / "scripts", production_import
+            + "import os, signal\n"
+            + "detached_runs.__file__ = __file__\n"
+            + 'assert sys.argv[1] != "finish"\n'
+            + ("if sys.argv[1] == 'accept-pin':\n"
+               + "    detached_runs.main(sys.argv[1:])\n"
+               + "    signal.raise_signal(signal.SIGTERM)\n" if handover else "")
+            + "raise SystemExit(detached_runs.main(sys.argv[1:]))\n")
+        _ = private_waiter(source / "scripts", production_import
+            + "from pathlib import Path\n"
+            + 'Path(sys.argv[2]).with_suffix(".source-finish").touch()\n'
+            + "raise SystemExit(detached_runs.main(sys.argv[1:]))\n")
+        for name in ("conf.py", "process_group.py"):
+            _ = shutil.copy2(SCRIPT.parents[1] / "lib" / name, pin / "scripts/lib" / name)
+        (pin / entry).parent.mkdir()
+        ready, control = root / "ready", root / "control"
+        os.mkfifo(ready)
+        os.mkfifo(control)
+        write_text_atomic(pin / entry, ("trap '' TERM\n" if ignores_term else "") +
+                          'printf ready > "$1"\nread -r line < "$2"\n')
+        commit = "a" * 40
+        _ = (pin / ".verify-source").write_bytes(os.fsencode(source) + b"\0" + commit.encode() + b"\0")
+        write_text_atomic(pin / ".verify-owner", f"{os.getpid()}\n")
+        runs = root / detached_runs.DETACHED_RUNS_DIR
+        runs.mkdir()
+        path = runs / "private.json"
+        log = path.with_suffix(".log")
+        record: detached_runs.RunRecord = {
+            "run_id": path.stem, "status": "running", "session_dir": str(root), "worker": "fixture",
+            "staff_id": "fixture", "label": "private Verify", "log": str(log),
+            "command": ["bash", str(source / entry), str(ready), str(control)], "started_at": time.time(),
+            "pid": 0, "director_dir": str(root), "done_message_file": "", "shell_waiter": True,
+        }
+        write_text_atomic(path, json.dumps(record))
+        reader, writer = os.pipe()
+        with (os.fdopen(reader, "rb") as acknowledgement, os.fdopen(writer, "wb") as transfer,
+              ready.open("r+b", buffering=0) as ready_pipe, control.open("r+b", buffering=0) as control_pipe,
+              log.open("wb") as output, launch(
+                  [str(waiter), str(path), "0.1"], cwd=root, env={**environment,
+                      "VERIFY_SCRIPT_PIN": str(pin), "VERIFY_SCRIPT_REPO": str(source), "VERIFY_SCRIPT_COMMIT": commit,
+                      detached_runs.PIN_READY_FD: str(writer), "DETACHED_FINISH_SOURCE_ROOT": str(source)},
+                  pass_fds=(writer,), stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT) as process):
+            transfer.close()
+            try:
+                self.assertTrue(select.select([acknowledgement], [], [], 20)[0])
+                self.assertEqual(acknowledgement.read(1), b"1", log.read_text())
+                if not handover:
+                    self.assertTrue(select.select([ready_pipe], [], [], 20)[0], log.read_text())
+                    self.assertEqual(ready_pipe.read(5), b"ready")
+                    self.assertTrue((pin / ".detached").is_file())
+                    process.send_signal(number)
+                self.assertEqual(process.wait(timeout=20), 0, log.read_text())
+            finally:
+                _ = control_pipe.write(b"done\n")
+        self.assertFalse(pin.exists())
+        self.assertTrue(path.with_suffix(".source-finish").exists())
+        self.assertEqual(detached_run_record.read_detached_record(path).get("exit_code"), 137 if ignores_term else 143)
 
     def test_the_waiter_retries_when_the_first_finish_cannot_import(self) -> None:
         with tempfile.TemporaryDirectory(prefix="waiter-", dir="/tmp") as directory:

@@ -1216,8 +1216,9 @@ Local role counts read the registry, staff, pane launches, and worker records wi
 A pause record gives `paused`, even if the session runs.
 Live activity takes precedence over a saved exit.
 A busy or starting pane gives `busy`. A background shell or live detached work also gives `busy`.
-On Linux, live detached work comes from one /proc scan for `detached_runs.py supervise` processes.
-The read opens only the records that those supervisors name. Without /proc, it reads each record.
+On Linux, live detached work comes from one /proc scan for `detached_wait.sh` and legacy supervisors.
+The scan reads the records these processes name and the indexed records for commands that outlive their waiter.
+Without /proc, it reads each record.
 Without a live session, a saved exit gives `exited`.
 A missing session with no live detached work also gives `exited`.
 Other live activity gives `idle`.

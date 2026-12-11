@@ -786,15 +786,20 @@ An error when it finishes old run results or prunes finished runs prints one war
 No Python process waits for a detached command. `detached_wait.sh` waits. Python runs only to start and to finish.
 The launcher saves the command PID, group, and start identity before it executes the command.
 On TERM, INT, or HUP, the waiter sends TERM to the command group.
+If the command still runs at the end of `stop_grace_seconds`, the waiter sends KILL.
 The waiter saves the exit status in a file beside the run record with an atomic rename.
-The waiter then starts `detached_runs.py finish <record>`.
+The waiter then starts `detached_runs.py finish <record>` from the saved source checkout.
+A pinned Verify command runs from its pin. Its completion and retries use the source checkout.
 `finish` records the command exit before it starts delivery.
+A slice read error keeps the exit file and requests another attempt.
+Worker restore reports a saved exit status and its log path while completion is pending.
 After the first delivery attempt, `finish` marks the run finished and keeps the latest delivery outcome.
 A failed push saves the send error as pending delivery.
 The finished run leaves the live-run limit and keeps its record and log.
 Pruning keeps a director's finished run for `finished_director_run_keep_seconds` (24 h) after its end, though a newer run started.
 The start lock serializes orphan scans.
 The reaper saves an ended orphan as finished before it makes one delivery attempt.
+Its result names the waiter loss. An unreadable exit file leaves that run pending while the scan continues.
 The reaper alerts the director if a finished run still has a failed push and its supervisor is gone.
 Before the reaper alerts for an unconfirmed push, it checks for a receipt.
 After the supervisor exits, a worker event records a delivery error even if it occurs before pane input.
@@ -856,6 +861,7 @@ Recovery syncs the record directory before it signals a slice for a saved stop c
 A sync error leaves the record available for another attempt.
 A read error before the commit leaves the run record unchanged.
 After waiter loss, the next reap uses the saved process identity to check whether the command and group ended.
+If the waiter saved an exit status, reap resumes slice cleanup before it checks the end.
 The hold enforcer checks the active holder set again after it acquires the stop lock.
 If pruning removes the run during the lock wait, the stop returns a refusal.
 Builds Kill recovery uses the same locked route check for a first commit.

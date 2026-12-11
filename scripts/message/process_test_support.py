@@ -41,10 +41,10 @@ def direct_children() -> set[int]:
     return result
 
 
-def _descendant_pids() -> Iterator[int]:
+def _descendant_pids(root_pid: int) -> Iterator[int]:
     """Revisit parents after descendants so adopted orphans remain visible."""
-    visited: set[int] = {os.getpid()}
-    pending = [os.getpid()]
+    visited: set[int] = {root_pid}
+    pending = [root_pid]
     while pending:
         pid = pending.pop()
         children: set[int] = set()
@@ -62,6 +62,23 @@ def _descendant_pids() -> Iterator[int]:
             pending.extend(children)
             visited.update(children)
             yield from children
+
+
+def fixture_descendant_programs(process: TestChild) -> dict[int, str]:
+    """Read only programs below a live child of the test process."""
+    from scripts.lib.process_group import open_descendant_pidfd
+
+    descriptor = open_descendant_pidfd(process.pid)
+    try:
+        programs: dict[int, str] = {}
+        for pid in _descendant_pids(process.pid):
+            try:
+                programs[pid] = Path(os.readlink(f"/proc/{pid}/exe")).name
+            except FileNotFoundError:
+                continue
+        return programs
+    finally:
+        os.close(descriptor)
 
 
 @dataclass
@@ -126,7 +143,7 @@ class OwnedTestProcesses:
                         added = True
             return added
         added = False
-        for pid in _descendant_pids():
+        for pid in _descendant_pids(os.getpid()):
             if pid in self.handles:
                 continue
             try:
