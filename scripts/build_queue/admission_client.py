@@ -21,6 +21,7 @@ import socket
 import shlex
 import subprocess
 import sys
+import time
 from types import TracebackType
 from typing import TYPE_CHECKING, Callable, IO, Protocol, TextIO, cast
 import uuid
@@ -118,6 +119,48 @@ class CheckerFailure(ValueError):
 
 class _QueueUnreachable(Exception):
     pass
+
+
+# place-step --no-retry exits with this status in an outage; the caller's shell waits and calls again.
+PLACEMENT_OUTAGE_STATUS = 69
+
+
+class _OutageHandOff(Exception):
+    """The service is unreachable and the caller's shell waits out the outage, so no Python process stays open in it."""
+
+    def __init__(self, since: float, reconnect_seconds: float, noticed: float) -> None:
+        super().__init__(since, reconnect_seconds, noticed)
+        self.since: float = since
+        self.reconnect_seconds: float = reconnect_seconds
+        self.noticed: float = noticed
+
+
+@dataclass
+class _NoRetry:
+    """The wall times of the outage start and of its last outage line; None when this call is the first."""
+    since: float | None
+    noticed: float | None = None
+
+
+_no_retry: _NoRetry | None = None
+
+
+def _continues_outage() -> bool:
+    return _no_retry is not None and _no_retry.since is not None
+
+
+def _outage_last_line() -> float | None:
+    """The wall time of the last outage line when this call continues an outage; None otherwise."""
+    if _no_retry is None or _no_retry.since is None:
+        return None
+    return _no_retry.noticed if _no_retry.noticed is not None else _no_retry.since
+
+
+def _end_outage() -> None:
+    """A reply ends the outage, so later calls of this process print no second reconnect line."""
+    global _no_retry
+    if _continues_outage():
+        _no_retry = _NoRetry(None)
 
 
 def _whole_seconds(key: str, fallback: int) -> int:
@@ -1045,8 +1088,9 @@ def _unreachable(configuration: records.MemoryConfig | wire.AcquisitionTiming, *
 def _begin_unreachable(retry: AcquisitionRetry, configuration: records.MemoryConfig | wire.AcquisitionTiming) -> None:
     if retry.unreachable_deadline == float("inf"):
         retry.unreachable_deadline = CLOCK.monotonic() + configuration.unreachable_limit_seconds
-        duration = _unreachable_duration(configuration.unreachable_limit_seconds)
-        print(f"build queue not reachable; trying for {duration}", file=sys.stderr)
+        if not _continues_outage():
+            duration = _unreachable_duration(configuration.unreachable_limit_seconds)
+            print(f"build queue not reachable; trying for {duration}", file=sys.stderr)
 
 
 @dataclass
@@ -1091,10 +1135,16 @@ def _transport_failure(error: OSError, retry: AcquisitionRetry,
     if not restarted:
         interval = (configuration.outage_notice_seconds if not isinstance(configuration, (wire.AcquisitionTiming, wire.CleanupTiming))
                     else configuration.silence_seconds)
-        if CLOCK.monotonic() - retry.last_outage_line >= interval:
+        # A call that continues an outage has no earlier line in this process: it reads the last line time from the shell.
+        last_line = _outage_last_line()
+        due = (time.time() - last_line >= interval if last_line is not None
+               else CLOCK.monotonic() - retry.last_outage_line >= interval)
+        if due:
             reason = "no socket" if isinstance(error, FileNotFoundError) else "connect refused" if isinstance(error, ConnectionRefusedError) else str(error)
             print(f"admission service unavailable: {reason}; waiting again", file=sys.stderr)
             retry.last_outage_line = CLOCK.monotonic()
+            if _no_retry is not None:
+                _no_retry.noticed = time.time()
     return restarted
 
 
@@ -1127,7 +1177,8 @@ def _control_reply(request: wire.Request, retry: AcquisitionRetry,
         return wire.Refused(LAUNCH_WAIT_LIMIT_REASON) if generation_query else refuse(LAUNCH_WAIT_LIMIT_REASON, checker=True)
 
     last_valid = last_notice = CLOCK.monotonic()
-    reconnect = ReconnectNotice()
+    # A call after an outage hand-off prints the reconnect line when the queue answers.
+    reconnect = ReconnectNotice(pending=_continues_outage())
     while True:
         if retry.left_queue():
             return LeftQueue()
@@ -1172,6 +1223,7 @@ def _control_reply(request: wire.Request, retry: AcquisitionRetry,
                     if CLOCK.monotonic() > retry.deadline:
                         return deadline_reply()
                     _ = reconnect.reached(reply)
+                    _end_outage()
                     retry.unreachable_deadline = (CLOCK.monotonic() + configuration.unreachable_limit_seconds
                         if isinstance(configuration, wire.AcquisitionTiming) else float("inf"))
                     if isinstance(reply, wire.Refused):
@@ -1217,6 +1269,14 @@ def _control_reply(request: wire.Request, retry: AcquisitionRetry,
                 reconnect.disconnected(restarted=restarted)
             if restarted:
                 continue
+            if (_no_retry is not None and bound_outage and isinstance(request, wire.PlacementRequest)
+                    and not isinstance(configuration, wire.CleanupTiming)):
+                since = _no_retry.since if _no_retry.since is not None else time.time()
+                if time.time() - since >= configuration.unreachable_limit_seconds:
+                    return deadline_reply(AcquisitionDeadline.UNREACHABLE)
+                noticed = _no_retry.noticed if _no_retry.noticed is not None else since
+                # The first line of an outage prints before since is read; the outage starts at that line.
+                raise _OutageHandOff(min(since, noticed), configuration.reconnect_seconds, noticed)
             CLOCK.sleep(retry.bound(configuration.reconnect_seconds))
 
 
@@ -2471,6 +2531,9 @@ class ClientArguments(argparse.Namespace):
     needs: list[target_config.StepFact] = []
     pinned_refusals: bool = False
     once: bool = False
+    no_retry: bool = False
+    outage_since: float | None = None
+    outage_noticed: float | None = None
     reason: str = ""
     status: int = 0
     request_file: Path | None = None
@@ -2516,7 +2579,9 @@ def _release_placement_startup_lock() -> None:
 
 
 def _place_step(args: ClientArguments, output: WaitOutput) -> int:
+    global _no_retry
     _release_placement_startup_lock()
+    _no_retry = _NoRetry(args.outage_since, args.outage_noticed) if args.no_retry else None
     output.local_reason = args.local_reason or output.local_reason
     if args.command == "cancel-placement":
         from scripts.build_queue import placement, admission_records as records
@@ -2739,6 +2804,11 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
         print("\t".join((destination.provider, destination.target, destination.host, str(destination.slot),
                          answer.assignment.episode, answer.assignment.attempt)))
         return 0
+    except _OutageHandOff as outage:
+        # The episode stays queued; the shell calls again after the reconnect interval.
+        keep_wait = True
+        print(f"outage\t{outage.since:.6f}\t{outage.reconnect_seconds:g}\t{outage.noticed:.6f}")
+        return PLACEMENT_OUTAGE_STATUS
     finally:
         if not keep_wait:
             if output.held:
@@ -2794,6 +2864,11 @@ def main(argv: list[str] | None = None) -> int:
                                       choices=tuple(target_config.StepFact), default=[])
     # mac_queue_run.py: the Mac queue route, pinned to the Mac target (List 845).
     _ = placement_parser.add_argument("--once", action="store_true")
+    # List 2710: in an outage, exit with PLACEMENT_OUTAGE_STATUS and let the shell wait; --outage-since continues it.
+    _ = placement_parser.add_argument("--no-retry", action="store_true")
+    _ = placement_parser.add_argument("--outage-since", type=float)
+    # The wall time of the last outage line, so a long outage still prints one at each outage_notice_seconds.
+    _ = placement_parser.add_argument("--outage-noticed", type=float)
     _ = placement_parser.add_argument("--wait-events", action="store_true")
     _ = placement_parser.add_argument("--pinned-refusals", action="store_true")
     _ = placement_parser.add_argument("argv", nargs=argparse.REMAINDER)

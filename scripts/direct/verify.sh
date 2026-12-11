@@ -4108,6 +4108,10 @@ placement_once() {
         return 0
     fi
     [[ -z "${PINNED_TARGET:-}" ]] || placement_args+=(--pinned-refusals)
+    # In an outage the client exits 69 at once; route_test waits in the shell and calls again.
+    placement_args+=(--no-retry)
+    [[ -z "${PLACEMENT_OUTAGE_SINCE:-}" ]] \
+        || placement_args+=(--outage-since "$PLACEMENT_OUTAGE_SINCE" --outage-noticed "$PLACEMENT_OUTAGE_NOTICED")
     PLACEMENT_CALL_NUMBER=$((${PLACEMENT_CALL_NUMBER:-0} + 1))
     local pending_wait="${VERIFY_WAIT_DIR:-$HOLD_WAIT_DIR}/placement-call-${BASHPID:-$$}.pending"
     local wait_result="$pending_wait/sample-$PLACEMENT_CALL_NUMBER"
@@ -4128,6 +4132,7 @@ placement_once() {
     wait "$HOLD_WAITER_PID" || status=$?
     HOLD_WAITER_PID="" PLACEMENT_CLIENT_ACTIVE=0
     reply=$(< "$HOLD_WAIT_DIR/placement-reply") || return $?
+    (( status == 69 )) || PLACEMENT_OUTAGE_SINCE=""
     if [[ -s "$wait_result" ]]; then
         case "$status" in
             0|2|"$LINT_LEFT_QUEUE_STATUS") publish_placement_wait "$pending_wait" ;;
@@ -4143,6 +4148,8 @@ placement_once() {
             left\ *)
                 printf '%s\n' "${line#left }"
                 buildlog_memory_event left ;;
+            outage$'\t'*)
+                IFS=$'\t' read -r _ PLACEMENT_OUTAGE_SINCE PLACEMENT_OUTAGE_WAIT_S PLACEMENT_OUTAGE_NOTICED <<< "$line" ;;
             refused$'\t'*)
                 local refusal=${line#*$'\t'}
                 if [[ "$refusal" == 'retry deadline has not passed'
@@ -4179,6 +4186,7 @@ placement_once() {
             *) route=$line ;;
         esac
     done <<< "$reply"
+    (( status != 69 )) || return 69
     if (( status != 0 )); then
         placement_failed "$status"
         return "$status"
@@ -4216,16 +4224,77 @@ wait_for_placement() {
     if [[ "$PHASE_RESOURCE_WAIT" != "natedev:build hold" ]] && build_hold_nothing_held; then
         wait_target=assignment
     fi
-    local -a request=("$PY" "$LOCAL_RELEASE_WAIT_SCRIPT" "${BUILD_TARGETS_POLL_S:-15}" "$BUILDLOG_CALL_ID"
-                     "$PLACEMENT_EPISODE" "$wait_kind" "$wait_target")
-    if [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]]; then
-        "${request[@]}" &
+    # No program stays open in the wait: one short check per change, and a shell loop between checks.
+    local poll=${BUILD_TARGETS_POLL_S:-15} fraction=000000 deadline output line stamp status
+    local check_file=${HOLD_WAIT_DIR:-${TMPDIR:-/tmp}}/placement-check-$$
+    local -a watch request=("$PY" "$LOCAL_RELEASE_WAIT_SCRIPT" "$BUILDLOG_CALL_ID" "$PLACEMENT_EPISODE"
+                            "$wait_kind" "$wait_target")
+    [[ "$poll" != *.* ]] || { fraction=${poll#*.}000000; fraction=${fraction:0:6}; }
+    placement_wait_clock
+    poll=${poll%%.*}
+    deadline=$((PLACEMENT_WAIT_NOW + 10#${poll:-0} * 1000000 + 10#$fraction))
+    while true; do
+        # A background check keeps a signal prompt: the trap stops HOLD_WAITER_PID.
+        if [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]]; then
+            "${request[@]}" > "$check_file" &
+        else
+            (
+                close_verify_exit_stderr
+                exec "${request[@]}" > "$check_file"
+            ) &
+        fi
+        HOLD_WAITER_PID=$!
+        status=0
+        wait "$HOLD_WAITER_PID" || status=$?
+        HOLD_WAITER_PID=""
+        output=$(< "$check_file")
+        rm -f -- "$check_file"
+        (( status == 3 )) || return "$status"
+        watch=() stamp=""
+        while IFS= read -r line; do
+            case $line in
+                "watch "*) watch+=("${line#watch }") ;;
+                "stamp "*) stamp+=${stamp:+$'\n'}$line ;;
+            esac
+        done <<< "$output"
+        while [[ "$(placement_wait_stamp "${watch[@]}")" == "$stamp" ]]; do
+            placement_wait_clock
+            (( PLACEMENT_WAIT_NOW < deadline )) || return 0
+            wait_placement_step $((deadline - PLACEMENT_WAIT_NOW)) || return $?
+        done
+        # Only the first change wakes an evidence wait, so the next pass can supply the evidence.
+        [[ "$wait_kind" != evidence ]] || return 0
+    done
+}
+
+# Prints nothing where stat has no -c form (macOS), so the wait runs to its deadline there.
+placement_wait_stamp() {
+    stat -L -c 'stamp %n %.9Y %i' -- "$@" 2>/dev/null || true
+}
+
+# Microseconds; whole seconds where bash 3.2 has no EPOCHREALTIME.
+placement_wait_clock() {
+    if [[ -n "${EPOCHREALTIME:-}" ]]; then
+        local now=${EPOCHREALTIME/,/.}
+        PLACEMENT_WAIT_NOW=$((10#${now%.*} * 1000000 + 10#${now#*.}))
     else
-        (
-            close_verify_exit_stderr
-            exec "${request[@]}"
-        ) &
+        PLACEMENT_WAIT_NOW=$((SECONDS * 1000000))
     fi
+}
+
+# Sleeps one second, or the rest of the wait when that is shorter.
+wait_placement_step() {
+    local seconds=1
+    (( $1 >= 1000000 )) || seconds=0.$(printf '%06d' "$1")
+    placement_wait_sleep "$seconds"
+}
+
+# BUILDLOG_ROUTING_WAIT marks a routing wait for mac_idle.py; a background sleep keeps a signal prompt.
+placement_wait_sleep() {
+    (
+        [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
+        BUILDLOG_ROUTING_WAIT=$BUILDLOG_CALL_ID exec sleep "$1"
+    ) &
     HOLD_WAITER_PID=$!
     local status=0
     wait "$HOLD_WAITER_PID" || status=$?
@@ -4316,6 +4385,10 @@ route_test() {
         (( admission == 0 || admission == 10 )) || return "$admission"
         placement_once "$refresh_source" placement_wait_folder || placement_status=$?
         refresh_source=0
+        if (( placement_status == 69 )); then
+            placement_wait_sleep "${PLACEMENT_OUTAGE_WAIT_S:-1}" || return $?
+            continue
+        fi
         if (( placement_status == 78 )); then
             if [[ "${LINT_MEND_WAIT:-0}" == 1 && "$STEP_WRITES_TREE" == 1 \
                     && "$PLACEMENT_WAIT_MEMORY" == 1 && -n "$MAC_LEAVE_SETTINGS" ]] \

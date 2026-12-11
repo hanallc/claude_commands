@@ -917,11 +917,10 @@ fi
 '''
 
 
-# verify invokes this hook through Python; replace its process with the shell
-# sleep stand-in so both entry paths share the same event and interval records.
+# verify runs this check through Python; replace its process with the shell sleep stand-in,
+# which sleeps the poll interval and then wakes the call (exit 0), so both entry paths share one record.
 ROUTING_WAIT_STUB = r'''import os
-import sys
-os.execv("/bin/sh", ["sh", os.environ["TEST_ROUTING_SLEEP_SCRIPT"], *sys.argv[1:]])
+os.execv("/bin/sh", ["sh", os.environ["TEST_ROUTING_SLEEP_SCRIPT"], os.environ.get("BUILD_TARGETS_POLL_S", "15")])
 '''
 
 
@@ -1458,6 +1457,7 @@ class VerifyMacOffloadFixture(unittest.TestCase):
             "collect_hold_wait", "collect_routing_wait", "phase_wait_start", "phase_wait_holder_flags", "phase_wait_finish", "phase_wait_finish_all",
             "finish_hold_wait", "release_wait_claim", "step_can_retry", "remote_step_kind",
             "placement_once", "placement_failed", "start_routing_wait", "wait_for_placement", "buildlog_memory_event",
+            "placement_wait_stamp", "placement_wait_clock", "wait_placement_step", "placement_wait_sleep",
             "route_compiling_step", "sync_token_state",
             "pinned_target_refuse", "record_token_wait", "renew_token", "start_token_renewer",
             "try_reserved_target", "mac_only_refuse",

@@ -2588,6 +2588,54 @@ print("placement image", flush=True)
                     "build queue unreachable for 5 s; step stopped; cargo token given back"), 1)
                 self.doCleanups()
 
+    def no_retry_place_step(self, fixture: AdmissionFixture, *outage: str) -> tuple[int, str, str]:
+        request = fixture.request()
+        arguments = ["place-step", "--once", "--wait-events", "--no-retry", *outage,
+            "--pid", str(request.owner.pid), "--episode", request.episode, "--since", str(request.since),
+            "--repo-root", str(fixture.root), "--assignment-file", str(fixture.root / "assignment.json"),
+            "--", "cargo", "check"]
+        transport = self.use_transport(fixture, *(Exchange(connect_error=FileNotFoundError()) for _ in range(3)))
+        with mock.patch.object(step_estimator, "step_estimate", return_value=step_estimator.StepEstimate(
+                 request.profile, step_estimator.ReusableEstimate())), \
+             redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()) as output:
+            code = client.main(arguments)
+        self.assertEqual(transport.attempts, [0])
+        self.doCleanups()
+        return code, output.getvalue(), errors.getvalue()
+
+    def test_a_no_retry_placement_gives_the_outage_to_the_shell_at_once(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.configure(reconnect_seconds=3, unreachable_limit_seconds=5)
+            before = time.time()
+            code, output, errors = self.no_retry_place_step(fixture)
+            self.assertEqual(code, client.PLACEMENT_OUTAGE_STATUS, errors)
+            kind, since, seconds, noticed = output.strip().split("\t")
+            self.assertEqual((kind, seconds), ("outage", "3"))
+            self.assertGreaterEqual(float(since), before - 1)
+            self.assertGreaterEqual(float(noticed), float(since))
+            self.assertEqual(fixture.clock.monotonic(), 0)
+            self.assertEqual(errors.count("build queue not reachable; trying for 5 s"), 1)
+            self.assertEqual(errors.count("admission service unavailable: no socket; waiting again"), 1)
+            code, output, errors = self.no_retry_place_step(fixture, "--outage-since", since, "--outage-noticed", noticed)
+            self.assertEqual(code, client.PLACEMENT_OUTAGE_STATUS, errors)
+            self.assertEqual(output.strip().split("\t")[1:], [since, "3", noticed])
+            self.assertNotIn("not reachable", errors)
+            self.assertNotIn("waiting again", errors)
+            # A long outage still prints a live line at each outage notice interval.
+            late = str(time.time() - records.read_memory_config().outage_notice_seconds - 1)
+            code, output, errors = self.no_retry_place_step(fixture, "--outage-since", since, "--outage-noticed", late)
+            self.assertEqual(code, client.PLACEMENT_OUTAGE_STATUS, errors)
+            self.assertEqual(errors.count("admission service unavailable: no socket; waiting again"), 1)
+            self.assertGreater(float(output.strip().split("\t")[3]), float(late))
+
+    def test_a_no_retry_placement_past_the_unreachable_limit_stops(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.configure(reconnect_seconds=3, unreachable_limit_seconds=5)
+            code, output, errors = self.no_retry_place_step(fixture, "--outage-since", str(time.time() - 6))
+            self.assertNotEqual(code, client.PLACEMENT_OUTAGE_STATUS, errors)
+            self.assertNotIn("outage", output)
+            self.assertIn("build queue unreachable for 5 s", errors)
+
     def test_repeated_accepted_connections_without_replies_stop_at_the_unreachable_limit(self) -> None:
         with AdmissionFixture() as fixture:
             fixture.configure(unreachable_limit_seconds=0.3)

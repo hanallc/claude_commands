@@ -667,7 +667,7 @@ class VerifyTargetWaitHolderTests(_RecordedHoldWaitFixture):
         _ = local_wait.write_text(f"""import sys
 sys.path.insert(0, {str(VERIFY.parents[2])!r})
 from scripts.direct.holder_wait_test_support import wait_for_target_holder
-wait_for_target_holder(sys.argv[3])
+wait_for_target_holder(sys.argv[2])
 """)
         self.fixture.environment.update({"BUILD_TARGETS_SCRIPT": str(VERIFY.parents[1] / "build_targets/build_targets.py"),
             "TEST_REAL_TARGETS": str(VERIFY.parents[1] / "build_targets/build_targets.py"),
