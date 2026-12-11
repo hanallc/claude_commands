@@ -38,7 +38,7 @@ from scripts.aws_target import admin_secrets, gate_box, gate_dispatch, gate_sour
 from scripts.aws_target.aws_cli import aws_error_code
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock
 from scripts.aws_target.config import (
-    AwsOn, SpotPolicy, account_settings_path, cloud_gate_launch_switch, cloud_gate_off_reason,
+    AwsOn, CloudGateSwitch, SpotPolicy, account_settings_path, cloud_gate_launch_switch, cloud_gate_off_reason,
     default_gate_types, gate_deployment, gate_regions, gate_spot_policy, read_settings, trial_spot_policy,
 )
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit,
@@ -1722,6 +1722,8 @@ class GateWorker:
             if not isinstance(candidate.eligibility, placement.AllowedHost):
                 # A target switched off in the registry closes AWS for the run, as the main switch does.
                 return CloudDeclined(f'The AWS scaler is {candidate.eligibility.reason}', 'aws_closed')
+            # The candidate read the switch and the lane in the queue's registry.
+            return AwsOn()
         switch = cloud_gate_launch_switch()
         return switch if isinstance(switch, AwsOn) else CloudDeclined(cloud_gate_off_reason(switch), 'aws_closed')
 
@@ -3355,11 +3357,22 @@ def complete_split_gate(folder: Path, first: CloudPartCompleted, second: CloudPa
     return completed
 
 
+def attempt_launch_switch(dispatch: AssignedCloudGate | UnassignedCloudGate) -> CloudGateSwitch:
+    """Read the switch of the registry that placed the gate.
+
+    The queue service writes its live registry into the binding of an assigned gate.
+    The command's CONF_DIR can name a private registry, which cannot turn AWS off for its own run (List 2576).
+    """
+    if isinstance(dispatch, AssignedCloudGate):
+        return cloud_gate_launch_switch(conf.read(dispatch.binding.registry))
+    return cloud_gate_launch_switch()
+
+
 def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: float,
               service: Callable[[Sequence[str]], int], attempt: CloudAttempt,
               selected: gate.AllModules | gate.TreeSelection = gate.ALL_MODULES,
               type_dirs: Sequence[str] = ()) -> CloudDeclined | CloudCompleted:
-    switch = cloud_gate_launch_switch()
+    switch = attempt_launch_switch(attempt.dispatch)
     if not isinstance(switch, AwsOn):
         reason = cloud_gate_off_reason(switch)
         end_open_gates(attempt.directory, service)
@@ -3563,7 +3576,7 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
                         reservation.status = 0
                         return CloudMachineFailure(f'The box failure retry limit is reached: {last_box_failure}', 'aws_closed')
                     # A retry launches a new box, so it reads the switch again.
-                    switch = cloud_gate_launch_switch()
+                    switch = attempt_launch_switch(dispatch)
                     if not isinstance(switch, AwsOn):
                         reservation.status = 0
                         decline = CloudMachineFailure if attempt.interruptions or box_failures else CloudDeclined
@@ -3693,7 +3706,7 @@ def controller_service_command(module: str, arguments: Sequence[str], unit: str,
             cleanup_arguments = ['--paired-cleanup', folder]
         else:
             cleanup_arguments = ['--cleanup' if value == '--worker' else value for value in arguments]
-        command = shlex.join([sys.executable, '-m', module, *cleanup_arguments])
+        command = shlex.join(controller_argv(module, cleanup_arguments))
         cleanup = ['--property=ExecStopPost=' + command.replace('%', '%%').replace('$', '$$')]
     launch = ['--no-block'] if start_only else ['--wait', '--pipe']
     return ['systemd-run', '--user', *launch, '--collect', '--unit=' + unit,
@@ -3702,7 +3715,16 @@ def controller_service_command(module: str, arguments: Sequence[str], unit: str,
             '--property=KillMode=' + ('mixed' if paired else 'control-group'), '--property=UMask=0077',
             '--property=TimeoutStopSec=' + str(stop_timeout),
             '--property=UnsetEnvironment=AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_CONFIG_FILE AWS_PROFILE',
-            '--working-directory=' + str(Path.home() / '.claude'), sys.executable, '-m', module, *arguments]
+            '--working-directory=' + str(Path.home() / '.claude'), *controller_argv(module, arguments)]
+
+
+def controller_argv(module: str, arguments: Sequence[str]) -> list[str]:
+    """Run a gate worker or cleanup through the shared fork server, which holds the imported code once."""
+    if module != 'scripts.aws_target.cloud_gate' or not {'--worker', '--cleanup'} & set(arguments):
+        return [sys.executable, '-m', module, *arguments]
+    waiter = Path(__file__).with_name('gate_fork_waiter.py')
+    return [sys.executable, '-I', '-S', str(waiter), '--memory-max-mib',
+            str(settings().whole('fork_server_memory_max_mib')), module, *arguments]
 
 
 def run_gate_controller(command: Sequence[str], unit: str, folder: Path, stop_timeout: float,

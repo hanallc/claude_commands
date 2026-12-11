@@ -41,7 +41,7 @@ from uuid import uuid4
 from scripts.aws_target import aws_trial, cloud_gate, gate_box, gate_dispatch, gate_source, ledger, run_cost, s3_presign
 from scripts.aws_target.aws_target import USAGE_ONLY, AwsCli, AwsUnavailable, fetch_account_charges
 from scripts.aws_target.cloud_gate_test_support import FakeGateAws
-from scripts.aws_target.config import SpotPolicy, read_settings
+from scripts.aws_target.config import AwsOn, CloudGateDisabled, SpotPolicy, read_settings
 from scripts.aws_target import machines
 from scripts.aws_target.test_gate_box import unpack_boot_script
 from scripts.aws_target.test_machines import machine_entries
@@ -7915,6 +7915,20 @@ print('200', end='')
         return cloud_gate.run_cloud(self.repo, mode=mode, full=False, module_time_limit_s=1800,
                                     service=service, attempt=cloud_gate.CloudAttempt(self.state, mode))
 
+    def test_an_assigned_gate_reads_the_switch_in_the_queue_registry(self) -> None:
+        # List 2576: a private config with AWS off cannot turn AWS off for a gate that the queue placed on AWS.
+        live = self.root / 'live-config'
+        live.mkdir()
+        _ = (live / 'build_targets.conf').write_text(conf.path('build_targets').read_text())
+        self.configure_targets('enabled.claude-aws=off')
+        claim = placement.assigned_claim_reference(aws_gate_assignment().assignment)
+        binding = gate_dispatch.GateDispatchBinding(claim, self.state / 'journal.json', self.state,
+                                                    live / 'build_targets.conf', self.root / 'aws_target.conf')
+        assigned = cloud_gate.AssignedCloudGate(binding, placement.ClaimHolderIdentity('fixture', 1, '1'))
+        self.assertEqual(cloud_gate.attempt_launch_switch(assigned), AwsOn())
+        self.assertEqual(cloud_gate.attempt_launch_switch(cloud_gate.UNASSIGNED_CLOUD_GATE),
+                         CloudGateDisabled('enabled.claude-aws=off'))
+
     def test_switch_off_starts_no_reconcile_for_a_live_worker(self) -> None:
         identity = process_start(os.getpid())
         assert isinstance(identity, Started)
@@ -8859,7 +8873,10 @@ print('200', end='')
                     arguments = shlex.split(cleanup[0].split('=', 2)[2])
                     expected = (['--paired-cleanup', str(folder)] if paired else
                                 ['--cleanup' if value == '--worker' else value for value in options])
-                    self.assertEqual(arguments, [sys.executable, '-m', module, *expected])
+                    waiter = [sys.executable, '-I', '-S', str(Path(cloud_gate.__file__).with_name('gate_fork_waiter.py')),
+                              '--memory-max-mib', '256']
+                    self.assertEqual(arguments, [sys.executable, '-m', module, *expected] if paired
+                                     else [*waiter, module, *expected])
                     self.check_controller_stop(command, arguments, unit, folder, stop_timeout, result, paired=paired)
 
     def check_controller_stop(self, command: Sequence[str], cleanup: Sequence[str], unit: str, folder: Path,
@@ -8950,7 +8967,7 @@ print('200', end='')
                         if paired:
                             status = aws_trial.paired_cleanup_main(cleanup[3:], self.settings, self.state)
                         else:
-                            with mock.patch.object(sys, 'argv', list(cleanup[2:])):
+                            with mock.patch.object(sys, 'argv', list(cleanup[cleanup.index('scripts.aws_target.cloud_gate'):])):
                                 status = cloud_gate.main()
                         self.assertEqual(status, 0)
                 return subprocess.CompletedProcess(list(arguments), 0, '', '')

@@ -80,7 +80,6 @@ from scripts.lib.folder_publication import (
     WorktreeOutput as WorktreeOutput,
     gate_root_for as gate_root_for,
     hold_publication_names as hold_publication_names,
-    keep_host_folder_settings as keep_host_folder_settings,
     linux_mounts as linux_mounts,
     live_build_root as live_build_root,
     parse_resolved_form as parse_resolved_form,
