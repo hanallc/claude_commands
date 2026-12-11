@@ -171,6 +171,7 @@ buildlog_memory_event() { :; }
 buildlog_wait_for_memory() {
     buildlog_check_nested_step || return $?
     BUILDLOG_MEM_WAIT_S=0 BUILDLOG_MEM_OUTCOME=MeminfoUnavailable BUILDLOG_MEM_RESERVATION="" BUILDLOG_MEM_REPLACED=""
+    BUILDLOG_STEP_UNIT=""
     if [[ -n "${BUILDLOG_SELECTED_LOCAL_GRANT:-}" ]]; then
         source "$BUILDLOG_SELECTED_LOCAL_GRANT" || return $?
         return 0
@@ -215,7 +216,7 @@ buildlog_wait_for_memory() {
 
 buildlog_release_memory() {
     local reservation="${BUILDLOG_MEM_RESERVATION:-}" prelaunch_outcome="${2:-${BUILDLOG_PRELAUNCH_OUTCOME:-retry}}"
-    BUILDLOG_MEM_RESERVATION=""
+    BUILDLOG_MEM_RESERVATION="" BUILDLOG_STEP_UNIT=""
     export BUILDLOG_MEM_CLEANUP_TIMING
     [[ -n "$reservation" || "$prelaunch_outcome" == abandon ]] || return 0
     if [[ -n "${BUILDLOG_PLACEMENT_FILE:-}" ]]; then

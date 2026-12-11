@@ -56,6 +56,7 @@ from scripts.build_queue import ci_job_start
 from scripts.build_queue import named_machines
 from scripts.build_queue import placement
 from scripts.build_queue import step_estimator
+from scripts.build_queue import step_unit
 from scripts.build_queue import progress_profile as progress
 from scripts.build_queue import remote_use
 from scripts.build_queue import memory_trace
@@ -7372,6 +7373,11 @@ done
         if not ended:
             return
         self.input_event_count += 1
+        for saved in self.assignments.values():
+            # A lint step whose owner ended with no report can leave its unit; the queue removes it (List 2681).
+            if (saved.assignment.episode in ended and isinstance(saved.terminal_report, placement.NoTerminalReport)
+                    and (unit := self._lint_step_unit(saved.assignment)) is not None):
+                step_unit.remove(unit.name)
         self.assignments = {key: saved for key, saved in self.assignments.items()
                             if saved.assignment.episode not in ended}
         for episode in ended:
@@ -10029,11 +10035,16 @@ done
                                                          self._decline_wait_seconds(), outcome.decline_kind)
                     self.assignments[key] = replace(saved, terminal_report=terminal, provider=request.claim,
                                                     retry=retry, aws_refusal=aws_refusal)
+                    unit = self._lint_step_unit(assignment)
                     if isinstance(outcome, placement.AttemptCompleted):
-                        self._record_step(assignment, outcome.status)
+                        # List 2681: systemd gives the status of a local lint step; the reported status proves nothing.
+                        self._record_step(assignment, outcome.status if unit is None
+                                          else step_unit.granted_status(unit.name, unit.command))
                     elif isinstance(outcome, (placement.AttemptDeclined, placement.PrelaunchRefused)):
                         # A decline ends an expired pin, the same as a claim failure (bob 16:14, E1 point 7).
                         self._end_failed_pin(assignment, outcome.reason)
+                    if unit is not None:
+                        step_unit.remove(unit.name)
                     self._refresh_after_mac_busy_refusal(assignment.destination, terminal)
                 elif previous.outcome == outcome:
                     terminal = (replace(previous, path=path)
@@ -10197,10 +10208,25 @@ done
         lineage = build_targets.read_caller_lineage(self.proc.path, peer, started)
         return isinstance(build_targets.blocking_hold(holds, own_key, lineage), build_hold.Holder)
 
-    def _record_step(self, assignment: placement.PlacementAssignment, status: int) -> None:
-        """Keep the completed step of a run, so a later step of the run can prove a step fact (List 2602)."""
+    def _lint_step_unit(self, assignment: placement.PlacementAssignment) -> step_unit.StepUnit | None:
+        """The unit that runs a local lint step (List 2681); other steps run with no unit."""
+        request = self.placement_requests.get(assignment.episode)
+        if (request is None or assignment.destination.provider != "local"
+                or not target_config.command_is_lint(request.constraints.command)):
+            return None
+        return step_unit.StepUnit(step_unit.unit_name(assignment), request.constraints.command)
+
+    def _record_step(self, assignment: placement.PlacementAssignment, status: int | None) -> None:
+        """Keep the completed step of a run, so a later step of the run can prove a step fact (List 2602).
+
+        A None status is a lint step whose unit does not prove its result; the queue records no step for it.
+        """
         request = self.placement_requests.get(assignment.episode)
         if request is None or not isinstance(request.run, wire.RunIdentity):
+            return
+        if status is None:
+            print(f"memory admission: the lint step unit of {assignment.episode} does not prove its result; no step recorded",
+                  file=sys.stderr, flush=True)
             return
         destination = assignment.destination
         target = named_machines.local_machine() if destination.provider == "local" else destination.target

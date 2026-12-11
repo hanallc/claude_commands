@@ -2375,9 +2375,12 @@ def step_request(argv: list[str], cwd: str, owner: wire.Owner, since: float, sid
         route=records.direct_cargo_route(), session=owning_session.owning_session(), plan=plan)
 
 
-def write_shell_grant(path: Path, grant: wire.Admitted | wire.LaunchAdmitted, elapsed: int) -> None:
-    """Write assignments in the client process; the shell parses no protocol data."""
-    values = {"BUILDLOG_MEM_OUTCOME": "Granted", "BUILDLOG_MEM_WAIT_S": str(elapsed)}
+def write_shell_grant(path: Path, grant: wire.Admitted | wire.LaunchAdmitted, elapsed: int, unit: str = "") -> None:
+    """Write assignments in the client process; the shell parses no protocol data.
+
+    A unit name tells the shell to run the step as that transient unit, so the queue reads its status (List 2681).
+    """
+    values = {"BUILDLOG_MEM_OUTCOME": "Granted", "BUILDLOG_MEM_WAIT_S": str(elapsed), "BUILDLOG_STEP_UNIT": unit}
     if isinstance(grant, wire.Admitted):
         values.update(BUILDLOG_MEM_RESERVATION=grant.reservation, BUILDLOG_MEM_MAX_PATH=grant.max_path,
             BUILDLOG_MEM_WAVE_PATH=grant.wave_path, BUILDLOG_MEM_SAMPLING_CONTEXT=wire.encode_record(grant.sampling_context),
@@ -2763,7 +2766,10 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
             return 2
         write_assignment(args.assignment_file, answer)
         if isinstance(answer, wire.LocalPlacementGranted) and args.shell_state is not None:
-            write_shell_grant(args.shell_state, answer.grant, finished_elapsed)
+            from scripts.build_queue import step_unit
+
+            unit = (step_unit.unit_name(answer.assignment) if target_config.command_is_lint(placement_argv) else "")
+            write_shell_grant(args.shell_state, answer.grant, finished_elapsed, unit)
         if finished_elapsed and args.wait_events and not wait_result:
             output.on_event(f"memory-seconds {finished_elapsed}")
         output.finished(left=isinstance(answer, wire.Assignment), placement_events=args.wait_events)

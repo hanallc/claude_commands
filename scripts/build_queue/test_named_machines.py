@@ -21,11 +21,11 @@ import uuid
 from scripts.build_queue import admission_client as client
 from scripts.build_queue import admission_service as service
 from scripts.build_queue import admission_protocol as wire
-from scripts.build_queue import execution_identity, named_machines, placement
+from scripts.build_queue import execution_identity, named_machines, placement, step_unit
 from scripts.build_queue.admission_test_support import AdmissionFixture
 from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE
-from scripts.build_queue.placement_test_support import (PlacementFixture, assignment_for, authorize_mac, placement_request,
-                                                        publish_candidate)
+from scripts.build_queue.placement_test_support import (PlacementFixture, assignment_for, authorize_mac, local_candidate,
+                                                        placement_request, publish_candidate)
 from scripts.build_queue.queue_fixture import write_process
 from scripts.build_targets import build_targets, target_config
 from scripts.build_targets.test_targets import fixture_mac_mirror
@@ -437,6 +437,24 @@ class StepFactProofTests(unittest.TestCase):
             execution_identity.ExecutionEvidenceUnavailable("the command has ended", self.fixture.clock.now()),
             placement.AttemptCompleted(status), placement.DispatchPathSettled()))
 
+    def finish_locally(self, request: wire.PlacementRequest, reported: int, unit: step_unit.UnitReading) -> list[str]:
+        """Run the step on natedev, report this status from the caller, and give the units that the queue removed.
+
+        unit is what systemd holds for the step's unit (List 2681).
+        """
+        local = replace(request, constraints=replace(request.constraints, candidates=(local_candidate(self.fixture),)))
+        granted, = self.fixture.connect(local).replies()
+        assert isinstance(granted, wire.LocalPlacementGranted), granted
+        removed: list[str] = []
+        with (mock.patch.object(step_unit, "read", return_value=unit),
+              mock.patch.object(step_unit, "remove", side_effect=removed.append),
+              redirect_stderr(io.StringIO())):
+            _ = self.fixture.server.handle_request(wire.ExecutionReport("done", granted.assignment, placement.NoProviderClaim(),
+                execution_identity.ExecutionEvidenceUnavailable("the local command has ended", self.fixture.clock.now()),
+                placement.AttemptCompleted(reported), placement.DispatchPathSettled()))
+        self.assertEqual(removed, [step_unit.unit_name(granted.assignment)])
+        return removed
+
     def later_step(self, first: wire.PlacementRequest, route: target_config.StepRoute) -> wire.PlacementRequest:
         """A later step of the same run."""
         return replace(placement_request(self.fixture), run=first.run, route=route)
@@ -496,6 +514,35 @@ class StepFactProofTests(unittest.TestCase):
         first = self.lint_request()
         self.finish_on_mac(first, 0)
         self.assertEqual(self.unit_step(self.later_step(first, target_config.MAC_ONLY)), [MAC_FACT_REFUSAL])
+
+    def unit_exit(self, request: wire.PlacementRequest, status: int) -> step_unit.UnitExit:
+        """The unit of a lint step as invoke.sh starts it: the wrapper, then the granted command."""
+        return step_unit.UnitExit(("/bin/sh", "-c", "wrapper", "peak", *request.constraints.command), status)
+
+    def test_a_lint_unit_that_failed_on_natedev_proves_linux_only(self) -> None:
+        first = self.lint_request()
+        _ = self.finish_locally(first, 1, self.unit_exit(first, 1))
+        self.assertEqual(self.unit_step(self.later_step(first, NEEDS_LINUX)), [])
+
+    def test_a_failed_status_from_the_caller_proves_nothing_when_the_unit_passed(self) -> None:
+        # List 2681: a finish report can come from any process; systemd gives the status of the step.
+        first = self.lint_request()
+        _ = self.finish_locally(first, 1, self.unit_exit(first, 0))
+        self.assertEqual(self.unit_step(self.later_step(first, NEEDS_LINUX)), [LINUX_FACT_REFUSAL])
+
+    def assert_no_step_recorded(self, unit: step_unit.UnitReading) -> None:
+        first = self.lint_request()
+        _ = self.finish_locally(first, 1, unit)
+        self.assertEqual(self.unit_step(self.later_step(first, NEEDS_LINUX)), [LINUX_FACT_REFUSAL])
+
+    def test_a_lint_step_with_no_unit_records_no_step(self) -> None:
+        self.assert_no_step_recorded(step_unit.UnitUnread("no such unit"))
+
+    def test_a_lint_unit_that_ran_another_command_records_no_step(self) -> None:
+        self.assert_no_step_recorded(step_unit.UnitExit(("/bin/sh", "-c", "wrapper", "peak", "cargo", "build"), 1))
+
+    def test_a_lint_unit_with_no_wrapper_records_no_step(self) -> None:
+        self.assert_no_step_recorded(step_unit.UnitExit(("cargo", "clippy", "--workspace"), 1))
 
     def test_a_hand_needs_linux_only_is_refused_with_one_line(self) -> None:
         self.assertEqual(self.unit_step(replace(placement_request(self.fixture), route=NEEDS_LINUX)), [LINUX_FACT_REFUSAL])

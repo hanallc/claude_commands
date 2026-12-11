@@ -117,8 +117,14 @@ It records an earlier step as a lint step by the same command words.
 A step that names `linux-only` is proved when an earlier lint step of its run failed on natedev, or when an earlier Mac step of its run skipped Linux-only code of this package.
 The second proof is for every step kind: `run_step` in `verify.sh` gives each Mac step of a Linux-only package its natedev follow-up.
 An earlier step proves a fact only for its own run: the run's process (pid and start time) must be on the caller's chain.
-The queue does not see the exit status of a natedev lint step. `memory_gate.sh` reports it with `finish-step --status`.
-A caller can report a false failure for its own real lint step. The gain is a later step of its own run on natedev.
+A natedev lint step runs as a transient user unit, `build-step-<hash of episode and attempt>.service` (List 2681).
+`invoke.sh` starts it with `systemd-run --user --pipe --wait -p RemainAfterExit=yes` when the grant names the unit.
+The unit runs the step wrapper around the granted command, and it takes the caller's environment with `-E`.
+At the step report, the queue reads the unit's ExecStart argv and its main exit status from the user manager, then removes the unit.
+The queue records the step only when the argv is the wrapper around the granted command and the main process exited by itself.
+The status in the caller's `finish-step` report does not count for a natedev lint step. A report from another process records nothing.
+The queue also removes the unit of a natedev lint step whose owner ended with no report.
+Cost: two `busctl` calls and two `systemctl` calls in the service for each natedev lint step that ends.
 The hold proof is for a lint step only. It reads the kernel's peer process and the session of the caller's staff row, not the request.
 A caller with no staff session, or a peer that is gone, proves nothing.
 A declined or failed step ends a permission after its end time only when the step ran on the permission's machine.
