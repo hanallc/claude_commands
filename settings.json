@@ -107,7 +107,9 @@
       "Bash(git ls-files)",
       "Bash(~/.claude/scripts/lib/py ~/.claude/scripts/direct/progress_history.py *)",
       "Bash(~/.claude/scripts/lib/py ~/.claude/scripts/style/style_plan.py *)",
-      "Bash(~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py finish *)"
+      "Bash(~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py finish *)",
+      "Bash(~/.claude/scripts/lib/py scripts/production/land_queue.py *)",
+      "Bash(~/.claude/scripts/lib/py ~/.claude/scripts/production/land_queue.py *)"
     ],
     "deny": [
       "Bash(git stash)",
