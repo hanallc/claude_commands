@@ -239,6 +239,31 @@ class MergeBisectTests(unittest.TestCase):
                            for command, result in gate.results.items() if not isinstance(result, bisect.NoVerdict))
         self.assertTrue(all(count <= 2 for count in attempts.values()), attempts)
 
+    def test_an_input_refusal_returns_its_row_and_tests_the_rest_together(self) -> None:
+        fixture = _GateTable(("A", "B", "C"), bad={"A": "X"})
+        plan = fixture.start()
+        plan = bisect.continue_after_input_refusal(plan, "A", plan.scope)
+        _ = self._run(plan, bisect.Purpose.BISECT, _MAIN, ("B", "C"))
+        self.assertTrue(next(row for row in plan.decided if row.row == "A").input_refusal)
+        plan = fixture.finish(plan)
+        self._outcomes(plan, A=bisect.Outcome.SENT_BACK, B=bisect.Outcome.MERGED, C=bisect.Outcome.MERGED)
+        self.assertEqual(bisect.from_json(_json_round_trip(bisect.to_json(plan))), plan)
+
+    def test_rows_already_on_main_end_merged_and_the_rest_go_on(self) -> None:
+        fixture = _GateTable(("A", "B", "C"), table={(_MAIN, ("A", "B", "C")): (_red("X"),)})
+        plan = fixture.start()
+        plan = bisect.continue_after_main_merges(plan, frozenset({plan.row_commits["B"]}))
+        _ = self._run(plan, bisect.Purpose.BISECT, _MAIN, ("A", "C"))
+        plan = fixture.finish(plan)
+        self._outcomes(plan, A=bisect.Outcome.MERGED, B=bisect.Outcome.MERGED, C=bisect.Outcome.MERGED)
+        self.assertEqual([action.rows for action in fixture.publications], [("A", "C")])
+
+    def test_a_plan_with_every_row_on_main_is_done(self) -> None:
+        plan = _GateTable(("A", "B"), bad={"A": "X"}).start()
+        plan = bisect.continue_after_main_merges(plan, frozenset(plan.row_commits.values()))
+        self.assertIsNone(bisect.next_action(plan))
+        self._outcomes(plan, A=bisect.Outcome.MERGED, B=bisect.Outcome.MERGED)
+
     def test_the_main_run_uses_scope_and_a_part_uses_only_present_packages(self) -> None:
         both = (_CommandResult(_TEST), _CommandResult(_SECOND, ("X",)))
         fixture = _GateTable(("A", "B"), table={
@@ -750,6 +775,33 @@ class MergeBisectTests(unittest.TestCase):
                           (bisect.Purpose.BISECT, ("C", "D"))])
         self._outcomes(plan, A=bisect.Outcome.SENT_BACK, B=bisect.Outcome.MERGED, C=bisect.Outcome.MERGED,
                        D=bisect.Outcome.MERGED)
+
+    def test_main_move_sends_back_a_row_that_does_not_merge_alone_before_any_gate(self) -> None:
+        # List 2467 (group 7, Dec 11): a main check has no rows, so it finds no conflict. Each bump moved main and the
+        # group ran only main checks, so a row that no longer merged never went back. The move sends it back at once.
+        fixture = _GateTable(("A", "B", "C"), bad={"A": "X"}, contains={"C": frozenset({"B"})})
+        plan = fixture.start()
+        fixture.in_base["N"] = frozenset()
+        boundary = len(fixture.runs)
+        moved = bisect.main_moved(plan, "N", _SCOPE, unmerged={plan.row_commits["B"]})
+        self.assertEqual(len(fixture.runs), boundary)
+        decided = {decision.row: decision for decision in moved.decided}
+        self.assertEqual(decided["B"].outcome, bisect.Outcome.NEEDS_REBASE)
+        self.assertEqual(decided["B"].conflict, bisect.MergeConflict("N", (plan.row_commits["B"],), "B", alone=True))
+        self.assertEqual((decided["C"].outcome, decided["C"].with_rows), (bisect.Outcome.HELD_WITH_ANCESTOR, ("B",)))
+        self.assertEqual(bisect.next_action(moved), bisect.Run(bisect.Purpose.MAIN, "N", ()))
+        plan = fixture.finish(moved)
+        self.assertNotIn("B", {row for record in fixture.runs[boundary:] for row in record.run.rows})
+        self._outcomes(plan, A=bisect.Outcome.SENT_BACK, B=bisect.Outcome.NEEDS_REBASE,
+                       C=bisect.Outcome.HELD_WITH_ANCESTOR)
+
+    def test_main_move_with_no_row_that_merges_ends_the_plan(self) -> None:
+        fixture = _GateTable(("A", "B"), bad={"A": "X"})
+        plan = fixture.start()
+        moved = bisect.main_moved(plan, "N", _SCOPE, unmerged={plan.row_commits[row] for row in ("A", "B")})
+        self.assertIsNone(bisect.next_action(moved))
+        self.assertEqual((moved.stop, moved.main_commit, moved.base_commit), (bisect.Hold.DONE, "N", "N"))
+        self._outcomes(moved, A=bisect.Outcome.NEEDS_REBASE, B=bisect.Outcome.NEEDS_REBASE)
 
     def test_main_move_discards_publication_and_checks_new_main_first(self) -> None:
         fixture = _GateTable(("A", "B"), table={

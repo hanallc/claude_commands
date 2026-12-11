@@ -756,8 +756,11 @@ class GroupRecord:
         return self._save(complete)
 
     def resume_plan(self, main_commit: str, base_commit: str, scope: frozenset[str], *,
-                    upstream_commit: str = "") -> GroupRecord:
-        """Save the planner state for the verified main and base commits."""
+                    upstream_commit: str = "", unmerged: Collection[str] = ()) -> GroupRecord:
+        """Save the planner state for the verified main and base commits.
+
+        unmerged names the pending row commits that do not merge on the base by themselves; they go back at once.
+        """
         if self.plan is None:
             raise ValueError("The group has no planner state.")
         pending = self._keep_pending_gate(self.plan)
@@ -765,7 +768,8 @@ class GroupRecord:
             plan = replace(pending, main_commit=main_commit, base_commit=base_commit, scope=scope)
         elif (pending.hold is bisect.Hold.SEARCH_LIMIT and self.hold is not None
               and self.hold.reason is HoldReason.SEARCH_LIMIT):
-            plan = bisect.resume_search(replace(pending, scope=scope), base_commit, main_commit)
+            plan = bisect.resume_search(bisect.return_unmerged(replace(pending, scope=scope), base_commit, unmerged),
+                                        base_commit, main_commit)
         else:
             durable = {member.row.commit for member in self.members if member.outcome is not bisect.Outcome.PENDING}
             decided = tuple(decision for decision in pending.decided if pending.row_commits[decision.row] in durable)
@@ -775,7 +779,7 @@ class GroupRecord:
                 pending = replace(pending, parts=(rows[:midpoint], rows[midpoint:]) if len(rows) > 1 else (),
                                   candidates=rows if len(rows) == 1 else ())
             pending = replace(pending, decided=decided)
-            plan = bisect.main_moved(pending, main_commit, scope, base_commit=base_commit)
+            plan = bisect.main_moved(pending, main_commit, scope, base_commit=base_commit, unmerged=unmerged)
         step = Step.GATING if isinstance(bisect.next_action(plan), bisect.Run) else Step.PLANNING
         def resume(current: GroupRecord) -> GroupRecord:
             returns = tuple(entry for entry in current.returns if entry.row != current.row or entry.receipt)
@@ -808,8 +812,11 @@ class GroupRecord:
         return self._save(lambda current: current._with_member_inputs(inputs, resolve))
 
     def restart_gate(self, inputs: Pinned, member_inputs: Mapping[Row, tuple[str, str]], scope: frozenset[str], *,
-                     upstream_commit: str, resolve: Collection[Row] = ()) -> GroupRecord:
-        """Keep past receipts and start new gate evidence for the changed inputs."""
+                     upstream_commit: str, resolve: Collection[Row] = (), unmerged: Collection[str] = ()) -> GroupRecord:
+        """Keep past receipts and start new gate evidence for the changed inputs.
+
+        unmerged names the pending row commits that do not merge on the new base by themselves; they go back at once.
+        """
         def restart(current: GroupRecord) -> GroupRecord:
             current._require_failure_items(final=True)
             members = current._with_member_inputs(member_inputs, resolve).members
@@ -829,7 +836,8 @@ class GroupRecord:
                                   search_stop=plan.subset_run_limit, recheck_tree=None)
                 renewed = replace(renewed, main_commit=inputs.main_commit, base_commit=inputs.start_tip,
                                   ledger=restarted._planner_ledger(renewed, current.ledger))
-                plan = bisect.main_moved(renewed, inputs.main_commit, scope, base_commit=inputs.start_tip)
+                plan = bisect.main_moved(renewed, inputs.main_commit, scope, base_commit=inputs.start_tip,
+                                         unmerged=unmerged)
             pinned = replace(current.pinned, gate_policy=inputs.gate_policy, main_commit=inputs.main_commit)
             return replace(restarted, members=members, pinned=pinned, base_commit=inputs.start_tip, scope=scope,
                            progress=Step.PLANNING, upstream_commit=upstream_commit, plan=plan, hold=None)

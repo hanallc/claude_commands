@@ -2884,6 +2884,34 @@ class MergeGroupBatchTests(GroupBatchFixture):
         self.assertTrue(any(run.purpose is merge_bisect.Purpose.SUBSET and run.base_commit == main
                             for run in current.evidence), self.last_batch_output)
 
+    def test_a_main_move_returns_a_row_that_no_longer_merges_before_any_gate(self) -> None:
+        # List 2467 (group 7, Dec 11): after each main move the group ran only a main check, which has no rows, so a row
+        # that no longer merged on main never went back. The move now checks each pending row and returns it at once.
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2, path="src/shared.txt", content="Beta\n")
+        delta = self.row("delta", 3)
+        # Main adds the file of beta during the first gate, so beta conflicts with the new main.
+        fixed = beta.path
+        self.extra_markers.add(fixed)
+        moved: list[str] = []
+
+        def gate(call: GroupGateCall) -> tuple[int, str]:
+            if not moved:
+                moved.append(self.push_main_change(fixed, "Main\n"))
+                return self.red(GROUP_X)
+            # On the new main the file of beta is the file of main, so the marker of beta shows in each gate.
+            return self.red(GROUP_X) if call.present - {fixed, "beta"} - {"alpha", "delta"} else self.red()
+
+        with self.gate(gate):
+            _ = self.batch(alpha, beta, delta)
+        main, = moved
+        group = self.group()
+        returned = next(entry for entry in group.returns if entry.row.commit == beta.commit)
+        self.assertEqual(returned.detail, f"Conflicts with main {main[:12]} by itself. Merge main into it and send a new tip.")
+        self.assertIn(f"Merge check on main move: {beta.commit} on ", Path(returned.log).read_text(encoding="utf-8"))
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.NEEDS_REBASE,
+                      delta=merge_bisect.Outcome.MERGED)
+
     def test_unrelated_legacy_batch_does_not_stop_green_group_parts(self) -> None:
         alpha = self.row("alpha", 1)
         beta = self.row("beta", 2)
@@ -3392,6 +3420,19 @@ if not changed.exists():
         self.assertEqual(result.returncode, 1, self.last_batch_output)
         self.assertEqual(self.group().group_id, held.group_id)
         self.assert_input_refusal_returns_only_beta(alpha, beta, delta)
+
+    def test_saved_refusal_does_not_return_a_row_whose_line_was_corrected(self) -> None:
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2, names_item=False)
+        delta = self.row("delta", 3)
+        with self.gate(lambda _: self.red()):
+            held = self.save_legacy_merge_record_hold(alpha, beta, delta)
+            result = self.batch(alpha, GroupRow(beta.unit, beta.commit, beta.item, beta.path, True), delta)
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        group = self.group()
+        self.assertEqual(group.group_id, held.group_id)
+        self.assertFalse(group.returns)
+        self.assertEqual([member.outcome for member in group.members], [merge_bisect.Outcome.MERGED] * 3)
 
     def test_saved_group_completes_a_row_already_on_main_and_merges_the_rest(self) -> None:
         alpha = self.row("alpha", 1)

@@ -33,7 +33,7 @@ from scripts.backup import state_backup, state_backup_peer
 from scripts.backup.state_backup import ALERT_KEY, READ_BLOCK_SIZE, LastBackup, checksum_path
 from scripts.direct import pass_record, phase_reservation, progress_history
 from scripts.herdr import herdr, worker_panes
-from scripts.lib.atomic_file import prepared_replacement
+from scripts.lib.atomic_file import AtomicPublicationFailed, prepared_replacement
 from scripts.production import showrunners, staff, worker
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE
 
@@ -352,14 +352,23 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
         legacy.stage_gate_start(self.source, settings, now)
         book = ledger.CostLedger(self.source)
         name = ledger.GATE_BOOKING_HISTORY_NAME
+        replace_file = os.replace
+
+        def stop_ledger_replacement(source: Path, target: Path) -> None:
+            if target == book.path:
+                raise OSError("fixture publication stopped")
+            replace_file(source, target)
+
         with closing(sqlite3.connect(self.source / name)) as live:
             self.assertEqual(live.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
             live.execute("BEGIN").close()
             self.assertEqual(live.execute("SELECT count(*) FROM bookings").fetchone(), (0,))
             book.resolve_gate("closed", ledger.GateTerminated(now + 600, "i-closed"), settings_path=settings)
-            with patch.object(ledger.CostLedger, "_publish_gate_start", side_effect=OSError("fixture publication stopped")):
-                with self.assertRaisesRegex(OSError, "fixture publication stopped"):
+            before = book.path.read_bytes()
+            with patch.object(os, "replace", side_effect=stop_ledger_replacement):
+                with self.assertRaisesRegex(AtomicPublicationFailed, "fixture publication stopped"):
                     book.resolve_gate("pending", ledger.GateTerminated(now + 600, "i-pending"), settings_path=settings)
+            self.assertEqual(book.path.read_bytes(), before)
             self.assertGreater((self.source / (name + "-wal")).stat().st_size, 0)
             last = self.backup()
         self.assertEqual(set(last["manifest"]["files"]), {name, book.path.name})

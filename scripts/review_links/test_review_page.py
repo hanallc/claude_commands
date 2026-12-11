@@ -5460,7 +5460,6 @@ function installCardTransport(view){
   const draft=form(DRAFT_KEY),choice=recordDetails(row(DRAFT_KEY)).querySelector('input[name=choice]');
   choice.checked=true;choice.dispatchEvent(new Event('change'));
   draft.elements.feedback.value='Keep these draft words.';draft.elements.feedback.dispatchEvent(new Event('input'));
-  draft.elements.later.value='2030-12-01T18:30';draft.elements.later.dispatchEvent(new Event('input'));
   const choiceValue=choice.value,first=[...document.querySelectorAll('[data-list-item]')].map(node=>node.dataset.key);
   close();
   document.querySelector('#list-search').focus({preventScroll:true});
@@ -5471,9 +5470,8 @@ function installCardTransport(view){
   check(!row(DRAFT_KEY) && !inline(),'The closed card leaves the window during distant scrolling.');
   await open(DRAFT_KEY);
   check(form(DRAFT_KEY).elements.feedback.value==='Keep these draft words.' &&
-   form(DRAFT_KEY).elements.later.value==='2030-12-01T18:30' &&
    recordDetails(row(DRAFT_KEY)).querySelector('input[name=choice]:checked')?.value===choiceValue,
-   'Feedback, choice and Later survive removal and mounting by key.');
+   'Feedback and choice survive removal and mounting by key.');
   const feedback=form(DRAFT_KEY).elements.feedback;
   feedback.focus();
   scrollTo(0,document.documentElement.scrollHeight);await nextFrame(2);await nextFrame(2);
@@ -5486,7 +5484,6 @@ function installCardTransport(view){
   check(!inline().querySelector('[data-show-record-updates]'),'The inline row has no update control.');
   check(document.activeElement===form(DRAFT_KEY).elements.feedback,'F007: refresh retains focus in the row.');
   check(form(DRAFT_KEY).elements.feedback.value==='Keep these draft words.' &&
-   form(DRAFT_KEY).elements.later.value==='2030-12-01T18:30' &&
    recordDetails(row(DRAFT_KEY)).querySelector('input[name=choice]:checked')?.value===choiceValue,
    'The open card and all editable values survive a new snapshot.');
   check(form(DRAFT_KEY).elements.token.value===EXPECTED_TOKEN,
@@ -5603,7 +5600,6 @@ function installCardTransport(view){
   const newQuestion=form(DRAFT_KEY);
   check(newQuestion.elements.revision.value!==questionRevision,'Revision recovery loads a different revision.');
   check(newQuestion.elements.feedback.value==='Keep these draft words.','Revision recovery keeps the feedback.');
-  check(newQuestion.elements.later.value==='2030-12-01T18:30','Revision recovery keeps the Later time.');
   check(recordDetails(row(DRAFT_KEY)).querySelector('input[name=choice]:checked')?.value===choiceValue,
    'Revision recovery keeps the selected choice.');
   check(newQuestion.querySelector('[data-send-status]').textContent.includes('This item changed.'),
@@ -6075,11 +6071,12 @@ frame.src=PLACE;
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_loads_the_new_card_before_or_after_the_index(self) -> None:
         self.use_legacy_change_index()
-        _ = self.question()
+        _ = self.legacy_investigation()
         items = review_items.read(self.root)
-        question = next(item for item in items if item.type == review_items.ReviewType.QUESTION)
+        # List 2412: a question card has no Later, so the first card is an investigation.
+        first = next(item for item in items if item.type == review_items.ReviewType.INVESTIGATION)
         change = next(item for item in items if item.type == review_items.ReviewType.CHANGE)
-        records = [replace(question, key='change-1'),
+        records = [replace(first, key='change-1'),
                    *(replace(change, key=f'change-{number}', id=f'C{number}') for number in range(2, 5))]
         with patch.object(review_page, 'user_zone', return_value=ZoneInfo('America/New_York')):
             page, initial = self.browser_snapshot(records)
@@ -8995,8 +8992,8 @@ window.fetch=async(url,options)=>{
  };
  const fetchPage=window.fetch;
  window.fetch=(url,options)=>{
-  if(options?.method==='POST' && options.body.get('row')===question && options.body.get('outcome')==='later')
-   return Promise.resolve(Response.json({answer:'later',words_saved:false,state:'Open',later:Date.now()+3600000}));
+  if(options?.method==='POST' && options.body.get('row')===question && options.body.get('outcome')==='answer')
+   return Promise.resolve(Response.json({answer:'Use wide cards.',words_saved:true,state:'Done'}));
   const params=new URL(url,location.href).searchParams;
   if(params.has('version') && !params.has('body'))
    return Promise.resolve(Response.json({version:review.dataset.version,facts:pageRefreshFacts()}));
@@ -9032,13 +9029,13 @@ window.fetch=async(url,options)=>{
    });
    observer.observe(form,{attributes:true,attributeFilter:['data-sending']});
   });
-  form.querySelector('[data-later-toggle]').click();
-  form.querySelector('[data-later-preset="soon"]').click();
-  if(!form.dataset.sending) throw new Error('Later did not start.');
+  form.elements.feedback.value='Use wide cards.';form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+  form.requestSubmit(form.querySelector('[value="answer"]'));
+  if(!form.dataset.sending) throw new Error('Answer did not start.');
   await saved;
   const emptyResult=review.querySelector('[data-empty-result]:not([hidden]) [role="status"]');
   check(rows().length===0 && review.querySelector('[data-empty]').hidden && emptyResult?.textContent.startsWith('No item matches '),
-   'Later empties the selected Question view and the empty row names the filter: '+emptyResult?.textContent);
+   'Answer empties the selected Question view and the empty row names the filter: '+emptyResult?.textContent);
   for(const button of [chip('type','question'),chip('show','all'),chip('owner',owner)]){
    check(button.getAttribute('aria-pressed')==='true' && button.querySelector('b').textContent==='0',
     'The selected chip displays zero in the empty view.');
@@ -10370,6 +10367,10 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                     self.assertIn('value="validate">Ask showrunner to check</button>', form)
                 else:
                     self.assertIn('The item returns to you', form)
+                if item.type == review_items.ReviewType.QUESTION:
+                    # List 2412: a question card has no Later.
+                    self.assertNotIn('data-later-toggle', form)
+                    continue
                 self.assertIn('aria-haspopup="menu" aria-expanded="false" data-later-toggle>Later',form)
                 for label in ('1 hour','Tomorrow','Next week','Pick a date…'):
                     self.assertIn('<span>'+label+'</span>',form)
@@ -14223,6 +14224,8 @@ void fetch('/results',{method:'POST',body:JSON.stringify(hidden && review.datase
             if isinstance(exchange.answer, list_exchange.ExchangeAnswer)
         ]
         self.assertEqual(confirmed_answers, [filed.answer])
+        # List 2412: a question has no Later, so the Later menu checks use this open investigation.
+        _ = self.legacy_investigation()
         snapshot = review_page.build_snapshot(self.root)
         source = browser_pages(snapshot, ('open',), track_refresh=True)['open']
         setup = r"""<script>
@@ -14281,8 +14284,8 @@ window.fetch=async(_url,options={})=>{
  };
  try{
   await flush();
-  check(shown().length===4 && shown().every(row=>row.dataset.state==='Open'),'Open includes only Open records');
-  check(document.querySelector('[data-filter-row="show"] [data-filter-value="open"] b').textContent==='4',
+  check(shown().length===5 && shown().every(row=>row.dataset.state==='Open'),'Open includes only Open records');
+  check(document.querySelector('[data-filter-row="show"] [data-filter-value="open"] b').textContent==='5',
     'F007: Open counts only Open records');
   check(!document.querySelector('[data-filter-row="show"] [data-filter-value="Validating"]'),
     'The Show row has no Validating chip.');
@@ -14294,8 +14297,6 @@ window.fetch=async(_url,options={})=>{
   const change=rows().find(row=>row.dataset.type==='change');change.querySelector('.list-toggle').click();await readyReviewCard(change);
   check(!recordIsOpen(question),'only one card opens');
   question.querySelector('.list-toggle').click();await readyReviewCard(question);
-  const draftLater=recordDetails(question).querySelector('[name="later"]');draftLater.value='2098-12-31T16:30';
-  draftLater.dispatchEvent(new Event('change',{bubbles:true}));
   const picked=recordDetails(question).querySelector('input[name=choice]');picked.click();
   const draft=recordDetails(question).querySelector('textarea');draft.value='Keep this draft';draft.dispatchEvent(new Event('input'));
   draft.focus();draft.setSelectionRange(2,7,'backward');
@@ -14308,7 +14309,6 @@ window.fetch=async(_url,options={})=>{
   check(recordIsOpen(fresh) && refreshedDraft.value==='Keep this draft','Refresh keeps the card and draft.');
   check(document.activeElement===refreshedDraft && refreshedDraft.selectionStart===2 &&
     refreshedDraft.selectionEnd===7 && refreshedDraft.selectionDirection==='backward','refresh keeps focus and selection');
-  check(recordDetails(fresh).querySelector('[name="later"]').value==='2098-12-31T16:30','F018: refresh keeps the picked Later date and time');
   check(recordDetails(fresh).querySelector('input[name=choice]:checked')?.value===picked.value,'F018: refresh keeps the selected choice');
   check(recordDetails(fresh).querySelector('form').elements.row.value===fresh.dataset.key &&
     recordDetails(fresh).querySelector('form').elements.token.value.endsWith('-refreshed'),'F018: refresh supplies the row and token');
@@ -14354,7 +14354,7 @@ window.fetch=async(_url,options={})=>{
   await refreshed;
   check(target.hidden,'the saved row leaves the view');
   check(status.hidden && !status.textContent,'The animation leaves no action status.');
-  check(document.querySelector('[data-filter-row="show"] [data-filter-value="open"] b').textContent==='3','the count excludes the saved row');
+  check(document.querySelector('[data-filter-row="show"] [data-filter-value="open"] b').textContent==='4','the count excludes the saved row');
   check(rows().every(row=>!recordIsOpen(row)),'no next card opens');
   choose('list-show','all');
   const allTarget=rows().find(row=>row.dataset.type==='change' && row!==target);allTarget.querySelector('.list-toggle').click();await readyReviewCard(allTarget);
@@ -14395,8 +14395,12 @@ window.fetch=async(_url,options={})=>{
   legacy.remove();
 
   if(innerWidth<960) check(getComputedStyle(shown()[0]).display==='block','phone rows are cards');
-  await readyReviewCard(fresh);
-  const laterToggle=recordDetails(fresh).querySelector('[data-later-toggle]'),laterMenu=recordDetails(fresh).querySelector('[data-later-menu]');
+  // List 2412: the Later menu checks use the open investigation that the fixture adds.
+  document.querySelector('[data-filter-row="type"] [data-filter-value="all"]').click();choose('list-search','','input');
+  const laterRow=shown().find(row=>row.dataset.type==='investigation');
+  laterRow.querySelector('.list-toggle').click();await readyReviewCard(laterRow);
+  const laterCount=Number(document.querySelector('[data-filter-row="show"] [data-filter-value="open"] b').textContent);
+  const laterToggle=recordDetails(laterRow).querySelector('[data-later-toggle]'),laterMenu=recordDetails(laterRow).querySelector('[data-later-menu]');
   const menuNow=Date.now;Date.now=()=>Date.parse('2026-11-23T04:53:00Z');
   laterToggle.click();
   Date.now=menuNow;
@@ -14411,8 +14415,8 @@ window.fetch=async(_url,options={})=>{
   menuItems().at(-1).dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true}));
   check(document.activeElement===menuItems()[0],'ArrowDown moves from the last item to the first');
   dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));await flush();
-  check(fresh.isConnected && !laterMenu.hidden,'an open Later menu holds the page refresh');
-  const chooserDraft=recordDetails(fresh).querySelector('[name="later"]');chooserDraft.value='';
+  check(laterRow.isConnected && !laterMenu.hidden,'an open Later menu holds the page refresh');
+  const chooserDraft=recordDetails(laterRow).querySelector('[name="later"]');chooserDraft.value='';
   chooserDraft.dispatchEvent(new Event('input',{bubbles:true}));
   const chooserNow=Date.now;Date.now=()=>Date.parse('2026-11-30T15:00:00Z');
   laterMenu.querySelector('[data-later-choose]').click();
@@ -14426,9 +14430,9 @@ window.fetch=async(_url,options={})=>{
     'a past day cannot be picked','Save is disabled for a time before now','the summary shows the selected wall time',
     'the chooser fits within the menu and viewport'];
   let submitter='';const watch=event=>{submitter=event.submitter.value;event.preventDefault();event.stopImmediatePropagation();};
-  recordDetails(fresh).querySelector('form').addEventListener('submit',watch,{capture:true});
+  recordDetails(laterRow).querySelector('form').addEventListener('submit',watch,{capture:true});
   if(calendar){
-   const wall=()=>recordDetails(fresh).querySelector('[name="later"]').value;
+   const wall=()=>recordDetails(laterRow).querySelector('[name="later"]').value;
    const selected=()=>calendar.querySelector('[tabindex="0"]');
    check(wall()==='2026-12-01T09:00' && timeField.value==='09:00',chooserChecks[0]);
    selected().dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowLeft',bubbles:true,cancelable:true}));
@@ -14451,19 +14455,19 @@ window.fetch=async(_url,options={})=>{
    document.activeElement.value='2099-01-01T09:00';
    document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
   }
-  recordDetails(fresh).querySelector('form').removeEventListener('submit',watch,{capture:true});
+  recordDetails(laterRow).querySelector('form').removeEventListener('submit',watch,{capture:true});
   check(submitter==='later','Enter in the chooser saves it as Later');
   document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
   check(laterMenu.hidden && laterMenu.querySelector('[data-later-custom]').hidden && document.activeElement===laterToggle,
     'Escape closes the menu and returns focus to Later');
   laterToggle.click();
   // The Review card is a modal dialog, so the focus goes to a field in the card outside the Later menu.
-  const outside=[...recordDetails(fresh).querySelectorAll('textarea,input[type=text]')]
+  const outside=[...recordDetails(laterRow).querySelectorAll('textarea,input[type=text]')]
    .find(field=>!laterMenu.contains(field) && field.getClientRects().length),previous=document.activeElement;
   outside.focus();
   // Firefox screenshot mode moves focus without sending focus events.
   if(!document.hasFocus()) previous.dispatchEvent(new FocusEvent('focusout',{bubbles:true,relatedTarget:outside}));
-  check(laterMenu.hidden && document.activeElement===outside && !dateTimePickerOpen(fresh),
+  check(laterMenu.hidden && document.activeElement===outside && !dateTimePickerOpen(laterRow),
     'Focus outside Later closes the menu and releases the refresh hold');
   Date.now=()=>Date.parse('2026-11-23T04:59:00Z');
   laterToggle.click();
@@ -14475,18 +14479,18 @@ window.fetch=async(_url,options={})=>{
   check(laterMenu.hidden && window.posts.length===laterPosts+1,'One click after midnight submits Later');
   // The clock runs on from the fixture night, so the Monday deadline stays ahead on any real date.
   const laterClicked=chooserNow();Date.now=()=>Date.parse('2026-11-23T05:01:00Z')+chooserNow()-laterClicked;
-  check(leavingNow(fresh),'Later starts the departure before the response');
-  check(document.querySelector('[data-filter-row="show"] [data-filter-value="open"] b').textContent==='0' &&
+  check(leavingNow(laterRow),'Later starts the departure before the response');
+  check(document.querySelector('[data-filter-row="show"] [data-filter-value="open"] b').textContent===String(laterCount-1) &&
     filterControl.ownerId(selectedOwner())===retained.owner,'Later updates the count and keeps the owner while the request runs');
   refreshed=nextSaveRefresh();laterResponse.save();await refreshed;
   check(window.posts.at(-1).get('outcome')==='later' && window.posts.at(-1).get('later')==='2026-11-30T14:00:00.000Z',
     'The first click sends the deadline for the new day');
-  check(fresh.hidden,'Later removes the question from the page');
-  check(document.querySelector('[data-filter-row="show"] [data-filter-value="open"] b').textContent==='0','Later removes the question from the filtered count');
+  check(laterRow.hidden,'Later removes the investigation from the page');
+  check(document.querySelector('[data-filter-row="show"] [data-filter-value="open"] b').textContent===String(laterCount-1),'Later removes the investigation from the filtered count');
   const nativeNow=Date.now;Date.now=()=>new Date('2099-01-01T09:00').getTime()+1000;
   await showReview();
-  let returned=rows().find(row=>row.dataset.type==='question');
-  check(!returned.hidden && returned.dataset.state==='Open','Later returns the question with its original state');
+  let returned=rows().find(row=>row.dataset.key===laterRow.dataset.key);
+  check(!returned.hidden && returned.dataset.state==='Open','Later returns the investigation with its original state');
   Date.now=nativeNow;
   returned.querySelector('.list-toggle').click();await readyReviewCard(returned);
   const answerForm=recordDetails(returned).querySelector('form');
@@ -14494,9 +14498,9 @@ window.fetch=async(_url,options={})=>{
     'F081: a successful save and unmount discard the submitted draft.');
   answerForm.elements.later.value='';
   answerForm.requestSubmit(answerForm.querySelector('[value="later"]'));await flush();
-  refreshed=nextSaveRefresh();answerForm.requestSubmit(answerForm.querySelector('[value="answer"]'));await flush();
+  refreshed=nextSaveRefresh();answerForm.requestSubmit(answerForm.querySelector('[value="read"]'));await flush();
   check(!answerForm.querySelector('[data-send-status]').textContent,
-    'F023: Answer leaves no action status after an empty Later.');
+    'F023: Read leaves no action status after an empty Later.');
   await refreshed;
   choose('list-show','open');choose('list-search','','input');choose('list-owner','');
   document.querySelector('[data-filter-row="type"] [data-filter-value="all"]').click();
@@ -14531,7 +14535,7 @@ window.fetch=async(_url,options={})=>{
   }
   const beforeShowRequests=window.refreshRequests.length;
   choose('list-show','all');await flush();await flush();
-  check(document.querySelector('[data-filter-row="show"] [data-filter-value="all"] b').textContent==='2' &&
+  check(document.querySelector('[data-filter-row="show"] [data-filter-value="all"] b').textContent==='3' &&
     rows().every(row=>row.dataset.state!=='Done'),
     'All excludes completed records, saved verdicts and the saved answer.');
   check(window.refreshRequests.length===beforeShowRequests,
@@ -14551,7 +14555,7 @@ window.fetch=async(_url,options={})=>{
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_later_focus_moves_to_the_calendar_when_previous_month_disables(self) -> None:
-        _ = self.question()
+        _ = self.legacy_investigation()
         with patch.dict(os.environ, {'USER_ZONE': 'UTC'}):
             source = browser_markup(self.root)
         setup = r"""<script>
@@ -14562,7 +14566,7 @@ Date.now=()=>Date.parse('2026-11-30T15:00:00Z');
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
  try{
-  const row=document.querySelector('[data-type="question"]');
+  const row=document.querySelector('[data-type="investigation"]');
   row.querySelector('.list-toggle').click();
   const form=await readyReviewCard(row);
   form.querySelector('[data-later-toggle]').click();
@@ -14592,7 +14596,7 @@ Date.now=()=>Date.parse('2026-11-30T15:00:00Z');
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_later_time_displays_and_saves_24_hour_time(self) -> None:
-        _ = self.question()
+        _ = self.legacy_investigation()
         with patch.dict(os.environ, {'USER_ZONE': 'UTC'}):
             source = browser_markup(self.root)
         setup = r"""<script>
@@ -14608,7 +14612,7 @@ window.fetch=async(_url,options={})=>{
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
  try{
-  const row=document.querySelector('[data-type="question"]');
+  const row=document.querySelector('[data-type="investigation"]');
   row.querySelector('.list-toggle').click();await readyReviewCard(row);
   const form=recordDetails(row).querySelector('form');
   const field=form.querySelector('[data-later-time]'),save=form.querySelector('[value="later"]');
@@ -14664,7 +14668,7 @@ window.fetch=async(_url,options={})=>{
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_later_retains_drafts_and_resolves_daylight_saving_times(self) -> None:
-        _ = self.question()
+        _ = self.legacy_investigation()
         with patch.dict(os.environ, {'USER_ZONE': 'America/New_York'}):
             source = browser_markup(self.root)
         setup = r"""<script>
@@ -14684,14 +14688,14 @@ Date.now=()=>Date.parse(SCENARIO==='gap' ? '2027-03-13T15:00:00Z' :
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
  const flush=()=>new Promise(resolve=>nativeTimeout(resolve,60));
- const form=()=>recordDetails(document.querySelector('[data-type="question"]')).querySelector('[data-review-form]');
+ const form=()=>recordDetails(document.querySelector('[data-type="investigation"]')).querySelector('[data-review-form]');
  const open=()=>{form().querySelector('[data-later-toggle]').click();form().querySelector('[data-later-choose]').click();};
  const close=()=>form().querySelector('[data-later-grid] [tabindex="0"]')
   .dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
  const time=value=>{const field=form().querySelector('[data-later-time]');field.value=value;field.dispatchEvent(new Event('input',{bubbles:true}));};
  const selected=()=>form().querySelector('[role=grid] [aria-selected="true"]')?.dataset.date;
  try{
-  const question=document.querySelector('[data-type="question"]');question.querySelector('.list-toggle').click();await readyReviewCard(question);
+  const question=document.querySelector('[data-type="investigation"]');question.querySelector('.list-toggle').click();await readyReviewCard(question);
   check(document.querySelector('[data-review]').dataset.zone==='America/New_York','the fixture sets America/New_York');
   if(SCENARIO==='draft'){
    open();
@@ -14703,7 +14707,7 @@ Date.now=()=>Date.parse(SCENARIO==='gap' ? '2027-03-13T15:00:00Z' :
    const restored=form().elements.later.value;
    close();
    dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));await flush();await flush();
-   await readyReviewCard(document.querySelector('[data-type="question"]'));
+   await readyReviewCard(document.querySelector('[data-type="investigation"]'));
    check(form().elements.later.value===restored,'F004: refresh restores the Later draft');
    open();
    check(form().elements.later.value===restored && selected()===restored.slice(0,10) &&
@@ -14736,7 +14740,7 @@ Date.now=()=>Date.parse(SCENARIO==='gap' ? '2027-03-13T15:00:00Z' :
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_later_chooser_validates_restored_drafts(self) -> None:
-        _ = self.question()
+        _ = self.legacy_investigation()
         with patch.dict(os.environ, {'USER_ZONE': 'UTC'}):
             source = browser_markup(self.root)
         setup = r"""<script>
@@ -14748,7 +14752,7 @@ window.fetch=async()=>({headers:new Headers(),ok:true,text:async()=>MARKUP});
         probe = r"""<script>
 (async()=>{
  const failures=[],errors=[],check=(ok,label)=>{if(!ok) failures.push(label);};
- const row=()=>document.querySelector('[data-type="question"]');
+ const row=()=>document.querySelector('[data-type="investigation"]');
  addEventListener('error',event=>errors.push(event.error?.name || event.message));
  try{
   row().querySelector('.list-toggle').click();await readyReviewCard(row());

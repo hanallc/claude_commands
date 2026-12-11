@@ -34,7 +34,7 @@ from zoneinfo import ZoneInfo
 from scripts.review_links.browser_test_support import assert_status_states, firefox_probe_results, newer_script_reload_results
 from scripts.accounts import accounts, login_sittings, moves, next_moves, role_activity, role_map, session_state
 from scripts.accounts.home_test_support import scratch_account_home
-from scripts.agents import remote, shutdown_record, stop_resume
+from scripts.agents import code_mode, remote, shutdown_record, stop_resume
 from scripts.agents.test_support import write_machine_config
 from scripts.astra import astra_work
 from scripts.herdr import herdr, pane_launch, worker_panes
@@ -2917,11 +2917,11 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
         self.assertNotIn("data-role-counts", units + other)
         self.assertIn("4 not running: 4 exited (report, 3 names unknown)", units)
         self.assertIn("3 not running: 2 paused (tile, 1 name unknown), 1 exited (names unknown)", other)
-        for row, expected in ((units, ["2", "3", "9"]), (other, ["7", "0", "10"])):
+        for row, expected in ((units, ["2", "3", "9", "0"]), (other, ["7", "0", "10", ""])):
             self.assertEqual(re.findall(r'<td class="right">(.*?)</td>', NOT_RUNNING_SLOT.sub("", row)), expected)
         total = roles_table.split("<tr data-summary>", 1)[1].split("</tr>", 1)[0]
         self.assertEqual(re.findall(r'<td class="right">(.*?)</td>', NOT_RUNNING_SLOT.sub("", total)),
-                         [f'<span class="default">{value}</span>' for value in (17, 3, 27)])
+                         [f'<span class="default">{value}</span>' for value in (17, 3, 27)] + ["0"])
         orders = rendered_sort_orders(markup, "roles")
         self.assertEqual(orders["busy"][:3], [2, 3, 0])
         self.assertEqual(orders["busy-reverse"][:3], [0, 2, 3])
@@ -2945,13 +2945,73 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
 
         workers, counts, total = table(False)
         self.assertIn("codex1", workers)
-        self.assertEqual((counts, total), (["0", "17", "17"], [f'<span class="default">{n}</span>' for n in (2, 20, 22)]))
+        self.assertEqual((counts, total), (["0", "17", "17", "0"],
+                         [f'<span class="default">{n}</span>' for n in (2, 20, 22)] + ["0"]))
         # The 17 leftover Codex processes are not workers when workers have no capacity.
         workers, counts, total = table(True)
         self.assertIn('<td class="left"><span class="next-muted">no capacity</span></td>'
                       + '<td class="left next-cell"><span class="next-muted">—</span></td>', workers)
         self.assertNotIn("codex1", workers)
-        self.assertEqual((counts, total), (["0", "0", "0"], [f'<span class="default">{n}</span>' for n in (2, 3, 5)]))
+        self.assertEqual((counts, total), (["0", "0", "0", "0"],
+                         [f'<span class="default">{n}</span>' for n in (2, 3, 5)] + ["0"]))
+
+    def test_roles_count_live_code_mode_sessions_by_role_and_in_total(self) -> None:
+        from scripts.herdr import herdr, pane_launch
+        from scripts.message import sessions
+
+        def member(index: int, name: str, kind: staff.Kind) -> staff.StaffRow:
+            identity = staff.native_id(f"00000000-0000-0000-0000-{index:012d}")
+            return staff.StaffRow(identity, kind, name, staff.StaffRoot(), current_session=identity)
+
+        configured = replace(member(1, "staff-mode", "unit"), code_mode=staff.CodeMode())
+        launched = member(2, "launch-mode", "showrunner")
+        standard = member(3, "standard-mode", "unit")
+        paused = replace(member(4, "paused-mode", "unit"), code_mode=staff.CodeMode(),
+                         paused=staff.Paused("now", "user", "fixture"))
+        live = [sessions.SessionRecord(pid=pid, sessionId=row.current_session, name=row.name,
+                                      messagingSocketPath="", updatedAt=1, tmux="", formerNames=[], status="idle")
+                for pid, row in enumerate((configured, launched, standard), 100)]
+        root = self.review_root.parent
+        directory = root / ".claude1"
+        scan = cast(Callable[..., accounts.LocalRoleSessions], getattr(accounts, "_observed_role_sessions"))
+        count = cast(Callable[..., tuple[tuple[accounts.StatusRow, ...], tuple[str, ...]]],
+                     getattr(accounts, "_count_role_sessions"))
+        with (patch.object(sessions, "sessions_dir", return_value=root / "sessions"),
+              patch.object(sessions, "read_registry", return_value=sessions.RegistryRead((), ())),
+              patch.object(sessions, "running_sessions", return_value=live),
+              patch.object(pane_launch, "record_directory", return_value=root / "launches"),
+              patch.object(staff, "local_snapshot",
+                           return_value=staff.StaffSnapshot((configured, launched, standard, paused))),
+              patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK),
+              patch.object(accounts, "account_dir", return_value=directory),
+              patch.object(accounts, "_session_config_dir", return_value=account.ConfiguredClaudeFolder(directory)),
+              patch.object(herdr, "process_environment",
+                           side_effect=[{code_mode.CODE_MODE_ENV: value} for value in ("0", "1", "0")]),
+              patch.object(accounts.SessionModelReader, "claude", return_value=accounts.SessionModelUnknown())):
+            observed = scan(accounts.GroupAccounts(units="claude1", showrunners="claude1"),
+                            include_workers=False, include_models=True, model_reader=accounts.SessionModelReader())
+        rows, _ = count((replace(status_row("claude1"), folder=str(directory)),), observed)
+        markup = accounts_page.board(accounts.StatusReading(rows, (), (), timezone.utc, AT))
+        roles = markup.split('aria-label="Roles"', 1)[1].split("<tbody>", 1)[1].split("</tbody>", 1)[0]
+        for role, expected in (("producers", "0"), ("showrunners", "1"), ("units", "1"),
+                               ("workers", "0"), ("total", "2")):
+            with self.subTest(role=role):
+                row = roles.split(f">{role}</span>", 1)[1].split("</tr>", 1)[0]
+                last_cell = row.rsplit('<td class="right">', 1)[1]
+                self.assertRegex(last_cell, rf"(?:^|>){expected}(?:</span>|</td>)")
+        self.assertIn("1 not running: 1 paused (paused-mode)", roles)
+
+    def test_code_mode_count_names_sessions_in_the_not_running_tooltip_form(self) -> None:
+        row = replace(status_row("claude1"), selected_roles=("units",),
+                      role_counts=(accounts.RoleSessionCounts(1, 2, 0, 0),),
+                      named_sessions_by_role={"units": (accounts.NamedSession("Zulu", "idle", in_code_mode=True),
+                                                       accounts.NamedSession("Ada & Co", "busy", in_code_mode=True),
+                                                       accounts.NamedSession("Standard", "idle"))})
+        markup = accounts_page.board(accounts.StatusReading((row,), (), (), timezone.utc, AT))
+        for role in ("units", "total"):
+            target = f"role-count-{role}-code-mode"
+            self.assertIn(f'<span class="" id="{target}" tabindex="0" aria-describedby="{target}-tip" data-tip>2</span>'
+                          + f'<span id="{target}-tip" hidden>2 in code mode (Ada &amp; Co, Zulu)</span>', markup)
 
     def test_roles_count_sorts_rank_the_whole_role(self) -> None:
         rows = (
@@ -2988,7 +3048,8 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
         self.assertIn('data-color-key="role.unit-director"', units)
         self.assertIn('aria-label="units busy sessions, last 24 hours"', units)
         self.assertIn('<td class="left next-cell"><span class="next-muted">none</span></td>', units)
-        self.assertEqual(re.findall(r'<td class="right">(.*?)</td>', NOT_RUNNING_SLOT.sub("", units)), ["1", "0", "1"])
+        self.assertEqual(re.findall(r'<td class="right">(.*?)</td>', NOT_RUNNING_SLOT.sub("", units)),
+                         ["1", "0", "1", "0"])
         self.assertNotIn("data-role-counts", units)
 
     def test_unassigned_role_keeps_observed_counts(self) -> None:
@@ -3008,7 +3069,8 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
         markup = accounts_page.board(accounts.StatusReading(rows, (), (), timezone.utc, AT))
         roles_table = markup.split('aria-label="Roles"', 1)[1]
         primary, other, _ = roles_table.split(">units</span>", 1)[1].split("</tr>", 2)
-        self.assertEqual(re.findall(r'<td class="right">(.*?)</td>', NOT_RUNNING_SLOT.sub("", primary)), ["2", "0", "3"])
+        self.assertEqual(re.findall(r'<td class="right">(.*?)</td>', NOT_RUNNING_SLOT.sub("", primary)),
+                         ["2", "0", "3", "0"])
         cells = re.findall(r'<td class="right" [^>]*data-role-counts="([^"]+)">([^<]*)</td>',
                            NOT_RUNNING_SLOT.sub("", other))
         self.assertEqual(cells, [("claude1: unknown", ""), ("claude1: unknown", ""), ("claude1: unknown", "unknown")])
@@ -3047,7 +3109,8 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
         total = roles_table.split('<tr data-summary>', 1)[1].split("</tr>", 1)[0]
         self.assertIn('<span class="default bold">total</span>', total)
         self.assertEqual(re.findall(r'<td class="right">(.*?)</td>', total),
-                         ['<span class="default">0</span>'] * 2 + ['<span class="default">0</span><span class="not-running-slot"></span>'])
+                         ['<span class="default">0</span>'] * 2
+                         + ['<span class="default">0</span><span class="not-running-slot"></span>', "0"])
 
     def busy_lines(self, samples: list[role_activity.RoleBusySample], zone: ZoneInfo | None = None,
                    now: datetime = AT) -> dict[str, str]:
@@ -3064,19 +3127,19 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
         roles_table = accounts_page.board(sort_reading()).split('aria-label="Roles"', 1)[1]
         heads = cast(list[str], re.findall(r'<th class="[a-z]+"[^>]*>(.*?)</th>', roles_table.split("</thead>", 1)[0]))
         self.assertEqual([re.sub(r"<[^>]+>|▲", "", head) for head in heads],
-                         ["role", "", "busy, last 24 h", "account", "next", "busy", "idle", "total"])
+                         ["role", "", "busy, last 24 h", "account", "next", "busy", "idle", "total", "code mode"])
         self.assertNotIn("paused", roles_table.split("</thead>", 1)[0])
         self.assertNotIn("exited", roles_table.split("</thead>", 1)[0])
         rows = cast(list[str], re.findall(r"<tr(?: data-summary)?>(.*?)</tr>", roles_table.split("<tbody>", 1)[1], re.S))
         for row in rows[:-1]:
             cells = cast(list[str], re.findall(r"<td[^>]*>(.*?)</td>", row, re.S))
-            self.assertEqual(len(cells), 8)
+            self.assertEqual(len(cells), 9)
             if cells[0]:
                 self.assertTrue(cells[2].startswith('<svg class="busy-line" width="288" height="35" viewBox="-4 0 296 35" role="img"'))
             else:
                 self.assertEqual(cells[:3], ["", "", ""])
         summary = cast(list[str], re.findall(r'<td class="[^"]+">(.*?)</td>', rows[-1], re.S))
-        self.assertEqual(len(summary), 8)
+        self.assertEqual(len(summary), 9)
         self.assertEqual(summary[1:5], [""] * 4)
 
     def test_busy_line_joins_close_samples_and_breaks_at_a_missing_role_or_a_time_gap(self) -> None:
@@ -3307,9 +3370,9 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                          ["account", "left", "Fable left", "used / hour", "empty at", "role", "next",
                           "resets", "reset count", "Fable resets", "credits", "enabled"])
         self.assertEqual(re.findall(r'data-role-sort="([^"]+)"', markup),
-                         ["role", "account", "next", "busy", "idle", "total"])
-        self.assertEqual(len(re.findall(r'<th [^>]*tabindex="0"', markup)), 18)
-        self.assertEqual(markup.count('class="sort-arrow"'), 18)
+                         ["role", "account", "next", "busy", "idle", "total", "code mode"])
+        self.assertEqual(len(re.findall(r'<th [^>]*tabindex="0"', markup)), 19)
+        self.assertEqual(markup.count('class="sort-arrow"'), 19)
         self.assertIn('<th class="left">busy, last 24 h</th>', markup)
         self.assertIn('data-account-sort="account" tabindex="0" aria-sort="ascending"', markup)
         self.assertIn('data-role-sort="role" tabindex="0" aria-sort="ascending"', markup)
@@ -6861,7 +6924,7 @@ window.fetch=async(path,options)=>{
                 self.assertIn("no capacity", cells)
         total = roles.split("<tr data-summary>", 1)[1].split("</tr>", 1)[0]
         self.assertEqual(re.findall(r'<td class="right">(.*?)</td>', NOT_RUNNING_SLOT.sub("", total)),
-                         ['<span class="default">0</span>'] * 3)
+                         ['<span class="default">0</span>'] * 3 + ["0"])
 
     def test_page_reads_stored_status_and_holds_the_refresh_root(self) -> None:
         reading = accounts.StatusReading((), (), (), timezone.utc, AT)
@@ -7068,8 +7131,8 @@ window.fetch=async()=>{calls++;return {ok:true,text:async()=>FRESH_PAGE};};
    'the swatch column without a heading sits between account and left');
   check(heads.slice(4,13).join(',')==='Fable left,used / hour,empty at,role,,next,weekly reset,resets,Fable resets',
    'Accounts keeps the quota, role, and reset columns in order');
-  check(roleHeads.map(head=>head.trim()).join(',')==='role,,max context,busy, last 24 h,account,next,busy,idle,total',
-   'Roles shows the role, max context, its busy line, account, next and counts');
+  check(roleHeads.map(head=>head.trim()).join(',')==='role,,max context,busy, last 24 h,account,next,busy,idle,total,code mode',
+   'Roles shows the max context column and the code mode column');
   check(getComputedStyle(cell).textAlign==='left' && getComputedStyle(swatch).marginLeft==='0px' &&
    Math.abs(swatch.getBoundingClientRect().left-cell.getBoundingClientRect().left-parseFloat(getComputedStyle(cell).paddingLeft))<1,
    'the swatch aligns with the cell content on the left');

@@ -867,7 +867,10 @@ def _fetch_queued_commits() -> None:
 
 def claim_group(*, retry_filing: RetryFiling | None = None, destination: tuple[str, str] | None = None,
                 requested: Collection[BatchCommit] = ()) -> Claim | None:
-    """Claim the ready compatible rows in line order."""
+    """Claim the ready compatible rows in line order.
+
+    With a destination, the claim reads only the rows of that destination and branch.
+    """
     from scripts.production import merge_group_record
 
     _fetch_queued_commits()
@@ -886,8 +889,10 @@ def claim_group(*, retry_filing: RetryFiling | None = None, destination: tuple[s
                         refusals[entry.row] = claim
                 elif not _bump_owns(pending, *_target(row)[:2], claim.entry.row):
                     eligible.append((row, claim))
-        target = _target(eligible[0][0]) if eligible else ("", "", "")
-        rows = [(row, claim) for row, claim in eligible if _target(row) == target]
+        # Each destination claims its own first eligible rows; a row of another destination holds none of them.
+        candidates = [(row, claim) for row, claim in eligible if destination is None or _target(row)[:2] == destination]
+        target = _target(candidates[0][0]) if candidates else ("", "", "")
+        rows = [(row, claim) for row, claim in candidates if _target(row) == target]
         selected: set[BatchCommit] = {claim.entry.row for _, claim in rows} if destination == target[:2] else set()
         # A requested row that fails its own check stays in the line with its reason. It holds no other row.
         refused = tuple(refusals[request] for request in requested if request not in selected and request in refusals)
@@ -897,7 +902,8 @@ def claim_group(*, retry_filing: RetryFiling | None = None, destination: tuple[s
             if refused:
                 raise Refusal("; ".join(refused))
             return None
-        if recovery := _recoverable_group(groups):
+        # A group of another destination does not hold this claim (List 2467).
+        if recovery := _recoverable_group(groups, target[:2]):
             raise Refusal(f"Run group {recovery.group_id} before claiming another group.")
         members: list[merge_group_record.Member] = []
         for row, claim in rows:
@@ -1176,12 +1182,16 @@ def resume_group(group_id: str) -> None:
         write_text_atomic(_resume_path(group), _resume_token(group))
 
 
-def _recoverable_group(groups: dict[str, merge_group_record.GroupRecord]) -> merge_group_record.GroupRecord | None:
+def _recoverable_group(groups: dict[str, merge_group_record.GroupRecord],
+                       destination: tuple[str, str] | None = None) -> merge_group_record.GroupRecord | None:
+    """The first group to run again; with a destination, only a group of that destination and branch."""
     from scripts.production import merge_group_record
 
     running = land_runs.running_lands()
     for group in groups.values():
         if group.step is merge_group_record.Step.DONE or _running(group, running):
+            continue
+        if destination is not None and (group.pinned.production, group.pinned.merge_branch) != destination:
             continue
         hold = group.hold
         if (hold is None or hold.reason is merge_group_record.HoldReason.FILING_FAILED

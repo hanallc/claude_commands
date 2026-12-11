@@ -40,7 +40,7 @@ from scripts.worktree import worktrees
 from scripts.production import showrunners
 from scripts.production import change_review, production_doc
 
-from scripts.lib import build_folders, conf_fixture, main_publish, output_sweep_request, scratch
+from scripts.lib import build_folders, conf_fixture, main_publish, output_sweep_request, process_stop, scratch
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 
@@ -2418,6 +2418,20 @@ class GateScopeTests(unittest.TestCase):
 
         self.assertFalse(Path(f"/proc/{held_text}").exists())
         self.assertIn(f"/{private}/{unit}", Path(f"/proc/{gate_text}/cgroup").read_text())
+
+
+@final
+class GateScopeEnvironmentTests(unittest.TestCase):
+    # linus Dec 11 (List 2467): the bump gate in its own scope kept the run slice of the merge run, and the AWS gate
+    # controller refused it with "the caller is outside its run slice".
+    def test_a_gate_in_its_own_scope_drops_the_run_slice(self) -> None:
+        scope = merge_checkpoint.GateScope("bump-gate-x.scope", ("systemd-run",))
+        environment = scope.environment({process_stop.DETACHED_SLICE_ENV: "builds-detached-r1.slice", "KEEP": "1"})
+        self.assertEqual(environment, {"KEEP": "1"})
+
+    def test_a_gate_without_its_own_scope_keeps_the_run_slice(self) -> None:
+        environment = {process_stop.DETACHED_SLICE_ENV: "builds-detached-r1.slice"}
+        self.assertEqual(merge_checkpoint.GateScope("", ()).environment(environment), environment)
 
 
 @final

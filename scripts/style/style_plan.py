@@ -4321,20 +4321,30 @@ def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: 
             raise style_next_adapter.StaleSelection("stale selection: cargo style next omitted its decision reads")
         reads: list[style_next_adapter.DecisionInput] = []
         unit = str(row.staff_id)
-        families = refill.config.assignment(row.unit).families
-        direct = (issue for ticket in ledger.queued_tickets(unit)
-                  if ticket["family"] in families and ticket["kind"] == "proposal" and ticket["finding_ids"]
-                  for issue in ledger.ticket_proposals(ticket["id"]))
-        try:
-            _ = _refill_decisions(style_config.proposals_folder(refill.doc), ledger.unit_name(unit), reads=reads, direct=direct)
-        except (OSError, Refusal, UnicodeError) as error:
-            raise style_next_adapter.StaleSelection(f"stale selection: cannot verify cargo style decision reads: {error}") from error
+        effects = style_next_adapter.reply_list(reply, "effects")
+        # At capacity, Rust can resume the first assigned ticket before it reads decisions.
+        assigned = ledger.assigned_ticket_ids(unit) if reply.get("status") == "resume" else ()
+        resumes_without_decisions = (
+            bool(assigned) and len(assigned) >= refill.limit and assigned[0] == reply.get("ticket")
+            and all(effect["kind"] in ("clear_sync_wait", "write_pending_sync", "delete_pending_sync")
+                    for effect in effects)
+        )
+        if not resumes_without_decisions:
+            families = refill.config.assignment(row.unit).families
+            direct = (issue for ticket in ledger.queued_tickets(unit)
+                      if ticket["family"] in families and ticket["kind"] == "proposal" and ticket["finding_ids"]
+                      for issue in ledger.ticket_proposals(ticket["id"]))
+            try:
+                _ = _refill_decisions(style_config.proposals_folder(refill.doc), ledger.unit_name(unit),
+                                      reads=reads, direct=direct)
+            except (OSError, Refusal, UnicodeError) as error:
+                raise style_next_adapter.StaleSelection(f"stale selection: cannot verify cargo style decision reads: {error}") from error
         if not style_next_adapter.decisions_match(reported, reads, digests=digests):
             raise style_next_adapter.StaleSelection("stale selection: cargo style decision reads differ from the current inputs")
         style_next_adapter.check_current(observed, live)
         if repeated_refusal is not None:
             return WaitingForSync(0, f"cargo style selected the same refused work again ({repeated_refusal})")
-        style_next_adapter.apply_effects(context, style_next_adapter.reply_list(reply, "effects"))
+        style_next_adapter.apply_effects(context, effects)
         for note in style_next_adapter.reply_list(reply, "notes"):
             print(_note_line(note))
         outcome = _rust_outcome(reply, refill, write=phase_files.__setitem__)

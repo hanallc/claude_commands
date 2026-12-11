@@ -556,7 +556,9 @@ ACCOUNT_COLUMNS = tuple(
         ("weekly reset", "right"), ("resets", "right"), ("Fable resets", "right"), ("credits", "right"), ("enabled", "left"),
     )
 )
-ROLE_COUNT_COLUMNS = ("busy", "idle", "total")
+ROLE_ACTIVITY_COLUMNS = ("busy", "idle", "total")
+CODE_MODE_COLUMN = "code mode"
+ROLE_COUNT_COLUMNS = (*ROLE_ACTIVITY_COLUMNS, CODE_MODE_COLUMN)
 DOCUMENT_ROLES = ("designer", "reviewer")
 # Paused and exited sessions are not running. They have no column: a warning icon after the role total names them.
 NOT_RUNNING_STATES: tuple[Literal["paused", "exited"], ...] = ("paused", "exited")
@@ -1165,6 +1167,15 @@ def _role_count_cell(row_id: str, assignments: list[tuple[str, accounts.BoardRow
     return f'<td class="right"{attributes}>{value}{after}</td>'
 
 
+def _role_code_mode_cell(row_id: str, names: Sequence[str]) -> str:
+    value = str(len(names))
+    if not names:
+        return _cell(value, "right")
+    listed = ", ".join(sorted(names, key=lambda name: (name.casefold(), name)))
+    tip = _tip_target(f"role-count-{row_id}-code-mode", "", "", value, f"{value} in code mode ({listed})")
+    return _cell(tip, "right")
+
+
 NotRunningNames = dict[str, list[str]]
 
 
@@ -1219,7 +1230,7 @@ def _less(spans: list[accounts.BoardSpan], count: int | None) -> list[accounts.B
 def _role_counts(row_id: str, assignments: list[tuple[str, accounts.BoardRow]], not_running: str, icon: str,
                  *, show_breakdown: bool) -> str:
     cells: list[str] = []
-    for key in ROLE_COUNT_COLUMNS:
+    for key in ROLE_ACTIVITY_COLUMNS:
         after = _not_running_slot(f"role-not-running-{row_id}", not_running, icon) if key == "total" else ""
         cells.append(_role_count_cell(row_id, assignments, key, show_breakdown=show_breakdown, after=after))
     return "".join(cells)
@@ -1338,9 +1349,12 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
     placements: list[list[accounts.AccountRowPlacement]] = []
     facts = {row.label: row for row in reading.rows}
     role_names = sorted(set(groups) | set(accounts.CLAUDE_GROUPS) | {accounts.CODEX_ROLE})
-    # With no worker capacity, leftover Codex processes are not workers: the row and the total count none.
+    # With no worker capacity, show zero counts for the worker and document roles.
     no_capacity: set[str] = {accounts.CODEX_ROLE, *DOCUMENT_ROLES} if worker_quota_state.no_worker_mode() else set()
     counted = {role: [] if role in no_capacity else groups.get(role, []) for role in role_names}
+    code_mode_names = {role: [session.name for label, _ in assignments
+                              for session in facts[label].named_sessions_by_role.get(role, ())
+                              if session.in_code_mode] for role, assignments in counted.items()}
     not_running = {role: _not_running(role, counted[role], facts) for role in role_names}
     all_counts = sum((counts for counts, _ in not_running.values()), Counter[str]())
     all_names = {state: [name for _, names in not_running.values() for name in names[state]]
@@ -1388,16 +1402,19 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
             primary = []
         count_cells = _role_counts(role, primary, _not_running_text(*_not_running(role, primary, facts)),
                                    icon, show_breakdown=show_breakdown)
+        code_mode = code_mode_names[role]
         values.append({"role": role.casefold(), "account": account_value,
                        "next": _next_sort_value(move),
-                       **{key: _role_count_total(assignments, key) for key in ROLE_COUNT_COLUMNS}})
+                       **{key: _role_count_total(assignments, key) for key in ROLE_ACTIVITY_COLUMNS},
+                       CODE_MODE_COLUMN: len(code_mode)})
         color = accounts.account_color(role_span[0].get("color", ""))
         line_color = color.css if isinstance(color, accounts.AccountColor) else ""
         group_rows = [accounts.AccountRowPlacement(index=len(rows), details=True)]
         placements.append(group_rows)
         rows.append("<tr>" + _cell(_spans(role_span)) + _cell(_swatch(role_span)) + _context_cell(role, context)
                     + _cell(_busy_line(role, line_color, samples, reading.checked_at, reading.zone), "left busy-cell")
-                    + _cell(name) + _cell(next_text, "left next-cell") + count_cells + "</tr>")
+                    + _cell(name) + _cell(next_text, "left next-cell") + count_cells
+                    + _role_code_mode_cell(role, code_mode) + "</tr>")
         for label, line in sorted(other_accounts, key=_role_assignment_order):
             account_span = labels[label].copy()
             _ = account_span.pop("color_key", None)
@@ -1408,14 +1425,17 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
             group_rows.append(accounts.AccountRowPlacement(index=len(rows), details=False))
             rows.append("<tr>" + _cell("") * 2 + (_cell("", "right") if context_column else "")
                         + _cell("") + _cell(_spans([account_span]))
-                        + _cell(_next_text("none", labels, reading.zone), "left next-cell") + count_cells + "</tr>")
+                        + _cell(_next_text("none", labels, reading.zone), "left next-cell") + count_cells
+                        + _cell("", "right") + "</tr>")
     cells = total["cells"]
     left_out = [assignment for role in no_capacity for assignment in groups.get(role, [])]
     rows.append('<tr data-summary>' + _cell(_spans(cells["label"])) + _cell("") * (5 if context_column else 4)
                 + "".join(_cell(_spans(_less(cells[key], _role_count_total(left_out, key)))
                                 + (_not_running_slot("role-not-running-total", all_text, icon)
                                    if key == "total" else ""), "right")
-                          for key in ROLE_COUNT_COLUMNS) + "</tr>")
+                          for key in ROLE_ACTIVITY_COLUMNS)
+                + _role_code_mode_cell("total", [name for names in code_mode_names.values() for name in names])
+                + "</tr>")
     orders = {key: [row for index in order for row in placements[index]]
               for key, order in _sort_orders(values, ROLE_COUNT_COLUMNS).items()}
     if not context_column:

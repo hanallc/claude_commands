@@ -158,7 +158,7 @@ class WaitingChangeRecord(TypedDict):
 
 def migrated_setting_name(stem: str, key: str) -> tuple[str, str]:
     """Return the current name of a saved setting."""
-    return stem, key.lower()
+    return stem, conf.current_setting_key(stem, key.lower())
 
 
 def journal_path() -> Path:
@@ -254,9 +254,7 @@ class LockedJournal:
                     if cli_tier_key(stem, key):
                         files[path] = cli_tier_text(text, key, save.value, save.action)
                     else:
-                        setting = conf.settings(text).get(key)
-                        files[path] = (replace_value(text, setting.line, save.value) if setting
-                                       else append_setting(text, key, save.value))
+                        files[path] = _saved_setting_text(text, stem, key, save.value)
         _restore_legacy_rows(checkout, head, legacy_keys, files)
         if changed or self.migrating:
             self.save()
@@ -354,13 +352,15 @@ def locked_journal(path: Path) -> Generator[LockedJournal]:
         yield _read_journal(path)
 
 
-def replace_value(source: str, index: int, value: str) -> str:
-    """Keep the selected line's key, spacing, comment, and line ending."""
+def replace_value(source: str, index: int, value: str, *, new_key: str | None = None) -> str:
+    """Replace the value and optional key. Keep the spacing, comment, and line ending."""
     lines = source.splitlines(keepends=True)
     line = lines[index]
     body = line.rstrip("\r\n")
     ending = line[len(body):]
     key, _, right = body.partition("=")
+    if new_key is not None:
+        key = key.replace(key.strip(), new_key, 1)
     # The equals sign precedes the value, so only whitespace can start its comment.
     parts = re.split(r"(?<=\s)#", right, maxsplit=1)
     old = parts[0]
@@ -372,6 +372,25 @@ def replace_value(source: str, index: int, value: str) -> str:
         leading = ""
     lines[index] = f"{key}={leading}{value}{trailing}{comment}{ending}"
     return "".join(lines)
+
+
+def _previous_setting(stem: str, settings: dict[str, conf.Setting], key: str) -> conf.Setting | None:
+    return next((setting for name, setting in settings.items()
+                 if name != key and conf.current_setting_key(stem, name) == key), None)
+
+
+def _saved_setting_text(source: str, stem: str, key: str, value: str) -> str:
+    settings = conf.settings(source)
+    current = settings.get(key)
+    previous = _previous_setting(stem, settings, key)
+    if previous is None:
+        return replace_value(source, current.line, value) if current else append_setting(source, key, value)
+    # An earlier restore can leave the current AWS key without its limit.
+    if current is not None and current.limit.startswith("# whole:"):
+        text = _without_rows(replace_value(source, current.line, value), (previous.line,))
+        return _keep_legacy_comment(text, key, source.splitlines()[previous.line])
+    text = replace_value(source, previous.line, value, new_key=key)
+    return _without_rows(text, (current.line,)) if current else text
 
 
 def _replay_inline_comment(lines: list[str], setting: conf.Setting | None, local_line: str, value: str) -> None:
@@ -390,15 +409,13 @@ def publish_setting_text(head: str, local: str, change: WaitingChange) -> str:
     """Apply one Save to HEAD with the inline comment that replay keeps."""
     if cli_tier_key(change.stem, change.key):
         return cli_tier_text(head, change.key, change.value, change.action)
-    setting = conf.settings(head).get(change.key)
-    text = (replace_value(head, setting.line, change.value) if setting
-            else append_setting(head, change.key, change.value))
+    text = _saved_setting_text(head, change.stem, change.key, change.value)
     local_setting = conf.settings(local).get(change.key)
     if local_setting is None or local_setting.value != change.value:
         return text
     lines = text.splitlines(keepends=True)
     local_line = local.splitlines(keepends=True)[local_setting.line]
-    _replay_inline_comment(lines, setting or conf.settings(text).get(change.key), local_line, change.value)
+    _replay_inline_comment(lines, conf.settings(text).get(change.key), local_line, change.value)
     return "".join(lines)
 
 
@@ -586,11 +603,15 @@ def hold(checkout: Path, move: CheckoutMove, pending: LockedJournal, *,
 
 def replay_settings(path: str, head: str, local: str, target: str | None,
                     saves: dict[str, AcceptedOrder], settled: dict[str, int]) -> str | None:
+    stem = Path(path).stem
     for key, save in saves.items():
-        if (cli_tier_key(Path(path).stem, key) and isinstance(save, AcceptedSave)
-                and (save.action == SaveAction.INHERIT or key not in conf.settings(head))):
+        if not isinstance(save, AcceptedSave):
+            continue
+        if cli_tier_key(stem, key) and (save.action == SaveAction.INHERIT or key not in conf.settings(head)):
             head = cli_tier_text(head, key, "", SaveAction.INHERIT)
             local = cli_tier_text(local, key, "", SaveAction.INHERIT)
+        elif key in conf.settings(local) and _previous_setting(stem, conf.settings(head), key):
+            head = _saved_setting_text(head, stem, key, save.value)
     before, incoming = conf.settings(head), conf.settings(target or "")
     lines = local.splitlines(keepends=True)
     head_lines = head.splitlines(keepends=True)
@@ -600,6 +621,7 @@ def replay_settings(path: str, head: str, local: str, target: str | None,
         old, new = before.get(key), incoming.get(key)
         if isinstance(save := saves.get(key), AcceptedSave):
             line = lines[setting.line]
+            new = new or _previous_setting(stem, incoming, key)
             same_save = new and new.value == save.value and settled.get(key) == save.order
             if key not in settled or same_save:
                 _replay_inline_comment(target_lines, new, line, save.value)

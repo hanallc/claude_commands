@@ -146,6 +146,9 @@ def _require_listed(kind: DeliveryKind, source: str, items: tuple[str, ...]) -> 
     except (the_list.ListError, OSError) as error:
         raise MergeRecordRefused(f"{kind} {source[:10]}: the List cannot be read ({error}); nothing was pushed") from error
     # Opus read tip 2c, point 8: a host with no List items refuses too; a skipped check made a stray item.
+    if not listed:
+        # An empty List is a read fault, not a fault of this row: the group stays held.
+        raise MergeRecordRefused(f"{kind} {source[:10]}: the List reads as empty; nothing was pushed")
     if missing := [item for item in items if item not in listed]:
         raise DeliveryInputRefused(
             f"{kind} {source[:10]} names {', '.join(missing)}, which is not on the List; nothing was pushed. "
