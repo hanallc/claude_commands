@@ -1986,8 +1986,8 @@ Codex workers keep their own moves; the menu shows no Codex account.
 
 On the Mac, the page shows the data of the Mac:
 
-- **left** and the dot come from the Mac usage store. Each machine reads usage with its own login token.
-  When the Mac token of an account has expired, the Mac keeps its last good reading and the dot shows it as stale.
+- **left** uses the newest valid weekly reading for the same login from the Mac usage store or the shared account note.
+  The dot also reflects the local read outcome. A failed usage or renewal check leaves the login state unknown.
 - **used / hour** and **empty at** show a dash. The rate reads `~/.local/state/agent-notes/readings.jsonl`, and only the natedev notes job writes that file.
 - Each **next** cell shows `unavailable`, with the title **First targets require the role-map host.** Natedev owns the role map.
 - The Roles and Models counts are local, as on natedev. With no Claude session on the Mac, they show 0.
@@ -2121,6 +2121,12 @@ Select a row to open it.
 If a row save is in progress, the List refreshes when that save ends.
 
 The `/new_item` command (`scripts/review_links/new_item.py`) sends the dialog request to the same New item endpoint.
+The source names the filing agent or the session ID with “no staff row”.
+The command uses the strict `nate_turns` reader for the caller's Claude transcript.
+It checks typed prompts and queued prompts that the model received against the prompt ledger.
+Only the words Nate typed outside a paste count as his.
+When it finds the description, the record names Nate as requester and the page labels the words as his.
+Otherwise, the record and page attribute the words to the filer.
 The server checks the producer against current staff under the List lock.
 If the producer is active, the server writes the row in morty's List folder before it sends the notice.
 The server reply contains the Review item ID and key.
@@ -3620,7 +3626,14 @@ After a restart interrupts a held Mark read, Studio checks the List receipt.
 A missing receipt confirms that the interrupted Mark read did not save.
 A saved receipt clears the unknown outcome message.
 Studio applies the receipt to the open dialog for that item, including a dialog that the user reopened.
-If a new reply arrives, Studio says “A new answer arrived. Read it, then press Mark read again.”
+The ask or park log entry saves the previous update fingerprint.
+**Mark read** accepts the previous update fingerprint when only asks or parks changed after the form opened.
+When **Mark read** closes the Question, it clears all unread updates.
+The Closed card hides ask controls, and Console counts no unread update for the close.
+When **Mark read** leaves the Question open, it reads the shown reply and keeps the newer ask or park unread.
+Studio refuses a reply that the form did not show.
+When Studio refuses a stale read and a reply is unread, it says “A new answer arrived. Read it, then press Mark read again.”
+When Studio refuses a stale read with no unread reply, it says “The question changed. Read it, then press Mark read again.”
 The asker can close a question in **Working**.
 The asker or the item's producer can also close an unanswered **New** question.
 **Tell** sends to the question owner. **Ask question** sends to the recipient named in the form.
@@ -4237,10 +4250,13 @@ Each verdict saves the text from **Your words** as its comment.
 The existing `change_review.lands` function decides whether the verdict lands or returns the row.
 
 An open Studio item shows the changes that name the item and have a saved link on it.
-The Changes heading counts Works verdicts as closed.
+The **Changes** heading counts **Done** rows with a **Works** verdict and rows with a current backfill closure.
+The backfill skips rows with a saved verdict, including a validator's fault.
 Each change row shows its number and title, On main, ETA and Verdict.
 A change always has its merged commit, so On main reads **on main** or **not yet** and ETA shows —.
 The Verdict column has three icon buttons with labels that show on hover and focus.
+For a backfill closure, the column shows the saved verdict on one line below the buttons.
+The line uses an ellipsis when the text does not fit. Its tooltip shows the full text.
 Unselected icons are grey. The selected icon uses green for **Works**, red for **Does not work**, or blue for **Showrunner checks**.
 An unavailable button has `aria-disabled="true"` and keeps its color. It shows its label on focus and ignores activation.
 The thumbs set or change a verdict without opening the change card.

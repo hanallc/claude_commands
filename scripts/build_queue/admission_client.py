@@ -2109,7 +2109,7 @@ class WaitOutput:
             label = snapshot_codec.wait_line_name(blocker.get("unit", ""), blocker.get("session_name", ""),
                 blocker.get("folder", ""), what, fallback_name=cause.head_name)
             # The service omits the free-memory phrase for a blocker in place one.
-            phrase = snapshot.blocker_phrase or (records.FREE_MEMORY_WAIT if reply.text == "behind #1" else "")
+            phrase = snapshot.blocker_phrase or (records.LOCAL_MEMORY_WAIT if reply.text == "behind #1" else "")
             reasons = (records.blocking_waiter_text(label, phrase),)
         else:
             reasons = wait_reasons(snapshot)

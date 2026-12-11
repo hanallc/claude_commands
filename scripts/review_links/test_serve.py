@@ -21056,6 +21056,11 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             self.assertEqual(registry.read_text(encoding="utf-8"), saved_text)
             self.assertIs(self.server.accounts_cache, cache)
 
+            status, content = self.post(accounts_page.PAGE_PATH, "context_role=unit&context_tokens=auto", origin=origin)
+            self.assertEqual((status, json.loads(content)), (200, {"state": "saved", "window": 0, "notice": ""}))
+            self.assertIs(cache.context_saves["unit"], models_registry.AutomaticWindow.AUTO)
+            self.assertNotIsInstance(cache.context_saves["unit"], int)
+
     def test_accounts_post_rejects_an_invalid_context_section_before_writing(self) -> None:
         registry = self.root / "models.conf"
         original = "[compact_windows]\nunit=283800\nworker=broken\n"

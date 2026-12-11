@@ -123,6 +123,10 @@ from scripts.test_times import gate_record
 from scripts.build_queue import admission_client, admission_records, admission_wire, placement  # noqa: E402
 from scripts.build_queue.placement import MAC_LINUX_NO_ANSWER, MAC_LINUX_START_UNCONFIRMED
 from scripts.build_queue import progress_profile
+from scripts.build_queue.step_estimator import (
+    MEMORY_PEAK_MARGIN, NIGHTLY_TYPE_DIRS, TYPE_PEAKS_FILE, read_measures as read_measures,
+    type_check_reservation_mib,
+)
 from scripts.build_queue.admission_client import (  # noqa: E402
     AdmissionHoldCheck, OuterReservation, cpu_pool_path, outer_reservation, step_identity,
 )
@@ -146,13 +150,9 @@ RELEASE_LOCK_WAIT_S = 60
 # basedpyright resolves bpy with these Blender stubs.
 # Later versions report diagnostics in bake_textures.py.
 TYPECHECK_REQUIREMENTS = ("fake-bpy-module==20260822",)
-NIGHTLY_TYPE_DIRS = ("scripts",)
 # A types-only run selects no test module.
 NO_TEST_MODULES = SelectedModules(())
 NIGHTLY_TYPE_DIAGNOSTIC_LINES = 20
-# An unrecorded type job keeps its own fallback; recorded jobs all use one margin.
-TYPES_MEMORY_MIB = 3072
-MEMORY_PEAK_MARGIN = 1.2
 # Report a module when its runtime exceeds this factor and the floor above its recent median.
 # On 2026-10-19, one module increased from 49 s to 1264 s without a report.
 # Four tests each reached a 300 s timeout. System load alone changed runtime by about 2x.
@@ -366,18 +366,17 @@ class RunningGateJob:
 
 @dataclass(frozen=True)
 class RecordedJobPeaks:
-    """Peaks from before this run, used to size every job's reservation."""
+    """Size module jobs from recorded peaks and use the calculated type reservation."""
     modules_mib: dict[str, float]
-    types_mib: dict[str, float]
-    types_key: str
+    type_reservation_mib: float
 
     def reservation_mib(self, job: GateJobRequest) -> float:
         if job.kind is GateJobKind.TYPE_CHECK:
-            peaks, key, fallback_mib = self.types_mib, self.types_key, float(TYPES_MEMORY_MIB)
-        else:
-            peaks, key = self.modules_mib, f"{job.suite}/{job.module}"
-            fallback_mib = max(peaks.values()) * MEMORY_PEAK_MARGIN if peaks else float(UNRECORDED_MODULE_RESERVATION_MIB)
-        return peaks[key] * MEMORY_PEAK_MARGIN if key in peaks else fallback_mib
+            return self.type_reservation_mib
+        if not self.modules_mib:
+            return float(UNRECORDED_MODULE_RESERVATION_MIB)
+        peak_mib = self.modules_mib.get(f"{job.suite}/{job.module}")
+        return (max(self.modules_mib.values()) if peak_mib is None else peak_mib) * MEMORY_PEAK_MARGIN
 
 
 @dataclass
@@ -1266,7 +1265,8 @@ def install_type_checker(requirement: str) -> Path | str:
     launcher = folder / "basedpyright"
     started = time.monotonic()
     try:
-        heap_mib = conf.read("gate").whole("type_checker_heap_mib")
+        # Refuse guest setup if the type check cannot read its heap setting.
+        _ = conf.read("gate").whole("type_checker_heap_mib")
         shutil.rmtree(folder, ignore_errors=True)
         folder.mkdir(parents=True)
         built = subprocess.run([os.environ.get("GATE_UV", "uv"), "pip", "install", "--no-deps", "--target",
@@ -1275,8 +1275,7 @@ def install_type_checker(requirement: str) -> Path | str:
         if built.returncode:
             return failure_detail(built)
         # Real store paths, so the launcher needs no profile link inside the job sandbox.
-        script = shlex.join([os.path.realpath(node), f"--max-old-space-size={heap_mib}",
-                            str(packages / "basedpyright" / "index.js")])
+        script = shlex.join([os.path.realpath(node), str(packages / "basedpyright" / "index.js")])
         _ = launcher.write_text(f'#!{os.path.realpath(shell)}\nexec {script} "$@"\n')
         launcher.chmod(0o755)
     except (conf.Unusable, OSError, subprocess.TimeoutExpired) as error:
@@ -1326,17 +1325,6 @@ def typecheck_python() -> Path | str:
         _ = stamp.write_text(wanted)
         print(f"Type-check venv built: {venv}", flush=True)
         return python
-
-
-def read_measures(path: Path) -> dict[str, float]:
-    try:
-        value = cast(object, json.loads(path.read_text()))
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(value, dict):
-        return {}
-    return {key: float(seconds) for key, seconds in cast(dict[object, object], value).items()
-            if isinstance(key, str) and isinstance(seconds, (int, float)) and seconds >= 0}
 
 
 def read_history(path: Path) -> dict[str, list[float]]:
@@ -2343,6 +2331,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         settings = conf.read("gate")
         rerun_limit = settings.whole("rerun.max_failed_modules")
         memory_stop_reruns = settings.whole("memory_stop_reruns") if shared else 0
+        type_heap_mib = settings.whole("type_checker_heap_mib") if type_dirs else 0
     except conf.Unusable as error:
         raise GateRefused(str(error)) from error
     if shared:
@@ -2445,12 +2434,13 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     cpu_path = state_directory / "module_cpu_seconds.json"
     cpu_measures = read_measures(cpu_path) if shared else {}
     run_cpu: dict[str, float] = {}
-    types_peaks_path = state_directory / "types_peak_mib.json"
+    types_peaks_path = state_directory / TYPE_PEAKS_FILE
     types_peaks = read_measures(types_peaks_path) if shared else {}
     types_key = " ".join(type_dirs)
     module_peaks_path = state_directory / "module_peak_mib.json"
     module_peaks = read_measures(module_peaks_path) if shared else {}
-    recorded_peaks = RecordedJobPeaks(module_peaks.copy(), types_peaks.copy(), types_key)
+    type_reservation_mib = type_check_reservation_mib(type_heap_mib, types_peaks.get(types_key, 0.0)) if type_dirs else 0.0
+    recorded_peaks = RecordedJobPeaks(module_peaks.copy(), type_reservation_mib)
     slow_modules: list[str] = []
     history_path = state_directory / "module_history.json"
     history = read_history(history_path) if shared else {}
@@ -2761,6 +2751,8 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                                            else test_module_environment(root, environment))
                         if request.kind is GateJobKind.TYPE_CHECK:
                             _ = job_environment.pop("BUILDLOG_LIVE_MEMORY_TRIPWIRE", None)
+                            node_options = job_environment.get("NODE_OPTIONS", "")
+                            job_environment["NODE_OPTIONS"] = f"{node_options} --max-old-space-size={type_heap_mib}".strip()
                             argv = [os.environ.get("GATE_BASEDPYRIGHT", "basedpyright"), "--pythonpath",
                                     str(types_python), *type_dirs]
                         elif request.kind is GateJobKind.IMPORT_CHECK:

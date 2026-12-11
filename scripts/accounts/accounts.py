@@ -57,7 +57,7 @@ from scripts.lib.user_zone import user_zone
 from scripts.whoami import agent_accounts  # noqa: E402
 from scripts.whoami import note_file, run_out  # noqa: E402
 from scripts.whoami import usage_store  # noqa: E402
-from scripts.accounts import refusals  # noqa: E402
+from scripts.accounts import account_faults, refusals  # noqa: E402
 from scripts.accounts import claude_login as claude_login_cli  # noqa: E402
 from scripts.accounts import moves, worker_names, role_map, session_state  # noqa: E402
 from scripts.accounts.refusals import (  # noqa: E402
@@ -1701,12 +1701,26 @@ class LoginRenewalFailed:
 
 
 @dataclass(frozen=True)
+class LoginProbeExpired(LoginRenewalFailed):
+    login: str
+    previous_end: agent_accounts.LoginEndKnown | agent_accounts.LoginEndUnknown = field(
+        default_factory=agent_accounts.LoginEndUnknown)
+    detail: str = field(default="login expired", init=False)
+
+
+@dataclass(frozen=True)
 class LoginProbeRefused:
-    """The launch check refused the probe: credit use is off and no weekly usage is left. The login did not end."""
+    """The launch check refused the probe because credit use is off and no weekly usage is left."""
     detail: str
 
 
-LoginRenewalResult = LoginRenewed | LoginRenewalFailed | LoginProbeRefused
+@dataclass(frozen=True)
+class LoginProbeExpiryRetired:
+    """A later login end supersedes the probe expiry."""
+
+
+LoginProbeResult = LoginRenewed | LoginRenewalFailed | LoginProbeRefused
+LoginRenewalResult = LoginProbeResult | LoginProbeExpiryRetired
 _RENEWAL_OUTCOMES: dict[str, type[LoginRenewalFailed] | type[LoginProbeRefused]] = {
     "failed": LoginRenewalFailed, "refused": LoginProbeRefused}
 
@@ -1721,6 +1735,14 @@ def login_renewal_record(attempt: LoginRenewalAttempt) -> dict[str, str]:
     """Encode one probe result for login_renewals.json."""
     if isinstance(attempt.result, LoginRenewed):
         return {"at": attempt.at.isoformat(), "outcome": "renewed", "detail": ""}
+    if isinstance(attempt.result, LoginProbeExpiryRetired):
+        return {"at": attempt.at.isoformat(), "outcome": "expiry_retired", "detail": ""}
+    if isinstance(attempt.result, LoginProbeExpired):
+        record = {"at": attempt.at.isoformat(), "outcome": "login_expired", "detail": attempt.result.detail,
+                  "login": attempt.result.login}
+        if (previous_end := agent_accounts.login_end_iso(attempt.result.previous_end)) is not None:
+            record["previous_end"] = previous_end
+        return record
     outcome = "failed" if isinstance(attempt.result, LoginRenewalFailed) else "refused"
     return {"at": attempt.at.isoformat(), "outcome": outcome, "detail": attempt.result.detail}
 
@@ -1743,22 +1765,88 @@ def login_renewal_attempts() -> dict[str, LoginRenewalAttempt]:
             at, outcome, detail = item.get("at"), item.get("outcome"), item.get("detail")
             if not isinstance(at, str) or not isinstance(outcome, str) or not isinstance(detail, str):
                 return {}
-            if outcome != "renewed" and outcome not in _RENEWAL_OUTCOMES:
-                return {}
             stamp = datetime.fromisoformat(at)
             if stamp.tzinfo is None:
                 return {}
-            attempts[label] = LoginRenewalAttempt(stamp,
-                LoginRenewed() if outcome == "renewed" else _RENEWAL_OUTCOMES[outcome](detail))
+            result: LoginRenewalResult
+            if outcome == "renewed":
+                result = LoginRenewed()
+            elif outcome == "expiry_retired":
+                result = LoginProbeExpiryRetired()
+            elif outcome == "login_expired":
+                login = item.get("login")
+                if not isinstance(login, str) or not login:
+                    return {}
+                result = LoginProbeExpired(login, agent_accounts.login_end_from_iso(item.get("previous_end")))
+            elif outcome in _RENEWAL_OUTCOMES:
+                result = _RENEWAL_OUTCOMES[outcome](detail)
+            else:
+                return {}
+            attempts[label] = LoginRenewalAttempt(stamp, result)
         return attempts
     except (OSError, ValueError):
         return {}
 
 
-def renew_login(label: str, *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> LoginRenewalResult:
+def save_login_renewal_attempt(label: str, attempt: LoginRenewalAttempt, *,
+                               replaces: LoginRenewalAttempt | None = None) -> None:
+    """Save one attempt without overwriting another writer's update."""
+    path = login_renewals_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock.exclusive(path.with_suffix(".lock")):
+        attempts = login_renewal_attempts()
+        current = attempts.get(label)
+        if replaces is not None and current != replaces:
+            return
+        if current is not None and current.at > attempt.at:
+            return
+        attempts[label] = attempt
+        recorded = {name: login_renewal_record(item) for name, item in attempts.items()}
+        atomic_file.write_locked_atomic(path, json.dumps(recorded, sort_keys=True) + "\n", mode=0o600)
+
+
+class ClaudeLoginExpiry(Enum):
+    UNPROVEN = auto()
+    STORED_END = auto()
+    PROBE = auto()
+
+
+CLAUDE_LOGIN_TOKEN_UNAVAILABLE = (agent_accounts.UsageReadOutcome.STALE_TOKEN,
+                                  agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN)
+
+
+def claude_login_expiry(label: str, login: str, end: agent_accounts.LoginEndKnown | agent_accounts.LoginEndUnknown,
+                        outcome: agent_accounts.UsageReadOutcome, attempt: LoginRenewalAttempt | None,
+                        now: datetime, *, retire_probe: bool = False) -> ClaudeLoginExpiry:
+    """Check the saved login end and explicit expiry reports for this login."""
+    probe = attempt.result if attempt is not None and isinstance(attempt.result, LoginProbeExpired) else None
+    if probe is not None and probe.login.casefold() != login.casefold():
+        probe = None
+    if (attempt is not None and probe is not None and isinstance(end, agent_accounts.LoginEndKnown)
+            and end.at > now and (isinstance(probe.previous_end, agent_accounts.LoginEndUnknown)
+                                  or end.at > probe.previous_end.at)):
+        if retire_probe:
+            try:
+                save_login_renewal_attempt(label, LoginRenewalAttempt(attempt.at, LoginProbeExpiryRetired()),
+                                           replaces=attempt)
+            except OSError as error:
+                print(f"accounts: could not retire the login probe for {label}: {error}", file=sys.stderr)
+        probe = None
+    if isinstance(end, agent_accounts.LoginEndKnown) and end.at <= now:
+        return ClaudeLoginExpiry.STORED_END
+    if outcome in CLAUDE_LOGIN_TOKEN_UNAVAILABLE and probe is not None:
+        return ClaudeLoginExpiry.PROBE
+    return ClaudeLoginExpiry.UNPROVEN
+
+
+def renew_login(label: str, *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> LoginProbeResult:
     """Run a quiet probe, then keep its new usage reading. Never expose probe output."""
     account_config = read_account_settings(account_config)
-    directory = claude_account_dir(label)
+    parsed = numbered_account_label(label, "claude")
+    expected = _require_claude_account_note(parsed.label)
+    directory = account_dir(parsed.label)
+    saved = usage_store.load().get(usage_store.key("Claude", expected.login), {})
+    previous_end = agent_accounts.login_end_from_iso(saved.get("login_ends_at"))
     timeout_seconds = account_config.whole("login_probe_timeout_seconds")
     try:
         probe = subprocess.run([str(SCRIPTS / "lib" / "py"), str(SCRIPTS / "accounts" / "accounts.py"),
@@ -1774,6 +1862,9 @@ def renew_login(label: str, *, account_config: conf.ConfigRead | ReadCurrentAcco
             line = (probe.stderr or b"").rstrip(b"\r\n").rsplit(b"\n", 1)[-1].rstrip(b"\r")
             if _CLAUDE_WEEKLY_CREDIT_LINE.fullmatch(line):
                 return LoginProbeRefused(line.decode("ascii"))
+        if claude_login_cli.reports_expiry(probe.stdout) or claude_login_cli.reports_expiry(probe.stderr):
+            return LoginProbeExpired(expected.login, previous_end)
+        if probe.returncode == 2:
             try:
                 _ = resolve_program("claude")
             except FileNotFoundError as error:
@@ -1784,8 +1875,7 @@ def renew_login(label: str, *, account_config: conf.ConfigRead | ReadCurrentAcco
         usage_store.save([report], datetime.now(timezone.utc))
     except (OSError, ValueError, RuntimeError):
         return LoginRenewalFailed("usage could not be read")
-    if (report.usage_read_outcome in (agent_accounts.UsageReadOutcome.STALE_TOKEN,
-                                    agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN)
+    if (report.usage_read_outcome in CLAUDE_LOGIN_TOKEN_UNAVAILABLE
             or isinstance(report.weekly_read_skip, agent_accounts.StaleTokenSkip)):
         return LoginRenewalFailed("usage still shows no login token"
             if report.usage_read_outcome == agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN
@@ -3108,12 +3198,17 @@ def numbered_account_label(label: str, tool: Literal["claude", "codex"]) -> note
     return parsed
 
 
+def _require_claude_account_note(label: str) -> ExpectedAccountLogin:
+    expected = _account_note(label)
+    if not isinstance(expected, ExpectedAccountLogin):
+        raise AccountsError(expected.problem, source=_note_source(label, expected))
+    return expected
+
+
 def claude_account_dir(label: str) -> Path:
     """Resolve a numbered Claude note to the directory holding that login."""
     parsed = numbered_account_label(label, "claude")
-    expected = _account_note(parsed.label)
-    if not isinstance(expected, ExpectedAccountLogin):
-        raise AccountsError(expected.problem, source=_note_source(parsed.label, expected))
+    _ = _require_claude_account_note(parsed.label)
     return account_dir(parsed.label)
 
 
@@ -4805,7 +4900,13 @@ def _move_target_login_end(directory: Path) -> agent_accounts.LoginEndKnown | ag
         return agent_accounts.LoginEndUnknown()
 
 
-def move_target_sign_in(destination: NamedAccount, now: datetime) -> agent_accounts.NumberedAccount | MoveRefused:
+@dataclass(frozen=True)
+class MoveTargetSignedIn:
+    identity: agent_accounts.NumberedAccount
+    login_end: agent_accounts.LoginEndKnown
+
+
+def move_target_sign_in(destination: NamedAccount, now: datetime) -> MoveTargetSignedIn | MoveRefused:
     """Check the local identity and the available token's expiry."""
     checked = _check_move_target_directory(destination)
     if isinstance(checked, MoveRefused):
@@ -4822,7 +4923,7 @@ def move_target_sign_in(destination: NamedAccount, now: datetime) -> agent_accou
         return refusal
     if isinstance(login_end, agent_accounts.LoginEndUnknown):
         return MoveRefused(f"{refusal.reason}. Login end date is unknown.")
-    return identity if login_end.at > now else refusal
+    return MoveTargetSignedIn(identity, login_end) if login_end.at > now else refusal
 
 
 def claude_move_usage_refusal(label: str, reading: FreshReading, now: datetime) -> MoveRefused | TargetCanWork:
@@ -4842,10 +4943,10 @@ def check_move_target(target: str, now: datetime, *, repair: bool = True, accoun
     destination = _move_target(target, now, repair=repair)
     if isinstance(destination, MoveRefused):
         return destination
-    identity = move_target_sign_in(destination, now)
-    if isinstance(identity, MoveRefused):
-        return identity
-    reading = refusals.stored_reading("claude", identity.login, now)
+    sign_in = move_target_sign_in(destination, now)
+    if isinstance(sign_in, MoveRefused):
+        return sign_in
+    reading = refusals.stored_reading("claude", sign_in.identity.login, now)
     if isinstance(reading, FreshReading):
         usage = claude_move_usage_refusal(destination.label, reading, now)
         if isinstance(usage, MoveRefused):
@@ -6996,7 +7097,7 @@ class StatusReading:
     first_next_moves: FirstNextMoveEntries | NextMovesUnavailable = field(default_factory=NextMovesUnavailable)
     claude_registry_unreadable: bool = False
     live_claude_accounts: frozenset[tuple[str, str]] = frozenset()
-    # The notes that ask nate for a step by hand, such as a login. Other notes are faults.
+    # These notes tell nate what to do by hand.
     hand_steps: tuple[str, ...] = ()
     local_sessions: LocalRoleSessions | LocalSessionsNotObserved = field(default_factory=LocalSessionsNotObserved)
 
@@ -7386,6 +7487,11 @@ def _status_row(
         read_at = _read_at(usage) or StatusUnavailable()
         held = usage or usage_store.StoredUsage()
         window = held.get("weekly")
+        if tool == "claude":
+            shared = refusals.newer_shared_claude_weekly(status.label, login, window, now)
+            if isinstance(shared, refusals.SharedClaudeWeeklyReading):
+                window = shared.window
+                read_at = _stored_time(window["at"]) or StatusUnavailable()
         if window is not None:
             stored_weekly_reset = _stored_time(window["resets"]) or NoResetKnown()
         if isinstance(status, CodexStatus) and isinstance(status.startup, agent_accounts.CodexStartupFailure):
@@ -7457,7 +7563,7 @@ def _status_row_cells(row: StatusRow, zone: tzinfo, checked_at: datetime, *, acc
     else:
         weekly_cell = weekly.cell if isinstance(weekly, StatusUnavailable) else f"{weekly:.0f}%"
     failed = (row.read_outcome != agent_accounts.UsageReadOutcome.OK
-              and not renewal_waits_for_reset(row.label, row.read_outcome))
+              and not renewal_waits_for_reset(row, checked_at))
     if isinstance(read, StatusUnavailable):
         read_cell = read.cell
     else:
@@ -7587,18 +7693,20 @@ def _role_spans(role: str, selected: bool, colors: dict[str, str]) -> list[Board
 
 
 def _read_ok(row: StatusRow, reading: StatusReading, *, account_config: conf.ConfigRead) -> bool:
-    if renewal_waits_for_reset(row.label, row.read_outcome):
+    if renewal_waits_for_reset(row, reading.checked_at):
         return isinstance(row.read_at, datetime) and row.on_credits != "stale"
     return (isinstance(row.read_at, datetime) and not _reading_is_old(row.read_at, reading.checked_at, account_config=account_config)
             and row.on_credits != "stale"
             and row.read_outcome in (agent_accounts.UsageReadOutcome.OK, agent_accounts.UsageReadOutcome.HELD))
 
 
-def renewal_waits_for_reset(label: str, outcome: agent_accounts.UsageReadOutcome) -> bool:
-    """The token expired and the credit check refused the probe: the stored reading cannot change before the reset."""
-    if outcome not in (agent_accounts.UsageReadOutcome.STALE_TOKEN, agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN):
+def renewal_waits_for_reset(row: StatusRow, now: datetime) -> bool:
+    """Keep the reading current if the credit check refused the probe and the login has no known end in the past."""
+    if isinstance(row.login_ends_at, agent_accounts.LoginEndKnown) and row.login_ends_at.at <= now:
         return False
-    attempt = login_renewal_attempts().get(label)
+    if row.read_outcome not in CLAUDE_LOGIN_TOKEN_UNAVAILABLE:
+        return False
+    attempt = login_renewal_attempts().get(row.label)
     return attempt is not None and isinstance(attempt.result, LoginProbeRefused)
 
 
@@ -8044,6 +8152,7 @@ class StatusProblem:
     origin: Literal["diagnostic", "account state", "role"] = "diagnostic"
     state_source: ObservedStateCause | NoObservedStateCause = field(default_factory=NoObservedStateCause)
     affected_roles: tuple[str, ...] = ()
+    login_state_unknown: bool = False
 
 
 HAND_STEP_KINDS: frozenset[ProblemKind] = frozenset(
@@ -8091,19 +8200,23 @@ def _read_failure_problem(row: StatusRow, zone: tzinfo,
                 if isinstance(row.read_at, datetime) else "no reading is stored yet")
     last_attempt = (f"last read attempted at {stamp(row.attempted_at)}"
                     if isinstance(row.attempted_at, datetime) else "the attempt time is not recorded")
-    kind: ProblemKind = "usage"
+    failed_probe = ""
     waits_for_reset = False
+    end = row.login_ends_at
+    attempt = (login_renewal_attempts().get(row.label) if row.tool == "claude" and (
+        row.read_outcome in CLAUDE_LOGIN_TOKEN_UNAVAILABLE or isinstance(end, agent_accounts.LoginEndKnown)) else None)
+    expiry = claude_login_expiry(row.label, row.login, end, row.read_outcome, attempt, now, retire_probe=True)
     match row.read_outcome:
         case agent_accounts.UsageReadOutcome.STALE_TOKEN | agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN:
-            attempt = login_renewal_attempts().get(row.label)
             cause = ("no login token" if row.read_outcome == agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN
                      else "login token expired")
-            if attempt is not None and isinstance(attempt.result, LoginRenewalFailed):
-                cause += f"; a probe session at {attempt.at.astimezone(zone):%H:%M} failed"
-                # Only nate can repair an ended login: a hand step with its command, not a fault.
-                kind, step = "signed out", claude_login_cli.step(row.label)
-            elif renewal_waits_for_reset(row.label, row.read_outcome):
-                # The login did not end and nate has nothing to do: the first probe after the weekly reset renews it.
+            if expiry is ClaudeLoginExpiry.PROBE:
+                cause, step = "the probe reports an expired login", ""
+            elif (attempt is not None and isinstance(attempt.result, LoginRenewalFailed)
+                    and not isinstance(attempt.result, LoginProbeExpired)):
+                failed_probe = f"a probe session at {attempt.at.astimezone(zone):%H:%M} failed"
+                cause, step = f"{failed_probe}; login state unknown", ""
+            elif attempt is not None and isinstance(attempt.result, LoginProbeRefused):
                 waits_for_reset, step = True, ""
             else:
                 step = "start a session on it"
@@ -8114,10 +8227,10 @@ def _read_failure_problem(row: StatusRow, zone: tzinfo,
             cause, step = f"the usage service is busy; {previous}", last_attempt
         case agent_accounts.UsageReadOutcome.CREDENTIALS_UNAVAILABLE:
             cause, step = "login credentials unavailable in this session", "refresh from a logged-in desktop session"
-        case agent_accounts.UsageReadOutcome.ERROR:
-            cause, step = f"the usage read failed; {previous}", last_attempt
         case agent_accounts.UsageReadOutcome.OK | agent_accounts.UsageReadOutcome.HELD:
             cause, step = "", ""
+        case _:
+            cause, step = f"the usage read failed; {previous}", last_attempt
     subject = row.label if _label_is(row.label, "claude") or _label_is(row.label, "codex") else row.folder
     reading_problems: list[StatusProblem] = []
     if row.on_credits == "stale" and isinstance(row.credits, StatusUnavailable):
@@ -8130,6 +8243,13 @@ def _read_failure_problem(row: StatusRow, zone: tzinfo,
         if row.read_outcome in (agent_accounts.UsageReadOutcome.ERROR, agent_accounts.UsageReadOutcome.OK,
                               agent_accounts.UsageReadOutcome.HELD):
             return reading_problems
+    if row.tool == "claude" and _label_is(row.label, "claude") and expiry is not ClaudeLoginExpiry.UNPROVEN:
+        if expiry is ClaudeLoginExpiry.STORED_END and isinstance(end, agent_accounts.LoginEndKnown):
+            cause = f"login ended at {stamp(end.at)}"
+        if failed_probe:
+            cause += f"; {failed_probe}"
+        return [*reading_problems, StatusProblem(subject, "usage unavailable", ProblemCause("signed out", cause),
+            ProblemStep(claude_login_cli.step(row.label)), True)]
     if waits_for_reset:
         return reading_problems
     if row.read_outcome in (agent_accounts.UsageReadOutcome.OK, agent_accounts.UsageReadOutcome.HELD):
@@ -8138,7 +8258,9 @@ def _read_failure_problem(row: StatusRow, zone: tzinfo,
                 ProblemCause("usage", f"last good read at {stamp(row.read_at)}"),
                 ProblemStep("run accounts.py status to refresh usage"), True))
         return reading_problems
-    return [*reading_problems, StatusProblem(subject, "usage unavailable", ProblemCause(kind, cause), ProblemStep(step), True)]
+    return [*reading_problems, StatusProblem(subject, "usage unavailable", ProblemCause("usage", cause),
+        ProblemStep(step) if step else NoUserStep(), True,
+        login_state_unknown=bool(failed_probe) and _label_is(row.label, "claude"))]
 
 
 def render_status_table(reading: StatusReading, *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> str:
@@ -8627,7 +8749,8 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
     for problem in problems:
         _observe_status_problem(problem)
     merged = merge_status_problems(problems)
-    notes = [render_status_problem(problem) for problem in merged]
+    notes: list[str] = [account_faults.StatusNote(render_status_problem(problem),
+        login_state_unknown=problem.login_state_unknown) for problem in merged]
     hand_steps = tuple(render_status_problem(problem) for problem in merged if is_hand_step(problem))
     notes.extend(counts.problems)
     notes.extend(local_sessions.native_account_problems)
