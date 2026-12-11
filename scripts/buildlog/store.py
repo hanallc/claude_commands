@@ -143,31 +143,41 @@ def _every_row(_line: bytes) -> bool:
     return True
 
 
+_READ_BLOCK_BYTES = 1 << 20
+
+
 def _rows_until(handle: BinaryIO, start: int, end: int,
                 may_match: Callable[[bytes], bool] = _every_row) -> Iterator[dict[str, object]]:
-    """Decode complete object rows before `end` one line at a time; skip invalid rows and rows that cannot match.
+    """Decode complete object rows before `end`; skip invalid rows and rows that cannot match.
 
-    A month file can hold many GB, so only one line is in memory at a time. A start inside a row skips that row.
+    A month file can hold many GB, so the reader holds one block and one row at a time. A start inside a
+    row skips that row.
     """
     if start >= end:
         return
-    _ = handle.seek(max(0, start - 1))
-    position = handle.tell()
-    if start > 0:
-        position += len(handle.readline())
+    position = max(0, start - 1)
+    _ = handle.seek(position)
+    pending = b""
+    skip_first = start > 0
     while position < end:
-        line = handle.readline()
-        position += len(line)
-        if not line or position > end:
+        block = handle.read(min(_READ_BLOCK_BYTES, end - position))
+        if not block:
             return
-        if not may_match(line):
-            continue
-        try:
-            decoded = cast(object, json.loads(line.decode("utf-8")))
-        except (UnicodeDecodeError, ValueError):
-            continue
-        if isinstance(decoded, dict):
-            yield cast(dict[str, object], decoded)
+        position += len(block)
+        lines = (pending + block).split(b"\n")
+        pending = lines.pop()
+        for line in lines:
+            if skip_first:
+                skip_first = False
+                continue
+            if not may_match(line):
+                continue
+            try:
+                decoded = cast(object, json.loads(line.decode("utf-8")))
+            except (UnicodeDecodeError, ValueError):
+                continue
+            if isinstance(decoded, dict):
+                yield cast(dict[str, object], decoded)
 
 
 def whole_rows(handle: BinaryIO, start: int) -> Iterator[dict[str, object]]:

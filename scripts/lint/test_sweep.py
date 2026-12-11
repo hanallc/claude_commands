@@ -996,10 +996,11 @@ class RebuildTests(SweepCase):
         _ = path.write_text("{}\n")
         locked_rows = store.locked_rows
 
-        def remove_before_read(month: Path, start: int = 0) -> Generator[dict[str, object]]:
+        def remove_before_read(month: Path, start: int = 0,
+                               may_match: Callable[[bytes], bool] = lambda _line: True) -> Generator[dict[str, object]]:
             if month == path:
                 month.unlink()
-            yield from locked_rows(month, start)
+            yield from locked_rows(month, start, may_match)
 
         output, errors = io.StringIO(), io.StringIO()
         with (mock.patch.object(store, "locked_rows", side_effect=remove_before_read),
