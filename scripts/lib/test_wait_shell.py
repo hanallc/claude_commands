@@ -105,16 +105,18 @@ class WaitShellTests(unittest.TestCase):
         self.settle(wait.pid)
         wait.terminate()
         out, _ = wait.communicate(timeout=SETTLE_LIMIT_S)
-        self.assertEqual((wait.returncode, out), (0, "stopped\n"))
+        self.assertEqual((wait.returncode, out), (0, "stopped TERM\n"))
         self.assertFalse(Path(f"/proc/{target}").exists() and "sleep" in Path(f"/proc/{target}/comm").read_text())
 
-    def test_a_stop_with_no_finish_exits_143(self) -> None:
-        target = self.sleeper()
-        wait = self.start("--interval", "3", "--pid", str(target), "--on-stop", f"kill {target}")
-        self.settle(wait.pid)
-        wait.send_signal(15)
-        _ = wait.communicate(timeout=SETTLE_LIMIT_S)
-        self.assertEqual(wait.returncode, 143)
+    def test_a_stop_with_no_finish_exits_128_plus_the_signal(self) -> None:
+        for number, status in ((signal.SIGHUP, 129), (signal.SIGINT, 130), (signal.SIGTERM, 143)):
+            with self.subTest(signal=number.name):
+                target = self.sleeper()
+                wait = self.start("--interval", "3", "--pid", str(target), "--on-stop", f"kill {target}")
+                self.settle(wait.pid)
+                wait.send_signal(number)
+                _ = wait.communicate(timeout=SETTLE_LIMIT_S)
+                self.assertEqual(wait.returncode, status)
 
     def test_a_step_status_ends_the_wait(self) -> None:
         marker = self.make_folder() / "done"

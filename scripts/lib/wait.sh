@@ -13,8 +13,9 @@
 #   --on-stop COMMAND run COMMAND once at TERM, INT or HUP. Then the wait continues to the end.
 #   --finish COMMAND  replace this process with COMMAND at the end (exec).
 # A COMMAND is one string in shell words, for example from python shlex.join.
-# COMMAND gets WAIT_END: "ended", "stopped" or "step <status>".
-# With no --finish, the exit status is 0 after "ended", 143 after "stopped" and the step status after "step".
+# COMMAND gets WAIT_END: "ended", "stopped INT", "stopped HUP", "stopped TERM" or "step <status>".
+# With no --finish, the exit status is 0 after "ended", 128 plus the signal number after "stopped"
+# and the step status after "step".
 set -u
 
 interval="" pid="" unit="" follow="" step="" on_stop="" finish=""
@@ -38,11 +39,18 @@ if [[ -z "$interval" || -z "$pid$unit$step" ]]; then
 fi
 
 stopped=0
-stop_requested=0
+stop_requested=""
 # read -t on a pipe with no data is a sleep with no process.
 exec {pause_fd}<> <(:)
 # Bash continues a read after a trap, so the trap writes a line to the pipe to end the pause.
-trap 'stop_requested=1; printf "\n" >&"$pause_fd"' TERM INT HUP
+# The first signal names the stop. A later signal does not change it.
+request_stop() {
+    [[ -n "$stop_requested" ]] || stop_requested="$1"
+    printf '\n' >&"$pause_fd"
+}
+trap 'request_stop INT' INT
+trap 'request_stop HUP' HUP
+trap 'request_stop TERM' TERM
 
 follow_fd=""
 follow_rest=""
@@ -74,10 +82,14 @@ watch_alive() {
 end="ended"
 status=0
 while :; do
-    if (( stop_requested && ! stopped )); then
+    if [[ -n "$stop_requested" ]] && (( ! stopped )); then
         stopped=1
-        end="stopped"
-        status=143
+        end="stopped $stop_requested"
+        case "$stop_requested" in
+            HUP) status=129 ;;
+            INT) status=130 ;;
+            *) status=143 ;;
+        esac
         if [[ -n "$on_stop" ]]; then
             eval "$on_stop"
         fi
