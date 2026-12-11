@@ -418,11 +418,19 @@ class ReviewPageTests(unittest.TestCase):
                                   return_value=for_you.ForYouSnapshot((row,), (), members=snapshot.members)):
                     for_you_body = for_you_page.render()
 
-                for page, body in (('Review', snapshot.body(key)), ('Studio', studio_body), ('For you', for_you_body)):
+                for page, body in (('Review', snapshot.body(key)), ('Studio', studio_body)):
                     with self.subTest(page=page):
                         self.assertIn(page_frame.copy_code_block(command).encode(), body)
                         self.assertEqual(body.count(b'<button type="button" data-copy-code'), 1)
                         self.assertIn(b'The archive needs the file.', body)
+
+                with self.subTest(page='For you'):
+                    self.assertNotIn(b'example?.md', for_you_body)
+                    self.assertNotIn(b'<button type="button" data-copy-code', for_you_body)
+                    self.assertIn(b'<h2>it cannot move the file</h2>', for_you_body)
+                    self.assertIn(b'The archive needs the file.', for_you_body)
+                    self.assertIn(b'<strong>Move it</strong>. The archive gets the file.', for_you_body)
+                    self.assertIn(b'<strong>Keep it</strong>. The file stays here.', for_you_body)
 
     def test_filed_question_uses_its_actual_studio_keeper_in_the_dialog(self) -> None:
         question = self.file_refusal(self.fixture.unit)

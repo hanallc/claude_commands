@@ -32,7 +32,7 @@ from scripts.herdr import herdr_types
 from scripts.lib import atomic_file, conf, scratch, unit_runs
 from scripts.herdr import herdr, pass_notices, worker_panes
 from scripts.herdr.worker_panes import StoppedDiagnosticRecovery
-from scripts.message import send
+from scripts.message import send, session_send
 from scripts.production import staff, worker, worker_admission
 
 
@@ -832,9 +832,12 @@ def _report_missing_worker(event: WorkerEvent, record: staff.StaffSnapshot) -> N
     tail = "\n".join(event.reply.rstrip().splitlines()[-8:])[-1600:]
     digest = hashlib.sha256(f"{event.thread_id}\n{event.reply}".encode()).hexdigest()
     message = f"Worker turn has no staff row.\nThread {event.thread_id}\nDirectory {directory}\n\n{tail}"
-    result = send.send(send.parse(["--to", str(owner.id), "--from", "worker-turn-end", "--text", message,
-                                   "--key", f"worker-turn-no-staff:{digest}", "--recipient-key", f"staff:{owner.id}",
-                                   "--repeat-minutes", str(pass_notices.REPEAT_MINUTES)]))
+    options = send.parse(session_send.send_arguments(
+        "--to", str(owner.id), "--from", "worker-turn-end", "--text", message,
+        "--key", f"worker-turn-no-staff:{digest}", "--recipient-key", f"staff:{owner.id}",
+        "--repeat-minutes", str(pass_notices.REPEAT_MINUTES), urgent=False,
+    ))
+    result = send.send(options)
     if result.outcome not in ("sent", "queued", "skipped"):
         _log_hook_event(event, f"missing worker notice failed: {result.detail}", "unknown")
 
@@ -1174,6 +1177,9 @@ def _stopped_pane_use(row: staff.StaffRow, run: Path, receipt: progress_history.
     try:
         current_run = worker_panes.worker_run(row, record=record)
         current = worker_panes.worker_pass(row, current_run, record=record)
+        retained = worker.retained_stopped_pass(row, current_run, current, record)
+        if isinstance(retained, worker.RetainedStoppedPass):
+            current_run, current = retained.run, retained.passed
         current_instance = current.get("instance_id")
         current_start, stopped_start = current.get("started_at"), stopped.get("started_at")
         if (isinstance(current_instance, str) and current_instance and current_instance != receipt.instance_id
@@ -1197,6 +1203,7 @@ def _stopped_pane_use(row: staff.StaffRow, run: Path, receipt: progress_history.
 
 def recover_stopped_in_run(run: Path, identity: staff.StaffId, *,
                            hold: worker_panes.WorkerLockHold | worker_panes.WorkerLockAtUse = worker_panes.WorkerLockAtUse.ACQUIRE,
+                           pass_instance: str = "",
                            ) -> worker.CompletionRecovery:
     """Complete stopped passes by instance under the worker lock."""
     if isinstance(hold, worker_panes.WorkerLockHold):
@@ -1204,7 +1211,8 @@ def recover_stopped_in_run(run: Path, identity: staff.StaffId, *,
     receipts = _stopped_diagnostic_receipts(run)
     if isinstance(receipts, StoppedDiagnosticRecovery):
         return worker.CompletionRecovery.PENDING_CLOSE
-    selected = [receipt for receipt in receipts if _stopped_receipt_matches(receipt, identity)]
+    selected = [receipt for receipt in receipts if _stopped_receipt_matches(receipt, identity)
+                and (not pass_instance or receipt.instance_id == pass_instance)]
     if not selected:
         if any(isinstance(receipt, progress_history.UnreadableStoppedPassReceipt) for receipt in receipts):
             return worker.CompletionRecovery.PENDING_CLOSE

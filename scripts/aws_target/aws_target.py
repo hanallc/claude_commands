@@ -15,6 +15,7 @@ import argparse
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
+import ast
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -48,6 +49,10 @@ from scripts.message.session_send import send_argv
 from scripts.notify import push_texts
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.code_version import changed_since, loaded_source_paths, source_version
+
+from scripts.aws_target.controller_lock import ledger_writer
+
+LEDGER_WRITER_PROTOCOL = 3
 
 
 SNAPSHOT_ERROR_PATTERNS = (
@@ -377,9 +382,8 @@ def send_hours_gap(message: str, delivery_timeout: float) -> bool:
 
 
 def send_bob(sender: str, message: str, delivery_timeout: float, *, urgent: bool = False) -> bool:
-    flags = ('--urgent',) if urgent else ()
     command = send_argv('--to', BOB_RECIPIENT, '--from', sender,
-                        '--timeout', f'{delivery_timeout:g}', *flags, '--text', message)
+                        '--timeout', f'{delivery_timeout:g}', '--text', message, urgent=urgent)
     try:
         result = subprocess.run(command, capture_output=True, text=True, check=False,
                                 timeout=send_budget.seconds(delivery_timeout))
@@ -748,7 +752,8 @@ def snapshot(settings_path: Path, directory: Path, *, execute: AwsExecutor = exe
         def save_snapshot() -> None:
             if isinstance(streak, SnapshotFailureStreak):
                 output['failure_streak'] = streak.record()
-            write_text_atomic(directory / 'spot-prices.json', json.dumps(output, sort_keys=True) + '\n')
+            content = json.dumps(output, sort_keys=True) + '\n'
+            ledger.publish_spot_snapshot(directory, content)
 
         save_snapshot()
         try:
@@ -1050,12 +1055,17 @@ def report_gate_locks(directory: Path, hours: float, now: float) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    _ = parser.add_argument('command', choices=('tick', 'snapshot', 'serve', 'open-gates',
+    _ = parser.add_argument('command', choices=('tick', 'snapshot', 'serve', 'open-gates', 'migrate-ledger',
                                                 'cpu-gate-image-check', 'cpu-gate-image-preview', 'gate-lock-timings'))
     _ = parser.add_argument('--settings', type=Path)
     _ = parser.add_argument('--directory', type=Path)
     _ = parser.add_argument('--hours', type=float, help='Look back this many hours for gate-lock-timings (default: 24).')
+    _ = parser.add_argument('--apply', action='store_true', help='Apply the ledger migration.')
     args = parser.parse_args(namespace=RefreshArguments())
+    if args.apply and args.command != 'migrate-ledger':
+        parser.error('--apply requires migrate-ledger')
+    if args.command == 'migrate-ledger':
+        return report_ledger_migration(args.directory, args.settings, int(time.time()), apply=args.apply)
     if args.command == 'gate-lock-timings':
         if args.hours <= 0 or not isfinite(args.hours * 3600):
             parser.error('--hours must be a finite positive number of hours')
@@ -1064,19 +1074,22 @@ def main() -> int:
         from scripts.aws_target.open_gates import report
         return report(args.directory, int(time.time()))
     if args.command == 'snapshot':
-        return hourly(args.settings, args.directory)
+        with ledger_writer(args.directory):
+            return hourly(args.settings, args.directory)
     if args.command == 'serve':
         return serve(args.settings, args.directory)
     if args.command == 'cpu-gate-image-check':
         if (isinstance(aws_switch('claude-aws', 'hana-gpu'), AwsOn)
                 and isinstance(key_refusal.read(args.directory), key_refusal.NoKeyRefusal)):
-            cpu_gate_image_alert_tick(args.settings, args.directory)
+            with ledger_writer(args.directory):
+                cpu_gate_image_alert_tick(args.settings, args.directory)
         return 0
     if args.command == 'cpu-gate-image-preview':
         count, failures = cpu_gate_image_check(conf.read(args.settings))
         print(cpu_gate_image_alert_text(failures) if failures else f'CPU gate images are in all {count} gate regions.')
         return 0
-    return controller_tick(args.settings, args.directory)
+    with ledger_writer(args.directory):
+        return controller_tick(args.settings, args.directory)
 
 
 class RefreshArguments(argparse.Namespace):
@@ -1086,6 +1099,65 @@ class RefreshArguments(argparse.Namespace):
         self.settings: Path = conf.path('aws_target')
         self.directory: Path = ssh_target_state_directory('aws')
         self.hours: float = 24
+        self.apply: bool = False
+
+
+def _has_ledger_writer_protocol(path: Path) -> bool:
+    try:
+        source = ast.parse(path.read_text(), filename=str(path))
+    except (OSError, ValueError, SyntaxError):
+        return False
+    for node in source.body:
+        if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == 'LEDGER_WRITER_PROTOCOL'
+                                                for target in node.targets):
+            return isinstance(node.value, ast.Constant) and node.value.value == LEDGER_WRITER_PROTOCOL
+    return False
+
+
+def _ledger_writer_blockers(installed: Path, *, require_all: bool) -> dict[str, str]:
+    writers = {
+        'aws_target.py': 'builder state, prices, inventories, bills, and limit notices',
+        'aws_trial.py': 'CPU and paired trial bookings',
+        'cloud_gate.py': 'gate bookings, launch evidence, and cleanup',
+        'deploy.py': 'deployment inventory and spending decisions',
+        'gate_dispatch.py': 'gate dispatch settlement',
+        'gpu_size_trial.py': 'GPU trial bookings, Hana records, and copy charges',
+        'measurement.py': 'account bill refresh',
+        'teardown.py': 'resource removal and inventory',
+    }
+    shared = tuple(installed / name for name in ('ledger.py', 'controller_lock.py'))
+    shared_ready = all(_has_ledger_writer_protocol(path) for path in shared)
+    blockers = {str(installed / script): purpose for script, purpose in writers.items()
+                if (require_all or (installed / script).is_file())
+                and (not shared_ready or not _has_ledger_writer_protocol(installed / script))}
+    return blockers
+
+
+def report_ledger_migration(directory: Path, settings_path: Path, now: int, *, apply: bool = False) -> int:
+    """Compare a local copy or apply a verified migration to the selected folder."""
+    installed = Path.home() / '.claude' / 'scripts' / 'aws_target'
+
+    def verify_writers() -> None:
+        blockers = _ledger_writer_blockers(installed, require_all=True)
+        if blockers:
+            raise ledger.LedgerUnavailable('Install version 3 writers before migration. ' + ', '.join(blockers))
+
+    try:
+        book = ledger.CostLedger(directory.resolve())
+        gate_settings = conf.read_or_repository('cloud_gate')
+        if apply:
+            report = book.apply_gate_start_migration(settings_path.resolve(), gate_settings, now,
+                                                     verify_writers=verify_writers)
+            matches = True
+        else:
+            report, matches = book.gate_start_migration_report(settings_path.resolve(), gate_settings, now)
+    except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
+        operation = 'apply' if apply else 'dry run'
+        print(f'Ledger migration {operation} failed. {error}', file=sys.stderr)
+        return 1
+    report['installed_writers_without_version_3'] = _ledger_writer_blockers(installed, require_all=apply)
+    print(json.dumps(report, indent=2))
+    return 0 if matches else 1
 
 
 if __name__ == '__main__':

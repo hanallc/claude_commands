@@ -824,42 +824,197 @@ def box_start_log() -> str:
 '''
 
 
-def log_box_cpu_work(root: Path) -> None:
-    """Time the same CPU work on one core and on every available core."""
+BOX_CPU_WORK_FIELDS = (
+    'cpu_work_one_s', 'cpu_work_all_s', 'cpu_work_per_cpu_s', 'cpu_work_proc_mhz', 'cpu_work_aperf_mhz',
+    'cpu_work_load_before', 'cpu_work_load_after',
+    'cpu_logical', 'cpu_physical_cores', 'cpu_cores_per_socket', 'cpu_threads_per_core', 'cpu_sockets',
+)
+
+
+def box_cpuinfo(path: Path) -> dict[int, dict[str, str]]:
+    """Read one record per logical CPU."""
+    try:
+        records: dict[int, dict[str, str]] = {}
+        for block in path.read_text().split('\n\n'):
+            fields = {key.strip(): value.strip() for line in block.splitlines()
+                      for key, sep, value in (line.partition(':'),) if sep}
+            if 'processor' in fields:
+                records[int(fields['processor'])] = fields
+        return records
+    except (OSError, ValueError):
+        return {}
+
+
+def box_cpu_topology(records: dict[int, dict[str, str]]) -> dict[str, str]:
+    """Count cores by socket and retain the reported cores per socket."""
+    from collections import Counter
+
+    if not records:
+        return {}
+    facts = {'cpu_logical': str(len(records))}
+    sockets = {fields.get('physical id', '') for fields in records.values()}
+    if '' not in sockets:
+        facts['cpu_sockets'] = str(len(sockets))
+        reported = {socket: {fields.get('cpu cores') for fields in records.values()
+                             if fields.get('physical id') == socket} for socket in sockets}
+        if all(len(counts) == 1 and None not in counts for counts in reported.values()):
+            facts['cpu_cores_per_socket'] = ','.join(
+                str(next(iter(reported[socket]))) for socket in sorted(sockets))
+    cores = Counter((fields.get('physical id'), fields.get('core id')) for fields in records.values())
+    if all(socket is not None and core is not None for socket, core in cores):
+        facts['cpu_physical_cores'] = str(len(cores))
+        facts['cpu_threads_per_core'] = ','.join(str(count) for count in sorted(set(cores.values())))
+    return facts
+
+
+def box_cpu_number(value: str) -> float | None:
+    """Read a positive frequency."""
+    from math import isfinite
+
+    try:
+        number = float(value)
+    except ValueError:
+        return None
+    return number if isfinite(number) and number > 0 else None
+
+
+def box_cpu_counters(path: Path) -> tuple[int, int] | None:
+    """Read APERF and MPERF from the read-only MSR device."""
+    try:
+        with path.open('rb', buffering=0) as msr:
+            aperf = os.pread(msr.fileno(), 8, 0xe8)
+            mperf = os.pread(msr.fileno(), 8, 0xe7)
+        if len(aperf) == len(mperf) == 8:
+            return int.from_bytes(aperf, 'little'), int.from_bytes(mperf, 'little')
+    except OSError:
+        pass
+    return None
+
+
+def box_cpu_aperf_mhz(path: Path, before: tuple[int, int] | None, after: tuple[int, int] | None) -> float | None:
+    """Scale the nominal frequency by the counter deltas."""
+    if before is None or after is None:
+        return None
+    aperf, mperf = ((end - start) % (1 << 64) for start, end in zip(before, after, strict=True))
+    if not aperf or not mperf:
+        return None
+    for name, units_per_mhz in (('cpufreq/base_frequency', 1000), ('acpi_cppc/nominal_freq', 1)):
+        try:
+            base = box_cpu_number((path / name).read_text())
+        except (OSError, ValueError):
+            continue
+        if base is not None:
+            return base / units_per_mhz * aperf / mperf
+    return None
+
+
+def log_box_cpu_work(root: Path, proc: str | Path = '/proc', dev_cpu: str | Path = '/dev/cpu',
+                     sys_cpu: str | Path = '/sys/devices/system/cpu') -> None:
+    """Time one CPU and calibrate about five seconds of equal work on all CPUs."""
     from concurrent.futures import ThreadPoolExecutor
     from hashlib import pbkdf2_hmac
-    from threading import Event
+    from statistics import median
+    from threading import Event, Semaphore
     from time import monotonic
 
-    def work() -> None:
-        _ = pbkdf2_hmac('sha256', b'gate', b'cpu', 4_500_000)
+    def work(iterations: int) -> None:
+        _ = pbkdf2_hmac('sha256', b'gate', b'cpu', iterations)
 
-    one = all_cores = 'unavailable'
-    try:
-        started = monotonic()
-        work()
-        one = f'{monotonic() - started:.3f}'
-        start_work = Event()
+    def spread(samples: list[float | None]) -> str:
+        values = [value for value in samples if value is not None]
+        if not values or len(values) != len(samples):
+            return 'unavailable'
+        return f'min={min(values):.3f} median={median(values):.3f} max={max(values):.3f}'
 
-        def work_after_start() -> None:
-            _ = start_work.wait()
-            work()
+    def load_average() -> str:
+        try:
+            values = (Path(proc) / 'loadavg').read_text().split()[:3]
+            return ' '.join(values) if len(values) == 3 else 'unavailable'
+        except (OSError, ValueError):
+            return 'unavailable'
 
-        cores = os.process_cpu_count() or 1
-        with ThreadPoolExecutor(max_workers=cores) as pool:
+    def pin_cpu(cpu: int | None) -> int | None:
+        if cpu is not None:
             try:
-                workers = [pool.submit(work_after_start) for _ in range(cores)]
+                os.sched_setaffinity(0, {cpu})
+            except (AttributeError, OSError):
+                return None
+        return cpu
+
+    facts: dict[str, str] = {key: 'unavailable' for key in BOX_CPU_WORK_FIELDS}
+    try:
+        cpus: tuple[int | None, ...] = tuple(sorted(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        cpus = ()
+    if not cpus:
+        cpus = (None,) * (os.process_cpu_count() or 1)
+    try:
+        one_iterations = 4_500_000
+        started = monotonic()
+        work(one_iterations)
+        facts['cpu_work_one_s'] = f'{monotonic() - started:.3f}'
+        calibration_iterations = max(1, one_iterations // 2)
+        start_calibration = Event()
+
+        def calibrate(cpu: int | None) -> float:
+            _ = start_calibration.wait()
+            _ = pin_cpu(cpu)
+            begin = monotonic()
+            work(calibration_iterations)
+            return monotonic() - begin
+
+        start_work = Event()
+        midpoint = Semaphore(0)
+
+        def work_after_start(cpu: int | None) -> tuple[float | None, float | None, float]:
+            _ = start_work.wait()
+            try:
+                cpu = pin_cpu(cpu)
+                msr = Path(dev_cpu) / str(cpu) / 'msr'
+                before = box_cpu_counters(msr) if cpu is not None else None
+                started_cpu = monotonic()
+                work(half_iterations)
+            finally:
+                midpoint.release()
+            work(half_iterations)
+            ended_cpu = monotonic()
+            if cpu is None:
+                return None, None, ended_cpu
+            after = box_cpu_counters(msr) if before is not None else None
+            mhz = box_cpu_aperf_mhz(Path(sys_cpu) / f'cpu{cpu}', before, after)
+            return ended_cpu - started_cpu, mhz, ended_cpu
+
+        with ThreadPoolExecutor(max_workers=len(cpus)) as pool:
+            try:
+                calibration = [pool.submit(calibrate, cpu) for cpu in cpus]
+            finally:
+                start_calibration.set()
+            slowest = max(worker.result() for worker in calibration)
+            half_iterations = max(1, round(calibration_iterations * 2.5 / max(0.05, slowest)))
+            try:
+                workers = [pool.submit(work_after_start, cpu) for cpu in cpus]
+                facts['cpu_work_load_before'] = load_average()
                 started = monotonic()
             finally:
                 start_work.set()
-            for worker in workers:
-                worker.result()
-        all_cores = f'{monotonic() - started:.3f}'
+            # Sample when half the workers reach half their work.
+            for _ in range((len(cpus) + 1) // 2):
+                _ = midpoint.acquire()
+            records = box_cpuinfo(Path(proc) / 'cpuinfo')
+            facts.update(box_cpu_topology(records))
+            facts['cpu_work_proc_mhz'] = spread([
+                box_cpu_number(records.get(cpu, {}).get('cpu MHz', '')) if cpu is not None else None for cpu in cpus
+            ])
+            results = [worker.result() for worker in workers]
+            facts['cpu_work_load_after'] = load_average()
+        facts['cpu_work_all_s'] = f'{max(end for _, _, end in results) - started:.3f}'
+        facts['cpu_work_per_cpu_s'] = spread([elapsed for elapsed, _, _ in results])
+        facts['cpu_work_aperf_mhz'] = spread([mhz for _, mhz, _ in results])
     except (OSError, RuntimeError, ValueError):
         pass
     try:
         with (root / 'boot.log').open('a') as output:
-            _ = output.write(f'box_start cpu_work_one_s={one}\nbox_start cpu_work_all_s={all_cores}\n')
+            _ = output.write(''.join(f'box_start {key}={value}\n' for key, value in facts.items()))
     except OSError:
         pass
 
@@ -1268,13 +1423,16 @@ fi
         else:
             controller = f'{source_digest} {sha256(GUEST.encode()).hexdigest()}'
     # The boot script's 077 protects its files; tests expect the normal umask.
-    cpu_work = ('import os\nfrom pathlib import Path\n' + inspect.getsource(log_box_cpu_work)
+    cpu_work = ('import os\nfrom pathlib import Path\n' + f'BOX_CPU_WORK_FIELDS = {BOX_CPU_WORK_FIELDS!r}\n'
+                + '\n'.join(inspect.getsource(function) for function in (
+                    box_cpuinfo, box_cpu_topology, box_cpu_number, box_cpu_counters, box_cpu_aperf_mhz, log_box_cpu_work))
                 + "\nlog_box_cpu_work(Path(os.environ['box_dir']))\n")
+    cpu_work_unavailable = shlex.join(f'box_start {key}=unavailable' for key in BOX_CPU_WORK_FIELDS)
     session = '''set +x +v
 umask 022
 ''' + SHELL_CURL + '''printf '%s stage=tools ready\\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')"
-''' + f'''python3 -I -c {shlex.quote(cpu_work)} ||
-    printf '%s\\n' 'box_start cpu_work_one_s=unavailable' 'box_start cpu_work_all_s=unavailable' >> "$box_dir/boot.log" || :
+''' + f'''flock -x "$box_dir/upload.lock" python3 -I -c {shlex.quote(cpu_work)} ||
+    printf '%s\\n' {cpu_work_unavailable} >> "$box_dir/boot.log" || :
 ''' + box_metadata_log() + downloads
     profile_tools = '''cp -af /etc/gate-tools/profile/bin/. "$box_dir/tool-profile/"
 tool_folders=

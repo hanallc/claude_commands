@@ -1,0 +1,165 @@
+"""Test the gate fork waiter and the fork server protocol without systemd units."""
+
+import contextlib
+import io
+import os
+from pathlib import Path
+import socket
+import subprocess
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+from scripts.aws_target import cloud_gate, gate_fork_server, gate_fork_waiter
+from scripts.lib import conf
+from scripts.production import duty_alert
+
+
+class ExecCalled(Exception):
+    pass
+
+
+class WaiterTests(unittest.TestCase):
+    def status_after(self, data: bytes) -> int | None:
+        reader, writer = os.pipe()
+        _ = os.write(writer, data)
+        os.close(writer)
+        try:
+            return gate_fork_waiter.wait_for_controller(reader)
+        finally:
+            os.close(reader)
+
+    def test_status_reads_the_exit_code_after_the_start_byte(self) -> None:
+        self.assertEqual(self.status_after(gate_fork_waiter.STARTED + bytes([3])), 3)
+        self.assertEqual(self.status_after(gate_fork_waiter.STARTED + bytes([0])), 0)
+
+    def test_a_controller_that_ends_after_start_with_no_code_fails(self) -> None:
+        self.assertEqual(self.status_after(gate_fork_waiter.STARTED), 1)
+
+    def test_a_controller_that_ends_before_start_reports_no_status(self) -> None:
+        self.assertIsNone(self.status_after(b''))
+
+    def test_with_no_server_the_unit_runs_the_controller_itself_and_says_so(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'absent.sock'
+            calls: list[list[str]] = []
+
+            def execv(_program: str, argv: list[str]) -> None:
+                calls.append(argv)
+                raise ExecCalled
+
+            error = io.StringIO()
+            with (mock.patch.object(gate_fork_waiter, 'socket_path', return_value=path),
+                  mock.patch.object(gate_fork_waiter, 'start_server') as start,
+                  mock.patch.object(os, 'execv', execv),
+                  mock.patch('sys.argv', ['waiter', '--memory-max-mib', '256', gate_fork_server.CONTROLLER_MODULE,
+                                          '--worker', 'run']),
+                  contextlib.redirect_stderr(error), self.assertRaises(ExecCalled)):
+                _ = gate_fork_waiter.main()
+        start.assert_called_once()
+        self.assertEqual(calls[0][1:], ['-m', gate_fork_server.CONTROLLER_MODULE, '--worker', 'run'])
+        self.assertEqual(error.getvalue(), 'Cloud gate fork server did not start the controller; the unit runs '
+                         + gate_fork_server.CONTROLLER_MODULE + ' itself.\n')
+
+
+class ProtocolTests(unittest.TestCase):
+    def test_the_server_reads_the_request_and_the_four_descriptors(self) -> None:
+        client, server = socket.socketpair()
+        reader, writer = os.pipe()
+        accepted: list[bool] = []
+        sender = threading.Thread(target=lambda: accepted.append(gate_fork_waiter.hand_over(
+            client, gate_fork_server.CONTROLLER_MODULE, ['--worker', 'run'], writer)))
+        sender.start()
+        try:
+            request, descriptors = gate_fork_server.read_request(server)
+            self.assertEqual(request['module'], gate_fork_server.CONTROLLER_MODULE)
+            self.assertEqual(request['arguments'], ['--worker', 'run'])
+            self.assertEqual(request['folder'], os.getcwd())
+            self.assertEqual(request['environment'], dict(os.environ))
+            mask = os.umask(0o077)
+            _ = os.umask(mask)
+            self.assertEqual(request['umask'], mask)
+            self.assertEqual(len(descriptors), 4)
+            _ = os.write(descriptors[3], gate_fork_waiter.STARTED)
+            for descriptor in descriptors:
+                os.close(descriptor)
+            server.sendall(b'1')
+            sender.join(5)
+            self.assertEqual(accepted, [True])
+            self.assertEqual(os.read(reader, 1), gate_fork_waiter.STARTED)
+        finally:
+            server.close()
+            os.close(reader)
+            os.close(writer)
+
+    def test_a_server_that_closes_without_an_answer_refuses_the_request(self) -> None:
+        client, server = socket.socketpair()
+        reader, writer = os.pipe()
+        server.close()
+        try:
+            self.assertFalse(gate_fork_waiter.hand_over(client, gate_fork_server.CONTROLLER_MODULE, [], writer))
+        finally:
+            os.close(reader)
+            os.close(writer)
+
+
+class ServerTests(unittest.TestCase):
+    def test_the_child_joins_the_cgroup_v2_path_of_the_run_unit(self) -> None:
+        text = '0::/user.slice/user-1000.slice/user@1000.service/app.slice/cloud-gate-run.service\n'
+        self.assertEqual(gate_fork_server.cgroup_path(text), Path(
+            '/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/cloud-gate-run.service'))
+        with self.assertRaises(ValueError):
+            _ = gate_fork_server.cgroup_path('1:name=systemd:/\n')
+
+    def test_the_server_starts_only_from_its_socket_unit(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(gate_fork_server.main({}), 2)
+            self.assertEqual(gate_fork_server.main({'LISTEN_FDS': '1', 'LISTEN_PID': str(os.getpid() + 1)}), 2)
+
+
+class ControllerCommandTests(unittest.TestCase):
+    def test_a_worker_and_a_cleanup_start_through_the_waiter(self) -> None:
+        keys: list[str] = []
+
+        class Values:
+            def whole(self, key: str) -> int:
+                keys.append(key)
+                return 256
+
+        with mock.patch.object(cloud_gate, 'settings', return_value=Values()):
+            for argument in ('--worker', '--cleanup'):
+                command = cloud_gate.controller_argv(gate_fork_server.CONTROLLER_MODULE, [argument, 'run'])
+                self.assertEqual(command[1:4], ['-I', '-S', str(Path(gate_fork_waiter.__file__))])
+                self.assertEqual(command[4:], ['--memory-max-mib', '256', gate_fork_server.CONTROLLER_MODULE,
+                                               argument, 'run'])
+            self.assertEqual(set(keys), {'fork_server_memory_max_mib'})
+            self.assertEqual(cloud_gate.controller_argv(gate_fork_server.CONTROLLER_MODULE, ['--reconcile'])[1:],
+                             ['-m', gate_fork_server.CONTROLLER_MODULE, '--reconcile'])
+
+
+class RestartAlertTests(unittest.TestCase):
+    def test_a_server_that_ended_with_no_clean_exit_sends_one_alert(self) -> None:
+        commands: list[list[str]] = []
+
+        class Recipient:
+            address: str = 'unit-anomalies'
+
+            def message(self, text: str) -> str:
+                return text
+
+        def run(command: list[str], **_options: object) -> None:
+            commands.append(command)
+
+        with tempfile.TemporaryDirectory() as folder:
+            marker = Path(folder) / 'server.running'
+            _ = marker.write_text('4194305\n')
+            with (mock.patch.object(conf, 'read'),
+                  mock.patch.object(duty_alert, 'configured', return_value=Recipient()),
+                  mock.patch.object(subprocess, 'run', run)):
+                gate_fork_server.alert_unclean_end(marker)
+                _ = marker.write_text(f'{os.getpid()}\n')
+                gate_fork_server.alert_unclean_end(marker)
+        self.assertEqual(len(commands), 1)
+        self.assertIn('unit-anomalies', commands[0])
+        self.assertTrue(any('(pid 4194305) ended with no clean exit' in part for part in commands[0]))
