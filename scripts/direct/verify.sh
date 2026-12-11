@@ -4201,16 +4201,73 @@ wait_for_placement() {
     if [[ "$PHASE_RESOURCE_WAIT" != "natedev:build hold" ]] && build_hold_nothing_held; then
         wait_target=assignment
     fi
-    local -a request=("$PY" "$LOCAL_RELEASE_WAIT_SCRIPT" "${BUILD_TARGETS_POLL_S:-15}" "$BUILDLOG_CALL_ID"
-                     "$PLACEMENT_EPISODE" "$wait_kind" "$wait_target")
-    if [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]]; then
-        "${request[@]}" &
+    # No program stays open in the wait: one short check per change, and a shell loop between checks.
+    local poll=${BUILD_TARGETS_POLL_S:-15} fraction=000000 deadline output line stamp status
+    local check_file=${HOLD_WAIT_DIR:-${TMPDIR:-/tmp}}/placement-check-$$
+    local -a watch request=("$PY" "$LOCAL_RELEASE_WAIT_SCRIPT" "$BUILDLOG_CALL_ID" "$PLACEMENT_EPISODE"
+                            "$wait_kind" "$wait_target")
+    [[ "$poll" != *.* ]] || { fraction=${poll#*.}000000; fraction=${fraction:0:6}; }
+    placement_wait_clock
+    poll=${poll%%.*}
+    deadline=$((PLACEMENT_WAIT_NOW + 10#${poll:-0} * 1000000 + 10#$fraction))
+    while true; do
+        # A background check keeps a signal prompt: the trap stops HOLD_WAITER_PID.
+        if [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]]; then
+            "${request[@]}" > "$check_file" &
+        else
+            (
+                close_verify_exit_stderr
+                exec "${request[@]}" > "$check_file"
+            ) &
+        fi
+        HOLD_WAITER_PID=$!
+        status=0
+        wait "$HOLD_WAITER_PID" || status=$?
+        HOLD_WAITER_PID=""
+        output=$(< "$check_file")
+        rm -f -- "$check_file"
+        (( status == 3 )) || return "$status"
+        watch=() stamp=""
+        while IFS= read -r line; do
+            case $line in
+                "watch "*) watch+=("${line#watch }") ;;
+                "stamp "*) stamp+=${stamp:+$'\n'}$line ;;
+            esac
+        done <<< "$output"
+        while [[ "$(placement_wait_stamp "${watch[@]}")" == "$stamp" ]]; do
+            placement_wait_clock
+            (( PLACEMENT_WAIT_NOW < deadline )) || return 0
+            wait_placement_step $((deadline - PLACEMENT_WAIT_NOW)) || return $?
+        done
+        # Only the first change wakes an evidence wait, so the next pass can supply the evidence.
+        [[ "$wait_kind" != evidence ]] || return 0
+    done
+}
+
+# Prints nothing where stat has no -c form (macOS), so the wait runs to its deadline there.
+placement_wait_stamp() {
+    stat -L -c 'stamp %n %.9Y %i' -- "$@" 2>/dev/null || true
+}
+
+# Microseconds; whole seconds where bash 3.2 has no EPOCHREALTIME.
+placement_wait_clock() {
+    if [[ -n "${EPOCHREALTIME:-}" ]]; then
+        local now=${EPOCHREALTIME/,/.}
+        PLACEMENT_WAIT_NOW=$((10#${now%.*} * 1000000 + 10#${now#*.}))
     else
-        (
-            close_verify_exit_stderr
-            exec "${request[@]}"
-        ) &
+        PLACEMENT_WAIT_NOW=$((SECONDS * 1000000))
     fi
+}
+
+# Sleeps one second, or the rest of the wait when that is shorter.
+wait_placement_step() {
+    local seconds=1
+    (( $1 >= 1000000 )) || seconds=0.$(printf '%06d' "$1")
+    # BUILDLOG_ROUTING_WAIT marks a routing wait for mac_idle.py.
+    (
+        [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
+        BUILDLOG_ROUTING_WAIT=$BUILDLOG_CALL_ID exec sleep "$seconds"
+    ) &
     HOLD_WAITER_PID=$!
     local status=0
     wait "$HOLD_WAITER_PID" || status=$?

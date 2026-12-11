@@ -928,11 +928,10 @@ fi
 '''
 
 
-# verify invokes this hook through Python; replace its process with the shell
-# sleep stand-in so both entry paths share the same event and interval records.
+# verify runs this check through Python; replace its process with the shell sleep stand-in,
+# which sleeps the poll interval and then wakes the call (exit 0), so both entry paths share one record.
 ROUTING_WAIT_STUB = r'''import os
-import sys
-os.execv("/bin/sh", ["sh", os.environ["TEST_ROUTING_SLEEP_SCRIPT"], *sys.argv[1:]])
+os.execv("/bin/sh", ["sh", os.environ["TEST_ROUTING_SLEEP_SCRIPT"], os.environ.get("BUILD_TARGETS_POLL_S", "15")])
 '''
 
 

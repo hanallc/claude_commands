@@ -1,4 +1,4 @@
-"""Wake a routing retry when a hold or admission state changes."""
+"""Check once whether a routing retry can wake, and name the paths to watch."""
 
 from __future__ import annotations
 try:
@@ -7,12 +7,10 @@ except FileNotFoundError:
     pass
 
 import json
+import os
 from pathlib import Path
 import sys
-import time
 from typing import cast
-
-from scripts.lib.release_waiter import local_release_waiter
 
 
 def episode_is_assigned(state_file: Path, episode: str) -> bool:
@@ -41,46 +39,59 @@ def episode_is_assigned(state_file: Path, episode: str) -> bool:
     return isinstance(destination, dict) and cast(dict[str, object], destination).get("provider") == "local"
 
 
-def wait_for_local_release(seconds: float, call_id: str, episode: str = "",
-                           *, provider_evidence_pending: bool = False,
-                           wait_for_assignment: bool = False) -> None:
+def watch_paths(holders: Path, release: Path, wake_files: tuple[Path, ...]) -> list[Path]:
+    """Name each path whose change can wake a placement wait."""
+    paths = [holders, release]
+    for directory in (holders, release):
+        try:
+            with os.scandir(directory) as entries:
+                found = sorted(Path(entry.path) for entry in entries)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        for path in found:
+            paths.append(path)
+            if path.is_dir():
+                paths += [path / "current", path / "cycle.json"]
+    return [*paths, *wake_files]
+
+
+def stamp_line(path: Path) -> str | None:
+    """Match the shell form `stat -L -c 'stamp %n %.9Y %i'`."""
+    try:
+        status = path.stat()
+    except OSError:
+        return None
+    seconds, nanoseconds = divmod(status.st_mtime_ns, 1_000_000_000)
+    return f"stamp {path} {seconds}.{nanoseconds:09d} {status.st_ino}"
+
+
+def check_local_release(call_id: str, episode: str = "", *, provider_evidence_pending: bool = False,
+                        wait_for_assignment: bool = False) -> list[str] | None:
+    """Return None to wake, or the watch and stamp lines the shell compares until a change."""
     _ = call_id
     from scripts.build_targets import build_targets
     from scripts.build_targets.targets import Held, target_state
     from scripts.build_hold import build_hold
     from scripts.buildlog import store
 
-    target = build_targets.local_target()
-    holders = build_hold.holder_directory()
-    release = build_hold.release_directory()
     state_file = store.root() / "admission/state.json"
     wake_files = (state_file,) if episode else ()
     if provider_evidence_pending:
         wake_files += (state_file.with_name("queue.json"),)
-    deadline = time.monotonic() + seconds
-    with local_release_waiter(holders, release, wake_files=wake_files) as events:
-        while True:
-            events.arm()
-            # Arm before reading state: a release before this
-            # helper's startup is observed here, and a later release queues an event.
-            state = target_state(target)
-            if wait_for_assignment:
-                if isinstance(state, Held):
-                    return
-            elif not isinstance(state, Held):
-                return
-            if episode and episode_is_assigned(state_file, episode):
-                return
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return
-            events.wait(remaining)
-            # A completed pass can supply the first blocked provider evidence without an assignment.
-            if provider_evidence_pending:
-                return
+    paths = watch_paths(build_hold.holder_directory(), build_hold.release_directory(), wake_files)
+    # Stamp before reading state: a change after the read moves the stamp the shell compares.
+    stamps = [line for path in paths if (line := stamp_line(path))] if sys.platform == "linux" else []
+    held = isinstance(target_state(build_targets.local_target()), Held)
+    if held == wait_for_assignment or (episode and episode_is_assigned(state_file, episode)):
+        return None
+    return [*(f"watch {path}" for path in paths), *stamps]
 
 
 if __name__ == "__main__":
-    wait_for_local_release(float(sys.argv[1]), sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "",
-                           provider_evidence_pending=len(sys.argv) > 4 and sys.argv[4] == "evidence",
-                           wait_for_assignment=len(sys.argv) > 5 and sys.argv[5] == "assignment")
+    # verify.sh runs one check per change; exit 3 means keep waiting on the printed paths.
+    lines = check_local_release(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "",
+                                provider_evidence_pending=len(sys.argv) > 3 and sys.argv[3] == "evidence",
+                                wait_for_assignment=len(sys.argv) > 4 and sys.argv[4] == "assignment")
+    if lines is not None:
+        print("\n".join(lines))
+        sys.exit(3)

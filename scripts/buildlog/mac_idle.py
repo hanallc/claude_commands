@@ -165,7 +165,9 @@ def _waiting_evidence(call: VerifyCall, live: dict[int, LiveProcess],
         if (child.environment.get("BUILDLOG_CALL_ID") == call.call_id
                 and "wait-local" in child.argv and any(Path(word).name == "build_targets.py" for word in child.argv)):
             return "build_hold"
-        if (call.call_id in child.argv and any(Path(word).name == "local_release_wait.py" for word in child.argv)):
+        # verify.sh runs one check, then sleeps with BUILDLOG_ROUTING_WAIT until a watched path changes.
+        if (child.environment.get("BUILDLOG_ROUTING_WAIT") == call.call_id
+                or (call.call_id in child.argv and any(Path(word).name == "local_release_wait.py" for word in child.argv))):
             return "routing"
     return call.wait_state.value
 
