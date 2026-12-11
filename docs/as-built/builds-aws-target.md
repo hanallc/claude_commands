@@ -18,7 +18,7 @@ GPU trial boxes then import the prepared GPU system and reboot.
 The ledger reserves spending before launch and records confirmed termination.
 The configuration files remain the source for cap values.
 
-The spending guard reads `notification_recipient` and `notification_timeout_s` for each limit notice it attempts to send.
+The spending guard reads the duty from `notification_recipient` and the time limit from `notification_timeout_s` for each notice.
 The ledger keeps the recipient and timeout from when the guard created the notice.
 Each notice names the day or month that reached the limit.
 A refused gate booking also saves and sends the notice, after the ledger lock is released.
@@ -474,6 +474,7 @@ The live registry has no AWS scaler entry.
 
 The queue checks slot availability and daily spending room before it grants AWS.
 The availability and spending checks use `GateSpendingReader`.
+
 Each check runs in a child process of the admission service (`scripts/build_queue/scaler_reading.py`).
 A child without an answer within `api_timeout_s` ends, and the check shows "the AWS child process gave no answer in N s".
 The next check starts a new child.
@@ -546,6 +547,7 @@ A confirmed Spot interruption before a final result starts another cloud attempt
 A lost box or a result with the wrong attempt, commit, or tree uses the same retry budget.
 A result transfer fault or a deadline without a complete result uses the same retry budget.
 After the guest test deadline, the controller allows `result_margin_s` for the final log and result.
+The guest logs whether the request lifetime or the history limit stopped its tests.
 At box expiry, the controller checks once for a final result before it records machine loss.
 A post-launch progress write fault uses the same retry budget.
 `spot_interruption_retries=2` permits two retries, which can reach another zone and then another region.
@@ -554,6 +556,10 @@ The route keeps its cloud slot across retries.
 The route saves the interruption count and the next choice in the claim state before each retry.
 Resume restores both values under the same claim.
 A resume can use an unused retry after the ledger confirms the end of the previous box.
+Both parts of a split share the retry limits of one gate.
+The worker records a replacement send before it calls AWS.
+The send uses a retry even if the reply times out.
+A retry starts after the ledger confirms the end of the box it replaces.
 A new AWS assignment gets its own retry budget.
 Each retry gets a new attempt ID and passes the existing spend and attempt checks.
 The worker confirms cleanup of the previous box and reservation before the retry.
@@ -629,6 +635,27 @@ Reconciliation and the expiry sweep retain their existing end times.
 Results include `kernel_boot_at` from `/proc/stat` and `user_data_started_at` from the first user data command.
 Each timestamp is a UTC epoch time from the box.
 Results include `instance_running_at` when a cached instance identity document supplies `pendingTime`.
+At boot, the box log records the first CPU model, microcode and MHz values from `/proc/cpuinfo`.
+It records the kernel release and command line.
+It replaces command line tokens that contain an AMI ID, instance ID, or 12-digit number with `<id>`.
+It reads the instance life cycle, instance type, and availability zone ID in the background with IMDSv2.
+It records the first 12 hexadecimal characters of the AMI ID's SHA-256 hash.
+The guest times a fixed CPU workload on one core.
+A short calibration sets about five seconds of equal work on each available logical CPU.
+The log records the box load averages before and after the all-core sample.
+The log gives the minimum, median, and maximum for worker times and for MHz from `/proc/cpuinfo` at the midpoint.
+It also gives the MHz range from APERF and MPERF when it can read the counters and the nominal frequency.
+The log gives the logical CPU count, physical core count, reported cores per socket, threads per core, and socket count.
+It runs the workload after the tools are ready and before it starts the metadata reads or copies the source.
+The workload holds the upload lock to prevent overlap with a periodic upload.
+Periodic log uploads start after the first boot log upload, before tool preparation.
+The boot log records the cpufreq driver and governor, the cpuidle driver and states, and the CPU vulnerability status.
+It also records the transparent huge page settings for enablement and defragmentation.
+At boot and after tests, the log records the aggregate CPU counters in kernel ticks and the total swap in KiB.
+The guest takes the final sample before it waits for the metadata reads.
+The existing final upload carries the sample.
+If the supervisor omits the final sample, the bootstrap or boot shell records it locally with `supervisor=unavailable`.
+A failed read records `unavailable` for that value.
 For a public clone, the result records the start and end of each source step that runs.
 The steps use the prefixes `source_clone`, `source_bundle_get`, `source_bundle_fetch`, `source_checkout`, and `source_tree_check`.
 The result also records `result_summary`, `log_collection`, and `log_put` start and end times for those steps.
@@ -660,6 +687,9 @@ The handler requests poweroff and keeps the boot session exit status even if it 
 Cloud gates and paired trials use this boot script.
 GPU size trials use their own boot script and prepared system.
 The live `gate_box.GUEST` program contains the bootstrap code.
+The launcher writes the bootstrap from the installed main code, so an older candidate checkout also gets it.
+The launcher loads `sitecustomize.py` and `runtime_test_proof.py` from the installed `scripts/lib/python_startup` package.
+It embeds both sources in the bootstrap before the clone.
 For an ordinary public-clone gate, the boot script downloads the guest and request before it starts the source copy.
 The guest starts the public clone and optional bundle download and fetch as `gate-trial` in the private box directory.
 The copy uses the pinned Git while the boot script links and binds the profile and checks `bwrap` and tool versions.
@@ -671,6 +701,7 @@ A tool check error cancels the copy before the guest starts the failure uploads.
 A copy that exits before it writes a record reports its exit status.
 The guest joins the copy before it sets the base ref, checks out and verifies the tree, and sets the origin URL.
 It records `source ready` after these steps.
+After the clone and checkout, the guest loads both embedded startup sources as one package.
 When a timing file is available, the public-clone guest starts its download before it joins the source copy.
 The candidate reads and checks the downloaded JSON after the bootstrap verifies the source and finds the entry point.
 If the early download fails, the candidate uses the original timing URL.
@@ -684,6 +715,61 @@ A paired trial uses the changed candidate's entry point to supervise both verifi
 A candidate without the entry point publishes `candidate predates guest entry point` through the existing boot error link.
 The controller reports the failure to the queue.
 The result fields and transfer links keep their existing format.
+
+A guest result with verdict `error` for the current attempt ends the gate red and reports the error text.
+The controller launches no retry box for that result.
+It marks the result as consumed so a new gate run can launch.
+If the result is missing or names another attempt, the controller treats the box as lost.
+
+### Compact ledger staging
+
+The staged version 3 `cost-ledger.json` holds open bookings, quota refusals, and spending totals.
+`cost-ledger-history.sqlite` stores ended bookings by booking ID and the account evidence for each ledger epoch.
+`CostLedger.migrate_gate_start_copy` reads a legacy ledger and its pricing inputs from a source folder.
+It publishes both files together in a new scratch folder after it checks that the source revision still matches.
+It keeps the original booking facts and uses the saved pricing inputs to calculate the spending totals.
+For a migrated ledger, admission reads ended bookings before it takes the lock.
+It adds their charges in the version 2 order to preserve the same Decimal rounding.
+The backup stages the ledger before it takes an SQLite snapshot of the history.
+Backup and restore check that the snapshot contains the ledger's ended bookings.
+Other staged ledgers use grouped closed charges while the input revision and accounting day match.
+It reads the shared resource evidence from the start record when the evidence fits within the 32 KiB target.
+The worker prepares spending before it acquires `cost-ledger.lock` and checks the revision before it replaces the record.
+The worker takes `cloud-gate-launches.lock` before it takes `cost-ledger.lock`.
+If the ledger lock is busy, the worker releases the launch journal lock before it waits.
+It holds both locks during the version check and replacement.
+The launch journal lock protects launch appends and Spot snapshot replacements.
+The Spot refresh syncs the temporary file before it takes the launch journal lock.
+The check compares the bill and Hana provider directory versions without scanning their files under the ledger lock.
+Cleanup writes the confirmed outcome to history before it replaces the start record.
+A retry keeps the first outcome for an unchanged booking.
+A history row can change only if the booking ID matches, the open booking changed, and the close revision is newer.
+A crash can leave a provisional absence in history while the booking stays open.
+The worker retries a conflicted close within the request or cleanup deadline.
+After the deadline, the worker leaves settlement pending for reconciliation.
+The worker keeps the launch decline if settlement remains pending.
+Confirmed termination retries use the same termination evidence.
+`aws_target.py migrate-ledger` compares versions 2 and 3 in a temporary folder outside the live ledger folder.
+It checks the source locks to settle abandoned GPU copies in the comparison.
+It releases the reserve for an abandoned copy with no parts at risk.
+It reports the exact spending totals, admission decisions, and installed writers that need version 3 support.
+Version 3 account writes save an immutable revision in SQLite.
+The JSON record selects the current revision and marks spending totals stale after an account change.
+The writer checks the spending inputs before it replaces JSON.
+An archive allowance update uses the booking number and preserves the confirmed end facts.
+Install the version 3 writers and stop any processes that loaded older writer code before using `--apply`.
+The migration fences new writers and drains writers that hold the shared account lock.
+It saves a checksummed backup of version 2 and the inputs used to price it.
+It restores that backup into scratch space and runs the same comparison as the dry run.
+It publishes and syncs SQLite before it replaces `cost-ledger.json`.
+The JSON replacement selects version 3.
+If the final sync fails, the fence stays until a later apply verifies the published pair.
+Keep the verified version 2 backup for recovery.
+An older request uses the record's spending time if that time is later.
+The start record stores the closed charges for trials with open bookings.
+The worker uses that subtotal while the spending inputs match.
+A booking for a trial without a subtotal reads that trial's ended bookings from history.
+The deployed ledger still uses version 2.
 
 ### Current files for a gate run
 
@@ -808,7 +894,7 @@ Spend shows a late change only when it puts a day over the daily limit, and name
 nate, 2026-12-01 (List 1085): the other late changes need no action, so they go lower on the page and closed.
 The history keeps earlier differences when the newest read returns to the first settled amount.
 The watch sends one message for each read that finds changes that it has yet to report.
-The message goes to the session in `cost_explorer_change_recipient=bob`.
+The message goes to the holder of the duty in `cost_explorer_change_recipient`.
 It uses the page wording and includes one line for each changed day.
 It checks all saved days, including days outside the query range.
 After a successful send, each charge file records the reported amount.
@@ -883,7 +969,9 @@ The hourly timer starts one hour after the last run ends, so two hourly reads ar
 A failed regional read can leave older values in the snapshot.
 It tries `deploy_price_fill_attempts=3` times, `deploy_price_fill_pause_s=10` seconds apart, while IAM shows the new policy.
 The deploy prints the reasons and sends no alert; a failed fill does not fail the deploy, and the hourly refresh sends the alert.
-The snapshot takes `spot-prices.lock` without blocking.
+The snapshot takes `spot-prices.lock` without blocking to prevent overlapping refreshes.
+It takes `cloud-gate-launches.lock` only when it publishes the snapshot.
+A refresh can read from AWS while the ledger commits a booking.
 It reads each distinct `spot_candidate_regions` region once.
 Each regional read requests Linux/UNIX prices for all standard and GPU types.
 The AWS CLI reads all pages, and the reader selects the latest price for each type and zone.
@@ -1192,7 +1280,7 @@ The reader uses the tested checkout's value if the live file lacks one of those 
 This also applies to `machines`, `test_machines`, and `cap.trial` in `cloud_gate.conf`.
 With `CONF_DIR` set, a missing key in the fixture file causes a refusal.
 An invalid live value causes a refusal.
-`read_pin_refusal()` in `gate_pin.py` refuses a `--box-type` that is off or outside that kind before the run waits.
+The AWS gate ranks eligible types and regions from the deployment.
 `deploy.py up` records the CPU and GPU grants in `gate-deployment.json`.
 The stack allows each saved type.
 A gate skips a configured type that this list does not name, and prints `Run deploy.py up`.
@@ -1239,13 +1327,33 @@ The worker checks request expiry before and after each test history read.
 It checks expiry before it reads startup history.
 If an append interrupts the read after the journal bytes match, startup timing keeps the last validated snapshot.
 Startup timing skips damaged rows. Spending checks still require valid rows.
-Before each launch send, it reserves the expected test time, measured startup time, AWS call timeout, and `result_margin_s`.
-The expected test time is the history stop limit divided by `gate_time_limit_factor`.
+Before each launch send, it reserves test time, measured startup time, the AWS call timeout, and `result_margin_s`.
+For each module, admission uses its slowest recent pass at the candidate vCPU count.
+The estimate uses the larger of the longest module time and the sum of module times divided by the vCPU count.
+The worker increases this estimate by `estimate_headroom_percent` for one box and for each split part.
+The default is 25%.
+Set the value to 0 to keep the previous estimate.
+Admission keeps each known module time when other modules have no measured pass.
+It estimates each missing time from its share of the previous admission estimate, when available.
+The previous estimate uses the history stop limit divided by `gate_time_limit_factor`.
 The worker omits startup time when startup history is missing.
-It skips the reserve check when test history has no limit.
+It skips the reserve check when neither estimate is available.
 A variant that passes the median check can still need more time than the request has left.
 The worker skips that variant and checks the next one.
-If the request expires or no variant fits the time left, it returns `The gate request expired before launch`.
+If no single box fits, the caller can split an initial request with at least two modules.
+The worker balances the two parts with the same module times it uses for admission.
+It checks both parts against a fresh launch budget and saves the lists before either part starts.
+It runs each part on a separate box in order under the same assignment.
+Each part has its own request lifetime and checks its own launch budget.
+If the pass with headroom ends because no plan fits in time, the worker repeats placement without headroom.
+A capacity or API refusal in the first pass prevents the second pass.
+If neither plan fits without headroom, the worker logs the fallback and uses the previous admission check.
+The caller joins both results and reports each box and test time.
+One red part makes the joined result red.
+If a guest error ends a part, the caller marks the split plan complete and returns a red result.
+An identical request then starts a new plan and runs both parts again.
+The joined record keeps all module times and omits the vCPU count for single-box timing.
+If a request cannot start or split within the time budget, the worker returns `The gate request expired before launch`.
 If an earlier send is uncertain, it keeps the booking for reconciliation.
 The worker chooses the cheapest live Spot offer that fits the lane cap and has quota room.
 List order breaks an exact price tie.
@@ -1282,30 +1390,57 @@ A region outside the map uses `remote_region_transfer_usd`.
 Equal costs keep configured order.
 Missing or stale prices follow fresh prices.
 
-`capacity_cooldown_seconds=1800` sets the cooldown for placement evidence.
 The launch worker ranks fresh offers by price and skips offers that this launch already tried.
 `InsufficientInstanceCapacity`, `InsufficientSpotCapacity`, and `SpotMaxPriceTooLow` affect one region, type, and zone.
-Placement reports AWS unavailable while every deployed variant with current Spot quota room has a zone refusal in its cooldown window.
-The window includes the recorded refusal time through that time plus `capacity_cooldown_seconds`.
+`capacity_pause.initial_seconds=30` sets the first pause for that region, type, and zone.
+Each refusal since the last launch doubles the pause, up to `capacity_pause.maximum_seconds=1800`.
+A successful launch in the same pair clears the pause and resets the streak.
+Paused offers keep their price order at the end of the list.
+An offer returns to its usual price order when its pause ends.
+The ranking history keeps the last launch and at most 18 refusals per pair in memory.
+Eighteen refusals reach the highest possible pause, even when the first pause is one second.
+When the journal grows, the ranking history updates the streaks from the new rows.
+The ranking history ignores repeated launch records for an attempt.
+The worker uses the EC2 launch time when available.
+Successful and refused launch rows save `cheapest_zone` from the live offers within the price cap.
+The journal saves the selected zone in `availability_zone`.
+`skipped_capacity_pauses` lists the pairs that ranked ahead by price and were skipped due to a pause.
+Each entry includes `pause_seconds` and `pause_ends_at` as Unix seconds for the end time.
+
+The worker records one Spot interruption per attempt when EC2 reports a Spot stop code.
+During polling, the worker uses the first Spot stop code that EC2 reports.
+Resumed batch cleanup also uses the Spot stop code in the saved booking.
+The worker logs a write failure and continues to check the result file.
+A notice in the box log can start a retry before EC2 reports the stop.
+New launches skip all machine types in that zone during the Spot pause.
+Each retry checks whether the unused variants in the saved list have an active Spot pause.
+Placement reports AWS unavailable while every deployed variant with current Spot quota room has an active pause.
+The Spot pause starts at the recorded interruption time and lasts for `capacity_pause.maximum_seconds`.
 Placement reads this evidence from `cloud-gate-launches.jsonl`.
 `MaxSpotInstanceCountExceeded` and `VcpuLimitExceeded` affect all variants in one region and Spot quota class.
 The launch walk skips the remaining variants in that pool after a quota refusal.
-A resumed walk reads the full launch history because workers can append older rows late.
+A resumed walk uses the launch history index because workers can append older rows late.
 It rebuilds its skipped pools from quota refusals for the same attempt.
 A zone refusal advances to the next variant.
 The ledger keeps the latest refusal time for each pool when writes arrive out of order.
 The ledger clears the refusal early only when a valid launch reply confirms a request sent in a later second.
 The request must use the same pool. The ledger stores refusal times in whole seconds.
-The existing cooldown still applies after token recovery, a retry after an uncertain send, or box termination.
+The quota pause still applies after token recovery, a retry after an uncertain send, or box termination.
 The worker logs launch evidence before it reads the instance ID.
-Ranking and the AWS page use the spending reader's index of `cloud-gate-launches.jsonl`.
-The single journal cache replaces `cloud-gate-launches.append`.
+Launch ranking and cap pricing read and publish the index of `cloud-gate-launches.jsonl`.
+They read the latest committed version of `cloud-gate-launches.index.sqlite` through SQLite WAL without taking the update lock.
+The updater skips a write if `cloud-gate-launches.index.lock` is busy.
+Reports and the AWS page read the checkpointed database when it is present and valid.
+They read newer rows from the journal and scan the journal if they cannot use the checkpoint.
+Reports and the AWS page never write to the state directory when reading launch history.
 The index selects recent rows by time and matches outcomes to launches by attempt ID.
-An unchanged journal needs no row decoding.
-The reader keeps up to 4 KiB from the end of the journal in memory.
-When the same file grows, the reader checks that the old tail ends at a newline and still matches.
-If it matches, the reader decodes only the new rows.
-The reader decodes the full journal if the file did not grow, the file identity changed, or the tail check failed.
+The index stores the file identity, end offset, and the offset and SHA-256 digest of the last complete indexed row.
+When the same file grows, the reader verifies that row before it decodes the new rows.
+The reader reads the source journal after a replacement, truncation, failed match, or index damage.
+Cap pricing defers index updates while it holds `cost-ledger.lock`.
+The same call tries the update after it releases the ledger lock.
+The updater publishes a rebuilt index by switching the link to the new database.
+The launch row records the time for the ranking history read as `read_launch_history` in `local_steps`.
 `launch.json` saves the ranked region, type, subnet, and zone list before the first launch step.
 Resumed launches keep that list and their offset-based ClientToken values.
 Older files with only `variant` retain configured order.
@@ -1776,7 +1911,8 @@ It releases the claim if the record is unchanged or if it confirms cleanup for t
 The dispatch remains pending if an error occurs when the adapter reads, checks, or releases the claim.
 The adapter includes the type and text of the release error in the pending report.
 The adapter propagates the original unexpected exception even if the release check fails.
-Before launch, the Machine cell uses the type from `online.json`, a single type in the trial's `request.json`, or the runner's `--box-type`.
+Before launch, the Machine cell uses the type from `online.json` or a single type in the trial's `request.json`.
+It can also show the box type from an older saved command.
 After launch, the feed uses the actual type from the selected box's `launch.json`.
 For older launch records, the feed uses the type from the online selection or the matching running booking.
 The box's `launch.json` supplies `launched_at` in epoch seconds and `spot_price` with `usd_per_hour` and `zone`.
@@ -1786,7 +1922,8 @@ For older journals, the feed finds the instance ID in the running booking.
 The feed caches successful ledger reads by file version.
 After a failed read, the feed tries again on the next reading.
 
-A CPU gate row shows the box type pin or the only eligible configured type before selection.
+A CPU gate row shows the only eligible configured type before selection when there is one.
+For an older saved gate command, the row can show its box type.
 The gate's `launch.json` supplies the selected type before launch and the launched type after launch.
 The Machine cell shows `—` when the type is unknown.
 
@@ -1821,10 +1958,11 @@ The lint repair check reads the box diagnostics and skips repairs after a compil
 The guest adds `--locked` and `--offline`. It sets `RUSTDOCFLAGS=-D warnings` for `doc`.
 The box refuses repair flags and path overrides such as `--manifest-path`, `--config` and `--target-dir`.
 
-- `--box-type <type>` selects a granted type of the kind the step needs.
-- `final` refuses `--box-type` before either step starts.
-- `--region <region>` limits the search to one region in `gate-deployment.json`.
-- `--outside-daily-limit "<nate's words>"` excludes the booking from `daily_limit_usd`. The month and trial caps still count the booking.
+The Hana GPU worker selects a box from the configured types and regions for the step.
+The Builds page can read `--box-type` and `--region` from older `run-hana-gpu` commands.
+`run-hana-gpu` ignores both options when it runs the assignment.
+`gpu_size_trial.py archive-run` uses the region in the archive receipt.
+`--outside-daily-limit "<nate's words>"` excludes the booking from `daily_limit_usd`. The month and trial caps still count the booking.
 
 `verify.sh` prints one cost line after each GPU step. The line gives the USD, the instance types and regions, and the total box time.
 The line uses `final` when the ledger confirms every box end. It uses `estimate` when it counts time to the ledger read.

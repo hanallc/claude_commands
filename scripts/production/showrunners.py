@@ -36,7 +36,7 @@ PARENT_FILE = "parent"
 from scripts.lib.user_zone import user_zone_name  # noqa: E402
 from scripts.message.sessions import SessionRecord, messaging_socket_exists  # noqa: E402
 from scripts.lib.session_paths import sessions_directory as sessions_directory
-from scripts.production import staff  # noqa: E402
+from scripts.production import duty_alert, staff  # noqa: E402
 from scripts.agents import remote  # noqa: E402
 
 RULES = "Read the Nested showrunners rules in ~/.claude/commands/showrunner/produce.md."
@@ -45,7 +45,7 @@ RULES = "Read the Nested showrunners rules in ~/.claude/commands/showrunner/prod
 class ShowrunnerSettings(TypedDict):
     threshold_percent: float
     stall_minutes: float
-    faults_to: str
+    faults_to: staff.Duty
     always: list[str]
 
 
@@ -172,7 +172,8 @@ def load_settings_from(source: Path | str) -> ShowrunnerSettings:
     return ShowrunnerSettings(
         threshold_percent=settings.number("threshold_percent"),
         stall_minutes=settings.number("stall_minutes"),
-        faults_to=settings.text("faults_to"), always=settings.values("always")["always"].split())
+        faults_to=duty_alert.parse("faults_to", settings.text("faults_to")),
+        always=settings.values("always")["always"].split())
 
 
 def socket_for(target: str, *, deadline: float = math.inf) -> str | None:
@@ -522,7 +523,7 @@ def send_to_address(address: str, key: str, text: str, *, recipient: str,
     """Send to a known session address with the same report as production notices."""
     identity = ("--delivery-id", delivery_id) if delivery_id else ()
     sent = subprocess.run(session_send.send_argv("--to", address, "--from", sender, "--key", key,
-                           "--text", text, *identity, send_script=SEND), capture_output=True, text=True, check=False)
+                           "--text", text, *identity, send_script=SEND, urgent=False), capture_output=True, text=True, check=False)
     if sent.returncode != 0:
         return NoticeDelivery((f"could not tell {recipient}: {sent.stderr.strip() or f'send.py exited {sent.returncode}'}",),
                               failed=(recipient,))

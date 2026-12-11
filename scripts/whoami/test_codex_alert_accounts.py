@@ -41,6 +41,23 @@ from scripts.whoami.credit_accounts_test_support import hold_credit_accounts, se
 from scripts.whoami.quota_alert_test_support import REGISTRY, complete_worker_moves, worker_mode_broadcasts, write_quota_cli_fixture
 
 CURRENT_READING_AGE = timedelta()
+APPROVED_WORKER_REGISTRY = """\
+[roles]
+worker=codex:gpt-6-sol:high, claude:opus:high
+worker.implement=claude:sonnet:high
+worker.test=codex:gpt-6-sol:medium
+design_reviewer=claude:opus:high
+
+[service_tiers]
+worker=fast
+
+[codex.agents]
+gpt-6-sol=low,medium,high,xhigh,max
+
+[claude.agents]
+opus=low,medium,high,xhigh,max
+sonnet=low,medium,high
+"""
 
 
 def setUpModule() -> None:
@@ -71,7 +88,9 @@ class CodexAccountAlertTests(unittest.TestCase):
         _ = self.enterContext(patch.object(accounts, "_launch_worker_moves", return_value=None))
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         settings = self.enterContext(scratch_accounts_config()) / "accounts.conf"
-        _ = config_environment(settings.parent)
+        registry = settings.with_name("models.conf")
+        _ = write_registry(registry, base_text=REGISTRY)
+        write_quota_cli_fixture(registry.with_name("cli.conf"))
         _ = write_config_fixture(settings, "usage_stale_minutes=10\n")
         self.credits = hold_credit_accounts(self)
         self.now = datetime.now(timezone.utc).replace(microsecond=0)
@@ -81,6 +100,7 @@ class CodexAccountAlertTests(unittest.TestCase):
         _ = self.enterContext(patch.object(role_map, "is_role_map_host", return_value=True))
         _ = self.enterContext(patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected ssh")))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
+            **config_environment(settings.parent),
             **interpreter_cache_environment(self.root / "cache"), "HOME": str(self.root), "AGENT_NOTES_DIR": str(self.root),
             "CODEX_CONFIG_FILE": str(self.root / "absent"),
             "CODEX_MODELS_CACHE_FILE": str(self.root / "absent"),
@@ -96,12 +116,9 @@ class CodexAccountAlertTests(unittest.TestCase):
 threshold_percent=1
 # range: 0..
 stall_minutes=5
-faults_to=director
+faults_to=showrunner-faults
 always=director
 """))
-        registry = conf.path("models")
-        _ = write_registry(registry, base_text=REGISTRY)
-        write_quota_cli_fixture(registry.with_name("cli.conf"))
         _ = self.enterContext(patch.object(quota_alert, "STATE", self.root / "alerts.json"))
         _ = self.enterContext(patch.object(quota_alert, "recipients", return_value=["director"]))
         _ = self.enterContext(patch.object(quota_alert, "relay", side_effect=self.relay))
@@ -303,6 +320,7 @@ always=director
         readings = self.readings(source, self.report(source), self.report(target, 80))
         entry = next_moves.add_next_move("workers", 1, "claude")
         append_move = moves.append_move
+        before = registry_view()
 
         def append_or_fail(row: moves.MoveWriteEntry) -> None:
             if row["kind"] == "confirmed":
@@ -312,6 +330,7 @@ always=director
         with patch.object(moves, "append_move", side_effect=append_or_fail):
             _ = quota_alert.run_workers_next_moves(readings, self.now)
         self.assertEqual(quota_alert.registry_assignments()["direct"], "claude")
+        self.assertEqual(registry_view(), before.replace("direct=codex\n", "direct=claude\n"))
         self.assertEqual(next_moves.read_next_moves(), (entry,))
         with quota_alert.state_file() as state:
             pending = state.get("pending_claude_workers_move")
@@ -332,6 +351,7 @@ always=director
         source, target = self.account(1), self.account(2)
         _ = self.readings(source, self.report(source), self.report(target, 80))
         _ = write_registry(conf.path("models"), {"assignments": {"direct": "claude"}}, base_text=REGISTRY)
+        before = registry_view()
         role_map.write_role_map(role_map.WorkersClaudeRouteChange(
             role_map.NamedWorkersClaudeAccount("claude4", quota_alert.OPERATOR_CLAUDE_ROUTE_END), "fixture",
             self.now.isoformat()))
@@ -339,6 +359,7 @@ always=director
         quota_alert.move_workers_now("codex2", "nate")
 
         self.assertEqual(quota_alert.registry_assignments()["direct"], "codex")
+        self.assertEqual(registry_view(), before.replace("direct=claude\n", "direct=codex\n"))
         routes = role_map.read_role_map()
         self.assertEqual(routes.workers, "codex2")
         self.assertEqual(routes.workers_claude, role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT)
@@ -346,6 +367,114 @@ always=director
         self.assertEqual((request.get("cause"), request["why"], request["from"], request["to"]),
                          ("by hand", "nate", "claude4", "codex2"))
         self.assertNotIn("request_id", request)
+
+    def test_unusable_codex_credits_setting_propagates_without_a_move_failure(self) -> None:
+        _ = self.account(2)
+        reset_registry(APPROVED_WORKER_REGISTRY.replace(
+            "worker=codex:gpt-6-sol:high, claude:opus:high", "worker=claude:opus:high, codex:gpt-6-sol:high"))
+        error = conf.Unusable("codex_credit_accounts has no usable value")
+
+        with (patch.object(agent_accounts, "codex_credit_accounts", side_effect=error),
+              self.assertRaises(conf.Unusable) as caught):
+            quota_alert.move_workers_now("codex2", "nate")
+
+        self.assertIs(caught.exception, error)
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
+        self.assertEqual([row["kind"] for row in moves.read_moves()], ["requested"])
+        with quota_alert.state_file() as state:
+            self.assertFalse(state.get("pending_move_failures"))
+
+    def test_approved_quota_reads_the_worker_default_and_role_exceptions(self) -> None:
+        reset_registry(APPROVED_WORKER_REGISTRY)
+
+        self.assertEqual(quota_alert.registry_assignments(), {
+            "worker": "codex", "worker.implement": "claude", "worker.test": "codex",
+            "design_reviewer": "claude",
+        })
+        self.assertEqual(quota_alert._worker_family(), "codex")  # pyright: ignore[reportPrivateUsage]
+
+    def test_operator_moves_swap_only_the_approved_worker_default(self) -> None:
+        source, target = self.account(1), self.account(2)
+        _ = self.readings(source, self.report(source), self.report(target, 80))
+        reset_registry(APPROVED_WORKER_REGISTRY)
+        before = registry_view()
+        cli = conf.path("models").with_name("cli.conf")
+        cli_before = cli.read_bytes()
+
+        quota_alert.move_workers_now("claude", "nate")
+
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "claude")
+        self.assertEqual(registry_view(), before.replace(
+            "worker=codex:gpt-6-sol:high, claude:opus:high", "worker=claude:opus:high, codex:gpt-6-sol:high"))
+
+        quota_alert.move_workers_now("codex2", "nate")
+
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
+        self.assertEqual(registry_view(), before)
+        self.assertEqual(cli.read_bytes(), cli_before)
+        self.assertEqual(role_map.read_role_map().workers, "codex2")
+        self.assertEqual([row["to"] for row in moves.read_moves() if row["kind"] == "requested"], ["claude", "codex2"])
+
+    def test_failed_codex_request_write_keeps_the_approved_claude_worker_row(self) -> None:
+        row = "  worker = claude:opus:high , codex:gpt-6-sol:high  # worker default"
+        registry = conf.path("models")
+        before = APPROVED_WORKER_REGISTRY.replace("worker=codex:gpt-6-sol:high, claude:opus:high", row).encode()
+        _ = registry.write_bytes(before)
+
+        with (patch.object(moves, "append_move", side_effect=OSError("fixture request write failed")),
+              patch.object(accounts, "swap") as swap,
+              self.assertRaisesRegex(OSError, "fixture request write failed")):
+            quota_alert.move_workers_now("codex2", "nate")
+
+        swap.assert_not_called()
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "claude")
+        self.assertEqual(registry.read_bytes(), before)
+
+    def test_failed_claude_route_write_keeps_the_approved_codex_worker_row(self) -> None:
+        row = "  worker = codex:gpt-6-sol:high , claude:opus:high  # worker default"
+        registry = conf.path("models")
+        before = APPROVED_WORKER_REGISTRY.replace("worker=codex:gpt-6-sol:high, claude:opus:high", row).encode()
+        _ = registry.write_bytes(before)
+
+        with (patch.object(role_map, "write_role_map", side_effect=OSError("fixture route write failed")),
+              self.assertRaisesRegex(accounts.AccountsError, "fixture route write failed")):
+            quota_alert.move_workers_now("claude", "nate")
+
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
+        self.assertEqual(registry.read_bytes(), before)
+        request, failure = moves.read_moves()
+        self.assertEqual((request["kind"], failure["kind"]), ("requested", "failed"))
+        self.assertEqual(failure["move_id"], request["move_id"])
+        self.assertEqual(failure.get("reason"), "fixture route write failed")
+
+    def test_approved_move_without_an_alternate_keeps_the_worker_default(self) -> None:
+        reset_registry(APPROVED_WORKER_REGISTRY.replace(", claude:opus:high", ""))
+        before = registry_view()
+
+        before_route = role_map.read_role_map()
+        output = io.StringIO()
+        with (redirect_stdout(output), patch.object(role_map, "write_role_map", wraps=role_map.write_role_map) as route):
+            quota_alert.move_workers_now("claude", "nate")
+        route.assert_not_called()
+        self.assertIn("# kept [roles] worker on codex: no claude pair for direct.impl", output.getvalue())
+        self.assertEqual(registry_view(), before)
+        self.assertEqual(role_map.read_role_map(), before_route)
+        self.assertEqual(moves.read_moves(), [])
+        with quota_alert.state_file() as state:
+            self.assertNotIn("pending_claude_workers_move", state)
+
+    def test_approved_moves_keep_claude_without_a_codex_alternate(self) -> None:
+        reset_registry(APPROVED_WORKER_REGISTRY.replace("codex:gpt-6-sol:high, claude:opus:high", "claude:opus:high"))
+        before = registry_view()
+        before_route = role_map.read_role_map()
+        output = io.StringIO()
+        with (redirect_stdout(output), patch.object(role_map, "write_role_map", wraps=role_map.write_role_map) as route):
+            quota_alert.move_workers_now("codex2", "nate")
+        route.assert_not_called()
+        self.assertIn("# kept [roles] worker on claude: no codex pair for direct.impl", output.getvalue())
+        self.assertEqual(registry_view(), before)
+        self.assertEqual(role_map.read_role_map(), before_route)
+        self.assertEqual(moves.read_moves(), [])
 
     def test_failed_failure_append_does_not_consume_a_refused_workers_entry(self) -> None:
         """F002: an unrecorded refusal must remain retryable after restart."""

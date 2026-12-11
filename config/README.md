@@ -190,10 +190,11 @@ Example configuration for the `/blender:bake_textures` command. Copy and modify 
 
 ## models.conf
 
-Global agent registry with three layers: `[assignments]` maps each function to
-an agent family; `[<function>.<family>]` maps each subtask to an
-`agent[:effort]` row; and `[<family>.agents]` catalogs each valid agent and its
-allowed efforts. Omit `:effort` to use the agent CLI's default.
+The shared registry stores role profiles, compact windows, service tiers, and model catalogs.
+In `[roles]`, use `role=family:model:effort` for a default.
+Use `role.name` for a named instance and `worker.staff-id` for a staff worker.
+Add the other family's entry after a comma to keep it available.
+The first entry is active. An empty effort uses the native client default.
 
 Each `[section]` line comes before the comment of its first key block.
 A registry write adds the first row of a section below that comment.
@@ -221,12 +222,13 @@ five minutes, and when a source is newer than the last successful sync. The
 Claude catalog is hand-maintained; the sync warns when the Claude CLI
 advertises a model alias that `[claude.agents]` does not yet list.
 
-`[roles]` stores settings as `role[.instance].setting`.
-Use `.model` for `family:model:effort`, `.service_tier` for the Codex tier, and `.compact_window` for the Claude role window.
-For example, use `unit.east/duplicate.model`, `worker.test.service_tier`, or `unit.compact_window`.
-Encode each instance component with the registry encoder. Use one literal slash between a namesake unit's parent and name.
-An instance inherits the role setting when its row is absent.
-Installed files keep their current format until the configuration migration publishes.
+Use the same key in `[compact_windows]` for a Claude window or in `[service_tiers]` for a Codex tier.
+Use `unit.east/duplicate` for a namesake unit. Encode the parent and unit name separately.
+A named row inherits the role default when the named row is absent.
+A worker checks its staff ID, its kind, then `worker`.
+Use `worker.implement`, `worker.test`, `worker.fix`, or `worker.review` only when the kind needs a different value.
+Use `designer` and `design_reviewer` for the two design roles.
+The installed file keeps its old form until the configuration migration publishes.
 
 `[claude.context]` sets the windows for the auto-compaction trigger.
 It contains `default=<window>` and one `<family>=<first version>:<window>` row per Claude family.
@@ -239,7 +241,8 @@ The per-call message uses `context_usage.conf`.
 
 Use `<tool>.<family>.<field>` for family settings and `<tool>.<setting>` for shared settings.
 Copy a block and change `<tool>` to add a CLI tool. Add a `.role` row only when its code reads one.
-`[assignments]` in `models.conf` selects the active family.
+Use `<tool>.family=claude|codex` to select the family for a tool with model rows.
+Before publication, the CLI can inherit its family from the old assignments.
 `/default_models` puts CLI rows on the `/tune` waiting list; the next merge push or the notes timer adds them to main.
 Each CLI Codex task can have a `.codex.service_tier` row. Select `inherit` to remove it.
 
@@ -250,10 +253,10 @@ Both callers read the value when they use it.
 
 ## gate.conf
 
-`nightly_result_push=on` sends the nightly result or the reason that the checks did not run.
-`off` disables both pushes. The user can remove this push later.
-`nightly_result_modules=8` limits the failed test modules named in a result push.
-Both values are read at use. The module limit must be a whole number of at least one.
+`nightly_result_push=on` enables the gate's nightly pushes.
+The gate sends one result push if a failed daily type check on `main` stays unassigned through the assignment window.
+The gate can also send a push if a nightly run on `main` ends without a result.
+The gate reads the setting before it sends either push. Use `off` to disable both.
 `memory_stop_reruns=1` sets the reruns alone after a module exceeds `gate_memory_limit_gib` from `build_admission.conf`.
 The gate reads the retry count at use. It must be a whole number of at least zero.
 Each memory stop sends sdlc the module, peak, limit, gate, and next action.
@@ -514,8 +517,12 @@ The gate reads `needs.claude-aws.claude_commands` and `cap.claude-aws.claude_com
 Hana routes read `needs.hana-gpu.*` and `cap.hana-gpu.*` from the same file.
 If the live file lacks one of these keys, the reader uses the value from the tested checkout.
 This also applies to `machines`, `test_machines`, and `cap.trial` in `cloud_gate.conf`.
-If `CONF_DIR` selects a fixture file, a missing key in that file causes a refusal.
+If `CONF_DIR` selects a fixture file, any key without repository fallback must exist in that fixture.
 An invalid live value also causes a refusal.
+The gate increases its slow-history runtime estimate by `estimate_headroom_percent`.
+If no plan fits in time, the gate checks again without headroom.
+A capacity or API refusal in the first pass prevents the second pass.
+The gate uses the checkout value when the installed file lacks this key.
 It uses the cheapest live Spot offer within the cap.
 List order breaks an exact price tie.
 Test machine trials use `test_machines` and `cap.trial=1.00`.

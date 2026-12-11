@@ -856,8 +856,7 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
     def test_failed_login_renewal_has_its_own_blocked_head_line(self) -> None:
         reason = quota_alert.TargetLoginRenewalFailed("timed out after 120 s")
         self.assertEqual(quota_alert.blocked_next_move_line("units", "claude4", "head", reason),
-            "units 1 → claude4 due, claude4's login expired, and a probe session on it failed "
-            + "(timed out after 120 s). Run claude4 login in a terminal.")
+            "units 1 → claude4 due, claude4's login state is unknown. A probe session failed (timed out after 120 s).")
         self.assertNotEqual(quota_alert.blocked_next_move_reason_key(reason),
             quota_alert.blocked_next_move_reason_key(quota_alert.TargetReadingUnavailable(quota_alert.NoTargetReading())))
 
@@ -915,7 +914,7 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
 threshold_percent=7
 # range: 0..
 stall_minutes=9
-faults_to=fault-handler
+faults_to=showrunner-faults
 always=always-there
 """), encoding="utf-8")
 

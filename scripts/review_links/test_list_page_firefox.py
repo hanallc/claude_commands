@@ -35,7 +35,8 @@ from scripts.review_links.test_record_table import save_notice_failures
 from scripts.review_links.test_review_page import CONTROL_SAVE_TIMEOUT, EXPIRE_SAVE
 from scripts.review_links.list_page_test_support import (ListPageFixture, MORTY, OWNER, OTHER, DWIGHT, NOW,
                                                          LAYOUT_PROOF_FONT, REVIEW_CARD_CONFLICT_CHECK,
-                                                         closes_idle_chrome, load_tests as load_tests)
+                                                         closes_idle_chrome, complete_studio_detail,
+                                                         load_tests as load_tests)
 
 
 class ListPageFirefoxTests(ListPageFixture):
@@ -1108,6 +1109,101 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
         self.check_studio_snapshot_order(save=True)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_studio_answer_keeps_its_state_after_a_delayed_refresh(self) -> None:
+        root = self.root / "reviews"
+        item = self.studio_team_question()
+        exchange, = item.filed_exchanges
+        before = self.render_card_fixture(root, include_counts=False).decode()
+        snapshot = review_page.build_snapshot(root)
+        card = complete_studio_detail(snapshot.body(exchange.source_key, view=review_page.ReviewBodyView.STUDIO_INLINE,
+                                                    studio_item=f"{MORTY.id}/{item.id}").decode())
+        fields = dict(re.findall(r'name="(row|token|revision)" value="([^"]+)"', card))
+        words = "Use the wide layout."
+        _ = review_page.submit(root, urlencode({**fields, "outcome": "answer", "feedback": words}),
+                               change_page.DeliveryStatus(root), snapshot=snapshot)
+        after = self.render_card_fixture(root, include_counts=False).decode()
+        self.check_studio_save_with_delayed_refresh(before, after, "answer",
+                                                   {"answer": words, "words_saved": True, "detail_closed": True},
+                                                   card=card)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_studio_mark_read_keeps_its_state_after_a_delayed_refresh(self) -> None:
+        root = self.root / "reviews"
+        item = self.add("Check the result")
+        with patch.object(change_page, "send_question", return_value=question_outcome()):
+            list_page.deliver(list_page.submit(root, urlencode(self.fields(item, "question", words="Does it fit?"))))
+        item = the_list.update(MORTY.id, item.id, {"latest_status": "The tests passed."}, source="morty")
+        before = self.render_card_fixture(root, include_counts=False).decode()
+        _, state = list_page.save_action(root, urlencode(self.fields(item, "read")), include_detail=True)
+        assert state is not None
+        self.assertEqual((state["waiting_for_answer"], state["unread"]), ("true", "false"))
+        after = self.render_card_fixture(root, include_counts=False).decode()
+        self.check_studio_save_with_delayed_refresh(before, after, "read", {"words_saved": True, **state})
+
+    def check_studio_save_with_delayed_refresh(self, before: str, after: str, action: str,
+                                               receipt: dict[str, object], *, card: str = "") -> None:
+        before = re.sub(r'data-refresh-seconds="[^"]+"', 'data-refresh-seconds="0"', before, count=1)
+        probe = r"""<script>
+(async()=>{
+ const {action,before,after,receipt,card}=FIXTURE;
+ const failures=[],nativeFetch=window.fetch.bind(window);
+ const save=Promise.withResolvers(),freshRead=Promise.withResolvers(),staleReads=[];
+ const row=()=>document.querySelector('[data-list-item][data-number="1"]');
+ const saved=()=>action==='answer' ? row()?.dataset.agentQuestion!=='true' : row()?.dataset.unread==='false';
+ let posted=false,saveConfirmed=false,freshReads=0;
+ window.fetch=(url,options)=>{
+  if(options?.method==='POST'){
+   posted=true;
+   return save.promise;
+  }
+  const target=new URL(url,location.href);
+  if(target.searchParams.has('body')) return Promise.resolve(new Response(card));
+  if(target.pathname!==location.pathname) return nativeFetch(url,options);
+  if(!saveConfirmed) return new Promise(resolve=>staleReads.push(resolve));
+  freshReads++;
+  if(action==='read') return freshRead.promise;
+  return Promise.resolve(new Response(after));
+ };
+ try{
+  if(saved()) throw new Error('The item must start in its earlier state.');
+  const original=row();
+  original.querySelector('.list-toggle').click();
+  const button=()=>recordDetails(original).querySelector('button[value="'+action+'"]');
+  await studioUntil(button,'The action must be available.');
+  const form=button().form;
+  if(action==='answer'){
+   form.elements.feedback.value=receipt.answer;
+   form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+  }
+  studioRefresh();
+  await studioUntil(()=>staleReads.length===1,'The refresh must start before the save.');
+  button().click();
+  await studioUntil(()=>posted,'The save must start.');
+  studioRefresh();
+  await studioUntil(()=>staleReads.length===2,'The refresh must start during the save.');
+  saveConfirmed=true;
+  save.resolve(Response.json(receipt));
+  const settled=()=>action==='answer' ? !recordIsOpen(original) : !form.dataset.sending;
+  await studioUntil(()=>saved() && settled(),'The save must change the item state.');
+  await Promise.all(staleReads.map(resolve=>{
+   const read=Promise.withResolvers();
+   resolve({ok:true,text:async()=>{read.resolve();return before;}});
+   return read.promise;
+  }));
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  if(!saved()) throw new Error('The delayed refresh restored the state before '+action+'.');
+  if(action==='read'){
+   await studioUntil(()=>freshReads===1,'The page must read again after the save.');
+   freshRead.resolve(new Response(after));
+  }
+ }catch(error){failures.push(String(error));}
+ await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        fixture = {"action": action, "before": before, "after": after, "receipt": receipt, "card": card}
+        self.check_studio_probe(before, probe.replace("FIXTURE", json.dumps(fixture).replace("<", r"\u003c")))
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_studio_make_after_reassignment_refreshes_the_band_and_flag(self) -> None:
         self.check_studio_make_snapshot()
 
@@ -1250,7 +1346,8 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
  await report();
 })();'''
         page = page.replace(b"</body>", b"<script>" + (WINDOW_PROBE + probe).encode() + b"</script></body>", 1)
-        card = b'<!doctype html><html data-theme="dark"><body><p>Review card fixture</p></body></html>'
+        card = complete_studio_detail(
+            '<!doctype html><html data-theme="dark"><body><p>Review card fixture</p></body></html>').encode()
         # The probe uses the module Chrome and the shared Firefox. Close the idle fixture Chrome first.
         if self._chrome is not None:
             self._chrome.close()
@@ -1278,7 +1375,7 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
               patch.object(change_review, "lists_directory", return_value=self.root)):
             snapshot = review_page.build_snapshot(root)
             page = self.render_card_fixture(root, include_counts=False, review_records=snapshot.records)
-            card = snapshot.body(key, view=review_page.ReviewBodyView.CARD)
+            card = complete_studio_detail(snapshot.body(key, view=review_page.ReviewBodyView.CARD).decode()).encode()
         probe = br'''<script>
 (async()=>{
  const failures=[],check=(ok,text)=>{if(!ok) failures.push(text);};
@@ -1547,7 +1644,12 @@ async function inspect(){
   source.click();
   const frame=dialog.querySelector('iframe:not([hidden])');
   if(!frame) throw new Error('The card frame is missing.');
-  return new Promise(resolve=>frame.addEventListener('load',()=>resolve(frame.contentDocument),{once:true}));
+  return new Promise(resolve=>frame.addEventListener('load',()=>{
+   const card=frame.contentDocument;
+   check(frame.isConnected && card.URL===frame.src && card.querySelector('.review-box') &&
+    getComputedStyle(frame).visibility==='visible','Firefox loads the card at the iframe source.');
+   resolve(card);
+  },{once:true}));
  };
  async function inspectLater(cardDoc){
   const cardWin=cardDoc.defaultView,box=cardDoc.querySelector('.review-box');
@@ -1954,15 +2056,16 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
 </script>'''.replace('WAITING_KEY', json.dumps(waiting_key)).replace('CONFLICT_CHECK', REVIEW_CARD_CONFLICT_CHECK).replace(
             'REVIEW_TITLE', json.dumps(title)).replace('TALL_TITLE', json.dumps("\n".join(tall_title)))
         standalone_probe = '<script>' + REVIEW_CARD_CONFLICT_CHECK + r'''
-(async()=>{
+document.addEventListener('DOMContentLoaded',async()=>{
  const failures=[];
  try{
+  if(!document.querySelector('.review-box [data-review-form]')) throw new Error('The checked Review card has no form.');
   await checkReviewCardConflict(document,'standalone',(ok,text)=>{if(!ok) failures.push(text);},async()=>{
    if(!(await fetch('/advance-overlay',{method:'POST'})).ok) throw new Error('The source change could not be updated.');
   });
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
-})();
+},{once:true});
 </script>'''
         shell = shell.replace('</body>', probe + '</body>')
         proof = os.environ.get("LIST_OVERLAY_SCREENSHOT")
@@ -1990,20 +2093,16 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
                     def send_encoded_response(self, status: int, content: bytes, content_type: str,
                                               headers: dict[str, str], prepared: bytes, *,
                                               cache_gzip: bool = False) -> None:
-                        if content_type.startswith("text/html") and self.path in (
-                                studio_page.PAGE_PATH + "?direct=1", studio_page.PAGE_PATH + "?direct=1&short=1"):
-                            content = content.replace(b'</body>', probe.encode() + b'</body>')
-                            prepared = b""
+                        if status == 200 and content_type.startswith("text/html"):
+                            if self.path in (studio_page.PAGE_PATH + "?direct=1",
+                                             studio_page.PAGE_PATH + "?direct=1&short=1"):
+                                content = content.replace(b'</body>', probe.encode() + b'</body>', 1)
+                                prepared = b""
+                            elif self.path.endswith("&standalone-proof=1"):
+                                content = content.replace(b'</body>', standalone_probe.encode() + b'</body>', 1)
+                                prepared = b""
                         super().send_encoded_response(status, content, content_type, headers, prepared,
                                                       cache_gzip=cache_gzip)
-
-                    @override
-                    def review_response(self, content: bytes, content_type: str, prepared: bytes = b"", *,
-                                        version: str = "", status: int = 200) -> None:
-                        if self.path.endswith("&standalone-proof=1") and status == 200:
-                            content = content.replace(b'</body>', standalone_probe.encode() + b'</body>')
-                            prepared = b""
-                        super().review_response(content, content_type, prepared, version=version, status=status)
 
                     @override
                     def send_head(self) -> BinaryIO | None:
@@ -2110,6 +2209,12 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             closed_rows = list_page.render_closed_rows(self.root / "reviews")
         # The closed case reads no Closed rows, so its link shows the closed notice.
         closed_read_fails = [False]
+        listing = listing.replace(b'<head>', b'''<head><script>
+window.startedHighlights=new WeakSet();
+document.addEventListener('animationstart',event=>{
+ if(event.animationName==='record-highlight') window.startedHighlights.add(event.target);
+},true);
+</script>''', 1)
         listing = listing.replace(b'data-page-facts ', b'data-page-facts data-read-error="Test read failed" ', 1)
         listing = listing.replace(b'</body>', b'''<script>
 addEventListener('message',event=>{
@@ -2232,6 +2337,9 @@ frame.addEventListener('load',async()=>{
   check(consolePlace()===win.location.href,'the console recorded '+consolePlace()+' instead of '+win.location.href);
   if(number==='99' || scenario==='closed'){
    const message=number==='29' ? 'Item #29 is closed' : 'Item #99 is not on the List';
+   // A closed target shows its notice only after the Closed rows read fails, which can come late under load.
+   const shown=()=>{const n=missing();return n && !n.hidden && n.textContent===message && inView(n);};
+   for(const end=performance.now()+10000;!shown() && performance.now()<end;) await frames(win);
    const notice=missing();
    check((!target || target.hidden) && pageNotice.hidden && notice===sourceNotice() && !notice.hidden &&
     notice.textContent===message && inView(notice),'The expanded row shows the target notice.');
@@ -2242,7 +2350,7 @@ frame.addEventListener('load',async()=>{
    check(selected('show')===(fallback ? 'all' : 'working'),'the view after the click is '+selected('show'));
    check(!target.hidden && expanded(target),'the target is visible and open');
    check(inView(title),'the target row is outside the viewport at '+title.getBoundingClientRect().top);
-   check(title.getAnimations().some(animation=>animation.playState==='running'),'the target row has a short highlight');
+   check(win.startedHighlights.has(title),'the target row has a short highlight');
    if(scenario==='banner'){
     const frozen=banner.closest('.page-top'), box=frozen.getBoundingClientRect();
     const top=target.getBoundingClientRect().top;

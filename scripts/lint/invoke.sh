@@ -256,6 +256,7 @@ buildlog_sample_anon() {
     local phase_file=${4:-} sampling_context=${5:-} phase_context="" phase_started=null phase_peak=null
     local phase_temporary="$phase_file.tmp.${BASHPID:-$$}" membership pid executable
     local proc=${BUILDLOG_PROC:-/proc} nextest=0 test_flag
+    local progress_log="${sidecar%.cgroup}.progress.log" log_read=0 log_size
     if [[ ${OSTYPE:-} == linux* && ${6:-} == cargo && ${7:-} == nextest && ${8:-} == run ]]; then
         nextest=1
     fi
@@ -323,6 +324,16 @@ buildlog_sample_anon() {
                                         break
                                     fi
                                 done < <(readlink "${executables[@]}" 2>/dev/null)
+                            fi
+                            # A short run can start and end its tests between two ticks; its log still says so.
+                            if [[ "$phase_started" == null ]] && (( nextest )) \
+                                && log_size=$(stat -L -c %s -- "$progress_log" 2>/dev/null) && (( log_size > log_read )); then
+                                # Read the new bytes again from 256 bytes back, for a line split across two ticks.
+                                if grep -qaE $'Starting([[:space:]]|\e\\[[0-9;]*m)+[0-9]+([[:space:]]|\e\\[[0-9;]*m)+tests?' \
+                                    < <(tail -c +$(( log_read > 256 ? log_read - 255 : 1 )) -- "$progress_log" 2>/dev/null); then
+                                    phase_started=$sampled_at
+                                fi
+                                log_read=$log_size
                             fi
                             # nextest_tokens.py wrote its width before the tests started.
                             if [[ "$phase_started" != null && -n "${LINT_NEXTEST_WIDTH_FILE:-}" ]]; then
@@ -527,7 +538,7 @@ run_step_attempt() {
         tty=1
         set +e
         buildlog_exec_with_progress ${LINT_PREBUILD_PREFIX[@]+"${LINT_PREBUILD_PREFIX[@]}"} \
-            ${holder[@]+"${holder[@]}"} "$@" 9>&-
+            ${holder[@]+"${holder[@]}"} "$@"
         status=$?
     else
         # $RANDOM too: a background sweep's run() shares this shell's $$.
@@ -538,7 +549,7 @@ run_step_attempt() {
         # Keep output streaming for heartbeat_watch.sh and the watching worker.
         set +e
         buildlog_exec_with_progress ${LINT_PREBUILD_PREFIX[@]+"${LINT_PREBUILD_PREFIX[@]}"} \
-            ${holder[@]+"${holder[@]}"} "$@" 9>&- 2>&1 | tee -a "$log" | without_progress_frames
+            ${holder[@]+"${holder[@]}"} "$@" 2>&1 | tee -a "$log" | without_progress_frames
         status=${PIPESTATUS[0]}
     fi
     set -e

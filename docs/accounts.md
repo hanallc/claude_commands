@@ -74,6 +74,53 @@ On the Mac, the role-map reply supplies the list and saves it in the role-map ca
 Stored and offline reads use the saved list without another SSH call.
 Without a saved list, the terminal shows `Upcoming moves: unavailable; natedev unreachable`, and the `next` column shows unavailable.
 Run account operations in a terminal with `~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py`.
+
+Open Accounts with `?view=move-form` to use the profile pilot.
+Set `ACCOUNTS_PROFILE_PILOT_REGISTRY` to the absolute path of the pilot listener's registry to enable role default changes.
+Select **Next** in the Accounts table or **Move** on the matching Role profiles line.
+For a group of test members, both controls open the same form after the pilot data loads.
+If a group has a live member, **Next** opens the account form immediately.
+Select **Move** on a test member line to move that member.
+Search **Model** for a Claude or Codex model and select the effort.
+The form dims accounts that cannot run the selected model.
+If the selected account cannot run the model, select a compatible account before you save.
+Selecting an account in the other family selects that family's default profile.
+For Fable, the list shows the Fable percent left.
+Keep the current profile and select an account in the same family to move only the account.
+A profile move saves the family, model, effort, and destination account together.
+Choose Now, the destination account's weekly reset, or a percent of the all models or Fable quota.
+For a scheduled move, the account list offers destinations that the account queue accepts.
+The queue checks capacity when the move is due.
+After a destination reset, the queue refreshes that account's quota before it checks capacity.
+The move stays pending until a reading from after the reset is available.
+The reading can omit the next reset time. A reading for an expired window does not qualify.
+A group percent trigger reads the account selected for the group.
+A member percent trigger reads the member's current account.
+Fable timing is available only when the source account is Claude.
+The queue can store a profile move to a Codex account for any pilot group.
+The queue host saves the registry host and path with the request.
+The registry host runs the **Now** controller with that registry when the move is due.
+The refusal watcher starts a separate systemd user service for due profile moves.
+The service continues after the watcher job ends.
+The watcher skips the start if the service is active.
+If `systemd-run` is absent, the watcher starts a detached process.
+The next watcher pass reads the receipt and marks the move complete.
+Open **Queued profile moves** to see pending requests and terminal refusals after a restart.
+Select **Cancel move** before the controller accepts the request.
+If the move or schedule result is unavailable, select **Save** to check the same request before you change the timing.
+For a same-family move, the controller verifies the destination account before it publishes the new profile.
+If publication is interrupted, the same request resumes from the verified account.
+A paused member stays paused while the controller publishes the profile and account pin.
+Resume waits for publication to finish before it clears the pause or sends the continuation.
+If publication is interrupted, retry the same move before you resume the member.
+If you restore the original profile, the form restores your account and timing choices.
+Review the test members and select **Save**.
+For a scoped account move, each member keeps its own profile.
+Accounts marks a saved override on its member line and shows **Remove** on that line.
+A saved profile supplies settings for the next start.
+Move results show a proved move when Accounts confirms the running profile and account.
+The `profile_publication.peer_timeout_seconds` setting limits the time to read a profile publication from the other listener.
+
 The terminal status table lists the numbered Claude and Codex accounts.
 The table includes accounts without a login.
 `~/.claude` is the shared config home and has no account row.
@@ -236,7 +283,8 @@ An unavailable local staff record supplies no group membership.
 Each problem below the table uses this form: `<home or account>: <what is wrong>; <cause>; <step to fix it>`.
 Accounts Problems hides pane launch warnings.
 The record at `~/.local/state/accounts/launch_warnings.json` shows the first time, last time, and number of reads for each warning kind that day.
-A detached sender files one bug report per warning kind per PST calendar day with brain.
+A detached sender files one report per warning kind per UTC day.
+The sender formats the time in the user's configured zone.
 Each status read retries pending reports, including reports from earlier days.
 An MCP server difference uses one line for each account, server, and direction.
 It counts only projects that differ from the same project in `~/.claude`.
@@ -465,6 +513,7 @@ In this terminal:
 ```sh
 agents move <session-id-or-exact-name> <claudeN> [--dry-run] [--why "<text>"]
 agents move units|showrunners|producers <claudeN> [--dry-run] [--why "<text>"]
+agents move <Claude-role> <Claude-role> [--dry-run] [--why "<text>"]
 agents stop-move <units|showrunners|producers>
 ```
 
@@ -485,6 +534,23 @@ A group move selects its account for future launches, then moves each live membe
 The `producers` move also resumes eligible stopped Claude producers.
 An empty group still selects its account.
 Missing showrunner registrations are named with their repair command.
+
+Use `agents move units showrunners` to swap the accounts of two Claude roles.
+The same command also accepts `producers` as either role.
+Both accounts must pass the normal group move checks.
+The command saves both selections before it moves any member.
+The roles move in parallel.
+The swap releases any role locks it holds before it waits for a quota check.
+Each role releases its lock when its part of the swap ends.
+Use `agents stop-move ROLE` to stop either role as soon as the host saves the swap.
+The other role can continue if its own selection and move batch remain current.
+It prints the source and target account for each completed role.
+If the command hands a member move to a background process, it reports the move as active.
+If a member move fails or the member list is incomplete, both selections stay in place.
+Repeat the command on the same machine while both selections are current to retry unfinished members.
+Wait for any active move to finish before you retry.
+After both roles finish, the next swap starts a new move.
+If the host reply is lost, the command checks both selections before it reports the result.
 
 The Accounts page shows a Moves card while a move runs.
 Use **Close** on the card to hide it. The move continues.
@@ -722,10 +788,10 @@ A role change causes another pass over workers that need the new account.
 Pending work survives a role change while that unit exits.
 A failed start leaves the request pending for the next notes pass and sends the existing blocked-entry notice once.
 
-When no Codex account has room, assignments fall back to Claude and the notice names the earliest reset.
-A failed move to the selected home also falls back to Claude.
-The notice names the failed move and its cause.
-Assignments return only when the selected Codex account can work and its refusal is resolved.
+Codex workers never move to Claude by themselves. Only a workers move that nate sets changes the family.
+When no Codex account has room, the workers stay on Codex, no-worker mode goes on, and the notice names the earliest reset.
+A failed move to the selected home also starts no-worker mode. The notice names the failed move and its cause.
+A failed pane move during a workers move to Claude is recorded, and the next quota pass still runs. The notice says the family changed and names the workers that did not move.
 Recorded refusals override saved percentages.
 The moves journal at `~/.local/state/accounts/moves.jsonl` separates a requested role change from each worker's confirmed resume.
 It also records waits, failures, and renewed room.
@@ -811,7 +877,30 @@ An empty list does not read watch state. If that state cannot be read or parsed,
 
 `next hold GROUP N half-point|MINUTES [--expect PERCENT TARGET]` changes only that entry’s hold mode, preserving its identity and position. A different mode clears its started hold under the watch and log locks before writing the list; the same mode keeps it, so retrying after a lost Mac reply preserves elapsed time. Other entries keep their holds. With `--expect`, a shifted entry refuses without changing either the log or holds. Always run `next list` immediately before a guarded update and copy its percent and target: listed percentages read back exactly to their stored values on both machines. On refusal re-list, and never recreate an already-consumed entry. Do not undo a mode change with another `next hold`: its cleared elapsed hold cannot be restored. Install natedev and the Mac together before writing any half-point entry. Workers refuse both hold modes.
 
-Each refusal-watch pass starts a quiet probe session for each local noted Claude account with an expired or missing login token. The Mac usage refresher calls the same renewal function after it saves usage. The probe has a 120 s limit. A successful probe reads usage again. Refusal-watch then checks due moves. Renewal tries each account at most once per hour and never starts a probe in a dry run. Both callers store attempts in `~/.local/state/accounts/login_renewals.json`. Refusal-watch probes run before the move log lock. If a probe fails, the blocked line says: "claude4's login expired, and a probe session on it failed (<detail>). Run claude4 login in a terminal." Showrunners receive that line through the usual relay. An expired or missing login token makes status ask you to start a session on that account. natedev renews in its notes job's refusal-watch pass; the Mac renews in its usage refresher. After a failed probe, status shows the probe time and a step such as `Run claude3 login in a terminal.` The Accounts page shows it as a step for you, not as a fault. The launch check refuses a probe on an account with credit use off and no weekly usage left. That refusal is not a failed renewal: `login_renewals.json` records it as `refused`, the log line says "login probe refused", and status and the Accounts page show no problem and no step for it. The row keeps its stored reading, and its dot shows a current reading, because the reading cannot change before the reset. The first probe after the weekly reset renews the login.
+The natedev refusal watcher and the Mac usage refresher check local Claude accounts after saving usage.
+They start a quiet probe for a missing or expired login token at most once an hour per account.
+The probe has a 120 s limit.
+A successful probe reads usage again.
+The refusal watcher probes before it locks the move log and checks due moves.
+Dry runs skip probes.
+Both callers store attempts in `~/.local/state/accounts/login_renewals.json`.
+If a probe fails and blocks a move, the usual relay sends the blocked line to the showrunners.
+
+Status asks you to start a session when the login token is missing or expired and no probe result is available.
+A generic probe failure shows the probe time and leaves the login state unknown.
+The unknown login state is excluded from the fault count.
+Status and the Accounts page show `Run <label> login in a terminal.` for a past login end or an explicit probe expiry.
+Status retires an earlier probe expiry when it sees a later login end that is still in the future.
+A queued move refreshes the target after its usage reset under the usual rules.
+If a missing or expired token already blocks the move, the notice shows a login step only when expiry is confirmed.
+The move check uses the login end from the live sign-in check as evidence and leaves the probe record unchanged.
+The launch check refuses a probe when credit use is off and no weekly usage is left.
+It records the attempt as `refused` and logs “login probe refused”.
+Status keeps the stored reading current unless the stored login end has passed.
+
+The Accounts page and launch check can use a newer weekly reading from the shared account note.
+They require an exact reset time in `weekly_usage_resets_at` to tell if the weekly window is still open.
+The shared note keeps fractional seconds in the observation time.
 
 Account launches and renewal probes find Claude on PATH, then in `~/.local/bin`, and start its full path, including terminal relaunches; Codex account launches use the same search.
 
@@ -919,7 +1008,7 @@ Legacy stored `default` values read as numbers on their next normal write.
 Historical move entries use evidence recorded at the time, or show `home account unresolved`.
 Setup creates `~/.codexN` when no home holds that account.
 
-`codex_credit_accounts` in `config/accounts.conf` names the Codex accounts that may spend paid credits. Every other Codex account is off. A `/tune accounts codex_credit_accounts` change is live on both machines at once, before main has it, and starts the quota pass at once; a refused main change keeps the new value live and says so. With off, an exhausted weekly or 5-hour window makes the account unavailable even with credits. At weekly 0%, workers first move to another Codex account with room when no workers entry is queued. With credits on, workers move only to included usage, and that move sends no alert. When no account has included usage left, workers use paid credits, with one phone notice and hourly forecasts. Each pass checks for included usage again. A move to that usage closes the paid episode with no alert. With credits off, workers prefer included usage, then another account using its own credits. When neither is available, Codex assignments move to Claude until the earliest refill, no-worker mode goes on, and the Codex workers stop. When an account has room but the move fails, the assignments move to Claude and no-worker mode goes on, as with no room. When the setting names the account again and it has a credit balance, the assignments return and no-worker mode goes off. Only the first forecast goes to the phone. See `docs/quota_alerts.md` for delivery retries and unknown forecasts.
+`codex_credit_accounts` in `config/accounts.conf` names the Codex accounts that may spend paid credits. Every other Codex account is off. A `/tune accounts codex_credit_accounts` change is live on both machines at once, before main has it, and starts the quota pass at once; a refused main change keeps the new value live and says so. With off, an exhausted weekly or 5-hour window makes the account unavailable even with credits. At weekly 0%, workers first move to another Codex account with room when no workers entry is queued. With credits on, workers move only to included usage, and that move sends no alert. When no account has included usage left, workers use paid credits, with one phone notice and hourly forecasts. Each pass checks for included usage again. A move to that usage closes the paid episode with no alert. With credits off, workers prefer included usage, then another account using its own credits. When neither is available, the workers stay on Codex until the earliest refill, no-worker mode goes on, and the Codex workers stop. When an account has room but the move fails, no-worker mode goes on, as with no room. When the setting names the account again and it has a credit balance, no-worker mode goes off. Only the first forecast goes to the phone. See `docs/quota_alerts.md` for delivery retries and unknown forecasts.
 
 Account notes use numbered filenames such as `claude1.md` and `codex2.md`.
 Each note has a `role` list and a `sessions` count from the current roster.

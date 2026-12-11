@@ -332,7 +332,7 @@ class SenderRequest(unittest.TestCase):
             fake = Path(__file__).with_name("fake_sender.py")
             fake.write_text("print('fake sender ran')\\n")
             with mock.patch.object(session_send, "SEND_SCRIPT", fake):
-                result = subprocess.run(session_send.session_send_argv("fixture"),
+                result = subprocess.run(session_send.session_send_argv("fixture", urgent=False),
                                         capture_output=True, text=True, check=True)
             self.assertEqual(result.stdout, "fake sender ran\\n")
         elif MODE == "cleared_environment":
@@ -902,7 +902,8 @@ class ModuleRunnerFolderTests(unittest.TestCase):
             expected = cast(os.stat_result, kwargs["expected"])
             return remove(path, parent=parent_proof, expected=expected, repair_access=True, reserved_stage=stage)
 
-        with (patch.dict(os.environ, environment, clear=True),
+        # The gate fixture uses the host record. A private account home keeps the live gate roots out (List 2628).
+        with (patch.dict(os.environ, environment, clear=True), conf_fixture.host_account_home(home),
               patch.object(os, "mkdir", checked_mkdir),
               patch.object(build_folders, "removal_stage_path", return_value=stage),
               patch.object(build_folders, "remove_build_folder", side_effect=checked_remove) as cleanup):

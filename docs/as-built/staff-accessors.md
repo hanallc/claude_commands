@@ -20,6 +20,36 @@ The fixed `id` identifies a member across session changes.
 `set_run` stores the open run path.
 `clear_run` clears pointers that match the supplied run path.
 
+`StaffRow.duties` stores the known duties as a tuple of `Duty` values.
+`StaffRow.unknown_duties` stores the unknown names.
+The writer saves both in the JSON `duties` list: the known names first, then the unknown names.
+The writer omits the key when the row has no duties.
+The staff writer permits one current row per known duty. `staff.duty_holder` finds that row or returns `NoDutyHolder`.
+`agents duty list` uses this lookup for each `Duty` value.
+It lists each unknown duty and its holder after the known duties.
+Retirement of a row with unknown duties requires a copy that recognizes those duties.
+An exit keeps the duties on their current row. An exited row cannot receive duties.
+
+Alert settings name duties. An unknown name causes a refusal that names the key and value.
+If a duty has no holder, the alert goes to the staff row in `console.conf` under `owner.default`.
+The first line names the missing duty and gives the `agents duty move` command.
+
+| Duty | Setting or use |
+| --- | --- |
+| `scratch-folder-cleaner` | Scratch folder cleanup |
+| `simplify-reports` | `adhoc_review.conf` `simplify_report_recipient` |
+| `aws-cost-changes` | `aws_target.conf` `cost_explorer_change_recipient` |
+| `aws-notices` | `aws_target.conf` `notification_recipient` |
+| `backup-alerts` | `production_backup.conf` `failure_alert_recipient` |
+| `prompt-ledger-alerts` | `prompt_ledger.conf` `alert_to` |
+| `unrouted-alerts` | `review_links.conf` `unrouted_alert_recipient` |
+| `unit-anomalies` | `production.conf` `unit_anomalies_to` |
+| `showrunner-faults` | `showrunners.conf` `faults_to` |
+| `settings-key-notices` | `settings.conf` `local_key_notice_to` |
+| `aws-spending-guard-alerts` | `send.conf` `failed_lookup_owners` entry for `aws-spending-guard` |
+| `vault-save-alerts` | Available for vault save alerts |
+| `build-reading-alerts` | The build queue alert for an unreadable memory reading |
+
 `Kind` is `Literal["showrunner", "unit", "worker", "producer", "session"]`.
 A session has `StaffRoot` as its parent.
 Its `launch_folder` field records where it starts.
@@ -264,6 +294,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/bevy_upgrade/bevy_upgrade.py` | read | snapshot |
 | `scripts/bevy_upgrade/cli_test_support.py` | write | native_id, update_current_session |
 | `scripts/bevy_upgrade/upgrade_schedule.py` | read | snapshot |
+| `scripts/aws_target/config.py` | read | Duty is the type of the alert recipient settings. |
 | `scripts/build_targets/working_set.py` | read | local_snapshot |
 | `scripts/build_hold/build_hold.py` | read | snapshot, initial_snapshot, by_id, by_member_reference; holder keys are fixed staff ids, and the current name, session and message address come from the row |
 | `scripts/build_hold/owning_session.py` | read | local_snapshot, OpenRun; `run_resolution` matches the run folder to a row's open run and takes its current session |
@@ -273,7 +304,8 @@ The shared pane launch builder uses `set_home`.
 | `scripts/build_queue/build_queue.py` | read | caller_identity |
 | `scripts/build_queue/admission_records.py` | read | caller_identity |
 | `scripts/build_queue/admission_client.py` | read | snapshot, by_id, StaffId; resolve BUILDLOG_OWNER_STAFF_ID only when the caller has no session identity |
-| `scripts/build_queue/admission_service.py` | read | local_snapshot, by_member_reference, unit_by_worktree, by_worktree |
+| `scripts/build_queue/admission_service.py` | read | local_snapshot, by_member_reference, unit_by_worktree, by_worktree; Duty names the build reading alert duty |
+| `scripts/build_queue/admission_test_support.py` | read | StaffId, StaffRow; the fixture holder of the build reading alert duty, and the fixture staff row that a machine permission test names (List 2602) |
 | `scripts/build_queue/named_machines.py` | read | local_snapshot, by_current_session, native_id, StaffRow; the staff kind of the Claude session on a queue caller's process chain (List 845) |
 | `scripts/build_queue/kill_action.py` | read | snapshot, by_current_session, parent_of. Find the run owner and the recipient for the Kill notice. |
 | `scripts/build_queue/memory_feed.py` | read | supplied_snapshot, StaffId, by_member_reference, by_id, unit_by_worktree, by_worktree |
@@ -315,7 +347,6 @@ The shared pane launch builder uses `set_home`.
 | `scripts/hooks/goal_card.py` | read | Reads staff.json for the current session. StaffRow.from_json, StaffSnapshot, active |
 | `scripts/hooks/herdr_tab_title.py` | read | snapshot |
 | `scripts/hooks/hook_dispatch.py` | read | local_by_current_session, StaffSnapshot, Paused, OpenRun. Reads the director's pause and run state. |
-| `scripts/hooks/idle_update.py` | read | StaffSnapshot and Kind (types); the prompt hook passes the row |
 | `scripts/hooks/post-tool-use-sendmessage-miss.py` | read | snapshot |
 | `scripts/hooks/review_hold_delivery.py` | read | StaffSnapshot (type), RetiredProducer; key_in gives a producer row its message group key |
 | `scripts/hooks/session-start-review-hold.py` | read | local_snapshot, StaffSnapshot; imports a legacy review hold of the session's producer row |
@@ -370,18 +401,22 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/broadcast.py` | read | initial_snapshot supplies producer membership. StaffUnreadable reports a failure to read it. |
 | `scripts/production/census.py` | read | StaffId |
 | `scripts/production/change_review.py` | read | snapshot |
-| `scripts/production/change_routing.py` | read | staff.json path |
+| `scripts/production/change_review_test_support.py` | write | fixture_member calls ensure for the List keeper |
+| `scripts/production/change_routing.py` | read | duty_holder and resolve_member_reference select the document fallback. authority_snapshot checks if an alert is necessary. |
 | `scripts/production/codex_hard_stop.py` | read | runtime_id identifies a Mac Claude process's session to protect it during a move. |
 | `scripts/production/completion_receipt.py` | read | native_id |
 | `scripts/production/delivery_state.py` | read | staff.json path |
 | `scripts/production/demote_showrunner.py` | write | by_id, change_director, cli_result, move, operation, snapshot |
 | `scripts/production/document_job.py` | read and write | snapshot, resolve_owner, resolve_document_job, publish_document_job, publish_document_job_reply, retire_document_job, delivery_recorded |
+| `scripts/production/duty_alert.py` | read | Duty, snapshot, duty_holder, resolve_member_reference, active |
+| `scripts/production/exclusions_check.py` | read | snapshot, find |
 | `scripts/production/fake_showrunner.py` | write | native_id, update_current_session |
 | `scripts/production/fake_ssh.py` | read | staff.py command path; the fake ssh checks that a remote call runs the staff script |
 | `scripts/production/fake_unit_host.py` | read | by_path |
 | `scripts/production/footer_counts.py` | read | snapshot |
 | `scripts/production/investigation.py` | read | snapshot, by_current_session and by_id find the caller and the owner of an investigation |
 | `scripts/production/investigation_items.py` | read | snapshot routes each moved investigation to the owner of its List item |
+| `scripts/production/land_queue.py` | read | StaffId identifies the keeper in a List item reference. |
 | `scripts/production/list_exchange.py` | read | StaffId and StaffSnapshot identify the participants in a List exchange. |
 | `scripts/production/waiting_why.py` | read | snapshot supplies the filer name for missing Waiting reasons |
 | `scripts/production/live_units.py` | read | snapshot |
@@ -416,6 +451,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/record_store.py` | read | none (StaffId type for the record owner folder) |
 | `scripts/production/rename_test_support.py` | write | find, native_id, operation, set_worktree, update_current_session |
 | `scripts/production/rename_unit_test_support.py` | read | snapshot |
+| `scripts/production/repair_l2633_requesters.py` | read | `snapshot`, `caller_identity`, and `by_current_session` verify the caller. `resolve_member_reference` and `page_name` identify and name the requesters. |
 | `scripts/agents/producer_lifecycle.py` | read | initial_snapshot, slot_operation, validate_name; StaffRow, StaffSnapshot, LiveDoc and PresentWorktree types; add-producer checks the name and the free row before first start |
 | `scripts/production/session_labels.py` | read | snapshot |
 | `scripts/production/session_pane.py` | read | authority_snapshot, resolve_owner, resolve_native_owner, require_current_owner |
@@ -444,6 +480,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/unit_queue.py` | read | local_snapshot, by_current_session, caller_identity, StaffId |
 | `scripts/production/unit_status.sh` | read | snapshot |
 | `scripts/production/unit_status_test_support.py` | write | set_doc, set_worktree |
+| `scripts/production/unrouted_alert.py` | read | StaffSnapshot supplies the current duty holder after the route check. |
 | `scripts/production/update_registration.py` | write | Reads the staff row. `publish_owner` records ownership during Codex test-role registration. |
 | `scripts/production/update_registration_test_support.py` | write | by_id, initial_snapshot, set_doc |
 | `scripts/production/waiting.py` | read | snapshot |
@@ -452,6 +489,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/worker_admission.py` | write | by_current_session, ensure_worker with the design claim, native_id, runtime_id, resolve_native_owner, snapshot, update_current_session |
 | `scripts/production/worker_capacity.py` | read | snapshot, local_snapshot, WorkerName.parse, CodexBackend; staff writes go through restart.stop_row and worker_panes.close |
 | `scripts/review_links/accounts_page.py` | read | local_snapshot, by_id, native_id and row_activity show the retry button only for a free failed move member |
+| `scripts/review_links/alerts_page.py` | write | `snapshot` supplies receiver names and eligible staff. `move_duty` saves the selected holder. |
 | `scripts/production/worker_compaction_fixture.py` | read | snapshot; StaffId, StaffRow, StaffSnapshot and WorkerName types |
 | `scripts/review_links/branch_page.py` | read | snapshot, worktree_machine, by_id, by_current_session, caller_identity; session_staff.RowResolver reads branches and production docs |
 | `scripts/review_links/answer_sources.py` | read | snapshot and StaffSnapshot identify the owners of Review and List records. |
@@ -509,6 +547,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/agents/unit_staff_test_support.py` | read | staff.json path |
 | `scripts/statusline/adhoc_items.py` | read | local_by_current_session; keys the open review count file by the staff ID |
 | `scripts/statusline/assignment.py` | read | StaffRow.from_json, StaffSnapshot |
+| `scripts/statusline/codex_footer.py` | read | `record_path` supplies the local staff file path to the shared footer reader. |
 | `scripts/statusline/counts_row.py` | read | record_path, by_id, parent_of, StaffId (StaffRefused exception) |
 | `scripts/statusline/statusline.sh` | read | staff.json (shell) |
 | `scripts/style/add_style.py` | read | snapshot, LiveDoc, WrappedDoc |
@@ -537,7 +576,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/worktree/worktrees.py` | read | snapshot, StaffSnapshot, StaffAbsent, StaffRefused |
 | `~/rust/cargo-liner-handler/crates/cargo-handler/src/census/hierarchy.rs` | read | StaffFileReader reads staff.json (Rust, direct) |
 
-The table has 294 accessor rows (50 write, 243 read, and 1 owner).
+The table has 293 accessor rows (50 write, 242 read, and 1 owner).
 
 ## Approved copies
 
@@ -561,6 +600,7 @@ Both `Herdr._codex_launch` and `pane_record.seed` use this method.
 
 An old staff record can contain a removed worktree with a `ParkedBranch` or `BranchUnrecorded`.
 Production wrap saves the branch before it removes the worktree.
+Wrap checks the showrunner and all units for duties before it removes worktrees or branches.
 Wrap, deferred retirement, and demotion read branch names from the staff row, the wrap record, and the retirement journal.
 Git checks the local ref and the fetch origin ref for each name.
 The local merge tip or the published merge tip can prove that a branch is merged.
@@ -590,3 +630,12 @@ Several worktrees can share one Git repository.
 Staff, disk, and the ordinary Git registration cannot then prove which unit owns the destination.
 The native lock supplies this identity without a move journal.
 `staff.folder_move_path` and the folder move journal are removed.
+
+## List 2392 deployment cleanup
+
+After deployment, run this command once on each host that used the old prompt hook.
+The hook used the default state folder; give its absolute path.
+
+```sh
+rm -rf -- "$HOME/.local/state/conversation-pause/idle-update"
+```

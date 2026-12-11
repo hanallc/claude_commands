@@ -15,6 +15,36 @@ from scripts.review_links import console_tune
 
 
 class BuildLimitSaveTests(unittest.TestCase):
+    def test_target_switch_saves_without_changing_any_lane_quota(self) -> None:
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = fixture_git_environment(directory)
+        _ = subprocess.run(["git", "init", "-q", str(directory)], env=env,
+                           check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        config = directory / "build_targets.conf"
+        lanes = "lanes.mac-linux.claude_commands=1\nlanes.mac-linux.hana=1\nlanes.natedev.hana=4\n"
+        key = "enabled.mac-linux"
+        _ = config.write_text(f"# one of: on, off\n{key}=on\n{lanes}", encoding="utf-8")
+        with (mock.patch.dict("os.environ", {**env, "CONF_DIR": str(directory),
+                                             "XDG_STATE_HOME": str(directory / "state"), "USER_ZONE": "UTC"}),
+              mock.patch.object(live_settings, "start_readers"), mock.patch.object(live_settings, "write_mac"),
+              mock.patch.object(console_tune, "publish_build_limit", side_effect=publish_fixture_limit)):
+            self.assertIsInstance(console_tune.save("builds", key, "0", shown_value="on").result, console_tune.Refused)
+            for old, new, expected in (("on", "off", target_config.ClosedLane()),
+                                       ("off", "on", target_config.CappedLane(1))):
+                with self.subTest(value=new):
+                    saved = console_tune.save("builds", key, new, shown_value=old)
+                    self.assertIsInstance(saved.result, console_tune.Saved)
+                    self.assertEqual(saved.live, conf.UsableLiveValue(new))
+                    conflict = console_tune.save("builds", key, new, shown_value=old)
+                    self.assertIsInstance(conflict.result, console_tune.SaveConflict)
+                    self.assertEqual(conflict.live, saved.live)
+                    registry = conf.read("build_targets")
+                    for repository in ("claude_commands", "hana"):
+                        self.assertEqual(target_config.enabled_lane_limit(registry, "mac-linux", repository), expected)
+                    self.assertEqual(config.read_text(encoding="utf-8"), f"# one of: on, off\n{key}={new}\n{lanes}")
+            with waiting_rows.locked_journal(waiting_rows.journal_path()) as journal:
+                self.assertEqual([(change.key, change.value) for change in journal.changes], [(key, "off"), (key, "on")])
+
     def test_hana_gpu_base_settings_save_with_gpu_test_children(self) -> None:
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         env = fixture_git_environment(directory)
@@ -142,6 +172,10 @@ class BuildLimitSaveTests(unittest.TestCase):
                 self.assertIn(f"{key}=5", config.read_text(encoding="utf-8"))
 
 
-def publish_fixture_limit(key: str, value: str, shown_value: str, local_time: str) -> console_tune.Saved:
-    console_tune.stage_build_limit(key, value, shown_value, local_time)
+def publish_fixture_limit(key: str, value: str, shown_value: str,
+                          local_time: str) -> console_tune.Saved | console_tune.BuildLimitChanged:
+    try:
+        console_tune.stage_build_limit(key, value, shown_value, local_time)
+    except console_tune.BuildLimitChanged as conflict:
+        return conflict
     return console_tune.Saved()

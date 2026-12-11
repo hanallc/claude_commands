@@ -84,7 +84,6 @@ from scripts.agents import remote
 from scripts.alerts import switch
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT_FLAG, DailyLimitScope,
                                            daily_limit_scope)
-from scripts.aws_target.gate_pin import BOX_TYPE_FLAG, NO_PIN, REGION_FLAG, GatePin, gate_pin
 from scripts.lib import process_group
 from scripts.lib.process_start import Started, Unreadable, Zombie, process_start
 from scripts.copies import copies
@@ -122,6 +121,10 @@ from scripts.test_times import gate_record
 from scripts.build_queue import admission_client, admission_records, admission_wire, placement  # noqa: E402
 from scripts.build_queue.placement import MAC_LINUX_NO_ANSWER, MAC_LINUX_START_UNCONFIRMED
 from scripts.build_queue import progress_profile
+from scripts.build_queue.step_estimator import (
+    MEMORY_PEAK_MARGIN, NIGHTLY_TYPE_DIRS, TYPE_PEAKS_FILE, read_measures as read_measures,
+    type_check_reservation_mib,
+)
 from scripts.build_queue.admission_client import (  # noqa: E402
     AdmissionHoldCheck, OuterReservation, cpu_pool_path, outer_reservation, step_identity,
 )
@@ -145,13 +148,9 @@ RELEASE_LOCK_WAIT_S = 60
 # basedpyright resolves bpy with these Blender stubs.
 # Later versions report diagnostics in bake_textures.py.
 TYPECHECK_REQUIREMENTS = ("fake-bpy-module==20260822",)
-NIGHTLY_TYPE_DIRS = ("scripts",)
 # A types-only run selects no test module.
 NO_TEST_MODULES = SelectedModules(())
 NIGHTLY_TYPE_DIAGNOSTIC_LINES = 20
-# An unrecorded type job keeps its own fallback; recorded jobs all use one margin.
-TYPES_MEMORY_MIB = 3072
-MEMORY_PEAK_MARGIN = 1.2
 # Report a module when its runtime exceeds this factor and the floor above its recent median.
 # On 2026-10-19, one module increased from 49 s to 1264 s without a report.
 # Four tests each reached a 300 s timeout. System load alone changed runtime by about 2x.
@@ -213,9 +212,6 @@ class GateArguments(argparse.Namespace):
     prepared_copy: bool = False
     # nate's words for a run outside daily_limit_usd; empty for a run that the daily limit counts.
     daily_limit_words: str = ""
-    # The box type and region that one AWS run takes (List 931); empty keeps the normal ranking.
-    box_type_pin: str = ""
-    region_pin: str = ""
 
 
 class NightlyRunState(Enum):
@@ -367,18 +363,17 @@ class RunningGateJob:
 
 @dataclass(frozen=True)
 class RecordedJobPeaks:
-    """Peaks from before this run, used to size every job's reservation."""
+    """Size module jobs from recorded peaks and use the calculated type reservation."""
     modules_mib: dict[str, float]
-    types_mib: dict[str, float]
-    types_key: str
+    type_reservation_mib: float
 
     def reservation_mib(self, job: GateJobRequest) -> float:
         if job.kind is GateJobKind.TYPE_CHECK:
-            peaks, key, fallback_mib = self.types_mib, self.types_key, float(TYPES_MEMORY_MIB)
-        else:
-            peaks, key = self.modules_mib, f"{job.suite}/{job.module}"
-            fallback_mib = max(peaks.values()) * MEMORY_PEAK_MARGIN if peaks else float(UNRECORDED_MODULE_RESERVATION_MIB)
-        return peaks[key] * MEMORY_PEAK_MARGIN if key in peaks else fallback_mib
+            return self.type_reservation_mib
+        if not self.modules_mib:
+            return float(UNRECORDED_MODULE_RESERVATION_MIB)
+        peak_mib = self.modules_mib.get(f"{job.suite}/{job.module}")
+        return (max(self.modules_mib.values()) if peak_mib is None else peak_mib) * MEMORY_PEAK_MARGIN
 
 
 @dataclass
@@ -567,7 +562,7 @@ def tell_memory_stop(repo: Path, job: RunningGateJob, limit_gib: float,
         text = (f"{mode.value} gate {branch} checkpoint {checkpoint}.\n"
                 f"{job.suite}/{job.module} stopped at {job.peak_memory_mib / 1024:.3f} GiB; "
                 f"limit {limit_gib:g} GiB; {action}.")
-        sent = subprocess.run(session_send.send_argv("--to", "sdlc", "--from", "gate", "--text", text),
+        sent = subprocess.run(session_send.send_argv("--to", "sdlc", "--from", "gate", "--text", text, urgent=False),
                               stdin=subprocess.DEVNULL, capture_output=True, text=True,
                               check=False, timeout=send_budget.seconds())
         if sent.returncode:
@@ -1267,7 +1262,8 @@ def install_type_checker(requirement: str) -> Path | str:
     launcher = folder / "basedpyright"
     started = time.monotonic()
     try:
-        heap_mib = conf.read("gate").whole("type_checker_heap_mib")
+        # Refuse guest setup if the type check cannot read its heap setting.
+        _ = conf.read("gate").whole("type_checker_heap_mib")
         shutil.rmtree(folder, ignore_errors=True)
         folder.mkdir(parents=True)
         built = subprocess.run([os.environ.get("GATE_UV", "uv"), "pip", "install", "--no-deps", "--target",
@@ -1276,8 +1272,7 @@ def install_type_checker(requirement: str) -> Path | str:
         if built.returncode:
             return failure_detail(built)
         # Real store paths, so the launcher needs no profile link inside the job sandbox.
-        script = shlex.join([os.path.realpath(node), f"--max-old-space-size={heap_mib}",
-                            str(packages / "basedpyright" / "index.js")])
+        script = shlex.join([os.path.realpath(node), str(packages / "basedpyright" / "index.js")])
         _ = launcher.write_text(f'#!{os.path.realpath(shell)}\nexec {script} "$@"\n')
         launcher.chmod(0o755)
     except (conf.Unusable, OSError, subprocess.TimeoutExpired) as error:
@@ -1327,17 +1322,6 @@ def typecheck_python() -> Path | str:
         _ = stamp.write_text(wanted)
         print(f"Type-check venv built: {venv}", flush=True)
         return python
-
-
-def read_measures(path: Path) -> dict[str, float]:
-    try:
-        value = cast(object, json.loads(path.read_text()))
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(value, dict):
-        return {}
-    return {key: float(seconds) for key, seconds in cast(dict[object, object], value).items()
-            if isinstance(key, str) and isinstance(seconds, (int, float)) and seconds >= 0}
 
 
 def read_history(path: Path) -> dict[str, list[float]]:
@@ -2306,6 +2290,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         settings = conf.read("gate")
         rerun_limit = settings.whole("rerun.max_failed_modules")
         memory_stop_reruns = settings.whole("memory_stop_reruns") if shared else 0
+        type_heap_mib = settings.whole("type_checker_heap_mib") if type_dirs else 0
     except conf.Unusable as error:
         raise GateRefused(str(error)) from error
     if shared:
@@ -2408,12 +2393,13 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     cpu_path = state_directory / "module_cpu_seconds.json"
     cpu_measures = read_measures(cpu_path) if shared else {}
     run_cpu: dict[str, float] = {}
-    types_peaks_path = state_directory / "types_peak_mib.json"
+    types_peaks_path = state_directory / TYPE_PEAKS_FILE
     types_peaks = read_measures(types_peaks_path) if shared else {}
     types_key = " ".join(type_dirs)
     module_peaks_path = state_directory / "module_peak_mib.json"
     module_peaks = read_measures(module_peaks_path) if shared else {}
-    recorded_peaks = RecordedJobPeaks(module_peaks.copy(), types_peaks.copy(), types_key)
+    type_reservation_mib = type_check_reservation_mib(type_heap_mib, types_peaks.get(types_key, 0.0)) if type_dirs else 0.0
+    recorded_peaks = RecordedJobPeaks(module_peaks.copy(), type_reservation_mib)
     slow_modules: list[str] = []
     history_path = state_directory / "module_history.json"
     history = read_history(history_path) if shared else {}
@@ -2721,6 +2707,8 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                                            else test_module_environment(root, environment))
                         if request.kind is GateJobKind.TYPE_CHECK:
                             _ = job_environment.pop("BUILDLOG_LIVE_MEMORY_TRIPWIRE", None)
+                            node_options = job_environment.get("NODE_OPTIONS", "")
+                            job_environment["NODE_OPTIONS"] = f"{node_options} --max-old-space-size={type_heap_mib}".strip()
                         argv = ([os.environ.get("GATE_BASEDPYRIGHT", "basedpyright"), "--pythonpath", str(types_python),
                                  *type_dirs]
                                 if request.kind is GateJobKind.TYPE_CHECK else
@@ -3081,7 +3069,8 @@ def promote(args: GateArguments, *, release_lock_wait_s: float = RELEASE_LOCK_WA
 
         try:
             if args.legacy_direct_main:
-                published = promotion.publish_legacy_main(source, target, install)
+                published = promotion.publish_legacy_main(source, target, install,
+                                                          change_review.production_doc(args.production))
             else:
                 document = change_review.production_doc(args.production)
                 published = promotion.publish(promotion.CollectedCi(document), source, args.merge_branch, target, install)
@@ -3276,7 +3265,8 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
         raise GateRefused("merge checkout has uncommitted tracked changes")
     if checked_git(repo, "branch", "--show-current") != args.merge_branch:
         raise GateRefused("checkout is not on the merge branch")
-    fetch_branches(repo, args.merge_branch, args.unit_branch)
+    # List 2607: the record cut reads origin/main, so main is fresh before the first record write.
+    fetch_branches(repo, args.merge_branch, args.unit_branch, "main")
     baseline = checked_git(repo, "rev-parse", "HEAD")
     checkpoint = checked_git(repo, "rev-parse", "--verify", "--end-of-options", f"{args.checkpoint}^{{commit}}")
     origin = f"origin/{args.merge_branch}"
@@ -3296,6 +3286,18 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
         raise GateRefused(str(error)) from error
     if refused := change_review.missing(commits):
         raise GateRefused(f"{change_review.refusal_summary(refused)}. {change_review.HELD_NEXT_STEP}")
+    from scripts.production import merge_records
+
+    message = f"Merge {args.unit} {args.phase} ({args.checkpoint}) into {args.merge_branch}\n\n{args.body}"
+    try:
+        items = merge_records.delivery_items(repo, merge_records.DeliveryKind.MERGE, checkpoint, pre_merge,
+                                             phase=str(args.phase), subject=message)
+    except merge_records.MergeRecordRefused as error:
+        raise GateRefused(str(error)) from error
+    if len(items) == 1:
+        trailer = f"{change_review.WORK_ITEM_TRAILER}: {items[0]}"
+        if trailer not in message.splitlines():
+            message += f"\n\n{trailer}"
     producer = change_review.unit_producer(args.unit)
     if review_list is not None:
         try:
@@ -3313,7 +3315,6 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
             behavior_check.require_review(change)
         except (behavior_check.BehaviorCheckError, OSError) as error:
             raise GateRefused(str(error)) from error
-    subject = f"Merge {args.unit} {args.phase} ({args.checkpoint}) into {args.merge_branch}"
     recovery = ACTIVE_GATE_RECOVERY.get()
     merged = ""
     if isinstance(recovery, GateRecovery):
@@ -3324,23 +3325,31 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
     try:
         hold.wait_until_free()
         receipt = push_record_path(repo, "checkpoint", origin + ":" + checkpoint)
-        message = f"{subject}\n\n{args.body}"
         merged = merge_for_gate(repo, checkpoint, message)
         if isinstance(recovery, GateRecovery):
             recovery.rollback_head = merged
             recovery.save()
         if isinstance(producer, str):
             change_review.record_merge_producer(change_review.KnownMergeProducer(merged, producer))
+        if git(repo, "rev-parse", "--verify", "-q", f"{merged}^2").stdout.strip() != checkpoint:
+            # A retry can leave HEAD on a commit that is not this merge; its hash must not go on the record.
+            raise GateRefused(f"HEAD {merged[:10]} is not the merge of {checkpoint[:10]}; no delivery record was written")
+        try:
+            deliveries = merge_records.record_delivery(repo, merge_records.DeliveryKind.MERGE, checkpoint,
+                f"{merged}^1", merged, str(args.merge_branch), phase=str(args.phase), subject=message)
+        except merge_records.MergeRecordRefused as error:
+            raise GateRefused(str(error)) from error
+        item = admission_records.ItemRecord(deliveries[0].item, "DELIVERY_RECORD")
         if merged != baseline:
             write_push_record(receipt, RecordedPush(baseline, merged, checkpoint))
         previous_unit = os.environ.get(admission_records.BUILDLOG_UNIT)
         os.environ[admission_records.BUILDLOG_UNIT] = args.unit
         try:
-            with admission_records.default_owner(args.unit), gate_suite_target(args, repo, target) as assigned:
+            with (copies.export_item(item), admission_records.default_owner(args.unit),
+                  gate_suite_target(args, repo, target) as assigned):
                 suites = run_gate_suites(repo, module_time_limit_s=float(args.module_time_limit_s),
                                          source="checkpoint", full=args.full, gate_job=args.gate_job, target=assigned,
-                                         daily_limit=daily_limit_scope(args.daily_limit_words),
-                                         pin=gate_pin(args.box_type_pin, args.region_pin))
+                                         daily_limit=daily_limit_scope(args.daily_limit_words))
         finally:
             if previous_unit is None:
                 _ = os.environ.pop(admission_records.BUILDLOG_UNIT, None)
@@ -3380,7 +3389,22 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
         recovery.rollback = ""
         recovery.save()
     if args.legacy_direct_main:
-        _ = land_main.push_to_origin(repo, "main", checked_git)
+        from scripts.production.checkpoint_gate import Stop as ChangesStop
+        try:
+            promotion.add_changes(repo, change_review.production_doc(args.production), "main", merged)
+        except ChangesStop as error:
+            raise GateRefused(f"{error}; the merge is not pushed") from error
+        try:
+            _ = land_main.push_to_origin(repo, "main", checked_git)
+        except Exception:
+            # Opus read round 2, point 2: a push that the remote took before the error is on main, so its
+            # entries stay. When origin cannot be read, they stay too: an entry off main shows "not on main".
+            if reached_origin_main(repo, merged):
+                print(f"change review: {merged[:change_review.SHORT]} may be on main; its entries stay", flush=True)
+            else:
+                for line in change_review.take_back_changes([merged], change_review.production_doc(args.production)):
+                    print(line, flush=True)
+            raise
     else:
         from scripts.production.checkpoint_gate import Stop
         try:
@@ -4514,8 +4538,7 @@ def nightly(args: GateArguments, clone: Path) -> int:
             with gate_suite_target(args, clone, target) as assigned:
                 run = run_gate_suites(clone, NIGHTLY_TYPE_DIRS, module_time_limit_s=args.module_time_limit_s,
                                       full=True, gate_job=args.gate_job, target=assigned, nightly_types=True,
-                                      daily_limit=daily_limit_scope(args.daily_limit_words),
-                                      pin=gate_pin(args.box_type_pin, args.region_pin))
+                                      daily_limit=daily_limit_scope(args.daily_limit_words))
         except GatePlacementIncomplete:
             raise
         except (GateRefused, first_step.FirstStepRefused, OSError, subprocess.SubprocessError) as error:
@@ -4610,7 +4633,7 @@ def gate_placement_targets(args: GateArguments, source: Path) -> placement.GateT
     from scripts.build_targets.gate_targets import home_only_reason
 
     # A direct gate cannot take AWS, so it keeps natedev and Mac Linux while AWS is on.
-    requested = first_step.gate_targets(args.command, source, aws_first=False)
+    requested = first_step.gate_targets(args.command, source)
     if not requested.names:
         return requested
     flag = gate_natedev_only_flag(args.command)
@@ -4774,6 +4797,17 @@ class MacLinuxTookNoRun(GateTookNoRun):
     """The assigned Mac Linux guest did not start the tests."""
 
 
+def reached_origin_main(repo: Path, merged: str) -> bool:
+    """Whether origin main may hold the merge: True when it does, and when origin cannot be read."""
+    from scripts.production import change_review
+
+    fetched = subprocess.run(["git", "-C", str(repo), "fetch", "-q", "origin", "main"],
+                             capture_output=True, text=True, check=False)
+    if fetched.returncode != 0:
+        return True
+    return change_review.on_main(repo, merged)
+
+
 def raise_gate_cleanup_failure(error: GatePlacementIncomplete, cleanup_error: Exception, action: str) -> NoReturn:
     detail = str(cleanup_error) or type(cleanup_error).__name__
     raise type(error)(f"{error}\n{action} failed. {detail}") from cleanup_error
@@ -4826,8 +4860,7 @@ class AssignedCloudGateRoute(Protocol):
     def route(self, repo: Path, *, mode: SuiteMode, full: bool,
               module_time_limit_s: float, selected: AllModules | TreeSelection,
               gate_job: StepJob | GateJobNotRecorded, type_dirs: Sequence[str],
-              assignment: placement.PlacementAssignment, daily_limit: DailyLimitScope,
-              pin: GatePin) -> GateRun | str: ...
+              assignment: placement.PlacementAssignment, daily_limit: DailyLimitScope) -> GateRun | str: ...
 
 
 class MacLinuxGateRoute(Protocol):
@@ -4877,14 +4910,8 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
                     mode: SuiteMode = SuiteMode.GATE,
                     gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED,
                     target: GateTarget, nightly_types: bool = False, named: Sequence[str] = (),
-                    types_only: bool = False, daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
-                    pin: GatePin = NO_PIN) -> GateRun:
-    """Run the test selection on the assigned target. With types_only, run the type check and no test module.
-
-    A pinned run takes only an AWS assignment, so it never runs on another machine.
-    """
-    if pin.pinned and not isinstance(target, AwsGateAssignment):
-        raise GateRefused(f"gate.py {pin.words()} runs only on AWS, and the queue gave this run no AWS assignment")
+                    types_only: bool = False, daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> GateRun:
+    """Run the test selection on the assigned target. With types_only, run only the type check."""
     def run_local(types: Sequence[str]) -> GateRun:
         return run_suites(repo, types, module_time_limit_s, source=source, full=full, mode=mode)
 
@@ -4914,7 +4941,7 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
             outcome = cloud_route().route(repo, mode=mode, full=full, module_time_limit_s=module_time_limit_s,
                                           selected=selection, gate_job=gate_job,
                                           type_dirs=type_dirs if types_only else (),
-                                          assignment=assignment, daily_limit=daily_limit, pin=pin)
+                                          assignment=assignment, daily_limit=daily_limit)
         except AwsGateTookNoRun as error:
             claim = placement.assigned_claim_reference(assignment)
             try:
@@ -5112,7 +5139,7 @@ def tell_time_limit(owner: str, repo: Path, run: GateRun) -> None:
     try:
         # The text goes on stdin: an argument has a size limit that a long report passes.
         sent = subprocess.run(session_send.send_argv("--to", owner, "--from", "gate",
-                              "--key", f"gate-time-limit:{repo}"),
+                              "--key", f"gate-time-limit:{repo}", urgent=False),
                               input=time_limit_notice(run, gate_output_path()), capture_output=True, text=True,
                               check=False, timeout=send_budget.seconds())
         if sent.returncode:
@@ -5160,8 +5187,7 @@ def run_tests_only(args: GateArguments, mode: SuiteMode, target: GateTarget) -> 
                 owner if isinstance(caller, admission_records.OwnerNotGiven) else ""))
             result = run_gate_suites(repo, module_time_limit_s=args.module_time_limit_s, full=args.full,
                                      mode=mode, gate_job=args.gate_job, target=target, named=args.modules,
-                                     daily_limit=daily_limit_scope(args.daily_limit_words),
-                                     pin=gate_pin(args.box_type_pin, args.region_pin))
+                                     daily_limit=daily_limit_scope(args.daily_limit_words))
             if result.time_limit_report:
                 tell_time_limit(owner, repo, result)
             record_main_red(repo, result)
@@ -5218,10 +5244,6 @@ def parse_gate_arguments(arguments: Sequence[str], parser: argparse.ArgumentPars
                             help="promote origin/<merge-branch> to main and the Mac with a collected CI verdict")
     _ = parser.add_argument(OUTSIDE_DAILY_LIMIT_FLAG, dest="daily_limit_words", default="",
                             help="nate's words that put this run outside daily_limit_usd; monthly_limit_usd still counts it")
-    _ = parser.add_argument(BOX_TYPE_FLAG, dest="box_type_pin", default="",
-                            help="launch only this AWS box type; the type must be in the deployed stack")
-    _ = parser.add_argument(REGION_FLAG, dest="region_pin", default="",
-                            help="launch only in this AWS region; the region must be in the cloud_gate regions")
     args = parser.parse_args(arguments, namespace=GateArguments(repo=repo_default))
     if args.affected and (args.tests_only or args.nightly or args.promote_only or args.promote):
         parser.error("--affected cannot be combined with --tests-only, --nightly or promotion")
