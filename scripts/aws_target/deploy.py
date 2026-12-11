@@ -701,11 +701,12 @@ class Deployment:
         self._confirm_preparation(settings, parameters)
 
     @contextmanager
-    def _require_account_stack(self, command: str) -> Generator[None]:
-        with ledger_writer(self.directory), account_stack_lock(self.directory) as access:
+    def _require_account_stack(self, command: str, *, writes_ledger: bool = True) -> Generator[None]:
+        with account_stack_lock(self.directory) as access:
             if access is LockResult.BUSY:
                 raise DeploymentRefused(f'{command}: Gate launches hold the AWS account lock. Try again in a minute.')
-            yield
+            with ledger_writer(self.directory) if writes_ledger else nullcontext():
+                yield
 
     def cpu_gate_image(self, result: Path, *, approve_resources: bool = False) -> bool:
         """Register the built CPU gate image in Ohio."""
@@ -1822,7 +1823,7 @@ class Deployment:
         """Preview the approved gate update in configured region order."""
         if not isinstance(self.mode, plan_run.PlanRun):
             raise DeploymentRefused('The gate plan requires the plan identity.')
-        with self._require_account_stack('up --workload gates --plan'):
+        with self._require_account_stack('up --workload gates --plan', writes_ledger=False):
             self._gate_plan_locked(self.mode)
 
     def _gate_plan_locked(self, plan: plan_run.PlanRun) -> None:
