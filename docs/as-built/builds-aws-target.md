@@ -206,7 +206,11 @@ It passes when every region passes.
 
 `aws_target.py serve` supervises bounded `tick` child processes for the existing `aws-target.service`.
 Each child refreshes the account charges while an AWS target is on.
-`refresh_interval_s` sets the pause between ticks. `refresh_timeout_s` bounds each child.
+The service starts a tick at once.
+`account_refresh_interval_seconds` sets the pause between ticks.
+The service checks the AWS switches each second and ends the pause when AWS turns on.
+If AWS turns on during a tick, the service starts the next tick at once.
+`account_refresh_timeout_seconds` limits each child process.
 When AWS refuses the key itself (`KEY_REFUSED_CODES` in `aws_cli.py`, such as `AuthFailure`), the child writes `key_refused.json` in the account directory and stops.
 While that record exists, each child makes no AWS call.
 The hourly job also makes no AWS call while the record exists.
@@ -245,6 +249,13 @@ The row returns to green when all regions pass.
 
 Run `scripts/lib/py scripts/aws_target/aws_target.py cpu-gate-image-preview` to print the current result.
 The preview sends no message and saves no alert state.
+
+### AWS page read alert
+
+Alert 69 sends routine notices to the `aws-notices` duty holder.
+Each publication groups new AWS page read failures into one notice.
+It groups recovered reads into one recovery notice.
+A read stays failed until a good read clears it.
 
 Every AWS launch uses a one-time Spot request that terminates its box. `test_one_time_spot.py` checks the gate template and the launch calls.
 
@@ -537,9 +548,12 @@ A closed journal prevents a late worker from reserving spend or starting a box.
 Queue recovery makes no AWS call.
 A booking without a saved launch request can close while the journal lock excludes workers.
 A request has one current AWS dispatch across worktrees.
-A repeat can start cleanup after the earlier caller ends if the queue grants a slot.
-An open booking can block the grant until the recovery fix lands.
-The repeat launches only after the ledger records the release and the journal confirms closure.
+A second caller waits in its own process and uses the current caller's verified result.
+The caller waits at `result_poll_s` intervals for up to the gate request lifetime.
+It releases the request lock and waits outside the checkout controller lock.
+`cloud_gate.py --check-request JOURNAL CLAIM_ID` checks the holder identity and result in the saved dispatch.
+The second caller can start cleanup after the current caller exits.
+It launches only if the current caller has no result and the journal confirms closure.
 The queue syncs the ledger directory before it records closure.
 If AWS might have accepted a launch, the worker keeps its first token until it confirms the result.
 An open reservation or an unconfirmed launch keeps the assignment current until local records confirm its end.
@@ -1150,6 +1164,8 @@ The hourly buildlog and image deployment commands start the publisher.
 Last read shows the time of the image read in the user's zone.
 Read now starts the same image read and refreshes the table.
 A failed read shows an error for that region. The next publish reads that region again.
+Read now saves the alert changes for the next regular publication.
+The regular publisher sends the grouped notices after it releases the page lock.
 Day, Week, Month and Year show costs by UTC period.
 The estimate divides the monthly snapshot price by the days in each month.
 The estimate counts the image's creation day through the current day.

@@ -18,6 +18,7 @@ from typing import cast, override
 import unittest
 from unittest import mock
 
+from scripts.alerts import aws_reads
 from scripts.aws_target import (
     aws_page, aws_target, cloud_gate, console_help, ledger, ledger_test_support, machines, quota_requests, run_cost, spot_table,
     teardown,
@@ -27,6 +28,7 @@ from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, StepJob
 from scripts.lib import conf, conf_reads
+from scripts.lib.file_lock import LockResult, exclusive
 from scripts.review_links.browser_test_support import Chrome, chrome_page_dom
 
 
@@ -99,8 +101,26 @@ class AwsPageQuotaHelpTests(ledger_test_support.CostFixture):
                 request = quota_requests.quota_request(status, Decimal(32), None, None)
                 self.assertEqual(aws_page.quota_request_columns(request, applied, 0), expected)
         reading = quota_requests.QuotaRequestReadFailed('fixture private diagnostic')
-        self.assertEqual(aws_page.quota_request_columns(reading, applied, 0),
-                         {'wanted': '—', 'request': 'not measured', 'age': '—', 'detail': 'request read failed'})
+        self.assertEqual(aws_page.quota_request_columns(reading, applied, 0), {
+            'wanted': '—', 'request': 'not measured', 'age': '—', 'detail': 'Quota request history read failed: other.',
+            'note': 'Quota request history read failed: other.',
+        })
+
+    def test_saved_quota_history_failures_show_the_cause(self) -> None:
+        applied = aws_page.AppliedQuotaUnavailable.NOT_MEASURED
+        for reading, cause in (
+            (quota_requests.QuotaRequestReadFailed('AccessDeniedException'),
+             'missing permission (servicequotas:ListRequestedServiceQuotaChangeHistoryByQuota)'),
+            (quota_requests.QuotaRequestReadFailed('missing permission (servicequotas:GetServiceQuota)'),
+             'missing permission (servicequotas:GetServiceQuota)'),
+            (quota_requests.QuotaRequestReadFailed('no credentials'), 'no credentials'),
+            (quota_requests.QuotaRequestReadFailed('timeout'), 'timeout'),
+            (quota_requests.QuotaRequestsNotMeasured('The AWS plan key is missing.'), 'no credentials'),
+            (quota_requests.QuotaRequestsNotMeasured('The quota request history deadline expired.'), 'timeout'),
+        ):
+            with self.subTest(reading=reading):
+                columns = aws_page.quota_request_columns(reading, applied, 0)
+                self.assertEqual(columns.get('detail'), f'Quota request history read failed: {cause}.')
 
     def test_future_quota_request_dates_have_unknown_age(self) -> None:
         now = ledger_test_support.instant('2026-01-15T12:00:00Z')
@@ -132,7 +152,13 @@ gpu_spot_quota_request_vcpus=32
 
 
 class AwsImageStorageTests(PageCostFixture):
-    def fixture_images(self, *, failing_regions: set[str] | None = None) -> tuple[int, AwsCli, list[tuple[str, ...]]]:
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        _ = self.enterContext(mock.patch.object(aws_reads, 'send_notice', return_value=True))
+
+    def fixture_images(self, *, failing_regions: set[str] | None = None,
+                       denied_snapshots: set[str] | None = None) -> tuple[int, AwsCli, list[tuple[str, ...]]]:
         now = ledger_test_support.instant('2026-02-02T12:00:00Z')
         if failing_regions is None:
             failing_regions = {'eu-west-1'}
@@ -174,6 +200,10 @@ class AwsImageStorageTests(PageCostFixture):
                     for _, image, name, created, _ in regional]}
             else:
                 self.assertEqual(operation, 'describe-snapshots')
+                if denied_snapshots is not None and region in denied_snapshots:
+                    return subprocess.CompletedProcess(arguments, 1, '',
+                        'An error occurred (UnauthorizedOperation) when calling the DescribeSnapshots operation: '
+                        + 'Fixture cannot perform ec2:DescribeSnapshots. Private diagnostic.')
                 snapshots = sorted(('snap-' + row[1], row[4]) for row in regional)
                 self.assertEqual(options, ('--owner-ids', 'self', '--snapshot-ids', *(name for name, _ in snapshots)))
                 reply = {'Snapshots': [{'SnapshotId': name, 'State': 'completed', 'StorageTier': 'standard',
@@ -266,7 +296,7 @@ class AwsImageStorageTests(PageCostFixture):
         failing = {'eu-west-1'}
         now, api, calls = self.fixture_images(failing_regions=failing)
         first = self.read_storage(now, api)
-        self.assertEqual(first['errors'], [{'region': 'eu-west-1', 'text': 'Image storage read failed.'}])
+        self.assertEqual(first['errors'], [{'region': 'eu-west-1', 'text': 'Image storage read failed: other.'}])
         self.assertEqual(len(calls), 6)
         calls.clear()
         failed = self.read_storage(now + 1, api)
@@ -281,6 +311,72 @@ class AwsImageStorageTests(PageCostFixture):
         calls.clear()
         _ = self.read_storage(now + 86400, api)
         self.assertEqual(sorted(call[4] for call in calls), ['us-east-2'] * 2 + ['us-west-2'] * 3)
+
+    def test_a_denied_snapshot_read_sends_one_notice_and_one_recovery(self) -> None:
+        denied = {'us-east-2'}
+        now, api, _ = self.fixture_images(failing_regions=set(), denied_snapshots=denied)
+        page_folder = self.root / 'page'
+        notices: list[tuple[str, str]] = []
+
+        def send(key: str, message: str, _settings: conf.ConfigRead) -> bool:
+            notices.append((key, message))
+            return True
+
+        with mock.patch.object(aws_reads, 'send_notice', side_effect=send):
+            page = aws_page.publish(self.state, now, page_folder, settings_path=self.settings, image_api=api).read_text()
+            self.assertIn('Image storage read failed: missing permission (ec2:DescribeSnapshots).', page)
+            self.assertNotIn('Private diagnostic', page)
+            self.assertEqual(len(notices), 1)
+            key, message = notices[0]
+            self.assertEqual(message,
+                'Image storage read in us-east-2 failed: missing permission (ec2:DescribeSnapshots).')
+            _ = aws_page.publish(self.state, now + 1, page_folder, settings_path=self.settings, image_api=api)
+        self.assertEqual(len(notices), 1)
+
+        # A new publisher uses the same saved outage.
+        restarted = AwsCli(api.profile, api.region, api.timeout_s, api.execute)
+        with mock.patch.object(aws_reads, 'send_notice', side_effect=send):
+            _ = aws_page.publish(self.state, now + 2, self.root / 'restart', settings_path=self.settings, image_api=restarted)
+            self.assertEqual(len(notices), 1)
+            denied.clear()
+            _ = aws_page.publish(self.state, now + 3, page_folder, settings_path=self.settings, image_api=restarted)
+            _ = aws_page.publish(self.state, now + 4, page_folder, settings_path=self.settings, image_api=restarted)
+        self.assertEqual(notices[1:], [(key + ':clear', 'Image storage read in us-east-2 works again.')])
+
+    def test_an_outage_in_all_eleven_regions_sends_one_notice_and_one_recovery(self) -> None:
+        regions = ('us-east-2', 'us-west-2', 'eu-north-1', 'eu-south-2', 'us-east-1', 'us-west-1',
+                   'eu-south-1', 'eu-west-1', 'eu-west-2', 'eu-west-3', 'eu-central-1')
+        failing: set[str] = set(regions)
+        now, api, _ = self.fixture_images(failing_regions=failing)
+        self.configure_gate('spot_candidate_regions=' + ' '.join(regions))
+        folder = self.root / 'page'
+        notices: list[str] = []
+
+        def send(_key: str, message: str, _settings: conf.ConfigRead) -> bool:
+            with exclusive(folder / '.aws-page.lock', wait=False) as access:
+                self.assertIs(access, LockResult.ACQUIRED)
+            notices.append(message)
+            return True
+
+        def publish(at: int, *, force: bool = False) -> None:
+            _ = aws_page.publish(self.state, at, folder, settings_path=self.settings,
+                                 image_api=api, force_image_read=force)
+
+        with mock.patch.object(aws_reads, 'send_notice', side_effect=send):
+            publish(now)
+            publish(now + 1)
+            self.assertEqual(len(notices), 1)
+            failing.clear()
+            publish(now + 2, force=True)
+            self.assertEqual(len(notices), 1)
+            publish(now + 3)
+            publish(now + 4)
+
+        failure, recovery = (notice.splitlines() for notice in notices)
+        self.assertEqual(failure[0], '11 AWS page reads failed.')
+        self.assertCountEqual(failure[1:], [f'Image storage read in {region} failed: other.' for region in regions])
+        self.assertEqual(recovery[0], '11 AWS page reads work again.')
+        self.assertCountEqual(recovery[1:], [f'Image storage read in {region} works again.' for region in regions])
 
     def test_image_costs_use_the_same_cents_for_each_period(self) -> None:
         _, api, _ = self.fixture_images(failing_regions=set())
@@ -387,6 +483,24 @@ document.body.dataset.imageTest = String(monthly && annual && errors &&
 
 class AwsGpuQuotaSummaryTests(PageCostFixture):
     now: int = ledger_test_support.instant('2026-01-15T12:00:00Z')
+
+    def test_snapshot_failure_marks_the_failed_read_and_leaves_later_reads_unmeasured(self) -> None:
+        region = 'us-east-1'
+        _ = (self.state / 'spot-prices.json').write_text(json.dumps({
+            'prices': [], 'regions': [], 'failures': [{
+                'region': region, 'at': self.now, 'read': 'Standard quota', 'error': 'AwsUnavailable',
+                'reason': 'An error occurred (AccessDeniedException) when calling the GetServiceQuota operation: private',
+            }],
+        }))
+        tables = spot_table.spot_tables(self.state, self.now, cloud_gate.settings(), settings_path=self.settings)
+        reads: dict[str, str | None] = {}
+        lines, status = aws_page.snapshot_notices(tables, {region}, reads)
+        detail = 'missing permission (servicequotas:GetServiceQuota)'
+        self.assertEqual(reads, {f'Spot price read in {region}': None, f'Standard quota read in {region}': detail})
+        self.assertEqual(status, {region: f'read failed: {detail}'})
+        line, = lines
+        self.assertIn(f'Standard quota read failed: {detail}.', line['text'])
+        self.assertNotIn('private', line['text'])
 
     def quota_summary(self, applied: dict[str, str], history: dict[str, dict[str, str]]) -> aws_page.GpuQuotaSummary:
         _ = (self.state / 'spot-prices.json').write_text(json.dumps({
@@ -1253,7 +1367,7 @@ class AwsCombinedTableTests(PageCostFixture):
           "One note for the legacy table");
     check(first.cells[1].className === "n edge region-quota" && first.cells[7].className === "n", "No quota marks");
     check(spot().textContent === "0.1000" && spot().classList.contains("cheapest"), "Lowest Spot price");
-    check(first.querySelector(".spot-status").textContent === "read failed", "Visible failed read");
+    check(first.querySelector(".spot-status").textContent === "read failed: other", "Visible failed read");
     check(table().tBodies[0].rows[1].querySelector(".spot-status").textContent === "old", "Visible old read");
     check(first.cells[8].classList.contains("dearest"), "Highest Spot price");
     check(table().tBodies[0].rows[1].cells[9].classList.contains("cheapest"), "Lowest Gate cost in another cell");
@@ -1525,6 +1639,49 @@ class AwsCombinedTableTests(PageCostFixture):
 
 
 class AwsPagePlacementScoresTests(ledger_test_support.CostFixture):
+    def test_first_failed_zonal_read_shows_the_cause(self) -> None:
+        region = 'us-east-2'
+        request = ledger.SpotPlacementRequest(ledger.SpotPlacementScope.ZONE,
+            ledger.SpotPlacementTypeSet.GATE_32_VCPU, 8, ('m7a.8xlarge',), (region,))
+        failed = ledger.SpotPlacementFailure(request, 100, 'missing permission (ec2:GetSpotPlacementScores)')
+        table = aws_page.placement_score_table((region,), (failed,), 100)
+        self.assertEqual(table.rows, (
+            (region, 'Region', 'Missing', 'Missing', 'Missing'),
+            (region, 'Zones', 'Missing. Spot placement score read failed: missing permission (ec2:GetSpotPlacementScores).',
+             'Missing', 'Not sampled'),
+        ))
+
+    def test_multi_region_placement_request_sends_one_outage_and_one_recovery(self) -> None:
+        regions = ('us-west-2', 'us-east-2', 'eu-north-1')
+        request = ledger.SpotPlacementRequest(ledger.SpotPlacementScope.REGION,
+            ledger.SpotPlacementTypeSet.ALL_GATE_TYPES, 8, ('m7a.8xlarge',), regions)
+        failed = ledger.SpotPlacementFailure(request, 100, 'no credentials')
+        other_request = replace(request, regions=('us-east-2',))
+        other_sample = ledger.SpotPlacementSample(other_request, 101, ())
+        recovered = ledger.SpotPlacementSample(replace(request, regions=regions[::-1]), 102, ())
+        notices: list[tuple[str, str]] = []
+
+        def send(key: str, message: str, _settings: conf.ConfigRead) -> bool:
+            notices.append((key, message))
+            return True
+
+        def publish_reads(readings: tuple[ledger.SpotPlacementReading, ...]) -> None:
+            observed_reads: dict[str, str | None] = {}
+            _ = aws_page.placement_score_table(regions, readings, 102, observed_reads=observed_reads)
+            aws_reads.record(self.state, observed_reads)
+            aws_reads.deliver(self.state, conf.read(self.settings))
+
+        with mock.patch.object(aws_reads, 'send_notice', side_effect=send):
+            publish_reads((failed,))
+            publish_reads((failed, other_sample))
+            self.assertEqual(len(notices), 1)
+            publish_reads((failed, other_sample, recovered))
+            publish_reads((failed, other_sample, recovered))
+        failure, recovery = notices
+        name = 'Spot placement score read (region, all_gate_types, 8 boxes, m7a.8xlarge) in eu-north-1, us-east-2, us-west-2'
+        self.assertEqual(failure[1], f'{name} failed: no credentials.')
+        self.assertEqual(recovery, (f'{failure[0]}:clear', f'{name} works again.'))
+
     def test_page_shows_latest_median_count_and_missing_or_stale_scores(self) -> None:
         now = ledger_test_support.instant('2026-01-15T12:00:00Z')
         region, missing_region = 'us-east-2', 'eu-north-1'
@@ -1558,7 +1715,7 @@ class AwsPagePlacementScoresTests(ledger_test_support.CostFixture):
         self.assertEqual(scores['headers'], ['Region', 'Location', '32 vCPU (8 boxes)', 'All types (8 boxes)',
                                              'All types (20 boxes)'])
         rows = {tuple(row[:2]): row[2:] for row in scores['rows']}
-        refused = 'Missing (MaxConfigLimitExceededException)'
+        refused = 'Missing (MaxConfigLimitExceededException). Spot placement score read failed: other.'
         self.assertEqual(rows[region, 'Region'], ['9 / 7.5 / 2', 'Stale: 10 / 10 / 1', refused])
         self.assertEqual(rows[missing_region, 'Region'], ['Missing', 'Missing', refused])
         self.assertEqual(rows[region, 'use2-az1'], ['Stale: 5 / 5 / 1', 'Missing', 'Not sampled'])
