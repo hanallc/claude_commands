@@ -2581,6 +2581,10 @@ def record_pushed_merges(production: ProductionDocument, merge_head: str, source
         )
 
 
+# The parent of each bump gate scope; a test sets a private slice.
+GATE_SLICE = "builds.slice"
+
+
 @dataclass(frozen=True)
 class GateScope:
     """The transient unit that holds a bump gate, and the command prefix that starts it there."""
@@ -2598,7 +2602,7 @@ def gate_scope(merge_head: str) -> GateScope:
         return GateScope("", ())
     unit = f"bump-gate-{merge_head[:12]}-{secrets.token_hex(4)}.scope"
     prefix = ("systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no",
-              "--slice=builds.slice", f"--unit={unit}", "--")
+              f"--slice={GATE_SLICE}", f"--unit={unit}", "--")
     try:
         probe = subprocess.run([*prefix[:-2], f"--unit={unit.removesuffix('.scope')}-probe.scope", "--", "true"],
                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10, check=False)

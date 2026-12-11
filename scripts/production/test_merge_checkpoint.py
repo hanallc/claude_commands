@@ -20,6 +20,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -2379,36 +2380,43 @@ class TestPassedTests(unittest.TestCase):
 _GATE_SCOPE_CALLER = """import subprocess, sys
 sys.path.insert(0, sys.argv[1])
 from scripts.production import merge_checkpoint
+merge_checkpoint.GATE_SLICE = sys.argv[2]
 sleep = [sys.executable, "-c", "import time; time.sleep(600)"]
-scope = merge_checkpoint.gate_scope("a" * 40)
 quiet = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+scope = merge_checkpoint.gate_scope("a" * 40)
 gate = subprocess.Popen([*scope.prefix, *sleep], start_new_session=True, **quiet)
 held = subprocess.Popen(sleep, start_new_session=True, **quiet)
 print(gate.pid, held.pid, scope.unit, flush=True)
 """
 
 
+def private_slice_name() -> str:
+    """Name a private test slice after the test process that owns it."""
+    return f"bumpgatetest_{os.getpid()}_{time.monotonic_ns()}.slice"
+
+
+def private_scope_name() -> str:
+    return f"bump-gate-caller-{os.getpid()}-{time.monotonic_ns()}.scope"
+
+
 @final
 @unittest.skipUnless(sys.platform == "linux", "gate scopes use the systemd user manager")
 class GateScopeTests(unittest.TestCase):
     def test_a_stop_of_the_caller_scope_leaves_the_bump_gate_running(self) -> None:
-        caller = f"bump-gate-caller-{os.getpid()}-{id(self):x}.scope"
+        private = private_slice_name()
+        caller = private_scope_name()
+        self.addCleanup(subprocess.run, ["systemctl", "--user", "stop", private], capture_output=True, check=False)
         environment = {key: value for key, value in os.environ.items() if key != "BUILDLOG_SCOPE"}
         started = subprocess.run(
-            ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--slice=builds.slice", f"--unit={caller}",
-             "--", sys.executable, "-c", _GATE_SCOPE_CALLER, str(Path(__file__).resolve().parents[2])],
+            ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--slice={private}", f"--unit={caller}",
+             "--", sys.executable, "-c", _GATE_SCOPE_CALLER, str(Path(__file__).resolve().parents[2]), private],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=True, env=environment)
         gate_text, held_text, unit = started.stdout.split()
-        gate_pid, held_pid = int(gate_text), int(held_text)
-        self.addCleanup(subprocess.run, ["systemctl", "--user", "stop", unit], capture_output=True, check=False)
-        self.addCleanup(subprocess.run, ["systemctl", "--user", "stop", caller], capture_output=True, check=False)
 
         _ = subprocess.run(["systemctl", "--user", "stop", caller], capture_output=True, timeout=60, check=True)
 
-        with self.assertRaises(ProcessLookupError):
-            os.kill(held_pid, 0)
-        os.kill(gate_pid, 0)
-        self.assertIn(f"/builds.slice/{unit}", Path(f"/proc/{gate_pid}/cgroup").read_text())
+        self.assertFalse(Path(f"/proc/{held_text}").exists())
+        self.assertIn(f"/{private}/{unit}", Path(f"/proc/{gate_text}/cgroup").read_text())
 
 
 @final
