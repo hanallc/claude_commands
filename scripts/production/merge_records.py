@@ -43,6 +43,17 @@ _PRODUCTION_TOOL = re.compile(r"^production\(")
 MARKDOWN = ".md"
 
 
+class DeliveryInputRefused(MergeRecordRefused):
+    """The checkpoint names no List item or names an item that does not exist."""
+
+
+def saved_merge_input_refusal(reason: str) -> str:
+    """Find the commit prefix in a saved merge input refusal."""
+    match = re.fullmatch(r"merge ([0-9a-f]{10}) names (?:no List item|L[0-9]+(?:, L[0-9]+)*, which is not on the List)"
+                         + r"; nothing was pushed\. Fix: .+, then send it again", reason)
+    return match[1] if match else ""
+
+
 def _step(*arguments: str) -> subprocess.CompletedProcess[str]:
     """One git step; a step past git_step_timeout_seconds refuses the record, so main does not move."""
     try:
@@ -130,7 +141,7 @@ def _require_listed(kind: DeliveryKind, source: str, items: tuple[str, ...]) -> 
         raise MergeRecordRefused(f"{kind} {source[:10]}: the List cannot be read ({error}); nothing was pushed") from error
     # Opus read tip 2c, point 8: a host with no List items refuses too; a skipped check made a stray item.
     if missing := [item for item in items if item not in listed]:
-        raise MergeRecordRefused(
+        raise DeliveryInputRefused(
             f"{kind} {source[:10]} names {', '.join(missing)}, which is not on the List; nothing was pushed. "
             + "Fix: name an item that is on the List page, or file the item first, then send it again")
     return items
@@ -178,7 +189,7 @@ def delivery_items(repo: Path, kind: DeliveryKind, source: str, base: str, *, ph
     incoming = _incoming(repo, source, base)
     items = resolve_items(phase, [message for _, _, message in incoming], [subject, *(row[1] for row in incoming)])
     if not items:
-        raise MergeRecordRefused(refusal(kind, source))
+        raise DeliveryInputRefused(refusal(kind, source))
     return _require_listed(kind, source, items)
 
 

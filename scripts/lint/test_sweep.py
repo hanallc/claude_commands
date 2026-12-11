@@ -734,7 +734,8 @@ class SweepTests(SweepCase):
         kept = finished_worktrees.WorktreeKeepReason
         rows = tuple(finished_worktrees.KeptWorktree(write(unit / name / "file").parent, reason)
                      for name, reason in (("dirty", kept.DIRTY), ("ahead", kept.AWAITING_MAIN),
-                                          ("held", kept.IN_USE), ("fresh", kept.UNSTARTED), ("home", kept.UNIT_HOME)))
+                                          ("held", kept.IN_USE), ("fresh", kept.UNSTARTED), ("home", kept.UNIT_HOME),
+                                          ("gate", kept.MERGE_GATE)))
         _ = write_config_fixture(conf.path("build_folders"), "removal.mode=report\n")
         with (mock.patch.object(build_folders, "build_root", return_value=repo_output),
               mock.patch.object(copy_record, "worktree_root", return_value=workspace),
@@ -766,6 +767,8 @@ class SweepTests(SweepCase):
         for path in (canary, finished / "file", *(row.path / "file" for row in rows)):
             self.assertTrue(path.is_file(), path)
         self.assertIn(f"kept for a manual removal list: {finished}", printed.getvalue())
+        for row in rows:
+            self.assertIn(f"kept {row.path}: {row.reason.value}\n", printed.getvalue())
         commands = [cast(list[str], entry.args[0]) for entry in send.call_args_list]
         self.assertEqual(len(commands), 2)
         self.assertEqual(commands[0], commands[1])
