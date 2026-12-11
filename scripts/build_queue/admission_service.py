@@ -7321,6 +7321,15 @@ done
         if not ended:
             return
         self.input_event_count += 1
+        from scripts.aws_target import gate_dispatch
+
+        for saved in self.assignments.values():
+            if saved.assignment.episode in ended and saved.assignment.destination.provider == "scaler":
+                # No reader needs the journal of a forgotten episode (List 2718).
+                try:
+                    _ = gate_dispatch.GateDispatchJournal(self._aws_gate_journal(saved.assignment)).remove()
+                except OSError as error:
+                    print(f"AWS gate journal removal failed: {error}", file=sys.stderr, flush=True)
         self.assignments = {key: saved for key, saved in self.assignments.items()
                             if saved.assignment.episode not in ended}
         for episode in ended:
@@ -8251,10 +8260,12 @@ done
         from scripts.aws_target.config import account_settings_path
 
         claim = placement.assigned_claim_reference(assignment)
-        journal = self.state_dir / f"aws-gate-{claim.claim_id}.json"
         directory = target_config.ssh_target_state_directory("aws").resolve()
-        return gate_dispatch.GateDispatchBinding(claim, journal, directory, conf.path("build_targets").resolve(),
-                                               account_settings_path().resolve())
+        return gate_dispatch.GateDispatchBinding(claim, self._aws_gate_journal(assignment), directory,
+                                               conf.path("build_targets").resolve(), account_settings_path().resolve())
+
+    def _aws_gate_journal(self, assignment: placement.PlacementAssignment) -> Path:
+        return self.state_dir / f"aws-gate-{placement.assigned_claim_reference(assignment).claim_id}.json"
 
     def _require_enabled_scaler(self, request: wire.PlacementRequest, destination: placement.PlacementDestination,
                                 registry: Path) -> None:

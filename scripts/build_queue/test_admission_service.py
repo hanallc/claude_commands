@@ -2834,6 +2834,31 @@ class EndedPlacementPruneTests(unittest.TestCase):
                                  [wire.BuildHistoryReply(server.build_history_generation)])
                 self.assertFalse(server.stopped)
 
+    def test_pruning_an_ended_aws_episode_removes_its_journal_files(self) -> None:
+        from scripts.build_queue.placement_test_support import placement_request
+
+        with AdmissionFixture() as fixture:
+            server = fixture.server
+            old = fixture.clock.now() - 10
+            journals: dict[str, Path] = {}
+            for name in ("ended", "recent"):
+                request = replace(placement_request(fixture, since=old if name == "ended" else fixture.clock.now()),
+                                  episode=name)
+                destination = replace(request.constraints.candidates[0].destination, provider="scaler")
+                assignment = placement.PlacementAssignment(name, "attempt", destination, request.constraints.source_key,
+                    request.owner, request.constraints.session, request.since)
+                server.placement_requests[name] = request
+                server.assignments[execution_identity.attempt_key(name, "attempt")] = records.SavedPlacementAssignment(
+                    assignment, placement.ClosedAssignment("busy"))
+                journals[name] = server._aws_gate_journal(assignment)  # pyright: ignore[reportPrivateUsage]
+                _ = journals[name].write_text("{}")
+                journals[name].with_suffix(".lock").touch()
+                fixture.proc.kill(wire.Owner(request.owner.pid, request.owner.start_time))
+            server._prune_ended_placements(fixture.clock.now() - 5)  # pyright: ignore[reportPrivateUsage]
+            self.assertNotIn("ended", server.placement_requests)
+            self.assertFalse(journals["ended"].exists() or journals["ended"].with_suffix(".lock").exists())
+            self.assertTrue(journals["recent"].exists() and journals["recent"].with_suffix(".lock").exists())
+
     def test_configuration_refusal_skips_waiters_removed_by_a_shared_connection(self) -> None:
         with AdmissionFixture() as fixture:
             fixture.hold_starts()

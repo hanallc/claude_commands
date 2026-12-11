@@ -165,6 +165,8 @@ class AssignedCloudGate:
     holder: placement.ClaimHolderIdentity
     outcome: CloudRunIncomplete | CloudDeclined | CloudCompleted = CloudRunIncomplete()
     item: admission_records.ItemRecord = admission_records.MISSING_ITEM
+    # The aws-gate-request file this dispatch claimed; None until claim_aws_gate_request saves it.
+    request: Path | None = None
 
     @property
     def journal(self) -> gate_dispatch.GateDispatchJournal:
@@ -3261,7 +3263,11 @@ def cloud_attempt_slot(repo: Path, sidecar: Path, attempt: CloudAttempt,
 def reconcile_previous_dispatch(binding: gate_dispatch.GateDispatchBinding, service: Callable[[Sequence[str]], int]) -> bool:
     """Use the saved journal to reconcile an ended caller's bookings."""
     journal = gate_dispatch.GateDispatchJournal(binding.journal)
-    record = journal.read()
+    try:
+        record = journal.read()
+    except FileNotFoundError:
+        # The queue removes a journal only after it forgets the closed episode.
+        return True
     if record.binding != binding:
         raise ledger.LedgerUnavailable('The saved AWS request names a different dispatch')
     if journal.previous_dispatch_closed(binding):
@@ -3303,7 +3309,31 @@ def claim_aws_gate_request(dispatch: AssignedCloudGate, identity: dict[str, obje
             if prior.claim != dispatch.binding.claim and not reconcile_previous_dispatch(prior, service):
                 return False
         save(path, ledger.mapping(snapshot_codec.snapshot_value(dispatch.binding)))
+    dispatch.request = path
     return True
+
+
+def release_aws_gate_request(dispatch: AssignedCloudGate) -> None:
+    """Remove the request file and its lock file when they still name this settled dispatch (List 2718)."""
+    path = dispatch.request
+    if path is None:
+        return
+    lock_path = path.with_suffix('.lock')
+    try:
+        with exclusive(lock_path, wait=False) as access:
+            if access is LockResult.BUSY:
+                return
+            try:
+                saved = gate_dispatch.GateDispatchBinding.read(path)
+            except FileNotFoundError:
+                return
+            if saved != dispatch.binding:
+                return
+            path.unlink()
+            # exclusive() opens the path again when its holder removed the file, so the lock stays safe.
+            lock_path.unlink(missing_ok=True)
+    except (OSError, ValueError) as error:
+        print(f'The AWS gate request file stays. {error}', file=sys.stderr, flush=True)
 
 
 def read_split(folder: Path, outcome: dict[str, object]) -> CloudSplitRequired:
@@ -4019,6 +4049,8 @@ def route(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: 
             if report:
                 settlement = report_assigned_gate(assignment, dispatch)
     assert settlement is not None
+    if not isinstance(settlement, placement.DispatchPathPending):
+        release_aws_gate_request(dispatch)
     outcome = dispatch.outcome
     if isinstance(outcome, CloudMachineFailure) and settlement != 'no launch':
         raise AwsGateUnavailable(f'The AWS gate could not complete. {outcome.reason}')

@@ -6326,6 +6326,38 @@ wait_for_watchdog()
 
 
 class GateDispatchJournalTests(unittest.TestCase):
+    def fixture_dispatch(self, folder: Path, attempt: str) -> cloud_gate.AssignedCloudGate:
+        claim = placement.ProviderClaimReference('scaler', 'claude-aws', WHOLE_MAC, attempt, 'episode', attempt)
+        binding = gate_dispatch.GateDispatchBinding(claim, folder / f'aws-gate-{attempt}.json', folder / 'aws',
+                                                    folder / 'build_targets.conf', folder / 'aws_target.conf')
+        return cloud_gate.AssignedCloudGate(binding, placement.ClaimHolderIdentity('host', 1, '1'))
+
+    def test_a_settled_dispatch_removes_only_its_own_request_file(self) -> None:
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            own, newer = self.fixture_dispatch(folder, 'own'), self.fixture_dispatch(folder, 'newer')
+            for dispatch, name in ((own, 'own'), (newer, 'taken')):
+                path = folder / f'aws-gate-request-{name}.json'
+                dispatch.binding.publish(path)
+                path.with_suffix('.lock').touch()
+                own.request = path
+                cloud_gate.release_aws_gate_request(own)
+            self.assertEqual(sorted(path.name for path in folder.iterdir()),
+                             ['aws-gate-request-taken.json', 'aws-gate-request-taken.lock'])
+
+    def test_a_removed_journal_reads_as_a_closed_dispatch(self) -> None:
+        with TemporaryDirectory() as directory:
+            dispatch = self.fixture_dispatch(Path(directory), 'closed')
+            dispatch.journal.begin(dispatch.binding, dispatch.holder)
+            with dispatch.journal.lock():
+                self.assertFalse(dispatch.journal.remove())
+            self.assertTrue(dispatch.journal.path.exists())
+            self.assertTrue(dispatch.journal.remove())
+            self.assertEqual(list(Path(directory).iterdir()), [])
+            self.assertTrue(dispatch.journal.previous_dispatch_closed(dispatch.binding))
+            service = mock.Mock(side_effect=AssertionError('A closed dispatch needs no service'))
+            self.assertTrue(cloud_gate.reconcile_previous_dispatch(dispatch.binding, service))
+
     def test_worker_logs_the_run_word_refusal_before_a_controller_stop_error(self) -> None:
         with TemporaryDirectory() as directory, redirect_stderr(StringIO()) as errors:
             folder = Path(directory)
