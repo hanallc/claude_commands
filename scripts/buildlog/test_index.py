@@ -561,7 +561,7 @@ class IndexTests(unittest.TestCase):
                           ("rerun", "test_example.py", 1, '["initial.py"]'),
                           ("rerun", "test_example.py", 2, '["retry.py"]')])
 
-    def test_later_red_blocks_reuse_until_a_new_clean_pass_for_each_input_key(self) -> None:
+    def test_later_red_blocks_reuse_of_its_input_key_until_a_new_clean_pass(self) -> None:
         input_key = "4:" + "b" * 64
         other_key = "4:" + "c" * 64
         clean: Record = {**gate_run()["modules"][0], "status": 0, "restart": "", "failures": 0, "tests": [],
@@ -580,11 +580,12 @@ class IndexTests(unittest.TestCase):
         store.append_line(self.host_file, {**run, "id": "red", "started_at": "2026-11-05T12:00:00.000Z",
                                           "modules": [red]})
         self.assertEqual(index.update(), 1)
-        self.assertEqual(self.rows(passes), [])
+        # The red voids only the passes of its own input key.
+        self.assertEqual(self.rows(passes), [("other", other_key)])
         store.append_line(self.host_file, {**run, "id": "retry", "started_at": "2026-11-06T12:00:00.000Z",
                                           "modules": [clean]})
         self.assertEqual(index.update(), 1)
-        self.assertEqual(self.rows(passes), [("retry", input_key)])
+        self.assertCountEqual(self.rows(passes), [("retry", input_key), ("other", other_key)])
         self.assertEqual(self.rows("SELECT input_key FROM gate_modules WHERE reuse_evidence = 'unstable'"), [(input_key,)])
 
     def test_latest_module_pass_uses_the_last_clean_attempt_at_the_requested_place(self) -> None:
