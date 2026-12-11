@@ -1142,6 +1142,10 @@ The entry ID, hold mode, source account, selection ID, and percent must match.
 A hold without a saved target or measure matches only an all-models entry.
 The `measure` field in each Claude entry is `all-models` or `fable`.
 An older entry with no measure uses `all-models`.
+For a new percent move, the Accounts editor uses the configured `next_move_percent`.
+It selects Fable if the group launches Fable. Other groups start with all models.
+The percent choice for a saved reset move uses the same defaults.
+A saved percent move keeps its threshold and measure.
 Use `accounts.py next add <group> <percent> <account> --measure fable` for a Fable threshold.
 The text list shows the measure only for a Fable entry.
 A reset entry stores `at_reset`, an ISO 8601 time with a zone, and moves when the target's weekly quota resets.
