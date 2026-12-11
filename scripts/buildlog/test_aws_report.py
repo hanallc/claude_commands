@@ -200,6 +200,20 @@ class AwsReportTests(MeasurementFixture):
         self.assertNotIn('Estimated run time saved:', output)
         self.assertIn('**Today (UTC 2026-01-15, estimate): $2.00 of the $20.00 daily limit. 0 gate runs.**', output)
 
+    def test_spend_report_reads_archived_gate_cost(self) -> None:
+        book = ledger.CostLedger(self.state)
+        closed = ledger.GateReservation('closed-report-gate', NOW - 3600, NOW + 1, Decimal(1), Decimal(0),
+                                        ledger.GateTerminated(NOW, 'i-report'), 'm7a.4xlarge', region='us-east-2')
+        with book.transaction() as state:
+            state.gate_reservations.append(closed)
+        before = self.render()
+        self.assertIn('1 gate runs.', before)
+        staging = self.root / 'compact'
+        book.stage_gate_start(staging, self.settings, NOW)
+        for name in (ledger.GATE_BOOKING_HISTORY_NAME, book.path.name):
+            _ = (staging / name).replace(self.state / name)
+        self.assertEqual(self.render(), before)
+
     def test_aws_section_groups_bill_and_today_estimate_with_notes(self) -> None:
         numeric_settings(self.settings, {'cost_explorer_interval_seconds': '1'})
         spends = (

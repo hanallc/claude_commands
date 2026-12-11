@@ -393,6 +393,28 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
         self.assertEqual(result.returncode, 1)
         self.assertFalse(missing_history.exists())
 
+    def test_restore_rejects_sqlite_history_from_another_ledger(self) -> None:
+        now = int(datetime(2026, 1, 15, tzinfo=UTC).timestamp())
+        legacy = ledger.CostLedger(self.root / "legacy")
+        settings = self.root / "config" / "aws_target.conf"
+        install_cost_settings(settings)
+        legacy.record_inventory(ledger.ResourceInventory(now, (ledger.PricedResource("storage", Decimal(0)),), "fixture"))
+        legacy.observe(ledger.InstanceObservation(now, "terminated", "fixture"))
+        legacy.stage_gate_start(self.source, settings, now)
+        other = self.root / "other"
+        legacy.stage_gate_start(other, settings, now)
+        name = ledger.GATE_BOOKING_HISTORY_NAME
+        archive = self.root / "wrong-history.tar.gz"
+        with tarfile.open(archive, "w:gz") as bundle:
+            bundle.add(self.source / legacy.path.name, arcname=legacy.path.name)
+            bundle.add(other / name, arcname=name)
+        self.write_checksum(archive)
+        destination = self.root / "wrong-history"
+        result = self.command("restore", str(archive), "--into", str(destination))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("the gate ledger and history do not match", result.stderr)
+        self.assertFalse(destination.exists())
+
     def test_unreadable_ledger_cannot_hide_history_or_enter_a_restore(self) -> None:
         book = ledger.CostLedger(self.source)
         history = self.source / ledger.GATE_BOOKING_HISTORY_NAME
