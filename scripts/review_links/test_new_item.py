@@ -6,6 +6,8 @@ from base64 import b64decode
 from http.client import HTTPConnection
 import json
 import os
+import pwd
+import re
 import shlex
 import shutil
 import subprocess
@@ -18,6 +20,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Literal, NoReturn, cast, override
 from unittest import mock
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
@@ -26,7 +29,7 @@ from uuid import uuid4
 
 from scripts.agents.remote import local_machine
 from scripts.console_text.test_support import accepting_console_text, real_review_question
-from scripts.lib import conf, file_lock, main_publish
+from scripts.lib import conf, file_lock, main_publish, prompt_ledger
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.notify import review
@@ -34,6 +37,7 @@ from scripts.notify.test_review import FakeReviewer, question_batch, question_re
 from scripts.notify.user_action import NoActionRequired
 from scripts.production import investigation, record_store, staff, the_list
 from scripts.production.staff_test_support import fixture_member
+from scripts.production.test_prompt_record import absorbed_row, queued_row, typed_row
 from scripts.review_links import (
     change_page, for_you, list_page, new_item, new_item_dialog, review_actions, review_items, review_page, review_submissions,
     send_hold, staff_names, test_new_item_dialog, test_review_submissions, test_serve,
@@ -131,7 +135,9 @@ class ServerFixture(unittest.TestCase):
         _ = write_config_fixture(self.folder / "the_list.conf", "max_chars.title=200\n")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(self.folder),
                                                                         "NOTIFY_STATE_DIR": str(self.folder / "notify"),
-                                                                        "XDG_STATE_HOME": str(self.folder / "state")})))
+                                                                        "XDG_STATE_HOME": str(self.folder / "state"),
+                                                                        "HOME": str(self.folder), "CLAUDE_CONFIG_DIR": "",
+                                                                        "CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": ""})))
         self.enterContext(accepting_console_text())
         self.server = FakeServer()
         _ = self.enterContext(mock.patch.object(new_item, "exchange", side_effect=self.server.exchange))
@@ -410,6 +416,27 @@ class NewItemTests(ServerFixture):
         self.assertEqual(self.server.posts[0]["recipient_id"], BOB.id)
         self.assertEqual(self.server.posts[0]["assignee_id"], BOB.id)
 
+    def test_command_filing_attributes_only_words_typed_outside_a_paste(self) -> None:
+        transcript = self.folder / ".claude" / "projects" / "fixture" / f"{SPACETIME.current_session}.jsonl"
+        transcript.parent.mkdir(parents=True)
+        _ = write_config_fixture(conf.path("prompt_ledger"), f"directory={self.folder / 'ledger'}\n")
+        now = datetime.now(UTC)
+        typed = "Keep the labels visible."
+        pasted = "Change the colors in the chart."
+        prompt = f"{typed}\n<pasted_content>\n{pasted}\n</pasted_content>"
+        _ = transcript.write_text(json.dumps(typed_row(prompt, now)) + "\n", encoding="utf-8")
+        prompt_ledger.append(transcript.stem, prompt, now)
+        with (mock.patch.object(pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(self.folder))),
+              mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": SPACETIME.current_session})):
+            for description, author in ((typed, "nate"), (pasted, "filer")):
+                with self.subTest(description=description):
+                    code, _, errors = self.run_main("bug", "bob", description)
+                    self.assertEqual((code, errors), (new_item.Outcome.FILED, ""))
+                    self.assertEqual(self.server.posts[-1]["notice"], {
+                        "kind": "bug", "from_command": True,
+                        "filing": {"filer": {"staff_id": SPACETIME.id}, "words": author},
+                    })
+
     def test_new_item_presents_the_first_line_to_the_model_once(self) -> None:
         title = "the new item tool must not refuse you"
         facts = "1. The preview stays open.\n2. The List keeps your words."
@@ -650,21 +677,45 @@ class NewItemTests(ServerFixture):
         with (mock.patch("platform.system", return_value="Darwin"),
               mock.patch.dict(os.environ, {"ZONE_SSH": "fixture-ssh", "CODEX_THREAD_ID": "",
                                            "CLAUDE_CODE_SESSION_ID": "mac-session"}),
+              mock.patch.object(staff, "snapshot") as snapshot,
+              mock.patch.object(new_item, "_filing_words", return_value=new_item_dialog.FilingWords.NATE) as words,
               mock.patch.object(main_publish, "ssh", return_value=subprocess.CompletedProcess(
                   [], 0, "", "")) as ssh, redirect_stdout(output)):
             self.assertEqual(new_item.main(arguments), 0)
             self.assertEqual(new_item.main([]), new_item.Outcome.USAGE)
             self.assertEqual(new_item.main(["resend-reply", "I45"]), 0)
+        snapshot.assert_not_called()
+        words.assert_called_once_with("mac-session", "Fix the chart.")
         filing, resend = ssh.call_args_list
-        self.assertEqual(shlex.split(cast(str, filing.args[0])), [
+        forwarded = shlex.split(cast(str, filing.args[0]))
+        self.assertEqual(forwarded, [
             "env", "CODEX_THREAD_ID=", "CLAUDE_CODE_SESSION_ID=mac-session",
-            "$HOME/.claude/scripts/lib/py", "$HOME/.claude/scripts/review_links/new_item.py", *arguments])
+            "$HOME/.claude/scripts/lib/py", "$HOME/.claude/scripts/review_links/new_item.py", *arguments,
+            "--forwarded-words", "nate"])
         self.assertEqual(shlex.split(cast(str, resend.args[0])), [
             "$HOME/.claude/scripts/lib/py", "$HOME/.claude/scripts/review_links/new_item.py", "resend-reply", "I45"])
         for call in (filing, resend):
             self.assertEqual((call.kwargs["host"], call.kwargs["ssh_program"]), ("natedev", "fixture-ssh"))
         self.assertEqual(output.getvalue(), new_item.usage() + "\n")
         self.assertEqual((self.server.reads, self.server.posts), (0, []))
+
+        self.map_row(MODELS, BOB)
+        filer = replace(SPACETIME, current_session=staff.StaffId("mac-session"))
+        members = staff.StaffSnapshot(tuple(filer if row == SPACETIME else row for row in MEMBERS.rows))
+        environment = {key: value for key, _, value in (entry.partition("=") for entry in forwarded[1:3])}
+        errors = io.StringIO()
+        with (mock.patch.object(staff, "snapshot", return_value=members),
+              mock.patch.object(new_item, "_filing_words") as words,
+              mock.patch.dict(os.environ, {**environment, "SSH_CONNECTION": ""}),
+              redirect_stdout(io.StringIO()), redirect_stderr(errors)):
+            self.assertEqual(new_item.main(forwarded[5:]), new_item.Outcome.FAILED)
+            self.assertIn("Filing attribution must come from the forwarding session.", errors.getvalue())
+            with mock.patch.dict(os.environ, {"SSH_CONNECTION": "fixture-connection"}):
+                self.assertEqual(new_item.main(forwarded[5:]), new_item.Outcome.FILED)
+        words.assert_not_called()
+        self.assertEqual(len(self.server.posts), 1)
+        self.assertEqual(self.server.posts[0]["notice"], {"kind": "bug", "from_command": True,
+                         "filing": {"filer": {"staff_id": filer.id}, "words": "nate"}})
 
     def test_the_mac_forwards_a_live_named_caller_without_reading_staff(self) -> None:
         session = str(uuid4())
@@ -766,6 +817,7 @@ class NewItemTests(ServerFixture):
         caller = staff.StaffRow(staff.StaffId(str(uuid4())), "producer", f"i1716-{uuid4().hex[:8]}-4-caller",
                                 staff.StaffRoot(), current_session=thread,
                                 ownership=staff.RecordedOwnership(1, "codex", "mac"))
+        filer_id = caller.id
         moved = replace(caller, current_session=staff.StaffId(str(uuid4())),
                         ownership=staff.RecordedOwnership(2, "codex", "mac"))
         self.map_row(MODELS, BOB)
@@ -774,8 +826,9 @@ class NewItemTests(ServerFixture):
 
         def post(_address: for_you.ConsoleAddress, _options: new_item.Options, _kind: new_item.ItemType,
                  draft: new_item.PendingListDraft, _words: str, *,
-                 caller: new_item.FilingCaller) -> new_item.ServerReply:
+                 filing: new_item_dialog.CommandFiling, caller: new_item.FilingCaller) -> new_item.ServerReply:
             drafts.append(draft.request_id)
+            self.assertEqual(filing.filer, new_item_dialog.StaffFiler(filer_id))
             self.assertEqual(caller.address, f"codex:{thread if len(drafts) == 1 else moved.current_session}")
             return new_item.ServerReply(409, {"error": "The caller moved."}) if len(drafts) == 1 else new_item.ServerReply(
                 200, {"id": "I7", "list_number": 3, "version": "1"})
@@ -1441,6 +1494,93 @@ class NewItemServerTests(unittest.TestCase):
             self.assertNotIn(token, output.getvalue())
             self.assertEqual(received, [])
 
+    def test_command_filing_shows_who_supplied_the_words(self) -> None:
+        server = test_serve.ReviewLinksServerTests()
+        self.addCleanup(server.doCleanups)
+        server.setUp()
+        case = server.review_fixture()
+        owner = fixture_member("producer", name="morty")
+        filer = fixture_member("showrunner", name="filing-agent")
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={owner.id}\n")
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        address = for_you.ConsoleAddress("127.0.0.1", server.port)
+        home = server.root / "home"
+        folder = home / ".claude" / "projects" / "fixture"
+        folder.mkdir(parents=True)
+        transcript = folder / f"{filer.current_session}.jsonl"
+        ledger = home / "ledger"
+        _ = conf.path("prompt_ledger").write_text(
+            f"# text: nonempty path\ndirectory={ledger}\n# whole: 1..120\nmatch_seconds=10\n", encoding="utf-8")
+        now = datetime.now(UTC)
+        typed = f"<command-name>/new_item</command-name><command-args>bug {owner.name} Add a chart title.</command-args>"
+        queued = "File a bug for morty. Keep the   axis visible."
+        other = "Include the totals in the chart."
+        without_transcript = "Keep the chart title visible."
+        command_id = str(uuid4())
+        _ = transcript.write_text("\n".join(json.dumps(row) for row in (
+            typed_row(typed, now), queued_row(queued, now, command_id), absorbed_row(command_id),
+            typed_row(other, now))) + "\n", encoding="utf-8")
+        for text in (typed, queued):
+            prompt_ledger.append(filer.current_session, text, now)
+        prompt_ledger.append(owner.current_session, other, now)
+        prompt_ledger.append(owner.current_session, without_transcript, now)
+        missing = "session-without-staff"
+        cases = (
+            ("CODEX_THREAD_ID", filer.current_session, "The chart needs a label.", filer.id, filer.id, filer.name),
+            ("CLAUDE_CODE_SESSION_ID", filer.current_session, "Add a chart title.", "nate", filer.id, filer.name),
+            ("CLAUDE_CODE_SESSION_ID", filer.current_session, "Keep the axis visible.", "nate", filer.id, filer.name),
+            ("CLAUDE_CODE_SESSION_ID", filer.current_session, other, filer.id, filer.id, filer.name),
+            ("CLAUDE_CODE_SESSION_ID", owner.current_session, without_transcript, owner.id, owner.id, owner.name),
+            ("CLAUDE_CODE_SESSION_ID", missing, "Show all the labels.", "nate",
+             f"{missing} (no staff row)", f"{missing} (no staff row)"),
+        )
+        with (mock.patch.object(server.server, "review_cache", cache),
+              mock.patch.object(server.server, "delivery_status", case.status),
+              mock.patch.object(server.server.RequestHandlerClass, "log_request"),
+              mock.patch.object(change_page, "send_message"),
+              mock.patch.object(for_you, "console_address", return_value=address),
+              mock.patch.object(pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(home))),
+              mock.patch.dict(os.environ, {"HOME": str(home), "CLAUDE_CONFIG_DIR": ""}),
+              mock.patch("platform.system", return_value="Linux")):
+            for number, (backend, session, words, requester, source, label) in enumerate(cases, 1):
+                with self.subTest(words=words):
+                    output, errors = io.StringIO(), io.StringIO()
+                    identity = {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "", backend: session}
+                    with (mock.patch.dict(os.environ, identity), redirect_stdout(output), redirect_stderr(errors)):
+                        arguments = ["bug", owner.name, words]
+                        if session == missing:
+                            arguments.append("--for-nate")
+                        outcome = new_item.main(arguments)
+                    self.assertEqual((outcome, errors.getvalue()), (new_item.Outcome.FILED, ""))
+                    server.finish_new_item_posts()
+                    item = the_list.load(owner.id, f"L{number}")
+                    nate = requester == "nate"
+                    suffix = " (nate's words)" if nate else ""
+                    self.assertEqual(item.requested_by, requester)
+                    self.assertEqual(item.log[0].source, f"{source} via /new_item{suffix}")
+                    assert isinstance(item.report, the_list.ListReport)
+                    expected_words = f"{words}\n\n{new_item_dialog.MOCKUP_FIRST}" if nate else words
+                    self.assertEqual(item.report.words, expected_words)
+                    card = cache.get().body(item.report.evidence_key)
+                    detail = server.studio_detail(owner.id, item).body
+                    self.assertRegex(detail, rb"<small>[^<]*(?:<span[^>]*>)?" + re.escape(label.encode()) + rb"(?:</span>)? via /new_item")
+                    if nate:
+                        self.assertIn(b"<h3>You asked</h3>", card)
+                        self.assertIn(b"<h3>Description", detail)
+                    else:
+                        heading = rb"<h3>Words from (?:<span[^>]*>)?" + re.escape(label.encode()) + rb"(?:</span>)?"
+                        self.assertRegex(card, heading + rb"</h3>")
+                        self.assertRegex(detail, heading)
+                        self.assertNotIn(b"You asked", card)
+            request = case.submission_request(new_item_dialog.SubmissionKind.BUG, owner.id)
+            fields = cast(dict[str, object], json.loads(server.new_item_body(request)))
+            fields["notice"] = {"kind": "bug", "from_command": True, "filing": {
+                "filer": {"staff_id": "not-a-staff-id"}, "words": "nate"}}
+            refused = server.new_item_http(json.dumps(fields).encode(), finished=True)
+            self.assertEqual(refused.status, 400)
+            self.assertEqual(len(the_list.records(owner.id)), len(cases))
+
     def test_bug_and_enhancement_use_the_list_from_the_new_item_window(self) -> None:
         server = test_serve.ReviewLinksServerTests()
         self.addCleanup(server.doCleanups)
@@ -1852,7 +1992,8 @@ function storedRecipient(id) {
                     self.assertEqual(item.requested_by, requester)
                     added, = the_list.log_field_changes(item)
                     self.assertEqual(added["requested_by"], requester)
-                    self.assertEqual(item.log[0].source, f"{label} via /new_item")
+                    suffix = " (nate's words)" if requester is the_list.RequestedBy.NATE else ""
+                    self.assertEqual(item.log[0].source, f"{caller.id} via /new_item{suffix}")
                     names = staff_names.StaffNames(staff.snapshot())
                     names.colors["role.showrunner"] = "#86aacc"
                     self.assertIn("<span", names.html(builds.id))

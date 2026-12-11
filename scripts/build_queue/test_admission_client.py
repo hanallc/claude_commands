@@ -527,7 +527,7 @@ print("placement image", flush=True)
                     waiting = replace(WAIT, position=2, text="behind #1", snapshot=snapshot)
                     with redirect_stderr(io.StringIO()) as output:
                         client.WaitOutput()(waiting)
-                    expected = (f"reason: behind {name}, which waits for free memory"
+                    expected = (f"reason: behind {name}, which waits for memory on natedev"
                                 if isinstance(order, records.HeldBehindHead) else f"reason: behind {name}")
                     self.assertIn(expected, output.getvalue().split("; "))
             with self.subTest(head_label=label):
@@ -558,7 +558,7 @@ print("placement image", flush=True)
                     with redirect_stderr(io.StringIO()) as output:
                         client.WaitOutput()(decoded)
                     reason, = [part for part in output.getvalue().split("; ") if part.startswith("reason: ")]
-                    self.assertEqual(reason, f"reason: behind {label}, which waits for free memory")
+                    self.assertEqual(reason, f"reason: behind {label}, which waits for memory on natedev")
 
     def test_wait_lines_name_the_head_and_identify_the_current_build(self) -> None:
         for position, label, expected, reason in (
