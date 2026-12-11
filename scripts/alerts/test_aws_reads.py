@@ -1,6 +1,9 @@
 """Test delivery of AWS page read notices."""
+from contextlib import redirect_stderr
+from io import StringIO
 import os
 from pathlib import Path
+import pwd
 import subprocess
 import tempfile
 from typing import cast
@@ -55,7 +58,8 @@ class AwsReadNoticeTests(unittest.TestCase):
             deliveries.append((key, message))
             return len(deliveries) > 1
 
-        with mock.patch.object(aws_reads, 'send_notice', side_effect=send):
+        with (mock.patch.object(aws_reads, '_live_state_directory', return_value=directory),
+              mock.patch.object(aws_reads, 'send_notice', side_effect=send)):
             aws_reads.record(directory, {name: 'timeout'})
             aws_reads.deliver(directory, settings)
             aws_reads.record(directory, {})
@@ -67,3 +71,23 @@ class AwsReadNoticeTests(unittest.TestCase):
             aws_reads.record(directory, {name: None})
             aws_reads.deliver(directory, settings)
         self.assertEqual(deliveries[2:], [(deliveries[0][0] + ':clear', f'{name} works again.')])
+
+    def test_non_live_state_keeps_saved_notices_and_runs_no_send_command(self) -> None:
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        directory = home / '.local/state/build-targets/aws'
+        directory.mkdir(parents=True)
+        settings = self.settings(directory)
+        aws_reads.record(directory, {'Image storage read in us-east-1': 'other'})
+        path = directory / aws_reads.STATE_NAME
+        saved = path.read_bytes()
+        errors = StringIO()
+
+        with (mock.patch.dict(os.environ, {'HOME': str(home), 'BUILD_TARGETS_STATE_DIR': str(directory.parent)}),
+              mock.patch.object(pwd, 'getpwuid', return_value=mock.Mock(pw_dir=str(home / 'account'))),
+              mock.patch.object(subprocess, 'run') as run,
+              redirect_stderr(errors)):
+            aws_reads.deliver(directory, settings)
+
+        run.assert_not_called()
+        self.assertEqual(path.read_bytes(), saved)
+        self.assertEqual(errors.getvalue(), 'aws_page: skip AWS read notices for a non-live state folder\n')
