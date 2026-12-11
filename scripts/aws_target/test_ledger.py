@@ -1255,6 +1255,37 @@ class LedgerTests(CostFixture):
         self.assertEqual(self.book.accrued_cost(self.settings, now, window='day').reserves, Decimal(0))
         self.assertEqual(self.book.accrued_cost(self.settings, now, window='month').reserves, counted.reserves)
 
+    def test_spend_view_and_booking_check_share_the_daily_count(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        self.costs({'daily_limit_usd': '1', 'fixed_usd_per_month': '0', 'cost_explorer_read_usd': '0'})
+        stop = self.start + 3600
+        now = self.start + 1800
+        counted = ledger.GateReservation('counted', self.start, stop, Decimal(1), Decimal(0), region='us-east-2')
+        outside = replace(counted, attempt='outside', usd_per_hour=Decimal('.25'),
+                          daily_limit=OutsideDailyLimit('run the ten box trials'))
+        with self.book.transaction() as state:
+            state.gate_reservations.extend((counted, outside))
+
+        displayed = spend.read_spend(self.settings, self.state, now, '2026-01-15')
+        assert isinstance(displayed, spend.Spend)
+        day = next(row for row in displayed.days if row.day == '2026-01-15')
+        self.assertEqual(day.usd, Decimal('.625'))
+        self.assertEqual(day.limit_spend, ledger.DailyLimitSpend(Decimal(1), Decimal('.25')))
+
+        offered = ledger.GateReservation('offered', now, stop, Decimal(0), Decimal(0), region='us-east-2')
+        reader = ledger.GateSpendingReader(self.state)
+        self.assertEqual(reader.gate_booking_refusal(reader.read_snapshot(), self.settings, offered), 'daily_limit')
+        self.assertEqual(self.book.reserve_gate(self.settings, offered, lambda _event: False),
+                         ledger.GateCapReached('daily_limit'))
+        event, = self.book.read_snapshot().events
+        assert day.limit_spend is not None
+        self.assertEqual(event.estimate_usd, day.limit_spend.counted)
+
+        approved = replace(offered, usd_per_hour=Decimal('.5'), daily_limit=outside.daily_limit)
+        self.assertEqual(reader.gate_booking_refusal(reader.read_snapshot(), self.settings, approved), '')
+        self.assertIsInstance(self.book.reserve_gate(self.settings, approved), ledger.GateReserved)
+
     def test_spend_day_shows_the_runs_outside_the_daily_limit_with_their_words(self) -> None:
         self.inventory(self.start)
         self.observe(self.start, 'stopped')
@@ -1560,7 +1591,8 @@ class LedgerTests(CostFixture):
         self.inventory(self.start)
         self.observe(self.start, 'stopped')
         _ = (self.root / 'cloud_gate.conf').write_text('regions=us-east-2 us-west-2\n')
-        state = self.book.read_snapshot()
+        snapshot = ledger.GateSpendingReader(self.state).read_snapshot()
+        state = snapshot.evidence
         for number in range(1000):
             state.gate_reservations.append(ledger.GateReservation(str(number), self.start, self.start + 1200,
                 Decimal('.8') if number % 2 else Decimal('.9'), Decimal(0),
@@ -1569,7 +1601,7 @@ class LedgerTests(CostFixture):
         for price in ('.1', '.2'):
             with self.subTest(price=price):
                 _ = self.rate_bill('2026-01-14', price)
-                with mock.patch.object(self.book, 'read_snapshot', return_value=state), mock.patch.object(
+                with mock.patch.object(ledger.GateSpendingReader, 'read_snapshot', return_value=snapshot), mock.patch.object(
                         ledger, 'is_billed_day', wraps=ledger.is_billed_day) as bill_checks:
                     _ = self.book.spend_days(config.read_settings(self.settings), self.start + 60)
                 self.assertLess(bill_checks.call_count, 20)

@@ -214,7 +214,8 @@ class AwsReportTests(MeasurementFixture):
                 ledger.SpendGroupCost('gate compute at 32 CPU', Decimal('.10')),
                 ledger.SpendGroupCost('storage', Decimal('.20')),
                 ledger.SpendGroupCost('public IPv4', Decimal('.03')),
-                ledger.SpendGroupCost('other', Decimal('.02'))), 2, Decimal('.04')))
+                ledger.SpendGroupCost('other', Decimal('.02'))), 2, Decimal('.04'),
+                limit_spend=ledger.DailyLimitSpend(Decimal('.45'), Decimal('.15'))))
         reading = ledger.ChargeRead('2026-01-14', NOW, MIDNIGHT - 86400, MIDNIGHT,
             Decimal('1.10'), Decimal(0), Decimal('.02'), (
                 # A us-east-1 usage type has no region prefix; the runs have no region, so they ran in the home region.
@@ -235,7 +236,8 @@ class AwsReportTests(MeasurementFixture):
              mock.patch.dict(os.environ, {'USER_ZONE': 'America/New_York'}):
             output = self.render()
         section = output.split('### AWS\n', 1)[1].split('Mac copies:', 1)[0]
-        self.assertTrue(section.startswith('\n**Today (UTC 2026-01-15, estimate): $0.35 of the $20.00 daily limit. 2 gate runs.**\n\n'))
+        self.assertTrue(section.startswith('\n**Today (UTC 2026-01-15, estimate): $0.45 of the $20.00 daily limit. 2 gate runs.**\n\n'))
+        self.assertIn('$0.15 outside the daily limit.', section)
         today = '| 2026-01-15 | $0.35 | $0.10 | $0.00 | $0.00 | $0.20 | $0.05 | 2 | estimate |'
         bill = '| 2026-01-14 | $1.10 | $0.30 | $0.20 | $0.00 | $0.40 | $0.20 | 2 | bill |'
         self.assertIn(today, section)
@@ -273,7 +275,8 @@ class AwsReportTests(MeasurementFixture):
 
     def test_daily_spend_shows_every_month_estimate_day(self) -> None:
         spends = tuple(
-            ledger.DailySpend(day, source, (ledger.SpendGroupCost('storage', Decimal('1')),), 1, Decimal(0))
+            ledger.DailySpend(day, source, (ledger.SpendGroupCost('storage', Decimal('1')),), 1,
+                              limit_spend=ledger.DailyLimitSpend(Decimal(1), Decimal(0)))
             for day, source in (
                 ('2026-01-12', 'AWS bill'),
                 ('2026-01-14', 'estimated from the newest bill'),

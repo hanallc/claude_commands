@@ -39,9 +39,15 @@ def daily_spend_lines(spends: list[ledger.DailySpend], limit: Decimal, today: st
     latest = next((row for row in spends if row.day == today), spends[0])
     label = 'Today' if latest.day == today else 'Latest day'
     source = daily_spend_source(latest)
-    lines = [f'**{label} (UTC {latest.day}, {source}): ${latest.usd:.2f} of the ${limit:.2f} daily limit. '
-             + f'{latest.runs} gate runs.**', '']
-    lines.extend(('| Day (UTC) | Total | 32-CPU compute | 16-CPU compute | Kept-machine compute | Storage | Other | Gate runs | Source |',
+    counted = latest.limit_spend
+    if counted is None:
+        summary = f'{label} (UTC {latest.day}, {source}): daily limit count unavailable.'
+    else:
+        summary = f'{label} ({counted.zone} {latest.day}, {source}): ${counted.counted:.2f} of the ${limit:.2f} daily limit.'
+    lines = [f'**{summary} {latest.runs} gate runs.**', '']
+    if counted is not None and counted.outside:
+        lines.extend((f'${counted.outside:.2f} outside the daily limit.', ''))
+    lines.extend(('| Day (UTC) | Spend total | 32-CPU compute | 16-CPU compute | Kept-machine compute | Storage | Other | Gate runs | Source |',
                   '|---|---:|---:|---:|---:|---:|---:|---:|---|'))
     groups = (*ledger.SPEND_GROUPS[:2], 'kept-machine compute', 'storage')
     for spend in spends:

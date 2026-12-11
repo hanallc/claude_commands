@@ -492,18 +492,25 @@ def without_prices(table: spot_table.Table) -> spot_table.Table:
                    rows=tuple(tuple(row[index] for index in keep) for row in table.rows))
 
 
-def card_tile(label: str, card: aws_spend.CardSpend, note: str, words: Sequence[str] = ()) -> SpendTile:
+def card_tile(label: str, card: aws_spend.CardSpend, note: str, words: Sequence[str] = (), *,
+              limit_spend: ledger.DailyLimitSpend | None = None) -> SpendTile:
     """One spend card as nate approved it in picture 58b35fc5f5fd (List 1023)."""
     used, fixed, booked = (amount.quantize(Decimal('0.01')) for amount in (card.used, card.fixed, card.booked))
-    total = f'${used + fixed + booked:.2f}'
+    spend_total = used + fixed + booked
+    counted = spend_total if limit_spend is None else limit_spend.counted.quantize(Decimal('0.01'))
+    outside = card.outside if limit_spend is None else limit_spend.outside
+    total = f'${counted:.2f}'
+    breakdown: list[SpendRow] = [{'label': 'Used', 'usd': f'${used:.2f}', 'kind': ''},
+                                 {'label': 'Fixed', 'usd': f'${fixed:.2f}', 'kind': ''},
+                                 {'label': 'Hana storage', 'usd': f'${card.hana_storage:.2f}', 'kind': 'sub'},
+                                 {'label': 'Booked rest of running machines', 'usd': f'${booked:.2f}', 'kind': ''}]
+    if counted != spend_total:
+        breakdown.append({'label': 'Limit adjustment', 'usd': f'${counted - spend_total:.2f}', 'kind': ''})
+    breakdown.append({'label': 'Total', 'usd': total, 'kind': 'total'})
     tile: SpendTile = {
         'label': label, 'usd': total, 'note': note, 'inside': 'inside the daily limit',
-        'outside': {'usd': f'${card.outside:.2f}', 'label': 'outside the daily limit'},
-        'breakdown': [{'label': 'Used', 'usd': f'${used:.2f}', 'kind': ''},
-                      {'label': 'Fixed', 'usd': f'${fixed:.2f}', 'kind': ''},
-                      {'label': 'Hana storage', 'usd': f'${card.hana_storage:.2f}', 'kind': 'sub'},
-                      {'label': 'Booked rest of running machines', 'usd': f'${booked:.2f}', 'kind': ''},
-                      {'label': 'Total', 'usd': total, 'kind': 'total'}]}
+        'outside': {'usd': f'${outside:.2f}', 'label': 'outside the daily limit'},
+        'breakdown': breakdown}
     if words:
         tile['title'] = 'Outside the daily limit: ' + '; '.join(words)
     return tile
@@ -515,6 +522,9 @@ def day_tile(label: str, day: str, spend: aws_spend.Spend, *, past: bool = False
     found = next((row for row in spend.days if row.day == day), None)
     if found is None:
         return {'label': label, 'usd': '—', 'note': f'UTC {day}: no spend day yet'}
+    limit_spend = found.limit_spend
+    if limit_spend is None:
+        return {'label': label, 'usd': '—', 'note': f'UTC {day}: daily limit count unavailable'}
     if found.provisional_bill or (past and found.bill_so_far is not None):
         source = 'AWS bill so far (it can still change), of'
     else:
@@ -524,8 +534,8 @@ def day_tile(label: str, day: str, spend: aws_spend.Spend, *, past: bool = False
     outside = found.outside_daily_limit
     runs = (f'{found.runs} gate runs.' if not outside.runs
             else f'{found.runs - outside.runs} gate runs inside the limit, {outside.runs} outside.')
-    return card_tile(label, aws_spend.day_card(found, bill_so_far=past), f'UTC {day}, {of_limit}. {runs}',
-                     outside.words)
+    return card_tile(label, aws_spend.day_card(found, bill_so_far=past),
+                     f'{limit_spend.zone} {day}, {of_limit}. {runs}', outside.words, limit_spend=limit_spend)
 
 
 def spend_data(spend: aws_spend.Spend | aws_config.MeasurementUnavailable, now: int, pace_days: int,
