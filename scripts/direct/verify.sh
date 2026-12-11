@@ -1220,7 +1220,12 @@ exec_verify_live_python() {
 # So a failed kill means the child is gone, and no wait follows.
 collect_child() {
     kill -s "$2" "$1" 2>/dev/null || return 0
-    wait "$1" 2>/dev/null || true
+    local child_status=0
+    wait "$1" 2>/dev/null || child_status=$?
+    # The new shell has no job record for a child from before exec.
+    if [[ "${VERIFY_RESUMED:-0}" == 1 && "$child_status" == 127 ]]; then
+        "$BASH" "$VERIFY_START_DIR/../lib/wait.sh" --interval 0.05 --pid "$1" || true
+    fi
 }
 
 # Remove the tool folder $2 with build_folders.py remove. An empty $2 does nothing.
@@ -1889,10 +1894,10 @@ run_step() {
             attempt started step_log monitor LINT_REPAIR_REUSED_GRANT RUN_MEMORY_KILL_RETRY STEP_WRITES_TREE \
             VERIFY_COPY_SOURCE VERIFY_COPY_TREE VERIFY_COPY_HEAD)
     }
-    local verify_can_resume_placement=0
-    if [[ ( "$CMD" == check || "$CMD" == build ) && -n "${VERIFY_ENTRY_SCRIPT:-}" && "${FUNCNAME[1]:-}" == run &&
-        ( "${FUNCNAME[2]:-main}" == main || "${FUNCNAME[2]:-}" == continue_verify_wait ) ]]; then
-        verify_can_resume_placement=1
+    local verify_can_handoff=0
+    if [[ -n "${VERIFY_STEP_CONTINUATION:-}" && -n "${VERIFY_ENTRY_SCRIPT:-}" &&
+        "${FUNCNAME[1]:-}" == run && "$BASH_SUBSHELL" == 0 ]]; then
+        verify_can_handoff=1
     fi
     local resumed_local_step=0
     if [[ "${VERIFY_WAIT_RESTORING:-0}" == 1 ]]; then
@@ -2023,7 +2028,7 @@ run_step() {
         else
             LINT_REPAIR_REUSED_GRANT=0
             if [[ -f "${HOLD_WAIT_DIR:-/nonexistent}/lint-held" ]]; then HOLD_LINT=1; fi
-            if (( verify_can_resume_placement )); then
+            if (( verify_can_handoff )); then
                 VERIFY_WAIT_COMMAND=("$@")
                 VERIFY_WAIT_HELD_BEFORE=${held_before:-0}
                 save_verify_step_context
@@ -2057,6 +2062,7 @@ run_step() {
                 fi
                 step_state on_natedev
             else
+                local verify_resume_token=$verify_can_handoff
                 acquire_token local || { status=$?; rm -f "$step_log"; return "$status"; }
                 record_token_wait
                 step_state local_noncompiling
@@ -2073,7 +2079,7 @@ run_step() {
             RUN_STEP_LAUNCHING=1
             local step_worker="" step_result="" step_ready_fd="" step_stdout_fd step_stderr_fd
             local RUN_STEP_SUPERVISOR_PID=""
-            if (( verify_can_resume_placement )) && [[ -r "$VERIFY_START_DIR/verify_wait_child.sh" ]]; then
+            if (( verify_can_handoff )) && [[ -r "$VERIFY_START_DIR/verify_wait_child.sh" ]]; then
                 step_worker=$(mktemp "$HOLD_WAIT_DIR/step-worker.XXXXXX") || return $?
                 step_result=$step_worker.status
                 if ! save_verify_wait_state "$step_worker" ||
@@ -2343,8 +2349,7 @@ require_taplo() {
 }
 
 workspace_taplo() {
-    local status=0
-    (
+    run_workspace_taplo() {
         # Explicit paths retain Taplo's include/exclude rules and omit untracked files.
         cd "$(git rev-parse --show-toplevel)" || return
         local listing file pattern character index
@@ -2373,18 +2378,50 @@ workspace_taplo() {
         if [[ -n "${LINT_COPY_TREE:-}" && "${1:-}" != --check ]]; then
             cd "$LINT_COPY_TREE" || return
         fi
-        run taplo fmt "$@" -- "${files[@]}" || status=$?
-        if [[ "$status" != 0 && "${1:-}" == --check ]]; then
+        run taplo fmt "$@" -- "${files[@]}"
+    }
+
+    workspace_taplo_status() {
+        local status=$1
+        if [[ "$status" != 0 && "$2" == --check ]]; then
             echo 'verify.sh: TOML check failed; files can be invalid or not properly formatted.' >&2
         fi
+        if (( status != 0 )) && [[ -n "${HOLD_WAIT_DIR:-}" && -s "$HOLD_WAIT_DIR/ssh-reservation.identity" ]]; then
+            CLAIM_GIVE_BACK_FAILED=1
+        fi
         return "$status"
-    ) || status=$?
-    # Taplo cannot run with a reservation. The subshell keeps the identity if give-back fails.
-    if (( status != 0 )) && [[ -n "${HOLD_WAIT_DIR:-}" && -s "$HOLD_WAIT_DIR/ssh-reservation.identity" ]]; then
-        CLAIM_GIVE_BACK_FAILED=1
+    }
+
+    finish_resumed_workspace_taplo() {
+        local status=0
+        cd -- "$VERIFY_TAPLO_DIRECTORY" || exit $?
+        workspace_taplo_status "$1" "$VERIFY_TAPLO_MODE" || status=$?
+        "$VERIFY_TAPLO_CONTINUATION" "$status"
+    }
+
+    local status=0
+    if [[ -z "${VERIFY_STEP_CONTINUATION:-}" ]]; then
+        (run_workspace_taplo "$@") || status=$?
+        workspace_taplo_status "$status" "${1:-}"
+        return
     fi
-    return "$status"
+    local VERIFY_TAPLO_CONTINUATION=$VERIFY_STEP_CONTINUATION
+    local VERIFY_TAPLO_DIRECTORY=$PWD VERIFY_TAPLO_MODE=${1:-}
+    local VERIFY_STEP_CONTINUATION=finish_resumed_workspace_taplo
+    local VERIFY_STEP_RESTORE=${VERIFY_STEP_RESTORE:-} variable
+    for variable in TOKEN_HELD TOKEN_WAITED TOKEN_FIRST_WAIT_DONE TOKEN_WAIT_ENTRY \
+        STEP_PASSED_MAC_TARGET BUILDLOG_TARGET RUN_LAST_ATTEMPT_KILLED LAST_STEP_STATUS; do
+        VERIFY_STEP_RESTORE+=$'\n'$(declare -p "$variable" 2>/dev/null || printf 'unset %s' "$variable")
+    done
+    local TOKEN_HELD=${TOKEN_HELD:-0} TOKEN_WAITED=${TOKEN_WAITED:-0}
+    local TOKEN_FIRST_WAIT_DONE=${TOKEN_FIRST_WAIT_DONE:-0} TOKEN_WAIT_ENTRY=${TOKEN_WAIT_ENTRY:-}
+    local STEP_PASSED_MAC_TARGET=${STEP_PASSED_MAC_TARGET:-} BUILDLOG_TARGET=${BUILDLOG_TARGET:-}
+    local RUN_LAST_ATTEMPT_KILLED=${RUN_LAST_ATTEMPT_KILLED:-0} LAST_STEP_STATUS=${LAST_STEP_STATUS:-0}
+    run_workspace_taplo "$@" || status=$?
+    cd -- "$VERIFY_TAPLO_DIRECTORY" || exit $?
+    workspace_taplo_status "$status" "$VERIFY_TAPLO_MODE"
 }
+
 fi
 
 if [[ "$CMD" == example ]]; then
@@ -3367,6 +3404,27 @@ try_mac_test() {
                 3< <(printf '%s\0' "${VERIFY_MAC_ENVIRONMENT[@]}")
         fi
     }
+    write_mac_log() {
+        local result=$1 status=0
+        [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
+        if [[ -z "$result" ]]; then exec tee -a "/dev/fd/$MAC_LOG_FD"; fi
+        tee -a "/dev/fd/$MAC_LOG_FD" || status=$?
+        if printf '%d\n' "$status" > "$result.new"; then mv -f -- "$result.new" "$result" || true; fi
+        return "$status"
+    }
+
+    finish_mac_log() {
+        local pid=$1 result=$2 status=0
+        wait "$pid" 2>/dev/null || status=$?
+        if [[ "${VERIFY_RESUMED:-0}" == 1 && "$status" == 127 && -n "$result" ]]; then
+            "$BASH" "$VERIFY_START_DIR/../lib/wait.sh" --interval 0.05 --pid "$pid" || return $?
+            if [[ ! -r "$result" ]] || ! read -r status < "$result" || [[ ! "$status" =~ ^[0-9]+$ ]]; then
+                status=2
+            fi
+        fi
+        return "$status"
+    }
+
     finish_mac_runner_wait() {
         local runner_status=$1
         if [[ -n "${TREE_WATCH_DIR:-}" ]]; then
@@ -3374,12 +3432,13 @@ try_mac_test() {
             cancel_tree_run
         fi
         if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 1 && -n "${MEND_LOG:-}" ]]; then
-            wait "$runner_stdout_pid" || true
-            wait "$runner_stderr_pid" || true
+            finish_mac_log "$runner_stdout_pid" "$mac_tee_stdout_status" || true
+            finish_mac_log "$runner_stderr_pid" "$mac_tee_stderr_status" || true
             cat "$MAC_LOG_FILE" >> "$MEND_LOG" || true
         elif [[ "$selected_target" == hana-gpu && "$MAC_VERB" == clippy && "$runner_status" == 101 && -n "${CLIPPY_LOG:-}" ]]; then
             # Drain both streams before the repair check reads the diagnostics.
-            if ! wait "$runner_stdout_pid" || ! wait "$runner_stderr_pid" || ! cat "$MAC_LOG_FILE" >>"$CLIPPY_LOG"; then
+            if ! finish_mac_log "$runner_stdout_pid" "$mac_tee_stdout_status" ||
+                ! finish_mac_log "$runner_stderr_pid" "$mac_tee_stderr_status" || ! cat "$MAC_LOG_FILE" >>"$CLIPPY_LOG"; then
                 CLIPPY_DIAGNOSTICS_INCOMPLETE=1
             fi
         fi
@@ -3513,24 +3572,25 @@ try_mac_test() {
                 ${GPU_RUN_FLAGS[@]+"${GPU_RUN_FLAGS[@]}"} -- "${PLACEMENT_COMMAND[@]}")
         fi
         local runner_stdout_fd runner_stderr_fd runner_stdout_pid runner_stderr_pid
+        local mac_tee_stdout_status="" mac_tee_stderr_status=""
+        if [[ "${verify_can_handoff:-0}" == 1 && ( -n "${MEND_LOG:-}" || -n "${CLIPPY_LOG:-}" ) ]]; then
+            mac_tee_stdout_status=$MAC_LOG_FILE.stdout
+            mac_tee_stderr_status=$MAC_LOG_FILE.stderr
+        fi
         runner_stdout_fd=$(first_free_fd 74)
-        eval "exec $runner_stdout_fd> "'>(
-            [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-            exec tee -a "/dev/fd/$MAC_LOG_FD"
-        )'
+        eval "exec $runner_stdout_fd> "'>(write_mac_log "$mac_tee_stdout_status")'
         runner_stdout_pid=${!:-}
         runner_stderr_fd=$(first_free_fd 74)
         eval "exec $runner_stderr_fd> "'>(
             eval "exec $runner_stdout_fd>&-"
-            [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-            exec tee -a "/dev/fd/$MAC_LOG_FD" >&2
+            write_mac_log "$mac_tee_stderr_status" >&2
         )'
         runner_stderr_pid=${!:-}
         MAC_RUNNER_PRIOR_JOB=${!:-}
         MAC_RUNNER_LAUNCHING=1
         local mac_wait_file="" mac_worker=""
         local MAC_RUNNER_SUPERVISOR_PID="" mac_ready_fd=""
-        if [[ "${verify_can_resume_placement:-0}" == 1 && -r "$VERIFY_START_DIR/verify_wait_child.sh" ]]; then
+        if [[ "${verify_can_handoff:-0}" == 1 && -r "$VERIFY_START_DIR/verify_wait_child.sh" ]]; then
             mac_worker=$(mktemp "$HOLD_WAIT_DIR/mac-worker.XXXXXX") || return $?
             mac_wait_file="$mac_worker.status"
             {
@@ -3564,7 +3624,8 @@ try_mac_test() {
         fi
         if [[ -n "$MAC_RUNNER_SUPERVISOR_PID" ]]; then
             local VERIFY_WAIT_MAC
-            VERIFY_WAIT_MAC=$(declare -p selected_target selected_is_mac caller_traps mac_owns_watch runner_stdout_pid runner_stderr_pid mac_worker)
+            VERIFY_WAIT_MAC=$(declare -p selected_target selected_is_mac caller_traps mac_owns_watch \
+                runner_stdout_pid runner_stderr_pid mac_tee_stdout_status mac_tee_stderr_status mac_worker)
             if [[ ! -s "$mac_wait_file" ]]; then
                 exec_verify_wait mac-runner "$MAC_RUNNER_SUPERVISOR_PID" "$mac_wait_file" || true
             fi
@@ -4216,7 +4277,7 @@ save_verify_wait_state() (
 )
 
 continue_verify_wait() {
-    local resume_file=$1 end=$2 status=0
+    local resume_file=$1 end=$2 status=0 continuation
     rm -f -- "$resume_file" || true
     local elapsed=$(( ${BASH_MONOSECONDS:-$EPOCHSECONDS} - VERIFY_WAIT_STARTED ))
     SECONDS=$(( VERIFY_WAIT_SECONDS + (elapsed > 0 ? elapsed : 0) ))
@@ -4224,6 +4285,7 @@ continue_verify_wait() {
         exec 70>&"$VERIFY_WAIT_HELPER_INPUT" 71<&"$VERIFY_WAIT_HELPER_OUTPUT"
         eval "exec $VERIFY_WAIT_HELPER_INPUT>&- $VERIFY_WAIT_HELPER_OUTPUT<&-"
     fi
+    VERIFY_RESUMED=1
     if [[ "$end" == stopped\ * && "$VERIFY_WAIT_KIND" == token-* ]]; then
         token_wait_interrupted "${end#stopped }"
     fi
@@ -4246,8 +4308,14 @@ continue_verify_wait() {
     trap 'verify_interrupted 1' HUP
     VERIFY_WAIT_RESTORING=1
     run "${VERIFY_WAIT_COMMAND[@]}" || status=$?
-    if [[ "$CMD" == build && "$status" == 0 ]]; then print_built_binaries; fi
-    exit "$status"
+    continuation=$VERIFY_STEP_CONTINUATION
+    unset VERIFY_STEP_CONTINUATION
+    if [[ -n "${VERIFY_STEP_RESTORE:-}" ]]; then
+        eval "$VERIFY_STEP_RESTORE"
+        VERIFY_STEP_RESTORE=""
+    fi
+    "$continuation" "$status"
+    exit
 }
 
 exec_verify_wait() {
@@ -4510,7 +4578,7 @@ placement_once() {
         printf 'group %s\n' "$HOLD_WAITER_PID" > "$TREE_WATCH_DIR/state.tree_changed.workload"
         cancel_tree_run
     fi
-    if [[ "${verify_can_resume_placement:-0}" == 1 && ! -s "$reply_status_file" ]]; then
+    if [[ "${verify_can_handoff:-0}" == 1 && ! -s "$reply_status_file" ]]; then
         exec_verify_wait placement-request "$HOLD_WAITER_PID" "$reply_status_file" "$wait_result" "$pending_wait" || true
     fi
     wait "$HOLD_WAITER_PID" || status=$?
@@ -4632,7 +4700,7 @@ route_test() {
     }
 
     wait_for_verify_placement_release() {
-        if [[ "${verify_can_resume_placement:-0}" != 1 ]]; then
+        if [[ "${verify_can_handoff:-0}" != 1 ]]; then
             wait_for_placement
             return $?
         fi
@@ -4701,7 +4769,7 @@ route_test() {
                 check_routing_hold || admission=$?
                 (( admission == 0 || admission == 10 )) || return "$admission"
             fi
-            if [[ "${verify_can_resume_placement:-0}" == 1 ]]; then
+            if [[ "${verify_can_handoff:-0}" == 1 ]]; then
                 VERIFY_WAIT_ROUTE=$(declare -p last_decline wait_reason wait_holder refresh_source)
                 VERIFY_WAIT_ADMISSION=$admission
             fi
@@ -4733,7 +4801,7 @@ route_test() {
                     PLACEMENT_TOKEN_CHECK_EPISODE=$PLACEMENT_EPISODE
                     continue
                 fi
-                if [[ "${verify_can_resume_placement:-0}" == 1 ]]; then
+                if [[ "${verify_can_handoff:-0}" == 1 ]]; then
                     VERIFY_WAIT_ROUTE=$(declare -p last_decline wait_reason wait_holder refresh_source)
                 fi
                 wait_for_verify_placement_release || return $?
@@ -4767,7 +4835,7 @@ route_test() {
                     return "$LINT_LEFT_QUEUE_STATUS"
                 fi
             fi
-            local verify_resume_token=${verify_can_resume_placement:-0}
+            local verify_resume_token=${verify_can_handoff:-0}
             if [[ "$verify_resume_token" == 1 ]]; then
                 VERIFY_WAIT_ROUTE=$(declare -p last_decline wait_reason wait_holder refresh_source)
                 VERIFY_WAIT_ADMISSION=$admission
@@ -4846,7 +4914,7 @@ route_test() {
                 start_token_renewer || pinned_target_refuse 'the cargo token expired before local lint'
             fi
         fi
-        if [[ "${verify_can_resume_placement:-0}" == 1 ]]; then
+        if [[ "${verify_can_handoff:-0}" == 1 ]]; then
             VERIFY_WAIT_ROUTE=$(declare -p last_decline wait_reason wait_holder refresh_source)
             VERIFY_WAIT_ADMISSION=$admission
         fi
@@ -5001,6 +5069,11 @@ run_local_test() {
     else
         run_nextest "${NEXTEST_ARGS[@]}" || status=$?
     fi
+    finish_local_test "$status"
+}
+
+finish_local_test() {
+    local status=$1
     if [[ -n "${COPY_WATCH_PID:-}" ]]; then
         stop_copy_watch
         if [[ "$COPY_WORD" == won && "$COPY_STOPPED" == 1 && "$status" != 0 \
@@ -6339,6 +6412,14 @@ lint_rewrite() {
         "$@"
         return
     fi
+    local VERIFY_STEP_RESTORE=${VERIFY_STEP_RESTORE:-}
+    if [[ -n "${VERIFY_STEP_CONTINUATION:-}" ]]; then
+        if [[ -v CARGO_TARGET_DIR ]]; then
+            VERIFY_STEP_RESTORE+=$'\n'$(declare -p CARGO_TARGET_DIR)
+        else
+            VERIFY_STEP_RESTORE+=$'\n''unset CARGO_TARGET_DIR'
+        fi
+    fi
     local CARGO_TARGET_DIR="$LINT_COPY_TARGET"
     export CARGO_TARGET_DIR
     "$@" "${LINT_COPY_ARGS[@]}"
@@ -6381,84 +6462,134 @@ lint_fix_tree_key() {
 # Each machine compiles only its own cfg code, so a clippy failure is cleared
 # only by a pass on the machine that found it.
 invoke_judging_clippy() {
+    finish_resumed_lint_judging_clippy() {
+        local status=0
+        lint_judging_clippy_status "$1" || status=$?
+        "$VERIFY_LINT_JUDGMENT_CONTINUATION" "$status"
+    }
+
+    lint_judging_clippy_status() {
+        local status=$1
+        if (( status == 0 )) && [[ -n "$LINT_HELD_CLIPPY_TARGET" && "${BUILDLOG_TARGET:-}" != "$LINT_HELD_CLIPPY_TARGET" \
+                && "${STEP_PASSED_MAC_TARGET:-}" != "$LINT_HELD_CLIPPY_TARGET" ]]; then
+            printf 'verify.sh: clippy failed on %s, but the next clippy ran on %s; the lint fails.\n' \
+                "$LINT_HELD_CLIPPY_TARGET" "${BUILDLOG_TARGET:-an unknown machine}" >&2
+            return 1
+        fi
+        return "$status"
+    }
+    local VERIFY_LINT_JUDGMENT_CONTINUATION=${VERIFY_STEP_CONTINUATION:-}
+    local VERIFY_STEP_CONTINUATION=""
+    local VERIFY_STEP_RESTORE=${VERIFY_STEP_RESTORE:-}
+    if [[ -n "$VERIFY_LINT_JUDGMENT_CONTINUATION" ]]; then
+        VERIFY_STEP_CONTINUATION=finish_resumed_lint_judging_clippy
+        VERIFY_STEP_RESTORE+=$'\n'$(declare -p LOCAL_ONLY LOCAL_REASON STEP_FORCE_MAC 2>/dev/null || true)
+    fi
     local LOCAL_ONLY=${LOCAL_ONLY:-0} LOCAL_REASON=${LOCAL_REASON:-} STEP_FORCE_MAC=${STEP_FORCE_MAC:-0} status=0
     case "$LINT_HELD_CLIPPY_TARGET" in
         natedev) LOCAL_ONLY=1 LOCAL_REASON='clippy failed on natedev before the lint repair' STEP_FORCE_MAC=0 ;;
         mac) STEP_FORCE_MAC=1 ;;
     esac
     invoke_clippy "$@" || status=$?
-    if (( status == 0 )) && [[ -n "$LINT_HELD_CLIPPY_TARGET" && "${BUILDLOG_TARGET:-}" != "$LINT_HELD_CLIPPY_TARGET" \
-            && "${STEP_PASSED_MAC_TARGET:-}" != "$LINT_HELD_CLIPPY_TARGET" ]]; then
-        printf 'verify.sh: clippy failed on %s, but the next clippy ran on %s; the lint fails.\n' \
-            "$LINT_HELD_CLIPPY_TARGET" "${BUILDLOG_TARGET:-an unknown machine}" >&2
-        return 1
-    fi
-    return "$status"
+    lint_judging_clippy_status "$status"
 }
 
+
 run_lint_judgment() {
-    if lint_config_enabled clippy; then
-        [[ -n "$PKG" ]] || echo 'style-lint: clippy start'
-        start_tree_watch
-        # Store diagnostics in the watch directory for cancellation cleanup.
-        # Keep admission and the step record in run().
-        CLIPPY_LOG="$(mktemp "${TREE_WATCH_DIR:-${TMPDIR:-/tmp}}/clippy.XXXXXX")"
-        local CLIPPY_DIAGNOSTICS_INCOMPLETE=0
-        clippy_status=0
-        # Use the existing tee to record diagnostics.
-        # Keep wait and cancellation messages visible.
-        # A repair can follow this judgment. A later batch step already keeps the hold.
-        local judgment_followup=0
-        if (( ${VERIFY_PLAN_REMAINING:-0} == 0 )); then judgment_followup=1; fi
-        if VERIFY_PLAN_FOLLOWUP=$judgment_followup invoke_judging_clippy --workspace --all-targets --all-features --keep-going; then
-            :
-        else
-            clippy_status=$?
-        fi
-        clippy_repair=0
+    finish_first_lint_judgment() {
+        local status=$1 repair=0
         if [[ -f "${HOLD_WAIT_DIR:-/nonexistent}/lint-held" ]]; then HOLD_LINT=1; fi
-        if [[ "${LINT_NATEDEV_FOLLOWUP_STATUS:-0}" == 0 ]] && first_judgment_permits_repair "$clippy_status" "$CLIPPY_LOG"; then
-            clippy_repair=1
+        if [[ "${LINT_NATEDEV_FOLLOWUP_STATUS:-0}" == 0 ]] && first_judgment_permits_repair "$status" "$CLIPPY_LOG"; then
+            repair=1
         fi
         rm -f "$CLIPPY_LOG"
         unset CLIPPY_LOG
         finish_tree_watch
-        if (( clippy_repair )); then
-            # Read at use so a changed policy applies to this repair round.
-            clippy_fix_limit="$(_lint_config_raw clippy_fix_pass_limit)"
-            if [[ ! "$clippy_fix_limit" =~ ^[1-9][0-9]{0,3}$ ]]; then
-                [[ -z "$clippy_fix_limit" ]] || echo "verify.sh: invalid clippy_fix_pass_limit=$clippy_fix_limit; using 3." >&2
-                clippy_fix_limit=3
-            fi
-            lint_copy_begin
-            clippy_tree_before="$(lint_fix_tree_key)"
-            local saved_followup=${VERIFY_PLAN_FOLLOWUP:-0} VERIFY_PLAN_FOLLOWUP=1
-            for ((clippy_fix_pass=1; HOLD_LINT == 0 && clippy_fix_pass<=clippy_fix_limit; clippy_fix_pass++)); do
-                lint_rewrite invoke_clippy_fix --workspace --all-targets --all-features --keep-going || true
-                lint_rewrite fmt_cargo "${FMT_SCOPE[@]}"
-                clippy_tree_after="$(lint_fix_tree_key)"
-                if [[ -n "$clippy_tree_before" && "$clippy_tree_before" == "$clippy_tree_after" ]]; then
-                    break
-                fi
-                # An empty key cannot prove that the tree stopped changing.
-                if (( clippy_fix_pass == clippy_fix_limit )); then
-                    CLIPPY_FIX_LIMIT_REACHED=1
-                fi
-                clippy_tree_before="$clippy_tree_after"
-            done
-            VERIFY_PLAN_FOLLOWUP=$saved_followup
-            lint_copy_return || exit 1
-            start_tree_watch
-            clippy_status=0
-            invoke_judging_clippy --workspace --all-targets --all-features --keep-going || clippy_status=$?
-            finish_tree_watch
+        if (( repair == 0 )); then
+            finish_lint_judgment "$status"
+            return
         fi
-        (( clippy_status == 0 )) || exit "$clippy_status"
+        # Read the policy again for each repair cycle.
+        local LINT_CLIPPY_FIX_LIMIT LINT_CLIPPY_FIX_PASS=1 LINT_CLIPPY_TREE_BEFORE
+        LINT_CLIPPY_FIX_LIMIT="$(_lint_config_raw clippy_fix_pass_limit)"
+        if [[ ! "$LINT_CLIPPY_FIX_LIMIT" =~ ^[1-9][0-9]{0,3}$ ]]; then
+            [[ -z "$LINT_CLIPPY_FIX_LIMIT" ]] || echo "verify.sh: invalid clippy_fix_pass_limit=$LINT_CLIPPY_FIX_LIMIT; using 3." >&2
+            LINT_CLIPPY_FIX_LIMIT=3
+        fi
+        lint_copy_begin
+        LINT_CLIPPY_TREE_BEFORE="$(lint_fix_tree_key)"
+        local LINT_SAVED_PLAN_FOLLOWUP=${VERIFY_PLAN_FOLLOWUP:-0}
+        VERIFY_PLAN_FOLLOWUP=1
+        run_clippy_repair_pass
+    }
+
+    run_clippy_repair_pass() {
+        if (( HOLD_LINT == 0 )); then
+            VERIFY_STEP_CONTINUATION=format_clippy_repair \
+                lint_rewrite invoke_clippy_fix --workspace --all-targets --all-features --keep-going || true
+            format_clippy_repair 0
+        else
+            judge_clippy_repair
+        fi
+    }
+
+    format_clippy_repair() {
+        local status=0
+        VERIFY_STEP_CONTINUATION=finish_clippy_repair_pass lint_rewrite fmt_cargo "${FMT_SCOPE[@]}" || status=$?
+        finish_clippy_repair_pass "$status"
+    }
+
+    finish_clippy_repair_pass() {
+        (( $1 == 0 )) || exit "$1"
+        local after
+        after="$(lint_fix_tree_key)"
+        if [[ -n "$LINT_CLIPPY_TREE_BEFORE" && "$LINT_CLIPPY_TREE_BEFORE" == "$after" ]]; then
+            judge_clippy_repair
+        elif (( LINT_CLIPPY_FIX_PASS == LINT_CLIPPY_FIX_LIMIT )); then
+            CLIPPY_FIX_LIMIT_REACHED=1
+            judge_clippy_repair
+        else
+            LINT_CLIPPY_TREE_BEFORE=$after
+            LINT_CLIPPY_FIX_PASS=$((LINT_CLIPPY_FIX_PASS + 1))
+            run_clippy_repair_pass
+        fi
+    }
+
+    judge_clippy_repair() {
+        VERIFY_PLAN_FOLLOWUP=$LINT_SAVED_PLAN_FOLLOWUP
+        lint_copy_return || exit 1
+        start_tree_watch
+        local status=0
+        VERIFY_STEP_CONTINUATION=finish_clippy_repair_judgment \
+            invoke_judging_clippy --workspace --all-targets --all-features || status=$?
+        finish_clippy_repair_judgment "$status"
+    }
+
+    finish_clippy_repair_judgment() {
+        finish_tree_watch
+        finish_lint_judgment "$1"
+    }
+
+    finish_lint_judgment() {
+        (( $1 == 0 )) || exit "$1"
         [[ -n "$PKG" ]] || echo 'style-lint: clippy passed'
-    else
+    }
+    if ! lint_config_enabled clippy; then
         invoke_clippy --workspace --all-targets --all-features
+        return
     fi
+    [[ -n "$PKG" ]] || echo 'style-lint: clippy start'
+    start_tree_watch
+    CLIPPY_LOG="$(mktemp "${TREE_WATCH_DIR:-${TMPDIR:-/tmp}}/clippy.XXXXXX")"
+    local CLIPPY_DIAGNOSTICS_INCOMPLETE=0 status=0 judgment_followup=0
+    local VERIFY_STEP_RESTORE=${VERIFY_STEP_RESTORE:-}
+    VERIFY_STEP_RESTORE+=$'\n'$(declare -p VERIFY_PLAN_FOLLOWUP 2>/dev/null || printf 'unset VERIFY_PLAN_FOLLOWUP')
+    if (( ${VERIFY_PLAN_REMAINING:-0} == 0 )); then judgment_followup=1; fi
+    VERIFY_STEP_CONTINUATION=finish_first_lint_judgment VERIFY_PLAN_FOLLOWUP=$judgment_followup \
+        invoke_judging_clippy --workspace --all-targets --all-features --keep-going || status=$?
+    finish_first_lint_judgment "$status"
 }
+
 
 judge_formatted_mac_fix() {
     # The fix pass judged the Mac copy before natedev formatted the returned files.
@@ -6478,173 +6609,232 @@ lint_compile_judgment() {
 # The Mac runs mend --fix and then clippy on its copy in one run. offload.py
 # returns fixes only if the worktree still matches the copied tree.
 run_mac_lint_fix() {
-    local STEP_FORCE_MAC=1 LINT_MAC_FIX=1 fix_status=0 fix_target
-    local followup=0 source
+    finish_mac_lint_fix() {
+        STEP_FORCE_MAC=$LINT_HELD_FORCE_MAC
+        LINT_MAC_FIX=0
+        if [[ "$MAC_FIX_RESULT" == withheld ]]; then
+            LINT_FIX_INCOMPLETE=1
+            echo 'verify.sh: the Mac fix pass could not write every fix into the worktree; see above.' >&2
+            exit 1
+        fi
+        if (( $1 != 0 )) || [[ "$STEP_RAN_ON_MAC" != 1 ||
+                ( "$MAC_FIX_RESULT" != applied && "$MAC_FIX_RESULT" != none ) ]]; then
+            LINT_FIX_INCOMPLETE=1
+            echo 'verify.sh: the Mac fix pass did not finish; natedev repairs the tree.'
+            LINT_HELD_STATUS=1
+            run_held_lint_clippy
+            return
+        fi
+        local LINT_MAC_FIX_TARGET=$BUILDLOG_TARGET LINT_MAC_FIX_FOLLOWUP=0 status=0
+        if needs_natedev_followup; then LINT_MAC_FIX_FOLLOWUP=1; fi
+        lint_copy_begin
+        VERIFY_STEP_CONTINUATION=finish_mac_lint_format lint_rewrite fmt_cargo --all || status=$?
+        finish_mac_lint_format "$status"
+    }
+
+    finish_mac_lint_format() {
+        (( $1 == 0 )) || exit "$1"
+        lint_copy_return || exit 1
+        if (( LINT_MAC_FIX_FOLLOWUP )); then
+            local source
+            source=$(current_coverage_source) || coverage_source_unavailable
+            judge_coverage_tree "$source" judge_formatted_mac_fix "$LINT_MAC_FIX_TARGET" || exit "$?"
+        fi
+        if [[ -n "${RUN_LOG}" ]]; then set_verdict_keys; fi
+        echo 'verify.sh: the Mac fix pass passed; the worktree has its files.'
+        finish_held_lint
+    }
+
+    local STEP_FORCE_MAC=1 LINT_MAC_FIX=1 status=0
     MAC_FIX_RESULT=""
     echo 'verify.sh: mend found findings on the Mac; running the fix pass there.'
-    invoke_mend --workspace --fix "${FEATURE_FLAGS[@]}" || fix_status=$?
-    if [[ "$MAC_FIX_RESULT" == withheld ]]; then
-        # natedev would withhold the same paths, and the worktree keeps their findings.
-        LINT_FIX_INCOMPLETE=1
-        echo 'verify.sh: the Mac fix pass could not write every fix into the worktree; see above.' >&2
-        exit 1
-    fi
-    if (( fix_status != 0 )) || [[ "$STEP_RAN_ON_MAC" != 1 \
-            || ( "$MAC_FIX_RESULT" != applied && "$MAC_FIX_RESULT" != none ) ]]; then
-        LINT_FIX_INCOMPLETE=1
-        echo 'verify.sh: the Mac fix pass did not finish; natedev repairs the tree.'
-        return 1
-    fi
-    fix_target=$BUILDLOG_TARGET
-    if needs_natedev_followup; then followup=1; fi
-    # Format the returned files with natedev's rustfmt, then judge this tree.
-    lint_copy_begin
-    lint_rewrite fmt_cargo --all
-    lint_copy_return || exit 1
-    if (( followup )); then
-        source=$(current_coverage_source) || coverage_source_unavailable
-        judge_coverage_tree "$source" judge_formatted_mac_fix "$fix_target" || exit "$?"
-    fi
-    if [[ -n "${RUN_LOG}" ]]; then
-        set_verdict_keys
-    fi
-    echo 'verify.sh: the Mac fix pass passed; the worktree has its files.'
+    VERIFY_STEP_CONTINUATION=finish_mac_lint_fix invoke_mend --workspace --fix "${FEATURE_FLAGS[@]}" || status=$?
+    finish_mac_lint_fix "$status"
 }
 
 run_lint_held_sequence() {
-    local STEP_FORCE_MAC=${1:-0}
-    LINT_HELD_CLIPPY_FAILED=0
-    # Format locally; the Mac judges the resulting tree without fixes.
-    lint_copy_begin
-    lint_rewrite fmt_cargo --all
-    # The subshell hides run()'s status, so exit with the step failure here.
-    workspace_taplo || exit "$?"
-    lint_copy_return || exit 1
-    workspace_taplo --check || exit "$?"
-    lint_status=0
-    if lint_config_enabled mend; then
-        local mend_status=0
-        LAST_TARGET_OUTCOME=""
-        invoke_mend --workspace --fail-on-warn "${FEATURE_FLAGS[@]}" || mend_status=$?
+    finish_held_lint() {
+        STEP_FORCE_MAC=$LINT_HELD_PREVIOUS_FORCE_MAC
+        lint_status=$LINT_HELD_STATUS
+        if [[ -n "$LINT_HELD_CONTINUATION" ]]; then "$LINT_HELD_CONTINUATION" "$LINT_HELD_STATUS"; fi
+    }
+
+    finish_held_lint_format() {
+        (( $1 == 0 )) || exit "$1"
+        local status=0
+        VERIFY_STEP_CONTINUATION=finish_held_lint_taplo workspace_taplo || status=$?
+        finish_held_lint_taplo "$status"
+    }
+
+    finish_held_lint_taplo() {
+        (( $1 == 0 )) || exit "$1"
+        lint_copy_return || exit 1
+        local status=0
+        VERIFY_STEP_CONTINUATION=finish_held_lint_toml_check workspace_taplo --check || status=$?
+        finish_held_lint_toml_check "$status"
+    }
+
+    finish_held_lint_toml_check() {
+        (( $1 == 0 )) || exit "$1"
+        if lint_config_enabled mend; then
+            local status=0
+            LAST_TARGET_OUTCOME=""
+            VERIFY_STEP_CONTINUATION=finish_held_lint_mend \
+                invoke_mend --workspace --fail-on-warn "${FEATURE_FLAGS[@]}" || status=$?
+            finish_held_lint_mend "$status"
+        else
+            run_held_lint_clippy
+        fi
+    }
+
+    finish_held_lint_mend() {
         if [[ "${LINT_NATEDEV_FOLLOWUP_STATUS:-0}" != 0 ]]; then exit "$LINT_NATEDEV_FOLLOWUP_STATUS"; fi
-        if [[ "${LINT_MEMORY_JUDGMENT:-0}" == 1 && "$mend_status" == "$LINT_LEFT_QUEUE_STATUS" ]]; then
+        if [[ "${LINT_MEMORY_JUDGMENT:-0}" == 1 && "$1" == "$LINT_LEFT_QUEUE_STATUS" ]]; then
             LINT_MEMORY_JUDGMENT=0
-            lint_status=1
-            return 0
+            LINT_HELD_STATUS=1
+            finish_held_lint
+            return
         fi
         LINT_MEMORY_JUDGMENT=0
-        if (( mend_status != 0 )); then
-            # A finding the Mac reported gets its fix pass there; clippy judges the fixed copy.
-            if [[ "$LAST_TARGET_OUTCOME" == failed ]] && run_mac_lint_fix; then
-                return 0
+        if (( $1 != 0 )); then
+            if [[ "$LAST_TARGET_OUTCOME" == failed ]]; then
+                run_mac_lint_fix
+                return
             fi
-            lint_status=1
+            LINT_HELD_STATUS=1
         fi
-    fi
-    if lint_config_enabled clippy; then
-        start_tree_watch
-        if ! invoke_judging_clippy --workspace --all-targets --all-features; then
-            if (( lint_status == 0 )); then LINT_HELD_CLIPPY_FAILED=1; fi
-            # Keep the first failure's machine, also when mend already failed.
+        run_held_lint_clippy
+    }
+
+    run_held_lint_clippy() {
+        if lint_config_enabled clippy; then
+            local status=0
+            start_tree_watch
+            VERIFY_STEP_CONTINUATION=finish_held_lint_clippy \
+                invoke_judging_clippy --workspace --all-targets --all-features || status=$?
+            finish_held_lint_clippy "$status"
+        else
+            finish_held_lint
+        fi
+    }
+
+    finish_held_lint_clippy() {
+        if (( $1 != 0 )); then
+            if (( LINT_HELD_STATUS == 0 )); then LINT_HELD_CLIPPY_FAILED=1; fi
             [[ -n "$LINT_HELD_CLIPPY_TARGET" ]] || LINT_HELD_CLIPPY_TARGET=${BUILDLOG_TARGET:-unknown}
-            lint_status=1
+            LINT_HELD_STATUS=1
         fi
         finish_tree_watch
         if [[ "${LINT_NATEDEV_FOLLOWUP_STATUS:-0}" != 0 ]]; then exit "$LINT_NATEDEV_FOLLOWUP_STATUS"; fi
-    fi
-    return 0
+        finish_held_lint
+    }
+
+    local LINT_HELD_PREVIOUS_FORCE_MAC=${STEP_FORCE_MAC:-0}
+    local LINT_HELD_FORCE_MAC=${1:-0} LINT_HELD_CONTINUATION=${2:-} LINT_HELD_STATUS=0
+    local STEP_FORCE_MAC=$LINT_HELD_FORCE_MAC status=0
+    LINT_HELD_CLIPPY_FAILED=0
+    lint_copy_begin
+    VERIFY_STEP_CONTINUATION=finish_held_lint_format lint_rewrite fmt_cargo --all || status=$?
+    finish_held_lint_format "$status"
 }
 
 run_lint_sequence() {
-    if [[ "$HOLD_LINT" == 1 ]]; then
-        run_lint_held_sequence
-        exit "$lint_status"
-    fi
-    if (( CHECK_LINT )); then
-        # Judge all three tools even when an earlier one reports findings.
-        # Report mode never enters the rewrite paths of the package gate.
-        lint_status=0
+    run_lint_check() {
+        local status=0 LINT_CHECK_STATUS=0
         if lint_config_enabled mend; then
             echo 'style-lint: mend start'
-            if invoke_mend --workspace --fail-on-warn "${FEATURE_FLAGS[@]}"; then
-                echo 'style-lint: mend passed'
-            else
-                lint_status=1
-            fi
+            VERIFY_STEP_CONTINUATION=finish_lint_check_mend \
+                invoke_mend --workspace --fail-on-warn "${FEATURE_FLAGS[@]}" || status=$?
         else
             lint_config_skip_notice mend 'cargo mend --all-targets --workspace --fail-on-warn'
+            lint_check_fmt
         fi
+        finish_lint_check_mend "$status"
+    }
+
+    finish_lint_check_mend() {
+        if (( $1 == 0 )); then
+            echo 'style-lint: mend passed'
+        else
+            LINT_CHECK_STATUS=1
+        fi
+        lint_check_fmt
+    }
+
+    lint_check_fmt() {
+        local status=0
         if lint_config_enabled fmt; then
             echo 'style-lint: rustfmt start'
-            if fmt_cargo --all --check; then
-                echo 'style-lint: rustfmt passed'
-            else
-                lint_status=1
-            fi
+            VERIFY_STEP_CONTINUATION=finish_lint_check_fmt fmt_cargo --all --check || status=$?
         else
             lint_config_skip_notice fmt 'cargo +nightly fmt --all --check'
+            lint_check_taplo
         fi
+        finish_lint_check_fmt "$status"
+    }
+
+    finish_lint_check_fmt() {
+        if (( $1 == 0 )); then
+            echo 'style-lint: rustfmt passed'
+        else
+            LINT_CHECK_STATUS=1
+        fi
+        lint_check_taplo
+    }
+
+    lint_check_taplo() {
+        local status=0
         load_metadata
-        if ! workspace_taplo --check; then
-            lint_status=1
-        fi
+        VERIFY_STEP_CONTINUATION=finish_lint_check_taplo workspace_taplo --check || status=$?
+        finish_lint_check_taplo "$status"
+    }
+
+    finish_lint_check_taplo() {
+        if (( $1 != 0 )); then LINT_CHECK_STATUS=1; fi
+        local status=0
         if lint_config_enabled clippy; then
             echo 'style-lint: clippy start'
             start_tree_watch
-            if invoke_clippy --workspace --all-targets --all-features; then
-                echo 'style-lint: clippy passed'
-            else
-                lint_status=1
-            fi
-            finish_tree_watch
+            VERIFY_STEP_CONTINUATION=finish_lint_check_clippy \
+                invoke_clippy --workspace --all-targets --all-features || status=$?
+            finish_lint_check_clippy "$status"
         else
             lint_config_skip_notice clippy 'cargo clippy --workspace --all-targets --all-features'
         fi
-        exit "$lint_status"
-    fi
-    # Cargo stages are gated by lint.conf; the Taplo check always runs.
-    # mend passes --all-targets because it needs the test and example
-    # targets to see every import and visibility site. It covers the
-    # workspace like the other stages, so
-    # --fix can also rewrite a member the phase did not edit, when this
-    # phase's change left an item there unused or over-visible.
-    if lint_config_enabled mend; then
-        [[ -n "$PKG" ]] || echo 'style-lint: mend start'
-        MEND_LOG="$(mktemp)"
-        # run_step() records diagnostics through its tee.
-        # Keep this call in the parent so cleanup can stop the step.
-        local LINT_MEND_WAIT=1 LINT_MEMORY_JUDGMENT=0 LINT_MEMORY_WAIT_FILE="" LINT_REPAIR_PENDING_GRANT=0
-        lint_copy_begin
-        while true; do
-            if lint_rewrite invoke_mend --workspace --fix "${FEATURE_FLAGS[@]}"; then
-                break
-            else
-                mend_status=$?
-            fi
-            LINT_MEND_WAIT=0
-            if (( mend_status == LINT_LEFT_QUEUE_STATUS )); then
-                # mend left the queue before it ran, so the copy has no fix yet.
-                lint_copy_drop
-                local force_mac=1
-                if [[ "$LINT_MEMORY_JUDGMENT" == 1 ]]; then force_mac=0; fi
-                run_lint_held_sequence "$force_mac"
-                if (( lint_status == 0 )); then
-                    rm -f "$MEND_LOG"
-                    exit 0
-                fi
-                if [[ "$LINT_HELD_CLIPPY_FAILED" == 1 ]]; then
-                    rm -f "$MEND_LOG" "$HOLD_WAIT_DIR/lint-held"
-                    exit "$lint_status"
-                fi
-                HOLD_LINT=0
-                rm -f "$HOLD_WAIT_DIR/lint-held"
-                lint_copy_begin
-                continue
-            fi
-            if (( mend_status == 137 || mend_status == 125 )); then
-                rm -f "$MEND_LOG"
-                exit "$mend_status"
-            fi
+        exit "$LINT_CHECK_STATUS"
+    }
+
+    finish_lint_check_clippy() {
+        if (( $1 == 0 )); then
+            echo 'style-lint: clippy passed'
+        else
+            LINT_CHECK_STATUS=1
+        fi
+        finish_tree_watch
+        exit "$LINT_CHECK_STATUS"
+    }
+
+    run_lint_mend() {
+        local status=0
+        VERIFY_STEP_CONTINUATION=finish_lint_mend lint_rewrite invoke_mend --workspace --fix "${FEATURE_FLAGS[@]}" || status=$?
+        finish_lint_mend "$status"
+    }
+
+    finish_lint_mend() {
+        local status=$1
+        LINT_MEND_WAIT=0
+        if (( status == LINT_LEFT_QUEUE_STATUS )); then
+            lint_copy_drop
+            local force_mac=1
+            if [[ "$LINT_MEMORY_JUDGMENT" == 1 ]]; then force_mac=0; fi
+            run_lint_held_sequence "$force_mac" finish_held_lint_after_mend
+            return
+        fi
+        if (( status == 137 || status == 125 )); then
+            rm -f "$MEND_LOG"
+            exit "$status"
+        fi
+        if (( status != 0 )); then
             if grep -qiE 'rolled back|revert' "$MEND_LOG"; then
                 echo "verify.sh: cargo mend --fix rolled its rewrites back; stop and keep the tree for inspection" >&2
             else
@@ -6652,52 +6842,74 @@ run_lint_sequence() {
             fi
             rm -f "$MEND_LOG"
             exit 1
-        done
-        LINT_MEND_WAIT=0
+        fi
         rm -f "$MEND_LOG"
         MEND_LOG=""
-        # The fmt scope below reads the worktree, so mend's fixes go back first.
         lint_copy_return || exit 1
         [[ -n "$PKG" ]] || echo 'style-lint: mend passed'
-    else
-        lint_config_skip_notice mend "cargo mend --all-targets --workspace --fix"
-    fi
-    # fmt compiles nothing, so it stays on the phase's own work: this
-    # package and every member that differs from HEAD once mend has run.
-    # Covering them all is what lets one lint record answer for each
-    # package (tree_key).
-    if [[ -z "$PKG" ]]; then
-        FMT_SCOPE=(--all)
-    else
-        FMT_SCOPE=(-p "$PKG")
-        FMT_MEMBERS="$(read_metadata \
-        | VERIFY_PY_HELPER=CHANGED_MEMBERS_PY "$PY" -c "$CHANGED_MEMBERS_PY")"
-        while IFS= read -r member; do
-            if [[ -n "$member" && "$member" != "$PKG" ]]; then
-                FMT_SCOPE+=(-p "$member")
-            fi
-        done <<< "$FMT_MEMBERS"
-    fi
-    if [[ -z "$PKG" ]] && lint_config_enabled fmt; then
-        echo 'style-lint: rustfmt start'
-    fi
-    lint_copy_begin
-    lint_rewrite fmt_cargo "${FMT_SCOPE[@]}"
-    lint_copy_return || exit 1
-    if [[ -z "$PKG" ]] && lint_config_enabled fmt; then
-        echo 'style-lint: rustfmt passed'
-    fi
-    # Record the tree Taplo reads; clippy fix and fmt update the key below.
-    if [[ -n "${RUN_LOG}" ]]; then
-        set_verdict_keys
-    fi
-    # Taplo checks the repository with its top-level config, as CI does.
-    load_metadata
-    if workspace_taplo --check; then
-        :
-    else
-        taplo_status=$?
-        if (( taplo_status == 101 )); then
+        format_lint_tree
+    }
+
+    finish_held_lint_after_mend() {
+        if (( $1 == 0 )); then
+            rm -f "$MEND_LOG"
+            exit 0
+        fi
+        if [[ "$LINT_HELD_CLIPPY_FAILED" == 1 ]]; then
+            rm -f "$MEND_LOG" "$HOLD_WAIT_DIR/lint-held"
+            exit "$1"
+        fi
+        HOLD_LINT=0
+        rm -f "$HOLD_WAIT_DIR/lint-held"
+        lint_copy_begin
+        run_lint_mend
+    }
+
+    format_lint_tree() {
+        # fmt compiles nothing, so it stays on the phase's own work: this
+        # package and every member that differs from HEAD once mend has run.
+        # Covering them all is what lets one lint record answer for each
+        # package (tree_key).
+        if [[ -z "$PKG" ]]; then
+            FMT_SCOPE=(--all)
+        else
+            FMT_SCOPE=(-p "$PKG")
+            FMT_MEMBERS="$(read_metadata \
+            | VERIFY_PY_HELPER=CHANGED_MEMBERS_PY "$PY" -c "$CHANGED_MEMBERS_PY")"
+            while IFS= read -r member; do
+                if [[ -n "$member" && "$member" != "$PKG" ]]; then
+                    FMT_SCOPE+=(-p "$member")
+                fi
+            done <<< "$FMT_MEMBERS"
+        fi
+        if [[ -z "$PKG" ]] && lint_config_enabled fmt; then
+            echo 'style-lint: rustfmt start'
+        fi
+        lint_copy_begin
+        local status=0
+        VERIFY_STEP_CONTINUATION=finish_lint_format lint_rewrite fmt_cargo "${FMT_SCOPE[@]}" || status=$?
+        finish_lint_format "$status"
+    }
+
+    finish_lint_format() {
+        (( $1 == 0 )) || exit "$1"
+        lint_copy_return || exit 1
+        if [[ -z "$PKG" ]] && lint_config_enabled fmt; then
+            echo 'style-lint: rustfmt passed'
+        fi
+        # Record the tree Taplo reads; clippy fix and fmt update the key below.
+        if [[ -n "${RUN_LOG}" ]]; then
+            set_verdict_keys
+        fi
+        # Taplo checks the repository with its top-level config, as CI does.
+        load_metadata
+        local status=0
+        VERIFY_STEP_CONTINUATION=finish_lint_taplo_check workspace_taplo --check || status=$?
+        finish_lint_taplo_check "$status"
+    }
+
+    finish_lint_taplo_check() {
+        if (( $1 == 101 )); then
             if [[ "$(uname)" == Darwin ]]; then
                 echo "verify.sh: taplo panicked; the macOS sandbox does this. Re-run the same command with the sandbox disabled." >&2
                 exit 3
@@ -6705,30 +6917,103 @@ run_lint_sequence() {
             echo "verify.sh: taplo panicked; this is a tooling failure." >&2
             exit 2
         fi
-        exit "$taplo_status"
+        (( $1 == 0 )) || exit "$1"
+        run_lint_judgment
+    }
+
+    finish_initial_held_lint() {
+        exit "$1"
+    }
+
+    if [[ "$HOLD_LINT" == 1 ]]; then
+        run_lint_held_sequence 0 finish_initial_held_lint
+        exit "$lint_status"
     fi
-    run_lint_judgment
+    if (( CHECK_LINT )); then
+        run_lint_check
+    fi
+    if lint_config_enabled mend; then
+        [[ -n "$PKG" ]] || echo 'style-lint: mend start'
+        MEND_LOG="$(mktemp)"
+        local LINT_MEND_WAIT=1 LINT_MEMORY_JUDGMENT=0 LINT_MEMORY_WAIT_FILE="" LINT_REPAIR_PENDING_GRANT=0
+        lint_copy_begin
+        run_lint_mend
+    else
+        lint_config_skip_notice mend "cargo mend --all-targets --workspace --fix"
+        format_lint_tree
+    fi
 }
+
+
 fi
+
+finish_verify_status() {
+    return "$1"
+}
+
+finish_verify_build() {
+    (( $1 == 0 )) || return "$1"
+    print_built_binaries
+}
+
+finish_verify_test() {
+    local status=0
+    finish_local_test "$1" || status=$?
+    finish_tree_watch
+    return "$status"
+}
+
+finish_verify_doc() {
+    (( $1 == 0 )) || return "$1"
+    if [[ "${BUILDLOG_PREPARED_COPY:-}" == "$DOC_REPO_TOP" ]] &&
+            ! prepared_copy_matches_index "$DOC_REPO_TOP" "$DOC_TREE" 2>/dev/null; then
+        printf '%s\n' 'verify.sh: the prepared copy changed during the build. No doc pass was recorded.' >&2
+        exit "$TREE_CHANGED_STATUS"
+    fi
+    doc_record
+}
+
+finish_verify_final_check() {
+    (( $1 == 0 )) || return "$1"
+    FINAL_TEST_SELECTION=(--workspace --tests)
+    TEST_FILTER="${VERIFY_PACKAGE:+package($VERIFY_PACKAGE)}"
+    if [[ -n "$GPU_TEST_MODE" ]]; then
+        TEST_FILTER="${TEST_FILTER:+$TEST_FILTER & }$GPU_TEST_SELECTION"
+    fi
+    if [[ -n "$TEST_FILTER" ]]; then FINAL_TEST_SELECTION+=(-E "$TEST_FILTER"); fi
+    VERIFY_TEST_ENV_NAMES=""
+    for VERIFY_ENV_ENTRY in ${VERIFY_TEST_ENVIRONMENT[@]+"${VERIFY_TEST_ENVIRONMENT[@]}"}; do
+        export "$VERIFY_ENV_ENTRY"
+        VERIFY_TEST_ENV_NAMES+="${VERIFY_TEST_ENV_NAMES:+ }${VERIFY_ENV_ENTRY%%=*}"
+    done
+    export VERIFY_TEST_ENV_NAMES
+    NEXTEST_ARGS=("${FINAL_TEST_SELECTION[@]}" "${FEATURE_FLAGS[@]}")
+    if [[ -n "$GPU_TEST_MODE" ]]; then NEXTEST_ARGS+=(--no-tests=warn); fi
+    if [[ "$PINNED_TARGET" == hana-gpu ]]; then
+        VERIFY_STEP_CONTINUATION=finish_local_test run_local_test
+    else
+        VERIFY_STEP_CONTINUATION=finish_verify_status run_nextest "${NEXTEST_ARGS[@]}"
+    fi
+}
 
 case "$CMD" in
     check)
         PKG="$VERIFY_PACKAGE"
         parse_check_arguments prepare "$@"
         require_member "$PKG"
-        run cargo check --workspace --all-targets "${KEEP_GOING[@]}" "${FEATURE_FLAGS[@]}"
+        VERIFY_STEP_CONTINUATION=finish_verify_status run cargo check --workspace --all-targets "${KEEP_GOING[@]}" "${FEATURE_FLAGS[@]}"
         ;;
     build)
         PKG="$VERIFY_PACKAGE"
         require_member "$PKG"
         take_build_args "$@"
-        run cargo build --workspace "${BUILD_ARGS[@]}"
-        print_built_binaries
+        VERIFY_STEP_CONTINUATION=finish_verify_build run cargo build --workspace "${BUILD_ARGS[@]}"
+        finish_verify_build 0
         ;;
     test)
         start_tree_watch
         test_status=0
-        run_local_test || test_status=$?
+        VERIFY_STEP_CONTINUATION=finish_verify_test run_local_test || test_status=$?
         finish_tree_watch
         exit "$test_status"
         ;;
@@ -6769,13 +7054,8 @@ case "$CMD" in
         if ! lint_config_enabled doc; then
             echo 'verify.sh: the phase rustdoc check cannot be switched off; ignoring doc=off.'
         fi
-        LINT_CONFIG_FORCE=1 invoke_doc --workspace "${DOC_FEATURE_FLAGS[@]}"
-        if [[ "${BUILDLOG_PREPARED_COPY:-}" == "$DOC_REPO_TOP" ]] &&
-                ! prepared_copy_matches_index "$DOC_REPO_TOP" "$DOC_TREE" 2>/dev/null; then
-            printf '%s\n' 'verify.sh: the prepared copy changed during the build. No doc pass was recorded.' >&2
-            exit "$TREE_CHANGED_STATUS"
-        fi
-        doc_record
+        VERIFY_STEP_CONTINUATION=finish_verify_doc LINT_CONFIG_FORCE=1 invoke_doc --workspace "${DOC_FEATURE_FLAGS[@]}"
+        finish_verify_doc 0
         ;;
     example)
         PKG="$VERIFY_PACKAGE"
@@ -6789,9 +7069,9 @@ case "$CMD" in
             FEATURES="$(example_features "$PKG" "$NAME")"
         fi
         if [[ -n "$FEATURES" ]]; then
-            invoke_clippy "${EXAMPLE_SELECTION[@]}" --features "$(qualify_features "$PKG" "$FEATURES")"
+            VERIFY_STEP_CONTINUATION=finish_verify_status invoke_clippy "${EXAMPLE_SELECTION[@]}" --features "$(qualify_features "$PKG" "$FEATURES")"
         else
-            invoke_clippy "${EXAMPLE_SELECTION[@]}"
+            VERIFY_STEP_CONTINUATION=finish_verify_status invoke_clippy "${EXAMPLE_SELECTION[@]}"
         fi
         ;;
     final)
@@ -6813,26 +7093,8 @@ clean_tree()
         if [[ -n "$FINAL_FEATURES" ]]; then
             FEATURE_FLAGS=(--features "$FINAL_FEATURES")
         fi
-        run cargo check --workspace --all-targets "${FEATURE_FLAGS[@]}"
-        FINAL_TEST_SELECTION=(--workspace --tests)
-        TEST_FILTER="${VERIFY_PACKAGE:+package($VERIFY_PACKAGE)}"
-        if [[ -n "$GPU_TEST_MODE" ]]; then
-            TEST_FILTER="${TEST_FILTER:+$TEST_FILTER & }$GPU_TEST_SELECTION"
-        fi
-        if [[ -n "$TEST_FILTER" ]]; then FINAL_TEST_SELECTION+=(-E "$TEST_FILTER"); fi
-        VERIFY_TEST_ENV_NAMES=""
-        for VERIFY_ENV_ENTRY in ${VERIFY_TEST_ENVIRONMENT[@]+"${VERIFY_TEST_ENVIRONMENT[@]}"}; do
-            export "$VERIFY_ENV_ENTRY"
-            VERIFY_TEST_ENV_NAMES+="${VERIFY_TEST_ENV_NAMES:+ }${VERIFY_ENV_ENTRY%%=*}"
-        done
-        export VERIFY_TEST_ENV_NAMES
-        NEXTEST_ARGS=("${FINAL_TEST_SELECTION[@]}" "${FEATURE_FLAGS[@]}")
-        if [[ -n "$GPU_TEST_MODE" ]]; then NEXTEST_ARGS+=(--no-tests=warn); fi
-        if [[ "$PINNED_TARGET" == hana-gpu ]]; then
-            run_local_test
-        else
-            run_nextest "${NEXTEST_ARGS[@]}"
-        fi
+        VERIFY_STEP_CONTINUATION=finish_verify_final_check run cargo check --workspace --all-targets "${FEATURE_FLAGS[@]}"
+        finish_verify_final_check 0
         ;;
     *)
         usage
