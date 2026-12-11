@@ -2006,6 +2006,10 @@ run_step() {
         RUN_STEP_PID=$!
         RUN_STEP_LAUNCHING=0
         if [[ "$monitor" == 0 ]]; then set +m; fi
+        if [[ -n "${TREE_WATCH_DIR:-}" ]]; then
+            printf 'group %s\n' "$RUN_STEP_PID" > "$TREE_WATCH_DIR/state.tree_changed.workload"
+            cancel_tree_run
+        fi
         # The Mac copy watcher (copy_watch.py) reads the step's group and log here.
         if [[ -n "${VERIFY_STEP_INFO_FILE:-}" ]]; then
             printf 'pgid=%s\nlog=%s\n' "$RUN_STEP_PID" "$step_log" > "$VERIFY_STEP_INFO_FILE.new"
@@ -2015,6 +2019,10 @@ run_step() {
             status=0
         else
             status=$?
+        fi
+        if [[ -n "${TREE_WATCH_DIR:-}" ]]; then
+            cancel_tree_run
+            : > "$TREE_WATCH_DIR/state.tree_changed.workload"
         fi
         wait_for_verify_step_group "$RUN_STEP_PID"
         RUN_STEP_PID=""
@@ -2925,7 +2933,7 @@ TREE_WATCH_PID=""
 TREE_WATCH_DIR=""
 
 after_tree_change() {
-    [[ -n "$TREE_WATCH_DIR" && -s "$TREE_WATCH_DIR/fired" ]]
+    [[ -n "$TREE_WATCH_DIR" && -s "$TREE_WATCH_DIR/state.tree_changed" ]]
 }
 
 stop_tree_watch() {
@@ -2966,7 +2974,6 @@ cancel_tree_run() {
     after_tree_change || return 0
     local runner_pid status=$TREE_CHANGED_STATUS
     find_mac_runner_pid
-    trap '' USR2
     stop_tree_watch
     if [[ -n "$runner_pid" ]]; then
         # offload.py's TERM handler stops the remote run and releases its claim.
@@ -2992,7 +2999,10 @@ cancel_tree_run() {
     [[ -z "${MAC_LOG_FILE:-}" ]] || rm -f "$MAC_LOG_FILE"
     [[ -z "${MAC_RESULT_FILE:-}" ]] || rm -f "$MAC_RESULT_FILE"
     local changed_path=""
-    if [[ -s "$TREE_WATCH_DIR/fired.path" ]]; then changed_path=" ($(< "$TREE_WATCH_DIR/fired.path"))"; fi
+    if [[ -s "$TREE_WATCH_DIR/state.tree_changed.path" ]]; then
+        changed_path=$(< "$TREE_WATCH_DIR/state.tree_changed.path")
+        if [[ -n "$changed_path" ]]; then changed_path=" ($changed_path)"; fi
+    fi
     if [[ -n "${coverage_source_key:-}" ]]; then
         printf 'verify.sh: the tree changed between the Mac and natedev runs%s.\n' "$changed_path" >&2
     else
@@ -3018,11 +3028,10 @@ start_tree_watch() {
     local scope=() metadata_input=/dev/null
     if [[ -r "${GATE_METADATA_FILE:-}" ]]; then metadata_input=$GATE_METADATA_FILE; fi
     if [[ "$CMD" == test ]]; then if [[ -n "${ARGS[0]}" ]]; then scope=(--package "${ARGS[0]}"); fi; fi
-    trap 'cancel_tree_run' USR2
     (
         if [[ -n "${VERIFY_SESSION_TEMP_FD:-}" ]]; then eval "exec $VERIFY_SESSION_TEMP_FD<&-"; fi
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-        exec "$PY" "$TREE_WATCH_SCRIPT" "$TREE_WATCH_DIR/start" "$TREE_WATCH_DIR/fired" "$$" --signal-parent \
+        exec "$PY" "$TREE_WATCH_SCRIPT" "$TREE_WATCH_DIR/start" "$TREE_WATCH_DIR/state.tree_changed" "$$" \
             ${scope[@]+"${scope[@]}"} --
     ) < "$metadata_input" >/dev/null 2>&1 &
     TREE_WATCH_PID=$!
@@ -3387,10 +3396,18 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     MAC_RUNNER_PID=$!
     MAC_RUNNER_LAUNCHING=0
     eval "exec $runner_stdout_fd>&- $runner_stderr_fd>&-"
+    if [[ -n "${TREE_WATCH_DIR:-}" ]]; then
+        printf 'child %s\n' "$MAC_RUNNER_PID" > "$TREE_WATCH_DIR/state.tree_changed.workload"
+        cancel_tree_run
+    fi
     if wait "$MAC_RUNNER_PID"; then
         runner_status=0
     else
         runner_status=$?
+    fi
+    if [[ -n "${TREE_WATCH_DIR:-}" ]]; then
+        : > "$TREE_WATCH_DIR/state.tree_changed.workload"
+        cancel_tree_run
     fi
     if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 1 && -n "${MEND_LOG:-}" ]]; then
         wait "$runner_stdout_pid" || true
@@ -4125,8 +4142,16 @@ placement_once() {
         > "$HOLD_WAIT_DIR/placement-reply" &
     HOLD_WAITER_PID=$!
     if [[ "$monitor" == 0 ]]; then set +m; fi
+    if [[ -n "${TREE_WATCH_DIR:-}" ]]; then
+        printf 'group %s\n' "$HOLD_WAITER_PID" > "$TREE_WATCH_DIR/state.tree_changed.workload"
+        cancel_tree_run
+    fi
     wait "$HOLD_WAITER_PID" || status=$?
     HOLD_WAITER_PID="" PLACEMENT_CLIENT_ACTIVE=0
+    if [[ -n "${TREE_WATCH_DIR:-}" ]]; then
+        : > "$TREE_WATCH_DIR/state.tree_changed.workload"
+        cancel_tree_run
+    fi
     reply=$(< "$HOLD_WAIT_DIR/placement-reply") || return $?
     if [[ -s "$wait_result" ]]; then
         case "$status" in
@@ -4305,6 +4330,7 @@ route_test() {
     # A placement wait holds no cargo token, also after an earlier step; a local grant takes it again.
     release_token || return $?
     while :; do
+        if [[ -n "${TREE_WATCH_DIR:-}" ]]; then cancel_tree_run; fi
         local placement_status=0 admission=0 placement_wait_folder="" group_signal=""
         # The helper writes each group signal it gets to this marker. Bash 5.3 can drop a trapped
         # signal (6 of 55 group TERMs in a placement wait), so each pass sends the signal again.
@@ -5138,6 +5164,7 @@ acquire_token() {
     fi
     local status
     while :; do
+        if [[ "${BASHPID:-$$}" == "$$" && -n "${TREE_WATCH_DIR:-}" ]]; then cancel_tree_run; fi
         check_token_supersession "$started"
         kill -0 "$$" 2>/dev/null || token_wait_orphaned
         if [[ -n "$TOKEN_WAIT_HOLD_CHECK" ]]; then

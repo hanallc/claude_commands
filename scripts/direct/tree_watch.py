@@ -6,7 +6,7 @@ prints the cache key.
 --with-tree-content also prints the key without script files or lint tool identities.
 --recheck-mend checks the current mend identity against the saved identity.
 --watch-key [tree_key args] prints only the watched input key.
-START FIRED PARENT [--signal-parent] [tree_key args] watches until changed (0)
+START FIRED PARENT [tree_key args] watches until changed (0)
 or the parent exits (3). Cargo metadata is supplied once on stdin.
 """
 
@@ -29,6 +29,8 @@ from typing import NotRequired, TypedDict, cast
 
 from scripts.lib.cargo_output import CargoOutputRoots, read_cargo_output_roots
 from scripts.lib.git_blob import git_blob_id
+from scripts.lib.process_group import send_process_group
+from scripts.lib.process_start import read_process_parent
 
 
 class Dependency(TypedDict, total=False):
@@ -322,6 +324,27 @@ def parent_alive(pid: int) -> bool:
         return True
 
 
+def stop_workload(registration: Path, parent: int) -> None:
+    """Send TERM to the registered child or to the group it leads."""
+    try:
+        mode, pid_text = registration.read_text().split()
+        pid = int(pid_text)
+        if pid <= 1 or pid == parent:
+            return
+        if sys.platform == "linux":
+            if read_process_parent(pid).parent != parent:
+                return
+        elif int(run("ps", "-o", "ppid=", "-p", pid_text)) != parent:
+            return
+        if mode == "group" and os.getpgid(pid) == pid:
+            send_process_group(pid, signal.SIGTERM)
+        elif mode == "child":
+            os.kill(pid, signal.SIGTERM)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # The child can exit before the watcher sends TERM.
+        pass
+
+
 def main(args: list[str]) -> int:
     if args[:1] == ["--recheck-mend"]:
         try:
@@ -358,9 +381,6 @@ def main(args: list[str]) -> int:
         return 0
     start_file, fired_file, parent = args[:3]
     args = args[3:]
-    notify = args[:1] == ["--signal-parent"]
-    if notify:
-        args = args[1:]
     inputs = TreeInputs(args, metadata)
     start_key = Path(start_file).read_text().strip()
     if not start_key:
@@ -376,12 +396,11 @@ def main(args: list[str]) -> int:
         try:
             _, key = inputs.keys(cache=False)
             if key and key != start_key:
-                changed = next(path for path in sorted(start_entries.keys() | inputs.watch_entries.keys())
-                               if start_entries.get(path) != inputs.watch_entries.get(path))
+                changed = next((path for path in sorted(start_entries.keys() | inputs.watch_entries.keys())
+                                if start_entries.get(path) != inputs.watch_entries.get(path)), "")
                 _ = Path(fired_file + ".path").write_text(changed + "\n")
                 _ = Path(fired_file).write_text(key + "\n")
-                if notify:
-                    os.kill(int(parent), signal.SIGUSR2)
+                stop_workload(Path(fired_file + ".workload"), int(parent))
                 return 0
         except (OSError, ValueError, subprocess.SubprocessError):
             pass  # An unreadable tree cannot establish that the result is stale.
