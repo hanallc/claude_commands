@@ -3059,6 +3059,34 @@ class LocalReviewTests(unittest.TestCase):
                 self.assertEqual(command[command.index("--model") + 1], target)
                 self.assertEqual(command[command.index("--effort") + 1], "medium")
 
+    def message_reviewer_command(self, profile: str) -> list[str]:
+        _ = (Path(os.environ["CONF_DIR"]) / "models.conf").write_text(
+            f"[roles]\nmessage_review.reviewer={profile}\n"
+            + "\n[claude.agents]\nopus=medium\nsonnet=high\n\n[codex.agents]\ngpt-test=high\n")
+        runner = FakeReviewer(verdict(self.draft))
+
+        def process(argv: list[str], *, timeout: float, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+            if argv[0] == "bash":
+                return REAL_PROCESS_RUN(argv, timeout=timeout, env=env, capture_output=True, text=True, check=False)
+            return runner(argv, timeout=timeout, env=env)
+
+        _ = review.review(self.draft, False, runner=process)
+        return next(call.argv for call in runner.calls if Path(call.argv[0]).name == "claude")
+
+    def test_message_reviewer_uses_native_effort(self) -> None:
+        command = self.message_reviewer_command("claude:sonnet:")
+        self.assertEqual(command[command.index("--model") + 1], "sonnet")
+        self.assertNotIn("--effort", command)
+
+    def test_message_reviewer_selects_the_claude_profile(self) -> None:
+        for profile, model, effort in (("codex:gpt-test:high, claude:sonnet:high", "sonnet", "high"),
+                                       ("codex:gpt-test:high", "opus", "medium"),
+                                       ("claude:opus:medium", "opus", "medium")):
+            with self.subTest(profile=profile):
+                command = self.message_reviewer_command(profile)
+                self.assertEqual(command[command.index("--model") + 1], model)
+                self.assertEqual(command[command.index("--effort") + 1], effort)
+
     def test_setup_and_reviewer_share_one_configured_budget_read_once(self) -> None:
         runner = FakeReviewer(verdict(self.draft))
         elapsed = [0.0]
