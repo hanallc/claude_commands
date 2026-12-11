@@ -528,14 +528,27 @@ START
 """.replace("FINISHED_STATE", json.dumps(state)))
 
     def test_measure_now_requires_new_terminal_evidence(self) -> None:
-        for state, first_id, next_id in (("ready", 1, 2), ("error", 1, 2), ("ready", 1, 1), ("ready", 2, 1)):
-            with self.subTest(state=state, first_id=first_id, next_id=next_id):
+        cases = (
+            ("ready", "ready", 1, 2),
+            ("error", "error", 1, 2),
+            ("ready", "ready", 1, 1),
+            ("ready", "ready", 2, 1),
+            ("ready", "error", 1, 1),
+            ("error", "error", 1, 1),
+        )
+        for first_state, next_state, first_id, next_id in cases:
+            with self.subTest(first_state=first_state, next_state=next_state, first_id=first_id, next_id=next_id):
                 self.assert_status_scenario(r"""
-const [state,firstId,nextId]=WALK;
+const [firstState,nextState,firstId,nextId]=WALK;
 const baseline=now/1000-2;
 const nextReportTime=firstId>nextId?baseline:baseline+1;
-const root={path:'/build',state,attempt_id:firstId,walked_at:state==='ready'?baseline-1:null,
-  error:state==='error'?'The root could not be read.':null,folders:{}};
+const readError='The root could not be read.';
+const nextError=firstId===nextId?'The root could not be opened.':readError;
+const root={path:'/build',state:firstState,attempt_id:firstId,walked_at:firstState==='ready'?baseline-1:null,
+  error:firstState==='error'?readError:null,folders:{}};
+const terminal=walkedAt=>({...root,state:nextState,attempt_id:nextId,
+  walked_at:nextState==='ready'?walkedAt:null,
+  error:nextState==='error'?nextError:null});
 let report={version:2,updated_at:baseline,publication_ns:'1796750000000000001',render_seconds:.01,roots:[root]};
 function render(){}
 const fetch=async(url)=>{
@@ -547,21 +560,25 @@ START
 (async()=>{
  await pageRefresh.refresh();
  await measureButton.press();
- report={...report,updated_at:nextReportTime,publication_ns:'1796750001000000001'};
+ if(firstId===nextId){
+  report={...report,publication_ns:'1796750000000000002',roots:[terminal(baseline)]};
+  await pageRefresh.refresh();
+  if(!measureButton.disabled) throw new Error('A reused ID needs a newer report time.');
+ }
+ report={...report,updated_at:nextReportTime,publication_ns:'1796750001000000001',roots:[root]};
  await pageRefresh.refresh();
  if(!measureButton.disabled) throw new Error('A republished result must leave the request pending.');
  report={...report,publication_ns:'1796750001000000002',
    roots:[{...root,state:'walking',attempt_id:nextId}]};
  await pageRefresh.refresh();
  if(!measureButton.disabled) throw new Error('An active walk must leave the request pending.');
- report={...report,publication_ns:'1796750001000000003',
-   roots:[{...root,attempt_id:nextId,walked_at:state==='ready'?nextReportTime:null}]};
+ report={...report,publication_ns:'1796750001000000003',roots:[terminal(nextReportTime)]};
  await pageRefresh.refresh();
  if(measureButton.disabled || parts.word.textContent!=='Live')
-  throw new Error(`The new ${state} result must complete Measure now.`);
+  throw new Error(`The new ${nextState} result must complete Measure now.`);
  console.log('PASS');
 })().catch(error=>{console.error(error);process.exitCode=1;});
-""".replace("WALK", json.dumps((state, first_id, next_id))))
+""".replace("WALK", json.dumps((first_state, next_state, first_id, next_id))))
 
     def test_a_lower_attempt_without_a_newer_walk_requires_a_newer_report_time(self) -> None:
         restart = (FIXTURES / "restart.json").read_text()
