@@ -3207,6 +3207,7 @@ function until(condition,message,handled){
   let finishedRetries=0;
   let syncSaveFinished=false,syncRecoveryStarted=false;
   let lostStatus=false,firstTop,topStatus,checkedRefusal=false,latePost,releaseStatus,releaseRetry;
+  let firstDeliveryToken,firstDeliveryStatus;
   const beforePost=['in-transit','reload','retry-first'].includes(mode);
   const postWins=mode==='in-transit' || mode==='reload';
   if(mode==='early' || beforePost) frame.contentDocument.querySelector('[data-list]').dataset.requestTimeoutSeconds='1';
@@ -3226,7 +3227,8 @@ function until(condition,message,handled){
      if(topRequests.length===2) return Response.json({priority_request:request,words_receipt:true});
      if(topRequests.length===3)
       return Response.json({priority_request:topRequests[0],priority_outcome:'saved',words_receipt:true});
-     await fetch(path,options);
+     const saved=await fetch(path,options);
+     firstDeliveryToken=(await saved.json()).delivery;
      return Response.json({priority_request:request,priority_outcome:'unknown',words_receipt:true});
     }
     const response=await fetch(path,options);
@@ -3239,6 +3241,10 @@ function until(condition,message,handled){
    if(url.searchParams.has('words-status')){
     if(mode==='sync' && url.searchParams.get('request')===topRequests[0]) syncRecoveryStarted=true;
     if(mode==='invalid-response'){
+     if(firstDeliveryToken){
+      url.searchParams.set('delivery',firstDeliveryToken);
+      firstDeliveryStatus=url;
+     }
      await new Promise(resolve=>{releaseStatus=resolve;reportProgress();});
      return Response.json({priority_outcome:'unknown',priority_request:topRequests.at(-1),
       words_receipt:true,words_delivery:'delivered'});
@@ -3320,8 +3326,17 @@ function until(condition,message,handled){
     releaseStatus();
     await until(()=>retryReady() && notice()==='The server has not confirmed the priority save.',
      'An unknown outcome must keep Retry words.',statusHandled);
-    const retryHandled=pressRetry();
     const final=response==='an unknown outcome' ? 'delivered' : 'not_saved';
+    if(final==='delivered'){
+     // Read the real receipt to let the initial send finish before testing Retry words.
+     if(!firstDeliveryStatus) throw new Error('The saved request did not provide a delivery token.');
+     const receipt=await fetch(firstDeliveryStatus);
+     const first=await receipt.json();
+     if(!receipt.ok || first.priority_request!==topRequests.at(-1) || first.priority_outcome!=='saved' ||
+        first.words_receipt!==true || first.words_delivery!=='unconfirmed')
+      throw new Error('The initial delivery did not leave saved words to retry.');
+    }
+    const retryHandled=pressRetry();
     await until(()=>retries.at(-1)?.request===topRequests.at(-1) && retries.at(-1)?.result===final && form() && !retry(),
      'Retry did not reach the final result.',retryHandled);
    }
