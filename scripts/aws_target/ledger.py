@@ -1,6 +1,7 @@
 """Persist cost evidence and spending decisions without making AWS calls."""
 from __future__ import annotations
 
+from array import array
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError
@@ -27,7 +28,7 @@ from threading import Event, local, Lock
 import time
 from types import MappingProxyType
 from uuid import uuid4
-from typing import BinaryIO, Literal, Protocol, cast, override
+from typing import BinaryIO, Literal, Protocol, cast, overload, override
 from zoneinfo import ZoneInfo
 
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, CountedInDailyLimit, DailyLimitScope,
@@ -3203,22 +3204,18 @@ class _LaunchIndex:
 _EMPTY_LAUNCH_INDEX = _LaunchIndex(MappingProxyType({}), MappingProxyType({}))
 
 
-def _launch_index(rows: Iterable[dict[str, object]], prior: _LaunchIndex = _EMPTY_LAUNCH_INDEX) -> _LaunchIndex:
-    launches = dict(prior.rows)
-    counts = dict(prior.counts)
-    utc = ZoneInfo('UTC')
-    for row in rows:
-        if row.get('result') != 'launched':
-            continue
-        attempt = str(row.get('attempt', ''))
-        if attempt in launches:
-            continue
-        at = float(str(row['time']))
-        kind = row.get('instance_type')
-        launches[attempt] = _GateLaunch(int(at), kind if isinstance(kind, str) else '')
-        day = datetime.fromtimestamp(at, utc).date().isoformat()
-        counts[day] = counts.get(day, 0) + 1
-    return _LaunchIndex(MappingProxyType(launches), MappingProxyType(counts))
+def _add_launch(launches: dict[str, _GateLaunch], counts: dict[str, int], row: Mapping[str, object]) -> None:
+    if row.get('result') != 'launched':
+        return
+    attempt = str(row.get('attempt', ''))
+    if attempt in launches:
+        return
+    at = float(str(row['time']))
+    kind = row.get('instance_type')
+    launches[attempt] = _GateLaunch(int(at), kind if isinstance(kind, str) else '')
+    day = datetime.fromtimestamp(at, ZoneInfo('UTC')).date().isoformat()
+    counts[day] = counts.get(day, 0) + 1
+
 
 
 def _fixed_reserve(state: LedgerEvidence, settings: SpendingSettings, costs: CostEstimate,
@@ -3512,7 +3509,10 @@ class CostLedger:
 
     def launches(self) -> tuple[dict[str, object], ...]:
         path = self.launch_history_path
-        return tuple(_ordinary_launch_rows(path.read_text())) if path.exists() else ()
+        if not path.exists():
+            return ()
+        with path.open('rb') as stream:
+            return tuple(_journal_row(line) for line in stream)
 
     def price_gates(self, state: LedgerEvidence, readings: Sequence[ChargeRead], now: int,
                     *, launch_index: _LaunchIndex | None = None, memory: _GatePricing | None = None,
@@ -4816,14 +4816,185 @@ class _GateCapacityHistory:
     streaks: dict[GateCapacityPair, _GateCapacityStreak]
 
 
+_JOURNAL_BLOCK_BYTES = 1 << 20
+_GATE_INDEX_SEGMENT_BYTES = 4 << 20
+_CAPACITY_FIELDS = ('time', 'result', 'attempt', 'error_code', 'region', 'instance_type', 'availability_zone',
+                    'launched_at')
+
+
+def _journal_lines(stream: BinaryIO, start: int, end: int) -> Iterator[tuple[int, bytes]]:
+    """Read the lines in [start, end) in blocks with their offsets. The last line can have no newline."""
+    _ = stream.seek(start)
+    offset, pending, remaining = start, b'', end - start
+    while remaining > 0:
+        block = stream.read(min(_JOURNAL_BLOCK_BYTES, remaining))
+        if not block:
+            break
+        remaining -= len(block)
+        data = pending + block if pending else block
+        first = 0
+        while (newline := data.find(b'\n', first)) >= 0:
+            yield offset, data[first:newline + 1]
+            offset += newline + 1 - first
+            first = newline + 1
+        pending = data[first:]
+    if pending:
+        yield offset, pending
+
+
+def _journal_row(line: bytes) -> dict[str, object]:
+    return _strip_gate_timings(mapping(cast(object, json.loads(line))))
+
+
+def _capacity_row(row: Mapping[str, object]) -> Mapping[str, object]:
+    return MappingProxyType({key: sys.intern(value) if isinstance(value, str) and key != 'attempt' else value
+                             for key in _CAPACITY_FIELDS if (value := row.get(key)) is not None})
+
+
+class _JournalRows(Sequence[Mapping[str, object]]):
+    """Read stripped launch rows from the journal by their byte offsets. Keep no rows in memory."""
+
+
+    def __init__(self, path: Path, file: tuple[int, int], end: int, offsets: array[int],
+                 tail: Mapping[str, object] | None = None) -> None:
+        self._path: Path = path
+        self._file: tuple[int, int] = file
+        self._end: int = end
+        self._offsets: array[int] = offsets
+        # A last line with no newline can change when a writer repairs it. Keep that one row as read.
+        self._tail: Mapping[str, object] | None = tail
+
+    @override
+    def __len__(self) -> int:
+        return len(self._offsets)
+
+    @overload
+    def __getitem__(self, index: int) -> Mapping[str, object]: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> Sequence[Mapping[str, object]]: ...
+
+    @override
+    def __getitem__(self, index: int | slice) -> Mapping[str, object] | Sequence[Mapping[str, object]]:
+        positions = range(len(self._offsets))
+        if isinstance(index, slice):
+            return tuple(self.rows_at(positions[index]))
+        row, = self.rows_at((positions[index],))
+        return row
+
+    @override
+    def __iter__(self) -> Iterator[Mapping[str, object]]:
+        return (row for _, _, row in self.spans_from(0))
+
+    def spans_from(self, first: int) -> Iterator[tuple[int, int, Mapping[str, object]]]:
+        """Stream the rows from a position with their byte bounds."""
+        if first >= len(self._offsets):
+            return
+        tail = len(self._offsets) - 1 if self._tail is not None else -1
+        with self._open() as stream:
+            for position, (offset, line) in enumerate(_journal_lines(stream, self._offsets[first], self._end), first):
+                if position == tail and self._tail is not None:
+                    yield offset, self._end, self._tail
+                    return
+                yield offset, offset + len(line), _LaunchRowView.from_row(_journal_row(line))
+
+    def rows_at(self, positions: Iterable[int]) -> Iterator[Mapping[str, object]]:
+        """Read the rows at the positions, in the given order."""
+        wanted = tuple(positions)
+        if not wanted:
+            return
+        offsets, count = self._offsets, len(self._offsets)
+        with self._open() as stream:
+            for position in wanted:
+                if position == count - 1 and self._tail is not None:
+                    yield self._tail
+                    continue
+                start = offsets[position]
+                end = offsets[position + 1] if position + 1 < count else self._end
+                _ = stream.seek(start)
+                line = stream.read(end - start)
+                if len(line) != end - start:
+                    raise SpendingInputsChanged(f'{self._path.name} changed after the read')
+                yield _LaunchRowView.from_row(_journal_row(line))
+
+    def appended(self, path: Path, file: tuple[int, int], end: int, offsets: array[int],
+                 tail: Mapping[str, object] | None = None) -> _JournalRows:
+        if self._tail is not None or self._offsets and (path, file) != (self._path, self._file):
+            raise SpendingInputsChanged(f'{path.name} changed during the spending check')
+        joined = array('q', self._offsets)
+        joined.extend(offsets)
+        return _JournalRows(path, file, end, joined, tail)
+
+    def _open(self) -> BinaryIO:
+        stream = self._path.open('rb')
+        status = os.fstat(stream.fileno())
+        if (status.st_dev, status.st_ino) != self._file or status.st_size < self._end:
+            stream.close()
+            raise SpendingInputsChanged(f'{self._path.name} changed after the read')
+        return stream
+
+
+class _JournalLaunches(Mapping[str, Mapping[str, object]]):
+    """Map each attempt to its last launched row. Keep row positions, not rows."""
+
+
+    def __init__(self, records: _JournalRows, positions: Mapping[str, int]) -> None:
+        self._records: _JournalRows = records
+        self.positions: Mapping[str, int] = positions
+
+    @override
+    def __getitem__(self, key: str) -> Mapping[str, object]:
+        return self._records[self.positions[key]]
+
+    @override
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.positions)
+
+    @override
+    def __len__(self) -> int:
+        return len(self.positions)
+
+    @override
+    def __contains__(self, key: object) -> bool:
+        return key in self.positions
+
+
+_EMPTY_JOURNAL_ROWS = _JournalRows(Path(), (0, 0), 0, array('q'))
+
+
+class _JournalAppend:
+    """Stream the complete rows of a journal range. Keep the last line and a last line with no newline."""
+
+    def __init__(self, stream: BinaryIO, start: int, end: int) -> None:
+        self._lines: Iterator[tuple[int, bytes]] = _journal_lines(stream, start, end)
+        self._start: int = start
+        self.length: int = 0
+        self.last: tuple[int, bytes] = (-1, b'')
+        self.tail: tuple[int, bytes] | None = None
+
+    def rows(self) -> Iterator[tuple[int, dict[str, object]]]:
+        for offset, line in self._lines:
+            self.length = offset + len(line) - self._start
+            self.last = offset, line
+            if not line.endswith(b'\n'):
+                self.tail = offset, line
+                return
+            yield offset, _journal_row(line)
+
+    @property
+    def ends_line(self) -> bool:
+        return self.length > 0 and self.tail is None
+
+
 @dataclass(frozen=True, slots=True)
 class GateLaunchHistory:
-    """One journal version for spending and outcome-time reports."""
+    """One journal version for spending and outcome-time reports. Rows stay in the journal."""
 
     index: _LaunchIndex
-    records: tuple[Mapping[str, object], ...]
-    launches: Mapping[str, Mapping[str, object]]
+    records: _JournalRows
+    launches: _JournalLaunches
     _by_time: tuple[tuple[float, int], ...]
+    _capacity_rows: tuple[tuple[float, int, Mapping[str, object]], ...] = field(compare=False, repr=False)
     _capacity: _GateCapacityHistory | None = field(default=None, compare=False, repr=False)
 
     def window(self, since: float, through: float) -> list[tuple[float, Mapping[str, object]]]:
@@ -4831,15 +5002,16 @@ class GateLaunchHistory:
         first = bisect_left(self._by_time, (since, 0))
         end = bisect_right(self._by_time, (through, len(self.records)))
         ordered = sorted(self._by_time[first:end], key=lambda entry: entry[1])
-        return [(at, self.records[position]) for at, position in ordered]
+        return list(zip((at for at, _ in ordered), self.records.rows_at(position for _, position in ordered),
+                        strict=True))
 
     def time_window(self, since: float, through: float) -> Iterator[tuple[float, Mapping[str, object]]]:
         """Read the closed window in time order. Keep journal order for equal times."""
         first = bisect_left(self._by_time, (since, 0))
         end = bisect_right(self._by_time, (through, len(self.records)))
-        for index in range(first, end):
-            at, position = self._by_time[index]
-            yield at, self.records[position]
+        entries = self._by_time[first:end]
+        yield from zip((at for at, _ in entries), self.records.rows_at(position for _, position in entries),
+                       strict=True)
 
     def span(self, since: float, before: float) -> tuple[int, int]:
         """Return the time index bounds of the rows timed in [since, before). Equal bounds mean the same rows."""
@@ -4862,50 +5034,54 @@ class GateLaunchHistory:
     def _replay_capacity(self, limit: int, through: float = inf) -> dict[GateCapacityPair, _GateCapacityStreak]:
         streaks: dict[GateCapacityPair, _GateCapacityStreak] = {}
         attempts: set[str] = set()
-        for position, row in enumerate(self.records):
-            result = row.get('result')
-            if result not in ('launched', 'refused'):
-                continue
-            try:
-                at = float(str(row['time']))
-            except (ValueError, KeyError):
-                continue
+        for at, position, row in self._capacity_rows:
             attempt = str(row.get('attempt', ''))
             _apply_capacity_row(streaks, row, (at, position), attempt in attempts, limit, through)
-            if attempt and result == 'launched':
+            if attempt and row.get('result') == 'launched':
                 attempts.add(attempt)
         return streaks
 
-    def with_appended_rows(self, rows: tuple[dict[str, object], ...]) -> GateLaunchHistory:
-        """Index the new rows and keep the original snapshot available."""
-        indexed = _launch_index(rows, self.index)
-        launches = dict(self.launches)
-        records: list[Mapping[str, object]] = []
+    def with_appended_rows(self, path: Path, file: tuple[int, int], end: int,
+                           rows: Iterable[tuple[int, dict[str, object]]], *, tail: bool = False) -> GateLaunchHistory:
+        """Index the new rows by their journal offsets and keep the original snapshot available."""
+        launch_rows, counts = dict(self.index.rows), dict(self.index.counts)
+        launches = dict(self.launches.positions)
+        offsets = array('q')
         by_time: list[tuple[float, int]] = []
+        capacity_rows: list[tuple[float, int, Mapping[str, object]]] = []
         capacity = self._capacity
         if capacity is not None:
             capacity = replace(capacity, streaks=capacity.streaks.copy())
-        for position, row in enumerate(rows, len(self.records)):
-            view = _LaunchRowView.from_row(row)
-            records.append(view)
+        last: dict[str, object] | None = None
+        for position, (offset, row) in enumerate(rows, len(self.records)):
+            offsets.append(offset)
+            last = row
+            _add_launch(launch_rows, counts, row)
             try:
                 at = float(str(row['time']))
             except (ValueError, KeyError):
                 continue
             result = row.get('result')
             attempt = str(row.get('attempt', ''))
+            if result in ('launched', 'refused'):
+                capacity_rows.append((at, position, _capacity_row(row)))
             if capacity is not None:
                 _apply_capacity_row(capacity.streaks, row, (at, position), bool(attempt) and attempt in launches,
                                     capacity.limit)
             if result == 'launched':
-                launches[attempt] = view
+                launches[attempt] = position
             if not isnan(at):
                 by_time.append((at, position))
-        return GateLaunchHistory(indexed, (*self.records, *records), MappingProxyType(launches),
-                                 tuple(sorted((*self._by_time, *by_time))), capacity)
+        records = self.records.appended(path, file, end, offsets,
+                                        _LaunchRowView.from_row(last) if tail and last is not None else None)
+        return GateLaunchHistory(_LaunchIndex(MappingProxyType(launch_rows), MappingProxyType(counts)), records,
+                                 _JournalLaunches(records, MappingProxyType(launches)),
+                                 tuple(sorted((*self._by_time, *by_time))), (*self._capacity_rows, *capacity_rows),
+                                 capacity)
 
 
-_EMPTY_GATE_HISTORY = GateLaunchHistory(_EMPTY_LAUNCH_INDEX, (), MappingProxyType({}), ())
+_EMPTY_GATE_HISTORY = GateLaunchHistory(_EMPTY_LAUNCH_INDEX, _EMPTY_JOURNAL_ROWS,
+                                        _JournalLaunches(_EMPTY_JOURNAL_ROWS, MappingProxyType({})), (), ())
 
 
 @dataclass(frozen=True)
@@ -4915,11 +5091,10 @@ class _GateJournalMark:
     last_row_digest: bytes
 
     @classmethod
-    def from_read(cls, version: _SpendingFileVersion, start: int, content: bytes) -> _GateJournalMark:
-        if not content.endswith(b'\n'):
+    def from_last_line(cls, version: _SpendingFileVersion, offset: int, line: bytes) -> _GateJournalMark:
+        if not line.endswith(b'\n'):
             return cls(version, -1, b'')
-        offset = content.rfind(b'\n', 0, -1) + 1
-        return cls(version, start + offset, sha256(memoryview(content)[offset:]).digest())
+        return cls(version, offset, sha256(line).digest())
 
     def append_matches(self, stream: BinaryIO, version: _SpendingFileVersion) -> bool:
         # migrate_gate_words uses a staged file and atomic replacement, which changes the file identity.
@@ -4963,30 +5138,49 @@ class _GateJournalIndex:
             raise ValueError('Invalid launch index source mark')
         return mark
 
-    def history(self, mark: _GateJournalMark) -> GateLaunchHistory:
-        rows: list[dict[str, object]] = []
-        position = 0
-        segments = cast(Iterable[tuple[int, int, bytes, bytes]], self.connection.execute(
-            'SELECT start, end, rows, digest FROM segments ORDER BY start'))
-        for start, end, content, digest in segments:
-            if start != position or end <= start or end > mark.version.size or sha256(content).digest() != digest:
-                raise ValueError('Invalid launch index segment')
-            rows.extend(_ordinary_launch_rows(content.decode()))
-            position = end
-        if position != mark.version.size:
-            raise ValueError('Incomplete launch index')
-        return _EMPTY_GATE_HISTORY.with_appended_rows(tuple(rows))
+    def history(self, mark: _GateJournalMark, path: Path, stream: BinaryIO) -> GateLaunchHistory:
+        """Build the history from the segments one at a time. Take the row offsets from the journal lines."""
+        version = mark.version
 
-    def save(self, mark: _GateJournalMark, start: int, rows: Iterable[Mapping[str, object]]) -> None:
+        def rows() -> Iterator[dict[str, object]]:
+            position = 0
+            segments = cast(Iterable[tuple[int, int, bytes, bytes]], self.connection.execute(
+                'SELECT start, end, rows, digest FROM segments ORDER BY start'))
+            for start, end, content, digest in segments:
+                if start != position or end <= start or end > version.size or sha256(content).digest() != digest:
+                    raise ValueError('Invalid launch index segment')
+                yield from _ordinary_launch_rows(content.decode())
+                position = end
+            if position != version.size:
+                raise ValueError('Incomplete launch index')
+
+        offsets = (offset for offset, _ in _journal_lines(stream, 0, version.size))
+        return _EMPTY_GATE_HISTORY.with_appended_rows(path, (version.device, version.inode), version.size,
+                                                      zip(offsets, rows(), strict=True))
+
+    def save(self, mark: _GateJournalMark, start: int, rows: Iterable[tuple[int, int, Mapping[str, object]]]) -> None:
+        """Save the rows from start to the mark in segments of bounded size."""
         version = mark.version
         with self.connection:
             if start < version.size:
-                content = ''.join(json.dumps(dict(row)) + '\n' for row in rows).encode()
-                _ = self.connection.execute('INSERT INTO segments VALUES (?, ?, ?, ?)',
-                    (start, version.size, content, sha256(content).digest()))
+                first, chunk, length = start, list[bytes](), 0
+                for _, end, row in rows:
+                    chunk.append((json.dumps(dict(row)) + '\n').encode())
+                    length += len(chunk[-1])
+                    if length >= _GATE_INDEX_SEGMENT_BYTES and end < version.size:
+                        self._insert_segment(first, end, chunk)
+                        first, chunk, length = end, [], 0
+                if not chunk:
+                    raise ValueError('Incomplete launch index rows')
+                self._insert_segment(first, version.size, chunk)
             _ = self.connection.execute('INSERT OR REPLACE INTO source VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)',
                 (version.device, version.inode, version.size, version.modified_ns, version.changed_ns,
                  mark.last_row_offset, mark.last_row_digest, mark.digest()))
+
+    def _insert_segment(self, start: int, end: int, chunk: list[bytes]) -> None:
+        content = b''.join(chunk)
+        _ = self.connection.execute('INSERT INTO segments VALUES (?, ?, ?, ?)',
+                                    (start, end, content, sha256(content).digest()))
 
 
 def _gate_index_needs_rebuild(error: sqlite3.DatabaseError) -> bool:
@@ -5008,7 +5202,7 @@ def _rebuild_gate_journal(index_path: Path, current: _CachedGateJournal) -> None
                 raise OSError('Cannot enable WAL for the launch index')
             index = _GateJournalIndex(connection)
             index.create()
-            index.save(current.mark, 0, current.history.value.records)
+            index.save(current.mark, 0, current.history.value.records.spans_from(0))
         # Each database has its own WAL files. Switch the link only after the rebuild commits.
         link = generation / 'next'
         link.symlink_to(database.relative_to(parent))
@@ -5022,11 +5216,11 @@ def _rebuild_gate_journal(index_path: Path, current: _CachedGateJournal) -> None
 
 
 def _publish_gate_journal(path: Path, index_path: Path, current: _CachedGateJournal,
-                          base: _GateJournalMark | None, rows: tuple[dict[str, object], ...]) -> bool:
-    """Publish the read result if the index and journal still permit the update."""
+                          base: _GateJournalMark | None, first: int) -> bool:
+    """Publish the read result if the index and journal still permit the update. Rows from first are new."""
     updates = _locked_gate_index_updates.get()
     if updates is not None:
-        updates[path] = partial(_publish_gate_journal, path, index_path, current, base, rows)
+        updates[path] = partial(_publish_gate_journal, path, index_path, current, base, first)
         return False
     try:
         with exclusive(path.with_suffix('.index.lock'), wait=False) as lock:
@@ -5037,7 +5231,8 @@ def _publish_gate_journal(path: Path, index_path: Path, current: _CachedGateJour
                     with closing(sqlite3.connect(index_path.resolve(), timeout=0)) as connection:
                         index = _GateJournalIndex(connection)
                         if index.mark() == base:
-                            index.save(current.mark, base.version.size, rows)
+                            index.save(current.mark, base.version.size,
+                                       current.history.value.records.spans_from(first))
                             return True
                     return False
                 except sqlite3.DatabaseError as error:
@@ -5188,7 +5383,7 @@ class GateSpendingReader:
                     mark = index.mark()
                     if mark is not None and (mark.version == version or mark.append_matches(stream, version)):
                         history = (saved.history.value if saved is not None and saved.mark == mark
-                                   else index.history(mark))
+                                   else index.history(mark, path, stream))
                         # Immutable reads use the checkpoint without creating WAL files. Discard a concurrent checkpoint.
                         if index_version is None or index_version == _spending_file_version(database):
                             saved = _CachedGateJournal(_SpendingFileRead(mark.version, history), mark)
@@ -5206,7 +5401,7 @@ class GateSpendingReader:
                     current_path = _spending_file_version(path)
                     if current_path == version:
                         if publish and base is None:
-                            written = _publish_gate_journal(path, index_path, saved, None, ())
+                            written = _publish_gate_journal(path, index_path, saved, None, 0)
                             return replace(saved, needs_publication=not written)
                         return saved
                     if isinstance(current_path, _SpendingFileVersion) and current_path.grew_from(version):
@@ -5216,8 +5411,9 @@ class GateSpendingReader:
                     raise SpendingInputsChanged(changed)
                 if base is not None or saved.mark.append_matches(stream, version):
                     prior, start = saved.history.value, saved.mark.version.size
-            _ = stream.seek(start)
-            content = stream.read(version.size - start)
+            journal_file = version.device, version.inode
+            read = _JournalAppend(stream, start, version.size)
+            history = prior.with_appended_rows(path, journal_file, version.size, read.rows())
             after = _SpendingFileVersion.from_stat(os.fstat(stream.fileno()))
             current_path = _spending_file_version(path)
             if current_path != after:
@@ -5230,16 +5426,19 @@ class GateSpendingReader:
                         return saved
                     if for_ranking:
                         raise _GateLaunchJournalGrew(changed)
-                    if not content.endswith(b'\n'):
+                    if not read.ends_line:
                         raise SpendingInputsChanged(changed)
                 else:
                     raise SpendingInputsChanged(changed)
-            if len(content) != version.size - start:
+            if read.length != version.size - start:
                 raise SpendingInputsChanged(changed)
-        rows = tuple(_ordinary_launch_rows(content.decode()))
-        current = _CachedGateJournal(_SpendingFileRead(version, prior.with_appended_rows(rows)),
-                                    _GateJournalMark.from_read(version, start, content), needs_publication=True)
-        if publish and _publish_gate_journal(path, index_path, current, base, rows):
+        if read.tail is not None:
+            tail_offset, tail = read.tail
+            history = history.with_appended_rows(path, journal_file, version.size, ((tail_offset, _journal_row(tail)),),
+                                                 tail=True)
+        current = _CachedGateJournal(_SpendingFileRead(version, history),
+                                    _GateJournalMark.from_last_line(version, *read.last), needs_publication=True)
+        if publish and _publish_gate_journal(path, index_path, current, base, len(prior.records)):
             return replace(current, needs_publication=False)
         return current
 
