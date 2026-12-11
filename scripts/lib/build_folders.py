@@ -79,7 +79,6 @@ from scripts.lib.folder_publication import (
     VerifiedPublicationName as VerifiedPublicationName,
     WorktreeOutput as WorktreeOutput,
     gate_root_for as gate_root_for,
-    keep_host_folder_settings as keep_host_folder_settings,
     linux_mounts as linux_mounts,
     live_build_root as live_build_root,
     parse_resolved_form as parse_resolved_form,
