@@ -4093,6 +4093,9 @@ placement_once() {
         return 0
     fi
     [[ -z "${PINNED_TARGET:-}" ]] || placement_args+=(--pinned-refusals)
+    # In an outage the client exits 69 at once; route_test waits in the shell and calls again.
+    placement_args+=(--no-retry)
+    [[ -z "${PLACEMENT_OUTAGE_SINCE:-}" ]] || placement_args+=(--outage-since "$PLACEMENT_OUTAGE_SINCE")
     PLACEMENT_CALL_NUMBER=$((${PLACEMENT_CALL_NUMBER:-0} + 1))
     local pending_wait="${VERIFY_WAIT_DIR:-$HOLD_WAIT_DIR}/placement-call-${BASHPID:-$$}.pending"
     local wait_result="$pending_wait/sample-$PLACEMENT_CALL_NUMBER"
@@ -4113,6 +4116,7 @@ placement_once() {
     wait "$HOLD_WAITER_PID" || status=$?
     HOLD_WAITER_PID="" PLACEMENT_CLIENT_ACTIVE=0
     reply=$(< "$HOLD_WAIT_DIR/placement-reply") || return $?
+    (( status == 69 )) || PLACEMENT_OUTAGE_SINCE=""
     if [[ -s "$wait_result" ]]; then
         case "$status" in
             0|2|"$LINT_LEFT_QUEUE_STATUS") publish_placement_wait "$pending_wait" ;;
@@ -4128,6 +4132,7 @@ placement_once() {
             left\ *)
                 printf '%s\n' "${line#left }"
                 buildlog_memory_event left ;;
+            outage$'\t'*) IFS=$'\t' read -r _ PLACEMENT_OUTAGE_SINCE PLACEMENT_OUTAGE_WAIT_S <<< "$line" ;;
             refused$'\t'*)
                 local refusal=${line#*$'\t'}
                 if [[ "$refusal" == 'retry deadline has not passed'
@@ -4164,6 +4169,7 @@ placement_once() {
             *) route=$line ;;
         esac
     done <<< "$reply"
+    (( status != 69 )) || return 69
     if (( status != 0 )); then
         placement_failed "$status"
         return "$status"
@@ -4263,10 +4269,14 @@ placement_wait_clock() {
 wait_placement_step() {
     local seconds=1
     (( $1 >= 1000000 )) || seconds=0.$(printf '%06d' "$1")
-    # BUILDLOG_ROUTING_WAIT marks a routing wait for mac_idle.py.
+    placement_wait_sleep "$seconds"
+}
+
+# BUILDLOG_ROUTING_WAIT marks a routing wait for mac_idle.py; a background sleep keeps a signal prompt.
+placement_wait_sleep() {
     (
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-        BUILDLOG_ROUTING_WAIT=$BUILDLOG_CALL_ID exec sleep "$seconds"
+        BUILDLOG_ROUTING_WAIT=$BUILDLOG_CALL_ID exec sleep "$1"
     ) &
     HOLD_WAITER_PID=$!
     local status=0
@@ -4358,6 +4368,10 @@ route_test() {
         (( admission == 0 || admission == 10 )) || return "$admission"
         placement_once "$refresh_source" placement_wait_folder || placement_status=$?
         refresh_source=0
+        if (( placement_status == 69 )); then
+            placement_wait_sleep "${PLACEMENT_OUTAGE_WAIT_S:-1}" || return $?
+            continue
+        fi
         if (( placement_status == 78 )); then
             if [[ "${LINT_MEND_WAIT:-0}" == 1 && "$STEP_WRITES_TREE" == 1 \
                     && "$PLACEMENT_WAIT_MEMORY" == 1 && -n "$MAC_LEAVE_SETTINGS" ]] \
