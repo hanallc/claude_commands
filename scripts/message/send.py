@@ -150,6 +150,7 @@ from pathlib import Path
 from stat import S_ISREG
 from typing import TYPE_CHECKING, Literal, NamedTuple, NoReturn, NotRequired, TextIO, TypedDict, cast, get_args, overload
 
+from scripts.accounts import claude_login
 from scripts.alerts import registry, switch
 from scripts.herdr.place import HerdrPlace
 from scripts.agents import remote as machine_routes
@@ -3618,7 +3619,7 @@ def relay_socket(message: Message, timeout: float, *,
             if member is None or member.awaits_legacy_removal:
                 return message, RecipientNotReached("failed", "the staff recipient is unavailable")
             mailbox = StaffClaudeRecipient(member.id, ConversationRecipient(machine(), str(member.current_session)))
-        plan = _claude_delivery_plan(message, mailbox, registry, sessions.running_records(registry))
+        plan = _ordinary_claude_delivery_plan(message, mailbox, registry, sessions.running_records(registry))
     except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
         if isinstance(message.acceptance, OrdinarySendAcceptance):
             raise
@@ -4641,6 +4642,7 @@ def resolve_recipient(
         if isinstance(result, (RecipientClosed, RecipientAbsent)):
             return result
         problems = result.problems
+        ordinary_staff = not isinstance(target, FixedStaffLookup) and not to.startswith(("codex:", "worker:"))
         if isinstance(result, RecipientMatches) and result.entries:
             if check_closed and len(result.entries) == 1:
                 entry = result.entries[0]
@@ -4656,6 +4658,12 @@ def resolve_recipient(
                     return RemoteDelivery(result.destination.host, to if native else staff_queue_key(director.id),
                                           selected_conversation=native)
                 return RecipientLookupFailed(result.entries[0].reach.reason)
+            if ordinary_staff and isinstance(member, staff.StaffRow) and len(result.entries) == 1:
+                entry = result.entries[0]
+                if entry.kind == "claude" and isinstance(entry.reach, roster.CannotReceiveMessages):
+                    if isinstance(result.destination, NamedMachine):
+                        return RemoteDelivery(result.destination.host, staff_queue_key(member.id))
+                    return ClaudeRecipient(f"session:{member.current_session}")
             route = _matched_recipient(to, result.entries, result.destination)
             if (isinstance(route, RemoteDelivery) and route.selected_conversation
                     and isinstance(member, staff.StaffRow)):
@@ -4668,7 +4676,9 @@ def resolve_recipient(
                 if workstation.alias != here and _peer_has_live_session(workstation.alias, to):
                     return RemoteDelivery(workstation.alias, to, selected_conversation=True)
         if isinstance(result, LocalRosterIncomplete):
-            usage_error(f"absence of {to} here is not proven; use an address or --machine")
+            if not (ordinary_staff and isinstance(member, staff.StaffRow)
+                    and any(problem.startswith("Claude session records:") for problem in observed.problems)):
+                usage_error(f"absence of {to} here is not proven; use an address or --machine")
         if isinstance(result, RecipientSearchFailed):
             related = _recipient_roster_problems(to, problems, observed, membership)
             reason = (f"recipient lookup failed for {to!r}"
@@ -5668,8 +5678,8 @@ def _relay_token_login(observed: RelayTransportResponse) -> mac_fallback_token.R
         if event.get("type") == "assistant" and event.get("error") == "authentication_failed":
             return RelayLogin.FAILED
         if event.get("type") == "result" and event.get("is_error") is True:
-            message = as_str(event.get("result")).casefold()
-            if message.startswith(("login expired", "login reached its time limit", "api error: 401")):
+            message = as_str(event.get("result"))
+            if claude_login.reports_expiry(message) or message.casefold().startswith("api error: 401"):
                 return RelayLogin.FAILED
     if any(event.get("type") == "assistant" and not event.get("error")
            and as_list(as_dict(event.get("message")).get("content")) for event in events):
@@ -5868,6 +5878,15 @@ def _unique_message_owner(conversation: str, registry: sessions.RegistryRead, ca
     return _message_proof.ProvedMessageOwner(conversation=conversation, pid=pid, start=started)
 
 
+def _ordinary_claude_delivery_plan(message: Message, mailbox: ClaudeMailbox, registry: sessions.RegistryRead,
+                                   records: list[sessions.SessionRecord]) -> RelayPlan:
+    """Queue a staff message when the owner check fails."""
+    plan = _claude_delivery_plan(message, mailbox, registry, records)
+    if isinstance(plan, ClaudeRoutingFailed) and isinstance(mailbox, StaffClaudeRecipient):
+        return SessionIdWithoutLiveRecipient(mailbox)
+    return plan
+
+
 def _claude_delivery_plan(message: Message, mailbox: ClaudeMailbox, registry: sessions.RegistryRead,
                           records: list[sessions.SessionRecord]) -> RelayPlan:
     conversation = conversation_recipient(mailbox).conversation
@@ -5922,7 +5941,7 @@ def relay_plan(message: Message, registry: sessions.RegistryRead, records: list[
         return _socket_delivery_plan(message, registry, records, membership, mailbox)
     if isinstance(mailbox, NoRelayReplyMailbox):
         return ClaudeRoutingFailed(unit_lookup.SocketUnavailable("no Claude conversation was selected at routing"))
-    return _claude_delivery_plan(message, mailbox, registry, records)
+    return _ordinary_claude_delivery_plan(message, mailbox, registry, records)
 
 
 def _postmaster_recipient(attempt: RelayAttempt, records: list[sessions.SessionRecord],

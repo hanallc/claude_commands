@@ -1,0 +1,204 @@
+"""Check the Git state and process use of a checkout before removal."""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+import errno
+from enum import Enum
+import os
+from pathlib import Path, PurePosixPath
+import platform
+import subprocess
+
+from scripts.buildlog.repository import checkout_git_environment, repository_git_timeout
+from scripts.lib import git_files, process_start
+
+
+MAC_SCAN_SECONDS = 1
+
+
+@dataclass(frozen=True)
+class ProcessDirectoriesRead:
+    paths: tuple[Path, ...]
+
+
+@dataclass(frozen=True)
+class ProcessDirectoriesUnreadable:
+    """The scan cannot prove that a worktree has no process inside it."""
+
+
+ProcessDirectoryScan = Callable[[], ProcessDirectoriesRead | ProcessDirectoriesUnreadable]
+
+
+# The kernel sets PF_EXITING in the task flags at the start of exit, before it frees the cwd.
+PF_EXITING = 0x4
+
+
+def thread_in_exit(stat: Path) -> bool:
+    """Read the thread stat again: a missing entry, state Z or X, or the PF_EXITING flag proves exit."""
+    try:
+        _, separator, rest = stat.read_bytes().rpartition(b")")
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    except OSError:
+        return False
+    fields = rest.split()
+    if not separator or len(fields) <= 6 or not fields[6].isdigit():
+        return False
+    return fields[0] in (b"Z", b"X", b"x") or bool(int(fields[6]) & PF_EXITING)
+
+
+def linux_process_directories(proc: Path) -> ProcessDirectoriesRead | ProcessDirectoriesUnreadable:
+    paths: list[Path] = []
+    uid = os.getuid()
+    try:
+        for process in proc.iterdir():
+            if not process.name.isdecimal():
+                continue
+            try:
+                if process.stat().st_uid != uid:
+                    continue
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            tasks = process / "task"
+            try:
+                threads = [thread for thread in tasks.iterdir() if thread.name.isdecimal()]
+            except (FileNotFoundError, ProcessLookupError):
+                threads = []
+            if not threads:
+                # The task directory can be unavailable after the leader exits.
+                if isinstance(process_start.proc_table_start(int(process.name), proc), process_start.Gone):
+                    continue
+                return ProcessDirectoriesUnreadable()
+
+            before = len(paths)
+            permission_denied = False
+            for thread in threads:
+                try:
+                    cwd = (thread / "cwd").readlink()
+                except PermissionError:
+                    permission_denied = True
+                    continue
+                except OSError as error:
+                    # A thread in exit has no cwd; skip it only when a second read proves the exit.
+                    if error.errno == errno.ENOENT and thread_in_exit(thread / "stat"):
+                        continue
+                    state = process_start.proc_table_start(int(thread.name), tasks)
+                    if isinstance(state, (process_start.Gone, process_start.Zombie)):
+                        continue
+                    return ProcessDirectoriesUnreadable()
+                if not cwd.is_absolute():
+                    return ProcessDirectoriesUnreadable()
+                paths.append(cwd)
+            if len(paths) == before and not permission_denied:
+                state = process_start.proc_table_start(int(process.name), proc)
+                if not isinstance(state, (process_start.Gone, process_start.Zombie)):
+                    return ProcessDirectoriesUnreadable()
+    except OSError:
+        return ProcessDirectoriesUnreadable()
+    return ProcessDirectoriesRead(tuple(paths)) if paths else ProcessDirectoriesUnreadable()
+
+
+def mac_process_directories() -> ProcessDirectoriesRead | ProcessDirectoriesUnreadable:
+    try:
+        result = subprocess.run(["lsof", "-a", "-d", "cwd", "-Fn", "-u", str(os.getuid())], capture_output=True,
+                                text=True, errors="surrogateescape", timeout=MAC_SCAN_SECONDS, check=False)
+        if result.returncode not in (0, 1) or result.stderr or not result.stdout.startswith("p"):
+            return ProcessDirectoriesUnreadable()
+        paths: list[Path] = []
+        for process in result.stdout[1:].rstrip("\n").split("\np"):
+            pid, *fields = process.split("\n")
+            if not pid.isdecimal() or not fields or len(fields) % 2:
+                return ProcessDirectoriesUnreadable()
+            for descriptor, name in zip(fields[::2], fields[1::2], strict=True):
+                if descriptor != "fcwd" or not name.startswith("n/") or "\\" in name:
+                    return ProcessDirectoriesUnreadable()
+                paths.append(Path(name[1:]))
+        return ProcessDirectoriesRead(tuple(paths))
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return ProcessDirectoriesUnreadable()
+
+
+def process_directories() -> ProcessDirectoriesRead | ProcessDirectoriesUnreadable:
+    system = platform.system()
+    if system == "Linux":
+        return linux_process_directories(Path("/proc"))
+    if system == "Darwin":
+        return mac_process_directories()
+    return ProcessDirectoriesUnreadable()
+
+
+class WorktreeKeepReason(Enum):
+    UNIT_HOME = "the worktree is a unit home"
+    MERGE_GATE = "the worktree is the gate checkout of a merge checkpoint"
+    LOCK_HELD = "a process holds the checkout lock"
+    UNSTARTED = "the worktree has no recorded commit of its own"
+    AWAITING_MAIN = "the worktree has commits outside origin/main"
+    ANCESTRY_UNAVAILABLE = "Git could not check whether the worktree is on origin/main"
+    DIRTY = "the worktree has tracked or untracked changes"
+    IGNORED_FILES = "the worktree has ignored files that no build or tool makes again"
+    STATUS_UNAVAILABLE = "Git could not check the worktree status"
+    PROCESS_SCAN_UNAVAILABLE = "the process scan is unavailable"
+    IN_USE = "a process works in the checkout"
+
+
+# Ignored entries that a build or a tool makes again: caches, the direnv cache and the output link.
+_REGENERATED_IGNORED_FOLDERS = frozenset({"__pycache__", ".pytest_cache", ".direnv"})
+
+
+def kept_ignored_files(entries: list[str], *, generated: tuple[str, ...] = ()) -> list[str]:
+    return [name for entry in entries if entry.startswith("!! ")
+            if (name := entry.removeprefix("!! ")) not in generated and not _regenerated_ignored_entry(name)]
+
+
+def _regenerated_ignored_entry(name: str) -> bool:
+    if name == "target":
+        return True
+    return name.endswith("/") and PurePosixPath(name).name in _REGENERATED_IGNORED_FOLDERS
+
+
+def occupied(path: Path, directories: ProcessDirectoriesRead) -> bool:
+    """Tell if a process works in the checkout; a removed working folder reads "<path> (deleted)"."""
+    deleted_paths = tuple(Path(str(cwd).removesuffix(" (deleted)"))
+                          for cwd in directories.paths if cwd.name.endswith(" (deleted)"))
+    return any(cwd.is_relative_to(path) for cwd in (*directories.paths, *deleted_paths))
+
+
+def checkout_keep_reason(path: Path, *,
+                         read_directories: ProcessDirectoryScan = process_directories,
+                         generated: tuple[str, ...] = ()) -> WorktreeKeepReason | None:
+    """Keep a checkout when Git or the process scan cannot prove it safe to remove."""
+    failure = WorktreeKeepReason.ANCESTRY_UNAVAILABLE
+    try:
+        with git_files.hold_checkout(path) as checkout:
+            child = checkout.child_paths()
+            env = checkout_git_environment()
+            env.update(child.environment(), GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1")
+            command = ["git", "--no-optional-locks"]
+            timeout = repository_git_timeout()
+            with child.checked():
+                ancestor = subprocess.run([*command, "merge-base", "--is-ancestor", "HEAD", "refs/remotes/origin/main"],
+                                          cwd=child.work_tree, env=env, pass_fds=checkout.descriptors,
+                                          capture_output=True, timeout=timeout, check=False)
+                if ancestor.returncode == 1 and not ancestor.stderr:
+                    return WorktreeKeepReason.AWAITING_MAIN
+                if ancestor.returncode or ancestor.stderr:
+                    return failure
+                failure = WorktreeKeepReason.STATUS_UNAVAILABLE
+                status = subprocess.run([*command, "status", "--porcelain=v1", "-z", "--ignored=matching",
+                                         "--untracked-files=all", "--ignore-submodules=none"],
+                                        cwd=child.work_tree, env=env, pass_fds=checkout.descriptors,
+                                        capture_output=True, timeout=timeout, check=False)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return failure
+    if status.returncode or status.stderr:
+        return failure
+    entries = os.fsdecode(status.stdout).split("\0")
+    if any(entry and not entry.startswith("!! ") for entry in entries):
+        return WorktreeKeepReason.DIRTY
+    if kept_ignored_files(entries, generated=generated):
+        return WorktreeKeepReason.IGNORED_FILES
+    directories = read_directories()
+    if isinstance(directories, ProcessDirectoriesUnreadable):
+        return WorktreeKeepReason.PROCESS_SCAN_UNAVAILABLE
+    return WorktreeKeepReason.IN_USE if occupied(path, directories) else None

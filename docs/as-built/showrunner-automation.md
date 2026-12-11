@@ -360,7 +360,14 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      The full gate includes the role terms audit and the model name scan.
      Main changes do not affect gate selection.
      When tests run, the merge selects every changed path from before the checkpoint merge through the prepared tip.
-     Packages run through `verify.sh test`, and changed examples run through `verify.sh example`.
+     Packages that can use the same Cargo workspace root share one Verify step list and one queue place.
+     For example, the gate runs `verify.sh test alpha + test beta` from their workspace root.
+     Verify logs each package's exit status. The gate uses that status to name the failed package.
+     A package with its own Cargo configuration below the workspace root runs from its package folder.
+     A standalone package runs from its package folder. A separate workspace gets its own Verify call.
+     A bump gate uses the same joined command to prepare admission and run the first group from the checkout root.
+     When the first group needs another folder, Verify requests admission from that folder.
+     Changed examples run through `verify.sh example`.
      Then each configured Merge tests command runs without a shell.
      Gate commands run through `copies.py run --repo <checkout> --commit <tested tip> -- <command>`.
      The gate uses the copy path for `--checkout` and the normal target selection.
@@ -1231,6 +1238,22 @@ Pane labels do not identify a consultation.
   Missing or damaged staff data displays `unassigned`.
   Copied `STAFF_ID`, timer targets, folders, and names do not select a row.
   Quota and notifier refresh paths keep their own behavior.
+
+- **Codex status line.** `scripts/statusline/codex_footer.py` serves the footer through an MCP resource.
+  Set `features.tui_extensions_statusline` and select `local-statusline` and `statusline` in `tui.status_line_provider`.
+  The provider uses the displayed thread ID, folder, model, effort, context use, and quota from Codex.
+  It gets the account label from the local Codex home and account notes.
+  Both footers use the same local row reader and `statusline.jq` formatter.
+  The Codex provider shares one local staff snapshot and reads local action and rebuild records without locks or writes.
+  On natedev, `mcp_servers.local-statusline` looks for the provider in `~/.claude` first and uses the rollout worktree if necessary.
+  The registration uses `/run/current-system/sw/bin/python3 -I -B -S` to skip startup hooks and bytecode writes.
+  The launcher puts the selected checkout first on `sys.path` and uses its module as the entry point.
+  It passes `-c 'import runpy, sys; sys.path.insert(0, sys.argv[1]); runpy.run_module("scripts.statusline.codex_footer", run_name="__main__", alter_sys=True)'` and the selected checkout path.
+  Merge the provider to main, then check the footer in a fresh Codex session.
+  After the check passes, remove the worktree fallback from `~/.codex/config.toml` and `~/.chatgpt-app/codex/config.toml`.
+  Codex draws its own shortcut hints and limits the space for status rows.
+  Codex 0.174.0 shows one status row in inline mode when the shortcut hints are visible.
+  Fullscreen mode can show three status rows with the shortcut hints.
 
 - **Review row.** The status line `Review:` row shows only the session's adhoc review items (List 1096, nate 2026-12-01).
   It shows no production counts in any role, and the status line does not run `counts_row.py`.

@@ -46,6 +46,7 @@ from scripts.production.proposal_issue import (GOAL, INHERITED_FIELDS, STAR, App
 from scripts.style.unit_files import file_text, git, unit_file_holders
 from scripts.style.unit_plans import PilotScope, crate_in_scope, family_pilot_scopes
 from scripts.lib.process_failure import failure_detail
+from scripts.lib.python_startup.sitecustomize import STARTUP_FILES
 from scripts.lib.user_zone import user_zone
 
 if TYPE_CHECKING:
@@ -80,8 +81,8 @@ def _ranking_inputs() -> str:
         if any(not stat.S_ISREG(path.lstat().st_mode) or not os.access(path, os.R_OK) for path in notes):
             return ""
         paths = (*notes, VAULT_PATH / RANKINGS_FILENAME, SCRIPTS / "prioritize/renumber.py",
-                 SCRIPTS / "prioritize/writer_lock.py", SCRIPTS / "lib/py",
-                 SCRIPTS / "lib/python_startup/sitecustomize.py", Path(sys.executable))
+                 SCRIPTS / "prioritize/writer_lock.py",
+                 *(SCRIPTS.parent / path for path in STARTUP_FILES), Path(sys.executable))
         stamps = tuple((str(path), record_store.file_stamp(path)) for path in paths)
     except OSError:
         return ""
