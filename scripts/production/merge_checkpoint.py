@@ -2267,6 +2267,14 @@ class SyncPublishedMain(NamedTuple):
 SYNC_PUBLISHED_MAIN = SyncPublishedMain()
 
 
+_GIT_FAILED = 128
+_HOST_NOT_RESOLVED = "could not resolve hostname"
+
+
+class MacPullStopped(checkpoint_gate.Stop):
+    """The Mac pull failed after main was pushed."""
+
+
 def pull_mac_checkout(mac: PurePosixPath, source: Path,
                       published: promotion.PublishedMain | SyncPublishedMain = SYNC_PUBLISHED_MAIN) -> (
         main_publish.MacPulled | main_publish.MacPullPending):
@@ -2277,7 +2285,7 @@ def pull_mac_checkout(mac: PurePosixPath, source: Path,
         tries = settings_read.whole("mac_pull_tries")
         retry_seconds = settings_read.number("mac_pull_retry_seconds")
     except ValueError as error:
-        raise checkpoint_gate.Stop("promote", "failed", str(error), "repair the Mac pull configuration and rerun this checkpoint") from error
+        raise MacPullStopped("promote", "failed", str(error), "repair the Mac pull configuration and rerun this checkpoint") from error
     pull: main_publish.MacCheckoutPull | main_publish.ProductionMacPull
     if isinstance(published, SyncPublishedMain):
         pull = main_publish.MacCheckoutPull(mac, source)
@@ -2298,16 +2306,24 @@ def pull_mac_checkout(mac: PurePosixPath, source: Path,
             return main_publish.MacPulled()
         attempt += 1
         if attempt == tries:
-            if (isinstance(result, mac_transport.MacCommandUnconfirmed) and result.ssh_status == 255
-                    and result.receipt is not mac_transport.MacReceiptEvidence.TRANSPORT_FAILED_AFTER_SUCCESS):
+            if isinstance(result, mac_transport.MacCommandUnconfirmed):
+                unreachable = (result.ssh_status == 255
+                               and result.receipt is not mac_transport.MacReceiptEvidence.TRANSPORT_FAILED_AFTER_SUCCESS)
+                status = result.ssh_status
+            else:
+                # The Mac ran the pull, but its git could not resolve natedev (Dec 11): the pull waits like an offline Mac.
+                unreachable = (result.status == _GIT_FAILED
+                               and _HOST_NOT_RESOLVED in f"{result.stderr}\n{result.stdout}".lower())
+                status = result.status
+            if unreachable:
                 try:
-                    transport = subprocess.CompletedProcess(["ssh"], result.ssh_status, result.stdout, result.stderr)
+                    transport = subprocess.CompletedProcess(["ssh"], status, result.stdout, result.stderr)
                     main_publish.queue_pull_only(f"mac {mac}", main_publish.first_line(transport), pulls=(pull,))
                 except main_publish.Refusal as error:
-                    raise checkpoint_gate.Stop("promote", "held", str(error), "repair the Mac queue and retry") from error
+                    raise MacPullStopped("promote", "held", str(error), "repair the Mac queue and retry") from error
                 _ = mac_wake.start()
                 return main_publish.MacPullPending()
-            raise checkpoint_gate.Stop("promote", "failed", f"mac {mac}: {result.stdout.strip()} {result.stderr.strip()}",
+            raise MacPullStopped("promote", "failed", f"mac {mac}: {result.stdout.strip()} {result.stderr.strip()}",
                        "the showrunner will repair the Mac pull and rerun this checkpoint")
         time.sleep(retry_seconds)
 
@@ -2838,7 +2854,8 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
         batch_rows: tuple[MergeRequest, ...] = (),
         batch_checkout: BatchGateRun | NoBatchGateRun = NO_BATCH_GATE_RUN,
         shared: PublishNow | DeferredPublication = PUBLISH_NOW,
-        gate_start: FreshGate | RetainedGreenTip = FRESH_GATE) -> int:
+        gate_start: FreshGate | RetainedGreenTip = FRESH_GATE,
+        bump_claim: land_queue.BumpExecution | None = None) -> int:
     own_paths: tuple[str, ...] = ()
     try:
         production = request.production
@@ -3020,6 +3037,9 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
     except checkpoint_gate.Stop as error:
         if isinstance(batch_checkout, BatchGateRun):
             raise
+        if bump_claim is not None and isinstance(error, MacPullStopped):
+            # Main is pushed, so take-bump moves to the next row; the Mac pull is repaired apart from the line.
+            bump_claim.finish()
         return report_checkpoint_stop(request, error)
     except (OSError, ValueError) as error:
         if isinstance(batch_checkout, BatchGateRun):
@@ -3079,7 +3099,7 @@ def run_single(request: MergeRequest, *, bump: land_queue.BumpExecution | None =
         single_green_path(production).unlink(missing_ok=True)
         start_gate_checkout(production, published)
         require_merge_test_programs(request.merge_tests, production.checkout)
-        return run(request)
+        return run(request, bump_claim=bump)
     except BatchStopped:
         return report_checkpoint_stop(request, checkpoint_gate.Stop(
             "merge", "stopped", "the checkpoint run was stopped", "send this checkpoint again"))

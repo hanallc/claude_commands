@@ -2407,6 +2407,38 @@ class MacPromotionPathTests(unittest.TestCase):
                     main_publish, "ssh", return_value=subprocess.CompletedProcess(["ssh"], 0, output, "")):
                 self.assertIsInstance(main_publish.run_mac_pull("fixture pull", ssh_program="ssh"), expected)
 
+    def test_mac_pull_that_cannot_resolve_natedev_waits_like_an_offline_mac(self) -> None:
+        unresolved = ("ssh: Could not resolve hostname natedev: nodename nor servname provided, or not known\n"
+                      "fatal: Could not read from remote repository.\n")
+        cases = (("host not resolved", "rc=128\n", unresolved, main_publish.MacPullPending),
+                 ("other git failure", "rc=128\n", "fatal: not a git repository\n", merge_checkpoint.MacPullStopped),
+                 ("other status", "rc=1\n", unresolved, merge_checkpoint.MacPullStopped))
+        for label, output, text, expected in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory(dir=os.environ["ZONE_STATE"]) as folder:
+                state = Path(folder)
+                ssh = state / "ssh"
+                _ = ssh.write_text(f"#!{sys.executable}\nimport sys\n"
+                                   + f"sys.stderr.write({text!r})\n"
+                                   + f"sys.stdout.write({output!r})\n")
+                ssh.chmod(0o755)
+                _ = (state / "merge_checkpoint.conf").write_text(
+                    "# whole: 1..\nmac_pull_tries=1\n# range: 0..\nmac_pull_retry_seconds=0\n")
+                with mock.patch.dict(os.environ, {"ZONE_STATE": str(state / "zone"), "CONF_DIR": folder,
+                                                  "PATH": folder + os.pathsep + os.environ["PATH"]}), \
+                        mock.patch("scripts.lib.mac_wake.start") as wake:
+                    if expected is merge_checkpoint.MacPullStopped:
+                        with self.assertRaises(merge_checkpoint.MacPullStopped):
+                            _ = merge_checkpoint.pull_mac_checkout(PurePosixPath("~/.claude"), state)
+                        self.assertIsInstance(main_publish.read_queue(), main_publish.NoPendingMacPull)
+                        wake.assert_not_called()
+                        continue
+                    self.assertIsInstance(merge_checkpoint.pull_mac_checkout(PurePosixPath("~/.claude"), state),
+                                          main_publish.MacPullPending)
+                    pending = main_publish.read_queue()
+                    assert isinstance(pending, main_publish.PendingMacPull)
+                    self.assertIn("Could not resolve hostname natedev", pending.reason)
+                    wake.assert_called_once()
+
     def test_mac_pull_queues_only_connection_failures_and_preserves_zone_notices(self) -> None:
         cases = (("offline", 255, "", "", main_publish.MacPullPending),
                  ("partial offline receipt", 255, "rc=\n", "", main_publish.MacPullPending),
