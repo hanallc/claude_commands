@@ -185,7 +185,7 @@ def _wait_until(descriptor: int, path: Path, deadline: float) -> None:
 def exclusive_within(path: Path, seconds: float) -> Generator[LockResult]:
     """Take the lock within `seconds`, or yield BUSY when a holder keeps it longer."""
     deadline = time.monotonic() + seconds
-    with path.open("a", encoding="utf-8") as stream:
+    with _open_for_lock(path) as stream:
         while True:
             try:
                 fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -196,9 +196,11 @@ def exclusive_within(path: Path, seconds: float) -> Generator[LockResult]:
                     yield LockResult.BUSY
                     return
                 time.sleep(min(LOCK_RETRY_SECONDS, remaining))
+        _held[stream.fileno()] = path
         try:
             yield LockResult.ACQUIRED
         finally:
+            del _held[stream.fileno()]
             fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
