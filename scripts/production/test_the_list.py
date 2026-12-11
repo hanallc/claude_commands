@@ -939,7 +939,9 @@ class TheListTests(unittest.TestCase):
 
     def test_tag_normalizes_one_line_and_refuses_invalid_text(self) -> None:
         self.assertEqual(the_list.Tag(" Review  Flow ").text, "review flow")
-        for text in ("", "  ", "review,flow", "review\nflow", "review\r", "review\u2028flow"):
+        self.assertEqual(the_list.Tag("#GPUhana").text, "gpuhana")
+        self.assertEqual(the_list.Tag("## review flow").text, "review flow")
+        for text in ("", "  ", "#", " # ", "review,flow", "review\nflow", "review\r", "review\u2028flow"):
             with self.subTest(text=text), self.assertRaises(the_list.ListError):
                 _ = the_list.Tag(text)
 
@@ -1138,16 +1140,16 @@ class TheListTests(unittest.TestCase):
         with self.assertRaises(the_list.ListError):
             _ = the_list.refresh_evidence(MORTY.id, item.id, "5 reads")
 
-    def test_duplicate_tags_are_refused_in_edits_and_headers(self) -> None:
+    def test_duplicate_tags_are_refused_in_edits_and_read_once_from_headers(self) -> None:
         item = self.add()
         tags = (the_list.Tag("build"), the_list.Tag("BUILD"))
         with self.assertRaises(the_list.ListError):
             _ = the_list.update(MORTY.id, item.id, {"tags": tags}, source="morty")
         path = the_list.folder(MORTY.id) / f"{item.id}.md"
-        duplicates = json.dumps(json.dumps(["build", "BUILD"]))
+        # An older record can hold '#build' and 'build'; it reads as one tag.
+        duplicates = json.dumps(json.dumps(["#build", "BUILD"]))
         _ = path.write_text(path.read_text().replace('tags: "[]"', f"tags: {duplicates}"))
-        with self.assertRaises(the_list.ListError):
-            _ = the_list.load(MORTY.id, item.id)
+        self.assertEqual(the_list.load(MORTY.id, item.id).tags, (the_list.Tag("build"),))
 
     def test_old_record_without_tags_reads_without_a_write(self) -> None:
         item = self.add()
@@ -1245,7 +1247,7 @@ class TheListTests(unittest.TestCase):
         self.assertEqual(list(the_list.log_field_changes(restored))[-1], {"next_step": "Read the page."})
 
     def test_log_field_changes_replays_the_saved_requester(self) -> None:
-        for requester in the_list.RequestedBy:
+        for requester in (*the_list.RequestedBy, staff.StaffId("s123456789ab")):
             with self.subTest(requester=requester):
                 item = the_list.add(MORTY.id, "Track the requester", owner=RUNNER.id, source="nate",
                                     requested_by=requester, changes={})
@@ -1440,6 +1442,8 @@ class TheListTests(unittest.TestCase):
                     self.assertEqual(description, detail)
                 item = the_list.load(MORTY.id, identity)
                 self.assertEqual(item.new_item_draft_id, origin)
+                expected_requester = the_list.RequestedBy.NATE if isinstance(origin, review_submissions.NewItemDraft) else MORTY.id
+                self.assertEqual(item.requested_by, expected_requester)
                 schedule = item.schedule
                 self.assertIs(item.state, the_list.ItemState.SCHEDULED)
                 self.assertIs(item.parked_until, the_list.NoTimestamp.UNSET)
@@ -3874,10 +3878,55 @@ the_list.fire_scheduled(timedelta(minutes=2))
                                                   "--source", "bob", "--producer", reference), (0, f"{identity}\n", ""))
                     item = the_list.load(MORTY.id, identity)
                     self.assertEqual((item.title, item.owner, item.producer), ("New item", RUNNER.id, BOB.id))
+                    self.assertEqual(item.requested_by, BOB.id)
         self.assertEqual(self.notices, [
             (RUNNER.id, f"bob is the producer of item {number}: New item. Send design questions on this item to bob.")
             for number in (1, 2)
         ])
+
+    def test_add_records_the_cli_requester_and_honors_an_explicit_requester(self) -> None:
+        cases = (
+            (BOB.current_session, (), BOB.id),
+            (BOB.current_session, ("--requested-by", "nate"), the_list.RequestedBy.NATE),
+            ("", (), the_list.RequestedBy.NATE),
+            ("", ("--requested-by", "dwight"), the_list.RequestedBy.DWIGHT),
+            ("", ("--requested-by", BOB.id), BOB.id),
+        )
+        for number, (session, options, expected) in enumerate(cases, 1):
+            environment = {"CODEX_THREAD_ID": session, "CLAUDE_CODE_SESSION_ID": MORTY.current_session if session else ""}
+            with self.subTest(session=session, options=options), patch.dict(os.environ, environment):
+                identity = f"L{number}"
+                self.assertEqual(self.command("add", "--item-type", "Task", "--title", "New item", "--owner", RUNNER.id,
+                                              "--source", "terminal", *options), (0, f"{identity}\n", ""))
+                item = the_list.load(MORTY.id, identity)
+                self.assertEqual(item.requested_by, expected)
+                added = item.log[0].what
+                assert isinstance(added, the_list.FieldChange)
+                self.assertEqual(added.fields.get("requested_by"), expected)
+
+    def test_add_refuses_an_unknown_cli_session_even_with_an_explicit_requester(self) -> None:
+        for key in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"):
+            environment = {"CLAUDE_CODE_SESSION_ID": "", "CODEX_THREAD_ID": "", key: str(uuid4())}
+            with self.subTest(key=key), patch.dict(os.environ, environment):
+                for options in ((), ("--requested-by", "nate")):
+                    self.assertEqual(self.command("add", "--item-type", "Task", "--title", "New item",
+                                                  "--owner", RUNNER.id, "--source", "terminal", *options),
+                                     (1, "", "the_list: the current session has no staff row\n"))
+        self.assertEqual(the_list.records(MORTY.id), [])
+        self.assertEqual(self.notices, [])
+
+    def test_add_records_a_unit_or_showrunner_as_requester(self) -> None:
+        cases = ((OWNER, ("--producer", BOB.name), BOB.id), (RUNNER, (), MORTY.id))
+        for number, (caller, options, producer) in enumerate(cases, 1):
+            with self.subTest(role=caller.kind), patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": caller.current_session}):
+                identity = f"L{number}"
+                self.assertEqual(self.command("add", "--item-type", "Task", "--title", "New item", "--owner", OWNER.id,
+                                              "--source", caller.name, *options), (0, f"{identity}\n", ""))
+                item = the_list.load(MORTY.id, identity)
+                self.assertEqual((item.requested_by, item.producer), (caller.id, producer))
+                added = item.log[0].what
+                assert isinstance(added, the_list.FieldChange)
+                self.assertEqual(added.fields.get("requested_by"), caller.id)
 
     def test_producer_add_refuses_another_producer(self) -> None:
         with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": BOB.current_session}):
@@ -6367,6 +6416,10 @@ the_list.fire_scheduled(timedelta(minutes=2))
             ("missing review keys", {"action": "Linked reviews", "keys": []}),
             ("invalid review key", {"action": "Unlinked reviews", "keys": [""]}),
             ("unknown Evidence copy", {"action": "Removed Evidence copy", "copy": "another copy"}),
+            ("kept update past the log", {"action": "Marked read", "first_unseen": 9999}),
+            ("kept update points to Added", {"action": "Marked read", "first_unseen": 0}),
+            ("fingerprint on another change", {"note": "A note.", "seen_update": ""}),
+            ("invalid update fingerprint", {"action": "Unparked", "seen_update": "bad id"}),
         )
         for label, entry in cases:
             with self.subTest(label=label):

@@ -2504,7 +2504,7 @@ class ChangePageTests(unittest.TestCase):
         runner = staff.snapshot().by_path("page-owner")
         assert runner is not None
         for header in (send_result.OutcomeHeader("kept", "page-owner is in a review; held in held.md", ""),
-                       send_result.OutcomeHeader("skipped", "key 'review:fixture' is already held for page-owner", "")):
+                       send_result.OutcomeHeader("skipped", "The batch already has the words.", "", send_result.HandoffWait.BATCH)):
             with self.subTest(outcome=header.outcome):
                 kept = send_result.ConfirmedSendOutcome(header)
                 with (patch.object(change_page, "send_message", new=SEND_MESSAGE),

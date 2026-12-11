@@ -17,6 +17,7 @@ import re
 import socket
 import stat
 import sys
+import time
 from typing import cast, final
 from unicodedata import normalize
 
@@ -65,23 +66,8 @@ def gate_root_for(path: Path) -> Path | None:
     return root
 
 
-_host_folder_settings: ContextVar[tuple[ConfigRead, str | None] | None] = ContextVar(
-    "host_folder_settings", default=None)
-
-
 def folder_settings() -> ConfigRead:
-    host = _host_folder_settings.get()
-    return host[0] if host is not None else conf.read_or_repository("build_folders")
-
-
-@contextmanager
-def keep_host_folder_settings() -> Generator[None]:
-    """Keep the host folder policy while the queue reads command settings."""
-    token = _host_folder_settings.set((folder_settings(), os.environ.get("CONF_DIR")))
-    try:
-        yield
-    finally:
-        _host_folder_settings.reset(token)
+    return conf.read_or_repository("build_folders")
 
 
 @final
@@ -578,11 +564,14 @@ def publication_lock(state: Path, path: Path, *, exclusive: bool, wait: bool,
     with build_folder_lock.open_folder_parent(path, state, create=True) as directory:
         mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
         timing = probe_timing(wait=True) if wait else build_folder_lock.NO_WAIT
-        # A release can remove the lock file between this open and this lock. Each removal ends a hold, so the loop ends.
+        deadline = time.monotonic() + timing.wait_seconds if wait else None
+        # A release can remove the lock file between the open and the lock.
         while True:
             descriptor = build_folder_lock.open_lock(path, directory, create=True)
             try:
-                if not build_folder_lock.take_lock(descriptor, mode, timing):
+                attempt = (timing if deadline is None else build_folder_lock.ProbeTiming(
+                    max(0, deadline - time.monotonic()), timing.retry_seconds))
+                if not build_folder_lock.take_lock(descriptor, mode, attempt):
                     raise busy
                 if _lock_file_current(path.name + ".lock", directory, descriptor):
                     break
@@ -590,6 +579,8 @@ def publication_lock(state: Path, path: Path, *, exclusive: bool, wait: bool,
                 os.close(descriptor)
                 raise
             os.close(descriptor)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise busy
         try:
             yield descriptor
         finally:

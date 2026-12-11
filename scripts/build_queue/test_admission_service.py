@@ -65,7 +65,7 @@ from scripts.build_queue.admission_jobs import GateJobNotRecorded, StepJob
 from scripts.lib.user_zone import user_zone
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.message import session_send
-from scripts.production import staff
+from scripts.production import duty_alert, staff
 from scripts.message.session_send_test_support import forbid_real_sender
 from scripts.message.roster import UnitLabels
 from scripts.lint.build_shape import build_shape
@@ -76,8 +76,8 @@ from scripts.build_queue import admission_records as records, progress_profile a
 from zoneinfo import ZoneInfo
 from scripts.build_queue.queue_fixture import write_memory_config, write_process, write_scope
 from scripts.build_queue.admission_test_support import (
-    AdmissionFixture, FixedSystemReader, GIB, InjectedCrash, SocketPeer, caller_admission, only_admitted,
-    real_run_admission_sender,
+    READING_ALERT_HOLDER, AdmissionFixture, FixedSystemReader, GIB, InjectedCrash, SocketPeer, caller_admission,
+    only_admitted, real_run_admission_sender,
 )
 from scripts.build_targets.gate_targets import PARENT_RESERVATION
 
@@ -6851,7 +6851,7 @@ class RunnerAuthorizationTests(unittest.TestCase):
                 "holder": "fps", "since": "2026-11-22T22:33:19+00:00", "for": "a traced timeline",
                 "release_eta": "unknown", "keep": [{"pid": 4100, "start_time": "41000"}]}))
             write_pressure_reading(fixture.root / "pressure")
-            fixture.free(9 * GIB)
+            fixture.free(12 * GIB)
             with mock.patch.object(build_hold, "PROC_ROOT", fixture.proc.path):
                 fixture.allow_next_start()
                 kept_grant = only_admitted(fixture.server.handle_request(kept))
@@ -6883,7 +6883,7 @@ class RunnerAuthorizationTests(unittest.TestCase):
                 "holder": "fps-run", "since": "2026-11-22T22:33:19+00:00", "for": "a traced timeline",
                 "release_eta": "unknown", "keep": []}))
             write_pressure_reading(fixture.root / "pressure")
-            fixture.free(9 * GIB)
+            fixture.free(12 * GIB)
             fixture.allow_next_start()
             _ = fixture.server.run_pass()
             self.assertIn(worker.episode, fixture.server.reservations)
@@ -6915,7 +6915,7 @@ class RunnerAuthorizationTests(unittest.TestCase):
             with (self.subTest(host=host), mock.patch.object(store, "host_name", return_value=host),
                   AdmissionFixture() as fixture, fixture.loop_turn()):
                 _ = (fixture.root / "holders").write_text("not a folder")
-                fixture.free(9 * GIB)
+                fixture.free(12 * GIB)
                 fixture.allow_next_start()
                 _ = only_admitted(fixture.server.handle_request(fixture.request()))
 
@@ -6926,7 +6926,7 @@ class RunnerAuthorizationTests(unittest.TestCase):
             _ = (directory / "fps").write_text(json.dumps({
                 "holder": "fps", "since": "2026-11-22T22:33:19+00:00", "for": "a traced timeline",
                 "release_eta": "unknown", "keep": []}))
-            fixture.free(9 * GIB)
+            fixture.free(12 * GIB)
             fixture.allow_next_start()
             _ = only_admitted(fixture.server.handle_request(fixture.request()))
 
@@ -6957,7 +6957,7 @@ class RunnerAuthorizationTests(unittest.TestCase):
             fixture.hold_starts()
             self.assertIsInstance(fixture.server.handle_request(fixture.request())[0], wire.Wait)
             write_pressure_reading(fixture.root / "pressure")
-            fixture.free(9 * GIB)
+            fixture.free(12 * GIB)
             fixture.allow_next_start()
             _ = fixture.server.run_pass()
             self.assertTrue(fixture.server.reservations)
@@ -7819,7 +7819,7 @@ class ReadingAlertTests(unittest.TestCase):
                 if recipient == "bob":
                     bob_started.set()
                     return bob_release.wait(3)
-                self.assertEqual(recipient, "natedev")
+                self.assertEqual(recipient, READING_ALERT_HOLDER.address)
                 health_sent.set()
                 return True
 
@@ -7839,6 +7839,30 @@ class ReadingAlertTests(unittest.TestCase):
                     bob_release.set()
                     _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
                     self.finish_delivery(fixture)
+
+    def test_the_reading_alert_goes_to_the_holder_of_its_staff_duty(self) -> None:
+        # List 303, List 2578: an alert to an agent goes to a staff duty, never a config key that names the agent.
+        holder = duty_alert.Recipient(staff.StaffId("reading-duty-holder"))
+        with mock.patch.object(duty_alert, "recipient", return_value=holder) as recipient:
+            self.assertEqual(service.reading_alert_recipient(), holder)
+        recipient.assert_called_once_with(staff.Duty.BUILD_READING_ALERTS)
+        missing = duty_alert.Recipient(holder.staff_id, staff.Duty.BUILD_READING_ALERTS)
+        with AdmissionFixture() as fixture, mock.patch.object(service, "reading_alert_recipient", return_value=missing):
+            fixture.configure(reading_alert_seconds=1)
+            (fixture.root / "pressure").unlink()
+            sent: list[tuple[str, str]] = []
+
+            def send(recipient: str, message: str) -> bool:
+                sent.append((recipient, message))
+                return True
+
+            with mock.patch.object(service, "send_admission_alert", side_effect=send):
+                self.assertIsInstance(fixture.server.handle_request(fixture.request())[0], wire.Wait)
+                fixture.clock.advance(1)
+                _ = fixture.run_pass()
+                self.finish_delivery(fixture)
+            self.assertEqual([recipient for recipient, _ in sent], [missing.address])
+            self.assertTrue(sent[0][1].startswith("No staff row holds build-reading-alerts;"))
 
     def test_one_message_per_unreadable_stretch_and_another_after_recovery(self) -> None:
         with AdmissionFixture() as fixture:
@@ -7866,7 +7890,7 @@ class ReadingAlertTests(unittest.TestCase):
                 self.finish_delivery(fixture)
                 self.assertEqual(len(messages), 1)
                 command, message = messages[0]
-                self.assertEqual(command[command.index("--to") + 1], "natedev")
+                self.assertEqual(command[command.index("--to") + 1], READING_ALERT_HOLDER.address)
                 self.assertEqual(command[command.index("--from") + 1], "build-admission")
                 self.assertIn(str(path), message)
                 self.assertIn("10 seconds", message)
@@ -9763,7 +9787,8 @@ class RoomAndSlotTests(unittest.TestCase):
                 first = only_admitted(fixture.server.handle_request(fixture.request(run=run, need=6 * GIB)))
                 fixture.release(first)
                 fixture.free(11 * GIB)
-                head = fixture.request(run=run, need=16 * GIB)
+                # 64 GiB can never fit natedev (60 GiB less the 3 GiB safety), so it starts alone (List 2671).
+                head = fixture.request(run=run, need=64 * GIB)
 
                 with mock.patch.object(gate, "CONTINUATION_MAY_PASS", bypass):
                     replies = fixture.server.handle_request(head)
@@ -9772,15 +9797,15 @@ class RoomAndSlotTests(unittest.TestCase):
                 assert isinstance(result, gate.PassResult)
                 decision = result.rows[0].decision
                 self.assertEqual(decision.room.room, 2 * GIB)
-                self.assertEqual(decision.room.need, 10 * GIB)
+                self.assertEqual(decision.room.need, 58 * GIB)
                 self.assertEqual(decision.room.basis, records.StartsAlone())
                 grant = only_admitted(replies)
-                self.assertEqual(grant.need, 16 * GIB)
+                self.assertEqual(grant.need, 64 * GIB)
                 self.assertEqual(set(fixture.server.reservations), {head.episode})
                 self.assertFalse(fixture.server.slots)
                 room = fixture.run_pass().policy.room
                 assert isinstance(room, records.MemoryRoom)
-                self.assertEqual(room.used + room.kept, 16 * GIB)
+                self.assertEqual(room.used + room.kept, 64 * GIB)
 
     def test_an_oversized_head_waits_for_another_runs_slot_to_expire(self) -> None:
         with AdmissionFixture() as fixture:
@@ -9792,7 +9817,8 @@ class RoomAndSlotTests(unittest.TestCase):
             fixture.release(other)
             other_slot = gate.between_steps(fixture.server.slots[other.reservation])
             fixture.free(11 * GIB)
-            head = fixture.request(run=run, need=16 * GIB)
+            # 64 GiB can never fit natedev (60 GiB less the 3 GiB safety), so it starts alone (List 2671).
+            head = fixture.request(run=run, need=64 * GIB)
 
             reply, = fixture.server.handle_request(head)
             self.assertIsInstance(reply, wire.Wait)
@@ -9804,7 +9830,7 @@ class RoomAndSlotTests(unittest.TestCase):
             fixture.clock.advance(lifetime.expires_at - fixture.clock.now())
             alone = fixture.run_pass()
             self.assertEqual(alone.rows[0].decision.room.basis, records.StartsAlone())
-            self.assertEqual(fixture.server.reservations[head.episode].need, 16 * GIB)
+            self.assertEqual(fixture.server.reservations[head.episode].need, 64 * GIB)
             self.assertFalse(fixture.server.slots)
 
     def test_existing_host_reading_gets_calm_pressure_without_erasing_deliberate_pressure(self) -> None:
@@ -9919,7 +9945,7 @@ class RoomAndSlotTests(unittest.TestCase):
         for hold, client_reason in (
             ("pressure", "memory pressure"),
             ("spacing", "another step just started; the queue waits a few seconds between starts"),
-            ("memory", "free memory"),
+            ("memory", "memory on natedev"),
             ("expired", "estimate expired"),
             ("unreadable", "memory reading unavailable"),
         ):
@@ -10053,7 +10079,8 @@ class RoomAndSlotTests(unittest.TestCase):
 
 
     def test_a_continuation_held_behind_an_earlier_row_gives_its_claim_back(self) -> None:
-        for head_gib in (8, 16):
+        # 64 GiB can never fit natedev (60 GiB less the 3 GiB safety), so it starts alone (List 2671).
+        for head_gib in (8, 64):
             with self.subTest(head_gib=head_gib), AdmissionFixture() as fixture:
                 run = fixture.run_owner()
                 first = only_admitted(fixture.server.handle_request(fixture.request(run=run, need=6 * GIB)))
@@ -13602,7 +13629,7 @@ class ServiceTests(unittest.TestCase):
 
     def test_aged_launch_alone_does_not_create_a_reservation(self) -> None:
         with AdmissionFixture() as fixture:
-            fixture.free(4 * GIB)
+            fixture.free(16 * GIB)
             fixture.compiler(8 * GIB)
             request = fixture.launch(since=fixture.clock.now() - 900)
             self.assertIsInstance(fixture.server.handle_request(request)[0], wire.LaunchAdmitted)
@@ -14957,23 +14984,36 @@ class CutoverServiceTests(unittest.TestCase):
                 self.assertEqual(row["test_phase_charge_use"], evidence)
                 self.assertFalse(fixture.server.reservations)
 
+    def owner_exit(self, fixture: AdmissionFixture, request: wire.AdmitRequest) -> None:
+        fixture.proc.kill(request.owner)
+        record = fixture.server.reservations[request.episode]
+        scope = Path(Path(record.sidecar).read_text())
+        _ = (scope / "cgroup.procs").write_text("")
+        _ = (scope / "cgroup.events").write_text("populated 0\n")
+        fixture.clock.advance(1)
+        fixture.server.run_once(0)
+
+    def test_the_pass_keeps_the_test_phase_charge_and_the_history_row_shows_it(self) -> None:
+        with AdmissionFixture() as fixture:
+            request, grant, _phase, need = self.phase_grant(fixture)
+            selected_at = fixture.clock.now()
+            _ = fixture.server.run_pass()
+            evidence: test_phase.TestPhaseChargeUse = {"bytes": math.ceil(3 * GIB * need.margin),
+                "selected_at": selected_at, "reservation_id": grant.reservation,
+                "need": gate.test_phase_need_record(need)}
+            self.assertEqual(fixture.server.reservations[request.episode].charge_use, evidence)
+            fixture.clock.advance(1)
+            _ = fixture.server.run_pass()
+            self.assertEqual(fixture.server.reservations[request.episode].charge_use, evidence)
+            self.owner_exit(fixture, request)
+            row, = fixture.history()
+            self.assertEqual(row["test_phase_charge_use"], evidence)
+
     def test_ramp_owner_exit_records_the_peak_without_inventing_charge_evidence(self) -> None:
         with AdmissionFixture() as fixture:
             request, grant, phase, need = self.phase_grant(fixture)
-            _ = fixture.server.run_pass()
-            inputs = fixture.server.last_inputs
-            assert isinstance(inputs, records.QueueInputs)
-            self.assertEqual(len(inputs.running), 2)
-            memory, = (step for step in inputs.running if gate.running_has_reservation(step))
-            self.assertEqual(memory.promise, 11 * GIB)
             self.assertIsInstance(fixture.server.reservations[request.episode].charge_use, test_phase.NoTestPhaseChargeUse)
-            fixture.proc.kill(request.owner)
-            record = fixture.server.reservations[request.episode]
-            scope = Path(Path(record.sidecar).read_text())
-            _ = (scope / "cgroup.procs").write_text("")
-            _ = (scope / "cgroup.events").write_text("populated 0\n")
-            fixture.clock.advance(1)
-            fixture.server.run_once(0)
+            self.owner_exit(fixture, request)
             row, = fixture.history()
             self.assertEqual((row["outcome"], row["test_phase_peak_bytes"]), ("owner_gone", 3 * GIB))
             self.assertEqual(gate.read_test_phase_need(row["test_phase_need"]), need)
