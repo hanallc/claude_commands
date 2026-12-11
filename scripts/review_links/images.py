@@ -46,6 +46,8 @@ PAGE_PATH = picture_links.PAGE_PATH
 LOCK = image_store.LOCK
 SENDER = Path(__file__).stem
 MOCKUPS_UNIT = staff.StaffId("admin-console")
+MOCKUPS_RECOVERY_INITIAL_SECONDS = 5.0
+MOCKUPS_RECOVERY_MAX_SECONDS = 300.0
 # Each answer button and the first line of the message that it sends to the owner.
 # Feedback always means the image is not approved.
 ANSWERS = {"approved": image_store.APPROVED_ANSWER, "feedback": "your image is not approved. The feedback follows."}
@@ -1459,7 +1461,7 @@ class FeedbackRetry:
     delay: float
 
 
-def recover_answers(root: Path, retries: dict[tuple[str, str], FeedbackRetry], settings: conf.ConfigRead) -> None:
+def recover_answers(root: Path, retries: dict[tuple[str, str], FeedbackRetry]) -> None:
     """Send saved feedback through the same delivery path as a form."""
     directory = images_root(root)
     if not directory.is_dir():
@@ -1468,10 +1470,6 @@ def recover_answers(root: Path, retries: dict[tuple[str, str], FeedbackRetry], s
     attempts = {(identity, key) for identity, keys in index.waiting.items() for key in keys}
     for address in retries.keys() - attempts:
         del retries[address]
-    if not attempts:
-        return
-    initial = settings.value("mockups_recovery_initial_seconds", conf.positive_whole_seconds, default=5.0)
-    limit = settings.value("mockups_recovery_max_seconds", conf.positive_whole_seconds, default=300.0)
     for identity, key in sorted(attempts):
         address = (identity, key)
         previous = retries.get(address)
@@ -1484,7 +1482,8 @@ def recover_answers(root: Path, retries: dict[tuple[str, str], FeedbackRetry], s
                 continue
         except Exception as error:
             print(f"review-links image {identity}: {error}", file=sys.stderr)
-        delay = min(limit, initial if previous is None else previous.delay * 2)
+        delay = (MOCKUPS_RECOVERY_INITIAL_SECONDS if previous is None
+                 else min(MOCKUPS_RECOVERY_MAX_SECONDS, previous.delay * 2))
         retries[address] = FeedbackRetry(monotonic() + delay, delay)
 
 
