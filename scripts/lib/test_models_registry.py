@@ -1676,6 +1676,11 @@ class LaunchSettingsTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, r"no \[assignments\] entry for 'message_review'"):
                     _ = self.settings("message_review", "reviewer")
 
+    def test_message_reviewer_role_accepts_a_service_tier(self) -> None:
+        rows = registry_rows.role_values("[roles]\nmessage_review.reviewer=claude:opus:medium\n"
+                                        + "[service_tiers]\nmessage_review.reviewer=flex\n")
+        self.assertEqual(rows["roles", "message_review.reviewer.service_tier"], "flex")
+
     def forced_worker_shell_settings(self) -> tuple[str, ...]:
         result = subprocess.run([
             "bash", "-c", 'source "$1"; _agents_resolve_task direct.test codex worker.staff-one.model worker.test.model ' +

@@ -1680,10 +1680,10 @@ def configuration_shell(configuration: LaunchModelConfiguration | RegistryEditBa
     rows = list(configuration.rows)
     if approved:
         old_model_sections = {f"{task.partition('.')[0]}.{family}"
-                              for task in ROLE_LAUNCH_TASKS.values() for family in ("claude", "codex")}
+                              for task in ROLE_READ_TASKS.values() for family in ("claude", "codex")}
         rows = [row for row in rows if row.section not in old_model_sections]
         sections: set[str] = set()
-        for key, task in ROLE_LAUNCH_TASKS.items() if project_roles else ():
+        for key, task in ROLE_READ_TASKS.items() if project_roles else ():
             setting = _profile_setting((key,), configuration)
             if isinstance(setting, RoleSettingAbsent):
                 continue

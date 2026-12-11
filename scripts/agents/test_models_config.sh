@@ -126,6 +126,29 @@ EOF
 )
 test_approved_message_reviewer_status
 
+test_approved_message_reviewer_alternate_status() (
+    CONF_DIR="$TEST_DIR/message-review-alternate"
+    export MODELS_CONFIG_TIER_ONLY=1
+    mkdir -p "$CONF_DIR"
+    cat > "$CONF_DIR/models.conf" <<'EOF'
+[roles]
+message_review.reviewer=claude:opus:medium, codex:gpt-test:high
+
+[claude.agents]
+opus=medium
+
+[codex.agents]
+gpt-test=high
+EOF
+    local result
+    result="$(bash "$SCRIPT_DIR/default_models.sh" message_review)"
+    [[ "$result" == *'task=message_review.reviewer family=codex agent=gpt-test effort=high active=no tier=inherit'* ]] || {
+        printf 'Message reviewer alternate is missing:\n%s\n' "$result" >&2
+        exit 1
+    }
+)
+test_approved_message_reviewer_alternate_status
+
 fail() {
     echo "$1" >&2
     exit 1

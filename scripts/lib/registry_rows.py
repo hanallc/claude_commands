@@ -36,8 +36,8 @@ class RoleKey(NamedTuple):
 
 
 def _supports_setting(role: RoleKind, components: tuple[str, ...], setting: RoleSettingName) -> bool:
-    if role == "message_review":
-        return components == ("reviewer",) and setting == "model"
+    if role == "message_review" and components != ("reviewer",):
+        return False
     if setting == "code_mode":
         return role in ("showrunner", "unit")
     return True

@@ -228,6 +228,14 @@ _agents_role_key_from_table() {
     done
 }
 
+_agents_read_role_key_from_table() {
+    if [[ -n "${_models_message_review_task:-}" && "$1" == "$_models_message_review_task" ]]; then
+        printf '%s.model' "$1"
+    else
+        _agents_role_key_from_table "$1"
+    fi
+}
+
 agents_resolve_profile() {
     _agents_resolve_task "" "" "$1" "${2:-}" "${3:-0}"
 }
@@ -598,7 +606,7 @@ _agents_active_family_from_table() {
         fi
         return $?
     fi
-    key="$(_agents_role_key_from_table "$function.$subtask")"
+    key="$(_agents_read_role_key_from_table "$function.$subtask")"
     if [[ -n "$key" ]] && _models_config_roles_configured; then
         _models_registry_command role-profile --task "$function.$subtask" --registry "$MODELS_REGISTRY_PATH" || return 1
         printf '%s' "$_role_profile_active_family"
@@ -771,7 +779,7 @@ _agents_resolve_task_from_table() {
     if [[ "$mode" == --launch ]]; then
         _models_registry_parse --launch "${arguments[@]}" || return 1
     elif [[ "${local_role_profile_checked:-0}" != 1 ]] && _models_config_roles_configured &&
-        [[ -n "$key" || "$task" == "${_models_message_review_task:-}" || -n "$(_agents_role_key_from_table "$task")" ]]; then
+        [[ -n "$key" || -n "$(_agents_read_role_key_from_table "$task")" ]]; then
         _models_registry_command role-profile --registry "$MODELS_REGISTRY_PATH" "${arguments[@]}" || return 1
     fi
     if [[ -n "$_role_profile_task" ]]; then
@@ -931,7 +939,7 @@ _agents_stored_service_tier_from_table() {
         printf '%s' "$local_role_service_tier"
         return 0
     fi
-    default_key="$(_agents_role_key_from_table "$function.$subtask")"
+    default_key="$(_agents_read_role_key_from_table "$function.$subtask")"
     if _models_config_roles_configured && [[ -n "$key" || -n "$default_key" ]]; then
         [[ -z "$key" ]] || role_args=(--role-key "$key")
         _models_registry_command role-profile --task "$function.$subtask" --registry "$MODELS_REGISTRY_PATH" \
