@@ -9631,6 +9631,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
     elif isinstance(claim_result, RepeatPending):
         new_message_result = Result("retry" if options.review_delivery else "pending", claim_result.reason)
     elif guarded.held:
+        if options.review_delivery and isinstance(route, CodexPaneRecipient):
+            record_acceptance(identity, started, wait=HandoffWait.HELD)
         new_message_result = RepeatGuardHeld("held", f"repeat guard: copy {guarded.copies} held; owner notice queued")
 
     def deliver() -> Result:

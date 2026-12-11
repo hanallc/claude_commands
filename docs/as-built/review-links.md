@@ -3887,7 +3887,8 @@ A card with a waiting question shows its saved feedback and **Retry** after a se
 A page refresh checks the existing send with its saved delivery key.
 Pending sends have no **Check send** button.
 Send reads the handoff on the recipient's machine when a shared staff receipt confirms acceptance.
-Mockups shows the latest saved answer's wait after a reload or an interrupted reply.
+After a feedback send, Mockups shows that picture's wait through refresh and reload in the same tab.
+Before a feedback send, it shows the linked picture's wait.
 A repeat guard hold keeps the feedback pending until Send can retry it after the guard window.
 The message system releases the original words with the resume continuation.
 The live picture gets `feedback_at` after the transport accepts the answer for every recipient.

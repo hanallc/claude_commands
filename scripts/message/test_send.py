@@ -15896,6 +15896,30 @@ class PaneWorkerMessageTests(unittest.TestCase):
         prompt, = [command for command in self.fixture.world.commands if command[:2] == ("agent", "prompt")]
         self.assertIn("Read the report.", prompt[3])
 
+    def test_review_send_checks_a_codex_pane_hold_without_renewing_it(self) -> None:
+        _ = write_config_fixture(self.fixture.root / "conf/send_repeat_guard.conf",
+                                 "repeat_count=3\nwindow_seconds=1800\n")
+        row, observed = self.codex_agent()
+        arguments = ["--to", row.name, "--from", "images", "--text", "Keep the border.", "--urgent"]
+        plain = local_options(arguments)
+        keyed = local_options([*arguments, "--key", "review:pane-picture", "--recipient-key", "fixture-owner",
+                               "--repeat-minutes", "52560000", "--review-delivery"])
+        start = send.now()
+        with (mock.patch.object(roster, "roster", return_value=observed),
+              mock.patch.object(send, "now", return_value=start) as clock,
+              mock.patch.object(repeat_guard, "check", wraps=repeat_guard.check) as guard):
+            for _ in range(2):
+                self.assertEqual(send.send(plain).outcome, "sent")
+            self.assertIsInstance(send.send(keyed), send.RepeatGuardHeld)
+            clock.return_value = start + timedelta(minutes=29)
+            self.assertIsInstance(send.send(keyed), send.RepeatGuardHeld)
+            self.assertEqual(guard.call_count, 3)
+            clock.return_value = start + timedelta(minutes=31)
+            self.assertEqual(send.send(keyed).outcome, "sent")
+            self.assertEqual(send.send(keyed).outcome, "skipped")
+        prompts = [command for command in self.fixture.world.commands if command[:2] == ("agent", "prompt")]
+        self.assertEqual(len(prompts), 3)
+
     def test_codex_pane_sends_the_same_text_with_a_different_key(self) -> None:
         row, observed = self.codex_agent()
         options = send.parse(["--here", "--to", row.name, "--from", "fixture", "--urgent", "--text", "Read the report.",

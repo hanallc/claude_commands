@@ -1543,7 +1543,7 @@ function rememberAnswerImage(image) {
 function showSavedWaits(root) {
   const waits = JSON.parse(root.dataset.answerWaits || '{}');
   const linked = root.dataset.linkedImage || root.dataset.linkedImageRequest;
-  const saved = sendWaits ?? waits[lastAnswerImage] ?? waits[linked];
+  const saved = sendWaits ?? waits[lastAnswerImage || linked];
   showImageResult([saved, sendNotice].filter(Boolean).join('\n'));
 }
 function feedbackReceipt(result) {
@@ -1847,7 +1847,7 @@ async function submit(event) {
     }
     const result = question ? {} : await response.json().catch(() => null);
     const completed = question || (response.status === 200 && result?.state === 'done');
-    if (!question && (completed || result?.state === 'pending')) {
+    if (!question && image === lastAnswerImage && (completed || result?.state === 'pending')) {
       sendWaits = (result.waits || []).map(({recipient, wait}) => recipient + ' · ' + waitWords[wait]).join('\n');
     }
     sendNotice = completed ? '' : result?.reason || answerPending;
