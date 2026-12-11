@@ -4128,7 +4128,7 @@ placement_once() {
                         && ( "${last_decline:-}" == unreachable || "${last_decline:-}" == busy ) ]]; then
                     refusal=$last_decline
                 fi
-                if [[ ( "${MAC_ONLY:-0}" == 1 || "${PINNED_TARGET:-}" == mac )
+                if [[ "${MAC_ONLY:-0}" == 1
                         && ( "$refusal" == unreachable || "$refusal" == backoff || "$refusal" == busy
                             || "$refusal" == 'retry deadline has not passed'
                             || "$refusal" == 'the Mac must answer before the run can start' ) ]]; then
@@ -4450,9 +4450,9 @@ route_test() {
             printf "verify.sh: waiting for the Mac (%s) or natedev's release.\n" "$last_decline" >&2
             wait_reason=$last_decline
         fi
-        # The queue can assign the Mac while another run takes its claim. A pinned run waits for its turn.
-        if [[ -n "$PINNED_TARGET" && "${LAST_TARGET_REASON:-}" != source_changed && "${LAST_TARGET_REASON:-}" != busy
-                && ( "$PINNED_TARGET" != mac || "${LAST_TARGET_REASON:-}" != unreachable ) ]]; then
+        # The queue can assign a target while another run takes its claim. A pinned run waits for its turn.
+        # A producer's Mac pin is a Mac-only run (apply_machine_pin), so no pinned target is the Mac.
+        if [[ -n "$PINNED_TARGET" && "${LAST_TARGET_REASON:-}" != source_changed && "${LAST_TARGET_REASON:-}" != busy ]]; then
             pinned_target_refuse "${LAST_TARGET_REASON:-runner}"
         fi
         if [[ "$MAC_ONLY" == 1 && "${LAST_TARGET_REASON:-}" != busy && "${LAST_TARGET_REASON:-}" != unreachable ]]; then

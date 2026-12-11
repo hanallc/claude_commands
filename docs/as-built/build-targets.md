@@ -92,13 +92,17 @@ A step on the configured order whose candidates leave out a machine that the que
 A local route claimed from the configuration names natedev when the queue's reading allows another machine.
 A step whose candidates are only Hana GPU targets (`--gpu-targets`) is outside that reading and is the code's choice.
 A step with no command kind, or with a repository path that is not an absolute folder, is refused with one line: the queue cannot read its configuration.
-A read error of the queue's own configuration files gives an empty reading, and the empty reading proves nothing either way.
+A reading that keeps a step on natedev holds only when the caller cannot write its inputs. The repository must be a configured repository.
+The command kind must be the kind of the command words (`cargo nextest`, `test`, `clippy`, `mend`, `check`, `doc`, `build`), a verb of the `verify.sh` call on the caller's process chain, or a hand made run (`hand_made.py` on the chain).
+Otherwise the step gets the same one-line refusal. A `--repo-root` of an unknown folder or a kind in `offload_exclude` from another caller proves nothing.
+A read error of the queue's own configuration files gives an empty reading or a read-failure exclusion (`state unreadable`, `mac_linux_settings_unreadable`). Neither proves a local claim, so that claim names natedev.
 A pin selection names its machine on any route (`offload.py --target`, a direct `offload.py` run). A Mac-only selection claims the `macos` fact on any route.
 A candidate with the caller's own settings file names its machine. A gate's AWS candidate keeps its settings file.
 The queue proves a pin selection itself in two cases. A Mac restart sends the episode again to the target of the queue's own assignment.
-A Mac copy (`copy_watch.py`) runs a `cargo nextest` command beside a live `cargo nextest` step of the caller's own run.
-`--kind final` keeps a step on natedev for every caller: `verify final` runs tests on natedev by its design (natedev-verify phase 41h).
+A Mac copy (`copy_watch.py`) runs on the Mac target the same `cargo nextest run` words as a `cargo nextest` step of the caller's own run. The parent's profile words are left out. Another target or other words name the machine.
+`--kind final` keeps a step on natedev only when the `verify.sh` call on the caller's process chain has the verb `final`. Any other `--kind final` is the caller's claim and is refused.
 The rule and its configuration reading run at the first send of an episode. A repeat send of the same bytes passes as the first send did.
+It keeps the route and candidates that the rule gave the first send, and it takes no permission again. The service saves the digest of the first send, so a reload keeps the check.
 A later configuration change cannot refuse a waiting step. A send with changed bytes is a new ask.
 `mac_queue_run.py` sends each Mac command with `--needs macos`. The queue proves macOS for a Mac command kind (`shot`, `install`, `probe`, `run`) only for a Mac job of the code:
 a caller whose full cgroup path is the system unit `/system.slice/build-folder-sweep.service`, or the user unit
@@ -110,6 +114,8 @@ The command kind alone is the caller's claim and proves nothing. A hand Mac comm
 A lint step that names `macos` is proved when an earlier lint step of its run failed on the Mac, or when a natedev hold applies to its caller.
 The queue decides a lint step from its command words (`cargo clippy` or `cargo mend` with no `--fix`), not from its kind.
 It records an earlier step as a lint step by the same command words.
+A step that names `linux-only` is proved when an earlier lint step of its run failed on natedev, or when an earlier Mac step of its run skipped Linux-only code of this package.
+The second proof is for every step kind: `run_step` in `verify.sh` gives each Mac step of a Linux-only package its natedev follow-up.
 An earlier step proves a fact only for its own run: the run's process (pid and start time) must be on the caller's chain.
 The queue does not see the exit status of a natedev lint step. `memory_gate.sh` reports it with `finish-step --status`.
 A caller can report a false failure for its own real lint step. The gain is a later step of its own run on natedev.

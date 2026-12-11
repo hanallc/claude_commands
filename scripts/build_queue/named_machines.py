@@ -11,7 +11,7 @@ only when its supervisor process is on the caller's chain.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 import os
 from pathlib import Path
@@ -39,6 +39,14 @@ NIGHTLY_SERVICE = f"{NIGHTLY_UNIT}.service"
 NIGHTLY_CGROUP = f"/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service/app.slice/{NIGHTLY_SERVICE}"
 # The full cgroup of the folder sweep: a system unit; its Mac command needs macOS by its job (List 2602).
 FOLDER_SWEEP_CGROUP = "/system.slice/build-folder-sweep.service"
+# The verify script and the hand made command: each sets the command kind of its steps in its code (bob 00:54, point 1).
+VERIFY_SCRIPT = "scripts/direct/verify.sh"
+HAND_MADE_SCRIPT = "scripts/production/hand_made.py"
+# The exclusions of a failed read of the queue's own files; a failed read proves no local claim (bob 00:54, point 4).
+READ_FAILURES = frozenset({"state unreadable", "mac_linux_settings_unreadable"})
+# The command kind of the first cargo word, for a step whose command words decide it.
+_CARGO_KINDS = {"nextest": "test", "test": "test", "clippy": "lint", "mend": "lint", "check": "check", "doc": "doc",
+                "build": "build"}
 
 
 @dataclass(frozen=True)
@@ -173,11 +181,81 @@ def _local_by_code(request: wire.PlacementRequest, reading: FixedReading | None)
     route = request.route
     if isinstance(route, target_config.LocalRequired) and target_config.local_reason_from_facts(route.reason):
         return True
-    if request.local_from_configuration and not any(
-            isinstance(eligibility, placement.AllowedHost) and target != local_machine()
-            for target, eligibility in (reading or {}).items()):
+    if request.local_from_configuration and reading and only_local(reading):
         return True
     return writes_tree(request)
+
+
+def only_local(reading: FixedReading) -> bool:
+    """True when the reading allows no machine but natedev, and no exclusion is a failed read of the queue's files.
+
+    An empty reading or a failed read proves no local claim (bob 00:54, point 4).
+    """
+    return not any(target != local_machine()
+                   and (isinstance(eligibility, placement.AllowedHost) or eligibility.reason in READ_FAILURES)
+                   for target, eligibility in reading.items())
+
+
+def unproved_fields(request: wire.PlacementRequest, peer: int, *, proc: Path) -> str:
+    """Why the queue cannot prove the command kind or the repository that its reading used, or empty (bob 00:54, point 1).
+
+    A reading that keeps a step on natedev holds only when its inputs come from a source the caller cannot write.
+    The repository must be a configured repository. The command kind must be the kind of the command words, or a
+    kind that the code on the caller's process chain sets: the verify call's own verbs, or a hand made run.
+    """
+    from scripts.build_targets import build_targets
+    from scripts.lib import build_folders
+
+    constraints = request.constraints
+    try:
+        word = build_folders.repo_word(Path(constraints.repository))
+        known = word in build_folders.verified_main_checkouts()
+    except (OSError, ValueError, build_folders.InvalidFolderForm):
+        known = False
+    if not known:
+        return "its repository is not a configured repository"
+    kind = constraints.command_kind
+    words = target_config.cargo_words(constraints.command)
+    if words and _CARGO_KINDS.get(words[0]) == kind:
+        return ""
+    for command in _chain_commands(peer, proc):
+        if kind in verify_verbs(command) or kind == build_targets.HAND_MADE_KIND and _runs(command, HAND_MADE_SCRIPT):
+            return ""
+    return f"its command kind {kind} is not the kind of its command words or of the code on its process chain"
+
+
+def verify_verbs(command: Sequence[str]) -> frozenset[str]:
+    """The verbs of a verify call: the first word after the script and its options, and each word after a lone +."""
+    index = next((index for index, word in enumerate(command) if word.endswith(VERIFY_SCRIPT)), -1)
+    if index < 0:
+        return frozenset()
+    words = list(command[index + 1:])
+    if words[:1] == ["--session-dir"]:
+        words = words[2:]
+    verbs: set[str] = set(words[0].split(",")) if words else set()
+    verbs.update(words[position + 1] for position, word in enumerate(words[:-1]) if word == "+")
+    return frozenset(verbs)
+
+
+def _runs(command: Sequence[str], script: str) -> bool:
+    return any(word.endswith(script) for word in command[:3])
+
+
+def _chain_commands(peer: int, proc: Path) -> Iterator[tuple[str, ...]]:
+    """The command words of the peer and each parent up to init; an unreadable process ends the walk."""
+    current = peer
+    seen: set[int] = set()
+    while current > 1 and current not in seen:
+        seen.add(current)
+        process = _process_stat(proc, current)
+        if process is None:
+            return
+        try:
+            words = (proc / str(current) / "cmdline").read_bytes().split(b"\0")
+        except OSError:
+            return
+        yield tuple(word.decode(errors="replace") for word in words if word)
+        current = process.parent
 
 
 def writes_tree(request: wire.PlacementRequest) -> bool:
@@ -238,6 +316,15 @@ def linux_only_after_mac(target: str, constraints: placement.PlacementConstraint
                                                                  constraints.package)
     except (OSError, conf.Unusable):
         return False
+
+
+def copy_of(copy: Sequence[str], parent: Sequence[str]) -> bool:
+    """True when the copy runs the parent's nextest command: the same nextest words, the parent's profile left out."""
+    copy_words, parent_words = target_config.cargo_words(copy), target_config.cargo_words(parent)
+    if copy_words is None or parent_words is None or copy_words[:2] != ["nextest", "run"] or parent_words[:2] != ["nextest", "run"]:
+        return False
+    arguments = copy_words[2:]
+    return bool(arguments) and parent_words[len(parent_words) - len(arguments):] == arguments
 
 
 def run_on_chain(run: wire.RunIdentity, peer: int, *, proc: Path) -> bool:

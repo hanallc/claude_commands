@@ -31,6 +31,7 @@ from scripts.build_targets import build_targets, target_config
 from scripts.build_targets.test_targets import fixture_mac_mirror
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
 from scripts.mac_test import claim_state, eligibility
+from scripts.lib import build_folders
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff
 
@@ -547,6 +548,11 @@ class RealReadingTests(unittest.TestCase):
         case.role_for(named_machines.NotProducer("the unit verify"))
         return case
 
+    @cached_property
+    def checkouts(self) -> mock.MagicMock:
+        return self.enterContext(mock.patch.object(build_folders, "verified_main_checkouts",
+                                                   return_value={"hana": self.repository}))
+
     @override
     def setUp(self) -> None:
         root = self.fixture.root
@@ -563,6 +569,9 @@ class RealReadingTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(claim_state, "mac_repository_identity", return_value=fixture_mac_mirror(
             self.repository, "hana", "https://fixture.invalid/hana")))
         _ = self.enterContext(mock.patch.object(named_machines, "local_machine", return_value="natedev"))
+        # The repository is a configured repository: a local claim reads only configured repositories (bob 00:54, point 1).
+        _ = self.enterContext(mock.patch.object(build_folders, "repo_word", return_value="hana"))
+        _ = self.checkouts
 
     def mac_on(self) -> None:
         _ = write_config_fixture(self.fixture.root / "mac_test.conf", "offload_exclude.hana=doc\n", template="mac_test")
@@ -651,21 +660,116 @@ class RealReadingTests(unittest.TestCase):
             self.assertEqual(self.refusals(changed), [REFUSAL_HEAD + "This run asks for natedev, and the caller is the unit verify."])
             self.assertEqual(read.call_count, 1)
 
+    def test_a_repeat_send_after_a_service_restart_reads_the_configuration_no_more(self) -> None:
+        # bob 00:54, point 3: the service saves the digest of the first send, so a reload keeps the check.
+        self.mac_off()
+        request = self.step(local=True)
+        self.assertEqual(self.refusals(request), [])
+        self.fixture.restart()
+        self.assertEqual(self.fixture.server.placement_request_digests.get(request.episode),
+                         hashlib.sha256(wire.encode_request(request).encode()).hexdigest())
+        self.mac_on()
+        with mock.patch.object(build_targets, "current_fixed_eligibility", wraps=build_targets.current_fixed_eligibility) as read:
+            self.assertEqual(self.refusals(request), [])
+            self.assertEqual(read.call_count, 0)
+
+    def test_an_empty_or_failed_reading_proves_no_local_claim(self) -> None:
+        # bob 00:54, point 4: a reading with no machine, or a failed read of the queue's files, keeps no step on natedev.
+        asks_natedev = [REFUSAL_HEAD + "This run asks for natedev, and the caller is the unit verify."]
+        readings: dict[str, dict[str, placement.HostEligibility]] = {
+            "an empty reading": {},
+            "an unreadable Mac state": {"natedev": placement.AllowedHost(), "mac": placement.FixedExclusion("state unreadable")},
+            "unreadable guest settings": {"natedev": placement.AllowedHost(),
+                                          "mac": placement.FixedExclusion("mac_linux_settings_unreadable")},
+        }
+        for label, reading in readings.items():
+            with self.subTest(label), mock.patch.object(build_targets, "current_fixed_eligibility", return_value=reading):
+                self.assertEqual(self.refusals(self.step(local=True)), asks_natedev)
+
+    def test_a_local_claim_needs_a_configured_repository_and_a_proved_kind(self) -> None:
+        # bob 00:54, point 1: the reading that keeps a step on natedev holds only for fields the caller cannot write.
+        self.mac_off()
+        request = self.step(local=True)
+        unproved = REFUSAL_HEAD + "The queue cannot read this step's configuration: {}, and the caller is the unit verify."
+        cases: dict[str, tuple[tuple[str, ...], dict[str, Path], list[str]]] = {
+            "a configured repository and the kind of the command words": (
+                request.constraints.command, {"hana": self.repository}, []),
+            "a repository that is not configured": (
+                request.constraints.command, {}, [unproved.format("its repository is not a configured repository")]),
+            "a kind that the command words do not make": (("cargo", "build"), {"hana": self.repository}, [unproved.format(
+                "its command kind test is not the kind of its command words or of the code on its process chain")]),
+        }
+        for label, (command, checkouts, expected) in cases.items():
+            with self.subTest(label):
+                self.checkouts.return_value = checkouts
+                changed = replace(request, episode=uuid.uuid4().hex,
+                                  constraints=replace(request.constraints, command=command))
+                self.assertEqual(self.refusals(changed), expected)
+
+    def test_a_kind_that_no_command_words_make_holds_only_under_its_code(self) -> None:
+        # bob 00:54, point 1: verify final sends --kind final (phase 41h); /build:hand_made sends its own kind.
+        _ = write_config_fixture(self.fixture.root / "mac_test.conf",
+                                 f"offload_exclude.hana=final,{build_targets.HAND_MADE_KIND}\n", template="mac_test")
+        request = self.step(local=True)
+        caller = 4_200_001
+        verify = str(Path.home() / ".claude" / "scripts" / "direct" / "verify.sh")
+        hand_made = str(Path.home() / ".claude" / "scripts" / "production" / "hand_made.py")
+
+        def chain(*words: str) -> None:
+            proc = self.fixture.proc.path
+            write_process(proc, os.getpid(), parent=caller if words else 1, name="python3")
+            _ = (proc / str(os.getpid()) / "cmdline").write_bytes(b"python3\0")
+            write_process(proc, caller, name="caller")
+            _ = (proc / str(caller) / "cmdline").write_bytes("\0".join(words).encode() + b"\0")
+
+        def refused(kind: str) -> list[str]:
+            return [REFUSAL_HEAD + "The queue cannot read this step's configuration: its command kind " + kind
+                    + " is not the kind of its command words or of the code on its process chain, and the caller is the unit verify."]
+
+        final, run = "final", build_targets.HAND_MADE_KIND
+        cases: dict[str, tuple[str, tuple[str, ...], list[str]]] = {
+            "verify final": (final, ("bash", verify, "final"), []),
+            "verify final after its session folder": (final, ("bash", verify, "--session-dir", "/tmp/s", "final"), []),
+            "verify final after a + in a verb list": (final, ("bash", verify, "test", "+", "final"), []),
+            "verify test": (final, ("bash", verify, "test"), refused(final)),
+            "no verify call on the chain": (final, (), refused(final)),
+            "a hand made run": (run, ("python3", hand_made, "--", "cargo", "run"), []),
+            "a hand made kind with no hand made run": (run, ("bash", verify, "test"), refused(run)),
+        }
+        for label, (kind, words, expected) in cases.items():
+            with self.subTest(label):
+                chain(*words)
+                changed = replace(request, episode=uuid.uuid4().hex, constraints=replace(
+                    request.constraints, command_kind=kind, command=("bash", "-c", "true")))
+                self.assertEqual(self.refusals(changed), expected)
+
     def test_a_mac_copy_of_a_live_test_step_of_the_own_run_is_the_code_choice(self) -> None:
         parent = self.step()
         run = parent.run
         assert isinstance(run, wire.RunIdentity)
         write_process(self.fixture.proc.path, run.pid, start=run.start_time)
         write_process(self.fixture.proc.path, os.getpid(), parent=run.pid, name="python3")
+        parent = replace(parent, constraints=replace(parent.constraints,
+                         command=("cargo", "nextest", "run", "--profile", "ci", "-p", "portable")))
         self.assertEqual(self.refusals(parent), [])
+        # copy_watch.py runs the parent's nextest words on the Mac, with the parent's profile left out.
         copy = replace(placement_request(self.fixture), run=run, purpose=placement.SpeculativeCopy(parent.episode, 0.0),
-                       constraints=replace(self.only(parent, "mac").constraints, selection=placement.PinnedHost("mac")))
+                       constraints=replace(self.only(parent, "mac").constraints, selection=placement.PinnedHost("mac"),
+                                           command=("cargo", "nextest", "run", "-p", "portable")))
         asks_mac = [REFUSAL_HEAD + "This run asks for mac, and the caller is the unit verify."]
+
+        def command(*words: str) -> wire.PlacementRequest:
+            return replace(copy, constraints=replace(copy.constraints, command=words))
+
         cases: dict[str, tuple[wire.PlacementRequest, list[str]]] = {
             "the copy of the own step": (copy, []),
             "a copy of another run": (replace(copy, run=wire.RunIdentity(run.pid + 1, run.start_time)), asks_mac),
-            "a copy that runs another command": (
-                replace(copy, constraints=replace(copy.constraints, command=("cargo", "build"))), asks_mac),
+            "a copy that runs another command": (command("cargo", "build"), asks_mac),
+            "a copy that runs other tests": (command("cargo", "nextest", "run", "-p", "other"), asks_mac),
+            "a copy with no test words": (command("cargo", "nextest", "run"), asks_mac),
+            "a copy pinned to another machine": (
+                replace(copy, constraints=replace(copy.constraints, selection=placement.PinnedHost("natedev"))),
+                [REFUSAL_HEAD + "This run asks for natedev, and the caller is the unit verify."]),
             "a copy of no live step": (replace(copy, purpose=placement.SpeculativeCopy("gone", 0.0)), asks_mac),
         }
         for label, (request, expected) in cases.items():
@@ -831,6 +935,39 @@ class MachinePermissionTests(unittest.TestCase):
         self.assertEqual(saved.selection, placement.PinnedHost("mac"))
         self.assertTrue(saved.candidates)
         self.assertEqual({candidate.destination.target for candidate in saved.candidates}, {"mac"})
+
+    def test_a_repeat_send_passes_as_the_first_send_and_takes_no_permission_again(self) -> None:
+        # bob 00:54, point 2: the repeat send keeps the pinned route and candidates of the first send.
+        _ = self.allow()
+        self.as_showrunner()
+        first, _ = self.step()
+        kept = self.case.fixture.server.placement_requests[first.episode]
+        permission = self.case.fixture.server.machine_permissions[str(self.showrunner.id)]
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            self.assertEqual(named_refusals(self.case.replies(first)), [])
+        self.assertNotIn("pinned", stderr.getvalue(), "the repeat send takes no permission")
+        self.assertEqual(self.case.fixture.server.machine_permissions[str(self.showrunner.id)], permission)
+        saved = self.case.fixture.server.placement_requests[first.episode]
+        self.assertEqual((saved.route, saved.constraints.selection, saved.constraints.candidates),
+                         (kept.route, kept.constraints.selection, kept.constraints.candidates))
+
+    def test_a_repeat_send_of_an_ask_from_before_the_permission_keeps_its_first_route(self) -> None:
+        # bob 00:54, point 2: a permission given after the first send changes nothing for a repeat send of its bytes.
+        self.as_showrunner()
+        first, _ = self.step()
+        kept = self.case.fixture.server.placement_requests[first.episode]
+        _ = self.allow()
+        self.as_showrunner()
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            self.assertEqual(named_refusals(self.case.replies(first)), [])
+        self.assertNotIn("pinned", stderr.getvalue())
+        permission = self.case.fixture.server.machine_permissions[str(self.showrunner.id)]
+        self.assertIsInstance(permission.run, wire.NoRun, "the repeat send leaves the permission for the next run")
+        saved = self.case.fixture.server.placement_requests[first.episode]
+        self.assertEqual((saved.route, saved.constraints.selection, saved.constraints.candidates),
+                         (kept.route, kept.constraints.selection, kept.constraints.candidates))
 
     def test_a_second_permission_is_refused_while_a_live_run_holds_one(self) -> None:
         _ = self.allow()

@@ -1490,6 +1490,8 @@ class ServiceState:
     ended_step_plans: dict[str, wire.RunIdentity] = field(default_factory=dict, kw_only=True)
     machine_permissions: dict[str, wire.MachinePermission] = field(default_factory=dict, kw_only=True)
     run_steps: dict[str, wire.RunSteps] = field(default_factory=dict, kw_only=True)
+    # The hex digest of the bytes of each episode's first send; a reload keeps the repeat-send check (bob 00:54, point 3).
+    placement_request_digests: dict[str, str] = field(default_factory=dict, kw_only=True)
     pending_guest_cleanup_actions: tuple[str, ...] = field(default=(), kw_only=True)
     guest_reconcile_starts: dict[str, float] = field(default_factory=dict, kw_only=True)
 
@@ -3287,7 +3289,7 @@ class AdmissionServer:
         self.ledger: ReplayLedger = ReplayLedger({})
         self.placement_replacements: ReplayLedger = ReplayLedger({})
         self.placement_requests: dict[str, wire.PlacementRequest] = {}
-        self.placement_request_digests: dict[str, bytes] = {}
+        self.placement_request_digests: dict[str, str] = {}
         self.placement_received_at: dict[str, float] = {}
         # When each waiting placement's client last asked in this load; _stopped_clients covers the loaded requests.
         self.placement_heard_at: dict[str, float] = {}
@@ -3522,6 +3524,8 @@ class AdmissionServer:
                 key: self._current_gate_targets(replace(request,
                     identity=self._named_identity(self._placement_identity(request), members=members)))
                 for key, request in state.placement_requests.items()}
+            self.placement_request_digests = {episode: digest for episode, digest in state.placement_request_digests.items()
+                                              if episode in self.placement_requests}
             # Restored requests require evidence from this service load.
             self.placement_received_at = dict.fromkeys(self.placement_requests, self.clock.now())
             self.assignments = state.assignments
@@ -3719,7 +3723,8 @@ class AdmissionServer:
             mac_outages=self.mac_outages, pending_guest_cleanup_actions=tuple(sorted(self.pending_guest_cleanup_actions)),
             remote_verify_slots=self.remote_verify_slots,
             planned_slots=self.planned_slots, ended_step_plans=self.ended_step_plans,
-            machine_permissions=self.machine_permissions, run_steps=self.run_steps)
+            machine_permissions=self.machine_permissions, run_steps=self.run_steps,
+            placement_request_digests=self.placement_request_digests)
         encodings: dict[tuple[str, str], DurableRecordEncoding] = {}
         changed = False
 
@@ -6093,7 +6098,8 @@ class AdmissionServer:
     def _publish_placement_waits(self, keys: PlacementEvidenceKeys) -> dict[str, PublishedPlacementWait]:
         waits: dict[str, PublishedPlacementWait] = {}
         for episode, request in self.placement_requests.items():
-            digest = self.placement_request_digests.get(episode)
+            saved_digest = self.placement_request_digests.get(episode)
+            digest = bytes.fromhex(saved_digest) if saved_digest is not None else None
             if digest is None or not self._placement_waiting(request) or self._needs_mac_linux_state(request):
                 continue
             reply = self._placement_reply(request,
@@ -9836,7 +9842,7 @@ done
                     self.pass_stale = True
             self._schedule_pass()
             self.placement_requests[request.episode] = request
-            self.placement_request_digests[request.episode] = digest
+            self.placement_request_digests[request.episode] = digest.hex()
             self.placement_heard_at[request.episode] = self.clock.now()
             if previous is None:
                 self.placement_received_at[request.episode] = received_at
@@ -10031,14 +10037,22 @@ done
         placing = request if isinstance(request, wire.PlacementRequest) else None
         # A repeat send of the bytes that passed at the first send asks for nothing new: the rule and its
         # configuration reading run once per episode, and a later configuration change cannot refuse it (bob 22:29, K1, K2).
-        repeat = placing is not None and self._repeat_send(placing, connection)
-        stepwise = placing is not None and placing.identity.gate_targets is None and not repeat
+        if placing is not None and self._repeat_send(placing, connection):
+            # The repeat passes as the first send did, with the route and candidates that the rule gave it then.
+            # It takes no permission again and cannot be refused (bob 00:54, point 2).
+            kept = self.placement_requests[placing.episode]
+            return replace(placing, route=kept.route, constraints=replace(
+                placing.constraints, candidates=kept.constraints.candidates, selection=kept.constraints.selection))
+        stepwise = placing is not None and placing.identity.gate_targets is None
         # The queue's own configuration reading for the step (bob 15:01, point 3).
         reading = self._current_fixed_eligibility(placing) if placing is not None and stepwise else None
         pins = self._proved_pins(placing, peer) if placing is not None and stepwise else named_machines.NO_PINS
-        machines = () if repeat else named_machines.requested_machines(request, reading, pins)
-        fact = named_machines.request_fact(placing) if placing is not None and not repeat else None
+        machines = named_machines.requested_machines(request, reading, pins)
+        fact = named_machines.request_fact(placing) if placing is not None else None
         unreadable = named_machines.unreadable_step(placing) if placing is not None and stepwise else ""
+        if placing is not None and not unreadable and reading and named_machines.only_local(reading):
+            # A reading that keeps the step on natedev must come from fields the caller cannot write (bob 00:54, point 1).
+            unreadable = named_machines.unproved_fields(placing, peer, proc=self.proc.path)
         if not machines and fact is None and not unreadable and not self.machine_permissions:
             return request
         role = self.caller_role(peer)
@@ -10073,13 +10087,14 @@ done
         previous = self.placement_requests.get(request.episode)
         return (isinstance(connection, Connection) and connection.placement_request_digest is not None
                 and previous is not None and previous.owner == request.owner
-                and self.placement_request_digests.get(request.episode) == connection.placement_request_digest)
+                and self.placement_request_digests.get(request.episode) == connection.placement_request_digest.hex())
 
     def _proved_pins(self, request: wire.PlacementRequest, peer: int) -> frozenset[str]:
         """The selection pin that the queue proves from its own records, or none (bob 22:29, K3).
 
         A Mac restart sends the episode again to the target of the queue's own assignment (offload.py).
-        A Mac copy (copy_watch.py) runs a nextest command beside a live nextest step of the caller's own run.
+        A Mac copy (copy_watch.py) runs on the Mac the same nextest command as a nextest step of the caller's own run.
+        The target and the command words are bound, so a copy cannot name another machine or run other tests (bob 00:54, point 5).
         """
         selection = request.constraints.selection
         if not isinstance(selection, placement.PinnedHost):
@@ -10092,8 +10107,8 @@ done
         parent = (self.placement_requests.get(purpose.parent_episode)
                   if isinstance(purpose, placement.SpeculativeCopy) else None)
         if (parent is not None and isinstance(run, wire.RunIdentity) and parent.run == run
-                and target_config.command_is_nextest(request.constraints.command)
-                and target_config.command_is_nextest(parent.constraints.command)
+                and target == named_machines.fact_machine(target_config.StepFact.MACOS)
+                and named_machines.copy_of(request.constraints.command, parent.constraints.command)
                 and named_machines.run_on_chain(run, peer, proc=self.proc.path)):
             return frozenset({target})
         return frozenset()
