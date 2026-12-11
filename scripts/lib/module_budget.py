@@ -8,17 +8,18 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-# The child runs the command as __main__ and writes the names of the modules it loaded at exit.
+# The child runs the command as __main__ and writes the names of the modules it loaded at exit, one on each line.
+# It runs an empty file first, so the modules of the recorder itself are in the startup set.
 _RECORDER = """
-import atexit, json, runpy, sys
+import atexit, os, runpy, sys
 output, script, *arguments = sys.argv[1:]
+runpy.run_path(os.devnull)
 startup = set(sys.modules)
 def record():
     names = set()
@@ -30,7 +31,7 @@ def record():
         elif not name.split(".")[0].startswith("_"):
             names.add(name.split(".")[0])
     with open(output, "w") as file:
-        json.dump(sorted(names), file)
+        file.write("".join(name + "\\n" for name in sorted(names)))
 atexit.register(record)
 sys.argv = [script, *arguments]
 sys.path.insert(0, script.rsplit("/", 1)[0])
@@ -41,14 +42,11 @@ runpy.run_path(script, run_name="__main__")
 def loaded_modules(script: Path, arguments: Sequence[str], environment: Mapping[str, str]) -> frozenset[str]:
     """Run a command to its end and give the modules it loaded after interpreter startup."""
     with tempfile.TemporaryDirectory() as directory:
-        output = Path(directory) / "modules.json"
+        output = Path(directory) / "modules.txt"
         _ = subprocess.run([sys.executable, "-I", "-c", _RECORDER, str(output), str(script), *arguments],
                            env=dict(environment), cwd=REPO_ROOT, check=True, stdin=subprocess.DEVNULL,
                            stdout=subprocess.DEVNULL, timeout=60)
-        names = json.loads(output.read_text())  # pyright: ignore[reportAny]
-    if not isinstance(names, list):
-        raise ValueError(f"{script}: the module record is not a list")
-    return frozenset(str(name) for name in names)  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
+        return frozenset(output.read_text().splitlines())
 
 
 def extra_modules(loaded: frozenset[str], stated: frozenset[str]) -> list[str]:

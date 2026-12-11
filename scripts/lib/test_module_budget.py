@@ -14,9 +14,9 @@ class ModuleBudgetTests(unittest.TestCase):
     def test_a_command_that_loads_an_unstated_module_is_named(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             script = Path(directory) / "command.py"
-            _ = script.write_text("import json\nMODULES = frozenset({'pathlib'})\nimport pathlib\n")
+            _ = script.write_text("import colorsys\nimport this\n")
             loaded = module_budget.loaded_modules(script, [], os.environ)
-        self.assertEqual(module_budget.extra_modules(loaded, frozenset({"pathlib"})), ["json"])
+        self.assertEqual(module_budget.extra_modules(loaded, frozenset({"colorsys"})), ["this"])
 
     def test_local_release_wait_loads_only_its_stated_modules(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
