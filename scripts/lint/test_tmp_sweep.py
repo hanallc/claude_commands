@@ -1189,6 +1189,8 @@ class ProcessUseTests(TmpSweepCase):
             self.assertEqual(tmp_sweep.process_scan_failure(tmp_sweep.process_paths(str(self.proc), str(self.tmp))),
                              tmp_sweep.PROCESS_SCAN_INCOMPLETE)
             uses = tmp_sweep.removal_process_paths(str(self.tmp / "folder"))
+            # A finished worktree output reads its use through the same user-only scan.
+            self.assertEqual(tmp_sweep.live_entry_use(self.tmp / "folder"), "")
         self.assertEqual(uses, tmp_sweep.ProcessUsesKnown(
             [], unreadable_cwd_pids=(capable,), kernel_hidden=(tmp_sweep.KernelHiddenProcess(capable, "fixture-capable"),)))
         self.assertEqual(tmp_sweep.removal_process_scan_failure(uses), "")

@@ -1761,11 +1761,14 @@ def remove_idle_entry(entry: RemovableEntry, result: Sweep, dry_run: bool, *,
 
 
 def live_entry_use(path: Path) -> str:
-    """Return the process that uses an entry, or a reason the scan failed that names the process."""
+    """Return the process of this user that uses a build folder, or the reason the scan failed.
+
+    The proc table hides the paths of system processes, so the scan reads this user's processes only.
+    """
     root = str(path.resolve())
-    paths = process_uses_with_lsof(PROC_DIR, (root,))
-    if failure := process_scan_failure(paths):
-        return f"{failure}: {detail}" if (detail := _first_scan_failure(paths)) else failure
+    paths = removal_process_paths(root)
+    if failure := removal_process_scan_failure(paths):
+        return failure
     assert isinstance(paths, ProcessUsesKnown)
     return next((f"pid {pid} {how} {name}" for name, pid, how in paths.paths
                  if Path(name).is_relative_to(root) and (pid != os.getpid() or how == WORKS_IN)), "")
