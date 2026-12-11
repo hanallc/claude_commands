@@ -243,7 +243,7 @@ class VerifyTreeCancelFixture(VerifyTokenOwnershipFixture):
                 "pid": 0, "director_dir": str(self.board), "done_message_file": "",
             }
             _ = record_path.write_text(json.dumps(record))
-            # Use the real supervisor. Keep result delivery inside this fixture.
+            # Use the real waiter. Keep delivery inside this fixture.
             supervisor = """
 import os
 import sys
@@ -251,15 +251,23 @@ from pathlib import Path
 from unittest.mock import patch
 from scripts.agents import detached_runs
 
+if sys.argv[1] == "launch-command":
+    with Path(sys.argv[2]).with_suffix(".log").open("ab", buffering=0) as log:
+        os.dup2(log.fileno(), 1)
+        os.dup2(log.fileno(), 2)
+
 def deliver_result(path: Path) -> int:
     return detached_runs.main(["deliver", str(path)])
 
 with (patch.object(detached_runs, "deliver", return_value="private fixture"),
       patch.object(detached_runs, "deliver_in_fresh_process", side_effect=deliver_result),
       patch.object(detached_runs.staff, "local_snapshot", return_value=detached_runs.staff.StaffSnapshot(()))):
-    raise SystemExit(detached_runs.main(["supervise", sys.argv[1]]))
+    raise SystemExit(detached_runs.main(sys.argv[1:]))
 """
-            arguments = [str(Path(__file__).resolve().parents[2] / "scripts/lib/py"), "-c", supervisor, str(record_path)]
+            from scripts.agents.detached_wait_test_support import private_waiter
+
+            waiter = private_waiter(self.control / "waiter-tools", supervisor)
+            arguments = [str(waiter), str(record_path), "0.1"]
         process = self.enterContext(launch_process(arguments,
                                    cwd=self.workspace, env={**self.environment, **extra},
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))

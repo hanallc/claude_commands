@@ -26,6 +26,7 @@ from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import build_hold, hold_enforcer, override_guard
 from scripts.build_hold.build_hold_test_support import FUTURE_RELEASE_ETA, fixture_hold_main, fixture_hold_words
 from scripts.build_queue import admission_protocol, admission_service, admission_records
+from scripts.agents import detached_wait_test_support as waiter_fixture
 from scripts.agents import detached_run_record, detached_runs
 from scripts.build_targets import target_config
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
@@ -968,10 +969,10 @@ class HoldEnforcerTests(unittest.TestCase):
                       mock.patch.object(process_stop, "CGROUP_ROOT", cgroups),
                       mock.patch.object(process_stop, "_term_slice", side_effect=send_term),
                       mock.patch.object(detached_runs, "_scope_stop_graces", return_value=(2.0, 5.0)),
-                      mock.patch.object(detached_runs, "_run", side_effect=run),
+                      mock.patch.object(waiter_fixture, "run_command", side_effect=run),
                       mock.patch.object(detached_runs, "_complete_stopped_run", return_value="sent: private fixture"),
                       mock.patch.object(detached_runs, "deliver_in_fresh_process", return_value=0)):
-                    self.assertEqual(detached_runs.main(["supervise", str(record)]), 0)
+                    self.assertEqual(waiter_fixture.run_and_finish(record), 0)
 
                 saved = cast(detached_run_record.RunRecord, json.loads(record.read_text()))
                 self.assertEqual((saved["status"], saved.get("exit_code")), ("finished", exit_code))

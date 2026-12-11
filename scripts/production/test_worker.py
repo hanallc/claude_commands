@@ -47,7 +47,7 @@ from scripts.production.worker_compaction_fixture import SUPERVISOR_RECORDS, own
 from scripts.production import fake_unit_host, staff, test_holds, worker, worker_admission
 from scripts.production.production_doc import EnrolledPaths
 from scripts.production.staff_test_support import fixture_member, fixture_session, record_fixture_claude_start, fixture_runtime_id, fixture_worker
-from scripts.lib import atomic_file, conf, file_lock, models_registry, process_group, process_start, process_stop, unit_runs
+from scripts.lib import atomic_file, conf, file_lock, models_registry, process_start, process_stop, unit_runs
 from scripts.lib.fork_test_support import ForkChildren
 from scripts.lib.unit_runs_test_support import start_new_command
 from scripts.lib.transcript_test_support import compressed_copy
@@ -3546,7 +3546,7 @@ class WorkerCommandTests(unittest.TestCase):
         real_popen = cast(Callable[..., subprocess.Popen[bytes]], subprocess.Popen)
 
         def start_process(arguments: list[str], **options: object) -> subprocess.Popen[bytes] | SimpleNamespace:
-            if "supervise" in arguments:
+            if Path(arguments[0]).name == "detached_wait.sh":
                 _ = cast(object, spawn(arguments, **options))
                 return SimpleNamespace(pid=4321)
             return real_popen(arguments, **options)
@@ -5468,23 +5468,16 @@ class WorkerCommandTests(unittest.TestCase):
         assert isinstance(receipt, worker.DispatchWaitingForRuns)
         self.assertEqual(receipt.runs, ("unreceived-stop",))
 
-    def group_watcher_record(self, row: staff.StaffRow, instance: str,
-                             leader: process_start.Started | process_start.Gone) -> dict[str, object]:
+    def group_watcher_record(self, row: staff.StaffRow, instance: str) -> dict[str, object]:
         path, record = self.detached_record(row, "parked-stop")
         pid = 24680
         record.update(status="running", pane_dispatch_id=instance, command_pid=pid, command_group=pid,
                       command_started="100", delivery=detached_runs.PARKED_WORKER_RESULT, completion_pending=True)
         atomic_file.write_text_atomic(path, json.dumps(record))
-        with (patch.object(process_stop, "supported", return_value=False),
-              patch.object(process_start, "process_start", return_value=leader),
-              patch.object(os, "getpgrp", return_value=pid),
-              patch.object(os, "setsid"),
-              patch.object(process_group, "send_process_group") as send_group,
-              patch.object(detached_runs, "_group_is_live", return_value=True),
-              patch.object(detached_runs, "_wait_for_group"),
-              patch.object(detached_runs, "reap_orphans", return_value=[])):
-            self.assertEqual(detached_runs.main(["supervisor-gone", str(path)]), 0)
-        send_group.assert_called_once_with(pid, signal.SIGTERM)
+        self.assertTrue(detached_runs.stop_with_reason(
+            path, detached_runs.SUPERVISOR_GONE_REASON, stop_pass=False,
+            verify_group=lambda: detached_runs.CommandGroup(pid, "100"),
+            signal_group=lambda _group, _signal: None))
         saved = worker_lifecycle.read_json_object(path)
         saved.update(status="finished", ended="supervisor gone")
         atomic_file.write_text_atomic(path, json.dumps(saved))
@@ -5494,7 +5487,7 @@ class WorkerCommandTests(unittest.TestCase):
         row, _, instance = self.save_stop_canceled_worker_runs()
         unconfirmed, _ = self.detached_record(row, "unreceived-stop")
         unconfirmed.unlink()
-        saved = self.group_watcher_record(row, instance, process_start.Gone())
+        saved = self.group_watcher_record(row, instance)
         self.assertIsInstance(self.receipt(), worker.DispatchSubmitted)
         self.assertNotIn("exit_code", saved)
         record = cast(detached_runs.RunRecord, cast(object, saved))
@@ -5518,7 +5511,7 @@ class WorkerCommandTests(unittest.TestCase):
                       patch.object(process_stop, "stop_slice") as stop_slice,
                       patch.object(os, "setsid"),
                       patch.object(detached_runs, "reap_orphans", return_value=[])):
-                    self.assertEqual(detached_runs.main(["supervisor-gone", str(path)]), 0)
+                    self.assertTrue(detached_runs.stop_command(path, detached_runs.SUPERVISOR_GONE_REASON, stop_pass=False))
                 stop_slice.assert_called_once()
                 stopped = worker_lifecycle.read_json_object(path)
                 stopped.update(status="finished", ended="supervisor gone")
@@ -5536,7 +5529,7 @@ class WorkerCommandTests(unittest.TestCase):
         row, _, instance = self.save_stop_canceled_worker_runs()
         unconfirmed, _ = self.detached_record(row, "unreceived-stop")
         unconfirmed.unlink()
-        saved = self.group_watcher_record(row, instance, process_start.Started("100"))
+        saved = self.group_watcher_record(row, instance)
         self.assertNotIn("stop_pass_requested", saved)
         following = self.run_dir / "next-prompt.md"
         atomic_file.write_text_atomic(following, "Start the next assignment.\n")
@@ -5642,7 +5635,7 @@ class WorkerCommandTests(unittest.TestCase):
               patch.object(process_stop, "stop_slice", side_effect=exit_before_term) as stop_slice,
               patch.object(os, "setsid"),
               patch.object(detached_runs, "reap_orphans", return_value=[])):
-            self.assertEqual(detached_runs.main(["supervisor-gone", str(path)]), 0)
+            self.assertTrue(detached_runs.stop_command(path, detached_runs.SUPERVISOR_GONE_REASON, stop_pass=False))
         stop_slice.assert_called_once()
         stopped = cast(detached_runs.RunRecord, cast(object, worker_lifecycle.read_json_object(path)))
         self.assertTrue(detached_runs._cancels_pass(stopped))  # pyright: ignore[reportPrivateUsage]

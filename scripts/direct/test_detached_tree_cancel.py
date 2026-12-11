@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from scripts.lib.fixture_test_support import register_fixture_class_cleanup, set_up_fixture
 from scripts.agents import detached_runs
+from scripts.agents.detached_wait_test_support import private_waiter
 from scripts.production import session_staff, staff
 from scripts.production.staff_test_support import (
     build_fixture_sessions, fixture_member, fixture_runtime_id, isolated_staff_file, private_publication_peer, unit_membership,
@@ -75,7 +76,7 @@ class DetachedTreeCancelTests(VerifyTreeCancelFixture):
         spawn = cast(Callable[..., subprocess.Popen[bytes] | subprocess.Popen[str]], subprocess.Popen)
 
         def capture(command: object, **options: object) -> subprocess.Popen[bytes] | subprocess.Popen[str]:
-            if isinstance(command, list) and cast(list[object], command)[1:3] == [str(wrapper), "supervise"]:
+            if isinstance(command, list) and cast(list[object], command)[:1] == [str(wrapper.with_name("detached_wait.sh"))]:
                 # The supervisor passes the runner session to Verify for the build hold.
                 options["env"] = {**os.environ, **build_sessions}
             process = spawn(command, **options)
@@ -100,7 +101,7 @@ class DetachedTreeCancelTests(VerifyTreeCancelFixture):
             library.mkdir(parents=True, exist_ok=True)
             if not (library / "py").exists():
                 (library / "py").symlink_to(Path(__file__).resolve().parents[1] / "lib/py")
-            write_text_atomic(wrapper, PRIVATE_DELIVERY)
+            _ = private_waiter(wrapper.parents[1], PRIVATE_DELIVERY)
             environment["TEST_DETACHED_PACKAGE"] = str(Path(__file__).resolve().parents[2])
             os.environ["TEST_DETACHED_PACKAGE"] = environment["TEST_DETACHED_PACKAGE"]
             environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "lib/python_startup")

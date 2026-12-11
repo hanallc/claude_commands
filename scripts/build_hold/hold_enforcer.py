@@ -26,6 +26,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal, cast
 
+from scripts.agents import detached_run_process
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import build_hold
 from scripts.build_queue import admission_protocol, admission_service
@@ -385,10 +386,8 @@ def detached_run(
     """Find the supervisor by ancestry or the command's recorded environment."""
     lineage = (process, *build_hold.audit_ancestors(process, processes))
     for parent in lineage:
-        for index, argument in enumerate(parent.argv[:-2]):
-            if Path(argument).name == "detached_runs.py" and parent.argv[index + 1] == "supervise":
-                path = Path(parent.argv[index + 2])
-                return DetachedRun(parent, path if path.is_absolute() else Path(parent.cwd) / path)
+        if (path := detached_run_process.supervisor_record(parent.argv)) is not None:
+            return DetachedRun(parent, path if path.is_absolute() else Path(parent.cwd) / path)
     record_path = next((item.environment["UNIT_DETACHED_RECORD"] for item in lineage
                         if item.environment.get("UNIT_DETACHED_RECORD")), "")
     candidates = [Path(record_path)] if record_path else sorted({
@@ -419,9 +418,11 @@ def supervisor_args(pid: int, proc_root: Path) -> tuple[str, ...]:
 
 def supervisor_matches(argv: tuple[str, ...], path: Path, cwd: str) -> bool:
     """Match the supervisor script, verb, and record argument in their argv positions."""
-    if len(argv) != 4 or Path(argv[1]).name != "detached_runs.py" or argv[2] != "supervise":
-        return False
-    argument = Path(argv[3])
+    argument = detached_run_process.waiter_record(argv)
+    if argument is None:
+        if len(argv) != 4 or Path(argv[1]).name != "detached_runs.py" or argv[2] != "supervise":
+            return False
+        argument = Path(argv[3])
     record_path = argument if argument.is_absolute() else Path(cwd) / argument
     return record_path.resolve() == path.resolve()
 

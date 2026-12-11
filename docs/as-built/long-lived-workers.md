@@ -280,8 +280,7 @@ This rule also applies when restart cannot confirm that a stop ended the live pr
 An incomplete restore keeps the worker in the restart record.
 The hook runs saved completion actions and records delivery before it closes the pane.
 A failed delivery keeps the notice pending and the pane open.
-The supervisor loads the completion handler before it starts the detached command.
-Deferred completion imports use the same source from before the command.
+`detached_runs.py finish` loads the completion handler from the code on disk after the command exits.
 A prompt launch failure permits another input attempt.
 If the prompt may have sent input, replay reads the transcript receipt before it continues.
 Unreadable completion evidence keeps the run completion pending.
@@ -780,14 +779,17 @@ It refuses `review` and `astra-reviewer` before it creates a folder, takes a loc
 The command prints one line to stderr and exits 2.
 Read-only reviewers run single test functions directly. Send detached run work to a worker with write access.
 A unit director or showrunner gives `detached_runs.py start` its own folder with `--session-dir`.
-The run record saves the caller's staff ID. The supervisor starts in a separate process session.
-After the supervisor starts, the command prints the start line first and then cleans up old runs.
+The run record saves the caller's staff ID. The waiter starts in a separate process session.
+After the waiter starts, `start` prints the start line and cleans up old runs.
 An error when it finishes old run results or prunes finished runs prints one warning line, and the start still exits 0 (List 433).
 `send.py` uses the saved staff ID to deliver the result to the current session or queue it during a move.
-After the command ends, the supervisor starts `detached_runs.py deliver <record>` in a new Python process.
-This process imports the current delivery code and saves the delivery outcome in the run record.
-The supervisor records the command exit before it starts delivery.
-After the first delivery attempt, it marks the run finished and keeps the latest delivery outcome.
+No Python process waits for a detached command. `detached_wait.sh` waits. Python runs only to start and to finish.
+The launcher saves the command PID, group, and start identity before it executes the command.
+On TERM, INT, or HUP, the waiter sends TERM to the command group.
+The waiter saves the exit status in a file beside the run record with an atomic rename.
+The waiter then starts `detached_runs.py finish <record>`.
+`finish` records the command exit before it starts delivery.
+After the first delivery attempt, `finish` marks the run finished and keeps the latest delivery outcome.
 A failed push saves the send error as pending delivery.
 The finished run leaves the live-run limit and keeps its record and log.
 Pruning keeps a director's finished run for `finished_director_run_keep_seconds` (24 h) after its end, though a newer run started.
@@ -797,12 +799,13 @@ The reaper alerts the director if a finished run still has a failed push and its
 Before the reaper alerts for an unconfirmed push, it checks for a receipt.
 After the supervisor exits, a worker event records a delivery error even if it occurs before pane input.
 The worker event checks for a receipt and alerts the director if delivery fails or remains unconfirmed.
-A live supervisor retains control of retries and alerts.
+A live waiter retains control of retries and alerts.
 A deferred replay keeps a saved push failure.
-The supervisor uses the retry count and delay in `detached_runs.conf` after it releases the completion lock.
-The supervisor sends again only when the previous attempt sent nothing.
-If a pane or relay does not confirm delivery, the supervisor checks only for a receipt.
-After the last retry, the supervisor sends the delivery state to the director.
+`finish` uses the retry count in `detached_runs.conf` and requests another attempt if necessary.
+The waiter uses `result_push_retry_seconds` between attempts.
+`finish` sends again only when the previous attempt sent nothing.
+If a pane or relay does not confirm delivery, `finish` checks for a receipt.
+After the last retry, `finish` sends the delivery state to the director.
 The alert holds the delivery lock through submission and records the outcome after sender acceptance or a logged failure.
 The next reap can recover an alert if the process exits before the record saves its outcome.
 A rare exit or a retirement can repeat the alert once. It never repeats the result.
@@ -845,14 +848,14 @@ The record saves the command's process group as `command_group`.
 The added wait lets a merge batch roll back and a gate step stop its AWS unit before KILL.
 
 An unreadable slice, a replacement directory, or a slice that stays populated after KILL produces an error.
-The record stays running until the supervisor or recovery can confirm that the slice is empty.
-The supervisor saves the exit code and cleanup intent before it releases the watcher.
+The record stays running until `finish` or recovery confirms that the slice is empty.
+`finish` checkpoints the exit code and cleanup intent before it checks the slice.
 The run record saves `finished_at` when it records the confirmed end of the slice.
 The caller saves the stop commit before it sends a signal. The stop commit is final.
 Recovery syncs the record directory before it signals a slice for a saved stop commit.
 A sync error leaves the record available for another attempt.
 A read error before the commit leaves the run record unchanged.
-After supervisor loss, the watcher retries slice reads within the stop grace.
+After waiter loss, the next reap uses the saved process identity to check whether the command and group ended.
 The hold enforcer checks the active holder set again after it acquires the stop lock.
 If pruning removes the run during the lock wait, the stop returns a refusal.
 Builds Kill recovery uses the same locked route check for a first commit.
@@ -868,14 +871,10 @@ A run that ends by itself just after the stop commit reports as stopped.
 Recovery finishes committed stops and the pending cleanup of runs without a supervisor.
 On Linux with pidfds, a run without a saved slice can receive TERM and reports an unconfirmed stop.
 On systems without pidfds, the stop checks the saved leader identity and sends TERM to the group.
-The watcher confirms the command group from its own membership before it leaves the group.
-It can send TERM to surviving members after the leader exits.
-The watcher waits for the saved leader and the group to end before it reaps the run.
-The stop grace limits this wait.
-After a normal command exit, the supervisor gives the slice members the stop grace to exit.
-It stops any processes that remain and reports them as a cleanup in the result.
+After a normal command exit, `finish` gives the slice members the stop grace to exit.
+`finish` stops any processes that remain and reports them as a cleanup in the result.
 A build hold records the run as stopped after the same slice stop confirms the end.
-The supervisor stays alive to record the exit status and deliver the result.
+The waiter stays alive through result delivery.
 A run with a saved stop reason reports `STOPPED` and includes the reason.
 The result includes the command's exit status.
 Exits 76 and 77 also include instructions for the next action.
@@ -893,9 +892,8 @@ If the worker's staff row is gone, the director receives the run result.
 New worker runs save the recorder pass ID or the reason the lookup failed.
 An unavailable pass ID prevents cancellation of the pass.
 For older runs, the stop checks the fixed worker ID, run folder, and pass start time.
-The supervisor records the leader's exit status.
-The supervisor waits for the entire group to end.
-The supervisor starts delivery once the group ends.
+The waiter records the leader's exit status.
+`finish` checks that a stopped group ended before it delivers the result.
 The run stays pending for completion readers until delivery or the reaper confirms that the group ended.
 The folder reader finds pending stops by index and verifies their status in the run record.
 The stop uses the same command and group checks as the orphan reaper for other runs of the worker.

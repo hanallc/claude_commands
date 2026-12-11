@@ -1282,29 +1282,23 @@ It sends no signal to the process group, the child processes, or the build cgrou
 A normal stop keeps the pane and its shell.
 
 A detached run continues across a session stop or restart.
-`detached_runs.py start` starts its supervisor in a new process session.
-The command runs in a `builds-detached.slice` scope when systemd is available.
-The command runs in its own session, including through the scope prefix.
+`detached_runs.py start` starts the shell waiter in a new process session.
+The command runs in its own session and in a `builds-detached.slice` scope when systemd is available.
 The record saves the command's process group.
-The supervisor uses default TERM, INT, and HUP dispositions.
-It installs no signal handler.
-`detached_runs.py stop` checks the supervisor and the command identity before it signals the command group.
-`stop` takes the record path or a bare run id. It finds a bare id in the `detached_runs` folder of each open run in the staff file.
+The waiter forwards TERM to the group when it receives TERM, INT or HUP.
+`detached_runs.py stop` checks the waiter and command identities before it signals the command group.
+`stop` takes the record path or a bare run ID.
+It finds a bare ID in the `detached_runs` folder of each open run in the staff file.
 When no record matches, it names each folder it searched.
-The supervisor stays alive to record the exit status and deliver the result.
 A worker that stops its own run keeps its pass active.
 A stop from another caller can end the pass and notify the director.
-The command gate starts a watcher in the command group. The watcher reads the supervisor pipe.
-The supervisor writes "done" to the pipe after the command ends.
-If the pipe closes without "done", the supervisor ended first: a signal, a SIGKILL or a crash.
-The watcher then runs `detached_runs.py supervisor-gone`. It leaves the command group and saves a stop reason.
-It sends TERM to the command group, waits for the command leader and reaps the record.
-So a supervisor end never leaves the command running, and the worker gets a STOPPED result.
-If the supervisor dies, the next start, worker restore, or explicit `detached_runs.py reap` finishes its record and delivers its result.
-The result reports no exit status unless the command or the supervisor saved one. `verify.sh` saves its own status at exit.
-The record, the log and the exit code stay in the run folder's `detached_runs` directory.
-After the command ends, the supervisor starts a new Python process to deliver the result from the current code tree.
-The supervisor waits for delivery before it marks the run finished.
+The shell saves the exit status before it invokes `finish`.
+`finish` loads the current code.
+The shell repeats `finish` after a retry request or a startup failure.
+If no staff row can receive the result, `finish` saves the reason and the shell exits.
+If the waiter dies, the next start, worker restore, or explicit `detached_runs.py reap` checks the saved command identity.
+It completes the record after the command and its processes end.
+The record, log and exit status stay in the run folder's `detached_runs` directory.
 The result goes to the worker's fixed staff row and its current conversation.
 A stopped worker's result goes to its parent. A stopped parent's result waits in its queue.
 The relay uses the sender's saved staff ID to read its current account, even after a restart.

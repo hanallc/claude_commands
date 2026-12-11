@@ -69,7 +69,7 @@ with (mock.patch.object(copies, 'take_prepared_gate_handoff', return_value=True)
 COPY_DETACHED_RUN = '''import json, os, sys, time
 from pathlib import Path
 from unittest import mock
-from scripts.agents import detached_runs
+from scripts.agents import detached_runs, detached_wait_test_support as waiter_fixture
 
 root = Path(os.environ['EXPECTED_CHECKOUT'])
 record_path = root / 'detached.json'
@@ -90,7 +90,7 @@ def deliver_result(path):
 
 with (mock.patch.object(detached_runs, '_finish_record'),
       mock.patch.object(detached_runs, 'deliver_in_fresh_process', side_effect=deliver_result)):
-    status = detached_runs.main(['supervise', str(record_path)])
+    status = waiter_fixture.run_and_finish(record_path)
 record = json.loads(record_path.read_text())
 print(Path(record['log']).read_text())
 assert status == 0 and record['exit_code'] == 0, record

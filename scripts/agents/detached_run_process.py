@@ -76,7 +76,11 @@ def _empty_arguments(process: Path) -> ProcessArgumentsUnavailable | ProcessAbse
 def _command_match(pid: int, command: Sequence[str]) -> bool | ProcessArgumentsUnavailable:
     if pid <= 0 or not command:
         return False
-    observed = process_args(pid)
+    return _arguments_match(process_args(pid), command)
+
+
+def _arguments_match(observed: list[str] | ProcessCommandText | ProcessArgumentsUnavailable | ProcessAbsent,
+                     command: Sequence[str]) -> bool | ProcessArgumentsUnavailable:
     if isinstance(observed, ProcessAbsent):
         return False
     if isinstance(observed, ProcessArgumentsUnavailable):
@@ -112,6 +116,26 @@ class ProcessTableUnavailable:
     """This machine has no /proc process table."""
 
 
+def waiter_record(arguments: Sequence[str]) -> Path | None:
+    """Read the record argument in the shell waiter's command line."""
+    parts = tuple(arguments)
+    if parts and not parts[-1]:
+        parts = parts[:-1]
+    if len(parts) != 4 or Path(parts[0]).name != "sh" or Path(parts[1]).name != "detached_wait.sh":
+        return None
+    return Path(parts[2]) if parts[2] else None
+
+
+def supervisor_record(arguments: Sequence[str]) -> Path | None:
+    """Read the record from a waiter or an older Python supervisor."""
+    if (record := waiter_record(arguments)) is not None:
+        return record
+    for index, part in enumerate(arguments[:-2]):
+        if Path(part).name == "detached_runs.py" and arguments[index + 1] == "supervise" and arguments[index + 2]:
+            return Path(arguments[index + 2])
+    return None
+
+
 def supervisor_records(processes: Path = PROC_DIR) -> dict[Path, frozenset[int]] | ProcessTableUnavailable:
     """Map each record that a live supervisor names to the supervisor process IDs.
 
@@ -123,17 +147,31 @@ def supervisor_records(processes: Path = PROC_DIR) -> dict[Path, frozenset[int]]
     for process in processes.iterdir():
         if not process.name.isdecimal():
             continue
-        parts = _proc_args(process)
-        for index, part in enumerate(parts[:-2]):
-            if Path(part).name == "detached_runs.py" and parts[index + 1] == "supervise" and parts[index + 2]:
-                found.setdefault(Path(parts[index + 2]).resolve(), set()).add(int(process.name))
-                break
+        if (record := supervisor_record(_proc_args(process))) is not None:
+            found.setdefault(record.resolve(), set()).add(int(process.name))
     return {path: frozenset(pids) for path, pids in found.items()}
 
 
 def supervisor_match(pid: int, record_path: Path) -> bool | ProcessArgumentsUnavailable:
     """Match the supervisor and its record when the process arguments are available."""
-    return _command_match(pid, ["detached_runs.py", "supervise", str(record_path.resolve())])
+    if pid <= 0:
+        return False
+    observed = process_args(pid)
+    if isinstance(observed, ProcessArgumentsUnavailable):
+        return observed
+    if isinstance(observed, ProcessAbsent):
+        return False
+    path = record_path.resolve()
+    if isinstance(observed, list):
+        record = supervisor_record(observed)
+        return record is not None and record.resolve() == path
+    # ps does not preserve argument boundaries. Match the record as one field.
+    command, _, delay = observed.text.rpartition(" ")
+    if delay and command.endswith(" " + str(path)):
+        executable, _, script = command[:-(len(str(path)) + 1)].partition(" ")
+        if Path(executable).name == "sh" and Path(script).name == "detached_wait.sh":
+            return True
+    return _arguments_match(observed, ["detached_runs.py", "supervise", str(path)])
 
 
 def supervises(pid: int, record_path: Path) -> bool:

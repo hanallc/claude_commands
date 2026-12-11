@@ -32,6 +32,7 @@ from typing import Literal, cast, final, override
 from unittest.mock import patch
 
 from scripts.accounts import accounts, refusal_watch, refusals
+from scripts.agents import detached_wait_test_support as waiter_fixture
 from scripts.agents import detached_run_process, detached_runs, restart, shutdown, shutdown_record, stop_resume, worker_lifecycle
 from scripts.astra import astra_roles
 from scripts.direct import assign, progress_history
@@ -3508,9 +3509,8 @@ class TurnEndTests(unittest.TestCase):
 
                 with (patch.object(self.case.fixture.world, "run", side_effect=submit),
                       patch.object(self.case.fixture.world, "wait_turn_end", side_effect=wait_for_idle),
-                      patch.object(detached_runs, "_retry_result_delivery", side_effect=worker_lifecycle.read_json_object),
                       patch.object(detached_runs, "_stopped_group_has_ended", return_value=True),
-                      patch.object(detached_runs, "_run", return_value=143 if self_stop else 0),
+                      patch.object(waiter_fixture, "run_command", return_value=143 if self_stop else 0),
                       patch.object(detached_runs, "deliver_in_fresh_process", side_effect=deliver)):
                     if order == "after idle":
                         with patch.object(detached_run_process, "supervises", return_value=True):
@@ -3525,7 +3525,7 @@ class TurnEndTests(unittest.TestCase):
                         self.assertEqual(submitted, [])
                     if transcript_unavailable:
                         with patch.object(detached_runs, "_result_received", side_effect=OSError("fixture read failure")):
-                            self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
+                            self.assertEqual(waiter_fixture.run_and_finish(path, retry=False), detached_runs.FINISH_RETRY)
                         saved = worker_lifecycle.read_json_object(path)
                         self.assertEqual(saved.get("delivery"),
                                          "deferred: worker transcript is unavailable: fixture read failure")
@@ -3539,7 +3539,8 @@ class TurnEndTests(unittest.TestCase):
                         self.assertNotIn("delivered_at", saved)
                         self.assertEqual(len(self.case.agent.notices), notices)
                     else:
-                        self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
+                        status = waiter_fixture.run_and_finish(path, retry=False)
+                        self.assertIn(status, (0, detached_runs.FINISH_RETRY))
                     if changed:
                         self.assertEqual(submitted, [])
                         saved = worker_lifecycle.read_json_object(path)
@@ -3623,20 +3624,13 @@ class TurnEndTests(unittest.TestCase):
         atomic_file.write_text_atomic(module, source.replace(hook,
             hook + "    from scripts.direct import detached_completion_fixture\n"
                    + "    assert detached_completion_fixture.__file__\n", 1))
-        replacement = 'raise ImportError("the command replaced this dependency")\n'
+        replacement = deferred.read_text().replace("original source", "new source")
         record["command"] = [sys.executable, "-c", "from pathlib import Path; "
-            + f"Path({str(module)!r}).write_text({replacement!r}); "
             + f"Path({str(deferred)!r}).write_text({replacement!r})"]
         record["status"] = "running"
         atomic_file.write_text_atomic(path, json.dumps(record))
-        completion_sources = detached_runs.CompletionSources
-
-        def load_fixture_sources(_root: Path) -> detached_runs.CompletionSources:
-            return completion_sources(private_sources)
-
         def deliver_fixture(record_path: Path) -> int:
             self.assertEqual(record_path, path)
-            self.assertEqual(module.read_text(), replacement)
             self.assertEqual(deferred.read_text(), replacement)
             self.assertFalse(imported.exists())
             self.case.agent.append(pane, "user", "Detached run: changes-completion\nRun finished: private verification")
@@ -3644,15 +3638,17 @@ class TurnEndTests(unittest.TestCase):
             return 0
 
         package = sys.modules["scripts.direct"]
+        original_path = package.__path__
+        direct = str(module.parent)
         with (patch.dict(sys.modules), patch.object(package, "assign"),
               patch.object(package, "detached_completion_fixture", create=True),
-              patch.object(detached_runs, "CompletionSources", side_effect=load_fixture_sources),
+              patch.object(package, "__path__", [direct, *original_path]),
               patch.object(detached_runs, "deliver_in_fresh_process", side_effect=deliver_fixture)):
             delattr(package, "assign")
             delattr(package, "detached_completion_fixture")
             _ = sys.modules.pop("scripts.direct.assign")
-            self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
-        self.assertEqual(imported.read_text(), "original source")
+            self.assertEqual(waiter_fixture.run_and_finish(path), 0)
+        self.assertEqual(imported.read_text(), "new source")
         self.assertEqual(status.read_text(), "done\n")
         self.assertEqual(self.case.reply.read_text(), self.case.agent.replies[-1] + "\n")
         self.assertEqual(sum(": done; reply " in message for message in self.case.agent.notices), 1)
@@ -3671,7 +3667,7 @@ class TurnEndTests(unittest.TestCase):
         atomic_file.write_text_atomic(path, json.dumps(record))
         with (patch.object(worker_admission, "transcript_source", side_effect=OSError("transcript is unreadable")),
               patch.object(detached_runs, "deliver_in_fresh_process", return_value=0)):
-            self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
+            self.assertEqual(waiter_fixture.run_and_finish(path), 0)
         self.assertIs(worker_lifecycle.read_json_object(path).get("completion_pending"), True)
         self.assertFalse(self.case.reply.exists())
         self.assertEqual(self.case.agent.notices, [])

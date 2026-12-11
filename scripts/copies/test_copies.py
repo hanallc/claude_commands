@@ -23,6 +23,7 @@ from typing import ClassVar, TextIO, cast, final, override
 from unittest import mock
 from zoneinfo import ZoneInfo
 
+from scripts.agents import detached_wait_test_support as waiter_fixture
 from scripts.agents import detached_runs
 from scripts.buildlog import record, store
 from scripts.buildlog.store import host_name
@@ -2240,7 +2241,7 @@ source_check_seconds=1
         saved["item"] = {"item": "L2469"}
         _ = path.write_text(json.dumps(saved))
         with self.assertRaisesRegex(ValueError, "must contain its item and source"):
-            _ = detached_runs.main(["supervise", str(path)])
+            _ = waiter_fixture.run_and_finish(path)
 
     def test_batch_test_selected_only_by_the_second_row_uses_its_item(self) -> None:
         owner = staff.local_snapshot().by_id(staff.StaffId(self.owner_id))

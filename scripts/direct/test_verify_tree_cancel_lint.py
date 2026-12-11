@@ -186,13 +186,9 @@ class VerifyTreeCancelTests(VerifyTreeCancelFixture):
         _ = (self.control / "cleanup-armed").touch()
         command = self.terminate_command_group()
         self.wait_for_cleanup()
-        # The supervisor dies while verify cleans up, so the reaper must wait for the command group.
-        send_process_group(process.pid, signal.SIGTERM)
-        try:
-            output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
-        except subprocess.TimeoutExpired:
-            self.fail("The lint supervisor did not exit after SIGTERM.")
-        self.assertEqual(process.returncode, -signal.SIGTERM, output + errors)
+        # Kill the fixture waiter while Verify cleans up.
+        send_process_group(process.pid, signal.SIGKILL)
+        self.assertEqual(process.wait(timeout=TEST_HANG_GUARD_SECS), -signal.SIGKILL)
         path = self.control / "lint-run.json"
         with (patch.object(detached_runs, "_runs_dir", return_value=self.control),
               patch.object(detached_runs, "deliver", return_value="private fixture") as delivery,

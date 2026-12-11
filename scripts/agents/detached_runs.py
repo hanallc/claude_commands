@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
 """Run a worker command detached and deliver its result through the native worker route.
 
-Start writes a run record and returns after it starts the supervisor.
-The supervisor runs the command and delivers its result to the current worker.
+Start writes a run record and launches the shell waiter.
+The shell waits for the command. Finish delivers the result to the current worker.
 A unit director or showrunner names its run folder and receives its result through send.py.
 Reap finishes records whose supervisor disappeared and delivers their results.
 The command runs in its own session; the record names its process group.
 `stop` uses the run's slice on Linux and the saved group on systems without pidfds.
-The supervisor records and delivers the result.
-A watcher in the command group holds the supervisor pipe. If the supervisor ends first, the watcher
-stops the command group and delivers the STOPPED result.
+If the shell dies, reap uses the saved command identity to check whether the command ended.
 Exit 3 means that the caller is neither a registered worker nor a director with a run folder.
 """
 
@@ -44,14 +42,9 @@ from datetime import datetime, timezone
 from enum import Enum, StrEnum
 from functools import partial
 from importlib import import_module
-from importlib.abc import MetaPathFinder
-from importlib.machinery import ModuleSpec, SourceFileLoader
-from importlib.util import spec_from_file_location
 from itertools import islice
 from pathlib import Path
-from threading import Thread
-from types import CodeType, ModuleType
-from typing import IO, TYPE_CHECKING, BinaryIO, Literal, Protocol, TypedDict, TypeGuard, cast, override
+from typing import IO, TYPE_CHECKING, BinaryIO, Final, Literal, Protocol, TypedDict, TypeGuard, cast, override
 
 from scripts.agents import detached_run_process, worker_lifecycle
 from scripts.agents.detached_run_record import (
@@ -60,22 +53,115 @@ from scripts.agents.detached_run_record import (
     read_detached_stop_fields as _read_stop_fields, with_confirmed_detached_stop,
 )
 from scripts.buildlog import treekey
-from scripts.direct import recorder_state
-from scripts.lib import (atomic_file, cancellation, conf, process_group, process_start, process_stop, session_call, unit_runs,
+from scripts.lib import (atomic_file, cancellation, conf, process_group, process_start, process_stop, unit_runs,
                          verify_script_pin)
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib.build_steps import OtherCommand, live_process_arguments, parse_command_program
 from scripts.lib.process_stop import run_file_lock
-from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.cancellation import CANCELLATION_SIGNALS, defer_cleanup_signals
-from scripts.message import send_budget, session_send
-from scripts.production import staff, worker_admission
+from scripts.production import staff
 
 if TYPE_CHECKING:
     from scripts.accounts.session_state import RunEvidence
     from scripts.build_queue.admission_records import ItemPayload, ItemRecord
     from scripts.herdr import worker_panes
     from scripts.message import send
+    from scripts.production import worker_admission
+
+# The budget covers direct and deferred imports, including orphan recovery during start.
+_ENTRY_MODULES: Final = frozenset({
+    "__future__", "_abc", "_ast", "_bisect", "_blake2", "_bz2", "_codecs", "_collections", "_collections_abc",
+    "_colorize", "_compression", "_contextvars", "_ctypes", "_datetime", "_decimal", "_frozen_importlib_external",
+    "_functools", "_hashlib", "_heapq", "_io", "_json", "_locale", "_lzma", "_opcode", "_opcode_metadata",
+    "_operator", "_posixshmem", "_posixsubprocess", "_queue", "_random", "_scproxy", "_signal", "_sitebuiltins",
+    "_socket", "_sre", "_stat", "_statistics", "_string", "_struct", "_sysconfigdata__darwin_darwin",
+    "_sysconfigdata__darwin_darwin_darwin", "_sysconfigdata__linux_x86_64-linux-gnu", "_tokenize", "_typing",
+    "_uuid", "_weakrefset", "_winapi", "_wmi", "_zoneinfo", "abc", "argparse", "array", "ast", "atexit", "base64",
+    "binascii", "bisect", "bz2", "codecs", "collections", "collections.abc", "concurrent", "concurrent.futures",
+    "concurrent.futures._base", "concurrent.futures.thread", "contextlib", "contextvars", "copy", "copyreg",
+    "ctypes", "ctypes._endian", "dataclasses", "datetime", "decimal", "dis", "encodings", "encodings.aliases",
+    "encodings.utf_8", "enum", "errno", "fcntl", "fnmatch", "fractions", "functools", "genericpath", "gettext",
+    "glob", "grp", "gzip", "hashlib", "heapq", "hmac", "importlib", "importlib._abc", "importlib.machinery",
+    "importlib.util", "inspect", "io", "ipaddress", "itertools", "json", "json.decoder", "json.encoder",
+    "json.scanner", "keyword", "linecache", "locale", "logging", "lzma", "marshal", "math", "mmap", "msvcrt", "nt",
+    "ntpath", "numbers", "opcode", "operator", "os", "pathlib", "pathlib._abc", "pathlib._local", "pkgutil", "platform",
+    "posix", "posixpath", "pwd", "queue", "random", "re", "re._casefix", "re._compiler", "re._constants",
+    "re._parser", "reprlib", "scripts", "scripts.accounts", "scripts.accounts.account_faults",
+    "scripts.accounts.accounts", "scripts.accounts.claude_login", "scripts.accounts.moves",
+    "scripts.accounts.next_moves", "scripts.accounts.refusals", "scripts.accounts.role_map",
+    "scripts.accounts.session_state", "scripts.accounts.worker_names", "scripts.agents", "scripts.agents.catch_up",
+    "scripts.agents.code_mode", "scripts.agents.codex_trust", "scripts.agents.detached_run_process",
+    "scripts.agents.detached_run_record", "scripts.agents.detached_runs", "scripts.agents.member_launch",
+    "scripts.agents.pane_record", "scripts.agents.remote", "scripts.agents.shutdown_record",
+    "scripts.agents.staff_record", "scripts.agents.stop_results", "scripts.agents.worker_lifecycle",
+    "scripts.alerts", "scripts.alerts.registry", "scripts.alerts.switch", "scripts.astra",
+    "scripts.astra.astra_work", "scripts.astra.design_roles", "scripts.berth", "scripts.berth.work_order",
+    "scripts.build_queue", "scripts.build_queue.admission_jobs", "scripts.build_queue.snapshot_codec",
+    "scripts.buildlog", "scripts.buildlog.parse", "scripts.buildlog.repository", "scripts.buildlog.store",
+    "scripts.buildlog.treekey", "scripts.direct", "scripts.direct.assign", "scripts.direct.assign_gate",
+    "scripts.direct.pass_record", "scripts.direct.phase_reservation", "scripts.direct.phase_table",
+    "scripts.direct.plan_history", "scripts.direct.progress_history", "scripts.direct.recorder_state",
+    "scripts.direct.turn_wait", "scripts.herdr", "scripts.herdr.herdr", "scripts.herdr.herdr_types",
+    "scripts.herdr.launch_records", "scripts.herdr.message_proof", "scripts.herdr.pane_launch",
+    "scripts.herdr.pass_notices", "scripts.herdr.place", "scripts.herdr.turn_end", "scripts.herdr.worker_panes",
+    "scripts.lib", "scripts.lib.agent_program", "scripts.lib.agent_scope", "scripts.lib.atomic_file",
+    "scripts.lib.autocompact", "scripts.lib.berth_board", "scripts.lib.boot_identity",
+    "scripts.lib.build_folder_lock", "scripts.lib.build_folder_names", "scripts.lib.build_folders",
+    "scripts.lib.build_steps", "scripts.lib.cancellation", "scripts.lib.cargo_output",
+    "scripts.lib.cargo_target_config", "scripts.lib.claude_flags", "scripts.lib.codex_models_cache",
+    "scripts.lib.conf", "scripts.lib.conf_reads", "scripts.lib.copy_record", "scripts.lib.display_text",
+    "scripts.lib.file_lock", "scripts.lib.folder_publication", "scripts.lib.gate_state_paths",
+    "scripts.lib.git_exclude", "scripts.lib.git_files", "scripts.lib.installed_tools", "scripts.lib.intervals",
+    "scripts.lib.legacy_identity", "scripts.lib.limit_stops", "scripts.lib.lock_holder", "scripts.lib.machines",
+    "scripts.lib.models_registry", "scripts.lib.nix_env", "scripts.lib.operation_deadline",
+    "scripts.lib.operation_environment", "scripts.lib.path_within", "scripts.lib.probe_session",
+    "scripts.lib.proc_text", "scripts.lib.process_failure", "scripts.lib.process_group",
+    "scripts.lib.process_start", "scripts.lib.process_stop", "scripts.lib.python_startup",
+    "scripts.lib.python_startup.runtime_test_proof", "scripts.lib.python_startup.sitecustomize",
+    "scripts.lib.recorder_snapshot", "scripts.lib.registry_rows", "scripts.lib.removal_guard",
+    "scripts.lib.resume_message", "scripts.lib.scratch", "scripts.lib.script_envelope",
+    "scripts.lib.script_prompts", "scripts.lib.session_folder", "scripts.lib.session_footer",
+    "scripts.lib.session_paths", "scripts.lib.showrunner_state", "scripts.lib.ssh_command", "scripts.lib.ssh_text",
+    "scripts.lib.terminal_cells", "scripts.lib.testing_marker", "scripts.lib.time_limit",
+    "scripts.lib.transcripts", "scripts.lib.unit_runs", "scripts.lib.user_zone", "scripts.lib.verify_script_pin",
+    "scripts.maintenance", "scripts.maintenance.schedule", "scripts.message", "scripts.message.address",
+    "scripts.message.codex_daemon", "scripts.message.postmaster", "scripts.message.process_identity",
+    "scripts.message.rca", "scripts.message.relay_identity", "scripts.message.repeat_guard",
+    "scripts.message.review_hold", "scripts.message.send", "scripts.message.send_budget",
+    "scripts.message.send_result", "scripts.message.session_records", "scripts.message.session_send",
+    "scripts.message.sessions", "scripts.notify", "scripts.notify.decision_priority", "scripts.notify.gpu_xid",
+    "scripts.notify.push_catalog", "scripts.notify.push_reference", "scripts.notify.push_texts",
+    "scripts.notify.question_pushes", "scripts.notify.silence", "scripts.notify.user_action", "scripts.production",
+    "scripts.production.claude_table_layout", "scripts.production.development_roles",
+    "scripts.production.display_cells", "scripts.production.duty_alert", "scripts.production.hold_registry",
+    "scripts.production.hold_words", "scripts.production.issues", "scripts.production.nate_turns",
+    "scripts.production.nightly_schedule", "scripts.production.production_doc",
+    "scripts.production.production_names", "scripts.production.record_store", "scripts.production.session_staff",
+    "scripts.production.showrunners", "scripts.production.staff", "scripts.production.stall_watch_config",
+    "scripts.production.unit_config", "scripts.production.unit_lookup", "scripts.production.unit_names",
+    "scripts.production.worker", "scripts.production.worker_admission", "scripts.usage",
+    "scripts.usage.agents_log", "scripts.usage.rollouts", "scripts.whoami", "scripts.whoami.account",
+    "scripts.whoami.agent_accounts", "scripts.whoami.mac_fallback_token", "scripts.whoami.note_file",
+    "scripts.whoami.quota_state", "scripts.whoami.run_out", "scripts.whoami.usage_store", "scripts.worktree",
+    "scripts.worktree.worktree_records", "secrets", "select", "selectors", "shlex", "shutil", "signal", "site",
+    "sitecustomize", "socket", "stat", "statistics", "string", "struct", "subprocess", "sysconfig", "tempfile",
+    "termios", "textwrap", "threading", "time", "token", "tokenize", "tomllib", "tomllib._parser", "tomllib._re",
+    "tomllib._types", "traceback", "types", "typing", "unicodedata", "urllib", "urllib.parse", "usercustomize",
+    "uuid", "warnings", "weakref", "zipimport", "zlib", "zoneinfo", "zoneinfo._common", "zoneinfo._tzpath",
+})
+
+START_MODULES: Final = _ENTRY_MODULES | frozenset({
+    "scripts.aws_target", "scripts.aws_target.gate_pin", "scripts.build_hold", "scripts.build_hold.override_guard",
+    "scripts.build_hold.owning_session", "scripts.build_hold.shared_state_defaults",
+    "scripts.build_queue.admission_records", "scripts.build_queue.execution_identity",
+    "scripts.build_queue.placement", "scripts.build_queue.progress_profile", "scripts.build_queue.remote_use",
+    "scripts.build_queue.scope_activity", "scripts.build_targets", "scripts.build_targets.execution_transport",
+    "scripts.build_targets.target_config", "scripts.copies", "scripts.copies.copies",
+    "scripts.direct.runner_result", "scripts.lib.command_locks", "scripts.lib.process_stat",
+    "scripts.lib.session_call", "scripts.lib.suite_runners", "scripts.lib.test_phase", "scripts.mac_test",
+    "scripts.mac_test.claim_state", "scripts.mac_test.mirror_root",
+})
+FINISH_MODULES: Final = _ENTRY_MODULES
+
 
 # Exit status of `start` when no worker or director owns the run: run the command attached.
 NOT_A_DETACHED_WORKER = 3
@@ -98,6 +184,8 @@ SUPERSEDED_INSTRUCTION = ("A newer call of the same verb replaced this one befor
 # The verdict of a run whose supervisor is gone: it reported no exit status.
 ORPHAN_VERDICT = ("FAIL (no exit status): the run's supervisor process is gone, so the command was killed or "
                   + "crashed before it reported. Start the run again if you still need its result.")
+# Preserve the stop reason in records from the pipe watcher.
+SUPERVISOR_GONE_REASON = "the supervisor ended before the command, so its watcher stopped the command"
 from scripts.agents.worker_lifecycle import DETACHED_RUNS_DIR as DETACHED_RUNS_DIR, DETACHED_RUN_START_GRACE_SECS
 # Each run slice is a child of builds-detached.slice, which is under builds.slice.
 # The launcher publishes the slice identity before it starts the command.
@@ -110,13 +198,10 @@ sys.path.insert(0, root)
 from scripts.lib.process_stop import ScopeUnit, launch_in_slice
 sys.exit(launch_in_slice(Path(os.environ["UNIT_DETACHED_RECORD"]), ScopeUnit(slice_name, unit), command))
 """
-# The gate shell keeps its PID across exec and waits for identity publication.
-# Its watcher reads the supervisor pipe. An end of input without "done" means that the supervisor ended
-# before the command: a kill of any kind or a crash. The watcher then runs `supervisor-gone`.
-COMMAND_GATE = ('read -r ready || exit 125; watcher_python=$1 watcher_script=$2; shift 2; '
-                + '(cd / || exit 125; read -r end; [ "$end" = done ] || exec "$watcher_python" "$watcher_script" supervisor-gone '
-                + '"$UNIT_DETACHED_RECORD") <&0 & exec 0</dev/null; exec "$@"')
-SUPERVISOR_GONE_REASON = "the supervisor ended before the command, so its watcher stopped the command"
+FINISH_RETRY = os.EX_TEMPFAIL
+FINISH_WITHOUT_SCOPE = 79
+FINISH_FAILED = 80
+FINISH_RETRY_NOW = 81
 
 STAGED_STOP_SUFFIX = ".stop-staged"
 
@@ -135,6 +220,8 @@ class PaneResultAttempt(TypedDict):
 
 
 class RunRecord(CommandRunRecord, TypedDict, total=False):
+    shell_waiter: Literal[True]
+    scope_attempted: Literal[True]
     worker_result_attempt: PaneResultAttempt
     worker_park_confirmed: Literal[True]
     pane_submit_failure_counted: Literal[True]
@@ -169,7 +256,7 @@ def _valid_delivery_fields(fields: Mapping[str, object]) -> bool:
             and isinstance(fields.get("push_alert_delivery", ""), str)
             and all(key not in fields or fields[key] is True
                     for key in ("pane_submit_failure_counted", "push_alert_missing_director_reported",
-                                "worker_park_confirmed")))
+                                "worker_park_confirmed", "shell_waiter", "scope_attempted")))
 
 
 def _is_run_record(fields: dict[str, object]) -> TypeGuard[RunRecord]:
@@ -282,6 +369,8 @@ def record_lock(path: Path) -> Generator[None]:
 
 def release_copies_source() -> None:
     """Save source release for the current copies command generation."""
+    from scripts.lib.build_steps import OtherCommand, parse_command_program
+
     if not (record_name := os.environ.get("UNIT_DETACHED_RECORD")):
         return
     path = Path(record_name)
@@ -316,7 +405,8 @@ def release_copies_source() -> None:
 
 
 PENDING_STOP_SUFFIX = ".stop-pending"
-_RUN_INDEX_SUFFIXES = (PENDING_STOP_SUFFIX, process_stop.RUN_SLICE_RECORD_SUFFIX)
+COMMAND_ACTIVE_SUFFIX = ".command-active"
+_RUN_INDEX_SUFFIXES = (PENDING_STOP_SUFFIX, process_stop.RUN_SLICE_RECORD_SUFFIX, COMMAND_ACTIVE_SUFFIX)
 
 
 def _write_record(path: Path, record: RunRecord) -> RunRecord:
@@ -367,6 +457,7 @@ def _write_record_locked(path: Path, record: RunRecord) -> RunRecord:
         raise SystemExit(f"detached_runs: {path} update is not a run record")
     write_text_atomic(path, json.dumps(fields, indent=2, sort_keys=True))
     if fields["status"] == "finished":
+        path.with_suffix(COMMAND_ACTIVE_SUFFIX).unlink(missing_ok=True)
         if fields.get("stop_pass_requested"):
             path.with_suffix(PENDING_STOP_SUFFIX).unlink(missing_ok=True)
         if _has_saved_cgroup(current):
@@ -573,6 +664,8 @@ class BuildsSliceProcessSurvived(process_stop.SliceStopFailed):
 
 def command_requires_own_stop(arguments: Sequence[str]) -> bool:
     """Protect gates and the copies that require their own cleanup."""
+    from scripts.lib.build_steps import OtherCommand, parse_command_program
+
     command = parse_command_program(arguments)
     if isinstance(command, OtherCommand):
         return False
@@ -616,6 +709,8 @@ def _frozen_slice_events(events: int, deadline: float) -> None:
 def _signal_frozen_builds_slice(
     directory: int, number: signal.Signals, grace: float,
 ) -> set[int]:
+    from scripts.lib.build_steps import live_process_arguments
+
     with contextlib.ExitStack() as descriptors:
         flags = os.O_NOFOLLOW
         try:
@@ -911,7 +1006,7 @@ def stop_command(
         if (command is None or command != starting_command
                 or _has_saved_cgroup(worker_lifecycle.read_json_object(path))
                 or not check()
-                or (stop_pass and detached_run_process.supervisor_match(supervisor, path) is not True
+                or (stop_pass and not _waiter_matches_record(path, record)
                     and not isinstance(process_start.process_start(supervisor), (process_start.Gone, process_start.Zombie)))
                 or ((signal_group is None or not use_pidfd) and process_start.process_start(command.group)
                     != process_start.Started(command.started))):
@@ -966,6 +1061,8 @@ class UnregisteredRunSeat:
 
 def _run_seat(session_dir: str, name: str) -> PaneRunSeat | UnregisteredRunSeat:
     """Resolve the current staff worker through its active recorder slot."""
+    from scripts.production import worker_admission
+
     run = Path(session_dir)
     membership = staff.local_snapshot()
     try:
@@ -1053,10 +1150,23 @@ def _saved_process(
 _SUPERVISED_RECORD: ContextVar[Path | None] = ContextVar("_SUPERVISED_RECORD", default=None)
 
 
+def _waiter_matches_record(path: Path, record: Mapping[str, object]) -> bool:
+    pid = _integer(record.get("pid"))
+    if record.get("shell_waiter") is True and not isinstance(
+            _saved_process(pid, record.get("supervisor_started")), process_start.Started):
+        return False
+    return detached_run_process.supervisor_match(pid, path) is True
+
+
 def _supervisor_alive(path: Path, record: Mapping[str, object]) -> bool:
     pid = _integer(record.get("pid"))
-    return (pid > 0 and detached_run_process.supervises(pid, path)
-            and not isinstance(_saved_process(pid, record.get("supervisor_started")), SavedProcessIdReused))
+    if pid <= 0:
+        return False
+    identity = _saved_process(pid, record.get("supervisor_started"))
+    if (record.get("shell_waiter") is True and record.get("supervisor_started")
+            and isinstance(identity, (process_start.Gone, process_start.Zombie))):
+        return False
+    return not isinstance(identity, SavedProcessIdReused) and detached_run_process.supervises(pid, path)
 
 
 def _orphaned(path: Path, raw: Mapping[str, object], now: float) -> bool:
@@ -1260,6 +1370,8 @@ def _reap_orphans_locked(runs: Path, worker: str = "", *, only: Path | None = No
                 if record.get("pending_hold_stop_requests") or not _orphaned(path, record, now):
                     continue
                 record = _recover_staged_pane_stop(path, record)
+                if (exit_code := _saved_exit_status(path)) is not None:
+                    record["exit_code"] = exit_code
                 newer = "exit_code" not in record and any(
                     other.get("worker") == record["worker"] and other.get("command") == record["command"]
                     and other.get("staff_id") == record["staff_id"]
@@ -1274,6 +1386,7 @@ def _reap_orphans_locked(runs: Path, worker: str = "", *, only: Path | None = No
                                               else ORPHAN_RESULT_PENDING)
                 record.update(status="finished", ended="supervisor gone", completion_pending=True)
                 record = _write_record_locked(path, record)
+                path.with_suffix(".exit").unlink(missing_ok=True)
             result.queue_completion(path)
             result.run_ids.append(record["run_id"])
         except (SystemExit, worker_lifecycle.WorkerStateUnreadable) as error:
@@ -1366,7 +1479,7 @@ def _replay_completion(path: Path, record: RunRecord, *,
                 current.get("completion_pending") is True
                 and current.get("delivery", "").startswith(UNCONFIRMED_WORKER_RESULT)):
             return CompletionReplay.RETRY
-    except (conf.Unusable, SupervisorCancelled):
+    except conf.Unusable:
         raise
     except (Exception, SystemExit) as error:
         detail = " ".join(str(error).splitlines())
@@ -1588,7 +1701,7 @@ def _complete_worker_dispatch(record: RunRecord, pane_wait: CompletionPaneWait) 
     return CompletionReplay.HANDLED
 
 
-_RUN_FILES = ("{}.log", "{}.stop-staged",
+_RUN_FILES = ("{}.log", "{}.stop-staged", "{}.exit", "{}.command-active",
               "{}" + CONFIRMED_STOP_SUFFIX, "{}" + PENDING_STOP_SUFFIX,
               "{}" + process_stop.RUN_SLICE_RECORD_SUFFIX, "{}.json")
 _RUN_LOCKS = ("{}.completion.lock", ".{}.delivery.lock", ".{}.transport.lock", ".{}.alert.lock", ".{}.retry.lock",
@@ -1642,11 +1755,15 @@ def _decode_prune_transcript_line(line: bytes) -> object:
     try:
         return cast(object, json.loads(line))
     except (ValueError, RecursionError):
+        from scripts.production import worker_admission
+
         return worker_admission.TornTranscriptRecord()
 
 
 def _prune_transcript_records(transcript: BinaryIO) -> Generator[dict[str, object] | worker_admission.TornTranscriptRecord]:
     """Read complete records with the same positions as the delivery cursor."""
+    from scripts.production import worker_admission
+
     read_line = partial(cancellation.interruptible, transcript.readline)
     for line in iter(read_line, b""):
         if not line.endswith(b"\n"):
@@ -1659,6 +1776,8 @@ def _prune_transcript_records(transcript: BinaryIO) -> Generator[dict[str, objec
 
 
 def _is_final_reply(entry: dict[str, object] | worker_admission.TornTranscriptRecord) -> bool:
+    from scripts.production import worker_admission
+
     return (isinstance(entry, dict) and entry.get("isSidechain") is not True
             and worker_admission.transcript_entry(entry, set()).startswith("assistant:\n"))
 
@@ -2670,10 +2789,11 @@ def _run_is_pending(path: Path, raw: dict[str, object], supervisor_owns: Callabl
         return True
     if raw.get("status") != "running":
         return False
-    if supervisor_owns(pid):
+    if (_supervisor_alive(path, raw) if raw.get("shell_waiter") is True else supervisor_owns(pid)):
         return True
     _recover_indexed_stop(path, raw)
-    return raw.get("stop_pass_requested") is True and not _command_has_ended(raw, pid)
+    return (raw.get("stop_pass_requested") is True or path.with_suffix(COMMAND_ACTIVE_SUFFIX).exists()) \
+        and not _command_has_ended(raw, pid)
 
 
 def _live_runs(runs: Path, owns: Callable[[dict[str, object]], bool],
@@ -2746,6 +2866,8 @@ def resume_context(runs: Path, worker: str) -> str:
 
 
 def _start_refusal(run: Path) -> str:
+    from scripts.direct import recorder_state
+
     path = run / unit_runs.STATE_FILE
     try:
         state = recorder_state.read_state(path)
@@ -2808,7 +2930,7 @@ def _verify_command_pin(command: list[str]) -> verify_script_pin.VerifyScriptPin
     return verify_script_pin.UnpinnedVerify.NO_PIN
 
 
-def _launch_supervisor(record: Path, log: IO[bytes], cwd: str, *,
+def _launch_supervisor(record: Path, log: IO[bytes], cwd: str, retry_delay: float, *,
                        ready_fd: int = -1, pin: verify_script_pin.VerifyScriptPin | None = None) -> subprocess.Popen[bytes]:
     script = Path(__file__).resolve()
     environment = dict(os.environ)
@@ -2817,7 +2939,8 @@ def _launch_supervisor(record: Path, log: IO[bytes], cwd: str, *,
         environment[PIN_READY_FD] = str(ready_fd)
     if pin is not None:
         environment.update(pin.environment())
-    return subprocess.Popen([str(script.parents[1] / "lib/py"), str(script), "supervise", str(record)],
+    waiter = script.with_name("detached_wait.sh")
+    return subprocess.Popen([str(waiter), str(record), str(retry_delay)],
                             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                             start_new_session=True, cwd=cwd, env=environment,
                             pass_fds=(ready_fd,) if ready_fd >= 0 else ())
@@ -2827,13 +2950,13 @@ class PinnedSupervisorStartFailed(RuntimeError):
     """The launcher did not confirm that it owns the script copy."""
 
 
-def _launch_pinned_supervisor(record: Path, log: IO[bytes], cwd: str,
+def _launch_pinned_supervisor(record: Path, log: IO[bytes], cwd: str, retry_delay: float,
                               pin: verify_script_pin.VerifyScriptPin) -> subprocess.Popen[bytes]:
     """Wait for the supervisor to accept the script copy before Verify exits."""
     read_fd, write_fd = os.pipe()
     try:
         try:
-            supervisor = _launch_supervisor(record, log, cwd, ready_fd=write_fd, pin=pin)
+            supervisor = _launch_supervisor(record, log, cwd, retry_delay, ready_fd=write_fd, pin=pin)
         finally:
             os.close(write_fd)
         readable, _, _ = select.select([read_fd], [], [], DETACHED_RUN_START_GRACE_SECS)
@@ -2847,7 +2970,9 @@ def _launch_pinned_supervisor(record: Path, log: IO[bytes], cwd: str,
 
 
 def _build_item(value: str | None, command: list[str], kind: DetachedRunKind, run: Path) -> ItemRecord | None:
-    from scripts.lib.build_steps import StepJob, VerifyCommand, build_call_arguments, command_job, verify_command
+    from scripts.lib.build_steps import (
+        OtherCommand, StepJob, VerifyCommand, build_call_arguments, command_job, parse_command_program, verify_command,
+    )
 
     program = parse_command_program(command)
     name, arguments = ("", ()) if isinstance(program, OtherCommand) else program
@@ -2896,8 +3021,11 @@ def command_start(args: argparse.Namespace) -> int:
     requested_name = str(getattr(args, "to", "") or "")
     environment = dict(os.environ)
     call = int(getattr(args, "session_call", 0) or 0)
-    if call and not environment.get("CODEX_THREAD_ID") and not session_call.typed_by_session(call):
-        return NOT_A_DETACHED_WORKER
+    if call and not environment.get("CODEX_THREAD_ID"):
+        from scripts.lib import session_call
+
+        if not session_call.typed_by_session(call):
+            return NOT_A_DETACHED_WORKER
     caller = caller_from_environment(environment)
     if isinstance(caller, ReadOnlyReviewerCaller):
         print(f"detached_runs: {caller.name} is a read-only worker. Send run work to a worker with write access.",
@@ -2928,6 +3056,8 @@ def command_start(args: argparse.Namespace) -> int:
     label = str(getattr(args, "label", "") or "") or " ".join(command)
     kind = cast(DetachedRunKind, args.kind)
     from scripts.build_queue.admission_records import CopyError
+    from scripts.direct import recorder_state
+    from scripts.production import worker_admission
 
     try:
         item = _build_item(cast(str | None, getattr(args, "item", None)), command, kind, Path(session_dir))
@@ -2978,7 +3108,8 @@ def command_start(args: argparse.Namespace) -> int:
                 print(f"detached_runs: {legacy}: a matching run has no owner staff ID; started nothing", file=sys.stderr)
                 return 2
             try:
-                limit = conf.read("detached_runs").whole("live_run_limit")
+                settings = conf.read("detached_runs")
+                limit = settings.whole("live_run_limit")
             except conf.Unusable as error:
                 print(f"detached_runs: {error}", file=sys.stderr)
                 return 2
@@ -2990,6 +3121,11 @@ def command_start(args: argparse.Namespace) -> int:
                       + "Wait for a run's result; it arrives as your next message. "
                       + "Or put more files in one run.", file=sys.stderr)
                 return LIVE_RUN_LIMIT_REACHED
+            try:
+                retry_delay = settings.number("result_push_retry_seconds")
+            except conf.Unusable as error:
+                print(f"detached_runs: {error}", file=sys.stderr)
+                return 2
             run_id = f"{time.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}-{secrets.token_hex(2)}"
             if isinstance(target, PaneRunSeat):
                 run_id += f"@{identity}"
@@ -3001,6 +3137,7 @@ def command_start(args: argparse.Namespace) -> int:
                 "kind": kind.value,
                 "log": str(log_path), "started_at": time.time(), "pid": 0,
                 "director_dir": director_dir, "done_message_file": done_file, "tree_key": tree_key,
+                "shell_waiter": True,
             }
             if item is not None:
                 record["item"] = item.payload()
@@ -3022,14 +3159,21 @@ def command_start(args: argparse.Namespace) -> int:
             with log_path.open("ab") as log:
                 if isinstance(pin, verify_script_pin.VerifyScriptPin):
                     try:
-                        supervisor = _launch_pinned_supervisor(record_path, log, cwd, pin)
+                        supervisor = _launch_pinned_supervisor(record_path, log, cwd, retry_delay, pin)
                     except (OSError, PinnedSupervisorStartFailed) as error:
                         record_path.unlink(missing_ok=True)
                         print(f"detached_runs: {error}; see {log_path}", file=sys.stderr)
                         return PINNED_SUPERVISOR_START_FAILED
                 else:
-                    supervisor = _launch_supervisor(record_path, log, cwd)
+                    try:
+                        supervisor = _launch_supervisor(record_path, log, cwd, retry_delay)
+                    except OSError:
+                        record_path.unlink(missing_ok=True)
+                        raise
             record["pid"] = supervisor.pid
+            started = process_start.process_start(supervisor.pid)
+            if isinstance(started, process_start.Started):
+                record["supervisor_started"] = started.start
             try:
                 _ = _write_record(record_path, record)
             except (OSError, SystemExit) as error:
@@ -3051,10 +3195,6 @@ def command_start(args: argparse.Namespace) -> int:
     except (OSError, ValueError, recorder_state.OldRecorderState) as error:
         print(f"detached_runs: could not prune finished runs in {runs}: {error}", file=sys.stderr)
     return 0
-
-
-def _exit_status(returncode: int) -> int:
-    return 128 - returncode if returncode < 0 else returncode
 
 
 def _cut_line(line: str) -> str:
@@ -3369,7 +3509,9 @@ def _prepare_result_delivery(record: RunRecord, result: CommandResult, *,
     if done_file and exit_code not in (0, SUPERSEDED_STATUS, TREE_CHANGED_STATUS) and not record.get("stop_reason"):
         return _save_delivery(path, _success_only_delivery(result))
     from scripts.herdr import worker_panes
-    from scripts.message import send
+    from scripts.direct import recorder_state
+    from scripts.message import send, send_budget, session_send
+    from scripts.production import worker_admission
     from scripts.production.production_doc import EnrolledPaths, ProductionPathsError
 
     marker = f"Detached run: {record['run_id']}"
@@ -3915,6 +4057,8 @@ def _needs_external_result_delivery(record: RunRecord) -> bool:
 
 
 def _result_retry_pending(record: RunRecord) -> bool:
+    if record.get("delivery") == WORKER_BLOCKED_RESULT and record.get("blocked_notice_accepted"):
+        return False
     if (record.get("push_alert_delivery") or _needs_push_retry(record) or _awaits_pane_receipt(record)
             or _needs_stopped_result_completion(record)):
         return True
@@ -3937,6 +4081,8 @@ def _resume_orphan_result(path: Path, *, replay_completion: bool = False) -> Non
     if (record is None or record["status"] != "finished" or not (replay_completion or _result_retry_pending(record))
             or _supervisor_alive(path, record)):
         return
+    from threading import Thread
+
     script = Path(__file__).resolve()
     command = [str(script.parents[1] / "lib/py"), str(script), "deliver-deferred", str(path)]
     if replay_completion:
@@ -3981,7 +4127,8 @@ def _send_staged_push_alert(path: Path, *, check_receipt: bool = False) -> None:
 def _send_failed_push_alert(path: Path, record: RunRecord, *, check_receipt: bool) -> None:
     """Send the staged alert without the worker or delivery lock."""
     from scripts.herdr import worker_panes
-    from scripts.message import send
+    from scripts.message import send, send_budget, session_send
+    from scripts.production import worker_admission
 
     delivery = record.get("push_alert_delivery", "")
     state = ("Result delivery is unconfirmed. The result may have arrived."
@@ -4046,6 +4193,8 @@ def _send_failed_push_alert(path: Path, record: RunRecord, *, check_receipt: boo
 
 
 def _report_push_alert_failure(path: Path, error: Exception | SystemExit, *, attempted_send: bool) -> None:
+    from scripts.production import worker_admission
+
     detail = " ".join(str(error).splitlines())
     staff_absent = isinstance(error, staff.StaffAbsent)
     if staff_absent:
@@ -4159,84 +4308,97 @@ class SupervisedResultPruned(Enum):
     REMOVED = "the run record was pruned"
 
 
-def _retry_result_delivery(path: Path) -> RunRecord | SupervisedResultPruned:
-    """Retry this run's delivery after releasing the completion lock."""
-    from scripts.herdr import worker_panes
+class RetryResultDelivery(Enum):
+    AGAIN = "retry after a delay"
+    NOW = "start the next alert attempt"
 
-    settings = conf.read("detached_runs")
-    limit = settings.whole("result_push_retries")
-    delay = settings.number("result_push_retry_seconds")
-    while True:
-        try:
-            record = _read_record_if_present(path)
-            if record is None:
-                return SupervisedResultPruned.REMOVED
-            if record.get("delivery") == WORKER_BLOCKED_RESULT and record.get("blocked_notice_accepted"):
-                return record
-            retries = record.get("push_retries", 0)
-            staged_alert = bool(record.get("push_alert_delivery"))
-            relay_retry = not (_needs_pane_input_retry(record) or _awaits_pane_receipt(record)
-                               or _needs_stopped_result_completion(record))
-            if relay_retry and not staged_alert and not _needs_push_retry(record):
-                return record
-            if relay_retry and (staged_alert or retries >= limit):
-                _alert_failed_push(path, check_receipt=staged_alert)
-                current = _read_record_if_present(path)
-                if current is None:
-                    return SupervisedResultPruned.REMOVED
-                if current.get("push_alert_delivery"):
-                    if not current.get("push_alert_failed_sends"):
-                        time.sleep(delay)
-                    continue
-                if _needs_pane_input_retry(current) or _awaits_pane_receipt(current):
-                    continue
-                return current
-        except conf.Unusable:
-            raise
-        except (OSError, ValueError, SystemExit) as error:
-            detail = " ".join(str(error).splitlines())
-            print(f"detached_runs: {path.stem}: result retry record is unavailable: {detail}", file=sys.stderr)
-            time.sleep(delay)
-            continue
-        time.sleep(delay)
-        try:
-            current = _read_record_if_present(path)
-            if current is None:
-                return SupervisedResultPruned.REMOVED
-            if _awaits_pane_receipt(current):
-                with _result_transport_claim(path) as claimed:
-                    if not claimed:
-                        continue
-                    try:
-                        with worker_panes.worker_id_lock(staff.StaffId(current["staff_id"])):
-                            follow_up = _check_pane_attempt(path, current, staff.snapshot())
-                    except BlockingIOError:
-                        continue
-                _send_staged_push_alert(path, check_receipt=True)
-                if follow_up is PaneAttemptFollowUp.WORKER_GONE:
+
+def _relay_only_retry(record: RunRecord) -> bool:
+    return not (_needs_pane_input_retry(record) or _awaits_pane_receipt(record)
+                or _needs_stopped_result_completion(record))
+
+
+def _alert_due(record: RunRecord, limit: int) -> bool:
+    return _relay_only_retry(record) and bool(
+        record.get("push_alert_delivery") or record.get("push_retries", 0) >= limit)
+
+
+def _retry_result_delivery_once(path: Path, *, before_send: Callable[[], None] | None = None
+                                ) -> RunRecord | SupervisedResultPruned | RetryResultDelivery:
+    """Attempt one result retry after the completion lock is released."""
+    limit = conf.read("detached_runs").whole("result_push_retries")
+    record = _read_record_if_present(path)
+    if record is None:
+        return SupervisedResultPruned.REMOVED
+    if not _result_retry_pending(record):
+        return record
+    alert_due = _alert_due(record, limit)
+    if not alert_due and before_send is not None:
+        before_send()
+    try:
+        record = _read_record_if_present(path)
+        if record is None:
+            return SupervisedResultPruned.REMOVED
+        if not _result_retry_pending(record):
+            return record
+        relay_retry = _relay_only_retry(record)
+        if alert_due:
+            _alert_failed_push(path, check_receipt=bool(record.get("push_alert_delivery")))
+        elif _awaits_pane_receipt(record):
+            from scripts.herdr import worker_panes
+
+            with _result_transport_claim(path) as claimed:
+                if not claimed:
+                    return RetryResultDelivery.AGAIN
+                try:
+                    with worker_panes.worker_id_lock(staff.StaffId(record["staff_id"])):
+                        follow_up = _check_pane_attempt(path, record, staff.snapshot())
+                except BlockingIOError:
+                    return RetryResultDelivery.AGAIN
+            _send_staged_push_alert(path, check_receipt=True)
+            if follow_up is PaneAttemptFollowUp.WORKER_GONE:
+                current = _read_record(path)
+                if not current.get("push_alert_delivery"):
+                    return current
+        elif _needs_stopped_result_completion(record):
+            _ = _finish_record(path, record)
+            _send_staged_push_alert(path, check_receipt=True)
+        else:
+            delivery = deliver(record, command_result(record))
+            if delivery == PARKED_WORKER_RESULT:
+                _ = _finish_record(path, record)
+            if relay_retry and _result_push_failed(delivery) and not _pane_submission_not_started(delivery):
+                with record_lock(path):
                     current = _read_record(path)
-                    if not current.get("push_alert_delivery"):
-                        return current
-            elif (_needs_stopped_result_completion(current) or _needs_pane_input_retry(current)
-                  or (relay_retry and _needs_push_retry(current))):
-                if _needs_stopped_result_completion(current):
-                    _ = _finish_record(path, current)
-                else:
-                    delivery = deliver(current, command_result(current))
-                    if delivery == PARKED_WORKER_RESULT:
-                        _ = _finish_record(path, current)
-                    if relay_retry and _result_push_failed(delivery) and not _pane_submission_not_started(delivery):
-                        with record_lock(path):
-                            updated = _read_record(path)
-                            if updated.get("delivery") == delivery and _needs_push_retry(updated):
-                                updated["push_retries"] = updated.get("push_retries", 0) + 1
-                                write_text_atomic(path, json.dumps(updated, indent=2, sort_keys=True))
-                _send_staged_push_alert(path, check_receipt=True)
-        except conf.Unusable:
-            raise
-        except (Exception, SystemExit) as error:
-            detail = " ".join(str(error).splitlines())
-            print(f"detached_runs: {path.stem}: result retry failed: {detail}", file=sys.stderr)
+                    if current.get("delivery") == delivery and _needs_push_retry(current):
+                        current["push_retries"] = current.get("push_retries", 0) + 1
+                        write_text_atomic(path, json.dumps(current, indent=2, sort_keys=True))
+            _send_staged_push_alert(path, check_receipt=True)
+        current = _read_record_if_present(path)
+        if current is None:
+            return SupervisedResultPruned.REMOVED
+        if not _result_retry_pending(current):
+            return current
+        if _alert_due(current, limit) and (not alert_due or current.get("push_alert_failed_sends")):
+            return RetryResultDelivery.NOW
+        return RetryResultDelivery.AGAIN
+    except conf.Unusable:
+        raise
+    except (Exception, SystemExit) as error:
+        detail = " ".join(str(error).splitlines())
+        print(f"detached_runs: {path.stem}: result retry failed: {detail}", file=sys.stderr)
+        return RetryResultDelivery.AGAIN
+
+
+def _retry_result_delivery(path: Path) -> RunRecord | SupervisedResultPruned:
+    """Retry results of a run whose waiter ended."""
+    pause = partial(time.sleep, conf.read("detached_runs").number("result_push_retry_seconds"))
+    while isinstance(result := _retry_result_delivery_once(path, before_send=pause), RetryResultDelivery):
+        if result is RetryResultDelivery.AGAIN:
+            current = _read_record_if_present(path)
+            if current is not None and _alert_due(current, conf.read("detached_runs").whole("result_push_retries")):
+                pause()
+    return result
 
 
 def command_deliver(args: argparse.Namespace) -> int:
@@ -4365,73 +4527,105 @@ def scope_prefix(log: Path, environment: dict[str, str], *,
             scope.slice, scope.unit]
 
 
-def _run(command: list[str], environment: dict[str, str], log: Path) -> int:
-    """Publish the command identity and group, then run the command in its own session.
+def command_accept_pin(_args: argparse.Namespace) -> int:
+    """Accept the Verify pin before start releases the attached owner."""
+    ready_fd = int(os.environ[PIN_READY_FD])
+    pin = verify_script_pin.from_code_root(Path(__file__).resolve().parents[2])
+    with os.fdopen(ready_fd, "wb", buffering=0) as ready, defer_cleanup_signals():
+        if not isinstance(pin, verify_script_pin.VerifyScriptPin):
+            raise ValueError("The waiter has no Verify script copy")
+        pin.take_detached_ownership()
+        _ = ready.write(b"1")
+    return 0
 
-    A stop leaves the supervisor alive to record and deliver the result.
-    The gate input stays open until the command ends.
-    The supervisor saves the slice cleanup intent before it releases the watcher.
-    """
-    script = Path(__file__).resolve()
+
+def command_launch(args: argparse.Namespace) -> int:
+    """Publish the command session and exec the command in that session."""
+    path = Path(cast(str, args.record))
+    unscoped = cast(bool, args.unscoped)
+    waiter = os.getppid()
+    os.setsid()
+    with (path.parent / ".start.lock").open("a") as admission:
+        fcntl.flock(admission, fcntl.LOCK_EX)
+        with record_lock(path):
+            record = _read_record(path)
+            if record["status"] != "running" or record["pid"] not in (0, waiter) or record.get("stop_reason"):
+                return 125
+            started = process_start.process_start(os.getpid())
+            owner = process_start.process_start(waiter)
+            if (os.getppid() != waiter or not isinstance(started, process_start.Started)
+                    or not isinstance(owner, process_start.Started)
+                    or record.get("supervisor_started", owner.start) != owner.start):
+                print("detached_runs: the command or waiter identity is unavailable", file=sys.stderr)
+                return 125
+            try:
+                kind = DetachedRunKind(record.get("kind", DetachedRunKind.DETECT))
+            except ValueError:
+                kind = DetachedRunKind.DETECT
+            environment = dict(os.environ)
+            prefix = [] if unscoped else scope_prefix(Path(record["log"]), environment, kind=kind)
+            _ = record.pop("copies_source_released", None)
+            _ = record.pop("scope_attempted", None)
+            if prefix:
+                record["scope_attempted"] = True
+            record.update(pid=waiter, supervisor_started=owner.start, completion_after_slice_cleanup=True,
+                          command_pid=os.getpid(), command_group=os.getpgrp(), command_started=started.start)
+            _ = atomic_file.create_text_atomic(path.with_suffix(COMMAND_ACTIVE_SUFFIX), "")
+            write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
+
+    command = command_to_exec(record, path, environment, prefix)
+    for number in (*CANCELLATION_SIGNALS, signal.SIGPIPE):
+        _ = signal.signal(number, signal.SIG_DFL)
     try:
-        with log.open("ab") as output:
-            child = subprocess.Popen(["/bin/sh", "-c", COMMAND_GATE, "detached-command",
-                                      str(script.parents[1] / "lib/py"), str(script), *command],
-                                     env=environment, start_new_session=True, bufsize=0,
-                                     stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT)
-    except OSError as exc:
-        with log.open("a", encoding="utf-8") as output:
-            _ = output.write(f"detached_runs: command did not start: {exc}\n")
+        os.execvpe(command[0], command, environment)
+    except OSError as error:
+        print(f"detached_runs: command did not start: {error}", file=sys.stderr)
         return 127
 
-    assert child.stdin is not None
-    path = Path(environment["UNIT_DETACHED_RECORD"])
-    with child.stdin as gate:
-        try:
-            started = process_start.process_start(child.pid)
-            if not isinstance(started, process_start.Started):
-                with log.open("a", encoding="utf-8") as output:
-                    _ = output.write("detached_runs: command identity is unavailable; command did not start\n")
-                # The gate shell reads the end of its input and exits 125.
-                gate.close()
-            else:
-                with record_lock(path):
-                    record = _read_record(path)
-                    _ = record.pop("copies_source_released", None)
-                    record.update(command_pid=child.pid, command_group=os.getpgid(child.pid),
-                                  command_started=started.start)
-                    supervisor = process_start.process_start(os.getpid())
-                    if isinstance(supervisor, process_start.Started):
-                        record["supervisor_started"] = supervisor.start
-                        record["completion_after_slice_cleanup"] = True
-                    write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
-                _send_gate_line(gate, b"start\n")
-            exit_code = _exit_status(child.wait())
-        except SupervisorCancelled as cancelled:
-            with contextlib.suppress(ProcessLookupError):
-                process_group.send_process_group(child.pid, signal.SIGTERM)
-            try:
-                _ = child.wait(timeout=DETACHED_RUN_START_GRACE_SECS)
-            except subprocess.TimeoutExpired:
-                with contextlib.suppress(ProcessLookupError):
-                    process_group.send_process_group(child.pid, signal.SIGKILL)
-                _ = child.wait()
-            with record_lock(path):
-                record = _read_record(path)
-                _ = record.setdefault("stop_reason", SUPERVISOR_GONE_REASON)
-                write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
-            exit_code = cast(int, cancelled.code)
-        if not gate.closed:
-            _ = _checkpoint_command_exit(path, exit_code, scoped_only=True)
-            _send_gate_line(gate, b"done\n")
-    return exit_code
+
+def command_to_exec(record: RunRecord, path: Path, environment: dict[str, str], prefix: list[str]) -> list[str]:
+    """Prepare the command and its environment before exec."""
+    from scripts.lib.python_startup.sitecustomize import startup_pythonpath
+
+    command = record["command"]
+    pin = verify_script_pin.from_code_root(Path(__file__).resolve().parents[2])
+    if isinstance(pin, verify_script_pin.VerifyScriptPin) and (pin.folder / ".detached").is_file():
+        if command[:2] != ["bash", str(pin.repository / verify_script_pin.VERIFY_ENTRY)]:
+            raise ValueError("The detached command does not match its Verify script copy")
+        command = [command[0], str(pin.folder / verify_script_pin.VERIFY_ENTRY), *command[2:]]
+    if prefix:
+        command = prefix + _place_command_in_run_slice(command)
+    _ = environment.pop(process_stop.DETACHED_SLICE_ENV, None)
+    environment["PYTHONPATH"] = startup_pythonpath(environment.get("PYTHONPATH", ""))
+    environment.update({
+        "UNIT_DETACHED_RUN": "1",
+        "UNIT_RUN_DIR": record["session_dir"],
+        "UNIT_TEAM_ROLE": record["worker"].rsplit("-", 1)[-1],
+        "UNIT_DETACHED_RECORD": str(path.resolve()),
+        "BUILDLOG_OWNER_STAFF_ID": record["staff_id"],
+    })
+    if "item" in record:
+        from scripts.copies.copies import item_environment
+
+        environment.update(item_environment(_recorded_item(record["item"])))
+    return command
 
 
-def _checkpoint_command_exit(path: Path, exit_code: int, *, scoped_only: bool = False) -> RunRecord:
+def _saved_exit_status(path: Path) -> int | None:
+    try:
+        text = path.with_suffix(".exit").read_text().strip()
+    except FileNotFoundError:
+        return None
+    if not text.isascii() or not text.isdecimal() or len(text) > 3 or int(text) > 255:
+        raise ValueError(f"{path.stem}: invalid command exit status")
+    return int(text)
+
+
+def _checkpoint_command_exit(path: Path, exit_code: int) -> RunRecord:
     """Save the exit status and any cleanup that must finish before delivery."""
     with record_lock(path):
         record = _read_record(path)
-        if record["status"] == "finished" or (scoped_only and not _has_saved_cgroup(record)):
+        if record["status"] == "finished" or "finished_at" in record:
             return record
         updated = record.copy()
         updated["exit_code"] = exit_code
@@ -4455,57 +4649,6 @@ def _save_finish_time(path: Path) -> RunRecord:
         return record
 
 
-def _send_gate_line(gate: IO[bytes], line: bytes) -> None:
-    """A group stop can end the gate shell and its watcher before they read."""
-    with contextlib.suppress(BrokenPipeError):
-        _ = gate.write(line)
-
-
-class CompletionSourceLoader(SourceFileLoader):
-    """Load the source that existed before the command ran."""
-
-    def __init__(self, name: str, path: Path, source: bytes) -> None:
-        super().__init__(name, str(path))
-        self.source: bytes = source
-
-    @override
-    def get_code(self, fullname: str) -> CodeType:
-        return compile(self.source, self.get_filename(fullname), "exec", dont_inherit=True)
-
-
-class CompletionSources(MetaPathFinder):
-    """Keep deferred imports on the same source as the completion handler."""
-
-    def __init__(self, root: Path) -> None:
-        self.modules: dict[str, CompletionSourceLoader] = {}
-        for path in root.rglob("*.py"):
-            parts = path.relative_to(root).with_suffix("").parts
-            module = ".".join(("scripts", *(parts[:-1] if path.stem == "__init__" else parts)))
-            if module not in sys.modules and not path.stem.startswith("test_"):
-                self.modules[module] = CompletionSourceLoader(module, path, path.read_bytes())
-
-    @override
-    def find_spec(self, fullname: str, path: Sequence[str] | None = None,
-                  target: ModuleType | None = None) -> ModuleSpec | None:
-        loader = self.modules.get(fullname)
-        return spec_from_file_location(fullname, loader.path, loader=loader) if loader is not None else None
-
-
-@contextlib.contextmanager
-def _completion_sources(root: Path, record_path: Path) -> Generator[None]:
-    # Keep module paths intact for code that uses __file__ to find data.
-    sources = CompletionSources(root)
-    supervisor = _SUPERVISED_RECORD.set(record_path)
-    sys.meta_path.insert(0, sources)
-    try:
-        for module in ("scripts.herdr.turn_end", "scripts.direct.assign", "scripts.message.send"):
-            _ = import_module(module)
-        yield
-    finally:
-        sys.meta_path.remove(sources)
-        _SUPERVISED_RECORD.reset(supervisor)
-
-
 def _finish_command_slice(path: Path, run_slice: process_stop.RunSliceIdentity) -> None:
     grace, kill_grace = _scope_stop_graces()
     with _scope_stop_lock(path, blocking=True):
@@ -4520,248 +4663,155 @@ def _finish_command_slice(path: Path, run_slice: process_stop.RunSliceIdentity) 
         _finish_slice_stop(path, run_slice, ended=ended, grace=grace, kill_grace=kill_grace, cleanup=not committed)
 
 
-class SupervisorCancelled(SystemExit):
-    """A signal stopped the pinned supervisor."""
+def _finish_stopped_group(path: Path, record: RunRecord) -> None:
+    """Give a stopped group time to end after its leader exits."""
+    if not record.get("stop_reason") or not record.get("command_group") or _stopped_group_has_ended(record):
+        return
+    grace, kill_grace = _scope_stop_graces()
+    deadline = time.monotonic() + grace + kill_grace
+    with cancellation.deferred_stops():
+        while not _stopped_group_has_ended(record):
+            cancellation.check()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                with record_lock(path):
+                    current = _read_record(path)
+                    current["scope_error"] = "the command group did not end within the stop grace"
+                    _ = _write_record_locked(path, current)
+                return
+            cancellation.interruptible(partial(time.sleep, min(0.25, remaining)))
 
 
-def _cancel_supervisor(number: int, _frame: object) -> None:
-    for signum in CANCELLATION_SIGNALS:
-        _ = signal.signal(signum, signal.SIG_IGN)
-    cancellation.stop(SupervisorCancelled(128 + number))
-
-
-def _remove_supervisor_pin(pin: verify_script_pin.VerifyScriptPin) -> None:
+def _finish_without_owner(path: Path, record: RunRecord) -> bool:
+    """Keep the result when the owner and its stop relay no longer exist."""
     try:
-        pin.remove()
-    except SupervisorCancelled as cancelled:
-        if pin.folder.exists():
-            number = signal.Signals(cast(int, cancelled.code) - 128)
-            pin.report_retained(f"cleanup interrupted by {number.name}")
-        raise
+        membership = staff.snapshot()
+    except staff.StaffUnreadable:
+        return False
+    if not isinstance(_run_owner(record, membership), RunOwnerUnavailable):
+        return False
+    if record.get("self_stop"):
+        from scripts.production import worker_admission
+
+        try:
+            _ = worker_admission.parent(membership, run=Path(record["director_dir"] or record["session_dir"]))
+            return False
+        except worker_admission.RunOwnerUnavailable:
+            pass
+    with record_lock(path):
+        current = _read_record(path)
+        current.update(status="finished", completion_pending=False)
+        delivery = current.get("delivery", "")
+        if not delivery or _worker_result_pending(delivery):
+            current["delivery"] = "nothing delivered: the run has no staff row"
+            _ = current.pop("push_alert_delivery", None)
+        _ = _write_record_locked(path, current)
+    return True
 
 
-def command_supervise(args: argparse.Namespace) -> int:
-    record_path = Path(str(getattr(args, "record", "")))
-    pin = verify_script_pin.from_code_root(Path(__file__).resolve().parents[2])
-    with contextlib.ExitStack() as cleanup:
-        ready_fd = int(os.environ.pop(PIN_READY_FD, "-1"))
-        if ready_fd >= 0:
-            with os.fdopen(ready_fd, "wb", buffering=0) as ready, defer_cleanup_signals():
-                if not isinstance(pin, verify_script_pin.VerifyScriptPin):
-                    raise ValueError("The supervisor has no Verify script copy")
-                for number in CANCELLATION_SIGNALS:
-                    previous = signal.signal(number, _cancel_supervisor)
-                    _ = cleanup.callback(signal.signal, number, previous)
-                pin.take_detached_ownership()
-                _ = cleanup.callback(_remove_supervisor_pin, pin)
-                _ = ready.write(b"1")
-        else:
-            pin = verify_script_pin.UnpinnedVerify.NO_PIN
-        with (record_path.parent / ".start.lock").open("a") as admission:
-            fcntl.flock(admission, fcntl.LOCK_EX)
-            record = _read_record(record_path)
-            if record["pid"] == 0:
-                record["pid"] = os.getpid()
-                record = _write_record(record_path, record)
-        command = record["command"]
-        if isinstance(pin, verify_script_pin.VerifyScriptPin):
-            if command[:2] != ["bash", str(pin.repository / verify_script_pin.VERIFY_ENTRY)]:
-                raise ValueError("The detached command does not match its Verify script copy")
-            command = [command[0], str(pin.folder / verify_script_pin.VERIFY_ENTRY), *command[2:]]
-        return _supervise(record_path, record, command)
-
-
-def _supervise(record_path: Path, record: RunRecord, command: list[str]) -> int:
-    environment = dict(os.environ)
-    _ = environment.pop(process_stop.DETACHED_SLICE_ENV, None)
-    environment["PYTHONPATH"] = startup_pythonpath(environment.get("PYTHONPATH", ""))
-    environment.update({
-        "UNIT_DETACHED_RUN": "1",
-        "UNIT_RUN_DIR": record["session_dir"],
-        "UNIT_TEAM_ROLE": record["worker"].rsplit("-", 1)[-1],
-        "UNIT_DETACHED_RECORD": str(record_path.resolve()),
-        "BUILDLOG_OWNER_STAFF_ID": record["staff_id"],
-    })
-    if "item" in record:
-        from scripts.copies.copies import item_environment
-
-        environment.update(item_environment(_recorded_item(record["item"])))
-    log = Path(record["log"])
-    try:
-        kind = DetachedRunKind(record.get("kind", DetachedRunKind.DETECT))
-    except ValueError:
-        kind = DetachedRunKind.DETECT
-    prefix = scope_prefix(log, environment, kind=kind)
-    with _completion_sources(Path(__file__).resolve().parents[1], record_path):
-        command = _place_command_in_run_slice(command) if prefix else command
-        exit_code = _run(prefix + command, environment, log)
-        with record_lock(record_path):
-            record = _recover_staged_pane_stop(record_path, _read_record(record_path))
-            retry_without_scope = bool(prefix) and "command_slice" not in record and not record.get("stop_reason")
-        if retry_without_scope:
-            exit_code = _run(command, environment, log)
-            with record_lock(record_path):
-                record = _recover_staged_pane_stop(record_path, _read_record(record_path))
-        # Deliver before marking finished: a launcher that reads the run as finished closes its inbox
-        # unless the result is already held.
-        record = _checkpoint_command_exit(record_path, exit_code)
-        retry_delay = conf.read("detached_runs").number("result_push_retry_seconds")
+def _finish_command(path: Path, *, first: bool, signaled: bool) -> int:
+    """Finish the saved command or request one more attempt from the waiter."""
+    with record_lock(path):
+        record = _read_record_if_present(path)
+        if record is None:
+            return 0
+        record = _recover_staged_pane_stop(path, record)
+        if signaled and "stop_reason" not in record:
+            record["stop_reason"] = "the waiter received a signal"
+            write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
+        if first and record.get("scope_attempted") and not _has_saved_cgroup(record) and not record.get("stop_reason"):
+            # Do not record the failed scope as the command's exit.
+            _ = record.pop("scope_attempted", None)
+            write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
+            path.with_suffix(".exit").unlink()
+            return FINISH_WITHOUT_SCOPE
+    if record["status"] == "running":
+        exit_code = _saved_exit_status(path)
+        if exit_code is None:
+            print(f"detached_runs: {path.stem}: the command has no saved exit status", file=sys.stderr)
+            return 1
+        record = _checkpoint_command_exit(path, exit_code)
         if run_slice := record.get("command_slice"):
             try:
-                _finish_command_slice(record_path, run_slice)
+                _finish_command_slice(path, run_slice)
             except (OSError, ValueError) as error:
                 print(f"detached_runs: {record['run_id']}: slice cleanup failed: {error}", file=sys.stderr)
                 return 1
-        elif record.get("stop_pass_requested") and not _stopped_group_has_ended(record):
-            grace, kill_grace = _scope_stop_graces()
-            deadline = time.monotonic() + grace + kill_grace
-            stop_grace_elapsed = False
-            with cancellation.deferred_stops():
-                while not _stopped_group_has_ended(record):
-                    cancellation.check()
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        stop_grace_elapsed = True
-                        break
-                    cancellation.interruptible(partial(time.sleep, min(0.25, remaining)))
-            if stop_grace_elapsed:
-                record["scope_error"] = "the command group did not end within the stop grace"
-                record = _write_record(record_path, record)
-        record = _save_finish_time(record_path)
+        else:
+            _finish_stopped_group(path, record)
+        record = _save_finish_time(path)
+        if record.get("shell_waiter") and _finish_without_owner(path, record):
+            return 0
         try:
-            delivery_exit = deliver_in_fresh_process(record_path)
+            delivery_exit = deliver_in_fresh_process(path)
         except conf.Unusable:
             raise
         except (OSError, ValueError) as error:
-            print(f"detached_runs: {record_path.stem}: result delivery is unavailable: {error}", file=sys.stderr)
+            print(f"detached_runs: {path.stem}: result delivery is unavailable: {error}", file=sys.stderr)
             delivery_exit = 1
         if delivery_exit == os.EX_CONFIG:
             return delivery_exit
-        while True:
-            try:
-                current = _read_record_if_present(record_path)
-                if current is None:
-                    return int(bool(record.get("scope_error")))
-                record = current
-                cancelled = _cancels_pass(record)
-                if cancelled:
-                    if (delivery_exit == 0 and record["status"] == "finished"
-                            and record.get("delivery") and not record.get("push_alert_delivery")
-                            and not _worker_result_pending(record.get("delivery", ""))):
-                        return 0
-                    if record["status"] == "running" and not _stopped_group_has_ended(record):
-                        if _has_saved_cgroup(record):
-                            return 1
-                        time.sleep(retry_delay)
-                        continue
-                elif not record.get("delivery"):
-                    # The delivery process saves a checkpoint before it starts a send.
-                    detail = (f"delivery process exited {delivery_exit}" if delivery_exit
-                              else "the delivery process saved no outcome")
-                    _ = _save_delivery(record_path, _result_send_not_started(record, detail), if_current="")
-                completion = _finish_record(record_path, record)
-                break
-            except (conf.Unusable, SupervisorCancelled):
-                raise
-            except (OSError, ValueError, SystemExit) as error:
-                print(f"detached_runs: {record_path.stem}: result completion read failed: {error}", file=sys.stderr)
-                time.sleep(retry_delay)
-        if cancelled and completion == CompletionReplay.RETRY:
-            current = _read_record_if_present(record_path)
-            if current is not None and _needs_stopped_result_completion(current):
-                return 1
-        saved = _retry_result_delivery(record_path)
-        if saved is SupervisedResultPruned.REMOVED:
+        current = _read_record_if_present(path)
+        if current is None:
             return int(bool(record.get("scope_error")))
-        if (saved.get("delivery") != record.get("delivery") and not _worker_result_pending(saved.get("delivery", ""))
-                and _needs_completion(saved)):
-            completion = _finish_record(record_path, saved)
-        if _result_push_failed(saved.get("delivery", "")):
-            return 1
-        if record.get("scope_error"):
-            return 1
-        if cancelled and completion == CompletionReplay.RETRY:
-            return 1
-    return 0
+        record = current
+        if _cancels_pass(record):
+            if record["status"] == "running" and not _stopped_group_has_ended(record):
+                return 1 if _has_saved_cgroup(record) else FINISH_RETRY
+        elif not record.get("delivery"):
+            detail = (f"delivery process exited {delivery_exit}" if delivery_exit
+                      else "the delivery process saved no outcome")
+            _ = _save_delivery(path, _result_send_not_started(record, detail), if_current="")
+        completion = _finish_record(path, record)
+        current = _read_record_if_present(path)
+        if current is None:
+            return int(bool(record.get("scope_error")))
+        if completion == CompletionReplay.RETRY:
+            if record.get("shell_waiter"):
+                return FINISH_RETRY
+            if _needs_stopped_result_completion(current):
+                return 1
+        if _result_retry_pending(current):
+            limit = conf.read("detached_runs").whole("result_push_retries")
+            return FINISH_RETRY_NOW if _alert_due(current, limit) else FINISH_RETRY
+    else:
+        if record.get("shell_waiter") and _result_retry_pending(record) and _finish_without_owner(path, record):
+            return 0
+        saved = _retry_result_delivery_once(path)
+        if saved is RetryResultDelivery.NOW:
+            return FINISH_RETRY_NOW
+        if saved is RetryResultDelivery.AGAIN:
+            return FINISH_RETRY
+        if saved is SupervisedResultPruned.REMOVED:
+            return 0
+        if not _worker_result_pending(saved.get("delivery", "")) and _needs_completion(saved):
+            completion = _finish_record(path, saved)
+            if completion == CompletionReplay.RETRY and saved.get("shell_waiter"):
+                return FINISH_RETRY
+    saved = _read_record_if_present(path)
+    return int(saved is not None and bool(saved.get("scope_error") or _result_push_failed(saved.get("delivery", ""))))
 
 
-def _wait_for_group(command: CommandGroup, deadline: float) -> None:
-    """Wait for the saved command group within the stop grace."""
-    budget = process_start.ProcessReadDeadline(deadline)
-    while time.monotonic() < deadline:
-        leader = _saved_process(command.group, command.started, budget=budget)
-        if isinstance(leader, SavedProcessIdReused):
-            return
-        if isinstance(leader, (process_start.Gone, process_start.Zombie)):
-            if not _group_is_live(command.group, budget=budget):
-                return
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return
-        time.sleep(min(0.05, remaining))
-
-
-def _stop_watched_group(path: Path, watched: CommandGroup) -> None:
-    """Send TERM to the group that the watcher just left."""
-    group_is_live = _group_is_live(watched.group)
-
-    def verify_group() -> CommandGroup | CommandGroupUnverified:
-        record = worker_lifecycle.read_json_object(path)
-        if record.get("status") != "running" or _has_saved_cgroup(record) or _recorded_group(record) != watched:
-            return CommandGroupUnverified()
-        leader = _saved_process(watched.group, watched.started)
-        if isinstance(leader, SavedProcessIdReused):
-            return CommandGroupUnverified()
-        if isinstance(leader, process_start.Unreadable) and not group_is_live:
-            return CommandGroupUnverified()
-        return watched
-
-    with contextlib.suppress(ProcessLookupError):
-        _ = stop_with_reason(path, SUPERVISOR_GONE_REASON, verify_group=verify_group,
-                             signal_group=process_group.send_process_group)
-
-
-def command_supervisor_gone(args: argparse.Namespace) -> int:
-    """Stop the saved scope or command group after the supervisor pipe closes."""
-    path = Path(str(getattr(args, "record", "")))
-    use_pidfd = process_stop.supported()
-    watched_group = None
-    # The watcher inherits the group when the command starts.
-    # Its membership proves the group even if the leader has exited.
-    if not use_pidfd and (command := command_group(path)) is not None and os.getpgrp() == command.group:
-        watched_group = command
-    # Leave the group before TERM.
-    os.setsid()
-
-    def supervisor_is_gone() -> bool:
-        record = _read_record(path)
-        return not _has_saved_cgroup(record) or not _supervisor_alive(path, record)
-
+def command_finish(args: argparse.Namespace) -> int:
+    """Run one completion attempt with the current code."""
+    path = Path(cast(str, args.record)).resolve()
+    owned = _SUPERVISED_RECORD.set(path)
+    status = FINISH_RETRY
     try:
-        if use_pidfd:
-            _ = stop_command(path, SUPERVISOR_GONE_REASON, check=supervisor_is_gone,
-                             stop_pass=False, retry_slice_read=True)
-        elif watched_group is not None:
-            _stop_watched_group(path, watched_group)
-    except OSError as error:
-        print(f"detached_runs: {path.stem}: stop failed: {error}", file=sys.stderr)
-        return 1
-    record = _read_record(path)
-    group_stop = not use_pidfd and bool(record.get("stop_reason"))
-    if group_stop and not _has_saved_cgroup(record) and (command := _recorded_group(record)) is not None:
-        grace, _ = _scope_stop_graces()
-        _wait_for_group(command, time.monotonic() + grace)
-    elif record.get("scope_error") and not _has_saved_cgroup(record):
-        grace, _ = _scope_stop_graces()
-        deadline = time.monotonic() + grace
-        budget = process_start.ProcessReadDeadline(deadline)
-        while time.monotonic() < deadline and not _command_has_ended(record, record["pid"], budget=budget):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            time.sleep(min(0.05, remaining))
-    _ = reap_orphans(str(path.resolve().parent.parent))
-    return 0
+        status = _finish_command(path, first=cast(bool, args.first_attempt), signaled=cast(bool, args.signaled))
+    except conf.Unusable:
+        raise
+    except (OSError, ValueError, SystemExit) as error:
+        print(f"detached_runs: {path.stem}: result completion failed: {error}", file=sys.stderr)
+        status = FINISH_RETRY
+    finally:
+        _SUPERVISED_RECORD.reset(owned)
+        if status not in (FINISH_RETRY, FINISH_RETRY_NOW, FINISH_WITHOUT_SCOPE):
+            path.with_suffix(".exit").unlink(missing_ok=True)
+            pin = verify_script_pin.from_code_root(Path(__file__).resolve().parents[2])
+            if isinstance(pin, verify_script_pin.VerifyScriptPin):
+                pin.remove()
+    return status
 
 
 def command_record_exit(args: argparse.Namespace) -> int:
@@ -4866,12 +4916,17 @@ def main(argv: list[str] | None = None) -> int:
                            help="a Claude call detaches only when its session typed it; else exit 3 (run attached)")
     _ = start.add_argument("command", nargs=argparse.REMAINDER)
     start.set_defaults(handler=command_start)
-    supervise = verbs.add_parser("supervise", help="run one recorded command and deliver its result")
-    _ = supervise.add_argument("record")
-    supervise.set_defaults(handler=command_supervise)
-    gone = verbs.add_parser("supervisor-gone", help="stop and report a run whose supervisor ended first")
-    _ = gone.add_argument("record")
-    gone.set_defaults(handler=command_supervisor_gone)
+    pin = verbs.add_parser("accept-pin", help="accept the Verify script copy")
+    pin.set_defaults(handler=command_accept_pin)
+    launch = verbs.add_parser("launch-command", help="publish the command identity and exec it")
+    _ = launch.add_argument("record")
+    _ = launch.add_argument("--unscoped", action="store_true")
+    launch.set_defaults(handler=command_launch)
+    finish = verbs.add_parser("finish", help="finish a command or attempt one result retry")
+    _ = finish.add_argument("record")
+    _ = finish.add_argument("--first-attempt", action="store_true")
+    _ = finish.add_argument("--signaled", action="store_true")
+    finish.set_defaults(handler=command_finish)
     record_exit = verbs.add_parser("record-exit", help="save a command status without completing its run")
     _ = record_exit.add_argument("--pid", type=int, default=0)
     _ = record_exit.add_argument("record")
@@ -4902,7 +4957,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["supervise"]:
-        for number in CANCELLATION_SIGNALS:
-            _ = signal.signal(number, signal.SIG_DFL)
-    sys.exit(main())
+    status = main()
+    if len(sys.argv) > 1 and sys.argv[1] == "finish" and status == 1:
+        status = FINISH_FAILED
+    sys.exit(status)
