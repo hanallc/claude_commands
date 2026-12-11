@@ -471,6 +471,13 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
         ("test_a_child_that_keeps_the_output_open_does_not_hold_the_run",
          'for entry in Path("/proc").iterdir():'),
     )),
+    *kept_sites("scripts/production/test_merge_checkpoint.py", Access.PROCESS, Effect.READ,
+                "Read the process files of the gate and holder PIDs that the fixture caller reports.", (
+        ("test_a_stop_of_the_caller_scope_leaves_the_bump_gate_running",
+         'self.assertFalse(Path(f"/proc/{held_text}").exists())'),
+        ("test_a_stop_of_the_caller_scope_leaves_the_bump_gate_running",
+         'self.assertIn(f"/{private}/{unit}", Path(f"/proc/{gate_text}/cgroup").read_text())'),
+    )),
     *kept_sites("scripts/production/test_stall_watch.py", Access.PROCESS, Effect.READ,
                 "Read the state of the grandchild that the fixture sender records.", (
         ("test_sender_timeout_kills_a_grandchild_holding_the_output_pipe",
