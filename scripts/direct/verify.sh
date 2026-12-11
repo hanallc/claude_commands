@@ -251,7 +251,7 @@ if [[ -n "${WAIT_RESUME:-}" ]]; then
     resume_end=${WAIT_END:-}
     unset WAIT_END
     source "$resume_file"
-    continue_placement_check "$resume_file" "$resume_end"
+    continue_verify_wait "$resume_file" "$resume_end"
 fi
 
 VERIFY_ENTRY_SCRIPT=${BASH_SOURCE[0]}
@@ -1857,8 +1857,8 @@ run_step() {
         step_state local_noncompiling
     }
     local verify_can_resume_placement=0
-    if [[ "$CMD" == check && -n "${VERIFY_ENTRY_SCRIPT:-}" && "${FUNCNAME[1]:-}" == run &&
-        ( "${FUNCNAME[2]:-main}" == main || "${FUNCNAME[2]:-}" == continue_placement_check ) ]]; then
+    if [[ ( "$CMD" == check || "$CMD" == build ) && -n "${VERIFY_ENTRY_SCRIPT:-}" && "${FUNCNAME[1]:-}" == run &&
+        ( "${FUNCNAME[2]:-main}" == main || "${FUNCNAME[2]:-}" == continue_verify_wait ) ]]; then
         verify_can_resume_placement=1
     fi
     if [[ "${VERIFY_WAIT_RESTORING:-0}" == 1 ]]; then
@@ -4107,7 +4107,7 @@ save_verify_wait_state() (
     } > "$1"
 )
 
-continue_placement_check() {
+continue_verify_wait() {
     local resume_file=$1 end=$2 status=0
     rm -f -- "$resume_file" || true
     SECONDS=$VERIFY_WAIT_SECONDS
@@ -4127,16 +4127,17 @@ continue_placement_check() {
     trap 'verify_interrupted 1' HUP
     VERIFY_WAIT_RESTORING=1
     run "${VERIFY_WAIT_COMMAND[@]}" || status=$?
+    if [[ "$CMD" == build && "$status" == 0 ]]; then print_built_binaries; fi
     exit "$status"
 }
 
-exec_placement_check_wait() {
+exec_verify_placement_wait() {
     local state_file finish stop
     local waiter="$VERIFY_START_DIR/../lib/wait.sh"
     [[ -r "$waiter" ]] || return 1
     state_file=$(mktemp "$HOLD_WAIT_DIR/wait-state.XXXXXX") || return $?
     local VERIFY_WAIT_SECONDS=$SECONDS
-    local VERIFY_WAIT_STATUS_PATH=$1 VERIFY_WAIT_SAMPLE_PATH=$2 VERIFY_WAIT_PENDING_PATH=$3
+    local VERIFY_WAIT_KIND=$1 VERIFY_WAIT_STATUS_PATH=$2 VERIFY_WAIT_SAMPLE_PATH=${3:-} VERIFY_WAIT_PENDING_PATH=${4:-}
     local VERIFY_WAIT_HELPER_INPUT="" VERIFY_WAIT_HELPER_OUTPUT=""
     # Bash closes its coprocess descriptors at exec. Open a new copy of each pipe.
     if [[ -n "${VERIFY_HELPER_INPUT:-}" && -n "${VERIFY_HELPER_OUTPUT:-}" ]]; then
@@ -4383,7 +4384,7 @@ placement_once() {
         cancel_tree_run
     fi
     if [[ "${verify_can_resume_placement:-0}" == 1 && ! -s "$reply_status_file" ]]; then
-        exec_placement_check_wait "$reply_status_file" "$wait_result" "$pending_wait" || true
+        exec_verify_placement_wait placement-request "$reply_status_file" "$wait_result" "$pending_wait" || true
     fi
     wait "$HOLD_WAITER_PID" || status=$?
     if [[ -r "$reply_status_file" ]] && read -r reply_status < "$reply_status_file" && [[ "$reply_status" =~ ^[0-9]+$ ]]; then
@@ -4490,9 +4491,53 @@ take_local_placement() {
 }
 
 route_test() {
+    collect_placement_release_status() {
+        local release_status=$2
+        HOLD_WAITER_PID=""
+        PLACEMENT_CLIENT_ACTIVE=0
+        if [[ -r "$1" ]] && {
+            read -r release_status && read -r ROUTING_WAIT_STARTED && read -r PLACEMENT_EVIDENCE_EPISODE
+        } < "$1" && [[ "$release_status" =~ ^[0-9]+$ ]]; then
+            rm -f -- "$1" || true
+            return "$release_status"
+        fi
+        return "$2"
+    }
+
+    wait_for_verify_placement_release() {
+        if [[ "${verify_can_resume_placement:-0}" != 1 ]]; then
+            wait_for_placement
+            return $?
+        fi
+        local release_file="$HOLD_WAIT_DIR/placement-release-$PLACEMENT_CALL_NUMBER" status=0 monitor=0
+        local placement_previous_job_pid=${!:-}
+        PLACEMENT_CLIENT_ACTIVE=1
+        [[ $- != *m* ]] || monitor=1
+        set -m
+        (
+            local release_status=0
+            wait_for_placement || release_status=$?
+            if printf '%d\n%s\n%s\n' "$release_status" "$ROUTING_WAIT_STARTED" "${PLACEMENT_EVIDENCE_EPISODE:-}" > "$release_file.new"; then
+                mv -f -- "$release_file.new" "$release_file" || true
+            fi
+            exit "$release_status"
+        ) &
+        HOLD_WAITER_PID=$!
+        if [[ "$monitor" == 0 ]]; then set +m; fi
+        if [[ ! -s "$release_file" ]]; then
+            exec_verify_placement_wait placement-release "$release_file" || true
+        fi
+        wait "$HOLD_WAITER_PID" || status=$?
+        collect_placement_release_status "$release_file" "$status"
+    }
+
     local last_decline="" wait_reason="" wait_holder="" name eligibility reason settings platform refresh_source=0
     if [[ "${VERIFY_WAIT_RESTORING:-0}" == 1 ]]; then
         eval "$VERIFY_WAIT_ROUTE"
+        if [[ "$VERIFY_WAIT_KIND" == placement-release ]]; then
+            VERIFY_WAIT_RESTORING=0
+            collect_placement_release_status "$VERIFY_WAIT_STATUS_PATH" 2 || return $?
+        fi
     else
         while IFS=$'\t' read -r name eligibility reason settings platform; do
             if [[ "$eligibility" == excluded && "$settings" != - && "$platform" == macos && "${natedev_followup:-0}" == 0 ]]; then
@@ -4553,7 +4598,10 @@ route_test() {
                 PLACEMENT_TOKEN_CHECK_EPISODE=$PLACEMENT_EPISODE
                 continue
             fi
-            wait_for_placement || return $?
+            if [[ "${verify_can_resume_placement:-0}" == 1 ]]; then
+                VERIFY_WAIT_ROUTE=$(declare -p last_decline wait_reason wait_holder refresh_source)
+            fi
+            wait_for_verify_placement_release || return $?
             continue
         fi
         (( placement_status == 0 )) || return "$placement_status"
