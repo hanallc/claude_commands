@@ -434,7 +434,7 @@ class RecordedGateOutcome:
 def recorded_gate_outcomes(journal: ledger.GateLaunchHistory, start: float, end: float,
                            home: str) -> Iterator[RecordedGateOutcome]:
     """Match recent outcomes to their launches, including launches before the window."""
-    for at, row in journal.window(start, end):
+    for at, row in journal.time_window(start, end):
         result = row.get('result')
         if at >= end or result not in ('finished', EXPIRED_RESULT):
             continue
