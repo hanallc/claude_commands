@@ -1823,6 +1823,20 @@ run() {
 }
 
 run_step() {
+    finish_local_step_wait() {
+        if [[ -n "${TREE_WATCH_DIR:-}" ]]; then
+            cancel_tree_run
+            : > "$TREE_WATCH_DIR/state.tree_changed.workload"
+        fi
+        wait_for_verify_step_group "$RUN_STEP_PID"
+        RUN_STEP_PID=""
+        if [[ -n "$1" && "${CMD:-}" != doc ]]; then
+            VERIFY_COPY_EXECUTED_TREE=$2
+        fi
+        if [[ -n "${PLACEMENT_GRANT_FILE:-}" && -e "$PLACEMENT_GRANT_FILE.outcome" ]]; then apply_placement_outcome; fi
+        if [[ -n "${TREE_WATCH_DIR:-}" ]]; then cancel_tree_run; fi
+        step_state local_noncompiling
+    }
     local -a command=("$@")
     local cargo_index=0 BUILDLOG_VERIFY_POSITION=1
     local linux_coverage=0 coverage_candidate=0
@@ -2020,18 +2034,7 @@ run_step() {
         else
             status=$?
         fi
-        if [[ -n "${TREE_WATCH_DIR:-}" ]]; then
-            cancel_tree_run
-            : > "$TREE_WATCH_DIR/state.tree_changed.workload"
-        fi
-        wait_for_verify_step_group "$RUN_STEP_PID"
-        RUN_STEP_PID=""
-        if [[ -n "$VERIFY_COPY_SOURCE" && "${CMD:-}" != doc ]]; then
-            VERIFY_COPY_EXECUTED_TREE=$VERIFY_COPY_TREE
-        fi
-        if [[ -n "${PLACEMENT_GRANT_FILE:-}" && -e "$PLACEMENT_GRANT_FILE.outcome" ]]; then apply_placement_outcome; fi
-        if [[ -n "${TREE_WATCH_DIR:-}" ]]; then cancel_tree_run; fi
-        step_state local_noncompiling
+        finish_local_step_wait "$VERIFY_COPY_SOURCE" "$VERIFY_COPY_TREE"
         if [[ "$status" == 0 ]]; then
             RUN_LAST_ATTEMPT_KILLED=0
             rm -f "$step_log"
@@ -3246,6 +3249,28 @@ remote_step_kind() {
 }
 
 try_mac_test() {
+    finish_mac_runner_wait() {
+        local runner_status=$1
+        if [[ -n "${TREE_WATCH_DIR:-}" ]]; then
+            : > "$TREE_WATCH_DIR/state.tree_changed.workload"
+            cancel_tree_run
+        fi
+        if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 1 && -n "${MEND_LOG:-}" ]]; then
+            wait "$runner_stdout_pid" || true
+            wait "$runner_stderr_pid" || true
+            cat "$MAC_LOG_FILE" >> "$MEND_LOG" || true
+        elif [[ "$selected_target" == hana-gpu && "$MAC_VERB" == clippy && "$runner_status" == 101 && -n "${CLIPPY_LOG:-}" ]]; then
+            # Drain both streams before the repair check reads the diagnostics.
+            if ! wait "$runner_stdout_pid" || ! wait "$runner_stderr_pid" || ! cat "$MAC_LOG_FILE" >>"$CLIPPY_LOG"; then
+                CLIPPY_DIAGNOSTICS_INCOMPLETE=1
+            fi
+        fi
+        if [[ "$mac_owns_watch" == 1 ]]; then finish_tree_watch; fi
+        trap - INT TERM HUP
+        eval "$caller_traps"
+        MAC_RUNNER_PID=""
+        release_wait_claim || return $?
+    }
     local selected_target selected_is_mac=0
     LAST_TARGET_OUTCOME="" LAST_TARGET_REASON=""
     selected_target=$(target_for_settings "$1")
@@ -3406,25 +3431,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     else
         runner_status=$?
     fi
-    if [[ -n "${TREE_WATCH_DIR:-}" ]]; then
-        : > "$TREE_WATCH_DIR/state.tree_changed.workload"
-        cancel_tree_run
-    fi
-    if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 1 && -n "${MEND_LOG:-}" ]]; then
-        wait "$runner_stdout_pid" || true
-        wait "$runner_stderr_pid" || true
-        cat "$MAC_LOG_FILE" >> "$MEND_LOG" || true
-    elif [[ "$selected_target" == hana-gpu && "$MAC_VERB" == clippy && "$runner_status" == 101 && -n "${CLIPPY_LOG:-}" ]]; then
-        # Drain both streams before the repair check reads the diagnostics.
-        if ! wait "$runner_stdout_pid" || ! wait "$runner_stderr_pid" || ! cat "$MAC_LOG_FILE" >>"$CLIPPY_LOG"; then
-            CLIPPY_DIAGNOSTICS_INCOMPLETE=1
-        fi
-    fi
-    if [[ "$mac_owns_watch" == 1 ]]; then finish_tree_watch; fi
-    trap - INT TERM HUP
-    eval "$caller_traps"
-    MAC_RUNNER_PID=""
-    release_wait_claim || return $?
+    finish_mac_runner_wait "$runner_status" || return $?
 
     if result_text="$(verify_helper "$VERIFY_START_DIR/runner_result.py" \
         "$MAC_RESULT_FILE" "$runner_status" "$selected_is_mac")"; then
