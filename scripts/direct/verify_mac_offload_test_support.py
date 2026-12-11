@@ -400,20 +400,8 @@ if arguments[:1] == ["metadata"]:
 if arguments[:2] == ["nextest", "--version"]:
     raise SystemExit(0)
 if arguments[:2] == ["nextest", "run"] and os.environ.get("TEST_CARGO_HOLD") == "1":
-    # A natedev step still compiling: a cargo line, then a wait for
-    # cargo-release (tests start) or SIGTERM (a Mac copy won).
-    import signal
-    import time
-
+    # Hold Cargo in compilation until the test releases it or Verify stops it.
     root = Path(os.environ["TEST_RUNNER_STATE"])
-
-    def stop(signal_number: int, _frame: object) -> None:
-        # Publish by rename: verify.sh can end the call before this handler ends.
-        (root / "cargo-stopped.new").write_text(str(signal_number), encoding="utf-8")
-        os.replace(root / "cargo-stopped.new", root / "cargo-stopped")
-        raise SystemExit(128 + signal_number)
-
-    signal.signal(signal.SIGTERM, stop)
     print("   Compiling sample v0.1.0", flush=True)
     (root / "cargo-compiling.new").write_text(f"{os.getpid()}\n", encoding="utf-8")
     os.replace(root / "cargo-compiling.new", root / "cargo-compiling")
@@ -422,6 +410,7 @@ if arguments[:2] == ["nextest", "run"] and os.environ.get("TEST_CARGO_HOLD") == 
     wait_for_file(root / "cargo-release")
     if os.environ.get("TEST_CARGO_STARTING", "1") == "1":
         print("     Starting 1 test", flush=True)
+    (root / "cargo-finished").touch()
 if arguments[:2] == ["nextest", "run"]:
     raise SystemExit(int(os.environ.get("TEST_LOCAL_STATUS", "0")))
 raise SystemExit(0)
@@ -1774,11 +1763,10 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
         _ = (self.runner_state / f"continue-sleep-{step}").write_text("continue\n")
         self.wait_for_path(self.runner_state / f"routing-sleep-{step + 1}")
 
-    def natedev_stop_signal(self) -> str:
-        """Read the signal that stopped the natedev cargo; its handler can end after verify.sh exits."""
-        stopped = self.runner_state / "cargo-stopped"
-        self.wait_until(stopped.exists, "the natedev cargo stop record", directory=self.runner_state)
-        return stopped.read_text()
+    def assert_natedev_cargo_stopped(self, cargo_fd: int) -> None:
+        readable, _, _ = select.select([cargo_fd], [], [], TEST_HANG_GUARD_SECS)
+        self.assertTrue(readable, "Cargo is still running after the Mac won")
+        self.assertFalse((self.runner_state / "cargo-finished").exists())
 
     def wait_until(self, condition: Callable[[], bool], what: str,
                    processes: Sequence[subprocess.Popen[str] | ManagedProcess[str]] = (),
@@ -2010,12 +1998,13 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
         for event in self.runner_events()[1:]:
             self.assertNotIn("--last-decline", event["args"])
 
-    def start_copy_call(self, *words: str, copy: dict[str, str]) -> tuple[ManagedProcess[str], int]:
+    def start_copy_call(self, *words: str, copy: dict[str, str]) -> tuple[ManagedProcess[str], int, int]:
         """Keep the Mac busy until Cargo publishes its start record.
 
-        Return the Verify process and the Mac copy PID.
+        Return the Verify process, the Mac copy PID, and the Cargo pidfd.
         """
         from scripts.build_queue.admission_test_support import caller_admission
+        from scripts.lib.process_group import open_descendant_pidfd
         from scripts.mac_test import claim_state
 
         admission = caller_admission(self, self.root, self.environment)
@@ -2050,13 +2039,15 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
         cargo_started = self.runner_state / "cargo-compiling"
         self.wait_until(cargo_started.is_file,
                         "the natedev Cargo start record", (process,), directory=self.runner_state)
+        cargo_fd = open_descendant_pidfd(int(cargo_started.read_text(encoding="utf-8")))
+        self.addCleanup(os.close, cargo_fd)
         release_busy()
         _ = (self.runner_state / "mac-free").write_text("free\n")
         copy_started = self.runner_state / "copy-started"
         self.wait_until(copy_started.is_file,
                         "the Mac copy start record", (process,), directory=self.runner_state)
         self.assertEqual(len(self.runner_events()), 0)
-        return process, int(copy_started.read_text(encoding="utf-8"))
+        return process, int(copy_started.read_text(encoding="utf-8")), cargo_fd
 
     def wait_for_reaped(self, pid: int, processes: Sequence[subprocess.Popen[str] | ManagedProcess[str]]) -> None:
         # Only the watcher collects its copy, and it reads the copy's result

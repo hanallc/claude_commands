@@ -19,7 +19,7 @@ import sys
 import tempfile
 import time
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal, Protocol, cast
 from uuid import uuid4
 
 from scripts.buildlog.store import host_name
@@ -718,10 +718,19 @@ def release_unit_copies(parent: Path) -> list[CopyRelease]:
     return [_release_copy(parent / str(number), present=present) for number, present in sorted(numbers.items())]
 
 
+class CheckoutCheck(Protocol):
+    """Check a copy checkout before its removal.
+
+    delete_started is true only for a staged checkout: the delete renamed it and can have deleted files in it.
+    """
+
+    def __call__(self, location: Path, /, *, delete_started: bool) -> None: ...
+
+
 def _remove_claimed_copy(copy: build_folders.NumberedCopySource, claim: ClaimedBuildFolder,
                          parent: build_folders.AuthorizedRemovalParent, expected: os.stat_result, *,
                          verify_owner: Callable[[], None] | None = None,
-                         check_checkout: Callable[[Path], None] | None = None,
+                         check_checkout: CheckoutCheck | None = None,
                          sweeping: bool = False) -> build_folders.FolderRemovalResult:
     path = copy.path
     location = parent.canonical(path)
@@ -737,14 +746,15 @@ def _remove_claimed_copy(copy: build_folders.NumberedCopySource, claim: ClaimedB
 
         def record_removal(tree: build_folders.CheckedRemovalTree) -> None:
             current = build_folders.numbered_copy_record(path, parent=parent)
-            if isinstance(current, build_folders.NumberedCopyRemovalPending) and current.copy == copy:
-                _recover_copy_stage(current, parent, claim.missing_alternates, scope, held, busy_marks,
+            saved = current if isinstance(current, build_folders.NumberedCopyRemovalPending) and current.copy == copy else None
+            if saved is not None:
+                _recover_copy_stage(saved, parent, claim.missing_alternates, scope, held, busy_marks,
                                     tree.child_lease_fds, check_checkout=check_checkout)
             else:
                 _require_copy_idle(copy, (location,), parent.build_root, claim.missing_alternates,
                                    scope, held, busy_marks, tree.child_lease_fds)
             if check_checkout is not None:
-                check_checkout(location)
+                check_checkout(location, delete_started=False)
             build_folders.mark_numbered_copy_removal(
                 copy, parent=parent, stage=build_folders.StagedRemoval.from_tree(tree))
 
@@ -773,7 +783,7 @@ def _recover_copy_stage(record: build_folders.NumberedCopyRemovalPending,
                         parent: build_folders.AuthorizedRemovalParent, known_missing: frozenset[Path],
                         scope: BusyMarkScope, held: ExitStack, busy_marks: ExitStack,
                         original_fds: tuple[int, ...] = (), *,
-                        check_checkout: Callable[[Path], None] | None = None) -> None:
+                        check_checkout: CheckoutCheck | None = None) -> None:
     copy = record.copy
     original = parent.canonical(copy.path)
 
@@ -782,7 +792,7 @@ def _recover_copy_stage(record: build_folders.NumberedCopyRemovalPending,
         _require_copy_idle(copy, (original, stage), parent.build_root, known_missing, scope, held, busy_marks,
                            (*original_fds, *tree.child_lease_fds))
         if check_checkout is not None:
-            check_checkout(stage)
+            check_checkout(stage, delete_started=True)
         tree.remove(repair_access=True)
 
     def check_original() -> None:
@@ -831,7 +841,7 @@ def _release_copy(path: Path, *, present: bool) -> CopyRelease:
 
 def _finish_saved_removal(path: Path, *, parent: build_folders.AuthorizedRemovalParent,
                           verify_owner: Callable[[], None] | None = None,
-                          check_checkout: Callable[[Path], None] | None = None,
+                          check_checkout: CheckoutCheck | None = None,
                           sweeping: bool = False) -> CopyRelease:
     """Finish a removal that stopped after the checkout left its original path."""
     record = build_folders.numbered_copy_record(path, parent=parent)
@@ -1059,7 +1069,7 @@ def _removed_with_pruning(description: str, parent: build_folders.GateTestRunsPa
 def remove_numbered_copy(path: Path, *, unused_before: float | Literal["any age"] = "any age",
                          parent: build_folders.AuthorizedRemovalParent | None = None,
                          require_owner: Callable[[dict[str, object]], None] | None = None,
-                         check_checkout: Callable[[Path], None] | None = None) -> CopyRemoval:
+                         check_checkout: CheckoutCheck | None = None) -> CopyRemoval:
     """Remove a free numbered copy or release the records of an absent copy."""
     sweeping = unused_before != "any age"
     with ExitStack() as opened:

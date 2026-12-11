@@ -33,6 +33,9 @@ class _Listed(dict[str, object]):
     def __contains__(self, key: object) -> bool:
         return key not in self.absent
 
+    def __bool__(self) -> bool:
+        return True
+
 
 class MergeRecordTests(unittest.TestCase):
     root: Path = Path()
@@ -73,16 +76,67 @@ class MergeRecordTests(unittest.TestCase):
         _ = self.git("merge", "-q", "--no-ff", "-m", f"Merge alpha phase {phase} ({source[:7]}) into main", source)
         return source, self.git("rev-parse", "HEAD")
 
+    def test_the_request_item_is_a_checked_fallback(self) -> None:
+        source, merge = self.unit_merge("work for List 9\n\nChange-Review-Item: L5")
+        base = f"{merge}^1"
+        self.assertEqual(merge_records.delivery_items(self.repo, DeliveryKind.MERGE, source, base, phase="2",
+                                                      list_item="L5"), ("L5",))
+        saved = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, base, merge, "main",
+                                              phase="2", list_item="L5")
+        self.assertEqual(tuple(record.item for record in saved), ("L5",))
+        plain, plain_merge = self.unit_merge("plain work", phase="3")
+        plain_base = f"{plain_merge}^1"
+        self.assertEqual(merge_records.delivery_items(self.repo, DeliveryKind.MERGE, plain, plain_base,
+                                                      list_item="L6"), ("L6",))
+        with self.assertRaisesRegex(MergeRecordRefused, "names L9, but --list-item is L6; send it again with one item"):
+            _ = merge_records.delivery_items(self.repo, DeliveryKind.MERGE, plain, plain_base,
+                                             subject="Deliver List 9", list_item="L6")
+        with self.assertRaisesRegex(MergeRecordRefused, "names L99999, which is not on the List"):
+            _ = merge_records.delivery_items(self.repo, DeliveryKind.MERGE, plain, plain_base,
+                                             list_item="L99999")
+
+    def test_a_date_limit_starts_at_the_start_of_the_day(self) -> None:
+        """List 2649: git reads a bare date at the present time of day, so a commit early today was left out."""
+        today = date.today().isoformat()
+        with mock.patch.dict(os.environ, {"GIT_COMMITTER_DATE": f"{today}T00:00:01"}):
+            early = self.commit("early.txt", "fix(alpha): early work")
+        self.assertIn(early, [delivery.commit for delivery in merge_records.deliveries(self.repo, today, "main")])
+
     def test_the_phase_record_names_the_item_first(self) -> None:
         self.assertEqual(merge_records.resolve_items("l2607", ["Change-Review-Item: L5"], ["List 9"]), ("L2607",))
 
-    def test_a_localization_phase_names_no_item(self) -> None:
-        self.assertEqual(merge_records.phase_item("l10n-dates"), "")
-        self.assertEqual(merge_records.resolve_items("l10n", ["Change-Review-Item: L5"], []), ("L5",))
+    def test_an_item_named_phase_does_not_hide_a_different_trailer_on_the_delivered_commit(self) -> None:
+        source, merge = self.unit_merge("work\n\nChange-Review-Item: L9", phase="l6")
+        with self.assertRaisesRegex(MergeRecordRefused, "names L9, but its phase l6 names L6"):
+            _ = merge_records.delivery_items(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", phase="l6",
+                                             list_item="L6")
+        # A carried ancestor that names another item keeps the phase item.
+        _ = self.git("checkout", "-q", "unit-l6")
+        tip = self.commit("l6-tip.txt", "more work\n\nChange-Review-Item: L6")
+        _ = self.git("checkout", "-q", "main")
+        self.assertEqual(merge_records.delivery_items(self.repo, DeliveryKind.MERGE, tip, f"{merge}^1", phase="l6"),
+                         ("L6",))
 
-    def test_an_item_trailer_comes_before_list_words_in_the_subjects(self) -> None:
-        self.assertEqual(merge_records.resolve_items("2", ["work\n\nChange-Review-Item: L5\n"], ["List 9"]), ("L5",))
-        self.assertEqual(merge_records.resolve_items("2", ["work"], ["fix the gate (List 9)"]), ("L9",))
+    def test_an_item_named_phase_does_not_hide_a_different_trailer_on_a_delivered_merge_commit(self) -> None:
+        # astra round 2 P1-4 (List 2467): the incoming list has no merge commits, so the check reads the commit itself.
+        base = self.git("rev-parse", "HEAD")
+        _ = self.git("checkout", "-q", "-b", "unit-l6")
+        _ = self.commit("l6.txt", "work")
+        _ = self.git("checkout", "-q", "-b", "side", base)
+        _ = self.commit("side.txt", "side work")
+        _ = self.git("checkout", "-q", "unit-l6")
+        _ = self.git("merge", "-q", "--no-ff", "-m", "checkpoint(l6): phase l6\n\nChange-Review-Item: L9", "side")
+        source = self.git("rev-parse", "HEAD")
+        _ = self.git("checkout", "-q", "main")
+        with self.assertRaisesRegex(MergeRecordRefused, "names L9, but its phase l6 names L6"):
+            _ = merge_records.delivery_items(self.repo, DeliveryKind.MERGE, source, base, phase="l6", list_item="L6")
+
+    def test_the_delivery_record_uses_the_checked_items_and_does_not_resolve_again(self) -> None:
+        # A group checks the items of a row once. A later merge can carry an ancestor that names another item.
+        source, merge = self.unit_merge("work for List 9\n\nChange-Review-Item: L5")
+        saved = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main",
+                                              items=("L6",))
+        self.assertEqual(tuple(record.item for record in saved), ("L6",))
 
     def test_a_merge_that_names_no_item_is_refused_with_its_fix(self) -> None:
         _ = self.git("checkout", "-q", "-b", "unit")
@@ -103,9 +157,25 @@ class MergeRecordTests(unittest.TestCase):
         """Opus read tip 2c, point 8: an empty List is no reason to skip the check; a skip made a stray item."""
         source, merge = self.unit_merge("work for List 12")
         with mock.patch.object(the_list, "change_item_records", return_value={}), \
-                self.assertRaisesRegex(MergeRecordRefused, "names L12, which is not on the List; nothing was pushed"):
+                self.assertRaisesRegex(MergeRecordRefused, "the List reads as empty; nothing was pushed") as refused:
             _ = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main")
         self.assertEqual(merge_records.records(), [])
+        # An empty List is a read fault: the group stays held and returns no row.
+        self.assertNotIsInstance(refused.exception, merge_records.DeliveryInputRefused)
+        self.assertEqual(merge_records.saved_merge_input_refusal(str(refused.exception)), "")
+
+    def test_a_saved_input_refusal_names_its_commit(self) -> None:
+        _ = self.git("checkout", "-q", "-b", "unit")
+        source = self.commit("a.txt", "plain work")
+        with self.assertRaises(merge_records.DeliveryInputRefused) as unnamed:
+            _ = merge_records.delivery_items(self.repo, DeliveryKind.MERGE, source, "main", phase="2")
+        named, merge = self.unit_merge("work for List 99999", phase="3")
+        with self.assertRaises(merge_records.DeliveryInputRefused) as unlisted:
+            _ = merge_records.delivery_items(self.repo, DeliveryKind.MERGE, named, f"{merge}^1", phase="3")
+        self.assertEqual(merge_records.saved_merge_input_refusal(str(unnamed.exception)), source[:10])
+        self.assertEqual(merge_records.saved_merge_input_refusal(str(unlisted.exception)), named[:10])
+        self.assertEqual(merge_records.saved_merge_input_refusal(f"merge {source[:10]}: the List cannot be read (x); "
+                                                                 + "nothing was pushed"), "")
 
     def test_a_retry_replaces_its_record_and_keeps_one_per_source_and_item(self) -> None:
         source, merge = self.unit_merge("work for List 12")
@@ -308,18 +378,28 @@ class MergeRecordTests(unittest.TestCase):
             delivery_store.save(replace(record, backfilled=True))
         return seen, plain
 
-    def test_the_entry_rehearsal_names_each_missing_entry_and_writes_nothing(self) -> None:
-        """List 2649: a record with a Visible line gets an open row; the other goes to Reviewed."""
+    def test_the_entry_rehearsal_runs_the_write_on_copies_of_the_lists(self) -> None:
+        """List 2649: the rehearsal runs the same write; it names each entry that the write would not add."""
+        seen, plain = self._two_recorded_merges()
+        with (mock.patch.object(change_review, "lists_directory", return_value=self.root),
+              mock.patch.object(change_review, "entry_keys", return_value=set()),
+              mock.patch.object(change_review, "list_ready_rows", return_value=[]) as add):
+            added = merge_records.add_entries(self.repo, self.root, "2000-01-01", write=False, branch="main")
+        self.assertIsInstance(cast(object, add.call_args.kwargs["rehearsal"]), change_review.ListRehearsal)
+        self.assertEqual(add.call_args.kwargs["selection"], change_review.AddBeforePush((seen, plain)))
+        self.assertEqual(added.lines, [
+            f"2 entry(s) not added: would add 0 row(s); a write would close 0 row(s) as {merge_records.EARLIER_VERDICT}: none",
+            f"2 entry(s) still not on their item: L12 {seen[:10]}, L13 {plain[:10]}"])
+
+    def test_the_entry_write_names_each_entry_that_is_still_missing(self) -> None:
+        """List 2649: the write reports only rows it wrote, and names each wanted row that is not written."""
         seen, plain = self._two_recorded_merges()
         with (mock.patch.object(change_review, "entry_keys", return_value=set()),
-              mock.patch.object(change_review, "list_ready_rows") as add):
-            lines = merge_records.add_entries(self.repo, self.root, "2000-01-01", write=False, branch="main")
-        add.assert_not_called()
-        self.assertEqual([line.split("\t")[:3] for line in lines[:-2]],
-                         [["open", "L12", seen[:10]], ["reviewed", "L13", plain[:10]]])
-        self.assertEqual(lines[-2], "2 entry(s) not added: would add 1 open row(s) and 1 Reviewed row(s) "
-                                    + f"({merge_records.EARLIER_VERDICT})")
-        self.assertEqual(lines[-1], "open now, a rerun would close 0 row(s): none")
+              mock.patch.object(change_review, "list_ready_rows", return_value=[]),
+              mock.patch.object(change_review, "close_backfilled_entries", return_value=[])):
+            added = merge_records.add_entries(self.repo, self.root, "2000-01-01", write=True, branch="main")
+        self.assertEqual(added.missing, (f"L12 {seen[:10]}", f"L13 {plain[:10]}"))
+        self.assertTrue(added.lines[0].startswith("2 entry(s) not added: added 0 row(s); closed 0 row(s)"), added.lines)
 
     def test_a_confirmed_hidden_entry_closes_as_reviewed(self) -> None:
         source, merge = self.unit_merge("runner work\n\nChange-Review: none — test runner only", phase="l14")

@@ -565,6 +565,32 @@ class RefusedAssignmentTests(StylePlanFixture):
         return {"main_tip": observed.main_tip, "synced_tip": observed.synced_tip, "unit_tip": observed.unit_tip,
                 "rule_pins": dict(observed.rule_pins), "ledger_revision": revision.value}
 
+    def test_resume_at_capacity_with_unread_decisions(self) -> None:
+        rule = self.rule("read")
+        issue = self.approved_decision(rule, (), "rename")
+        unit = ticket_owner_id("names")
+        self.sync()
+        with self.ledger() as ledger:
+            ledger.ticket_add("1", unit, "read", "names", "crates/alpha", [self.sources[0]], [rule])
+            ledger.ticket_assign("1", "demo-style-names")
+        self.seed_sync_wait()
+
+        def select(_command: str, _repo: Path, _database: Path, _unit: str,
+                   state: style_next_adapter.SelectionState) -> dict[str, object]:
+            self.assertIsInstance(state.board, style_next_adapter.BoardNotRead)
+            with self.ledger() as ledger:
+                return {"status": "resume", "ticket": "1", "observed": self.reply_observation(ledger),
+                        "decisions_read": [], "effects": [{"kind": "clear_sync_wait", "unit": unit}]}
+
+        with (mock.patch.object(style_config, "refill_selection", return_value=style_config.ReaderSource.RUST),
+              mock.patch.object(style_next_adapter, "run_cargo_style", side_effect=select)):
+            code, output, errors = self.run_next()
+
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(output, "resume 1\n")
+        self.assertEqual(self.sync_wait_rows(), [])
+        self.assertTrue(issue.is_file())
+
     def test_refused_rust_assignment_skips_the_ticket_and_selects_other_work(self) -> None:
         rule = self.rule("read")
         probe, gauge = "crates/alpha/src/probe.rs", "crates/alpha/src/gauge.rs"
