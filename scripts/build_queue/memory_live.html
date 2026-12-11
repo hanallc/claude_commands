@@ -83,12 +83,28 @@ __PAGE_FRAME_STYLE__
 #build-limits > summary .name { color: var(--ink); }
 .build-limits-scroll { overflow-x: auto; margin-top: 9px; }
 .build-limits-table { width: 100%; min-width: 720px; border-collapse: collapse; table-layout: fixed; font-size: .875rem; }
+.build-limits-table:has(.build-target-switch) { min-width: 970px; }
 .build-limits-table th, .build-limits-table td { padding: 11px 14px; border: 1px solid var(--line); text-align: left; vertical-align: top; }
 .build-limits-table thead th { background: color-mix(in srgb, var(--line) 25%, var(--card)); }
 .build-limits-table thead th:first-child { width: 17%; }
 .build-limits-table tbody :is(th, td) { padding-block: 5px; vertical-align: middle; line-height: 20px; white-space: nowrap; }
 .build-limits-table tbody th { font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
 .build-limits-table .quiet th { font-weight: 400; }
+.build-limit-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.build-limit-heading > .machine { white-space: nowrap; }
+#build-limits .build-target-switch { flex: none; background: var(--bg); }
+#build-limits .build-limit-heading .build-target-switch button {
+  min-width: 35px; height: 24px; padding: 0 6px; font-size: .75rem; font-weight: 600;
+}
+#build-limits .build-target-switch button[data-target-state="on"][aria-pressed="true"] {
+  background: var(--filter-selected-bg); color: var(--filter-selected-ink);
+}
+#build-limits .build-target-switch button[data-target-state="off"][aria-pressed="true"] {
+  background: var(--line); color: var(--ink);
+}
+#build-limits .build-target-switch button:is(:disabled, [aria-disabled="true"]) { opacity: .55; cursor: default; }
+.build-limit-target-off .build-limit-control { opacity: .55; }
+#build-limits [aria-busy="true"]:is(.build-target-switch, .build-limit-control) { border-color: var(--accent); }
 .build-limit-cell { display: flex; align-items: center; gap: 10px; }
 .build-limit-cell > .build-limit-marks { flex-wrap: nowrap; gap: 6px; }
 .build-limit-control {
@@ -3278,15 +3294,44 @@ function macHeadingCount(words, used, kept) {
     <span>${esc(macClaimText(words, used, kept))}</span></div>`;
 }
 const laneSaves = new Map();
-const pendingLaneSaves = new Set();
+const pendingLaneSaves = new Map();
+const targetSaves = new Map();
 const hiddenLimitMetrics = new Set(["memory", "cloud", "money"]);
+
+function laneTarget(machine) {
+  return {aws: "claude-aws", mac_linux: "mac-linux"}[machine] ?? machine;
+}
+function laneData(data, machine) {
+  return data?.[machine === "hana-gpu" ? "hana_gpu" : machine];
+}
+function targetState(limits, machine) {
+  const target = laneTarget(machine);
+  const setting = limits.target_switches?.[target];
+  return pendingLaneSaves.get(setting?.key) ?? targetSaves.get(target)?.value ?? setting?.value;
+}
+function targetSwitch(limits, machine) {
+  const target = laneTarget(machine);
+  const setting = limits.target_switches?.[target];
+  if (!setting) return "";
+  const current = targetState(limits, machine);
+  const disabled = !setting.editable ? ' disabled="disabled"' : "";
+  const pending = pendingLaneSaves.has(setting.key);
+  const buttons = [["on", "On"], ["off", "Off"]].map(([value, label]) =>
+    `<button type="button" data-target-state="${value}" aria-pressed="${value === current}"${disabled}
+      ${pending ? 'aria-disabled="true"' : ""}>${label}</button>`);
+  return `<div class="machine-filter build-target-switch" role="group" aria-label="${esc(target)} availability"
+    data-lane-target="${esc(target)}" data-switch-key="${esc(setting.key)}" data-value="${esc(current ?? "")}"
+    ${pending ? 'aria-busy="true"' : ""}>${buttons.join("")}</div>`;
+}
 
 function laneControl(value, setting, label) {
   const pending = pendingLaneSaves.has(setting?.key);
   const step = (delta, text, action, atBound) => `<button type="button" data-step="${delta}"
     aria-label="${esc(action + " " + label)}"${!setting || atBound ? ' disabled="disabled"' : ""}
     ${pending ? 'aria-disabled="true"' : ""}>${text}</button>`;
-  return `<span class="build-limit-control"${setting ? ` data-lane-key="${esc(setting.key)}" data-value="${value}"` : ""}>
+  return `<span class="build-limit-control"${setting ? ` data-lane-key="${esc(setting.key)}" data-value="${value}"
+    data-lane-label="${esc(label)}"` : ""}
+    ${pending ? 'aria-busy="true"' : ""}>
     ${step(-1, "−", "Decrease", setting?.minimum != null && BigInt(value) <= BigInt(setting.minimum))}
     <span class="build-limit-value" aria-label="${esc(label + " " + value)}">${value}</span>
     ${step(1, "+", "Increase", setting?.maximum != null && BigInt(value) >= BigInt(setting.maximum))}
@@ -3325,7 +3370,7 @@ function sharesAwsGate(limits, machine, identity) {
   return machine === "aws" && limits.shared_aws_gate_repositories?.includes(identity);
 }
 function laneCell(limits, identity, machine, cell) {
-  if (limits[machine].off_repositories?.includes(identity)) return {...cell, limit:0};
+  if (limits[machine]?.off_repositories?.includes(identity)) return {...cell, limit:0};
   if (sharesAwsGate(limits, machine, identity)) {
     const cloud = limits.aws.shared.find(metric => metric.label === "cloud");
     return {...cell, limit:cloud?.limit, policy:"configured"};
@@ -3337,34 +3382,54 @@ function laneCell(limits, identity, machine, cell) {
 }
 function laneReading(limits, machine, identity) {
   const scope = sharesAwsGate(limits, machine, identity) ? "claude_commands" : identity;
-  const id = machine + ":" + scope;
-  const setting = limits.lane_settings?.[machine]?.[scope];
-  return {id, setting, saved:laneSaves.get(id)};
+  const editGroup = machine === "hana-gpu" && identity === "hana GPU tests" ? "aws" : machine;
+  const id = editGroup + ":" + scope;
+  const moved = machine === "aws" && identity === "hana GPU tests" && limits.target_switches?.["hana-gpu"];
+  const setting = moved ? null : limits.lane_settings?.[editGroup]?.[scope];
+  const pending = pendingLaneSaves.get(setting?.key);
+  const saved = moved ? null : pending == null ? laneSaves.get(id) : {value:pending};
+  const target = laneTarget(machine);
+  const off = targetState(limits, machine) === "off";
+  const stored = limits.stored_lane_quotas?.[target]?.[scope];
+  return {id, setting, saved, off, stored};
 }
 function gpuLimitCell(limits, machine) {
-  if (machine === "aws") return limits.aws_hana_gpu ?? {};
+  if (machine === "hana-gpu" || machine === "aws" && !limits.target_switches?.["hana-gpu"]) {
+    return limits.aws_hana_gpu ?? {};
+  }
   if (machine === "natedev") {
     return limits.natedev_hana_gpu ?? limits.repositories.find(row => row.name === "hana")?.natedev.gpu ?? {};
   }
-  return {limit:0};
+  return limits.target_switches?.[laneTarget(machine)] ? {} : {limit:0};
+}
+function tableLane(limits, machine, identity, source) {
+  const reading = laneReading(limits, machine, identity);
+  const {stored, off, saved} = reading;
+  const configured = limits.target_switches?.[laneTarget(machine)] && stored != null && !source.parent_lane_closed;
+  if (off || configured || machine === "hana-gpu" && identity !== "hana GPU tests") {
+    const quota = saved?.value ?? stored ?? null;
+    return {...reading, setting: off ? null : reading.setting,
+      cell: {...source, parent_lane_closed:false, limit:quota === "unlimited" ? null : quota,
+        policy:quota === "unlimited" ? "no_limit" : "configured"}};
+  }
+  return {...reading, cell:source};
 }
 function limitTooltipRows(key, limits) {
   if (!limits) return [];
   const [, kind, machine, ...parts] = key.split(":");
   const words = limits.words;
   if (kind === "unplaced") return limitWaitFields(limits.unplaced);
-  const data = limits[machine];
+  const data = laneData(limits, machine);
   if (!data) return [];
-  const name = {natedev: words.local, mac: words.mac, mac_linux: "mac-linux", aws: words.aws}[machine];
+  const name = machine === "aws" && !limits.target_switches?.["claude-aws"] ? words.aws : laneTarget(machine);
   const identity = parts.join(":");
   if (kind === "battery") {
     return data.battery ? [field("Battery", "", "title"), field("Status", batteryText(data.battery, words))] : [];
   }
   if (kind === "gpu") {
-    const gpu = gpuLimitCell(limits, machine);
-    const {setting, saved} = laneReading(limits, machine, identity);
-    if (machine !== "natedev" && machine !== "aws") return [];
-    const route = machine === "aws" ? [field("GPU runs", gpu.used ?? "—")] : [
+    if (!["natedev", "aws", "hana-gpu"].includes(machine)) return [];
+    const {cell:gpu, setting, saved} = tableLane(limits, machine, identity, gpuLimitCell(limits, machine));
+    const route = machine !== "natedev" ? [field("GPU runs", gpu.used ?? "—")] : [
       field("In use", gpu.used ?? words.not_available), field("GPU limit", words.gpu_limit)];
     return [field(identity, name, "title"), field("Limit", laneValue(gpu, setting, saved)),
       ...route, ...limitWaitFields(gpu.waits ?? {})];
@@ -3377,10 +3442,10 @@ function limitTooltipRows(key, limits) {
     const metric = data.shared.find(metric => metric.label === identity);
     return metric ? limitWaitFields(metric.waits) : [];
   }
-  const rowCell = limits.repositories.find(row => row.name === identity)?.[machine];
+  const row = limits.repositories.find(row => row.name === identity);
+  const rowCell = laneData(row, machine);
   if (!rowCell) return [];
-  const cell = laneCell(limits, identity, machine, rowCell);
-  const {setting, saved} = laneReading(limits, machine, identity);
+  const {cell, setting, saved} = tableLane(limits, machine, identity, laneCell(limits, identity, machine, rowCell));
   const {used, runs, merge_above, other, other_used, waits, note, verify_used, kept = 0} = cell;
   const limit = configuredLaneValue(cell, setting, saved);
   const shared = sharesAwsGate(limits, machine, identity);
@@ -3391,10 +3456,10 @@ function limitTooltipRows(key, limits) {
   const limitLabel = shared ? "Shared AWS gate limit" : machine === "aws" && identity === "hana" ? "CPU limit" : "Limit";
   const rows = [field(limitLabel, policyText), count,
     field("Verify runs", verify_used || ""),
-    staffField("Running", runs.filter(Boolean)),
-    staffField("Merge above limit", merge_above.filter(Boolean)),
-    field("Other running", other_used || ""), staffField("Other names", other.filter(Boolean)), field("Status", note),
-    ...limitWaitFields(waits)].filter(row => row.value);
+    staffField("Running", (runs ?? []).filter(Boolean)),
+    staffField("Merge above limit", (merge_above ?? []).filter(Boolean)),
+    field("Other running", other_used || ""), staffField("Other names", (other ?? []).filter(Boolean)), field("Status", note),
+    ...limitWaitFields(waits ?? {})].filter(row => row.value);
   return rows.length ? [field(identity, name, "title"), ...rows] : [];
 }
 let lastBuildLimitsHtml = "";
@@ -3408,6 +3473,9 @@ function renderBuildLimits(limits) {
       if (saved && limits.lane_read_at > saved.at) laneSaves.delete(key);
     }
   }
+  for (const [target, saved] of targetSaves) {
+    if (limits?.lane_read_at > saved.at) targetSaves.delete(target);
+  }
   const section = $("build-limits");
   section.hidden = !limits;
   if (!limits) return;
@@ -3415,16 +3483,22 @@ function renderBuildLimits(limits) {
   section.querySelector("summary .name").textContent = words.title;
   if (!section.open) return;
   const container = $("build-limits-content");
-  const machines = [["natedev", words.local]];
+  const machines = [];
+  if (limits.target_switches?.["hana-gpu"]) machines.push(["hana-gpu", "hana-gpu"]);
+  machines.push(["natedev", words.local]);
   if (limits.mac) machines.push(["mac", words.mac]);
-  if (limits.mac_linux) machines.push(["mac_linux", "mac-linux"]);
-  machines.push(["aws", words.aws]);
+  if (limits.mac_linux || limits.target_switches?.["mac-linux"]) machines.push(["mac_linux", "mac-linux"]);
+  machines.push(["aws", limits.target_switches?.["claude-aws"] ? "claude-aws" : words.aws]);
   const headings = machines.map(([key, name]) => {
-    const data = limits[key];
+    const data = laneData(limits, key) ?? {shared:[], waits:{}};
     const {unattributed, unattributed_kept = 0} = data;
     const waiting = machineLimitWaits(data).reduce((total, waits) => total + limitWaitCount(waits), 0);
-    return `<th scope="col"${data.unattributed_note ? ` data-tip="limit:machine:${key}"` : ""}><span class="machine" data-machine="${key === "mac_linux" ? name : key}">${esc(name)}</span>
-    ${data.state ? `<span class="build-limit-state">${esc(data.state)}</span>` : ""}
+    const color = key === "mac_linux" ? "mac-linux" : key;
+    const label = `<span class="machine" data-machine="${color}">${esc(name)}</span>`;
+    const state = data.state ? `<span class="build-limit-state">${esc(data.state)}</span>` : "";
+    const control = targetSwitch(limits, key);
+    return `<th scope="col"${data.unattributed_note ? ` data-tip="limit:machine:${key}"` : ""}>
+    ${control ? `<div class="build-limit-heading">${label}${control}</div>${state}` : label + state}
     ${buildLimitFacts(data, key, words)}
     ${!unattributed ? "" : key === "mac"
       ? macHeadingCount(words, unattributed, unattributed_kept)
@@ -3436,12 +3510,12 @@ function renderBuildLimits(limits) {
   const limitRow = (row, kind = "cell") =>
     `<tr${row.quiet ? ' class="quiet"' : ""}><th scope="row">${esc(row.name)}</th>
       ${machines.map(([key, name]) => {
-        const cell = kind === "gpu" ? gpuLimitCell(limits, key) : laneCell(limits, row.name, key, row[key]);
-        const {id, setting, saved} = laneReading(limits, key, row.name);
+        const source = kind === "gpu" ? gpuLimitCell(limits, key) : laneCell(limits, row.name, key, laneData(row, key) ?? {});
+        const {cell, id, setting, saved, off} = tableLane(limits, key, row.name, source);
         const label = `${row.name} on ${name}`;
         const shared = sharesAwsGate(limits, key, row.name);
         const route = shared ? "Shared" : "";
-        return `<td data-tip="${esc(`limit:${kind}:${key}:${row.name}`)}" data-lane-id="${esc(id)}">
+        return `<td data-tip="${esc(`limit:${kind}:${key}:${row.name}`)}" data-lane-id="${esc(id)}"${off ? ' class="build-limit-target-off"' : ""}>
           ${limitCell(cell, words, key, label, setting, saved, route)}</td>`;
       }).join("")}</tr>`;
   const hanaGpu = {name:"hana GPU tests"};
@@ -3465,10 +3539,14 @@ function renderBuildLimits(limits) {
   if (lastBuildLimitsHtml === html) return;
   const focus = container.ownerDocument?.activeElement;
   const focusCell = focus?.closest("td")?.dataset.tip;
+  const focusTarget = focus?.closest("[data-lane-target]")?.dataset.laneTarget;
   const scrollLeft = container.querySelector(".build-limits-scroll")?.scrollLeft ?? 0;
   container.innerHTML = html;
   container.querySelector(".build-limits-scroll").scrollLeft = scrollLeft;
-  if (focusCell) {
+  if (focusTarget) {
+    container.querySelector(`[data-lane-target="${CSS.escape(focusTarget)}"] [data-target-state="${focus.dataset.targetState}"]`)
+      ?.focus({preventScroll:true});
+  } else if (focusCell) {
     const control = container.querySelector(`[data-tip="${CSS.escape(focusCell)}"] .build-limit-control`);
     const button = control?.querySelector(`[data-step="${focus.dataset.step}"]:enabled`) ?? control?.querySelector("button:enabled");
     button?.focus({preventScroll:true});
@@ -3476,39 +3554,48 @@ function renderBuildLimits(limits) {
   lastBuildLimitsHtml = html;
 }
 
-async function saveLane(cell, key, value, shownValue) {
-  const {response,result} = await requestSettingSave({page:"builds", key, value, shown_value:shownValue});
-  if (typeof result.live_value === "string" && /^[0-9]+$/.test(result.live_value)
-      && Number.isFinite(result.live_read_at)) {
-    laneSaves.set(cell, {value:result.live_value, at:result.live_read_at});
-  }
-  if (!response.ok || result.state !== "saved") throw new Error(result.reason);
-  if (result.live_value == null) throw new Error("The live limit is unavailable.");
-}
-$("build-limits").addEventListener("toggle", () => renderBuildLimits(latest?.build_limits));
-$("build-limits-content").addEventListener("click", async event => {
-  const button = event.target.closest("button[data-step]");
-  if (!button || button.disabled) return;
-  const control = button.closest(".build-limit-control");
-  const key = control.dataset.laneKey;
-  if (!key || pendingLaneSaves.has(key)) return;
-  const cell = control.closest("td").dataset.laneId;
-  const shownValue = control.dataset.value;
-  const value = String(BigInt(shownValue) + BigInt(button.dataset.step));
-  pendingLaneSaves.add(key);
+async function saveBuildSetting({key, value, shownValue, results, id, undoText}) {
+  if (value === shownValue || pendingLaneSaves.has(key)) return;
   const status = $("build-limit-status");
   status.textContent = "";
+  pendingLaneSaves.set(key, value);
   renderBuildLimits(shownBuildLimits);
   try {
-    await saveLane(cell, key, value, shownValue);
+    const {response, result} = await requestSettingSave({page:"builds", key, value, shown_value:shownValue}, undoText);
+    const confirmed = result.live_value;
+    const valid = typeof confirmed === "string"
+      && (results === targetSaves ? ["on", "off"].includes(confirmed) : /^[0-9]+$/.test(confirmed));
+    if (!response.ok || result.state !== "saved" || !valid || !Number.isFinite(result.live_read_at)) {
+      throw new Error(result.reason);
+    }
+    results.set(id, {value:confirmed, at:result.live_read_at});
   } catch (error) {
-    status.textContent = error.message || "The limit could not be saved.";
+    if (!(error instanceof SendUndone)) status.textContent = error.message || "The change could not be saved.";
   } finally {
     pendingLaneSaves.delete(key);
     renderBuildLimits(shownBuildLimits);
     const tipKey = tips.key();
     if (tipKey?.startsWith("limit:")) tips.refresh(buildLimitTooltipHtml(tipKey, shownBuildLimits));
   }
+}
+$("build-limits").addEventListener("toggle", () => renderBuildLimits(latest?.build_limits));
+$("build-limits-content").addEventListener("click", async event => {
+  const button = event.target.closest("button[data-step], button[data-target-state]");
+  if (!button || button.disabled) return;
+  if (button.dataset.targetState) {
+    const {laneTarget:id, switchKey:key, value:shownValue} = button.closest(".build-target-switch").dataset;
+    const value = button.dataset.targetState;
+    await saveBuildSetting({key, value, shownValue, results:targetSaves, id, undoText:`Turn ${id} ${value}.`});
+    return;
+  }
+  const control = button.closest(".build-limit-control");
+  const key = control.dataset.laneKey;
+  if (!key || pendingLaneSaves.has(key)) return;
+  const id = control.closest("td").dataset.laneId;
+  const shownValue = control.dataset.value;
+  const value = String(BigInt(shownValue) + BigInt(button.dataset.step));
+  const label = control.dataset.laneLabel;
+  await saveBuildSetting({key, value, shownValue, results:laneSaves, id, undoText:`Set the lane for ${label} to ${value}.`});
 });
 
 const swapView = new Map();

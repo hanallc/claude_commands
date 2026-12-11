@@ -7348,11 +7348,15 @@ const refresh = createPageRefresh(tick);
                     + f"; room {room:.1f} GiB{shortfall}")
 
     def lane_limits_page(self, *, gpu_slots: str = "3", mac_rules_unavailable: bool = False,
-                         aws_gpu_running: bool = False) -> memory_feed.MemoryPage:
+                         aws_gpu_running: bool = False, target_switches: bool = False) -> memory_feed.MemoryPage:
         names = ("claude_commands", "hana", "cargo-liner", "bevy_brp", "nateroids", "obsidian_knife")
         settings = conf.path("build_targets")
         original = settings.read_bytes() if settings.exists() else None
-        _ = settings.write_text("lanes.natedev.cargo-liner=0\nlanes.natedev.claude_commands=1\n"
+        switches = ("enabled.hana-gpu=on\nenabled.natedev=on\nenabled.mac=on\nenabled.mac-linux=off\n"
+                    + "enabled.claude-aws=on\nlanes.mac-linux.claude_commands=1\nlanes.hana-gpu.hana=4\n"
+                    + "# whole: 0..1\nlanes.mac.hana=1\n"
+                    if target_switches else "")
+        _ = settings.write_text(switches + "lanes.natedev.cargo-liner=0\nlanes.natedev.claude_commands=1\n"
             + "lanes.natedev.hana=1\nlanes.natedev.bevy_brp=99\n"
             + f"lanes.natedev.hana.gpu_tests={gpu_slots}\nlanes.claude-aws.claude_commands=8\n"
             + "lanes.hana-gpu.hana.gpu_tests=4\nlanes.natedev.nateroids.mac=5\n")
@@ -7426,6 +7430,8 @@ const refresh = createPageRefresh(tick);
                         "bevy_brp": ("lanes.natedev.bevy_brp", "99", "0", None),
                         "hana": ("lanes.natedev.hana", "1", "0", None),
                         "hana GPU tests": ("lanes.natedev.hana.gpu_tests", "3", "0", None)},
+            "mac": {},
+            "mac_linux": {},
             "aws": {"claude_commands": ("lanes.claude-aws.claude_commands", "8", "0", None),
                     "hana GPU tests": ("lanes.hana-gpu.hana.gpu_tests", "4", "0", None)},
         })
@@ -7449,19 +7455,22 @@ const refresh = createPageRefresh(tick);
             self.addCleanup(path.write_bytes, path.read_bytes())
         else:
             self.addCleanup(path.unlink, missing_ok=True)
-        _ = write_config_fixture(path, "lanes.natedev.hana.gpu_tests=4\n")
-        with (mock.patch.object(limits_view, "lane_settings", wraps=limits_view.lane_settings) as make_map,
+        _ = write_config_fixture(path, "enabled.natedev=off\nlanes.natedev.hana.gpu_tests=4\n")
+        with (mock.patch.object(limits_view, "lane_table_settings", wraps=limits_view.lane_table_settings) as make_map,
               mock.patch.object(conf, "read", wraps=conf.read) as read):
-            first = memory_feed.read_lane_settings()
-            self.assertIs(memory_feed.read_lane_settings(), first)
+            first = memory_feed.read_lane_table_settings()
+            self.assertIs(memory_feed.read_lane_table_settings(), first)
+            self.assertEqual(first.switches["natedev"].value, "off")
+            self.assertEqual(first.quotas["natedev"][limits_view.HANA_GPU_TESTS], "4")
             make_map.assert_called_once()
             read.assert_called_once()
-            _ = write_config_fixture(path, "lanes.natedev.hana.gpu_tests=3\n")
-            second = memory_feed.read_lane_settings()
-            self.assertEqual(second["natedev"][limits_view.HANA_GPU_TESTS].value, "3")
+            _ = write_config_fixture(path, "enabled.natedev=on\nlanes.natedev.hana.gpu_tests=3\n")
+            second = memory_feed.read_lane_table_settings()
+            self.assertEqual(second.switches["natedev"].value, "on")
+            self.assertEqual(second.edits["natedev"][limits_view.HANA_GPU_TESTS].value, "3")
             self.assertEqual(make_map.call_count, 2)
             path.unlink()
-            self.assertEqual(memory_feed.read_lane_settings(), {})
+            self.assertEqual(memory_feed.read_lane_table_settings(), limits_view.LaneTableSettings())
 
     def test_build_limits_disables_an_invalid_live_value(self) -> None:
         limits = self.lane_limits_page(gpu_slots="-1").get("build_limits")
@@ -7808,11 +7817,11 @@ const refresh = createPageRefresh(tick);
                                                       "fixture-producer", commit))
         base = "1" * 40
         if queued:
-            for member in members[:changes]:
-                land_queue.add(f"{member.row.unit} 1", invocation=f"{member.line} --started __STARTED__",
-                               destination="sdlc", branch="main", policy="full", item=member.item,
-                               approved_by=member.approved_by)
-            with mock.patch.object(merge_checkpoint, "validate_queued_checkpoint", return_value=None):
+            with mock.patch.object(merge_checkpoint, "validate_queued_checkpoint", return_value=()):
+                for member in members[:changes]:
+                    land_queue.add(f"{member.row.unit} 1", invocation=f"{member.line} --started __STARTED__",
+                                   destination="sdlc", branch="main", policy="full", item=member.item,
+                                   approved_by=member.approved_by)
                 claim = land_queue.claim_group()
             assert claim is not None
             return merge_group_record.load(claim.group_id).update(main_commit=base, base_commit=base)
@@ -7870,8 +7879,10 @@ const refresh = createPageRefresh(tick);
             keeper = self._fixture_list_keeper()
             _ = the_list.add(keeper.id, "A change", owner=keeper.id, source="test", number=2467, changes={})
             _ = the_list.add(keeper.id, "Another item", owner=keeper.id, source="test", number=2470, changes={})
-            _ = land_queue.add("delta 1", invocation=f"delta 1 {'d' * 40} --started __STARTED__",
-                               destination="sdlc", branch="main", policy="all", item=f"{keeper.id}/L2467")
+            # A row saved before List 2467 one source, with no items.
+            with mock.patch.object(merge_checkpoint, "validate_queued_checkpoint", return_value=()):
+                _ = land_queue.add("delta 1", invocation=f"delta 1 {'d' * 40} --started __STARTED__",
+                                   destination="sdlc", branch="main", policy="all", item=f"{keeper.id}/L2467")
             land_queue.hold_rows(["delta 1"], [land_queue.ListDestination(keeper.id, 2467)])
             group, active = self.running_bisect_fixture()
             reading, _ = self.running_bisect_reading(group, active)
@@ -7901,8 +7912,10 @@ const refresh = createPageRefresh(tick);
             for unit, letter, reference in (("alpha", "a", f"{producer.id}/{item.id}"),
                                             ("beta", "b", ""), ("gamma", "c", "")):
                 commit = letter * 40
-                land_queue.add(f"{unit} 1", invocation=f"{unit} 1 {commit} --started __STARTED__",
-                               destination="sdlc", branch="main", policy="all", item=reference)
+                # Rows saved before List 2467 one source, with no items.
+                with mock.patch.object(merge_checkpoint, "validate_queued_checkpoint", return_value=()):
+                    land_queue.add(f"{unit} 1", invocation=f"{unit} 1 {commit} --started __STARTED__",
+                                   destination="sdlc", branch="main", policy="all", item=reference)
             land_queue.hold_rows(["gamma 1"], [land_queue.ListDestination(producer.id, item.number)])
             page = self.feed_json(reservation_reading())
 
@@ -7965,9 +7978,9 @@ const refresh = createPageRefresh(tick);
 
     def test_a_builds_refresh_does_not_save_a_queue_disposition(self) -> None:
         commit = "a" * 40
-        land_queue.add("alpha 1", invocation=f"alpha 1 {commit} --started __STARTED__",
-                       destination="sdlc", branch="main", policy="all", item="L2467", approved_by="fixture-producer")
-        with mock.patch.object(merge_checkpoint, "validate_queued_checkpoint", return_value=None):
+        with mock.patch.object(merge_checkpoint, "validate_queued_checkpoint", return_value=()):
+            land_queue.add("alpha 1", invocation=f"alpha 1 {commit} --started __STARTED__",
+                           destination="sdlc", branch="main", policy="all", item="L2467", approved_by="fixture-producer")
             claim = land_queue.claim_group()
         assert claim is not None
         group = merge_group_record.load(claim.group_id)
@@ -10510,6 +10523,7 @@ def write_browser_fixture(folder: Path) -> None:
             base, explanation=replace(base.explanation, room=missing_room))
         pages: dict[str, object] = {}
         pages["lane_limits"] = json.loads(memory_feed.page_json(fixture.lane_limits_page()))
+        pages["lane_target_switches"] = json.loads(memory_feed.page_json(fixture.lane_limits_page(target_switches=True)))
         pages["lane_limits_gpu_active"] = json.loads(memory_feed.page_json(
             fixture.lane_limits_page(gpu_slots="0", aws_gpu_running=True)))
         pages["lane_limits_mac_unavailable"] = json.loads(memory_feed.page_json(
