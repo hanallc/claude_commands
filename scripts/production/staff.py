@@ -86,6 +86,7 @@ class Duty(StrEnum):
     NO_WORKER_MODE_NOTICES = "no-worker-mode-notices"
     GO_COPIES = "go-copies"
     CHANGE_RECORD_ALERTS = "change-record-alerts"
+    BUILD_READING_ALERTS = "build-reading-alerts"
 
 
 @dataclass(frozen=True)

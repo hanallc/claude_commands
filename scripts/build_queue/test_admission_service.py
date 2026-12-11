@@ -65,7 +65,7 @@ from scripts.build_queue.admission_jobs import GateJobNotRecorded, StepJob
 from scripts.lib.user_zone import user_zone
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.message import session_send
-from scripts.production import staff
+from scripts.production import duty_alert, staff
 from scripts.message.session_send_test_support import forbid_real_sender
 from scripts.message.roster import UnitLabels
 from scripts.lint.build_shape import build_shape
@@ -76,7 +76,7 @@ from scripts.build_queue import admission_records as records, progress_profile a
 from zoneinfo import ZoneInfo
 from scripts.build_queue.queue_fixture import write_memory_config, write_process, write_scope
 from scripts.build_queue.admission_test_support import (
-    BUILD_QUEUE_ADDRESS,
+    BUILD_QUEUE_ADDRESS, READING_ALERT_HOLDER,
     AdmissionFixture, FixedSystemReader, GIB, InjectedCrash, SocketPeer, caller_admission, only_admitted,
     real_run_admission_sender,
 )
@@ -7817,10 +7817,11 @@ class ReadingAlertTests(unittest.TestCase):
             source_started, source_release, health_sent = threading.Event(), threading.Event(), threading.Event()
 
             def send(recipient: str, message: str) -> bool:
-                self.assertEqual(recipient, BUILD_QUEUE_ADDRESS)
                 if "is unreadable." not in message:
+                    self.assertEqual(recipient, BUILD_QUEUE_ADDRESS)
                     source_started.set()
                     return source_release.wait(3)
+                self.assertEqual(recipient, READING_ALERT_HOLDER.address)
                 health_sent.set()
                 return True
 
@@ -7840,6 +7841,30 @@ class ReadingAlertTests(unittest.TestCase):
                     source_release.set()
                     _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
                     self.finish_delivery(fixture)
+
+    def test_the_reading_alert_goes_to_the_holder_of_its_staff_duty(self) -> None:
+        # List 303, List 2578: an alert to an agent goes to a staff duty, never a config key that names the agent.
+        holder = duty_alert.Recipient(staff.StaffId("reading-duty-holder"))
+        with mock.patch.object(duty_alert, "recipient", return_value=holder) as recipient:
+            self.assertEqual(service.reading_alert_recipient(), holder)
+        recipient.assert_called_once_with(staff.Duty.BUILD_READING_ALERTS)
+        missing = duty_alert.Recipient(holder.staff_id, staff.Duty.BUILD_READING_ALERTS)
+        with AdmissionFixture() as fixture, mock.patch.object(service, "reading_alert_recipient", return_value=missing):
+            fixture.configure(reading_alert_seconds=1)
+            (fixture.root / "pressure").unlink()
+            sent: list[tuple[str, str]] = []
+
+            def send(recipient: str, message: str) -> bool:
+                sent.append((recipient, message))
+                return True
+
+            with mock.patch.object(service, "send_admission_alert", side_effect=send):
+                self.assertIsInstance(fixture.server.handle_request(fixture.request())[0], wire.Wait)
+                fixture.clock.advance(1)
+                _ = fixture.run_pass()
+                self.finish_delivery(fixture)
+            self.assertEqual([recipient for recipient, _ in sent], [missing.address])
+            self.assertTrue(sent[0][1].startswith("No staff row holds build-reading-alerts;"))
 
     def test_one_message_per_unreadable_stretch_and_another_after_recovery(self) -> None:
         with AdmissionFixture() as fixture:
@@ -7867,7 +7892,7 @@ class ReadingAlertTests(unittest.TestCase):
                 self.finish_delivery(fixture)
                 self.assertEqual(len(messages), 1)
                 command, message = messages[0]
-                self.assertEqual(command[command.index("--to") + 1], BUILD_QUEUE_ADDRESS)
+                self.assertEqual(command[command.index("--to") + 1], READING_ALERT_HOLDER.address)
                 self.assertEqual(command[command.index("--from") + 1], "build-admission")
                 self.assertIn(str(path), message)
                 self.assertIn("10 seconds", message)
@@ -9922,7 +9947,7 @@ class RoomAndSlotTests(unittest.TestCase):
         for hold, client_reason in (
             ("pressure", "memory pressure"),
             ("spacing", "another step just started; the queue waits a few seconds between starts"),
-            ("memory", "free memory"),
+            ("memory", "memory on natedev"),
             ("expired", "estimate expired"),
             ("unreadable", "memory reading unavailable"),
         ):
@@ -14961,23 +14986,36 @@ class CutoverServiceTests(unittest.TestCase):
                 self.assertEqual(row["test_phase_charge_use"], evidence)
                 self.assertFalse(fixture.server.reservations)
 
+    def owner_exit(self, fixture: AdmissionFixture, request: wire.AdmitRequest) -> None:
+        fixture.proc.kill(request.owner)
+        record = fixture.server.reservations[request.episode]
+        scope = Path(Path(record.sidecar).read_text())
+        _ = (scope / "cgroup.procs").write_text("")
+        _ = (scope / "cgroup.events").write_text("populated 0\n")
+        fixture.clock.advance(1)
+        fixture.server.run_once(0)
+
+    def test_the_pass_keeps_the_test_phase_charge_and_the_history_row_shows_it(self) -> None:
+        with AdmissionFixture() as fixture:
+            request, grant, _phase, need = self.phase_grant(fixture)
+            selected_at = fixture.clock.now()
+            _ = fixture.server.run_pass()
+            evidence: test_phase.TestPhaseChargeUse = {"bytes": math.ceil(3 * GIB * need.margin),
+                "selected_at": selected_at, "reservation_id": grant.reservation,
+                "need": gate.test_phase_need_record(need)}
+            self.assertEqual(fixture.server.reservations[request.episode].charge_use, evidence)
+            fixture.clock.advance(1)
+            _ = fixture.server.run_pass()
+            self.assertEqual(fixture.server.reservations[request.episode].charge_use, evidence)
+            self.owner_exit(fixture, request)
+            row, = fixture.history()
+            self.assertEqual(row["test_phase_charge_use"], evidence)
+
     def test_ramp_owner_exit_records_the_peak_without_inventing_charge_evidence(self) -> None:
         with AdmissionFixture() as fixture:
             request, grant, phase, need = self.phase_grant(fixture)
-            _ = fixture.server.run_pass()
-            inputs = fixture.server.last_inputs
-            assert isinstance(inputs, records.QueueInputs)
-            self.assertEqual(len(inputs.running), 2)
-            memory, = (step for step in inputs.running if gate.running_has_reservation(step))
-            self.assertEqual(memory.promise, 11 * GIB)
             self.assertIsInstance(fixture.server.reservations[request.episode].charge_use, test_phase.NoTestPhaseChargeUse)
-            fixture.proc.kill(request.owner)
-            record = fixture.server.reservations[request.episode]
-            scope = Path(Path(record.sidecar).read_text())
-            _ = (scope / "cgroup.procs").write_text("")
-            _ = (scope / "cgroup.events").write_text("populated 0\n")
-            fixture.clock.advance(1)
-            fixture.server.run_once(0)
+            self.owner_exit(fixture, request)
             row, = fixture.history()
             self.assertEqual((row["outcome"], row["test_phase_peak_bytes"]), ("owner_gone", 3 * GIB))
             self.assertEqual(gate.read_test_phase_need(row["test_phase_need"]), need)
@@ -18694,6 +18732,45 @@ class MemoryTraceCaptureTests(unittest.TestCase):
                     self.assertEqual(trace.test_samples, ())
                 else:
                     self.assertEqual(files, [])
+
+
+class WatchdogBurstTest(unittest.TestCase):
+    """A burst of slow requests after a start keeps the systemd watchdog fed (builds 20:11 outage)."""
+
+    def test_a_burst_of_ten_slow_requests_gets_no_watchdog_kill(self) -> None:
+        fixture = self.enterContext(AdmissionFixture())
+        handle = fixture.server.handle_request
+
+        def slow(request: wire.Request, connection: service.Connection | service.NoConnection = service.NO_CONNECTION
+                 ) -> list[wire.Reply]:
+            fixture.clock.advance(3.5)
+            return handle(request, connection)
+
+        pings: list[float] = []
+
+        def notify(message: str) -> None:
+            if message == "WATCHDOG=1":
+                pings.append(fixture.clock.monotonic())
+
+        peers = [self.enterContext(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)) for _ in range(10)]
+        for peer in peers:
+            peer.connect(str(fixture.socket_path))
+            peer.sendall(wire.encode_request(wire.ViewRequest()).encode())
+        started = fixture.clock.monotonic()
+        turns: list[int] = []
+        with (mock.patch.dict(os.environ, {"WATCHDOG_USEC": "30000000"}),
+              mock.patch.object(fixture.server, "handle_request", side_effect=slow),
+              mock.patch.object(service, "_notify", side_effect=notify)):
+            while len(answered := select.select(peers, [], [], 0)[0]) < len(peers) and len(turns) < len(peers):
+                with fixture.loop_turn():
+                    fixture.server.run_once(0)
+                turns.append(len(answered))
+        self.assertEqual(len(select.select(peers, [], [], 0)[0]), len(peers))
+        # One turn stops after half the watchdog interval, so the burst takes more than one turn.
+        self.assertGreater(len(turns), 1)
+        times = [started, *pings]
+        gaps = [later - earlier for earlier, later in zip(times, times[1:])]
+        self.assertLessEqual(max(gaps), 15)
 
 
 class ServiceReloadTest(unittest.TestCase):

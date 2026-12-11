@@ -44,7 +44,7 @@ from uuid import uuid4
 
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.test_models_registry import write_registry
-from scripts.herdr import herdr_types
+from scripts.herdr import herdr, herdr_types
 from scripts.herdr.place import HerdrPlace
 from scripts.lib.signal_test_support import install_signal_pid_guard
 from scripts.lib import atomic_file, file_lock, session_folder
@@ -151,6 +151,7 @@ INIT: dict[str, object] = {"type": "system", "subtype": "init", "permissionMode"
 
 REAL_OPEN_CASE = rca.open_case
 REAL_RELAY = send.relay
+REAL_CHECKED_CONVERSATION = unit_lookup.checked_conversation
 REAL_CURRENT_CLAUDE_RECORD = unit_lookup.current_claude_record
 REAL_STAFF_AUTHORITY = staff.authority_snapshot
 
@@ -2915,6 +2916,49 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             result = send.release_producer_batch(key)
         self.assertEqual(result, send.Result("skipped", send.ONCE_ACCEPTED))
         self.assertTrue(send.once_accepted(batch.receipt))
+        self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY)
+
+    def test_producer_batch_recovers_a_transcript_receipt_after_a_send_message_timeout(self) -> None:
+        at = self.producer_batch()
+        self.assertEqual(self.send_producer("Producer report.").outcome, "kept")
+        key = review_hold.BatchRecipientKey("recipient")
+        transcript = self.root / "recipient.jsonl"
+        target = "uds:/fixture/relay.sock"
+        timeout = answer(json.dumps({"success": False, "message": f"Failed to send to {target}: Timed out sending"}))
+
+        def forward(message: send.Message, *_args: object) -> send.RelayTransportResponse:
+            claim = message.direct_relay_claim
+            assert isinstance(claim, send.DirectRelayClaim)
+            receipt = send.relay_batch_receipt_text(claim)
+            self.assertIsNone(send.mark_direct_relay_write(claim, {"session": "recipient", "text": receipt}))
+            text = send.agent_text(message, via_relay=True)
+            record = {"type": "user", "isMeta": True, "origin": {"kind": "peer"},
+                      "message": {"role": "user", "content": text}}
+            with transcript.open("a", encoding="utf-8") as output:
+                _ = output.write(json.dumps(record) + "\n")
+            events = stream(INIT, call(STAND_IN, target=target, summary=message.summary), timeout)
+            return send.RelayTransportResponse(0, events, "", target, send.RelayRequestForwarded("t1", text))
+
+        with (mock.patch.object(send, "now", return_value=at + timedelta(minutes=2)),
+              mock.patch.object(send, "relay", new=REAL_RELAY),
+              mock.patch.object(send, "claude_binary", return_value="/fixture/claude"),
+              mock.patch.object(accounts, "account_for_unscoped_launch", return_value=accounts.LegacyHomeLaunch()),
+              mock.patch.object(models_registry, "claude_model", return_value="fixture"),
+              mock.patch.object(send, "_bound_relay", side_effect=forward) as relayed,
+              mock.patch.object(sessions, "transcript_locations", return_value=[transcript])):
+            first = send.release_producer_batch(key)
+            saved = review_hold.reserved_batch(key)
+            assert isinstance(saved, review_hold.ReservedMessageBatch)
+            with mock.patch.object(send, "_owner_released", return_value=True):
+                recovered = send.release_producer_batch(key)
+            relayed.assert_called_once()
+            self.assertEqual(send.release_producer_batch(key).outcome, "skipped")
+
+        self.assertIsInstance(first, send.UncertainRelayDelivery)
+        self.assertEqual(recovered, send.Result("skipped", send.ONCE_ACCEPTED))
+        record, = transcript.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(record.count("Batch receipt: "), 1)
+        self.assertTrue(send.once_accepted(saved.receipt))
         self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY)
 
     def test_non_producer_messages_still_send_at_once(self) -> None:
@@ -8989,19 +9033,141 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(send.remove_queued_key("staff:fixed", "shared", recipient=send.StableRecipient("staff:fixed")), 1)
         self.assertEqual(path.read_bytes(), original)
 
-    def test_unreadable_registry_cannot_admit_an_offline_staff_queue(self) -> None:
+    def test_staff_send_queues_when_the_registry_is_unreadable(self) -> None:
         self.staff_member("offline", "Offline")
-        registry = sessions.RegistryRead((), (self.root / "sessions" / "unreadable.json",))
-        with (mock.patch.object(sessions, "read_registry", return_value=registry),
-              mock.patch.object(unit_lookup, "checked_conversation",
-                                return_value=unit_lookup.ProvedAbsentUnit())):
-            result = self.send("--to", "staff:offline", "--key", "unproved", "--text", "Do not enqueue.")
-        self.assertIsInstance(result, send.RecipientNotReached)
-        self.assertEqual(result.outcome, "failed")
-        self.assertIn("registry is unreadable", result.detail)
+        directory = self.root / "sessions"
+        for path, problem in (
+            (directory, f"Claude session records: cannot list {directory}"),
+            (directory / "unreadable.json",
+             roster.UnreadableSessionRecordProblem("Claude session records: cannot read fixture")),
+        ):
+            with self.subTest(path=path):
+                registry = sessions.RegistryRead((), (path,))
+                observed = roster.Roster([], [problem])
+                body = f"Keep the message for {path.name}."
+                options = send.parse(["--to", "staff:offline", "--from", "fixture", "--text", body])
+                with (mock.patch.object(sessions, "read_registry", return_value=registry),
+                      mock.patch.object(roster, "roster", return_value=observed),
+                      mock.patch.object(unit_lookup, "checked_conversation",
+                                        return_value=unit_lookup.ProvedAbsentUnit())):
+                    result = send.send(options)
+                self.assertEqual(result.outcome, "queued", result.detail)
+                self.assertEqual(self.relayed, [])
+                self.session("offline", "Offline")
+                self.assertEqual(send.pending("session:offline").count(body), 1)
+                self.assertEqual(send.pending("session:offline"), "")
+
+    def test_staff_send_queues_when_the_new_process_has_no_socket(self) -> None:
+        entry = self.claude_row("recipient", "Recipient")
+        fixture = self.root / "sessions" / "recipient.json"
+        record = sessions.read_session(fixture)
+        assert not isinstance(record, sessions.UnreadableSessionRecord)
+        _ = fixture.write_text(json.dumps({**record, "messagingSocketPath": ""}))
+        observed = roster.Roster([replace(entry, reach=roster.CannotReceiveMessages("no messaging socket"))], [])
+        with mock.patch.object(roster, "roster", return_value=observed):
+            result = send.send(send.parse(["--to", "Recipient", "--from", "fixture", "--text", "Keep until the socket opens."]))
+        self.assertEqual(result.outcome, "queued", result.detail)
         self.assertEqual(self.relayed, [])
-        self.assertFalse((self.root / "keys.json").exists())
-        self.assertFalse((self.root / "queue").exists())
+        _ = fixture.write_text(json.dumps(record))
+        self.assertEqual(send.pending("session:recipient").count("Keep until the socket opens."), 1)
+        self.assertEqual(send.pending("session:recipient"), "")
+
+    def test_staff_send_queues_when_the_recipient_restarts_during_lookup(self) -> None:
+        self.session("recipient", "Recipient")
+        fixture = self.root / "sessions" / "recipient.json"
+        replacement = sessions.read_session(fixture)
+        assert not isinstance(replacement, sessions.UnreadableSessionRecord)
+        fixture.unlink()
+        old_process = self.enterContext(subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"], stdin=subprocess.PIPE))
+        old_pid = old_process.pid
+        old_start = sessions.process_start(old_pid)
+        assert old_start is not None
+        new_pid = replacement["pid"]
+        old_file = fixture.with_name(f"{old_pid}.json")
+        new_file = fixture.with_name(f"{new_pid}.json")
+        place = HerdrPlace("fixture", "w1:p1")
+        new_place = HerdrPlace(place.session, "w1:p2")
+        process = herdr.HerdrProcess(old_pid, place, {"CLAUDE_CODE_SESSION_ID": "recipient"}, "claude", "")
+        successor = replace(process, pid=new_pid, place=new_place)
+        read_liveness = sessions.process_liveness
+
+        def read_native(pid: int, *_arguments: object) -> herdr.NativeAgentProcess:
+            if pid == old_pid:
+                old_file.unlink()
+                raise herdr.NativeRegistryChanging(herdr.process_exit_reason(old_pid))
+            self.assertEqual(pid, new_pid)
+            return herdr.NativeAgentProcess(herdr.EnvironmentThread("recipient"), replacement.get("procStart", ""), {})
+
+        for change in ("pane closed", "process exited", "new process", "pane closed before scan", "shell", "new pane"):
+            with self.subTest(change=change):
+                body = f"Restart message for {change}."
+                options = local_options(["--to", "Recipient", "--from", "fixture", "--urgent", "--text", body])
+                _ = old_file.write_text(json.dumps({**replacement, "pid": old_pid, "procStart": old_start}))
+
+                def scan_processes(*, inherited_marks_only: bool) -> list[herdr.HerdrProcess]:
+                    self.assertTrue(inherited_marks_only)
+                    if change in ("pane closed before scan", "new pane"):
+                        old_file.unlink()
+                        if change == "new pane":
+                            _ = new_file.write_text(json.dumps(replacement))
+                            return [successor]
+                        return []
+                    return [process]
+
+                def process_liveness(pid: int, recorded_start: str) -> (
+                    sessions.LiveSessionProcess | sessions.SessionNotLive | sessions.SessionLivenessUnknown
+                ):
+                    if pid == old_pid and not old_file.exists():
+                        return sessions.SessionNotLive()
+                    return read_liveness(pid, recorded_start)
+
+                def list_panes(_kind: str) -> list[dict[str, object]]:
+                    if change == "pane closed before scan" or not old_file.exists() and change == "pane closed":
+                        return []
+                    return [{"pane_id": new_place.pane if change == "new pane" else place.pane,
+                             "session_id": "recipient"}]
+
+                def process_info(*arguments: str) -> dict[str, object]:
+                    pane = new_place.pane if change == "new pane" else place.pane
+                    self.assertEqual(arguments, ("pane", "process-info", "--pane", pane))
+                    if change == "pane closed":
+                        old_file.unlink()
+                        raise herdr_types.HerdrFailure("herdr pane process-info: pane_not_found: pane not found",
+                                                       "pane_not_found")
+                    if change == "shell":
+                        old_file.unlink()
+                        return {"process_info": {"shell_pid": new_pid, "foreground_process_group_id": new_pid,
+                                                 "foreground_processes": [{"pid": new_pid, "argv": ["bash"]}]}}
+                    pid = old_pid
+                    if change == "new process":
+                        old_file.unlink()
+                    if change in ("new process", "new pane"):
+                        pid = new_pid
+                    return {"process_info": {"foreground_processes": [{"pid": pid, "argv": ["claude"]}]}}
+
+                with (mock.patch.object(unit_lookup, "checked_conversation", REAL_CHECKED_CONVERSATION),
+                      mock.patch.object(herdr, "herdr_binary", return_value="fixture"),
+                      mock.patch.object(herdr, "live_sessions", return_value=[{"name": place.session}]),
+                      mock.patch.object(herdr, "herdr_processes", side_effect=scan_processes),
+                      mock.patch.object(sessions, "process_liveness", side_effect=process_liveness),
+                      mock.patch.object(herdr.Herdr, "listed", side_effect=list_panes),
+                      mock.patch.object(herdr.Herdr, "result", side_effect=process_info),
+                      mock.patch.object(herdr, "native_process", side_effect=read_native)):
+                    result = send.send(options)
+
+                self.assertEqual(result.outcome, "queued", result.detail)
+                self.assertEqual(self.relayed, [])
+                entry, = send.read_queue(send.queue_for("staff:recipient"))
+                self.assertEqual(entry["text"], body)
+                with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "recipient"}):
+                    if change != "new pane":
+                        with self.assertRaisesRegex(ValueError, "runs inside a live Claude session"):
+                            _ = send.pending(None)
+                        _ = new_file.write_text(json.dumps(replacement))
+                    self.assertEqual(send.pending(None).count(body), 1)
+                    self.assertEqual(send.pending(None), "")
+                new_file.unlink(missing_ok=True)
 
     def test_unknown_owner_with_socket_error_text_never_starts_recovery(self) -> None:
         canonical, row = self.canonical_recipient()
@@ -11444,6 +11610,18 @@ with open(sys.argv[1], "a") as lock:
             self.assertEqual("--user-asked" in command, "--user-asked" in extra)
             self.assertEqual(command[command.index("--priority") + 1], "0")
             self.assertNotIn("--repeat-minutes", command)
+
+    def test_reopen_lets_a_user_push_send_again_inside_its_repeat_window(self) -> None:
+        options = local_options(["--to", "user", "--from", "hana", "--summary", "Build done", "--no-action",
+                                 "--text", "The build passed.", "--key", "build", "--repeat-minutes", "30"])
+        at = send.now()
+        with (mock.patch.object(send, "now", return_value=at),
+              mock.patch.object(send, "run", return_value=(0, "pushover: sent\n", "")) as channel):
+            self.assertEqual(send.send(options).outcome, "sent")
+            self.assertEqual(send.send(options).outcome, "skipped")
+            _ = send.reopen("build")
+            self.assertEqual(send.send(options).outcome, "sent")
+        self.assertEqual(channel.call_count, 2)
 
     def test_a_remote_emergency_push_holds_its_window_on_this_host_only(self) -> None:
         with mock.patch.object(send, "run", return_value=(0, "SENT: to the user\n", "")) as run:
@@ -15109,10 +15287,14 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
                     row = roster.RosterEntry("mac" if remote else "natedev", kind, cast(roster.Role, role), "recipient", "waiting",
                         roster.CannotReceiveMessages(reason), "/fixture", roster.NoShowrunner(), relationship,
                         roster.WorkerAssignment("review", "/run") if role == "worker" else roster.NotAWorker())
+                    target = "recipient"
+                    if kind == "claude":
+                        row = replace(row, session=roster.ClaudeSession("socketless"))
+                        target = "session:socketless"
                     self.local = self.recipient_roster([] if remote else [row], [])
                     self.peer([row] if remote else [])
                     before = len(self.forwarded())
-                    status, output, errors = self.run_main("recipient")
+                    status, output, errors = self.run_main(target)
                     self.assertEqual(status, 2, output + errors)
                     self.assertIn(f"recipient cannot take messages ({reason}){expected_tail}\n", errors)
                     self.assertEqual(len(self.forwarded()), before)
