@@ -512,11 +512,13 @@ class Sample(unittest.TestCase):
         confirmed = ledger.GateTerminated(now - 2, 'i-race')
         costs: list[Decimal] = []
         def racing_resolve(attempt: str, outcome: ledger.GateRunning | ledger.GateAbsent | ledger.GateTerminated,
-                           *, expected_owner: ledger.GateWorkerOwner | ledger.GateOwnerUnknown) -> None:
+                           *, expected_owner: ledger.GateWorkerOwner | ledger.GateOwnerUnknown,
+                           settings_path: Path) -> None:
             self.assertIsInstance(outcome, ledger.GateAbsent)
-            resolve(attempt, confirmed)
+            self.assertEqual(settings_path, self.settings)
+            resolve(attempt, confirmed, settings_path=settings_path)
             costs.append(trial.trial_cost(book, {attempt}, self.settings, now)[0])
-            resolve(attempt, outcome, expected_owner=expected_owner)
+            resolve(attempt, outcome, expected_owner=expected_owner, settings_path=settings_path)
         with (mock.patch.object(book, 'resolve_gate', side_effect=racing_resolve),
               mock.patch.object(worker.api, 'call', side_effect=AssertionError('unexpected AWS call'))):
             trial.sweep_trial_resources(current, worker)
@@ -1456,8 +1458,12 @@ printf '%s\\n' "$TRIAL_SERVICE_STATE"
     def test_paired_live_caller_reserves_and_launches(self) -> None:
         self.check_paired_caller('stays_live')
 
+    def test_paired_worker_reserves_and_settles_in_the_compact_ledger(self) -> None:
+        self.check_paired_caller('stays_live', compact=True)
+
     def check_paired_caller(self, caller_exit: Literal['before_reserve', 'after_reserve', 'after_first_launch',
-                                                     'stays_live'], *, closed_stderr: bool = False) -> None:
+                                                     'stays_live'], *, closed_stderr: bool = False,
+                            compact: bool = False) -> None:
         cohort = self.root / 'trials' / 'trial'
         attempts = ('first', 'second') if caller_exit == 'after_first_launch' else ('first',)
         second_decided = multiprocessing.get_context('fork').Event()
@@ -1472,6 +1478,11 @@ printf '%s\\n' "$TRIAL_SERVICE_STATE"
         book = ledger.CostLedger(self.state)
         book.record_inventory(ledger.ResourceInventory(int(time.time()),
             (ledger.PricedResource('fixture', Decimal(0)),), 'fixture'))
+        if compact:
+            staged = self.root / 'compact'
+            ledger.CostLedger.migrate_gate_start_copy(self.state, staged, self.settings, int(time.time()))
+            _ = (staged / ledger.GATE_BOOKING_HISTORY_NAME).replace(self.state / ledger.GATE_BOOKING_HISTORY_NAME)
+            _ = (staged / book.path.name).replace(book.path)
 
         def module(folder: Path, _directory: Path, _settings: Path, connection: trial.LaunchBarrier,
                    *, group: CloudGroup) -> None:

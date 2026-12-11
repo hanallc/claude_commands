@@ -750,19 +750,28 @@ The Build limits card follows the pressure pill and precedes the Target availabi
 The card starts closed.
 The Build limits table shows a lane box for each repository and target.
 The box shows the lane limit beside marks for runs, kept places, and waits.
+The columns are `hana-gpu`, natedev, `mac`, `mac-linux` and `claude-aws`.
+The `hana-gpu` column shows when `build_targets.conf` has `enabled.hana-gpu`. It shows the Hana CPU route runs on that target.
+The `mac-linux` column shows when the feed reads Mac Linux work or `enabled.mac-linux` exists.
 The `hana GPU tests` row shows the GPU test limit on natedev and AWS.
+
+Each column heading has an On and Off switch for `enabled.<target>` of that target.
+A switch shows when the setting exists. It is editable when its live value is valid and has no host override.
 The card omits Money today, Places, and Memory for builds.
 
 `BuildLimits.lane_settings` maps cells to existing settings in `build_targets.conf`.
 The editable cells are:
 
 - natedev repository limits with a whole number in `lanes.natedev.<repo>`.
+- Mac and Mac Linux repository limits in `lanes.mac.<repo>` and `lanes.mac-linux.<repo>`, while that target is on.
 - Hana GPU tests with `lanes.natedev.hana.gpu_tests` on natedev and `lanes.hana-gpu.hana.gpu_tests` on AWS.
 - AWS repositories that use the shared `lanes.claude-aws.claude_commands` limit.
 
 The controls require a valid live whole number and a setting without host overrides.
 The box shows — when the feed cannot read the limit.
-The box shows 0 when the lane is off or the target has no rule for it.
+The box shows 0 when the target has no rule for the lane.
+When a target switch is off, its column shows the stored lane counts, dimmed, and its lane controls are disabled.
+The stored counts come from the `lanes.<target>.<repo>` settings, so they return when the switch is on again.
 The shared AWS gate limit covers scaler assignments and direct cloud reservations.
 The configured default scaler route serves `claude_commands`.
 The feed also marks repositories with eligible scaler candidates, scaler assignments, or cloud reservations.
@@ -771,8 +780,8 @@ A Save in one shared cell updates all shared cells.
 The AWS Hana row shows the CPU route limit.
 The AWS Hana GPU tests cell reads its limit from `lanes.hana-gpu.hana.gpu_tests`.
 The AWS GPU tests cell counts only the provider claims that use the GPU test lane.
-The AWS GPU tests cell shows zero when the target switch is off or the total Hana lane is zero.
-The shared AWS gate cells show zero when their target switch is off.
+The AWS GPU tests cell shows its stored count, dimmed, when the target switch is off. It shows zero when the total Hana lane is zero.
+The shared AWS gate cells show their stored count, dimmed, when their target switch is off.
 These closures disable the Save controls until the target switch or total lane permits new work.
 The total Hana lane and the GPU test lane each default to four across all regions.
 AWS also applies `hana_gpu_runs_per_region`, which defaults to one, in each region.
@@ -780,6 +789,8 @@ The natedev Hana GPU tests cell shows the local GPU slot waits.
 The feed rebuilds the cell map when the configuration file stamp changes.
 The minus button stops at zero or at a higher minimum in the setting's bounds.
 Builds and Settings use the same browser function to send requests to `/console/tune`.
+A Builds Save of a lane limit or a target switch uses the send hold: the page holds the request and shows Undo.
+Undo cancels the request before it is sent. The console refuses a held tune request that is not from the Builds page.
 Each Builds request includes the displayed limit and the requested value.
 The console checks the displayed limit under the settings journal lock before it writes the new value.
 If the limit changed, the console returns the current value and leaves it in place.
