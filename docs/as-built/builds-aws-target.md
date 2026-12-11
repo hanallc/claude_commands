@@ -763,6 +763,7 @@ The spending snapshot reads the version 2 JSON one booking at a time and retains
 A spending check reads pricing evidence from the same version and calculates the daily, monthly, and active trial totals.
 The check keeps ended bookings that can affect unbilled days or a trial in the check.
 With no bill, it keeps ended charges that can affect reconciliation.
+When the launch index is stale, the reader decodes the launch journal one line at a time.
 
 ### Current files for a gate run
 

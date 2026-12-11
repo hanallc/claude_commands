@@ -3796,13 +3796,13 @@ class CostLedger:
         self.path: Path = directory / "cost-ledger.json"
         self.launch_history_path: Path = directory / 'cloud-gate-launches.jsonl'
 
-    def _read(self, scope: Literal['account', 'gate', 'gate_mutation', 'report'] = 'account') -> LedgerEvidence:
+    def _read(self, scope: Literal['account', 'gate_mutation', 'report'] = 'account') -> LedgerEvidence:
         """Read atomically published evidence without creating files or acquiring locks."""
         try:
             document = mapping(cast(object, json.loads(self.path.read_text())))
             if document.get('version') == _GATE_START_VERSION and scope != 'account':
                 record = _GateStartRecord.decode(document)
-                if scope in ('gate', 'gate_mutation'):
+                if scope == 'gate_mutation':
                     return record.open_evidence()
                 history = _GateBookingHistory(self.directory)
                 state = history.account(record.epoch)
@@ -3811,10 +3811,7 @@ class CostLedger:
                 state.gate_quota_refusals = list(record.quota_refusals)
             else:
                 state = _decode(document)
-            if scope == 'gate':
-                state.gate_reservations = [row for row in state.gate_reservations if gate_is_open(row)]
-            else:
-                _read_hana_exclusions(state, self.directory)
+            _read_hana_exclusions(state, self.directory)
             return state
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
             raise LedgerUnavailable(f"ledger evidence is unavailable: {error}") from error
@@ -3838,7 +3835,19 @@ class CostLedger:
 
     def read_open_gate_evidence(self) -> LedgerEvidence:
         """Read the bookings and quota refusals used for placement and cleanup."""
-        return self._read('gate')
+        try:
+            return self._read_open_spending_evidence(_SpendingFileVersion.from_stat(self.path.stat()))
+        except SpendingInputsChanged:
+            raise
+        except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
+            raise LedgerUnavailable(f'ledger evidence is unavailable: {error}') from error
+
+    def _read_open_spending_evidence(self, version: _SpendingFileVersion) -> LedgerEvidence:
+        document, bookings = _read_gate_spending_document(self.path, version)
+        if document.get('version') == _GATE_START_VERSION:
+            return _GateStartRecord.decode(document).open_evidence()
+        refusals = _decode_gate_quota_refusals(document) if 'gate_quota_refusals' in document else ()
+        return LedgerEvidence(gate_reservations=bookings, gate_quota_refusals=list(refusals))
 
     def _has_gate_start(self) -> bool:
         return (_GateBookingHistory(self.directory).path.is_file()
@@ -5898,11 +5907,10 @@ class _GateJournalMark:
     last_row_digest: bytes
 
     @classmethod
-    def from_read(cls, version: _SpendingFileVersion, start: int, content: bytes) -> _GateJournalMark:
-        if not content.endswith(b'\n'):
+    def from_last_row(cls, version: _SpendingFileVersion, last_row: bytes) -> _GateJournalMark:
+        if not last_row.endswith(b'\n'):
             return cls(version, -1, b'')
-        offset = content.rfind(b'\n', 0, -1) + 1
-        return cls(version, start + offset, sha256(memoryview(content)[offset:]).digest())
+        return cls(version, version.size - len(last_row), sha256(last_row).digest())
 
     def append_matches(self, stream: BinaryIO, version: _SpendingFileVersion) -> bool:
         # migrate_gate_words uses a staged file and atomic replacement, which changes the file identity.
@@ -6065,7 +6073,6 @@ class GateSpendingReader:
     def __init__(self, directory: Path) -> None:
         self._book: CostLedger = CostLedger(directory)
         self._snapshot: _SpendingFileRead[LedgerEvidence] | None = None
-        self._start_record: _GateStartRecord | None = None
         self._charge_files: dict[Path, _SpendingFileRead[_ChargeFileRead]] = {}
         self._pricing: _GatePricing = _GatePricing()
 
@@ -6075,20 +6082,12 @@ class GateSpendingReader:
             version = _SpendingFileVersion.from_stat(path.stat())
             saved = self._snapshot
             if saved is None or saved.version != version:
-                document, bookings = _read_gate_spending_document(path, version)
-                if document.get('version') == _GATE_START_VERSION:
-                    self._start_record = record = _GateStartRecord.decode(document)
-                    state = LedgerEvidence(gate_reservations=[row.reservation for row in record.bookings],
-                                           gate_quota_refusals=list(record.quota_refusals))
-                else:
-                    refusals = _decode_gate_quota_refusals(document) if 'gate_quota_refusals' in document else ()
-                    state = LedgerEvidence(gate_reservations=bookings, gate_quota_refusals=list(refusals))
-                    self._start_record = None
+                state = self._book._read_open_spending_evidence(version)  # pyright: ignore[reportPrivateUsage]
                 saved = self._snapshot = _SpendingFileRead(version, state)
             source = saved.value
             state = replace(source, gate_reservations=source.gate_reservations.copy(),
-                            gate_quota_refusals=source.gate_quota_refusals.copy())
-            return GateSpendingSnapshot(state, saved.version, self._read_launch_history(), self._start_record)
+                            gate_quota_refusals=source.gate_quota_refusals.copy(), gate_start_record=None)
+            return GateSpendingSnapshot(state, saved.version, self._read_launch_history(), source.gate_start_record)
         except SpendingInputsChanged:
             raise
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
@@ -6236,7 +6235,21 @@ class GateSpendingReader:
                 if base is not None or saved.mark.append_matches(stream, version):
                     prior, start = saved.history.value, saved.mark.version.size
             _ = stream.seek(start)
-            content = stream.read(version.size - start)
+            rows: list[dict[str, object]] = []
+            position = start
+            last_row = b''
+            parse_error: ValueError | None = None
+            while position < version.size:
+                line = stream.readline(version.size - position)
+                if not line:
+                    break
+                position += len(line)
+                last_row = line
+                if parse_error is None:
+                    try:
+                        rows.extend(_ordinary_launch_rows(line.decode()))
+                    except ValueError as error:
+                        parse_error = error
             after = _SpendingFileVersion.from_stat(os.fstat(stream.fileno()))
             current_path = _spending_file_version(path)
             if current_path != after:
@@ -6249,16 +6262,18 @@ class GateSpendingReader:
                         return saved
                     if for_ranking:
                         raise _GateLaunchJournalGrew(changed)
-                    if not content.endswith(b'\n'):
+                    if not last_row.endswith(b'\n'):
                         raise SpendingInputsChanged(changed)
                 else:
                     raise SpendingInputsChanged(changed)
-            if len(content) != version.size - start:
+            if position != version.size:
                 raise SpendingInputsChanged(changed)
-        rows = tuple(_ordinary_launch_rows(content.decode()))
-        current = _CachedGateJournal(_SpendingFileRead(version, prior.with_appended_rows(rows)),
-                                    _GateJournalMark.from_read(version, start, content), needs_publication=True)
-        if publish and _publish_gate_journal(path, index_path, current, base, rows):
+            if parse_error is not None:
+                raise parse_error
+        appended = tuple(rows)
+        current = _CachedGateJournal(_SpendingFileRead(version, prior.with_appended_rows(appended)),
+                                    _GateJournalMark.from_last_row(version, last_row), needs_publication=True)
+        if publish and _publish_gate_journal(path, index_path, current, base, appended):
             return replace(current, needs_publication=False)
         return current
 
