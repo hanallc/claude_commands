@@ -5608,7 +5608,7 @@ class CostLedger:
             return
         notices: list[tuple[Path, int]] = []
         with self.transaction() as state:
-            self._set_gate_region(state, attempt, region, client_token=client_token)
+            self._set_gate_region(state, attempt, region)
 
             def close_gate(attempt: str, now: int) -> None:
                 _ = self._update_gate_resolution(state, attempt, GateAbsent(now))

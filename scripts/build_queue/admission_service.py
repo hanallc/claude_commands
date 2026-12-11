@@ -238,17 +238,24 @@ class InProcessScalerReader:
 
     def read(self, mode: SuiteMode, daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
              pin: GatePin = NO_PIN) -> ScalerEligibility:
-        return scaler_availability(mode, daily_limit, pin)
+        from scripts.build_queue.scaler_reading import start_limit_notice_delivery
+
+        answer = scaler_availability(mode, daily_limit, pin)
+        start_limit_notice_delivery(answer, time.time())
+        return answer
 
     def spending(self, bindings: tuple[gate_dispatch.GateDispatchBinding, ...], now: int, wake: Callable[[], None],
                  daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> Future[ScalerEligibility]:
         """Give the answer at once, so the pass that asks uses it and no wake is necessary."""
-        from scripts.build_queue.scaler_reading import aws_gate_spending
+        from scripts.build_queue.scaler_reading import aws_gate_spending, start_limit_notice_delivery
 
         _ = wake
 
         answer: Future[ScalerEligibility] = Future()
-        answer.set_result(aws_gate_spending(bindings, now, daily_limit=daily_limit))
+        started = time.monotonic()
+        eligibility = aws_gate_spending(bindings, now, daily_limit=daily_limit)
+        start_limit_notice_delivery(eligibility, now + (time.monotonic() - started))
+        answer.set_result(eligibility)
         return answer
 
     def close(self) -> None:
