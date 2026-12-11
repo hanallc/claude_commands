@@ -4323,11 +4323,13 @@ def record_main_red(repo: Path, run: GateRun, *, owner_told: bool = False) -> No
 
     A run counts on an origin/main first-parent commit. A run on a main candidate, a commit whose
     first parent is on main such as a merge gate's merge commit, is kept; record_pushed_main counts
-    it after the push. A deadline counts only completed outcomes. Team changes, uncommitted changes,
-    and runs stopped by SIGTERM do not count. A later red on main joins the open result for the module.
-    A later pass closes that result. When owner_told is true, the production owner already has the notice.
+    it after the push. A team run on its own change does not count. A run stopped at its time limit
+    or by SIGTERM did not finish. A run of a checkout with uncommitted changes does not count: its
+    results are not those of the commit. A red on a newer main commit joins the open result of its module,
+    and a pass on a later main commit closes it. With owner_told, the production owner already has
+    the notice, so a red without a team gets no second one.
     """
-    if _GATE_RECEIVED_SIGTERM.get():
+    if run.time_limit_report or _GATE_RECEIVED_SIGTERM.get():
         return
     try:
         listing = git(repo, "rev-list", "--first-parent", MAIN_REF)
@@ -4342,8 +4344,6 @@ def record_main_red(repo: Path, run: GateRun, *, owner_told: bool = False) -> No
             print(f"Main red: the checkout at {commit[:10]} has uncommitted changes; its run does not count.", flush=True)
             return
         result = _main_run(repo, run, commit, parent)
-        if run.time_limit_report and not (result.red or result.passed):
-            return
         with main_red_lock(wait=True) as directory:
             if commit in main:
                 _count_main_run(directory, repo, result, owner_told=owner_told)

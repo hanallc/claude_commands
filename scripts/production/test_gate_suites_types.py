@@ -1326,20 +1326,6 @@ class MainRedTests(unittest.TestCase):
                 _ = self.git("checkout", "--", ".")
                 _ = self.git("clean", "-fdq")
 
-    def test_main_deadline_records_only_completed_reds(self) -> None:
-        _ = self.commit("fast-track(fixes): add the send test", main=True)
-        red = gate.GateJobResult("message", "test_send.py", 1, 1, MAIN_RED_TRACEBACK)
-        unconfirmed = gate.GateJobResult("message", "test_once.py", 1, 1, "one failure")
-        stopped = gate.GateJobResult("message", "test_busy.py", 124, 4, "time limit", killed_for="time limit")
-        run = gate.GateRun((red, unconfirmed, stopped), 5, 0, executions=(red, red, unconfirmed, stopped),
-                           time_limit_report="time limit: limit 5 s")
-
-        with mock.patch.object(showrunners, "tell", return_value="told builds") as notice:
-            gate.record_main_red(self.repo, run)
-
-        notice.assert_called_once()
-        self.assertEqual(gate.read_main_red(self.saved()).module, red.name)
-
     def test_main_red_notice_excludes_the_red_with_false_evidence(self) -> None:
         _ = self.commit("fast-track(fixes): add the send test", main=True)
         changed = gate.GateJobResult("message", "test_send.py", 1, 1, MAIN_RED_TRACEBACK)
