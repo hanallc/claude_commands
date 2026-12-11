@@ -12325,33 +12325,133 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(result.outcome, "sent", result.detail)
         self.assertEqual([message.text for message in self.relayed], ["You have returned."])
 
-    def test_a_send_while_the_conversation_lock_is_held_past_the_limit_is_kept_and_delivered(self) -> None:
-        member = self.staff_rows["recipient"]
-        self.session(str(member.current_session), "recipient")
+    def keep_while_busy(self, member: staff.StaffRow, text: str) -> tuple[send.Result, list[staff.StaffId]]:
+        """Send while another holder keeps the conversation lock; return the result and the delivery starts."""
         held = Event()
         free = Event()
+        starts: list[staff.StaffId] = []
 
         def hold() -> None:
             with review_hold.pause_lock(member.id):
                 held.set()
                 _ = free.wait(TEST_HANG_GUARD_SECS)
 
-        with ThreadPoolExecutor(1) as pool:
-            holder = pool.submit(hold)
-            self.assertTrue(held.wait(TEST_HANG_GUARD_SECS))
-            busy = send.send(local_options(["--to", member.name, "--from", "fixture", "--text", "Kept while busy.",
-                                            "--timeout", "0.2"]))
-            free.set()
-            holder.result()
+        with mock.patch.object(review_hold, "start_kept_delivery", side_effect=starts.append):
+            with ThreadPoolExecutor(1) as pool:
+                holder = pool.submit(hold)
+                self.assertTrue(held.wait(TEST_HANG_GUARD_SECS))
+                busy = send.send(local_options(["--to", member.name, "--from", "fixture", "--text", text,
+                                                "--timeout", "0.2"]))
+                self.assertEqual(starts, [member.id])
+                free.set()
+                holder.result()
+        return busy, starts
+
+    def kept_entries(self, member: staff.StaffRow) -> list[send.QueuedMessage]:
+        owner = send.staff_queue_key(member.id)
+        return [row.message for path in sorted(send.queue_path(owner).parent.glob("*.jsonl"))
+                for row in send._read_queue_rows(path)  # pyright: ignore[reportPrivateUsage]
+                if isinstance(row, send.ReadableQueueRow) and row.message.get("stable_recipient") == owner]
+
+    def crash_at_the_removal(self, member: staff.StaffRow) -> None:
+        """Run deliver-kept and stop it after the send, before it removes the entry."""
+        real = send._rewrite_queue  # pyright: ignore[reportPrivateUsage]
+        writes: list[Path] = []
+
+        def rewrite(path: Path, rows: list[send.QueueRow]) -> None:
+            writes.append(path)
+            if len(writes) == 2:
+                raise RuntimeError("crash")
+            real(path, rows)
+
+        with (mock.patch.object(send, "_rewrite_queue", side_effect=rewrite),
+              mock.patch.object(review_hold, "start_kept_delivery")):
+            with self.assertRaises(RuntimeError):
+                _ = send.deliver_kept(member.id)
+
+    def test_a_send_while_the_conversation_lock_is_held_past_the_limit_is_delivered_when_the_lock_is_free(self) -> None:
+        member = self.staff_rows["recipient"]
+        self.session(str(member.current_session), "recipient")
+        busy, starts = self.keep_while_busy(member, "Kept while busy.")
         self.assertEqual(busy.outcome, "queued", busy.detail)
         self.assertIn("so it is kept for it", busy.detail)
+        # The keeper starts one delivery, and the holder starts one more when it frees the lock.
+        self.assertEqual(starts, [member.id, member.id])
+        self.assertTrue(review_hold.kept_marker(member.id).exists())
+        self.assertEqual(self.relayed, [])
+        self.assertEqual(send.deliver_kept(member.id), 0)
+        self.assertEqual([message.text for message in self.relayed], ["Kept while busy."])
+        self.assertFalse(review_hold.kept_marker(member.id).exists())
+        self.assertEqual(self.kept_entries(member), [])
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": str(member.current_session)}):
+            self.assertEqual(send.pending(None), "")
+        # A second run finds nothing, so the message arrives once.
+        self.assertEqual(send.deliver_kept(member.id), 0)
+        self.assertEqual(len(self.relayed), 1)
+
+    def test_a_message_kept_during_a_delivery_run_starts_the_next_run_at_the_unlock(self) -> None:
+        member = self.staff_rows["recipient"]
+        self.session(str(member.current_session), "recipient")
+        _ = self.keep_while_busy(member, "First kept.")
+        real = send._send_kept  # pyright: ignore[reportPrivateUsage]
+        starts: list[staff.StaffId] = []
+
+        def send_and_keep_another(entry: send.QueuedMessage, receipt: str) -> send.Result:
+            # A keeper that writes its mark after the claim loop: its own try fails, as this run holds the lock.
+            review_hold.mark_kept(member.id)
+            return real(entry, receipt)
+
+        with (mock.patch.object(send, "_send_kept", side_effect=send_and_keep_another),
+              mock.patch.object(review_hold, "start_kept_delivery", side_effect=starts.append)):
+            self.assertEqual(send.deliver_kept(member.id), 0)
+        self.assertEqual(starts, [member.id])
+        self.assertEqual([message.text for message in self.relayed], ["First kept."])
+
+    def test_a_crash_between_claim_and_send_leaves_the_message_for_pending(self) -> None:
+        member = self.staff_rows["recipient"]
+        self.session(str(member.current_session), "recipient")
+        _ = self.keep_while_busy(member, "Claimed, then a crash.")
+        with (mock.patch.object(send, "_send_kept", side_effect=RuntimeError("crash")),
+              mock.patch.object(review_hold, "start_kept_delivery")):
+            with self.assertRaises(RuntimeError):
+                _ = send.deliver_kept(member.id)
+        [entry] = self.kept_entries(member)
+        self.assertIn("kept_receipt", entry)
         self.assertEqual(self.relayed, [])
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": str(member.current_session)}):
-            self.assertIn("Kept while busy.", send.pending(None))
+            self.assertIn("Claimed, then a crash.", send.pending(None))
             self.assertEqual(send.pending(None), "")
-        after = send.send(local_options(["--to", member.name, "--from", "fixture", "--text", "Lock is free."]))
-        self.assertEqual(after.outcome, "sent", after.detail)
-        self.assertEqual([message.text for message in self.relayed], ["Lock is free."])
+
+    def test_a_crash_after_the_send_does_not_send_or_show_the_message_again(self) -> None:
+        member = self.staff_rows["recipient"]
+        self.session(str(member.current_session), "recipient")
+        _ = self.keep_while_busy(member, "Sent, then a crash.")
+        self.crash_at_the_removal(member)
+        self.assertEqual([message.text for message in self.relayed], ["Sent, then a crash."])
+        with mock.patch.object(review_hold, "start_kept_delivery"):
+            self.assertEqual(send.deliver_kept(member.id), 0)
+        self.assertEqual(len(self.relayed), 1)
+        self.assertEqual(self.kept_entries(member), [])
+
+    def test_pending_drops_a_sent_message_that_a_crash_left_in_the_queue(self) -> None:
+        member = self.staff_rows["recipient"]
+        self.session(str(member.current_session), "recipient")
+        _ = self.keep_while_busy(member, "Sent before pending.")
+        self.crash_at_the_removal(member)
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": str(member.current_session)}):
+            self.assertEqual(send.pending(None), "")
+        self.assertEqual(len(self.relayed), 1)
+
+    def test_a_kept_message_for_a_paused_director_waits_for_the_pause_transfer(self) -> None:
+        member = self.staff_rows["recipient"]
+        self.session(str(member.current_session), "recipient")
+        _ = self.keep_while_busy(member, "Kept during a pause.")
+        hold = cast(review_hold.DirectorPauseHold, mock.create_autospec(review_hold.DirectorPauseHold, instance=True))
+        with (mock.patch.object(send, "current_director_hold", return_value=hold),
+              mock.patch.object(review_hold, "start_kept_delivery")):
+            self.assertEqual(send.deliver_kept(member.id), 0)
+        self.assertEqual(self.relayed, [])
+        self.assertEqual([entry["text"] for entry in self.kept_entries(member)], ["Kept during a pause."])
 
     def test_a_delivered_keyed_send_retires_its_queued_copy(self) -> None:
         self.session("id-1", "recipient")

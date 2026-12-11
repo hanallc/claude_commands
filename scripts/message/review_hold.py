@@ -544,23 +544,63 @@ def pause_lock(identity: StaffId, *, timeout: float = math.inf) -> Generator[Non
         yield
         return
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with ExitStack() as locks:
-        if timeout == math.inf:
-            _ = locks.enter_context(_file_lock(path, fcntl.LOCK_EX))
-        elif locks.enter_context(file_lock.exclusive_within(path, timeout)) is file_lock.LockResult.BUSY:
-            error = "deadline passed while waiting for the conversation lock"
-            if _try_director_release_locks.get():
-                raise DirectorReleaseLockBusy(error)
-            raise TimeoutError(error)
-        token = _pause_locks.set(active | {owner})
-        try:
-            yield
-        finally:
-            _pause_locks.reset(token)
+    held = False
+    try:
+        with ExitStack() as locks:
+            if timeout == math.inf:
+                _ = locks.enter_context(_file_lock(path, fcntl.LOCK_EX))
+            elif locks.enter_context(file_lock.exclusive_within(path, timeout)) is file_lock.LockResult.BUSY:
+                error = "deadline passed while waiting for the conversation lock"
+                if _try_director_release_locks.get():
+                    raise DirectorReleaseLockBusy(error)
+                raise TimeoutError(error)
+            held = True
+            token = _pause_locks.set(active | {owner})
+            try:
+                yield
+            finally:
+                _pause_locks.reset(token)
+    finally:
+        if held:
+            _after_pause_lock_release(identity)
 
 
-def try_pause_lock(identity: StaffId) -> AbstractContextManager[bool]:
-    return _try_file_lock(_pause_lock_path(identity))
+@contextmanager
+def try_pause_lock(identity: StaffId) -> Generator[bool]:
+    held = False
+    try:
+        with _try_file_lock(_pause_lock_path(identity)) as held:
+            yield held
+    finally:
+        if held:
+            _after_pause_lock_release(identity)
+
+
+def kept_marker(identity: StaffId) -> Path:
+    """A send that met a busy conversation lock kept a message for this staff ID (List 2315)."""
+    path = _pause_lock_path(identity)
+    return path.with_name(path.name + ".kept")
+
+
+def mark_kept(identity: StaffId) -> None:
+    path = kept_marker(identity)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path.touch()
+
+
+def clear_kept_mark(identity: StaffId) -> None:
+    kept_marker(identity).unlink(missing_ok=True)
+
+
+def start_kept_delivery(identity: StaffId) -> None:
+    send = Path(__file__).resolve().with_name("send.py")
+    _start_release([sys.executable, str(send), "deliver-kept", identity])
+
+
+def _after_pause_lock_release(identity: StaffId) -> None:
+    """The holder reads the mark after the unlock. A keeper writes it before its own try, so no wake-up is lost."""
+    if kept_marker(identity).exists():
+        start_kept_delivery(identity)
 
 
 class NoDirectorPause:

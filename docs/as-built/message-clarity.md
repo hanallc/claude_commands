@@ -185,11 +185,17 @@ A submission whose owner process is still alive stays pending.
 An urgent message joins a saved group only when the group can go at once.
 Otherwise the urgent message goes alone at once, and the group stays for its next release.
 The conversation lock for a staff recipient waits at most the delivery timeout.
-Then the message goes to the recipient's staff queue with the result "queued".
-Nothing sends a queued message to an idle Claude session, and a later send does not carry it.
-A Claude session reads its queue only when it runs `send.py pending`, for example after a restart or a compaction.
-The unit director Stop hook refuses the stop while a queued message waits, but its reason does not name the queue.
-A Codex session reads its queue in the `codex-queue-drain.py` hook at session start and after each tool.
+Then the message goes to the queue of the recipient's address as a kept message, with the result "queued". The kept message names the recipient's staff ID.
+The send then writes a mark beside the lock file and starts `send.py deliver-kept STAFF_ID`.
+Each holder of the conversation lock reads the mark after it frees the lock, and starts `deliver-kept` when the mark is there.
+The mark is written before the try for the lock, so one of the two starts finds the lock free. No polling timer runs.
+`deliver-kept` takes the lock without a wait. With the lock, it removes the mark first, then claims each kept message for that staff ID, in each queue, with a receipt.
+It sends each message again with the receipt as its once key, and removes the message from the queue after the send.
+A busy lock ends the run; the holder starts the next run when it frees the lock.
+An idle or busy Claude session gets the message as a normal message at once.
+A paused director gets it with the pause continuation, which takes the queue.
+After a crash before the send, the claimed message stays in the queue: the next run or `send.py pending` gives it.
+After a crash after the send, the once key stops a second send, and `send.py pending` drops the message.
 A group release or a pause message has its own store, so its send fails with the reason.
 An early timer schedules the current release time when necessary.
 An early director callback returns after it schedules the later release.

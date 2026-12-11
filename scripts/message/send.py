@@ -14,6 +14,9 @@ every message follows are /message (~/.claude/commands/message.md).
   send.py reopen KEY    forget KEY: acknowledgement and repeat window
   send.py pending [NAME]  print and clear what is kept for this session, or for NAME's
   send.py drain-sockets   deliver recent stuck socket replies; archive files at least 24 h old
+  send.py deliver-kept STAFF_ID
+                          send the messages kept after a busy conversation lock;
+                          the lock holder starts it when it frees the lock
   send.py retire --to ADDRESS --from SENDER --key KEY
                           remove obsolete queued messages for ADDRESS; for --to user,
                           also stop the emergency push sent with KEY (see below)
@@ -137,6 +140,7 @@ import socket
 import subprocess
 import sys
 import time
+import uuid
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext, suppress
@@ -378,6 +382,8 @@ KeyedMessage = TypedDict(
         "send_order": NotRequired[int],
         "once_per_key": NotRequired[bool],
         "reference": NotRequired[push_reference.PushReference],
+        "kept_after_busy": NotRequired[bool],
+        "kept_receipt": NotRequired[str],
     },
 )
 UnkeyedMessage = TypedDict(
@@ -401,6 +407,8 @@ UnkeyedMessage = TypedDict(
         "send_order": NotRequired[int],
         "once_per_key": NotRequired[bool],
         "reference": NotRequired[push_reference.PushReference],
+        "kept_after_busy": NotRequired[bool],
+        "kept_receipt": NotRequired[str],
     },
 )
 
@@ -1615,6 +1623,7 @@ def enqueue(message: Message, reason: str, at: datetime, *,
             mailbox: ClaudeMailbox | NoRelayReplyMailbox = NO_RELAY_REPLY_MAILBOX,
             generation: session_staff.ProvedProcessGeneration | NoQueuedProcessGeneration = NO_QUEUED_PROCESS_GENERATION,
             director_group: bool = False,
+            kept_after_busy: bool = False,
             ) -> None:
     """Keep an undelivered message under its selected mailbox."""
     if isinstance(mailbox, NoRelayReplyMailbox):
@@ -1669,6 +1678,8 @@ def enqueue(message: Message, reason: str, at: datetime, *,
         entry["review_batch"] = True
     if message.urgent:
         entry["urgent"] = True
+    if kept_after_busy:
+        entry["kept_after_busy"] = True
     if message.once_per_key and message.key is not None:
         assert entry["key"] is not None
         entry["once_per_key"] = True
@@ -2253,8 +2264,12 @@ def director_queue_entry_blocked(entry: QueuedMessage) -> bool:
 
 def once_accepted(key: str) -> bool:
     with locked():
-        state = read_key_states().get(key, {"last": {}})
-        return bool(state.get("once_accepted") or state.get("once_confirmed"))
+        return _once_accepted_locked(key)
+
+
+def _once_accepted_locked(key: str) -> bool:
+    state = read_key_states().get(key, {"last": {}})
+    return bool(state.get("once_accepted") or state.get("once_confirmed"))
 
 
 def recover_once(key: str) -> bool:
@@ -4046,6 +4061,11 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
                     matches = path in paths
                 if matches and director_queue_entry_blocked(entry):
                     matches = False
+                kept_receipt = entry.get("kept_receipt")
+                if matches and kept_receipt is not None and _once_accepted_locked(kept_receipt):
+                    # deliver-kept sent it and stopped before it removed the entry: drop it, do not show it twice.
+                    identified.append(row)
+                    continue
                 if matches and (entry["to"].startswith("uds:") or path.match("uds__*.sock.jsonl")):
                     if socket_outcomes is None:
                         socket_outcomes = socket_reply_outcomes()
@@ -8875,16 +8895,90 @@ def keep_after_busy_lock(message: Message, options: Options, director: staff.Sta
                          started: datetime, error: str, *, keeps: bool) -> Result:
     """Keep the message in the recipient's queue when another delivery holds the lock past the delivery timeout.
 
-    The recipient reads its queue at its next turn. A group release or a pause message has its own store, so it fails.
+    deliver-kept sends it when the lock is free. A group release or a pause message has its own store, so it fails.
     """
     if not keeps:
         return Result("failed", f"not sent: {director.name}: {error}")
     reason = f"{director.name}: {error}, so it is kept for it"
     message.acceptance.start()
     enqueue(message, reason, started, recipient=StableRecipient(staff_queue_key(director.id)),
-            order=new_queue_order() if options.to != USER else LEGACY_QUEUE_ORDER, membership=membership)
+            order=new_queue_order() if options.to != USER else LEGACY_QUEUE_ORDER, membership=membership,
+            kept_after_busy=True)
     _save_transport_proof(message.acceptance, "accepted")
+    # The mark comes before the try for the lock, so the holder sees it after its unlock if this try fails.
+    review_hold.mark_kept(director.id)
+    review_hold.start_kept_delivery(director.id)
     return Result("queued", reason)
+
+
+def deliver_kept(identity: staff.StaffId) -> int:
+    """Send the messages kept after a busy conversation lock when the lock is free (List 2315).
+
+    A busy lock ends this run: its holder starts a new run when it frees the lock.
+    """
+    try:
+        with review_hold.pause_lock(identity, timeout=0):
+            # The mark goes before the claim loop. A keeper after this point writes a new mark,
+            # and this run starts the next run when it frees the lock.
+            review_hold.clear_kept_mark(identity)
+            return _deliver_kept_locked(identity)
+    except TimeoutError:
+        return 0
+
+
+def _deliver_kept_locked(identity: staff.StaffId) -> int:
+    if staff.authority_snapshot().by_id(identity) is None:
+        return 0
+    if isinstance(current_director_hold(identity), review_hold.DirectorPauseHold):
+        # The pause transfer takes the queued messages with the continuation.
+        return 0
+    # The keeper writes to the queue of the address it resolved, which can be a session queue.
+    # The stable recipient names the member in each of them.
+    owner = staff_queue_key(identity)
+    folder = queue_path(owner).parent
+    claimed: list[tuple[Path, QueuedMessage]] = []
+    with locked():
+        for path in sorted(folder.glob("*.jsonl")):
+            rows = _read_queue_rows(path)
+            updated: list[QueueRow] = []
+            for row in rows:
+                if (isinstance(row, ReadableQueueRow) and row.message.get("kept_after_busy")
+                        and row.message.get("stable_recipient") == owner):
+                    if "kept_receipt" not in row.message:
+                        entry = row.message.copy()
+                        entry["kept_receipt"] = f"kept:{uuid.uuid4().hex}"
+                        row = _new_queue_row(entry)
+                    claimed.append((path, row.message))
+                updated.append(row)
+            if updated != rows:
+                _rewrite_queue(path, updated)
+                sync_folder(folder)
+    failures = 0
+    for path, entry in claimed:
+        receipt = entry.get("kept_receipt", "")
+        result = _send_kept(entry, receipt)
+        if result.outcome in ("sent", "queued", "kept") or result.outcome == "skipped" and is_once_accepted_skip(result.detail):
+            with locked():
+                _rewrite_queue(path, [row for row in _read_queue_rows(path)
+                                      if not (isinstance(row, ReadableQueueRow) and row.message.get("kept_receipt") == receipt)])
+                sync_folder(folder)
+        else:
+            failures += 1
+            print(f"deliver-kept: {receipt}: {result.outcome}: {result.detail}", file=sys.stderr)
+    return EXIT["failed"] if failures else 0
+
+
+def _send_kept(entry: QueuedMessage, receipt: str) -> Result:
+    """Send one kept message again with its claim as a once key, so a second try after a crash is skipped."""
+    # The conversation lock is a local file, so the recipient is on this machine.
+    options = parse(["--here", "--to", entry["to"], "--from", entry["from"], "--summary", entry["summary"],
+                     "--text", entry["text"], "--key", receipt, "--once-per-key"])
+    try:
+        stamp = read_sender_stamp(entry.get("sender_native_id", "unavailable"))
+    except ValueError:
+        stamp = UnavailableSender()
+    return send(options._replace(sender_origin=ForwardedSender(stamp),
+                                 shown_sender=ShownSender(entry.get("shown_sender", entry["from"]))))
 
 
 def urgent_joins_group(key: review_hold.BatchRecipientKey) -> bool:
@@ -9928,6 +10022,12 @@ def main(argv: list[str]) -> int:
             if lines:
                 print("\n".join(lines))
             return code
+        case ["deliver-kept", identity]:
+            try:
+                return deliver_kept(staff.StaffId(identity))
+            except (OSError, ValueError, staff.StaffRefused) as error:
+                print(f"send.py: deliver-kept: {error}", file=sys.stderr)
+                return EXIT["failed"]
         case ["drain-sockets"]:
             try:
                 code, lines = drain_socket_queues()
