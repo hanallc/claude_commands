@@ -31,7 +31,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parents[2]
-from scripts.lib import conf
+from scripts.lib import conf, registry_rows
 from scripts.lib.transcripts import open_transcript, transcript_fields, transcript_paths, uncompressed_path
 from scripts.lib.user_zone import user_zone
 from scripts.accounts import accounts, moves, next_moves, refusals, role_map
@@ -1104,8 +1104,11 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
         member.session_id: member.group for members in all_members.values() for member in members}
     owners = [session for session in owners if not isinstance(detected[session["session_id"]], ProofRefusal)
               or session["session_id"] not in owner_groups]
-    group_families = {group: accounts.group_family(group) for group in set(owner_groups.values())
-                      if group != "ungrouped"}
+    try:
+        group_families = {group: accounts.group_family(group) for group in set(owner_groups.values())
+                          if group != "ungrouped"}
+    except registry_rows.ObsoleteRoleSection as error:
+        return [*lines, str(error)]
     if owners and not dry_run:
         refresh_usage()
         now = max(now, datetime.now(timezone.utc))
@@ -1295,8 +1298,13 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
                                    reading_age_minutes=stale_minutes,
                                    family=families.pop() if len(families) == 1 else refusals.UNKNOWN_FAMILY)
         else:
-            placed = accounts.placement(group_name, now, exclude=frozenset(excluded), reading_age_minutes=stale_minutes,
-                                        family=group_families[group_name])
+            try:
+                placed = accounts.placement(group_name, now, exclude=frozenset(excluded), reading_age_minutes=stale_minutes,
+                                            family=group_families[group_name])
+            except registry_rows.ObsoleteRoleSection as error:
+                lines.append(f"{group_name}: move refused: {error}")
+                busy_groups.add(group_name)
+                continue
             if isinstance(placed.reason, accounts.GroupNoRoom):
                 chosen = placed.reason.outcome
             else:
@@ -1515,7 +1523,11 @@ def _complete_groups(now: datetime, *, dry_run: bool, selected_groups: accounts.
                 latest_requests.get(session.session_id), target, selected_at)]
             if not members:
                 continue
-            target_refused = _target_refused(target, group_name, now, stale_after)
+            try:
+                target_refused = _target_refused(target, group_name, now, stale_after)
+            except registry_rows.ObsoleteRoleSection as error:
+                lines.append(f"{group_name}: move refused: {error}")
+                continue
             if dry_run:
                 if target_refused:
                     lines.append(f"{group_name}: move refused: {target} holds an unresolved refusal")
@@ -2071,8 +2083,12 @@ def _run_auto_moves_locked(now: datetime, *, source_readings: AutoMoveSourceRead
         selection = _read_group_selection(rule.group)
         observed_at = datetime.now(timezone.utc)
         hold = _current_saved_hold(state.get("auto_move_holds", {}), rule, selection)
-        check = _check_auto_move(rule, selection, observed_at, hold, now, account_config,
-                                 dry_run=dry_run, moved_groups=moved_groups, source_readings=source_readings)
+        try:
+            check = _check_auto_move(rule, selection, observed_at, hold, now, account_config,
+                                     dry_run=dry_run, moved_groups=moved_groups, source_readings=source_readings)
+        except registry_rows.ObsoleteRoleSection as error:
+            lines.append(f"{rule.group}: move refused: {error}")
+            continue
         try:
             with nullcontext(PreviewSelection()) if dry_run else _write_for_selection(rule.group, selection) as claim:
                 lines.extend(_apply_auto_move_check(rule, selection, check, state, now, account_config, claim))

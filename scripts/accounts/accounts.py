@@ -10578,7 +10578,10 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
                 print(path)
             return 0
         if options.action == "placement":
-            print(placement_report(account_config=account_config))
+            try:
+                print(placement_report(account_config=account_config))
+            except registry_rows.ObsoleteRoleSection as error:
+                raise AccountsError(str(error)) from error
             return 0
         if options.action == "exec":
             if options.bare:

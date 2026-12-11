@@ -11483,6 +11483,14 @@ class PickerTests(unittest.TestCase):
         registry.unlink()
         self.assertEqual(accounts.group_family("units"), refusals.UNKNOWN_FAMILY)
 
+    def test_placement_reports_an_obsolete_role_section(self) -> None:
+        groups = self.groups()
+        before = groups.read_bytes()
+        _ = conf.path("models").write_text("[production.claude]\ndirector=opus:high\n")
+        self.assertEqual(self.group_cli("placement", "--explain"),
+                         (1, "", "models.conf: obsolete section [production.claude]. Use [roles]\n"))
+        self.assertEqual(groups.read_bytes(), before)
+
     def test_placement_units_choose_soonest_reset_and_break_ties_by_most_left(self) -> None:
         self.assertEqual(accounts.placement("units", self.now, exclude=frozenset()).label, "claude3")
         self.reading("Claude", "first@example.invalid", 4, 2)

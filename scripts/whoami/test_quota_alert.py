@@ -27,7 +27,7 @@ from scripts.agents import remote, stop_results
 from scripts.lib import conf, file_lock
 from scripts.lib.test_models_registry import write_registry
 from scripts.whoami import quota_alert_test_support as support
-from scripts.whoami import quota_alert, quota_state
+from scripts.whoami import quota_alert, quota_state, run_out
 from scripts.direct import progress_history
 from scripts.herdr import herdr
 from scripts.herdr import worker_panes
@@ -1002,6 +1002,27 @@ always=always-there
         _ = self.alert([note], self.now + timedelta(minutes=2))
         self.assertEqual([push.id for push in self.noted], ["quota.codex_next_move"])
         self.assertEqual(self.sent, [])
+
+    def test_claude_next_move_reminder_reports_an_obsolete_role_section(self) -> None:
+        entry = next_moves.add_next_move("units", 1, "claude3")
+        _ = conf.path("models").write_text("[production.claude]\ndirector=opus:high\n")
+        lines = self.alert([self.note("claude2.md", "active", "1")], self.now)
+        self.assertIn("quota status claude2: models.conf: obsolete section [production.claude]. Use [roles]", lines)
+        self.assertEqual((self.noted, self.sent), ([], []))
+        self.assertEqual(next_moves.read_next_moves(), (entry,))
+        with quota_alert.state_file() as state:
+            self.assertEqual(state["episodes"]["claude2"].get("push"), "due")
+
+    def test_claude_expiry_reminder_reports_an_obsolete_role_section(self) -> None:
+        _ = next_moves.add_next_move("units", 1, "claude3")
+        _ = conf.path("models").write_text("[production.claude]\ndirector=opus:high\n")
+        note = self.note("claude2.md", "active", "10")
+        readings = [run_out.Reading(self.now - timedelta(minutes=step * 10), 90 - step)
+                    for step in range(12, -1, -1)]
+        lines = quota_alert._send_claude_expiry(note, readings, self.now,  # pyright: ignore[reportPrivateUsage]
+                                                quota_alert.ClaudeExpiryThreshold(10))
+        self.assertEqual(lines, ["quota Claude expiry claude2: models.conf: obsolete section [production.claude]. Use [roles]"])
+        self.assertEqual((self.noted, self.sent), ([], []))
 
     def test_unreadable_claude_history_makes_log_coverage_empty_for_the_reminder(self) -> None:
         entry = next_moves.add_next_move("units", 1, "claude3")

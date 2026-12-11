@@ -1253,7 +1253,7 @@ def claude_next_move_push(note: AgentNote, now: datetime) -> QuotaNotice:
         if not {"units", "showrunners"}.intersection(_claude_move_groups(roles)):
             return QuotaStatusNote(note.label, "no units or showrunners use this account")
         description = _claude_reminder_roles(note, roles, now)
-    except (role_map.RoleMapUnavailable, next_moves.NextMoveError, UnicodeError) as error:
+    except (role_map.RoleMapUnavailable, next_moves.NextMoveError, registry_rows.ObsoleteRoleSection, UnicodeError) as error:
         return QuotaStatusNote(note.label, str(error))
     if description is None:
         return QuotaStatusNote(note.label, "what happens next is set up")
@@ -3318,6 +3318,8 @@ def _send_claude_expiry(note: AgentNote, readings: list[run_out.Reading],
     roles = note.get_list("role")
     try:
         description = _claude_reminder_roles(note, roles, now)
+    except registry_rows.ObsoleteRoleSection as error:
+        return [f"quota Claude expiry {label}: {error}"]
     except (next_moves.NextMoveError, UnicodeError):
         return []
     if description is None or silence.active() or not alert_allowed("quota.claude_expiry"):
