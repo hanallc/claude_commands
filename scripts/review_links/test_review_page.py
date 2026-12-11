@@ -437,9 +437,34 @@ class ReviewPageTests(unittest.TestCase):
 
                 for page, body in (('Review', snapshot.body(key)), ('Studio', studio_body), ('For you', for_you_body)):
                     with self.subTest(page=page):
-                        self.assertIn(page_frame.copy_code_block(command).encode(), body)
+                        self.assert_command_only_in_closed_detail(body, command)
                         self.assertEqual(body.count(b'<button type="button" data-copy-code'), 1)
                         self.assertIn(b'The archive needs the file.', body)
+
+    def assert_command_only_in_closed_detail(self, body: bytes, command: str) -> None:
+        """The command shows only inside the closed Refused command detail."""
+        start = body.index(b'<details class="refusal-command"><summary>Refused command</summary>')
+        end = body.index(b'</details>', start) + len(b'</details>')
+        block = page_frame.copy_code_block(command).encode()
+        self.assertNotIn(b'<details class="refusal-command" open', body)
+        self.assertIn(block, body[start:end])
+        self.assertNotIn(block, body[:start] + body[end:])
+
+    def test_a_studio_question_keeps_the_refused_command_in_the_closed_detail(self) -> None:
+        command = 'mv old new'
+        with patch.object(update_registration, 'file_open_refusal_in_studio'):
+            question = self.file_refusal(self.fixture.unit, command=command)
+        saved = question.item.get('question', '')
+        old = ('The permission check refused this command.\n\n'
+               + '\n'.join('    ' + line for line in command.splitlines()) + '\n\nThe archive needs the file.')
+        for form, text in (('saved', saved), ('old', old)):
+            for paragraphs in (False, True):
+                with self.subTest(form=form, paragraphs=paragraphs):
+                    markup = list_page.exchange_question_html(text, None, paragraphs=paragraphs).encode()
+                    self.assert_command_only_in_closed_detail(markup, command)
+                    self.assertIn(b'The archive needs the file.', markup)
+        plain = list_page.exchange_question_html('Run this?\n\n```\nls\n```', None)
+        self.assertNotIn('refusal-command', plain)
 
     def test_filed_question_uses_its_actual_studio_keeper_in_the_dialog(self) -> None:
         question = self.file_refusal(self.fixture.unit)

@@ -393,7 +393,6 @@ class ForYouStudioTests(ListPageFixture):
 
         self.assertIn("<h2>Release the merge hold?</h2>", markup)
         self.assertIn("<p>The queued merges wait for the hold. The unit tried to release the merge hold.</p>", markup)
-        self.assertIn("<p>The permission check blocked the request to release the hold.</p>", markup)
         self.assertIn(">Release the hold</button><p>The queued merges can continue.</p>", markup)
         self.assertIn(">Keep the hold</button><p>The queued merges stay paused.</p>", markup)
         start = markup.index('<details class="refusal-command"><summary>Refused command</summary>')
@@ -403,6 +402,9 @@ class ForYouStudioTests(ListPageFixture):
         self.assertIn("python3 -", detail)
         self.assertIn("Why the unit ran the command", detail)
         self.assertIn('<div class="refusal-tool">Bash</div>', detail)
+        # The raw permission check reason is not card content.
+        self.assertIn("The permission check blocked the request to release the hold.", detail)
+        self.assertNotIn("The permission check blocked", outside)
         self.assertNotIn("python3 -", outside)
         self.assertNotIn("Why the unit ran the command", outside)
 

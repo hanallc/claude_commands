@@ -71,7 +71,6 @@ LABELS = {ReviewType.QUESTION: 'Questions', ReviewType.CHANGE: 'Changes', Review
           ReviewType.PROPOSAL: 'Proposals', ReviewType.EFFICIENCY: 'Efficiencies',
           ReviewType.RESPONSE: 'Answers', ReviewType.FOR_YOU: 'For you'}
 FRONT_MATTER = re.compile(r'\A\ufeff?---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|\Z)', re.DOTALL)
-REFUSAL_FENCE = re.compile(r'(?m)^(?P<fence>`{3,})\n(?P<command>[\s\S]*?)\n(?P=fence)$')
 CARD_ERROR = b'<p role="status" data-review-card-unavailable>This card is not available.</p>'
 NO_SEND_RECEIVERS: Mapping[str, page_frame.SendReceiver] = MappingProxyType({})
 NO_LINKED_CHANGE_KEYS: frozenset[str] = frozenset()
@@ -2832,14 +2831,16 @@ def question_body(question: update_registration.OutstandingItem, filed_followups
         if targets:
             followups = item_links.link_html(followups, targets.get, location)
         return refusal_content(question['text'], refusal, targets=targets, link_location=location) + followups
-    if 'permission_refusals' in question and (command := REFUSAL_FENCE.search(text)):
-        body = (change_browser.question_paragraphs(text[:command.start()])
-                + page_frame.copy_code_block(command['command'])
-                + change_browser.question_paragraphs(text[command.end():])
+    if ('permission_refusals' in question
+            and (refused := update_registration.refused_command_text(text, refusal=True)) is not None):
+        # A card saved before the refusal card fields keeps its command in the closed detail.
+        body = (change_browser.question_paragraphs(refused.before)
+                + page_frame.refused_command_detail(refused.command, tool=refused.tool)
+                + change_browser.question_paragraphs(refused.after)
                 + change_browser.followup_sections(body_question))
         if targets:
             body = item_links.link_html(body, targets.get, location)
-        return '<section><h3>Question</h3>'+body+'</section>'
+        return f'<section><h3>{html.escape(heading)}</h3>' + body + '</section>'
     ask = question['parts']['ask'] if 'parts' in question else change_browser.question_text(question)[0]
     if 'parts' in question:
         body_question['text'] = ask

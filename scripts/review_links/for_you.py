@@ -489,7 +489,7 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
         if "permission_refusals" not in question.item:
             continue
         if question.status == "closed":
-            if question.item.get("closed_by") == "nate":
+            if update_registration.closed_by_nate(question.item):
                 closed[question.path.resolve()] = question
             continue
         if question.status != "open":

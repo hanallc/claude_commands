@@ -58,14 +58,17 @@ Run the following command from the staff session.
   --answer "<answer>: <effect>" --answer "<answer>: <effect>"
 ```
 
-The card title asks one question. The first paragraph gives the action and why the unit tried it.
-The second paragraph gives the permission check reason.
+The card title asks one question. The paragraph below it gives why the unit tried the action, then the action.
 Each answer button sends its label to the unit. The text below the button gives the effect.
-Write the question, the action, the reason and each effect as plain sentences.
-Refused command is closed by default. Open it to see the tool and command. Copy copies the command.
+Write the question, the action, the why and each effect as plain sentences.
+Refused command is closed by default. Open it to see the permission check reason, the tool and the command.
+Copy copies the command. The command and the reason show nowhere else on the card.
+A card filed before the card fields keeps its command in the same closed detail.
+Review and the Studio question card, log row and answered card also keep the command in the closed detail.
+`--stopped` and `--cause` are older names of `--action` and `--why`. Filing accepts both names.
 The scan cuts a command after `refusal_command_chars` characters or `refusal_command_lines` lines in `config/stall_watch.conf`.
 The defaults are 2000 characters and 40 lines.
-A cut command shows "The command is cut. N more characters are not shown." below Refused command, also when the section is closed.
+A cut command shows "The command is cut. N more characters are not shown." below Refused command (with "1 more character is" for one), also when the section is closed.
 Below the card, For you shows the time of the request and the Close item.
 When a send fails, the card stays and shows the delivery warning after each load.
 Ask question and Later open the right control on the Studio card.

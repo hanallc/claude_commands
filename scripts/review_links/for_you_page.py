@@ -95,15 +95,15 @@ def _refusal_body(text: str) -> str:
         return change_browser.paragraph_text_html(REFUSAL_HEADING.sub(r"### \1", part))
 
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    lead, _, following = text.partition("\n\n")
-    command, _, context = following.partition("\n\n")
-    lines = command.splitlines()
     content: list[str] = []
-    if lines and all(line.startswith("    ") for line in lines):
-        content.append(change_browser.question_paragraphs(lead))
-        content.append(page_frame.copy_code_block("\n".join(line[4:] for line in lines)))
-        text = context
-    content.append(page_frame.render_code_blocks(text, prose))
+    # A card saved before the refusal card fields keeps its command in the same closed detail.
+    if (refused := update_registration.refused_command_text(text, refusal=True)) is not None:
+        if refused.before.strip():
+            content.append(page_frame.render_code_blocks(refused.before, prose))
+        content.append(page_frame.refused_command_detail(refused.command, tool=refused.tool))
+        text = refused.after
+    if text.strip():
+        content.append(page_frame.render_code_blocks(text, prose))
     return '<div class="for-you-question">' + "".join(content) + '</div>'
 
 
@@ -128,16 +128,15 @@ def refusal_content(title: str, refusal: update_registration.RefusalCard, *, too
         choices.append(f'<div>{control}<p>{effect}</p></div>')
     note = update_registration.refusal_command_cut_note(refusal.omitted)
     cut = f'<p class="refusal-cut">{html.escape(note)}</p>' if note else ''
-    tool = f'<div class="refusal-tool">{html.escape(refusal.tool)}</div>' if refusal.tool else ''
     introduction = link_prose('<h2>' + html.escape(title) + '</h2>'
                               + '<div class="refusal-context"><p>' + change_page.inline_html(refusal.context)
-                              + '</p><p>' + change_page.inline_html(refusal.reason) + '</p></div>')
+                              + '</p></div>')
+    # The permission check reason is raw check text, so it stays in the closed detail with the command.
+    detail = page_frame.refused_command_detail(refusal.command, tool=refusal.tool,
+                                               reason=change_page.inline_html(refusal.reason))
     return ('<div class="refusal-card">' + introduction
             + '<div class="refusal-answers">' + ''.join(choices) + '</div>'
-            + '<div class="refusal-footer"><details class="refusal-command"><summary>Refused command</summary>'
-            + '<div class="refusal-code">' + tool
-            + page_frame.copy_code_block(refusal.command) + '</div></details>' + cut
-            + tools + '</div></div>')
+            + '<div class="refusal-footer">' + detail + cut + tools + '</div></div>')
 
 
 def _requested_time(row: ForYouRow, zone: tzinfo | None) -> str:

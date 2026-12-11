@@ -820,8 +820,10 @@ def main(argv: list[str] | None = None) -> int:
     file = commands.add_parser("file", help="file a question when a refusal stops work")
     _ = file.add_argument("identity", nargs="?", default="", help="one refusal ID from pending")
     _ = file.add_argument("--question", default="", help="the question for Nate, ending in a question mark")
-    _ = file.add_argument("--action", default="", help="what the unit tried to do in one sentence")
-    _ = file.add_argument("--why", default="", help="why the unit ran the command")
+    # A notice sent before this version names --stopped and --cause. Keep both names while such a notice is open.
+    _ = file.add_argument("--action", "--stopped", dest="action", default="",
+                          help="what the unit tried to do in one sentence")
+    _ = file.add_argument("--why", "--cause", dest="why", default="", help="why the unit ran the command")
     _ = file.add_argument("--answer", action="append", default=[],
                           help=f"An answer and its effect, separated by a colon. {_RUN_ANSWER_HELP}")
     decode = commands.add_parser("decode", help="decode an archive for the refusal scan service")

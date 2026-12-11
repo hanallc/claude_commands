@@ -442,6 +442,19 @@ class RefusedActionTests(RefusedActionFixture):
                                               "reason": "Refused.", "notified": [UNIT.id, OWNER.id]})
         self.assertEqual(migrated[short]["omitted"], 0)
 
+    def test_file_accepts_the_stopped_and_cause_names_of_an_older_notice(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        words = ["--stopped" if word == "--action" else "--cause" if word == "--why" else word
+                 for word in self.file_words("move")]
+        with redirect_stdout(io.StringIO()):
+            self.run_command(*words)
+        question, = self.questions()
+        self.assertIn("The archive needs the file. The unit tried to move the file.", question.item.get("question", ""))
+
+    def test_a_cut_of_one_character_says_character(self) -> None:
+        self.assertEqual(update_registration.refusal_command_cut_note(1),
+                         "The command is cut. 1 more character is not shown.")
+
     def test_file_refuses_an_answered_card(self) -> None:
         self.call("move", "mv old new", NOW - MINUTE)
         self.file("move")

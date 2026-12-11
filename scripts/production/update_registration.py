@@ -1787,7 +1787,7 @@ def _closed_refusal_filing_error(record: QuestionRecord, identity: str) -> str:
                    and event.words.startswith(("answer: ", "feedback sent: ")) for event in events)
     if answered or "answered_at" in item:
         return f"Question {number} for this refusal has an answer. Act on it, then run resumed {identity}."
-    if _closed_by_nate(item):
+    if closed_by_nate(item):
         # A close by nate ends the card for this refusal.
         return f"nate closed question {number} for this refusal. File no new question for it."
     if "list_withdrawal" in item or "permission_refusal_withdrawn" in item:
@@ -1868,7 +1868,7 @@ def _refusal_needs_filing(record: QuestionRecord) -> bool:
     return needs_filing(record)
 
 
-def _closed_by_nate(item: OutstandingItem) -> bool:
+def closed_by_nate(item: OutstandingItem) -> bool:
     return item.get("closed_by") in (cast(str, _list_module().PAGE_SOURCE), "nate")
 
 
@@ -1877,7 +1877,7 @@ def file_open_refusal_in_studio(record: QuestionRecord, members: staff.StaffSnap
     if "permission_refusals" not in record.item:
         return
     if record.status == "closed":
-        if _closed_by_nate(record.item):
+        if closed_by_nate(record.item):
             if _refusal_needs_filing(record):
                 _file_list_exchange(record, members, required=True)
         else:
@@ -1922,7 +1922,53 @@ def _save_refusal_studio_error(record: QuestionRecord, reason: StudioFilingReaso
 
 
 def refusal_command_cut_note(omitted: int) -> str:
-    return f"The command is cut. {omitted} more characters are not shown." if omitted > 0 else ""
+    if omitted <= 0:
+        return ""
+    return f"The command is cut. {omitted} more {'character is' if omitted == 1 else 'characters are'} not shown."
+
+
+REFUSED_COMMAND_MARK = "**Refused command**"
+REFUSED_COMMAND_FENCE = re.compile(r"(?m)^(?P<fence>`{3,})[^`\n]*\n(?P<command>[\s\S]*?)\n(?P=fence)$")
+OLD_REFUSAL_LEAD = "The permission check refused this "
+
+
+@dataclass(frozen=True)
+class RefusedCommandText:
+    """A saved refusal question body, split around the refused command."""
+
+    before: str
+    tool: str
+    command: str
+    after: str
+
+
+def refused_command_text(text: str, *, refusal: bool) -> RefusedCommandText | None:
+    """Find the refused command in a saved question body.
+
+    A body from this version has the Refused command mark. An older body has the command
+    in a fence or in indented lines. Without refusal, only an older body with the permission check lead counts.
+    """
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    head, mark, tail = text.partition(f"\n\n{REFUSED_COMMAND_MARK}\n\n")
+    if mark:
+        tool = ""
+        if tail.startswith("Tool: "):
+            line, _, tail = tail.partition("\n\n")
+            tool = line.removeprefix("Tool: ")
+        if (fence := REFUSED_COMMAND_FENCE.match(tail)) is None:
+            return None
+        return RefusedCommandText(head, tool, fence["command"], tail[fence.end():].strip("\n"))
+    if not refusal and not text.startswith(OLD_REFUSAL_LEAD):
+        return None
+    if (fence := REFUSED_COMMAND_FENCE.search(text)) is not None:
+        return RefusedCommandText(text[:fence.start()].strip("\n"), "", fence["command"], text[fence.end():].strip("\n"))
+    parts = text.split("\n\n")
+    for index, part in enumerate(parts):
+        lines = part.splitlines()
+        if index and lines and all(line.startswith("    ") for line in lines):
+            return RefusedCommandText("\n\n".join(parts[:index]), "", "\n".join(line[4:] for line in lines),
+                                      "\n\n".join(parts[index + 1:]))
+    return None
 
 
 def _save_refusal_question(path: Path, owner: staff.StaffId, asker: staff.StaffRow, now: datetime,
