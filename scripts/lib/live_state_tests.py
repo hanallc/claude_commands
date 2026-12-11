@@ -390,6 +390,11 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
          'pid = os.getppid()'),
     )),
     *kept_sites("scripts/message/test_send.py", Access.PROCESS, Effect.READ,
+                "Use the runner’s parent PID as a live supervisor that does not own the retired socket.", (
+        ("test_retirement_skips_a_wrong_socket_peer_and_delivers_to_the_next_supervisor",
+         'other_pid = os.getppid()'),
+    )),
+    *kept_sites("scripts/message/test_send.py", Access.PROCESS, Effect.READ,
                 "Reads the runner parent's PID for a relay record.", (
         ("test_a_reply_to_a_relay_socket_finds_the_real_sender_while_another_relay_is_live",
          'record["pid"] = os.getppid()'),
@@ -460,6 +465,13 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
                 "Read kernel process state to check that the fixture child has ended.", (
         ("test_a_child_that_keeps_the_output_open_does_not_hold_the_run",
          'for entry in Path("/proc").iterdir():'),
+    )),
+    *kept_sites("scripts/production/test_merge_checkpoint.py", Access.PROCESS, Effect.READ,
+                "Read the process files of the gate and holder PIDs that the fixture caller reports.", (
+        ("test_a_stop_of_the_caller_scope_leaves_the_bump_gate_running",
+         'self.assertFalse(Path(f"/proc/{held_text}").exists())'),
+        ("test_a_stop_of_the_caller_scope_leaves_the_bump_gate_running",
+         'self.assertIn(f"/{private}/{unit}", Path(f"/proc/{gate_text}/cgroup").read_text())'),
     )),
     *kept_sites("scripts/production/test_stall_watch.py", Access.PROCESS, Effect.READ,
                 "Read the state of the grandchild that the fixture sender records.", (

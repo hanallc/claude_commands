@@ -34,7 +34,7 @@ from zoneinfo import ZoneInfo
 from scripts.review_links.browser_test_support import assert_status_states, firefox_probe_results, newer_script_reload_results
 from scripts.accounts import accounts, login_sittings, moves, next_moves, role_activity, role_map, session_state
 from scripts.accounts.home_test_support import scratch_account_home
-from scripts.agents import remote, shutdown_record, stop_resume
+from scripts.agents import code_mode, remote, shutdown_record, stop_resume
 from scripts.agents.test_support import write_machine_config
 from scripts.astra import astra_work
 from scripts.herdr import herdr, pane_launch, worker_panes
@@ -2675,6 +2675,119 @@ window.fetch=(url,options)=>{
         self.assertEqual(firefox_probe_results(markup.replace(b"</body>", probe + b"</body>"), post_page=post), [[]])
         self.assertEqual(posts, [b"context_role=unit&context_tokens=950000", b"context_role=unit&context_tokens=251000"])
 
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_max_context_default_changes_the_draft_until_save(self) -> None:
+        registry = Path(os.environ["MODELS_CONFIG_FILE"])
+        _ = registry.write_text("[compact_windows]\nproducer=400000\nunit=auto\n", encoding="utf-8")
+        with patch.object(accounts, "read_status", return_value=sort_reading()):
+            markup = accounts_page.page()
+        posts: list[bytes] = []
+
+        def post(payload: bytes) -> tuple[int, bytes]:
+            posts.append(payload)
+            return 200, b'{"state":"saved","window":0,"notice":""}'
+
+        probe = b"""<script>
+(async()=>{
+ const errors=[];
+ const check=(ok,label)=>{if(!ok) throw Error(label);};
+ try{
+  const pencil=document.querySelector('[data-context-edit]');
+  const units=document.querySelector('[data-context-editor="unit"]');
+  const producers=document.querySelector('[data-context-editor="producer"]');
+  const unitDefault=units.querySelector('[data-context-default]');
+  const useDefault=producers.querySelector('[data-context-default]');
+  const draft=producers.querySelector('[data-context-draft]');
+  const saved=document.querySelector('#context-value-producers');
+  const save=producers.querySelector('[data-context-save]');
+  check(unitDefault.textContent==='Default (367k)' && unitDefault.disabled,'The inherited value disables Default.');
+  check(!useDefault.disabled && draft.textContent==='367k','The explicit 400k window enables Default on load.');
+  check(useDefault.nextElementSibling===save,'Default sits beside Save.');
+  pencil.click();
+  useDefault.click();
+  check(draft.textContent==='367k' && useDefault.disabled,'Default sets the draft and disables its button.');
+  check(saved.dataset.contextValue==='400000' && !save.disabled,'Default leaves the saved window until Save.');
+  pencil.click();
+  pencil.click();
+  check(!useDefault.disabled && draft.dataset.contextDraft==='367000','Reopening restores the explicit draft and enables Default.');
+  useDefault.click();
+  producers.querySelector('[data-context-step="1"]').click();
+  check(draft.textContent==='375k' && !useDefault.disabled,'A step away from Default enables it.');
+  useDefault.click();
+  const finished=new Promise(resolve=>{
+   const observer=new MutationObserver(()=>{observer.disconnect();resolve();});
+   observer.observe(saved,{attributes:true,attributeFilter:['data-context-value']});
+  });
+  save.click();
+  await finished;
+  check(saved.dataset.contextValue==='' && saved.textContent==='367k','Save shows the inherited value.');
+  check(saved.nextElementSibling.textContent.startsWith('Claude default:'),'Save shows the default tooltip.');
+  check(useDefault.disabled,'Default stays disabled after Save.');
+ }catch(error){errors.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(errors)});
+})();</script>"""
+        self.assertEqual(firefox_probe_results(markup.replace(b"</body>", probe + b"</body>"), post_page=post), [[]])
+        self.assertEqual(posts, [b"context_role=producer&context_tokens=auto"])
+
+    def test_max_context_default_saves_auto_and_updates_the_cache(self) -> None:
+        registry = Path(os.environ["MODELS_CONFIG_FILE"])
+        _ = registry.write_text("[compact_windows]\nproducer=383000\nunit=283800\n", encoding="utf-8")
+        cache = serve.AccountsPageCache()
+        with patch.object(accounts, "read_status", return_value=sort_reading()):
+            cache.page = accounts_page.page()
+            saved = cache.save_context("producer", "auto")
+            assert isinstance(saved, accounts_page.ContextWindowSaved)
+            self.assertIs(saved.window, models_registry.AutomaticWindow.AUTO)
+            fresh = accounts_page.page()
+
+        self.assertEqual(models_registry.checked_compact_windows(registry.read_text(encoding="utf-8")),
+                         {"producer": "auto", "unit": "283800"})
+        self.assertEqual(models_registry.compact_window_arguments("producer"), [])
+        for page in (cache.page, fresh):
+            self.assertIn(b'id="context-value-producers" data-context-value="" tabindex="0"', page)
+            self.assertIn(b'data-context-value="283800"', page)
+            self.assertIn(b'data-context-default disabled>Default (367k)</button>', page)
+            self.assertNotIn(b'data-context-value="383000"', page)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_failed_refresh_keeps_the_servers_confirmed_default(self) -> None:
+        registry = Path(os.environ["MODELS_CONFIG_FILE"])
+        _ = registry.write_text("[compact_windows]\nproducer=400000\n", encoding="utf-8")
+        with patch.object(accounts, "read_status", return_value=sort_reading()):
+            stale = accounts_page.page()
+        failed = accounts_page.with_saved_context(stale, "producer", models_registry.AutomaticWindow.AUTO)
+        failed = failed.replace(b'data-page-facts', b'data-page-facts data-read-error="The Accounts render failed."', 1)
+        setup = """<script>
+const realFetch=fetch;
+window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-store'
+ ? Promise.resolve(new Response(FAILED_PAGE)) : realFetch(url,options);
+</script>""".replace("FAILED_PAGE", json.dumps(failed.decode()).replace("</", "<\\/")).encode()
+        probe = b"""<script>
+(async()=>{
+ const failures=[];
+ const view=document.querySelector('[data-accounts]');
+ const value=()=>document.querySelector('#context-value-producers');
+ try{
+  if(value().dataset.contextValue!=='400000') throw Error('The tab must start with the explicit window.');
+  const refresh=new Promise((resolve,reject)=>{
+   const observer=new MutationObserver(()=>{
+    if(view.isConnected) return;
+    observer.disconnect();clearTimeout(deadline);resolve();
+   });
+   const deadline=setTimeout(()=>{observer.disconnect();reject(Error('Accounts did not refresh.'));},5000);
+   observer.observe(view.parentElement,{childList:true});
+  });
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  await refresh;
+  if(value().dataset.contextValue!=='' || !value().nextElementSibling.textContent.startsWith('Claude default:')){
+   throw Error('The refresh must keep the server default.');
+  }
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        markup = stale.replace(b"</head>", setup + b"</head>").replace(b"</body>", probe + b"</body>")
+        self.assertEqual(firefox_probe_results(markup), [[]])
+
     def test_max_context_keeps_the_last_render_when_the_registry_is_unreadable(self) -> None:
         registry = Path(os.environ["CONF_DIR"]) / "models.conf"
         _ = registry.write_text("[compact_windows]\nunit=283800\n", encoding="utf-8")
@@ -2804,11 +2917,11 @@ window.fetch=(url,options)=>{
         self.assertNotIn("data-role-counts", units + other)
         self.assertIn("4 not running: 4 exited (report, 3 names unknown)", units)
         self.assertIn("3 not running: 2 paused (tile, 1 name unknown), 1 exited (names unknown)", other)
-        for row, expected in ((units, ["2", "3", "9"]), (other, ["7", "0", "10"])):
+        for row, expected in ((units, ["2", "3", "9", "0"]), (other, ["7", "0", "10", ""])):
             self.assertEqual(re.findall(r'<td class="right">(.*?)</td>', NOT_RUNNING_SLOT.sub("", row)), expected)
         total = roles_table.split("<tr data-summary>", 1)[1].split("</tr>", 1)[0]
         self.assertEqual(re.findall(r'<td class="right">(.*?)</td>', NOT_RUNNING_SLOT.sub("", total)),
-                         [f'<span class="default">{value}</span>' for value in (17, 3, 27)])
+                         [f'<span class="default">{value}</span>' for value in (17, 3, 27)] + ["0"])
         orders = rendered_sort_orders(markup, "roles")
         self.assertEqual(orders["busy"][:3], [2, 3, 0])
         self.assertEqual(orders["busy-reverse"][:3], [0, 2, 3])
@@ -2832,13 +2945,73 @@ window.fetch=(url,options)=>{
 
         workers, counts, total = table(False)
         self.assertIn("codex1", workers)
-        self.assertEqual((counts, total), (["0", "17", "17"], [f'<span class="default">{n}</span>' for n in (2, 20, 22)]))
+        self.assertEqual((counts, total), (["0", "17", "17", "0"],
+                         [f'<span class="default">{n}</span>' for n in (2, 20, 22)] + ["0"]))
         # The 17 leftover Codex processes are not workers when workers have no capacity.
         workers, counts, total = table(True)
         self.assertIn('<td class="left"><span class="next-muted">no capacity</span></td>'
                       + '<td class="left next-cell"><span class="next-muted">—</span></td>', workers)
         self.assertNotIn("codex1", workers)
-        self.assertEqual((counts, total), (["0", "0", "0"], [f'<span class="default">{n}</span>' for n in (2, 3, 5)]))
+        self.assertEqual((counts, total), (["0", "0", "0", "0"],
+                         [f'<span class="default">{n}</span>' for n in (2, 3, 5)] + ["0"]))
+
+    def test_roles_count_live_code_mode_sessions_by_role_and_in_total(self) -> None:
+        from scripts.herdr import herdr, pane_launch
+        from scripts.message import sessions
+
+        def member(index: int, name: str, kind: staff.Kind) -> staff.StaffRow:
+            identity = staff.native_id(f"00000000-0000-0000-0000-{index:012d}")
+            return staff.StaffRow(identity, kind, name, staff.StaffRoot(), current_session=identity)
+
+        configured = replace(member(1, "staff-mode", "unit"), code_mode=staff.CodeMode())
+        launched = member(2, "launch-mode", "showrunner")
+        standard = member(3, "standard-mode", "unit")
+        paused = replace(member(4, "paused-mode", "unit"), code_mode=staff.CodeMode(),
+                         paused=staff.Paused("now", "user", "fixture"))
+        live = [sessions.SessionRecord(pid=pid, sessionId=row.current_session, name=row.name,
+                                      messagingSocketPath="", updatedAt=1, tmux="", formerNames=[], status="idle")
+                for pid, row in enumerate((configured, launched, standard), 100)]
+        root = self.review_root.parent
+        directory = root / ".claude1"
+        scan = cast(Callable[..., accounts.LocalRoleSessions], getattr(accounts, "_observed_role_sessions"))
+        count = cast(Callable[..., tuple[tuple[accounts.StatusRow, ...], tuple[str, ...]]],
+                     getattr(accounts, "_count_role_sessions"))
+        with (patch.object(sessions, "sessions_dir", return_value=root / "sessions"),
+              patch.object(sessions, "read_registry", return_value=sessions.RegistryRead((), ())),
+              patch.object(sessions, "running_sessions", return_value=live),
+              patch.object(pane_launch, "record_directory", return_value=root / "launches"),
+              patch.object(staff, "local_snapshot",
+                           return_value=staff.StaffSnapshot((configured, launched, standard, paused))),
+              patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK),
+              patch.object(accounts, "account_dir", return_value=directory),
+              patch.object(accounts, "_session_config_dir", return_value=account.ConfiguredClaudeFolder(directory)),
+              patch.object(herdr, "process_environment",
+                           side_effect=[{code_mode.CODE_MODE_ENV: value} for value in ("0", "1", "0")]),
+              patch.object(accounts.SessionModelReader, "claude", return_value=accounts.SessionModelUnknown())):
+            observed = scan(accounts.GroupAccounts(units="claude1", showrunners="claude1"),
+                            include_workers=False, include_models=True, model_reader=accounts.SessionModelReader())
+        rows, _ = count((replace(status_row("claude1"), folder=str(directory)),), observed)
+        markup = accounts_page.board(accounts.StatusReading(rows, (), (), timezone.utc, AT))
+        roles = markup.split('aria-label="Roles"', 1)[1].split("<tbody>", 1)[1].split("</tbody>", 1)[0]
+        for role, expected in (("producers", "0"), ("showrunners", "1"), ("units", "1"),
+                               ("workers", "0"), ("total", "2")):
+            with self.subTest(role=role):
+                row = roles.split(f">{role}</span>", 1)[1].split("</tr>", 1)[0]
+                last_cell = row.rsplit('<td class="right">', 1)[1]
+                self.assertRegex(last_cell, rf"(?:^|>){expected}(?:</span>|</td>)")
+        self.assertIn("1 not running: 1 paused (paused-mode)", roles)
+
+    def test_code_mode_count_names_sessions_in_the_not_running_tooltip_form(self) -> None:
+        row = replace(status_row("claude1"), selected_roles=("units",),
+                      role_counts=(accounts.RoleSessionCounts(1, 2, 0, 0),),
+                      named_sessions_by_role={"units": (accounts.NamedSession("Zulu", "idle", in_code_mode=True),
+                                                       accounts.NamedSession("Ada & Co", "busy", in_code_mode=True),
+                                                       accounts.NamedSession("Standard", "idle"))})
+        markup = accounts_page.board(accounts.StatusReading((row,), (), (), timezone.utc, AT))
+        for role in ("units", "total"):
+            target = f"role-count-{role}-code-mode"
+            self.assertIn(f'<span class="" id="{target}" tabindex="0" aria-describedby="{target}-tip" data-tip>2</span>'
+                          + f'<span id="{target}-tip" hidden>2 in code mode (Ada &amp; Co, Zulu)</span>', markup)
 
     def test_roles_count_sorts_rank_the_whole_role(self) -> None:
         rows = (
@@ -2875,7 +3048,8 @@ window.fetch=(url,options)=>{
         self.assertIn('data-color-key="role.unit-director"', units)
         self.assertIn('aria-label="units busy sessions, last 24 hours"', units)
         self.assertIn('<td class="left next-cell"><span class="next-muted">none</span></td>', units)
-        self.assertEqual(re.findall(r'<td class="right">(.*?)</td>', NOT_RUNNING_SLOT.sub("", units)), ["1", "0", "1"])
+        self.assertEqual(re.findall(r'<td class="right">(.*?)</td>', NOT_RUNNING_SLOT.sub("", units)),
+                         ["1", "0", "1", "0"])
         self.assertNotIn("data-role-counts", units)
 
     def test_unassigned_role_keeps_observed_counts(self) -> None:
@@ -2895,7 +3069,8 @@ window.fetch=(url,options)=>{
         markup = accounts_page.board(accounts.StatusReading(rows, (), (), timezone.utc, AT))
         roles_table = markup.split('aria-label="Roles"', 1)[1]
         primary, other, _ = roles_table.split(">units</span>", 1)[1].split("</tr>", 2)
-        self.assertEqual(re.findall(r'<td class="right">(.*?)</td>', NOT_RUNNING_SLOT.sub("", primary)), ["2", "0", "3"])
+        self.assertEqual(re.findall(r'<td class="right">(.*?)</td>', NOT_RUNNING_SLOT.sub("", primary)),
+                         ["2", "0", "3", "0"])
         cells = re.findall(r'<td class="right" [^>]*data-role-counts="([^"]+)">([^<]*)</td>',
                            NOT_RUNNING_SLOT.sub("", other))
         self.assertEqual(cells, [("claude1: unknown", ""), ("claude1: unknown", ""), ("claude1: unknown", "unknown")])
@@ -2934,7 +3109,8 @@ window.fetch=(url,options)=>{
         total = roles_table.split('<tr data-summary>', 1)[1].split("</tr>", 1)[0]
         self.assertIn('<span class="default bold">total</span>', total)
         self.assertEqual(re.findall(r'<td class="right">(.*?)</td>', total),
-                         ['<span class="default">0</span>'] * 2 + ['<span class="default">0</span><span class="not-running-slot"></span>'])
+                         ['<span class="default">0</span>'] * 2
+                         + ['<span class="default">0</span><span class="not-running-slot"></span>', "0"])
 
     def busy_lines(self, samples: list[role_activity.RoleBusySample], zone: ZoneInfo | None = None,
                    now: datetime = AT) -> dict[str, str]:
@@ -2951,19 +3127,19 @@ window.fetch=(url,options)=>{
         roles_table = accounts_page.board(sort_reading()).split('aria-label="Roles"', 1)[1]
         heads = cast(list[str], re.findall(r'<th class="[a-z]+"[^>]*>(.*?)</th>', roles_table.split("</thead>", 1)[0]))
         self.assertEqual([re.sub(r"<[^>]+>|▲", "", head) for head in heads],
-                         ["role", "", "busy, last 24 h", "account", "next", "busy", "idle", "total"])
+                         ["role", "", "busy, last 24 h", "account", "next", "busy", "idle", "total", "code mode"])
         self.assertNotIn("paused", roles_table.split("</thead>", 1)[0])
         self.assertNotIn("exited", roles_table.split("</thead>", 1)[0])
         rows = cast(list[str], re.findall(r"<tr(?: data-summary)?>(.*?)</tr>", roles_table.split("<tbody>", 1)[1], re.S))
         for row in rows[:-1]:
             cells = cast(list[str], re.findall(r"<td[^>]*>(.*?)</td>", row, re.S))
-            self.assertEqual(len(cells), 8)
+            self.assertEqual(len(cells), 9)
             if cells[0]:
                 self.assertTrue(cells[2].startswith('<svg class="busy-line" width="288" height="35" viewBox="-4 0 296 35" role="img"'))
             else:
                 self.assertEqual(cells[:3], ["", "", ""])
         summary = cast(list[str], re.findall(r'<td class="[^"]+">(.*?)</td>', rows[-1], re.S))
-        self.assertEqual(len(summary), 8)
+        self.assertEqual(len(summary), 9)
         self.assertEqual(summary[1:5], [""] * 4)
 
     def test_busy_line_joins_close_samples_and_breaks_at_a_missing_role_or_a_time_gap(self) -> None:
@@ -3194,9 +3370,9 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                          ["account", "left", "Fable left", "used / hour", "empty at", "role", "next",
                           "resets", "reset count", "Fable resets", "credits", "enabled"])
         self.assertEqual(re.findall(r'data-role-sort="([^"]+)"', markup),
-                         ["role", "account", "next", "busy", "idle", "total"])
-        self.assertEqual(len(re.findall(r'<th [^>]*tabindex="0"', markup)), 18)
-        self.assertEqual(markup.count('class="sort-arrow"'), 18)
+                         ["role", "account", "next", "busy", "idle", "total", "code mode"])
+        self.assertEqual(len(re.findall(r'<th [^>]*tabindex="0"', markup)), 19)
+        self.assertEqual(markup.count('class="sort-arrow"'), 19)
         self.assertIn('<th class="left">busy, last 24 h</th>', markup)
         self.assertIn('data-account-sort="account" tabindex="0" aria-sort="ascending"', markup)
         self.assertIn('data-role-sort="role" tabindex="0" aria-sort="ascending"', markup)
@@ -4078,6 +4254,66 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
 })();</script>'''
         page = rendered.replace("<script>", setup + "<script>", 1).replace("</body>", probe + "</body>")
         self.assertEqual(firefox_probe_results(page.encode()), [[]])
+
+    def test_models_table_counts_launch_arguments_in_the_usual_effort_row(self) -> None:
+        home = self.review_root.parent / ".codex1"
+        reader = accounts.SessionModelReader()
+        model = "gpt-6.2-sol"
+        arguments = ["codex", f"--model={model}", "--config=model_reasoning_effort=high"]
+        with (patch.object(reader, "_footer", side_effect=[(f"{model} high · fixture",), ()]),
+              patch.object(reader, "_worker_launch", return_value=(arguments, accounts.NoRunningSessionStart()))):
+            footer = reader.worker(home, "fixture-footer", "codex", staff_pane="fixture:footer")
+            launch = reader.worker(home, "fixture-launch", "codex", staff_pane="fixture:launch")
+        assert isinstance(footer, accounts.ObservedSessionModel)
+        assert isinstance(launch, accounts.ObservedSessionModel)
+        workers = Counter((footer, launch))
+        names: dict[accounts.SessionModel, accounts.ModelSessionNames] = {}
+        for pair, name in ((footer, "footer-worker"), (launch, "launch-worker")):
+            names.setdefault(pair, accounts.ModelSessionNames()).names.append(name)
+        row = replace(status_row("codex1"), tool="codex", folder=str(home), roles=("workers", "designer"),
+                      role_counts=(accounts.RoleSessionCounts(0, 2, 0, 0), accounts.RoleSessionCounts(1, 0, 0, 0)),
+                      models_by_role={"workers": workers, "designer": Counter({launch: 1})},
+                      model_names_by_role={"workers": names, "designer": {launch: accounts.ModelSessionNames(["design-job"])}})
+        markup = accounts_page.models_board(accounts.StatusReading((row,), (), (), timezone.utc, AT))
+        self.assertNotIn("(launch settings)", markup)
+        model_row, summary = markup.split("<tbody>", 1)[1].split("<tr data-summary>", 1)
+        self.assertEqual(model_row.count("</tr>"), 1)
+        self.assertIn(f">{model}</span>", model_row)
+        self.assertIn(">high</span>", model_row)
+        self.assertIn(f'id="model-count-{model}-high-workers" tabindex="0" aria-label="2: footer-worker, launch-worker"',
+                      model_row)
+        self.assertIn(f'id="model-count-{model}-high-designer" tabindex="0" aria-label="1: design-job"', model_row)
+        self.assertIn(">total</span>", summary)
+
+    def test_models_table_total_tooltips_use_each_session_name_once(self) -> None:
+        model = accounts.ObservedSessionModel("gpt-6.2-sol", "high")
+        roles = ("workers", "designer", "reviewer")
+        row = replace(status_row("codex1"), tool="codex", roles=roles,
+                      role_counts=(accounts.RoleSessionCounts(1, 0, 0, 0),) * len(roles),
+                      models_by_role={role: Counter({model: 1}) for role in roles},
+                      model_names_by_role={
+                          role: {model: accounts.ModelSessionNames([name])}
+                          for role, name in zip(roles, ("worker", "design-job", "review-job"), strict=True)
+                      })
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
+        markup = accounts_page.models_board(reading)
+        for cell_id in ("model-count-gpt-6.2-sol-high-total", "model-count-total--total"):
+            with self.subTest(cell_id=cell_id):
+                self.assertIn(f'id="{cell_id}" tabindex="0" aria-label="3: design-job, review-job, worker"'
+                              + ' data-model-sessions="design-job\nreview-job\nworker"', markup)
+
+    def test_models_table_total_tooltips_list_distinct_sessions_with_the_same_name(self) -> None:
+        model = accounts.ObservedSessionModel("gpt-6.2-sol", "high")
+        row = replace(status_row("codex1"), tool="codex", roles=("workers",),
+                      role_counts=(accounts.RoleSessionCounts(2, 0, 0, 0),),
+                      models_by_role={"workers": Counter({model: 2})},
+                      model_names_by_role={"workers": {model: accounts.ModelSessionNames(["worker", "worker"])}})
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
+        markup = accounts_page.models_board(reading)
+        for cell_id in ("model-count-gpt-6.2-sol-high-total", "model-count-total--total"):
+            with self.subTest(cell_id=cell_id):
+                self.assertIn(f'id="{cell_id}" tabindex="0" aria-label="2: worker, worker"'
+                              + ' data-model-sessions="worker\nworker"', markup)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_model_counts_show_session_names_on_hover_and_focus(self) -> None:
@@ -5188,6 +5424,80 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         for attribute in ("data-move-results", "data-pilot-fields", "data-move-preview"):
             with self.subTest(attribute=attribute):
                 self.assertIsNone(re.search(rf'<[a-z][^>]*\s{attribute}\b', markup))
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_new_percent_moves_use_the_role_model_and_saved_moves_keep_their_measure(self) -> None:
+        registry = Path(os.environ["MODELS_CONFIG_FILE"])
+        _ = registry.write_text(
+            "[claude.families]\nfable=fable\nopus=opus\n"
+            + "[roles]\nproducer=claude:fable:high\nunit=claude:fable:high\n"
+            + "showrunner=claude:opus:high\n", encoding="utf-8")
+        _ = write_config_fixture(conf.path("accounts"), "next_move_percent=2.5\n")
+        rows = (replace(status_row("claude1"), roles=("producers",), selected_roles=("producers",),
+                        fable_left_percent=18),
+                replace(status_row("claude2"), roles=("showrunners",), selected_roles=("showrunners",),
+                        fable_left_percent=18),
+                replace(status_row("claude3"), selected_roles=("units",), fable_left_percent=18),
+                status_row("claude4"))
+        saved = replace(claude_move("units", "claude4"), at_percent=7, measure=next_moves.QuotaMeasure.ALL_MODELS)
+        reading = accounts.StatusReading(rows, (), (), timezone.utc, AT, first_next_moves=first_moves(saved))
+        with patch.object(accounts, "read_status", return_value=reading):
+            page = accounts_page.page()
+        probe = b"""<script>
+const errors=[];
+try{
+ const dialog=document.querySelector('[data-move-dialog]'), form=dialog.querySelector('form');
+ for(const [group,source,percent,measure,label] of [
+  ['producers','claude1','2.5','fable','Fable'],
+  ['showrunners','claude2','2.5','all-models','all models'],
+  ['units','claude3','7','all-models','all models'],
+ ]){
+  document.querySelector('[data-next-button][data-move-group="'+group+'"]').click();
+  if(!dialog.open || form.elements.namedItem('percent').value!==percent ||
+     form.elements.namedItem('measure').value!==measure) errors.push(group+' opens with the wrong threshold or measure');
+  form.querySelector('input[name="target"][value="claude4"]').click();
+  const hint='Save moves the '+group+' to claude4 when '+source+' has '+percent+'% left of '+label+'.';
+  if(form.querySelector('[data-move-hint]').textContent!==hint) errors.push(group+' shows the wrong confirmation');
+  form.querySelector('[data-move-cancel]').click();
+ }
+}catch(error){errors.push(String(error));}
+fetch('/results',{method:'POST',body:JSON.stringify(errors)});
+</script>"""
+        self.assertEqual(firefox_probe_results(page.replace(b"</body>", probe + b"</body>")), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_saved_reset_move_uses_the_role_model_for_the_percent_choice(self) -> None:
+        registry = Path(os.environ["MODELS_CONFIG_FILE"])
+        _ = registry.write_text("[claude.families]\nfable=fable\n[roles]\nunit=claude:fable:high\n",
+                                encoding="utf-8")
+        _ = write_config_fixture(conf.path("accounts"), "next_move_percent=2.5\n")
+        rows = (replace(status_row("claude1"), selected_roles=("units",)), status_row("claude2"))
+        entry = replace(claude_move("units", "claude2"), at_percent=0,
+                        at_reset=next_moves.TargetReset(AT + timedelta(hours=2)))
+        reading = accounts.StatusReading(rows, (), (), timezone.utc, AT, first_next_moves=first_moves(entry))
+        with patch.object(accounts, "read_status", return_value=reading):
+            page = accounts_page.page()
+        probe = b"""<script>
+const errors=[];
+try{
+ const dialog=document.querySelector('[data-move-dialog]'), form=dialog.querySelector('form');
+ const when=value=>form.querySelector('input[name="when"][value="'+value+'"]');
+ const reset=when('reset'), percent=when('percent');
+ document.querySelector('[data-next-button][data-move-group="units"]').click();
+ if(!dialog.open || !reset.checked || reset.dataset.reset!=='2026-11-15T17:00:00+00:00')
+  errors.push('The dialog must show the saved reset time.');
+ for(const choice of ['reset','now']){
+  when(choice).click();percent.click();
+  if(!percent.checked || form.elements.namedItem('percent').value!=='2.5' ||
+     form.elements.namedItem('measure').value!=='fable') errors.push('Percent must use the Fable default after '+choice+'.');
+ }
+ reset.click();
+ if(!reset.checked || reset.dataset.reset!=='2026-11-15T17:00:00+00:00')
+  errors.push('The reset choice must keep the saved time.');
+}catch(error){errors.push(String(error));}
+fetch('/results',{method:'POST',body:JSON.stringify(errors)});
+</script>"""
+        self.assertEqual(firefox_probe_results(page.replace(b"</body>", probe + b"</body>")), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_saving_unchanged_legacy_workers_choice_keeps_the_queue_entry(self) -> None:
@@ -6614,7 +6924,7 @@ window.fetch=async(path,options)=>{
                 self.assertIn("no capacity", cells)
         total = roles.split("<tr data-summary>", 1)[1].split("</tr>", 1)[0]
         self.assertEqual(re.findall(r'<td class="right">(.*?)</td>', NOT_RUNNING_SLOT.sub("", total)),
-                         ['<span class="default">0</span>'] * 3)
+                         ['<span class="default">0</span>'] * 3 + ["0"])
 
     def test_page_reads_stored_status_and_holds_the_refresh_root(self) -> None:
         reading = accounts.StatusReading((), (), (), timezone.utc, AT)
@@ -6821,8 +7131,8 @@ window.fetch=async()=>{calls++;return {ok:true,text:async()=>FRESH_PAGE};};
    'the swatch column without a heading sits between account and left');
   check(heads.slice(4,13).join(',')==='Fable left,used / hour,empty at,role,,next,weekly reset,resets,Fable resets',
    'Accounts keeps the quota, role, and reset columns in order');
-  check(roleHeads.map(head=>head.trim()).join(',')==='role,,max context,busy, last 24 h,account,next,busy,idle,total',
-   'Roles shows the role, max context, its busy line, account, next and counts');
+  check(roleHeads.map(head=>head.trim()).join(',')==='role,,max context,busy, last 24 h,account,next,busy,idle,total,code mode',
+   'Roles shows the max context column and the code mode column');
   check(getComputedStyle(cell).textAlign==='left' && getComputedStyle(swatch).marginLeft==='0px' &&
    Math.abs(swatch.getBoundingClientRect().left-cell.getBoundingClientRect().left-parseFloat(getComputedStyle(cell).paddingLeft))<1,
    'the swatch aligns with the cell content on the left');

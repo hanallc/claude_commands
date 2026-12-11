@@ -448,6 +448,10 @@ class NativeVerdictTests(unittest.TestCase):
                 self.assertEqual(item.state, review_items.ReviewState.OPEN)
                 self.assertIn(row, [pending['#'] for pending in change_review.pending(listing)])
                 self.assertEqual(item.log[-1].words, 'Check found a problem: not works: the spacing differs')
+                saved = next(item for item in change_review.pending(listing) if item['#'] == row)
+                self.assertEqual(change_review.current_verdict(saved), change_review.CurrentChangeVerdict(
+                    change_review.ChangeVerdictKind.NOT_WORKS, 'not works: the spacing differs',
+                ))
                 slots = change_routing.delivery_slots(record)
                 self.assertFalse(slots.validation_requested)
                 self.assertEqual(slots.waiting_why, 'The showrunner checks the spacing.')
@@ -1931,15 +1935,20 @@ class ReadyListTests(ProducerFixture):
 
         # A verdict message goes out only through send.py; the backfill close must never reach it.
         with mock.patch.object(session_send, "send_argv", side_effect=AssertionError("a verdict message was sent")):
-            return merge_records.add_entries(self.repo, self.doc, "2000-01-01", write=True)
+            added = merge_records.add_entries(self.repo, self.doc, "2000-01-01", write=True)
+        self.assertEqual(added.missing, ())
+        return added.lines
 
     def test_the_backfill_adds_one_open_row_and_closes_the_other_as_the_tool(self) -> None:
         from scripts.production import merge_records
 
         seen, seen_merge, plain, plain_merge = self.backfilled_pair()
         rehearsal = merge_records.add_entries(self.repo, self.doc, "2000-01-01", write=False)
-        self.assertEqual([line.split("\t")[:3] for line in rehearsal[:-2]],
-                         [["open", seen, seen_merge[:10]], ["reviewed", plain, plain_merge[:10]]])
+        planned = sorted((line.split("\t")[0], line.split("\t")[2], line.split("\t")[3][-change_review.SHORT:])
+                         for line in rehearsal.lines[:-2])
+        self.assertEqual(planned, sorted([("open", seen, seen_merge[:change_review.SHORT]),
+                                          ("Reviewed", plain, plain_merge[:change_review.SHORT])]))
+        self.assertEqual(rehearsal.missing, ())
         self.assertEqual(change_review.entry_keys(), set(), "the rehearsal writes nothing")
         lines = self.backfill()
         keys = change_review.entry_keys()
@@ -1955,10 +1964,22 @@ class ReadyListTests(ProducerFixture):
         self.assertNotIn("nate", closed["Review log"])
         delivery = change_routing.delivery_path(change_routing.review_root(), self.listing, closed["#"])
         self.assertFalse(delivery.exists(), "no verdict exchange starts for the closed row")
-        self.assertIn("closed 1 row(s)", lines[-1])
+        self.assertIn("closed 1 row(s)", lines[-2])
+        self.assertEqual(len(lines), 4, "one line for each written row")
         rerun = self.backfill()
-        self.assertEqual(rerun[0].split(":")[0], "0 entry(s) not added")
-        self.assertEqual(rerun[-1], f"closed 0 row(s) as {merge_records.EARLIER_VERDICT}: none")
+        self.assertEqual(rerun, [f"0 entry(s) not added: added 0 row(s); closed 0 row(s) as {merge_records.EARLIER_VERDICT}: none",
+                                 "0 entry(s) still not on their item: none"])
+
+    def test_a_row_of_another_merge_does_not_cover_a_record_entry(self) -> None:
+        """List 2649: only a row of its own merge on its own item covers a record entry."""
+        seen, seen_merge, plain, plain_merge = self.backfilled_pair()
+        # Old rows with the same words, or a row that brought the checkpoint, covered an entry before List 2649.
+        with (mock.patch.object(change_review, "_brought_by_another_row", return_value=True),
+              mock.patch.object(change_review, "_covered", return_value=True)):
+            _ = self.backfill()
+        keys = change_review.entry_keys()
+        self.assertIn((seen, seen_merge[:change_review.SHORT]), keys)
+        self.assertIn((plain, plain_merge[:change_review.SHORT]), keys)
 
     def test_a_row_that_a_merge_tool_added_stays_open(self) -> None:
         """List 2649: a merge recorded by a merge tool, with no Visible line, keeps its row open for nate."""
@@ -1973,7 +1994,9 @@ class ReadyListTests(ProducerFixture):
         self.promote()
         _ = self.git("fetch", "origin", "main")
         rehearsal = merge_records.add_entries(self.repo, self.doc, "2000-01-01", write=False)
-        self.assertEqual(rehearsal[-1], "open now, a rerun would close 0 row(s): none")
+        # The rehearsal runs the write, so only the backfilled row closes; the later row stays open.
+        self.assertIn("a write would close 1 row(s)", rehearsal.lines[-2])
+        self.assertEqual([line.split("\t")[2] for line in rehearsal.lines[:-2] if line.startswith("Reviewed")], [plain])
         for _ in range(2):
             _ = self.backfill()
             pending = change_review.pending(self.listing)
@@ -1990,9 +2013,9 @@ class ReadyListTests(ProducerFixture):
         from scripts.production import merge_records
 
         rehearsal = merge_records.add_entries(self.repo, self.doc, "2000-01-01", write=False)
-        self.assertTrue(rehearsal[-1].startswith("open now, a rerun would close 1 row(s): "), rehearsal)
+        self.assertIn("a write would close 1 row(s)", rehearsal.lines[-2])
         lines = self.backfill()
-        self.assertTrue(lines[-1].startswith("closed 1 row(s)"), lines)
+        self.assertIn("closed 1 row(s)", lines[-2])
         self.assertFalse(any(plain in row.get(change_review.ITEM, "") for row in change_review.pending(self.listing)))
 
     def test_the_unit_line_fills_the_entry_row_and_adds_no_second_row(self) -> None:
@@ -2739,6 +2762,80 @@ class ReadyListTests(ProducerFixture):
         self.assertEqual([row[change_review.IMAGE] for row in change_review.pending(self.listing)], [identity])
         self.assertEqual(self.live(merged)[0], 0)
         self.assertEqual(change_review.pending(self.listing)[-1][change_review.IMAGE], identity)
+
+    def test_a_scan_reads_again_only_a_merge_whose_rows_are_not_all_written(self) -> None:
+        """List 2607: a merge with every row written is not read again; a change that waits for its image is."""
+        shot = self.root / "shot.png"
+        _ = shot.write_bytes(b"fixture image")
+        identity = image_store.register_change(shot)
+        work = the_list.add(KEEPER_ID, "Work on the panel", owner=self.unit.id, source="test", changes={})
+        done = self.merge_change(f"Change-Review-Item: {work.id}\nChange-Review: Done | Read | Done result | image {identity}",
+                                 branch="done-branch")
+        waits = self.merge_change("Change-Review: Waits | Read | Waits result | image abcdef012345", branch="waits-branch")
+        self.promote()
+        self.assertEqual(self.ready()[0], 0)
+        with mock.patch.object(change_review, "merge_commits", wraps=change_review.merge_commits) as read:
+            code, output, errors = self.ready()
+        self.assertEqual(code, 0)
+        self.assertNotIn("| C", output)
+        self.assertIn("image abcdef012345 is unavailable", errors)
+        merges = {cast(str, call.args[1]) for call in read.call_args_list}
+        self.assertIn(waits, merges)
+        self.assertNotIn(done, merges)
+
+    def test_two_stopped_scans_then_a_short_scan_add_each_change_one_time(self) -> None:
+        """List 2607: a scan that stops at its limit keeps its place; the next scan goes on from the next merge."""
+        shot = self.root / "shot.png"
+        _ = shot.write_bytes(b"fixture image")
+        identity = image_store.register_change(shot)
+        names = ("Oldest", "Middle", "Newest")
+        for name in names:
+            _ = self.merge_change(f"Change-Review: {name} | Read | {name} result | image {identity}",
+                                  branch=f"{name.lower()}-branch")
+        self.promote()
+
+        def changes() -> list[str]:
+            return [row["Change"] for row in change_review.pending(self.listing)]
+
+        limits: list[change_review.ScanLimit] = []
+        for added, over in ((["Oldest"], [False, True, True]), (["Oldest", "Middle"], [False, True])):
+            limit = change_review.ScanLimit(0.0)
+            with mock.patch.object(change_review.ScanLimit, "over", side_effect=over):
+                _ = change_review.list_ready_rows(self.repo, self.doc, "integration", limit=limit)
+            self.assertEqual(changes(), added)
+            limits.append(limit)
+        self.assertEqual([(limit.read, limit.recorded, limit.left) for limit in limits], [(1, 1, 2), (1, 1, 1)])
+        last = change_review.ScanLimit(float("inf"))
+        _ = change_review.list_ready_rows(self.repo, self.doc, "integration", limit=last)
+        self.assertEqual(changes(), list(names))
+        self.assertEqual((last.read, last.left), (1, 0))
+
+    def test_a_stopped_scan_still_reads_the_merges_of_its_run(self) -> None:
+        """astra P1-2 (List 2467): older merges use up the limit; the merge of this run gets its row in this run."""
+        shot = self.root / "shot.png"
+        _ = shot.write_bytes(b"fixture image")
+        identity = image_store.register_change(shot)
+        merges = [self.merge_change(f"Change-Review: {name} | Read | {name} result | image {identity}",
+                                    branch=f"{name.lower()}-branch") for name in ("Oldest", "Middle", "Newest")]
+        self.promote()
+        limit = change_review.ScanLimit(0.0, frozenset({merges[-1]}))
+        _ = change_review.list_ready_rows(self.repo, self.doc, "integration", limit=limit)
+        self.assertEqual([row["Change"] for row in change_review.pending(self.listing)], ["Newest"])
+        self.assertEqual((limit.read, limit.left), (1, 2))
+
+    def test_a_scan_reads_the_merges_of_its_run_before_older_merges(self) -> None:
+        """List 2607 (morty): the limit can cut only older work, so the first read goes to the merge of this run."""
+        shot = self.root / "shot.png"
+        _ = shot.write_bytes(b"fixture image")
+        identity = image_store.register_change(shot)
+        merges = [self.merge_change(f"Change-Review: {name} | Read | {name} result | image {identity}",
+                                    branch=f"{name.lower()}-branch") for name in ("Oldest", "Middle", "Newest")]
+        self.promote()
+        limit = change_review.ScanLimit(0.0, frozenset({merges[-1]}))
+        with mock.patch.object(change_review.ScanLimit, "over", side_effect=[False, True, True]):
+            _ = change_review.list_ready_rows(self.repo, self.doc, "integration", limit=limit)
+        self.assertEqual([row["Change"] for row in change_review.pending(self.listing)], ["Newest"])
+        self.assertEqual((limit.read, limit.left), (1, 2))
 
     def test_list_ready_and_live_copy_images_page_ids_without_removing_the_sources(self) -> None:
         images = self.root / "links" / image_store.IMAGES_FOLDER
@@ -5548,6 +5645,44 @@ class ActionTest(unittest.TestCase):
                 modified = self.path.stat().st_mtime_ns
                 self.assertEqual(run(*args, "--item", item), (0, f"change-review/{row}: the Item cell is already empty\n", ""))
                 self.assertEqual((self.path.read_bytes(), self.path.stat().st_mtime_ns), (expected, modified))
+
+    def test_backfill_close_skips_a_verdict_in_the_review_log(self) -> None:
+        from scripts.production import delivery_store, merge_records
+
+        path = change_review.list_file("demo")
+        production = self.path.parent / "production.md"
+        merge = "1234567890"
+        _ = path.write_text(
+            "## To review\n\n| # | Change | Merged | How to check | Item |\n| --- | --- | --- | --- | --- |\n"
+            + f"| C1 | Keep the filter | {merge} | {delivery_store.HIDDEN_CHECK} | L1 |\n"
+            + f"| C2 | Keep the selection | {merge} | {delivery_store.HIDDEN_CHECK} | L2 |\n"
+            + f"| C3 | Keep the scroll position | {merge} | {delivery_store.HIDDEN_CHECK} | L3 |\n"
+        )
+        with mock.patch.object(change_review, "_commit"):
+            change_review.record_review_log(
+                path, "C1", "not works: The filter resets.", production,
+                feedback_request_id=change_review.LIST_VERDICT_MARK + "fault",
+            )
+            change_review.record_review_log(
+                path, "C3", "Check found a problem: not works: The scroll position changes.", production,
+                who="validator",
+            )
+        before = path.read_bytes()
+        keys = {(item, merge[:change_review.SHORT]) for item in ("L1", "L2", "L3")}
+        selected = change_review.close_backfilled_entries(
+            keys, merge_records.EARLIER_VERDICT, production, change_review.today(), write=False,
+        )
+        self.assertEqual(selected, ["demo/C2"])
+        snapshot = change_review.review_snapshot(path)
+        stale = replace(snapshot, pending=[{**row, "Review log": ""} for row in snapshot.pending])
+        with (mock.patch.object(change_review, "review_snapshot", return_value=stale),
+              mock.patch.object(change_review, "_commit")):
+            closed = change_review.close_backfilled_entries(
+                keys - {("L2", merge[:change_review.SHORT])},
+                merge_records.EARLIER_VERDICT, production, change_review.today(),
+            )
+        self.assertEqual(closed, [])
+        self.assertEqual(path.read_bytes(), before)
 
     def test_backfill_skips_the_internal_review_verdict(self) -> None:
         closed = "| C43 | Test timing | showrunner vet: closed as internal | 2026-10-29 |\n"
