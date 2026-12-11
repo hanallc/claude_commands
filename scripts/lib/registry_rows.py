@@ -9,7 +9,7 @@ from typing import Literal, NamedTuple, cast, get_args
 from urllib.parse import unquote_to_bytes
 
 
-RoleKind = Literal["producer", "showrunner", "unit", "worker", "designer", "reviewer"]
+RoleKind = Literal["producer", "showrunner", "unit", "worker", "designer", "reviewer", "message_review"]
 _ROLE_KINDS = cast(tuple[RoleKind, ...], get_args(RoleKind))
 RoleSettingName = Literal["model", "service_tier", "compact_window", "code_mode"]
 ROLE_SETTINGS = cast(tuple[RoleSettingName, ...], get_args(RoleSettingName))
@@ -35,7 +35,9 @@ class RoleKey(NamedTuple):
                      if _supports_setting(self.role, self.components, setting))
 
 
-def _supports_setting(role: RoleKind, _components: tuple[str, ...], setting: RoleSettingName) -> bool:
+def _supports_setting(role: RoleKind, components: tuple[str, ...], setting: RoleSettingName) -> bool:
+    if role == "message_review":
+        return components == ("reviewer",) and setting == "model"
     if setting == "code_mode":
         return role in ("showrunner", "unit")
     return True

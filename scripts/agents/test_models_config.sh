@@ -104,6 +104,28 @@ write_test_registry "$TEST_DIR/model.conf" --replace-provided-sections \
 write_fixture "$TEST_DIR/base.conf"
 source "$SCRIPT_DIR/models_config.sh"
 
+test_approved_message_reviewer_status() (
+    CONF_DIR="$TEST_DIR/message-review"
+    export MODELS_CONFIG_TIER_ONLY=1
+    mkdir -p "$CONF_DIR"
+    cat > "$CONF_DIR/models.conf" <<'EOF'
+[roles]
+unit=claude:opus:high
+message_review.reviewer=claude:opus:medium
+
+[claude.agents]
+opus=medium,high
+EOF
+    local result expected='task=message_review.reviewer family=claude agent=opus effort=medium'
+    result="$(agents_resolve_print message_review.reviewer)"
+    [[ "$result" == "$expected tier=-" ]]
+    result="$(agents_list_assignments message_review)"
+    [[ "$result" == "$expected tier=-" ]]
+    result="$(bash "$SCRIPT_DIR/default_models.sh" message_review)"
+    [[ "$result" == "$expected active=yes tier=-"$'\n# current family: claude\n'* ]]
+)
+test_approved_message_reviewer_status
+
 fail() {
     echo "$1" >&2
     exit 1
