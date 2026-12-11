@@ -718,6 +718,7 @@ The push names the tested commit, with the approved exception for a settings-onl
 After a push, the showrunner checkout fast-forwards only if it is clean and its tip is an ancestor of the pushed commit.
 The update checks HEAD and the old branch tip before it updates the named branch.
 If the checkout cannot fast-forward, it stays in place and the gate reports the reason.
+After it releases the main push lock, the gate sends the showrunner one message for each reason per merge run.
 
 **Build holds.** SharedMachine waits before jobs, merging, and promotion while another session's natedev hold applies.
 The gate uses `build_targets.caller_holds_only_own`, so the sole holder runs at once.
@@ -1348,6 +1349,10 @@ A red initial run starts the bisect planner.
 The planner checks pinned main with the same scope before it selects a part.
 It tests each part on the latest published tip.
 A test that needs confirmation uses the same tree.
+When main moves, the planner checks the new main first.
+A row that failed alone on any tree in the group is a candidate after the move.
+The planner confirms each such candidate on the new main before it tests the other rows.
+The split parts of the other pending rows stay, so the bisect does not start again.
 The planner uses the saved ledger when it already has the necessary test evidence.
 The subset search limit is `merge_groups.subset_run_limit`. Its default is 30.
 

@@ -22,6 +22,7 @@ import json
 import os
 import re
 import shlex
+import secrets
 import shutil
 import signal
 import stat
@@ -32,7 +33,7 @@ import time
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import partial
 from itertools import groupby
@@ -194,7 +195,7 @@ from scripts.production.gate_modules import GateRefused
 from scripts.production.investigation import ListDestination
 from scripts.production.land_queue import BlockingCause as BlockingCause, FiledBlockingItem
 from scripts.worktree import worktree_records, worktrees
-from scripts.lib import land_main, mac_wake, main_publish, main_push_lock, origin_deletion, process_group, scratch, waiting_rows
+from scripts.lib import land_main, main_publish, main_push_lock, origin_deletion, process_group, process_stop, scratch, waiting_rows
 from scripts.lib.main_push_lock import merge_lock
 from scripts.lib.main_sync import IN_PROGRESS
 from scripts.production.showrunners import owner_for
@@ -209,8 +210,6 @@ from scripts.lib.process_failure import failure_detail  # noqa: E402
 from scripts.lib import conf  # noqa: E402
 from scripts.message import session_send  # noqa: E402
 
-# /zone queues a change for the Mac while it is offline; a promotion's Mac pull sends it.
-ZONE_SCRIPT = Path(__file__).resolve().parents[1] / "lib/zone.py"
 PYTHON = str(Path(__file__).resolve().parents[1] / "lib/py")
 CHECKPOINT_PUSH_STARTED = ContextVar("checkpoint_push_started", default=False)
 CHECKPOINT_PUBLISHED = ContextVar("checkpoint_published", default=False)
@@ -327,6 +326,8 @@ class GateProduction(Production):
     showrunner: Production
     start_tip: str
     shared_gate: bool
+    checkout_notice_attempts: set[str] = field(default_factory=set, init=False, repr=False, compare=False)
+    pending_checkout_notices: list[str] = field(default_factory=list, init=False, repr=False, compare=False)
 
 
 def showrunner_checkout(production: ProductionDocument) -> Path:
@@ -635,6 +636,7 @@ def start_gate_checkout(production: GateProduction, published_tip: str) -> None:
 
 def advance_showrunner_checkout(production: GateProduction, tip: str) -> None:
     checkout = production.showrunner.checkout
+    before = ""
     try:
         require_merge_branch(production.showrunner)
         branch = f"refs/heads/{production.merge_branch}"
@@ -655,7 +657,22 @@ def advance_showrunner_checkout(production: GateProduction, tip: str) -> None:
             return
     except (Refusal, OSError, ValueError, checkpoint_gate.Stop) as error:
         reason = str(error)
-    checkpoint_gate.report("showrunner checkout", "kept", " ".join(reason.splitlines()))
+    reason = " ".join(reason.splitlines())
+    checkpoint_gate.report("showrunner checkout", "kept", reason)
+    if reason in production.checkout_notice_attempts:
+        return
+    production.checkout_notice_attempts.add(reason)
+    previous = f" at {before[:7]}" if before else ""
+    production.pending_checkout_notices.append(
+        f"showrunner checkout {checkout} kept{previous} (the merged tip is {tip[:7]}): {reason.removesuffix('.')}. "
+        + "Clear the cause; the next merge moves it.")
+
+
+def deliver_checkout_notices(production: GateProduction) -> None:
+    notices = tuple(production.pending_checkout_notices)
+    production.pending_checkout_notices.clear()
+    for message in notices:
+        send_showrunner_message(production.showrunner.name, production.name, message, "showrunner checkout message")
 
 
 def fast_forward_showrunner_branch(checkout: Path, branch: str, before: str, tip: str) -> None:
@@ -1971,11 +1988,14 @@ def tested_main_push(production: ProductionDocument, tested_tip: str,
                      follow_main: bool = True, checkout_tip: str = "",
                      group: merge_group_record.GroupRecord | None = None,
                      batch_checkout: BatchGateRun | NoBatchGateRun = NO_BATCH_GATE_RUN) -> Generator[MainPushCandidate]:
-    """Hold the main lock through each retest and publication."""
+    """Hold the main lock through retest and publication. Deliver notices after release."""
     checkout = production.checkout
     expected_tip = checkout_tip or tested_tip
     settings_only_merge = False
-    with main_push_lock.main_push_lock(checkout, "merge_checkpoint.tested_main_push"):
+    with ExitStack() as publication:
+        if isinstance(production, GateProduction):
+            _ = publication.callback(deliver_checkout_notices, production)
+        _ = publication.enter_context(main_push_lock.main_push_lock(checkout, "merge_checkpoint.tested_main_push"))
         published = fetch_gate_base(production, "push")
         if group is not None:
             main = good(git(checkout, "rev-parse", "refs/remotes/origin/main"), "push")
@@ -2283,66 +2303,6 @@ def promote_local_checkout(checkout: Path, merge_branch: str, approved: promotio
         return PromotionAdvanced(tip)
 
 
-class SyncPublishedMain(NamedTuple):
-    """Update the Mac to the advertised main tip."""
-
-
-SYNC_PUBLISHED_MAIN = SyncPublishedMain()
-
-
-def pull_mac_checkout(mac: PurePosixPath, source: Path,
-                      published: promotion.PublishedMain | SyncPublishedMain = SYNC_PUBLISHED_MAIN) -> (
-        main_publish.MacPulled | main_publish.MacPullPending):
-    from scripts.mac_test import mac_transport
-
-    settings_read = conf.read("merge_checkpoint")
-    try:
-        tries = settings_read.whole("mac_pull_tries")
-        retry_seconds = settings_read.number("mac_pull_retry_seconds")
-    except ValueError as error:
-        raise checkpoint_gate.Stop("promote", "failed", str(error), "repair the Mac pull configuration and rerun this checkpoint") from error
-    pull: main_publish.MacCheckoutPull | main_publish.ProductionMacPull
-    if isinstance(published, SyncPublishedMain):
-        pull = main_publish.MacCheckoutPull(mac, source)
-        remote = main_publish.mac_pull_command(mac, source)
-    else:
-        pull = main_publish.ProductionMacPull(mac, source, published.sha)
-        remote = main_publish.production_pull_command(pull)
-    attempt = 0
-    while True:
-        result = mac_transport.run_mac_command(["ssh", "mac"], remote,
-            lambda argv: subprocess.run(argv, capture_output=True, check=False),
-            marker=mac_transport.MacStatusMarker.RC, final_marker=True)
-        if isinstance(result, mac_transport.MacCommandExited) and result.status == 0:
-            if isinstance(pull, main_publish.ProductionMacPull):
-                main_publish.clear_mac_pull(pull)
-            else:
-                main_publish.clear_pull_only(mac)
-            return main_publish.MacPulled()
-        attempt += 1
-        if attempt == tries:
-            if (isinstance(result, mac_transport.MacCommandUnconfirmed) and result.ssh_status == 255
-                    and result.receipt is not mac_transport.MacReceiptEvidence.TRANSPORT_FAILED_AFTER_SUCCESS):
-                try:
-                    transport = subprocess.CompletedProcess(["ssh"], result.ssh_status, result.stdout, result.stderr)
-                    main_publish.queue_pull_only(f"mac {mac}", main_publish.first_line(transport), pulls=(pull,))
-                except main_publish.Refusal as error:
-                    raise checkpoint_gate.Stop("promote", "held", str(error), "repair the Mac queue and retry") from error
-                _ = mac_wake.start()
-                return main_publish.MacPullPending()
-            raise checkpoint_gate.Stop("promote", "failed", f"mac {mac}: {result.stdout.strip()} {result.stderr.strip()}",
-                       "the showrunner will repair the Mac pull and rerun this checkpoint")
-        time.sleep(retry_seconds)
-
-
-def send_queued_zone() -> None:
-    """Deliver queued changes after the Mac reconnects."""
-    done = subprocess.run([PYTHON, str(ZONE_SCRIPT), "drain"],
-                          capture_output=True, text=True, check=False)
-    for line in done.stdout.splitlines():
-        checkpoint_gate.report("promote", "ok", line)
-
-
 def promotion_label(request: MergeRequest | ChildHandoffRequest) -> str:
     return (f"{request.unit.name} phase {request.phase}" if isinstance(request, MergeRequest)
             else f"{request.child.name} style hand-off")
@@ -2376,8 +2336,7 @@ def checkpoint_destinations(request: MergeRequest | ChildHandoffRequest) -> prod
 
 def finish_promotion(request: MergeRequest | ChildHandoffRequest, result: CheckpointPublication) -> None:
     report_pushed_worktrees(request.production, present=False)
-    finish_promotion_targets(checkpoint_destinations(request), source=showrunner_checkout(request.production),
-                             label=promotion_label(request), result=result)
+    finish_promotion_targets(checkpoint_destinations(request), label=promotion_label(request), result=result)
 
 
 def promote_targets(destinations: production_doc.NoPromotion | production_doc.PromoteTo,
@@ -2419,28 +2378,20 @@ def promote_targets(destinations: production_doc.NoPromotion | production_doc.Pr
     # The merge gate run of this exact commit counts for main red results only now that the push succeeded.
     gate.record_pushed_main(source, published.sha)
     if not local_only:
-        finish_promotion_targets(destinations, source=source, label=label, result=published)
+        finish_promotion_targets(destinations, label=label, result=published)
     return published
 
 
 def finish_promotion_targets(destinations: production_doc.NoPromotion | production_doc.PromoteTo,
-                             *, source: Path, label: str, result: CheckpointPublication) -> None:
-    """Announce local installs and pull the Mac after the main push lock is released."""
+                             *, label: str, result: CheckpointPublication) -> None:
+    """Announce local installs after the main push lock is released.
+
+    nate, Dec 11: a merge does nothing for the Mac. The Mac's own 15 minute claude-sync job pulls main.
+    """
     if isinstance(result, NoPromotionRequired) or isinstance(destinations, production_doc.NoPromotion):
         return
     for checkout in destinations.checkouts:
         into(checkout, "main", f"sessions on {os.uname().nodename} run the installed commands from it",
-             f"the live gate of {label}")
-    if isinstance(destinations.mac, production_doc.MacCheckout):
-        mac = destinations.mac.path
-        source = destinations.checkouts[0] if destinations.checkouts else source
-        outcome = pull_mac_checkout(mac, source, result)
-        if isinstance(outcome, main_publish.MacPullPending):
-            checkpoint_gate.report("promote", "ok", f"mac unreachable, pull pending: {mac}")
-            return
-        checkpoint_gate.report("promote", "ok", f"mac {mac} main pulled")
-        send_queued_zone()
-        into(mac, "main", "sessions on mac run the installed commands from it",
              f"the live gate of {label}")
 
 
@@ -2587,6 +2538,47 @@ def record_pushed_merges(production: ProductionDocument, merge_head: str, source
         )
 
 
+# The parent of each bump gate scope; a test sets a private slice.
+GATE_SLICE = "builds.slice"
+
+
+@dataclass(frozen=True)
+class GateScope:
+    """The transient unit that holds a bump gate, and the command prefix that starts it there."""
+
+    unit: str
+    prefix: tuple[str, ...]
+
+    def environment(self, environment: Mapping[str, str]) -> dict[str, str]:
+        """The gate environment. A gate in its own scope is outside the caller's run slice, so it drops that slice.
+
+        The AWS gate controller refuses a caller whose run slice names a slice that does not hold it.
+        """
+        if not self.unit:
+            return dict(environment)
+        return {key: value for key, value in environment.items() if key != process_stop.DETACHED_SLICE_ENV}
+
+
+def gate_scope(merge_head: str) -> GateScope:
+    """Start the gate in its own scope under builds.slice, so the end of the caller's run does not stop it.
+
+    The gate keeps its PID: systemd-run moves itself into the scope and then runs the gate.
+    """
+    if sys.platform != "linux" or os.environ.get("BUILDLOG_SCOPE") == "0":
+        return GateScope("", ())
+    unit = f"bump-gate-{merge_head[:12]}-{secrets.token_hex(4)}.scope"
+    prefix = ("systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no",
+              f"--slice={GATE_SLICE}", f"--unit={unit}", "--")
+    try:
+        probe = subprocess.run([*prefix[:-2], f"--unit={unit.removesuffix('.scope')}-probe.scope", "--", "true"],
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10, check=False)
+    except subprocess.TimeoutExpired as error:
+        raise OSError(f"the gate scope probe did not end: {error}") from error
+    if probe.returncode:
+        raise OSError(f"the gate scope did not start: {probe.stderr.strip() or f'exit {probe.returncode}'}")
+    return GateScope(unit, prefix)
+
+
 def start_gate(request: MergeRequest, paths: tuple[str, ...], merge_head: str, tip: str) -> None:
     """Record and launch at most one gate for this tip, without delivering notices."""
     path = production_checkpoint_step_record(request.production, merge_head, "bump-gate")
@@ -2627,11 +2619,14 @@ def start_gate(request: MergeRequest, paths: tuple[str, ...], merge_head: str, t
             checkpoint_gate.save_record(path, record)
             with log.open("a", encoding="utf-8") as output:
                 try:
+                    scope = gate_scope(merge_head)
                     process = subprocess.Popen(
-                        [PYTHON, str(Path(__file__).with_name("bump_gate.py").resolve()), "--record", str(path)],
+                        [*scope.prefix,
+                         PYTHON, str(Path(__file__).with_name("bump_gate.py").resolve()), "--record", str(path)],
                         cwd=request.production.checkout, stdin=subprocess.DEVNULL,
-                        stdout=output, stderr=subprocess.STDOUT, start_new_session=True, env=environment,
+                        stdout=output, stderr=subprocess.STDOUT, start_new_session=True, env=scope.environment(environment),
                     )
+                    record["scope"] = scope.unit
                     record["pid"] = process.pid
                     record["proc_start"] = sessions.process_start(process.pid) or ""
                     checkpoint_gate.save_record(path, record)
@@ -4557,9 +4552,19 @@ def _save_missing_member_items(batch: _GroupBatch, group: merge_group_record.Gro
 
 
 def _with_member_items(batch: _GroupBatch, group: merge_group_record.GroupRecord) -> _GroupBatch:
-    """Give each request the List items that its row saved. The saved set is the only source for a group row."""
+    """Give each request the List items that its row saved. The saved set is the only source for a group row.
+
+    A group ancestor merges first and keeps its items on its own merge, so its descendant does not name them again.
+    """
     saved = {member.row: member.items for member in group.members}
-    return replace(batch, requests={row: request._replace(items=saved.get(row, request.items))
+    by_commit = {member.row.commit: member.items for member in group.members}
+    contains = group.contains or {}
+
+    def own(row: land_queue.BatchCommit, items: tuple[str, ...]) -> tuple[str, ...]:
+        carried = {item for ancestor in contains.get(row.commit, frozenset()) for item in by_commit.get(ancestor, ())}
+        return tuple(item for item in items if item not in carried) or items
+
+    return replace(batch, requests={row: request._replace(items=own(row, saved.get(row, request.items)))
                                     for row, request in batch.requests.items()})
 
 
@@ -5730,21 +5735,26 @@ def record_handoff_merge(request: ChildHandoffRequest, merge_head: str) -> None:
         print("hand-off ledger: " + str(error).replace("\n", "; "), flush=True)
 
 
-def acknowledge_handoff(request: ChildHandoffRequest, merge_head: str) -> None:
-    script = checkpoint_gate.tool("send.py", session_send.SEND_SCRIPT, "MERGE_CHECKPOINT_SEND")
+def send_showrunner_message(recipient: str, sender: str, message: str, failure_label: str) -> None:
     try:
-        address = child_runner("address", request.child.name)
+        script = checkpoint_gate.tool("send.py", session_send.SEND_SCRIPT, "MERGE_CHECKPOINT_SEND")
+        address = child_runner("address", recipient)
         if not address:
-            raise Refusal(f"no address for {request.child.name}")
-        result = subprocess.run(session_send.send_argv("--to", address, "--from", request.production.name,
-            "--text", f"hand-off {request.checkpoint[:7]} merged as {merge_head[:7]}.",
+            raise Refusal(f"no address for {recipient}")
+        result = subprocess.run(session_send.send_argv("--to", address, "--from", sender,
+            "--text", message,
             "--timeout", "10", send_script=Path(script), python_interpreter=PYTHON,
             urgent=False,
         ), capture_output=True, text=True, check=False, timeout=15)
         if result.returncode:
             raise Refusal(f"send.py: {failure_detail(result)}")
     except (Refusal, staff.StaffRefused, OSError, ValueError, subprocess.TimeoutExpired) as error:
-        print("hand-off acknowledgment: " + " ".join(str(error).splitlines()), flush=True)
+        print(f"{failure_label}: " + " ".join(str(error).splitlines()), flush=True)
+
+
+def acknowledge_handoff(request: ChildHandoffRequest, merge_head: str) -> None:
+    message = f"hand-off {request.checkpoint[:7]} merged as {merge_head[:7]}."
+    send_showrunner_message(request.child.name, request.production.name, message, "hand-off acknowledgment")
 
 
 def finish_handoff(request: ChildHandoffRequest, merge_head: str) -> None:
@@ -5880,6 +5890,7 @@ def run_handoff(request: ChildHandoffRequest) -> int:
                 finish_handoff_promotion(request, delivery.merge_head, published)
             else:
                 advance_showrunner_checkout(production, tip)
+                deliver_checkout_notices(production)
         finally:
             record_handoff_publication(request, delivery.merge_head, tip)
         publish_review_after_promotion(request.production, report_unchanged=False, published=(delivery.merge_head,))

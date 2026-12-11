@@ -460,8 +460,18 @@ def main_moved(plan: Plan, main_commit: str, scope: frozenset[str], *, base_comm
     pinned_rows = (frozenset(decision.row for decision in plan.decided if decision.outcome is Outcome.MERGED)
                    if main_commit != plan.main_commit else plan.pinned_rows)
     if moved:
-        parts = _split(pending) if len(pending) > 1 else ()
-        candidates = pending if len(pending) == 1 else ()
+        # A row that failed alone on any tree is a candidate, and the split parts stay, so a main that moves often
+        # cannot hold a row in the group for ever (group 7, Dec 11).
+        failed_alone = {observation.run.rows[0] for observation in plan.gates
+                        if len(observation.run.rows) == 1 and not observation.gate.green}
+        candidates = _with(tuple(row for row in plan.candidates if row in pending),
+                           tuple(row for row in pending if row in failed_alone))
+        rest = tuple(row for row in pending if row not in candidates)
+        parts = tuple(part for part in (tuple(row for row in part if row in rest) for part in plan.parts) if part)
+        unsplit = tuple(row for row in rest if not any(row in part for part in parts))
+        parts = (*parts, unsplit) if unsplit else parts
+        if len(parts) == 1 and len(parts[0]) == 1:
+            candidates, parts = (*candidates, *parts[0]), ()
     else:
         parts, candidates = plan.parts, plan.candidates
     return _advance(replace(plan, main_commit=main_commit, base_commit=base, scope=scope, hold=None,
@@ -566,6 +576,10 @@ def _gate(plan: Plan, history: _History, run: Run, *, confirm: bool = False) -> 
     if group_gate or (latest is not None and not history.can_retry(latest.gate)):
         return None
     return run
+
+
+def _with(candidates: tuple[str, ...], rows: tuple[str, ...]) -> tuple[str, ...]:
+    return (*candidates, *(row for row in rows if row not in candidates))
 
 
 def _offer(plan: Plan, run: Run, observation: _Observation) -> Plan:
@@ -702,6 +716,10 @@ def _advance(plan: Plan) -> Plan:
                     return replace(plan, hold=Hold.HELD)
                 if not gate.gate.green:
                     return replace(plan, hold=Hold.MAIN_RED)
+                if plan.candidates and plan.parts:
+                    # A row that failed alone before a main move is checked on the new main first.
+                    plan = replace(plan, stage=_Stage.CONFIRM_MAIN, remaining=plan.candidates)
+                    continue
                 plan = replace(plan, stage=_Stage.BISECT)
             case _Stage.BISECT:
                 if not plan.parts:
@@ -721,7 +739,7 @@ def _advance(plan: Plan) -> Plan:
                 if len(rows) > 1:
                     plan = replace(plan, parts=(*_split(rows), *rest))
                 else:
-                    plan = replace(plan, parts=tuple(rest), candidates=(*plan.candidates, *rows))
+                    plan = replace(plan, parts=tuple(rest), candidates=_with(plan.candidates, rows))
             case _Stage.CONFIRM_TIP:
                 if not plan.remaining:
                     candidates = plan.candidates
@@ -761,7 +779,8 @@ def _advance(plan: Plan) -> Plan:
                     return _offer(plan, run, gate)
             case _Stage.CONFIRM_MAIN:
                 if not plan.remaining:
-                    plan = replace(plan, stage=_Stage.RECHECK)
+                    plan = replace(plan, stage=_Stage.BISECT if plan.parts else _Stage.RECHECK,
+                                   candidates=tuple(row for row in plan.candidates if row in pending))
                     continue
                 row, *rest = plan.remaining
                 if row not in pending:
