@@ -7833,6 +7833,21 @@ def worker_result_input_matches(worker: staff.StaffRow, membership: staff.StaffS
     return False
 
 
+def worker_result_turn_ended(worker: staff.StaffRow, membership: staff.StaffSnapshot,
+                             expected: worker_panes.TranscriptCursor) -> bool:
+    """Tell if the worker transcript shows a turn end after the result input at the cursor."""
+    from scripts.herdr import worker_panes
+
+    source = _result_transcript_source(worker, membership)
+    if isinstance(source, NoResultTranscript):
+        return False
+    stream = worker_panes.transcript_stream(worker, source)
+    if stream != expected.stream:
+        return False
+    return any(cursor.position > expected.position and worker_panes.transcript_turn_boundary(entry)
+               for entry, cursor in _result_transcript_cursors(source, stream))
+
+
 class OrdinaryWorkerMessage(Enum):
     SEND = "send a message without a detached run receipt"
 
