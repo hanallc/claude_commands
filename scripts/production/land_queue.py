@@ -819,13 +819,22 @@ def _fetch_queued_commits() -> None:
             _ = fetch_queued_commit(_target(row)[0], entry.invocation)
 
 
-def _group_member_items(row: LineItem, entry: BatchEntry, earlier: Sequence[str]) -> tuple[str, ...] | None:
-    """The List items of a row after the earlier rows of its group, or None when they are not clear."""
-    from scripts.production.merge_checkpoint import validate_queued_checkpoint
+class _MemberItems(NamedTuple):
+    items: tuple[str, ...]
+    commit_items: tuple[tuple[str, tuple[str, ...]], ...]
+
+
+def _group_member_items(row: LineItem, entry: BatchEntry, earlier: Sequence[str]) -> _MemberItems | None:
+    """The List items of a row, and of each of its commits, after the earlier rows of its group.
+
+    None means that they are not clear.
+    """
+    from scripts.production.merge_checkpoint import queued_commit_items, validate_queued_checkpoint
 
     destination, branch, _ = _target(row)
     try:
-        return validate_queued_checkpoint(entry.row.unit, destination, branch, entry.invocation, exclude=earlier)
+        items = validate_queued_checkpoint(entry.row.unit, destination, branch, entry.invocation, exclude=earlier)
+        return _MemberItems(items, queued_commit_items(destination, entry.invocation, items, exclude=earlier))
     except (CheckpointRefusal, OSError, ValueError, staff.StaffRefused):
         return None
 
@@ -868,7 +877,7 @@ def claim_group(*, retry_filing: RetryFiling | None = None, destination: tuple[s
         if recovery := _recoverable_group(groups):
             raise Refusal(f"Run group {recovery.group_id} before claiming another group.")
         # The items of each row exclude the rows that the gate merges before it, so they follow the gate merge order.
-        admitted: dict[BatchCommit, tuple[str, ...]] = {}
+        admitted: dict[BatchCommit, _MemberItems] = {}
         for row, entry in _merge_order(target[0], rows):
             # A row whose List item comes only from an earlier row waits. After that row merges, the claim refuses it alone.
             resolved = _group_member_items(row, entry, tuple(admitted_row.commit for admitted_row in admitted))
@@ -883,7 +892,8 @@ def claim_group(*, retry_filing: RetryFiling | None = None, destination: tuple[s
             item = entry.item or row.get("item", "")
             members.append(merge_group_record.Member(entry.row, entry.invocation, item, row["label"],
                                                      approval["by"], approval["commit"], request_id=_request_id(row),
-                                                     items=admitted[entry.row]))
+                                                     items=admitted[entry.row].items,
+                                                     commit_items=admitted[entry.row].commit_items))
         if missing := [request.commit for request in requested if request not in {member.row for member in members}]:
             raise Refusal(f"Checkpoints whose List items are not clear in this group: {', '.join(missing)}.")
         if not members:

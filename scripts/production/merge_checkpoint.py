@@ -317,6 +317,8 @@ class MergeRequest(NamedTuple):
     list_item: str | None = None
     # The List items the group saved for this checkpoint; the merge uses them and does not resolve again.
     items: tuple[str, ...] = ()
+    # The saved List items of each commit of the group. A merge records the items of each commit it publishes.
+    commit_items: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     @property
     def parent_production(self) -> Production:
@@ -707,6 +709,20 @@ def validate_queued_checkpoint(unit: str, destination: str, branch: str, line: s
                       + "before each claim.")
     try:
         return request_items(request, branch, exclude=exclude)
+    except merge_records.MergeRecordRefused as error:
+        raise Refusal(str(error)) from error
+
+
+def queued_commit_items(destination: str, line: str, items: Sequence[str], *, exclude: Sequence[str] = ()
+                        ) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """The List items of each commit of a queued row after the earlier rows of its group, saved at the claim."""
+    from scripts.production import merge_records
+
+    if not items:
+        return ()
+    request = _batch_request(line, "land line row", destination, "")
+    try:
+        return request_commit_items(request, request.production.merge_branch, items, exclude=exclude)
     except merge_records.MergeRecordRefused as error:
         raise Refusal(str(error)) from error
 
@@ -1407,6 +1423,33 @@ def request_items(request: MergeRequest, base: str, *, exclude: Sequence[str] = 
                                         list_item=request.list_item, exclude=exclude)
 
 
+def request_commit_items(request: MergeRequest, base: str, items: Sequence[str], *,
+                         exclude: Sequence[str] = ()) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """The List items of each commit that a checkpoint adds after base and exclude. Raise MergeRecordRefused."""
+    from scripts.production import merge_records
+
+    return merge_records.commit_items(request.production.checkout, merge_records.DeliveryKind.MERGE, request.commit,
+                                      base, items, exclude=exclude)
+
+
+def published_items(request: MergeRequest, base: str) -> tuple[str, ...]:
+    """The saved List items of every commit that the merge of a group row onto base publishes (List 2467 rule A2)."""
+    if not request.commit_items:
+        return request.items
+    checkout = request.production.checkout
+    commits = good(git(checkout, "rev-list", "--no-merges", f"{base}..{request.commit}"), "merge").split()
+    if not commits:
+        return request.items
+    saved = dict(request.commit_items)
+    # A commit that main got on its own belongs to another delivery, as in merge_records._commits.
+    commits = [commit for commit in commits if commit in saved
+               or git(checkout, "merge-base", "--is-ancestor", commit, "origin/main").returncode != 0]
+    if missing := [commit for commit in commits if commit not in saved]:
+        raise checkpoint_gate.Stop("record", "held", f"{request.commit[:10]} publishes {missing[0][:10]}, which has no "
+                                   + "saved List items", "send the checkpoint again")
+    return tuple(sorted({item for commit in commits for item in saved[commit]}))
+
+
 def item_trailers(message: str, items: Sequence[str]) -> str:
     """Add a trailer for each resolved item, so the delivery record keeps the whole checked set."""
     lines = message.splitlines()
@@ -1466,7 +1509,7 @@ def merge(request: MergeRequest, *, batch_checkout: BatchGateRun | NoBatchGateRu
 
     message = merge_message(request)
     try:
-        items = request.items or request_items(request, "HEAD")
+        items = published_items(request, "HEAD") or request_items(request, "HEAD")
     except merge_records.MergeRecordRefused as error:
         stop = _MergeInputRefused if isinstance(error, merge_records.DeliveryInputRefused) else checkpoint_gate.Stop
         raise stop("merge", "held", str(error), "name the List item, then send the checkpoint again") from error
@@ -1505,7 +1548,7 @@ def merge(request: MergeRequest, *, batch_checkout: BatchGateRun | NoBatchGateRu
 def record_resumed_merge(request: MergeRequest, merge_head: str) -> None:
     """Save missing delivery records before the push. A group row records the items that its group saved."""
     _record_checkpoint_delivery(request.production, request.commit, merge_head, phase=request.phase,
-                                list_item=request.list_item, items=request.items)
+                                list_item=request.list_item, items=published_items(request, f"{merge_head}^1"))
 
 
 def _record_checkpoint_delivery(production: ProductionDocument, source: str, merge_head: str, *,
@@ -4418,32 +4461,36 @@ def _resolve_member_items(batch: _GroupBatch, members: tuple[merge_group_record.
     position = {commit: index for index, commit in enumerate(order)}
     resolved = {member.row: member for member in members}
     for member in sorted(members, key=lambda member: position[member.row.commit]):
-        if member.items or member.outcome is not merge_bisect.Outcome.PENDING:
+        if member.items and member.commit_items or member.outcome is not merge_bisect.Outcome.PENDING:
             continue
         earlier = tuple(commit for commit in order[:position[member.row.commit]])
+        request = batch.requests[member.row]
         try:
-            items = request_items(batch.requests[member.row], base, exclude=earlier)
+            items = member.items or request_items(request, base, exclude=earlier)
+            commits = request_commit_items(request, base, items, exclude=earlier)
         except merge_records.MergeRecordRefused as error:
             raise _GroupItemBlocked("batch", "held", f"{member.row.unit} {member.row.phase}: {error}",
                                     "name the List item, then send the checkpoint again") from error
-        resolved[member.row] = replace(member, items=items)
+        resolved[member.row] = replace(member, items=items, commit_items=commits)
     return tuple(resolved[member.row] for member in members)
 
 
 def _save_missing_member_items(batch: _GroupBatch, group: merge_group_record.GroupRecord, base: str
                                ) -> merge_group_record.GroupRecord:
     """Resolve and save the items of pending members that have none, before a merge uses them."""
-    if all(member.items for member in group.members if member.outcome is merge_bisect.Outcome.PENDING):
+    if all(member.items and member.commit_items for member in group.members
+           if member.outcome is merge_bisect.Outcome.PENDING):
         return group
     members = _resolve_member_items(batch, group.members, base, group.contains or {})
-    return group.save_member_items({member.row: member.items for member in members
+    return group.save_member_items({member.row: member for member in members
                                     if member.outcome is merge_bisect.Outcome.PENDING})
 
 
 def _with_member_items(batch: _GroupBatch, group: merge_group_record.GroupRecord) -> _GroupBatch:
     """Give each request the List items that its group saved. The saved set is the only source for a group row."""
     saved = {member.row: member.items for member in group.members}
-    return replace(batch, requests={row: request._replace(items=saved.get(row, request.items))
+    commits = group.saved_commit_items()
+    return replace(batch, requests={row: request._replace(items=saved.get(row, request.items), commit_items=commits)
                                     for row, request in batch.requests.items()})
 
 
@@ -4782,10 +4829,59 @@ def _complete_group_rows_on_main(batch: _GroupBatch, group: merge_group_record.G
     rows = tuple(row for row in candidates if row.commit in commits)
     if not rows:
         return group
+    members = {member.row: member for member in group.members}
     with cancellation.defer_cleanup_signals():
+        receipts = {row: _record_row_on_main(batch, members[row], main) for row in rows}
         for row in rows:
             _group_land_receipt(batch.requests[row], group, landed=True, step="", state="", detail="")
-        return group.complete_on_main(frozenset(rows), main)
+        return group.complete_on_main(frozenset(rows), main, receipts)
+
+
+def _main_delivery(checkout: Path, commit: str, main: str) -> tuple[str, str]:
+    """The commit on the first-parent line of main that delivered commit, and its base."""
+    path = good(git(checkout, "rev-list", "--first-parent", "--ancestry-path", "--reverse", f"{commit}..{main}"),
+                "batch").split()
+    if path and not batch_ancestor(checkout, commit, f"{path[0]}^1"):
+        return path[0], f"{path[0]}^1"
+    # The commit itself is on the first-parent line: a direct push.
+    return commit, f"{commit}^1"
+
+
+def _record_row_on_main(batch: _GroupBatch, member: merge_group_record.Member, main: str) -> tuple[str, ...]:
+    """Check a delivery record and an entry for each saved item of a row that main already has; add missing ones.
+
+    Another delivery can publish the commit of a row with other items (List 2467 rule A2). Return the entry receipts.
+    """
+    from scripts.production import delivery_store, merge_records
+
+    items = tuple(sorted({item for _, named in member.commit_items for item in named} | set(member.items)))
+    if not items:
+        return ()
+    production = batch.production
+    checkout = production.checkout
+    merge, base = _main_delivery(checkout, member.row.commit, main)
+    kind = merge_records.DeliveryKind.MERGE if merge != member.row.commit else merge_records.DeliveryKind.DIRECT
+    if missing := sorted(set(items).difference(record.item for record in delivery_store.records_for_merge(merge))):
+        try:
+            _ = merge_records.record_delivery(checkout, kind, member.row.commit, base, merge, production.merge_branch,
+                                              items=missing)
+        except merge_records.MergeRecordRefused as error:
+            raise checkpoint_gate.Stop("record", "failed", str(error),
+                                       "repair the record store, then send the group again") from error
+    request = batch.requests[member.row]
+    have = change_review.entry_keys()
+    if any(not change_review.entry_added(have, item, merge) for item in items):
+        try:
+            _ = change_review.list_ready_rows(checkout, production.doc, "main", record=request.staff_record,
+                                              selection=change_review.AddBeforePush((merge,)))
+        except (change_review.ChangeReviewError, OSError) as error:
+            raise checkpoint_gate.Stop("record", "failed", str(error),
+                                       "repair the change list, then send the group again") from error
+        have = change_review.entry_keys()
+    if absent := [item for item in items if not change_review.entry_added(have, item, merge)]:
+        raise checkpoint_gate.Stop("record", "held", f"{member.row.commit[:10]} is on main, but {', '.join(absent)} "
+                                   + f"has no entry for {merge[:10]}", "repair the change list, then send the group again")
+    return tuple(f"{item} {merge}" for item in items)
 
 
 def _complete_group_part(batch: _GroupBatch, group: merge_group_record.GroupRecord,

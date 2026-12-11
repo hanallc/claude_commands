@@ -200,6 +200,28 @@ def delivery_items(repo: Path, kind: DeliveryKind, source: str, base: str, *, ph
     return _require_listed(kind, source, items)
 
 
+CommitItems = tuple[tuple[str, tuple[str, ...]], ...]
+
+
+def commit_items(repo: Path, kind: DeliveryKind, source: str, base: str, items: Sequence[str], *,
+                 exclude: Sequence[str] = ()) -> CommitItems:
+    """The List items of each commit that a delivery adds after base and exclude (List 2467 rule A2).
+
+    A commit keeps the items of its own trailers. The source commit also keeps the items of the whole delivery.
+    A later delivery that publishes one of these commits then records its items too.
+    """
+    rows: list[tuple[str, tuple[str, ...]]] = []
+    for sha, _, message in _incoming(repo, source, base, exclude=exclude):
+        own = set(change_review.named_work_items((message,), ()))
+        if sha == source:
+            own.update(items)
+        rows.append((sha, tuple(sorted(own))))
+    if source not in {sha for sha, _ in rows}:
+        rows.append((source, tuple(sorted(items))))
+    _ = _require_listed(kind, source, tuple(sorted({item for _, named in rows for item in named})))
+    return tuple(rows)
+
+
 @dataclass(frozen=True)
 class _Planned:
     records: tuple[DeliveryRecord, ...]

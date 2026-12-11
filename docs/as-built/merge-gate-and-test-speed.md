@@ -1292,13 +1292,21 @@ Batch lines refuse `--bump`, `--from-child` and `--checkpoint`.
 A batch can contain one checkpoint.
 
 A merge uses the phase item first, then the commit trailers and subjects.
-The saved items of a group member are the only source for its merge trailers and its delivery records.
+The claim saves the items of each member and the items of each commit that the member adds after the earlier members.
+A commit keeps the items of its own trailers. The member commit also keeps the items of the member.
 A group start resolves only a member that has no saved items, against the real base in the same order.
 A member whose items are not clear holds the batch and releases the claim.
-A changed invocation of a pending member removes its saved items. The group resolves and saves them again before a merge.
-A merge uses the items that its group saved, and writes one `Change-Review-Item:` trailer for each item.
-The delivery writer records the saved items and does not resolve again.
+A merge of a group row uses the saved items of every commit that it publishes.
+It writes one `Change-Review-Item:` trailer for each item, also for an item-named phase.
+The delivery writer records these items and does not resolve again.
+So a green part records the item of a shared ancestor when the other row of that ancestor fails.
 Before the push, the group stops when a saved item has no delivery record.
+A row that main got through another delivery completes only after each of its saved items has a delivery record and an entry.
+The completion writes the missing records and entries.
+A started group refuses a resend that changes the List item or the merge message of a row.
+The refusal names the group. Send the change again after the row returns.
+If the row merges first, add an item with `merge_records.py record --kind merge --commit <merge commit> --item L123`.
+A group that has not started takes the change and resolves the items of that row again.
 Use `--list-item` when the merge metadata names no item.
 The merge refuses a flag that conflicts with its metadata.
 A resume reads the saved merge trailer and refuses a conflicting flag.

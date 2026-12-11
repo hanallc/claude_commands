@@ -964,6 +964,22 @@ class MergeGroupRerunTests(group_tests.GroupBatchFixture):
         assert not isinstance(queue, land_queue.NoLine)
         self.assertFalse(any(blocker in row.get("held_on", []) for row in queue))
 
+    def test_a_row_on_main_completes_with_a_record_and_an_entry_for_each_saved_item(self) -> None:
+        alpha = self.row("alpha", 1)
+        with self.gate(lambda _: self.red()):
+            with patch.object(merge_checkpoint, "_run_group_gate", side_effect=Killed), self.assertRaises(Killed):
+                _ = self.batch(alpha)
+            _ = self.git("push", "origin", f"{alpha.commit}:main", cwd=self.other)
+            _ = self.push_main_change("src/main.txt", "New main.\n")
+            result = self.batch(alpha)
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        member, = self.group().members
+        self.assertIs(member.outcome, merge_bisect.Outcome.MERGED)
+        receipt, = member.entry_receipts
+        item, merge = receipt.split()
+        self.assertEqual(item, "L1")
+        self.assertTrue(change_review.entry_added(self.entries(), "L1", merge), self.entries())
+
     def test_a_started_group_refuses_a_changed_list_item_and_keeps_its_items(self) -> None:
         beta = self.row("beta", 1, names_item=False)
         fixture_list_items(self.env, 2)

@@ -87,6 +87,8 @@ class Member:
     request_id: str = ""
     # The List items that the queue resolved for this member at the claim or the group start.
     items: tuple[str, ...] = ()
+    # The List items of each commit that this member adds after the earlier members (List 2467 rule A2).
+    commit_items: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -731,10 +733,14 @@ class GroupRecord:
             return replace(current, members=members)
         return self._save(reopen)
 
-    def complete_on_main(self, rows: frozenset[Row], main: str) -> GroupRecord:
-        """Save the merged outcomes for rows that another request published."""
+    def complete_on_main(self, rows: frozenset[Row], main: str,
+                         receipts: Mapping[Row, tuple[str, ...]] | None = None) -> GroupRecord:
+        """Save the merged outcomes, and the entry receipts, for rows that another request published."""
+        saved = receipts or {}
+
         def complete(current: GroupRecord) -> GroupRecord:
-            members = tuple(replace(member, outcome=bisect.Outcome.MERGED, published_tip=main)
+            members = tuple(replace(member, outcome=bisect.Outcome.MERGED, published_tip=main,
+                                    entry_receipts=saved.get(member.row, member.entry_receipts))
                             if member.row in rows else member for member in current.members)
             updated = replace(current, members=members,
                               active=tuple(row for row in current.active if row not in rows),
@@ -787,15 +793,25 @@ class GroupRecord:
             if member.outcome is bisect.Outcome.PENDING:
                 line, item = inputs[member.row]
                 # Only a row of a group that has not started can change its List items. The group resolves them again.
-                items = () if member.row in resolve else member.items
-                member = replace(member, line=line, item=item, items=items)
+                if member.row in resolve:
+                    member = replace(member, items=(), commit_items=())
+                member = replace(member, line=line, item=item)
             members.append(member)
         return replace(self, members=tuple(members))
 
-    def save_member_items(self, items: Mapping[Row, tuple[str, ...]]) -> GroupRecord:
-        """Save the resolved List items of pending members before any merge uses them."""
+    def save_member_items(self, items: Mapping[Row, Member]) -> GroupRecord:
+        """Save the resolved List items of pending members, and of their commits, before any merge uses them."""
         return self._save(lambda current: replace(current, members=tuple(
-            replace(member, items=items[member.row]) if member.row in items else member for member in current.members)))
+            replace(member, items=items[member.row].items, commit_items=items[member.row].commit_items)
+            if member.row in items else member for member in current.members)))
+
+    def saved_commit_items(self) -> tuple[tuple[str, tuple[str, ...]], ...]:
+        """The saved List items of each commit of the group, for the part that publishes it."""
+        merged: dict[str, set[str]] = {}
+        for member in self.members:
+            for commit, items in member.commit_items:
+                merged.setdefault(commit, set()).update(items)
+        return tuple((commit, tuple(sorted(items))) for commit, items in merged.items())
 
     def update_member_inputs(self, inputs: Mapping[Row, tuple[str, str]], *, resolve: Collection[Row] = ()) -> GroupRecord:
         """Save new invocations for pending rows. The rows in resolve lose their saved List items."""
@@ -1037,6 +1053,7 @@ class _MemberJSON(TypedDict):
     completion_receipt: str
     request_id: NotRequired[str]
     items: NotRequired[list[str]]
+    commit_items: NotRequired[list[tuple[str, list[str]]]]
 
 
 class _PinnedJSON(TypedDict):
@@ -1177,7 +1194,8 @@ def _member(data: _MemberJSON) -> Member:
     return Member(Row(*data["row"]), data["line"], data["item"], data["title"], data["approved_by"],
                   data["approved_commit"], bisect.Outcome(data["outcome"]), data["published_tip"], tuple(data["failures"]),
                   data["log"], tuple(data["entry_receipts"]), data["completion_receipt"], data.get("request_id", ""),
-                  tuple(data.get("items", [])))
+                  tuple(data.get("items", [])),
+                  tuple((commit, tuple(items)) for commit, items in data.get("commit_items", [])))
 
 
 def _command_json(command: bisect.CommandId) -> _CommandJSON:

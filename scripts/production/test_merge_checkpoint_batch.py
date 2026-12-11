@@ -2369,11 +2369,13 @@ class GroupBatchFixture(MergeCheckpointFixture):
         return result
 
     def queue_rows(self, *rows: GroupRow, approved_by: str | None = "fixture-producer",
-                   delivers: str = DELIVERS) -> None:
+                   delivers: str | None = None) -> None:
+        # The queued line matches the line that batch() sends, so a resend changes no input (List 2467 rule D).
         with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
             for row in rows:
+                words = delivers or f"Delivers List {row.item[1:]}."
                 invocation = shlex.join((row.unit, "2", row.commit, "--started", STARTED, "--review-trial", TRIAL,
-                                         "--list-item", row.item, "--delivers", delivers if row.names_item else "Change code.",
+                                         "--list-item", row.item, "--delivers", words if row.names_item else "Change code.",
                                          "--scratch", str(self.state)))
                 land_queue.add(f"{row.unit} 2", invocation=invocation, destination="example", branch="production",
                                policy="all", approved_by=approved_by)
@@ -3375,6 +3377,20 @@ if not changed.exists():
         self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK)
         self.assert_group_entries(alpha)
         self.assertEqual(self.git("merge-base", beta.commit, self.origin_tip()), alpha.commit)
+
+    def test_a_green_part_records_the_item_of_a_shared_ancestor_whose_other_row_failed(self) -> None:
+        fixture_list_items(self.env, 1, 2)
+        gamma = self.row("gamma", 3)
+        alpha = self.row("alpha", 1, ancestor=gamma)
+        beta = self.row("beta", 2, ancestor=gamma)
+        with self.gate(lambda call: self.red(GROUP_X) if "alpha" in call.present else self.red()):
+            _ = self.batch(alpha, beta)
+        self.outcomes(alpha=merge_bisect.Outcome.SENT_BACK, beta=merge_bisect.Outcome.MERGED)
+        published = next(member for member in self.group().members if member.row.commit == beta.commit)
+        keys = self.entries()
+        for item in ("L2", "L3"):
+            self.assertTrue(change_review.entry_added(keys, item, published.completion_receipt), keys)
+        self.assertEqual(sorted(receipt.split()[0] for receipt in published.entry_receipts), ["L2", "L3"])
 
     def test_two_changes_on_one_list_item_get_distinct_entries(self) -> None:
         alpha = self.row("alpha", 1)
