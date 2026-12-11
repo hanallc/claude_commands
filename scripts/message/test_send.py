@@ -2918,6 +2918,49 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertTrue(send.once_accepted(batch.receipt))
         self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY)
 
+    def test_producer_batch_recovers_a_transcript_receipt_after_a_send_message_timeout(self) -> None:
+        at = self.producer_batch()
+        self.assertEqual(self.send_producer("Producer report.").outcome, "kept")
+        key = review_hold.BatchRecipientKey("recipient")
+        transcript = self.root / "recipient.jsonl"
+        target = "uds:/fixture/relay.sock"
+        timeout = answer(json.dumps({"success": False, "message": f"Failed to send to {target}: Timed out sending"}))
+
+        def forward(message: send.Message, *_args: object) -> send.RelayTransportResponse:
+            claim = message.direct_relay_claim
+            assert isinstance(claim, send.DirectRelayClaim)
+            receipt = send.relay_batch_receipt_text(claim)
+            self.assertIsNone(send.mark_direct_relay_write(claim, {"session": "recipient", "text": receipt}))
+            text = send.agent_text(message, via_relay=True)
+            record = {"type": "user", "isMeta": True, "origin": {"kind": "peer"},
+                      "message": {"role": "user", "content": text}}
+            with transcript.open("a", encoding="utf-8") as output:
+                _ = output.write(json.dumps(record) + "\n")
+            events = stream(INIT, call(STAND_IN, target=target, summary=message.summary), timeout)
+            return send.RelayTransportResponse(0, events, "", target, send.RelayRequestForwarded("t1", text))
+
+        with (mock.patch.object(send, "now", return_value=at + timedelta(minutes=2)),
+              mock.patch.object(send, "relay", new=REAL_RELAY),
+              mock.patch.object(send, "claude_binary", return_value="/fixture/claude"),
+              mock.patch.object(accounts, "account_for_unscoped_launch", return_value=accounts.LegacyHomeLaunch()),
+              mock.patch.object(models_registry, "claude_model", return_value="fixture"),
+              mock.patch.object(send, "_bound_relay", side_effect=forward) as relayed,
+              mock.patch.object(sessions, "transcript_locations", return_value=[transcript])):
+            first = send.release_producer_batch(key)
+            saved = review_hold.reserved_batch(key)
+            assert isinstance(saved, review_hold.ReservedMessageBatch)
+            with mock.patch.object(send, "_owner_released", return_value=True):
+                recovered = send.release_producer_batch(key)
+            relayed.assert_called_once()
+            self.assertEqual(send.release_producer_batch(key).outcome, "skipped")
+
+        self.assertIsInstance(first, send.UncertainRelayDelivery)
+        self.assertEqual(recovered, send.Result("skipped", send.ONCE_ACCEPTED))
+        record, = transcript.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(record.count("Batch receipt: "), 1)
+        self.assertTrue(send.once_accepted(saved.receipt))
+        self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY)
+
     def test_non_producer_messages_still_send_at_once(self) -> None:
         self.session("recipient", "Recipient")
         result = self.send_producer("New update.")
