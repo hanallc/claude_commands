@@ -445,8 +445,27 @@ print("still waiting for memory: src/alpha.txt", file=sys.stderr, flush=True)
                             self.assertTrue(any(f"1 row(s) added to {path}; | C1 | {change} |" in line
                                                 for line in lines), lines)
 
+    def stub_checkout_messages(self) -> None:
+        common = Path(self.git("rev-parse", "--path-format=absolute", "--git-common-dir"))
+        lock_path = common / "main-push.lock"
+        lock_probe = f'''
+import fcntl
+from pathlib import Path
+with Path({str(lock_path)!r}).open("a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+'''
+        registry = self.bin / "showrunners.py"
+        self.executable(registry, "#!/usr/bin/env python3\nimport sys\n"
+                        + lock_probe
+                        + "assert sys.argv[1:] == ['address', 'example']\n"
+                        + "print('session:fake-showrunner')\n")
+        self.env["MERGE_CHECKPOINT_SHOWRUNNERS"] = str(registry)
+        self.executable(self.bin / "send.py", STUB + lock_probe)
+        self.env["MERGE_CHECKPOINT_SEND"] = str(self.bin / "send.py")
+
     def test_checkout_moves_wait_for_review_publication(self) -> None:
         for use_installed_code in self.batch_cases((True, False)):
+            self.stub_checkout_messages()
             with self.subTest(use_installed_code=use_installed_code), patch.dict(os.environ, self.env, clear=True):
                 self.production_doc()
                 production = merge_checkpoint.open_gate_checkout(read_production("example"))
@@ -490,6 +509,7 @@ print("still waiting for memory: src/alpha.txt", file=sys.stderr, flush=True)
                     move.result(timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(observations, [(True, start)])
                 self.assertEqual(self.git("rev-parse", "HEAD"), tip)
+                self.assertEqual(self.events("send.py"), [])
 
     def test_failed_review_publication_leaves_the_git_batch_pending(self) -> None:
         for outcome in self.batch_cases(("deadline", "git stop")):
@@ -567,34 +587,53 @@ with open(sys.argv[1], "a") as lock:
                 self.assertEqual([row["Change"] for row in change_review.pending(review)], ["Alpha changes", "Beta changes"])
 
     def test_rerun_resumes_promotion_of_merged_items_before_new_items_land(self) -> None:
-        self.promotions = str(self.promote) + " — live checkout"
-        self.production_doc()
-        start = self.git("rev-parse", "HEAD")
-        marker = self.root / "reject-main"
-        _ = marker.touch()
-        self.executable(self.origin / "hooks/pre-receive", "#!/bin/sh\nwhile read old new ref; do\n"
-                        + f'  if [ "$ref" = "refs/heads/main" ] && [ -e "{marker}" ]; then exit 1; fi\n'
-                        + "done\nexit 0\n")
-        first = self.checkpoint(content="alpha batch change\n")
-        second = self.beta_checkpoint("src/beta.txt", "beta batch change\n")
-        lines = [self.batch_line("alpha", "2", first), self.batch_line("beta", "2", second)]
-        failed = self.land_batch(lines)
-        self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
-        self.assertIn("promote: failed", failed.stdout)
-        self.assertFalse(self.batch_record().exists())
-        pushed = self.git("rev-parse", "production", cwd=self.origin)
-        self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), start)
-        marker.unlink()
-        third = self.checkpoint("src/third.txt", "later alpha change\n")
-        rerun = self.land_batch([*lines, self.batch_line("alpha", "3", third)])
-        self.assertEqual(rerun.returncode, 0, rerun.stdout + rerun.stderr)
-        self.assertNotIn("resume it alone with the single command", rerun.stdout)
-        self.assertEqual(rerun.stdout.count(f"already pushed at {pushed}"), 2)
-        tip = self.git("rev-parse", "production", cwd=self.origin)
-        self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), tip)
-        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.promote), tip)
-        self.assertEqual(self.git("rev-parse", "HEAD^1"), pushed)
-        self.assertEqual(self.git("rev-parse", "HEAD^2"), third)
+        for dirty in self.batch_cases((False, True)):
+            with self.subTest(dirty=dirty):
+                self.stub_checkout_messages()
+                self.promotions = str(self.promote) + " — live checkout"
+                self.production_doc()
+                start = self.git("rev-parse", "HEAD")
+                marker = self.root / "reject-main"
+                _ = marker.touch()
+                self.executable(self.origin / "hooks/pre-receive", "#!/bin/sh\nwhile read old new ref; do\n"
+                                + f'  if [ "$ref" = "refs/heads/main" ] && [ -e "{marker}" ]; then exit 1; fi\n'
+                                + "done\nexit 0\n")
+                first = self.checkpoint(content="alpha batch change\n")
+                second = self.beta_checkpoint("src/beta.txt", "beta batch change\n")
+                lines = [self.batch_line("alpha", "2", first), self.batch_line("beta", "2", second)]
+                failed = self.land_batch(lines)
+                self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+                self.assertIn("promote: failed", failed.stdout)
+                self.assertFalse(self.batch_record().exists())
+                pushed = self.git("rev-parse", "production", cwd=self.origin)
+                self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), start)
+                marker.unlink()
+                if dirty:
+                    self.write(self.checkout, "operator.txt", "Keep this draft\n")
+                before_rerun = self.showrunner_state()
+                third = self.checkpoint("src/third.txt", "later alpha change\n")
+                rerun = self.land_batch([*lines, self.batch_line("alpha", "3", third)])
+                self.assertEqual(rerun.returncode, 0, rerun.stdout + rerun.stderr)
+                self.assertNotIn("resume it alone with the single command", rerun.stdout)
+                self.assertEqual(rerun.stdout.count(f"already pushed at {pushed}"), 2)
+                tip = self.git("rev-parse", "production", cwd=self.origin)
+                self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), tip)
+                self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.promote), tip)
+                self.assertEqual(self.git("rev-parse", f"{tip}^1"), pushed)
+                self.assertEqual(self.git("rev-parse", f"{tip}^2"), third)
+                if dirty:
+                    self.assertEqual(self.showrunner_state(), before_rerun)
+                    kept = "showrunner checkout: kept — the checkout has local changes"
+                    self.assertEqual(rerun.stdout.splitlines().count(kept), 2)
+                    message = (f"showrunner checkout {self.checkout} kept at {pushed[:7]} "
+                               f"(the merged tip is {pushed[:7]}): "
+                               "the checkout has local changes. Clear the cause; the next merge moves it.")
+                    self.assertEqual(self.events("send.py"), [
+                        ["--to", "session:fake-showrunner", "--from", "example", "--text", message, "--timeout", "10"],
+                    ])
+                else:
+                    self.assertEqual(self.git("rev-parse", "HEAD^1"), pushed)
+                    self.assertEqual(self.git("rev-parse", "HEAD^2"), third)
 
     def merged_rows_with_failed_promotion(self) -> list[str]:
         """Two rows that are merged and pushed, with the main promotion refused once."""
@@ -1906,8 +1945,14 @@ raise SystemExit(1)
         _ = self.assert_landed(start, [beta])
 
     def test_batch_publication_keeps_showrunner_work_added_during_tests(self) -> None:
-        for edit in self.batch_cases(("dirty files", "diverged tip")):
-            with self.subTest(edit=edit):
+        cases = (("dirty files", False), ("diverged tip", False), ("dirty files", True))
+        for edit, send_fails in self.batch_cases(cases):
+            with self.subTest(edit=edit, send_fails=send_fails):
+                self.stub_checkout_messages()
+                if send_fails:
+                    sender = self.bin / "send.py"
+                    self.executable(sender, sender.read_text() + 'print("fixture send failed", file=sys.stderr)\n'
+                                    + 'raise SystemExit(1)\n')
                 self.push = "validate_and_push"
                 self.production_doc()
                 start = self.git("rev-parse", "HEAD")
@@ -1958,6 +2003,16 @@ subprocess.run(["git", "commit", "-am", "Format alpha"], check=True, timeout=TES
                 self.assertEqual(self.git("rev-parse", "production^", cwd=self.origin), tested_tip)
                 self.assertEqual(self.git("show", "production:src/formatter-trigger.txt", cwd=self.origin), "formatted")
                 self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.gate_checkout), published)
+                reason = ("the checkout has local changes" if edit == "dirty files"
+                          else f"the checkout cannot fast-forward to {published}")
+                message = (f"showrunner checkout {self.checkout} kept at {expected_checkout.head[:7]} "
+                           f"(the merged tip is {published[:7]}): {reason}. Clear the cause; the next merge moves it.")
+                self.assertEqual(self.events("send.py"), [
+                    ["--to", "session:fake-showrunner", "--from", "example", "--text", message, "--timeout", "10"],
+                ])
+                errors = [line for line in result.stdout.splitlines() if line.startswith("showrunner checkout message:")]
+                self.assertEqual(errors, ["showrunner checkout message: send.py: stderr: fixture send failed"]
+                                 if send_fails else [])
 
     def test_a_branch_switch_during_validation_preserves_the_showrunner_checkout(self) -> None:
         for switch in self.batch_cases(("-c operator", "--detach")):

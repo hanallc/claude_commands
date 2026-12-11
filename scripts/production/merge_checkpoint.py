@@ -32,7 +32,7 @@ import time
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import partial
 from itertools import groupby
@@ -276,6 +276,8 @@ class GateProduction(Production):
     showrunner: Production
     start_tip: str
     shared_gate: bool
+    checkout_notice_attempts: set[str] = field(default_factory=set, init=False, repr=False, compare=False)
+    pending_checkout_notices: list[str] = field(default_factory=list, init=False, repr=False, compare=False)
 
 
 def showrunner_checkout(production: ProductionDocument) -> Path:
@@ -582,6 +584,7 @@ def start_gate_checkout(production: GateProduction, published_tip: str) -> None:
 
 def advance_showrunner_checkout(production: GateProduction, tip: str) -> None:
     checkout = production.showrunner.checkout
+    before = ""
     try:
         require_merge_branch(production.showrunner)
         branch = f"refs/heads/{production.merge_branch}"
@@ -602,7 +605,22 @@ def advance_showrunner_checkout(production: GateProduction, tip: str) -> None:
             return
     except (Refusal, OSError, ValueError, checkpoint_gate.Stop) as error:
         reason = str(error)
-    checkpoint_gate.report("showrunner checkout", "kept", " ".join(reason.splitlines()))
+    reason = " ".join(reason.splitlines())
+    checkpoint_gate.report("showrunner checkout", "kept", reason)
+    if reason in production.checkout_notice_attempts:
+        return
+    production.checkout_notice_attempts.add(reason)
+    previous = f" at {before[:7]}" if before else ""
+    production.pending_checkout_notices.append(
+        f"showrunner checkout {checkout} kept{previous} (the merged tip is {tip[:7]}): {reason.removesuffix('.')}. "
+        + "Clear the cause; the next merge moves it.")
+
+
+def deliver_checkout_notices(production: GateProduction) -> None:
+    notices = tuple(production.pending_checkout_notices)
+    production.pending_checkout_notices.clear()
+    for message in notices:
+        send_showrunner_message(production.showrunner.name, production.name, message, "showrunner checkout message")
 
 
 def fast_forward_showrunner_branch(checkout: Path, branch: str, before: str, tip: str) -> None:
@@ -1791,11 +1809,14 @@ def tested_main_push(production: ProductionDocument, tested_tip: str,
                      follow_main: bool = True, checkout_tip: str = "",
                      group: merge_group_record.GroupRecord | None = None,
                      batch_checkout: BatchGateRun | NoBatchGateRun = NO_BATCH_GATE_RUN) -> Generator[MainPushCandidate]:
-    """Hold the main lock through each retest and publication."""
+    """Hold the main lock through retest and publication. Deliver notices after release."""
     checkout = production.checkout
     expected_tip = checkout_tip or tested_tip
     settings_only_merge = False
-    with main_push_lock.main_push_lock(checkout, "merge_checkpoint.tested_main_push"):
+    with ExitStack() as publication:
+        if isinstance(production, GateProduction):
+            _ = publication.callback(deliver_checkout_notices, production)
+        _ = publication.enter_context(main_push_lock.main_push_lock(checkout, "merge_checkpoint.tested_main_push"))
         published = fetch_gate_base(production, "push")
         if group is not None:
             main = good(git(checkout, "rev-parse", "refs/remotes/origin/main"), "push")
@@ -5403,21 +5424,26 @@ def record_handoff_merge(request: ChildHandoffRequest, merge_head: str) -> None:
         print("hand-off ledger: " + str(error).replace("\n", "; "), flush=True)
 
 
-def acknowledge_handoff(request: ChildHandoffRequest, merge_head: str) -> None:
-    script = checkpoint_gate.tool("send.py", session_send.SEND_SCRIPT, "MERGE_CHECKPOINT_SEND")
+def send_showrunner_message(recipient: str, sender: str, message: str, failure_label: str) -> None:
     try:
-        address = child_runner("address", request.child.name)
+        script = checkpoint_gate.tool("send.py", session_send.SEND_SCRIPT, "MERGE_CHECKPOINT_SEND")
+        address = child_runner("address", recipient)
         if not address:
-            raise Refusal(f"no address for {request.child.name}")
-        result = subprocess.run(session_send.send_argv("--to", address, "--from", request.production.name,
-            "--text", f"hand-off {request.checkpoint[:7]} merged as {merge_head[:7]}.",
+            raise Refusal(f"no address for {recipient}")
+        result = subprocess.run(session_send.send_argv("--to", address, "--from", sender,
+            "--text", message,
             "--timeout", "10", send_script=Path(script), python_interpreter=PYTHON,
             urgent=False,
         ), capture_output=True, text=True, check=False, timeout=15)
         if result.returncode:
             raise Refusal(f"send.py: {failure_detail(result)}")
     except (Refusal, staff.StaffRefused, OSError, ValueError, subprocess.TimeoutExpired) as error:
-        print("hand-off acknowledgment: " + " ".join(str(error).splitlines()), flush=True)
+        print(f"{failure_label}: " + " ".join(str(error).splitlines()), flush=True)
+
+
+def acknowledge_handoff(request: ChildHandoffRequest, merge_head: str) -> None:
+    message = f"hand-off {request.checkpoint[:7]} merged as {merge_head[:7]}."
+    send_showrunner_message(request.child.name, request.production.name, message, "hand-off acknowledgment")
 
 
 def finish_handoff(request: ChildHandoffRequest, merge_head: str) -> None:
@@ -5549,6 +5575,7 @@ def run_handoff(request: ChildHandoffRequest) -> int:
                 finish_handoff_promotion(request, delivery.merge_head, published)
             else:
                 advance_showrunner_checkout(production, tip)
+                deliver_checkout_notices(production)
         finally:
             record_handoff_publication(request, delivery.merge_head, tip)
         publish_review_after_promotion(request.production, report_unchanged=False)
