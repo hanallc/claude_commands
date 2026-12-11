@@ -815,8 +815,8 @@ VERIFY_METADATA_SCRIPT="$VERIFY_START_DIR/verify_metadata.py"
 
 # Read the current workspace members for the fmt scope.
 read_metadata() {
-    if [[ -n "${GATE_METADATA:-}" ]]; then
-        printf '%s\n' "$GATE_METADATA"
+    if [[ -s "${GATE_METADATA_FILE:-}" ]]; then
+        cat -- "$GATE_METADATA_FILE"
     else
         (
             [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
@@ -1515,6 +1515,215 @@ HOLD_LINT=0
 
 # Status 101 permits repairs for lint findings and compile errors.
 # A kill or a lint hold prevents repairs.
+finish_mac_fix() {
+    local record
+    record="$(git rev-parse --git-path mac-fix.json 2>/dev/null)" || return 0
+    [[ -e "$record" ]] || return 0
+    verify_helper "$VERIFY_START_DIR/../mac_test/fix_return.py" finish --repo-root "$(git rev-parse --show-toplevel)"
+}
+
+VERIFY_ORIGINAL_ARGS=("$@")
+VERIFY_SESSION_TEMP_INPUT=""
+VERIFY_SESSION_TEMP_PID=""
+VERIFY_SESSION_TEMP_PENDING=0
+VERIFY_SESSION_TEMP_PREVIOUS_JOB=""
+VERIFY_SESSION_TEMP_FD=""
+VERIFY_SESSION_STEP_TEMP=""
+
+first_free_fd() {
+    local fd=$1
+    while [[ -e "/dev/fd/$fd" || -L "/dev/fd/$fd" ]]; do
+        fd=$((fd + 1))
+    done
+    printf '%s\n' "$fd"
+}
+
+finish_verify_temp_allocation() {
+    local latest_job=${!:-} pid=${VERIFY_SESSION_TEMP_PID:-} pending=${VERIFY_SESSION_TEMP_PENDING:-0}
+    if [[ -z "$pid" && "$pending" == 1 && "$latest_job" != "$VERIFY_SESSION_TEMP_PREVIOUS_JOB" ]]; then
+        pid=$latest_job
+    fi
+    if [[ -n "${VERIFY_SESSION_TEMP_INPUT:-}" ]]; then
+        eval "exec $VERIFY_SESSION_TEMP_INPUT>&-"
+        VERIFY_SESSION_TEMP_INPUT=""
+    fi
+    if [[ -n "$pid" ]]; then
+        if [[ "$pending" == 1 ]]; then kill -TERM "$pid" 2>/dev/null || true; fi
+        wait "$pid" 2>/dev/null || true
+        VERIFY_SESSION_TEMP_PID=""
+    fi
+    VERIFY_SESSION_TEMP_PENDING=0
+}
+
+close_verify_session_temp() {
+    finish_verify_temp_allocation
+    if [[ -n "${VERIFY_SESSION_TEMP_FD:-}" ]]; then
+        if [[ -n "$VERIFY_SESSION_STEP_TEMP" ]]; then
+            "$PY" "$BUILD_HELPER_ROOT/direct/verify_temp.py" remove "$VERIFY_SESSION_STEP_TEMP" <&"$VERIFY_SESSION_TEMP_FD" || true
+        fi
+        eval "exec $VERIFY_SESSION_TEMP_FD<&-"
+        VERIFY_SESSION_TEMP_FD=""
+    fi
+}
+
+# Do not use "wait -f". Job control is off at each call, so -f adds nothing.
+# In bash 5.3, a trap can delete the job record while the child record still
+# reads alive. "wait -f" then calls wait_for again and again in C. Each call
+# prints "wait_for: No record of process", and one core spins with no forks.
+# A plain wait prints that line once and returns 127.
+wait_for_verify_child() {
+    local completed status
+    while :; do
+        status=0
+        wait -p completed "$1" || status=$?
+        # An interrupted wait returns a signal status without a completed child.
+        if [[ -n "${completed:-}" ]] || (( status <= 128 )); then
+            return "$status"
+        fi
+    done
+}
+
+wait_for_verify_step_group() {
+    local status
+    while [[ -n "${VERIFY_SESSION_TEMP_FD:-}" ]]; do
+        (
+            eval "exec $VERIFY_SESSION_TEMP_FD<&-"
+            exec "$PY" "$BUILD_HELPER_ROOT/direct/verify_temp.py" wait-group "$1"
+        ) &
+        status=0
+        wait_for_verify_child "$!" || status=$?
+        # A signal stops only the helper, so start it again. A helper error ends the wait.
+        (( status > 128 )) && continue
+        (( status == 0 )) || printf 'verify.sh: the step group wait for group %s failed with status %s\n' "$1" "$status" >&2
+        return "$status"
+    done
+}
+
+open_verify_session_temp() {
+    [[ -z "$VERIFY_SESSION_STEP_TEMP" ]] || return 0
+    local output="" reply="" folder="" fd reason="the helper did not report a temporary folder"
+    VERIFY_SESSION_TEMP_PREVIOUS_JOB=${!:-}
+    VERIFY_SESSION_TEMP_PENDING=1
+    coproc VERIFY_TEMP_LEASE {
+        [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
+        exec 70>&- 71<&-
+        exec "$PY" "$BUILD_HELPER_ROOT/direct/verify_temp.py" allocate "$VERIFY_REPO_ROOT"
+    }
+    VERIFY_SESSION_TEMP_PID=${VERIFY_TEMP_LEASE_PID:-}
+    VERIFY_SESSION_TEMP_INPUT=${VERIFY_TEMP_LEASE[1]:-}
+    output=${VERIFY_TEMP_LEASE[0]:-}
+    if [[ -n "$output" ]] && IFS= read -r -u "$output" reply; then
+        eval "exec $output<&-"
+        case "$reply" in
+            'ready '*)
+                folder=${reply#ready }
+                # Take the shell's lock before the allocator releases its lock.
+                fd=$(first_free_fd 74)
+                if eval "exec $fd<\"\$folder.lock\"" 2>/dev/null; then
+                    VERIFY_SESSION_TEMP_FD=$fd
+                    if "$PY" "$BUILD_HELPER_ROOT/direct/verify_temp.py" claim "$folder" <&"$fd"; then
+                        VERIFY_SESSION_STEP_TEMP=$folder
+                        VERIFY_SESSION_TEMP_PENDING=0
+                        finish_verify_temp_allocation
+                        return 0
+                    fi
+                    eval "exec $fd<&-"
+                    VERIFY_SESSION_TEMP_FD=""
+                fi
+                reason="the temporary folder lock changed"
+                ;;
+            'fallback '*) reason=${reply#fallback }; VERIFY_SESSION_TEMP_PENDING=0 ;;
+        esac
+    fi
+    finish_verify_temp_allocation
+    local fallback
+    fallback="$(verify_helper "$BUILD_FOLDERS_SCRIPT" run-temp-path "$UNIT_SESSION_DIR")" || fallback=""
+    if [[ -n "$fallback" ]] && { [[ -d "$fallback" ]] || verify_helper "$BUILD_FOLDERS_SCRIPT" stable --run-temp "$UNIT_SESSION_DIR" >/dev/null 2>&1; }; then
+        VERIFY_SESSION_STEP_TEMP=$fallback
+    else
+        VERIFY_SESSION_STEP_TEMP=${TMPDIR:-/tmp}
+    fi
+    printf 'verify.sh: using TMPDIR %s: %s\n' "$VERIFY_SESSION_STEP_TEMP" "$reason" >&2
+}
+
+# A flag, not an env prefix, so a call stays one plain command that the
+# settings.json allow rule matches.
+VERIFY_SESSION_TEMP_REQUESTED=0
+if [[ "${1:-}" == "--session-dir" ]]; then
+    export UNIT_SESSION_DIR="${2:?verify.sh --session-dir <dir> <command> ...}"
+    shift 2
+    VERIFY_SESSION_TEMP_REQUESTED=1
+fi
+
+CMD="${1:-}"
+case "$CMD" in
+    check|test|lint|doc|build|example|final|example-test) ;;
+    *,*) ;;
+    *) usage; exit 2 ;;
+esac
+
+# A native worker's command dies with its turn, and a worker that waits on
+# one spends a model call per wait. A session stop (a move, a restart) ends
+# every command in a Claude session's shell. So a call detaches: detached_runs.py
+# runs this same call under a supervisor outside the caller's process group,
+# returns at once, and sends the result to the caller as its next message (List 1079).
+# A Claude call detaches only when its session typed it (--session-call); a call
+# from another program, such as a Python gate, runs attached.
+# Exit 3 means the caller is not a worker, unit director or showrunner, or the
+# Claude session did not type the call; this call then runs attached.
+# Exit 4 refuses the run at its live-run limit; never run that command attached.
+# The detached run sets UNIT_DETACHED_RUN, so it does not detach again.
+# A build call with --attached does not detach: its caller reads the binary line inline.
+DETACHED_RUNS_SCRIPT="${VERIFY_DETACHED_RUNS_SCRIPT:-$BUILD_HELPER_ROOT/agents/detached_runs.py}"
+# A pinned call whose copy went to the supervisor ends with the detach status.
+finish_verify_detach() {
+    local status="$1"
+    if [[ -n "${VERIFY_SCRIPT_PIN:-}" && ! -f "$VERIFY_SCRIPT_PIN/.verify-owner" ]]; then
+        exit "$status"
+    fi
+    case "$status" in
+        0|4|125|126) exit "$status" ;;
+        3) ;;
+        *) echo "verify.sh: detached_runs.py could not detach this run (exit $status); running attached" >&2 ;;
+    esac
+}
+verify_helper --start
+if [[ -z "${UNIT_DETACHED_RUN:-}" && -n "${CODEX_THREAD_ID:-}${CLAUDE_CODE_SESSION_ID:-}" && " ${*:2} " != *" --attached "* ]]; then
+    VERIFY_SELF="$VERIFY_START_DIR/${BASH_SOURCE[0]##*/}"
+    if [[ -n "${VERIFY_SCRIPT_REPO:-}" ]]; then VERIFY_SELF="$VERIFY_SCRIPT_REPO/scripts/direct/verify.sh"; fi
+    DETACH_STATUS=0
+    detach_item_args=()
+    if [[ "${BUILDLOG_ITEM_SOURCE:-}" == SUBMITTED ]]; then detach_item_args+=(--item "$BUILDLOG_ITEM"); fi
+    verify_helper "$DETACHED_RUNS_SCRIPT" start --session-call "$$" --label "verify.sh ${VERIFY_ORIGINAL_ARGS[*]-}" "${detach_item_args[@]}" -- \
+        bash "$VERIFY_SELF" ${VERIFY_ORIGINAL_ARGS[@]+"${VERIFY_ORIGINAL_ARGS[@]}"} || DETACH_STATUS=$?
+    finish_verify_detach "$DETACH_STATUS"
+fi
+
+resolve_verify_item() {
+    if [[ -n "${BUILDLOG_ITEM:-}" && "$BUILDLOG_ITEM" != MISSING ]]; then return 0; fi
+    local item args=()
+    if [[ -n "${UNIT_SESSION_DIR:-}" ]]; then args+=(--session-dir "$UNIT_SESSION_DIR"); fi
+    item=$(verify_helper "$STEP_COPIES_SCRIPT" resolve-item "${args[@]}") || return $?
+    read -r BUILDLOG_ITEM BUILDLOG_ITEM_SOURCE <<< "$item"
+    export BUILDLOG_ITEM BUILDLOG_ITEM_SOURCE
+}
+# Set the run identity after detachment so the run owns its queue place.
+# shellcheck source=/dev/null
+source "$VERIFY_START_DIR/../lib/buildlog_run.sh"
+buildlog_initialize_run verify_helper "$STEP_RECORD_SCRIPT"
+
+shift
+if (( ${#VERIFY_VERBS[@]} || ${#VERIFY_STEP_LENGTHS[@]} )); then
+    resolve_verify_item || exit $?
+    run_verify_verbs
+    exit 0
+fi
+if [[ "$CMD" == example-test ]]; then
+    echo 'verify.sh: example-test is removed: examples carry no tests (user, 2026-10-04).' >&2
+    exit 2
+fi
+
+
 first_judgment_permits_repair() {
     [[ "$HOLD_LINT" == 0 && "$1" == 101 && "${RUN_LAST_ATTEMPT_KILLED:-0}" == 0 \
         && "${CLIPPY_DIAGNOSTICS_INCOMPLETE:-0}" == 0 ]] && ! grep -qE "process didn.t exit successfully:.*signal:" "$2"
@@ -1946,12 +2155,15 @@ TREE_WATCH_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/tree_watch.py"
 
 set_gate_metadata() {
     export BUILDLOG_OUTPUT_ROOTS=""
-    GATE_METADATA="$(
+    if ! (
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
         cargo metadata --no-deps --format-version 1
-    )" || { GATE_METADATA=""; return 1; }
+    ) > "$GATE_METADATA_FILE"; then
+        rm -f -- "$GATE_METADATA_FILE"
+        return 1
+    fi
     BUILDLOG_OUTPUT_ROOTS="$(verify_helper --stdin "$VERIFY_START_DIR/../buildlog/step_context.py" output-roots \
-        <<< "$GATE_METADATA" 2>/dev/null)" || BUILDLOG_OUTPUT_ROOTS=""
+        < "$GATE_METADATA_FILE" 2>/dev/null)" || BUILDLOG_OUTPUT_ROOTS=""
 }
 
 # Read the metadata once. Later requests use the shell values.
@@ -2008,8 +2220,8 @@ load_metadata() {
             if [[ "$valid" == 1 ]]; then requests+=("build-targets:$package:$kind:$name"); fi
             ;;
     esac
-    if [[ -z "${GATE_METADATA:-}" ]]; then set_gate_metadata || exit 2; fi
-    values="$(verify_helper --stdin "$VERIFY_METADATA_SCRIPT" "${requests[@]}" <<< "$GATE_METADATA")" || exit 2
+    if [[ ! -s "$GATE_METADATA_FILE" ]]; then set_gate_metadata || exit 2; fi
+    values="$(verify_helper --stdin "$VERIFY_METADATA_SCRIPT" "${requests[@]}" < "$GATE_METADATA_FILE")" || exit 2
     eval "$values"
     METADATA_READY=1
 }
@@ -2018,6 +2230,7 @@ require_member() {
     load_metadata
 }
 
+if [[ "$CMD" == lint ]]; then
 require_taplo() {
     if ! command -v taplo >/dev/null 2>&1; then
         echo "taplo is required" >&2
@@ -2068,13 +2281,17 @@ workspace_taplo() {
     fi
     return "$status"
 }
+fi
 
+if [[ "$CMD" == example ]]; then
 example_features() {
     load_metadata
     printf '%s\n' "$EXAMPLE_FEATURES"
 }
 
 TEST_SELECTION=()
+fi
+
 take_test_targets() {
     local word
     load_metadata
@@ -2125,6 +2342,7 @@ BUILD_ARGS=()
 BUILD_BINARIES=()
 BUILD_PROFILE_DIR=debug
 BUILD_TARGET_DIR=""
+if [[ "$CMD" == build ]]; then
 take_build_args() {
     local kind="" name="" features="" line words
     while [[ $# -gt 0 ]]; do
@@ -2200,214 +2418,7 @@ print_built_binaries() {
 
 # A stop during a Mac fix return leaves a record in the git folder (fix_return.py).
 # The run finishes it before any step reads the tree. Only a left record costs a Python call.
-finish_mac_fix() {
-    local record
-    record="$(git rev-parse --git-path mac-fix.json 2>/dev/null)" || return 0
-    [[ -e "$record" ]] || return 0
-    verify_helper "$VERIFY_START_DIR/../mac_test/fix_return.py" finish --repo-root "$(git rev-parse --show-toplevel)"
-}
-
-VERIFY_ORIGINAL_ARGS=("$@")
-VERIFY_SESSION_TEMP_INPUT=""
-VERIFY_SESSION_TEMP_PID=""
-VERIFY_SESSION_TEMP_PENDING=0
-VERIFY_SESSION_TEMP_PREVIOUS_JOB=""
-VERIFY_SESSION_TEMP_FD=""
-VERIFY_SESSION_STEP_TEMP=""
-
-first_free_fd() {
-    local fd=$1
-    while [[ -e "/dev/fd/$fd" || -L "/dev/fd/$fd" ]]; do
-        fd=$((fd + 1))
-    done
-    printf '%s\n' "$fd"
-}
-
-finish_verify_temp_allocation() {
-    local latest_job=${!:-} pid=${VERIFY_SESSION_TEMP_PID:-} pending=${VERIFY_SESSION_TEMP_PENDING:-0}
-    if [[ -z "$pid" && "$pending" == 1 && "$latest_job" != "$VERIFY_SESSION_TEMP_PREVIOUS_JOB" ]]; then
-        pid=$latest_job
-    fi
-    if [[ -n "${VERIFY_SESSION_TEMP_INPUT:-}" ]]; then
-        eval "exec $VERIFY_SESSION_TEMP_INPUT>&-"
-        VERIFY_SESSION_TEMP_INPUT=""
-    fi
-    if [[ -n "$pid" ]]; then
-        if [[ "$pending" == 1 ]]; then kill -TERM "$pid" 2>/dev/null || true; fi
-        wait "$pid" 2>/dev/null || true
-        VERIFY_SESSION_TEMP_PID=""
-    fi
-    VERIFY_SESSION_TEMP_PENDING=0
-}
-
-close_verify_session_temp() {
-    finish_verify_temp_allocation
-    if [[ -n "${VERIFY_SESSION_TEMP_FD:-}" ]]; then
-        if [[ -n "$VERIFY_SESSION_STEP_TEMP" ]]; then
-            "$PY" "$BUILD_HELPER_ROOT/direct/verify_temp.py" remove "$VERIFY_SESSION_STEP_TEMP" <&"$VERIFY_SESSION_TEMP_FD" || true
-        fi
-        eval "exec $VERIFY_SESSION_TEMP_FD<&-"
-        VERIFY_SESSION_TEMP_FD=""
-    fi
-}
-
-# Do not use "wait -f". Job control is off at each call, so -f adds nothing.
-# In bash 5.3, a trap can delete the job record while the child record still
-# reads alive. "wait -f" then calls wait_for again and again in C. Each call
-# prints "wait_for: No record of process", and one core spins with no forks.
-# A plain wait prints that line once and returns 127.
-wait_for_verify_child() {
-    local completed status
-    while :; do
-        status=0
-        wait -p completed "$1" || status=$?
-        # An interrupted wait returns a signal status without a completed child.
-        if [[ -n "${completed:-}" ]] || (( status <= 128 )); then
-            return "$status"
-        fi
-    done
-}
-
-wait_for_verify_step_group() {
-    local status
-    while [[ -n "${VERIFY_SESSION_TEMP_FD:-}" ]]; do
-        (
-            eval "exec $VERIFY_SESSION_TEMP_FD<&-"
-            exec "$PY" "$BUILD_HELPER_ROOT/direct/verify_temp.py" wait-group "$1"
-        ) &
-        status=0
-        wait_for_verify_child "$!" || status=$?
-        # A signal stops only the helper, so start it again. A helper error ends the wait.
-        (( status > 128 )) && continue
-        (( status == 0 )) || printf 'verify.sh: the step group wait for group %s failed with status %s\n' "$1" "$status" >&2
-        return "$status"
-    done
-}
-
-open_verify_session_temp() {
-    [[ -z "$VERIFY_SESSION_STEP_TEMP" ]] || return 0
-    local output="" reply="" folder="" fd reason="the helper did not report a temporary folder"
-    VERIFY_SESSION_TEMP_PREVIOUS_JOB=${!:-}
-    VERIFY_SESSION_TEMP_PENDING=1
-    coproc VERIFY_TEMP_LEASE {
-        [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-        exec 70>&- 71<&-
-        exec "$PY" "$BUILD_HELPER_ROOT/direct/verify_temp.py" allocate "$VERIFY_REPO_ROOT"
-    }
-    VERIFY_SESSION_TEMP_PID=${VERIFY_TEMP_LEASE_PID:-}
-    VERIFY_SESSION_TEMP_INPUT=${VERIFY_TEMP_LEASE[1]:-}
-    output=${VERIFY_TEMP_LEASE[0]:-}
-    if [[ -n "$output" ]] && IFS= read -r -u "$output" reply; then
-        eval "exec $output<&-"
-        case "$reply" in
-            'ready '*)
-                folder=${reply#ready }
-                # Take the shell's lock before the allocator releases its lock.
-                fd=$(first_free_fd 74)
-                if eval "exec $fd<\"\$folder.lock\"" 2>/dev/null; then
-                    VERIFY_SESSION_TEMP_FD=$fd
-                    if "$PY" "$BUILD_HELPER_ROOT/direct/verify_temp.py" claim "$folder" <&"$fd"; then
-                        VERIFY_SESSION_STEP_TEMP=$folder
-                        VERIFY_SESSION_TEMP_PENDING=0
-                        finish_verify_temp_allocation
-                        return 0
-                    fi
-                    eval "exec $fd<&-"
-                    VERIFY_SESSION_TEMP_FD=""
-                fi
-                reason="the temporary folder lock changed"
-                ;;
-            'fallback '*) reason=${reply#fallback }; VERIFY_SESSION_TEMP_PENDING=0 ;;
-        esac
-    fi
-    finish_verify_temp_allocation
-    local fallback
-    fallback="$(verify_helper "$BUILD_FOLDERS_SCRIPT" run-temp-path "$UNIT_SESSION_DIR")" || fallback=""
-    if [[ -n "$fallback" ]] && { [[ -d "$fallback" ]] || verify_helper "$BUILD_FOLDERS_SCRIPT" stable --run-temp "$UNIT_SESSION_DIR" >/dev/null 2>&1; }; then
-        VERIFY_SESSION_STEP_TEMP=$fallback
-    else
-        VERIFY_SESSION_STEP_TEMP=${TMPDIR:-/tmp}
-    fi
-    printf 'verify.sh: using TMPDIR %s: %s\n' "$VERIFY_SESSION_STEP_TEMP" "$reason" >&2
-}
-
-# A flag, not an env prefix, so a call stays one plain command that the
-# settings.json allow rule matches.
-VERIFY_SESSION_TEMP_REQUESTED=0
-if [[ "${1:-}" == "--session-dir" ]]; then
-    export UNIT_SESSION_DIR="${2:?verify.sh --session-dir <dir> <command> ...}"
-    shift 2
-    VERIFY_SESSION_TEMP_REQUESTED=1
 fi
-
-CMD="${1:-}"
-case "$CMD" in
-    check|test|lint|doc|build|example|final|example-test) ;;
-    *,*) ;;
-    *) usage; exit 2 ;;
-esac
-
-# A native worker's command dies with its turn, and a worker that waits on
-# one spends a model call per wait. A session stop (a move, a restart) ends
-# every command in a Claude session's shell. So a call detaches: detached_runs.py
-# runs this same call under a supervisor outside the caller's process group,
-# returns at once, and sends the result to the caller as its next message (List 1079).
-# A Claude call detaches only when its session typed it (--session-call); a call
-# from another program, such as a Python gate, runs attached.
-# Exit 3 means the caller is not a worker, unit director or showrunner, or the
-# Claude session did not type the call; this call then runs attached.
-# Exit 4 refuses the run at its live-run limit; never run that command attached.
-# The detached run sets UNIT_DETACHED_RUN, so it does not detach again.
-# A build call with --attached does not detach: its caller reads the binary line inline.
-DETACHED_RUNS_SCRIPT="${VERIFY_DETACHED_RUNS_SCRIPT:-$BUILD_HELPER_ROOT/agents/detached_runs.py}"
-# A pinned call whose copy went to the supervisor ends with the detach status.
-finish_verify_detach() {
-    local status="$1"
-    if [[ -n "${VERIFY_SCRIPT_PIN:-}" && ! -f "$VERIFY_SCRIPT_PIN/.verify-owner" ]]; then
-        exit "$status"
-    fi
-    case "$status" in
-        0|4|125|126) exit "$status" ;;
-        3) ;;
-        *) echo "verify.sh: detached_runs.py could not detach this run (exit $status); running attached" >&2 ;;
-    esac
-}
-verify_helper --start
-if [[ -z "${UNIT_DETACHED_RUN:-}" && -n "${CODEX_THREAD_ID:-}${CLAUDE_CODE_SESSION_ID:-}" && " ${*:2} " != *" --attached "* ]]; then
-    VERIFY_SELF="$VERIFY_START_DIR/${BASH_SOURCE[0]##*/}"
-    if [[ -n "${VERIFY_SCRIPT_REPO:-}" ]]; then VERIFY_SELF="$VERIFY_SCRIPT_REPO/scripts/direct/verify.sh"; fi
-    DETACH_STATUS=0
-    detach_item_args=()
-    if [[ "${BUILDLOG_ITEM_SOURCE:-}" == SUBMITTED ]]; then detach_item_args+=(--item "$BUILDLOG_ITEM"); fi
-    verify_helper "$DETACHED_RUNS_SCRIPT" start --session-call "$$" --label "verify.sh ${VERIFY_ORIGINAL_ARGS[*]-}" "${detach_item_args[@]}" -- \
-        bash "$VERIFY_SELF" ${VERIFY_ORIGINAL_ARGS[@]+"${VERIFY_ORIGINAL_ARGS[@]}"} || DETACH_STATUS=$?
-    finish_verify_detach "$DETACH_STATUS"
-fi
-
-resolve_verify_item() {
-    if [[ -n "${BUILDLOG_ITEM:-}" && "$BUILDLOG_ITEM" != MISSING ]]; then return 0; fi
-    local item args=()
-    if [[ -n "${UNIT_SESSION_DIR:-}" ]]; then args+=(--session-dir "$UNIT_SESSION_DIR"); fi
-    item=$(verify_helper "$STEP_COPIES_SCRIPT" resolve-item "${args[@]}") || return $?
-    read -r BUILDLOG_ITEM BUILDLOG_ITEM_SOURCE <<< "$item"
-    export BUILDLOG_ITEM BUILDLOG_ITEM_SOURCE
-}
-# Set the run identity after detachment so the run owns its queue place.
-# shellcheck source=/dev/null
-source "$VERIFY_START_DIR/../lib/buildlog_run.sh"
-buildlog_initialize_run verify_helper "$STEP_RECORD_SCRIPT"
-
-shift
-if (( ${#VERIFY_VERBS[@]} || ${#VERIFY_STEP_LENGTHS[@]} )); then
-    resolve_verify_item || exit $?
-    run_verify_verbs
-    exit 0
-fi
-if [[ "$CMD" == example-test ]]; then
-    echo 'verify.sh: example-test is removed: examples carry no tests (user, 2026-10-04).' >&2
-    exit 2
-fi
-
 
 # Use the same safe characters and single quotes as shlex.join.
 format_verify_call() {
@@ -2468,6 +2479,7 @@ fi
 if [[ "$CMD" == test ]]; then
     for VERIFY_ENV_ENTRY in ${VERIFY_TEST_ENVIRONMENT[@]+"${VERIFY_TEST_ENVIRONMENT[@]}"}; do export "$VERIFY_ENV_ENTRY"; done
 fi
+unset VERIFY_CALL_ENVIRONMENT VERIFY_ENV_ENTRY VERIFY_SETUP
 if [[ "$LOCAL_ONLY" -eq 1 ]]; then
     export BUILDLOG_LOCAL_REASON="$LOCAL_REASON"
 else
@@ -2893,7 +2905,7 @@ tree_key() {
     VERIFY_TEST_BUILD_INPUTS_FILE="${HOLD_WAIT_DIR:+$HOLD_WAIT_DIR/test-build-inputs}" \
     verify_helper --stdin "$TREE_WATCH_SCRIPT" --key ${key_options[@]+"${key_options[@]}"} ${scope[@]+"${scope[@]}"} ${scripts[@]+"${scripts[@]}"} -- "${words[@]}" \
         3< <(printf '%s\0' ${VERIFY_USER_ENVIRONMENT[@]+"${VERIFY_USER_ENVIRONMENT[@]}"}) \
-        <<< "${GATE_METADATA}" 2>/dev/null || true
+        < "${GATE_METADATA_FILE:-/dev/null}" 2>/dev/null || true
 }
 
 set_verdict_keys() {
@@ -3009,7 +3021,7 @@ start_tree_watch() {
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
         exec "$PY" "$TREE_WATCH_SCRIPT" "$TREE_WATCH_DIR/start" "$TREE_WATCH_DIR/fired" "$$" --signal-parent \
             ${scope[@]+"${scope[@]}"} --
-    ) <<< "$GATE_METADATA" >/dev/null 2>&1 &
+    ) < "${GATE_METADATA_FILE:-/dev/null}" >/dev/null 2>&1 &
     TREE_WATCH_PID=$!
 }
 
@@ -4788,26 +4800,6 @@ finish_run() {
     RUN_LOG=""
 }
 
-# Checked before the cache lookup and any build, so a recorded pass never
-# stands in for the rule that examples carry no tests.
-GATE_METADATA=""
-export BUILDLOG_OUTPUT_ROOTS=""
-CHECK_UNTESTED_EXAMPLES=0
-if [[ "$CMD" == final || ( "$CMD" == test && ( ${#ARGS[@]} -eq 1 \
-    || ( ${#ARGS[@]} -eq 3 && "${ARGS[1]}" == --features ) ) ) ]]; then
-    CHECK_UNTESTED_EXAMPLES=1
-    if [[ "$CMD" == final ]]; then
-        EXAMPLE_SCOPE=--workspace
-    else
-        EXAMPLE_SCOPE="${ARGS[0]:---workspace}"
-    fi
-    load_metadata
-fi
-# A test record's key reads the package's dependencies from it (tree_key).
-if [[ "$CMD" == test && -z "${GATE_METADATA}" ]]; then
-    set_gate_metadata 2>/dev/null || true
-fi
-
 HOLD_WAIT_DIR="$(verify_helper "$BUILD_FOLDERS_SCRIPT" tool --tool verify --owner-pid "$$")"
 # A compiling step in a numbered copy names the copy's Cargo target folder here.
 STEP_COPY_TARGET_FILE="$HOLD_WAIT_DIR/step-copy-target"
@@ -4830,6 +4822,25 @@ trap 'hold_status=$?
     finish_verify_script_pin
     exit "$hold_status"
 ' EXIT
+# The private run folder owns the metadata. Bash keeps only the path during waits.
+GATE_METADATA_FILE="$HOLD_WAIT_DIR/cargo-metadata"
+export BUILDLOG_OUTPUT_ROOTS=""
+# Check examples before the cache lookup and before any build.
+CHECK_UNTESTED_EXAMPLES=0
+if [[ "$CMD" == final || ( "$CMD" == test && ( ${#ARGS[@]} -eq 1 \
+    || ( ${#ARGS[@]} -eq 3 && "${ARGS[1]}" == --features ) ) ) ]]; then
+    CHECK_UNTESTED_EXAMPLES=1
+    if [[ "$CMD" == final ]]; then
+        EXAMPLE_SCOPE=--workspace
+    else
+        EXAMPLE_SCOPE="${ARGS[0]:---workspace}"
+    fi
+    load_metadata
+fi
+# The test key needs the package dependencies from Cargo metadata.
+if [[ "$CMD" == test && ! -s "$GATE_METADATA_FILE" ]]; then
+    set_gate_metadata 2>/dev/null || true
+fi
 hold_interrupted() {
     local signal_name=$1 code=$2
     # Ignore repeated signals while cleanup closes the hold record.
@@ -5298,9 +5309,36 @@ buildlog_write_step() {
 renew_token() {
     local status=0
     bash "${BOARD_HELPER}" renew "${BOARD_DIR}" "${BOARD_SLOT}" cargo \
-        --pid $$ --hold "$TOKEN_HOLD_S" >/dev/null 2>&1 || status=$?
+        --pid "${1:-$$}" --hold "$TOKEN_HOLD_S" >/dev/null 2>&1 || status=$?
     # Status 2 means the guard cannot confirm ownership. Continue renewal.
     (( status == 0 || status == 2 ))
+}
+
+wait_for_token_renewal() {
+    local owner=$1 renew_parent=$2 BOARD_HELPER=$3 BOARD_DIR=$4 BOARD_SLOT=$5 TOKEN_HOLD_S=$6 TOKEN_RENEW_S=$7
+    local renew_sleep_pid="" renew_previous_pid="" renew_sleep_starting=0
+    # Stop and collect only the sleep that this renewer started.
+    trap '
+        trap "" INT TERM HUP
+        # Bash sets $! before it can run this trap after the sleep starts.
+        if (( renew_sleep_starting )) && [[ "${!:-}" != "$renew_previous_pid" ]]; then
+            renew_sleep_pid=$!
+        fi
+        if [[ -n "$renew_sleep_pid" ]]; then
+            collect_child "$renew_sleep_pid" TERM
+        fi
+        exit 0
+    ' INT TERM HUP
+    while kill -0 "$owner" 2>/dev/null && kill -0 "$renew_parent" 2>/dev/null; do
+        renew_previous_pid=${!:-}
+        renew_sleep_starting=1
+        sleep "$TOKEN_RENEW_S" &
+        renew_sleep_pid=$!
+        renew_sleep_starting=0
+        wait "$renew_sleep_pid" || break
+        renew_sleep_pid=""
+        renew_token "$owner" || break
+    done
 }
 
 # Each step command owns one renewer. Release stops the renewer before ownership changes.
@@ -5310,30 +5348,10 @@ start_token_renewer() {
     local renew_parent=${BASHPID:-$$}
     (
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-        local renew_sleep_pid="" renew_previous_pid="" renew_sleep_starting=0
-        # Bash can retain pipeline jobs that this subshell cannot wait for.
-        # Stop and collect only the sleep that this renewer started.
-        trap '
-            trap "" INT TERM HUP
-            # Bash sets $! before it can run this trap after the sleep starts.
-            if (( renew_sleep_starting )) && [[ "${!:-}" != "$renew_previous_pid" ]]; then
-                renew_sleep_pid=$!
-            fi
-            if [[ -n "$renew_sleep_pid" ]]; then
-                collect_child "$renew_sleep_pid" TERM
-            fi
-            exit 0
-        ' INT TERM HUP
-        while kill -0 "$$" 2>/dev/null && kill -0 "$renew_parent" 2>/dev/null; do
-            renew_previous_pid=${!:-}
-            renew_sleep_starting=1
-            sleep "$TOKEN_RENEW_S" &
-            renew_sleep_pid=$!
-            renew_sleep_starting=0
-            wait "$renew_sleep_pid" || break
-            renew_sleep_pid=""
-            renew_token || break
-        done
+        # Replace the fork so the renewer does not keep Verify's functions and variables.
+        exec "$BASH" -euo pipefail -c "$(declare -f collect_child renew_token wait_for_token_renewal)
+wait_for_token_renewal \"\$@\"" verify-token-renewer \
+            "$$" "$renew_parent" "$BOARD_HELPER" "$BOARD_DIR" "$BOARD_SLOT" "$TOKEN_HOLD_S" "$TOKEN_RENEW_S"
     ) &
     TOKEN_RENEWER_PID=$!
 }
@@ -5809,6 +5827,7 @@ fi
 # Each other fixed path keeps its findings in the worktree, so return-copy
 # names it with its fix diff and fails the pass (fix_return.py). Other
 # repositories fix in place.
+if [[ "$CMD" == lint ]]; then
 lint_copy_begin() {
     lint_copy_drop
     [[ "${LINT_COPY_MODE:-}" != in-place ]] || return 0
@@ -5816,7 +5835,7 @@ lint_copy_begin() {
     load_metadata
     LINT_COPY_REPO="$(git rev-parse --show-toplevel)" || exit 2
     answer="$(verify_helper --stdin "$FIX_RETURN_SCRIPT" copy \
-        --repo-root "$LINT_COPY_REPO" --owner "$$" <<< "$GATE_METADATA")" || exit 2
+        --repo-root "$LINT_COPY_REPO" --owner "$$" < "$GATE_METADATA_FILE")" || exit 2
     if [[ "$answer" == in-place ]]; then
         LINT_COPY_MODE=in-place
         return 0
@@ -5859,6 +5878,7 @@ lint_copy_return() {
         return "$status"
     }
 }
+fi
 
 lint_copy_drop() {
     [[ -n "${LINT_COPY_DIR:-}" ]] || return 0
@@ -5869,6 +5889,7 @@ lint_copy_drop() {
 }
 
 # The clippy fix loop stops when its tree stops changing: the copy or the worktree.
+if [[ "$CMD" == lint ]]; then
 lint_fix_tree_key() {
     if [[ -z "${LINT_COPY_DIR:-}" ]]; then
         tree_key --tree-content
@@ -6208,6 +6229,7 @@ run_lint_sequence() {
     fi
     run_lint_judgment
 }
+fi
 
 case "$CMD" in
     check)

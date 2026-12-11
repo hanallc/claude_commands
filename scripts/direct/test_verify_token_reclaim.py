@@ -22,7 +22,7 @@ class VerifyTokenReclaimTests(VerifyTokenOwnershipFixture):
         gate = self.root / "stop-renewer.sh"
         _ = gate.write_text('''set -T
 stop_before_sleep_wait() {
-    if [[ "${FUNCNAME[1]:-}" == start_token_renewer &&
+    if [[ "${FUNCNAME[1]:-}" == wait_for_token_renewal &&
           "$BASH_COMMAND" == 'renew_sleep_pid=$!' ]]; then
         trap - DEBUG
         printf '%s\\n' "$BASHPID" > "$TEST_STOPPED_RENEWER"
@@ -33,7 +33,8 @@ trap stop_before_sleep_wait DEBUG
 ''')
         harness = self.root / "renew-and-stop.sh"
         _ = harness.write_text("set -eu\n"
-                               + shell_functions(VERIFY, "collect_child", "renew_token", "start_token_renewer")
+                               + shell_functions(VERIFY, "collect_child", "renew_token",
+                                                 "wait_for_token_renewal", "start_token_renewer")
                                + '''BOARD_HELPER=$1 BOARD_DIR=$2 BOARD_SLOT=holder
 TOKEN_HELD=1 TOKEN_HOLD_S=120 TOKEN_RENEW_S=60
 bash "$BOARD_HELPER" acquire "$BOARD_DIR" "$BOARD_SLOT" cargo --pid $$ --hold 120
@@ -56,6 +57,45 @@ bash "$BOARD_HELPER" release "$BOARD_DIR" "$BOARD_SLOT" cargo --pid $$
         finally:
             self.end_group(process.pid)
             _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
+
+    def test_the_token_renewer_uses_at_most_two_mb_pss(self) -> None:
+        if not Path("/proc/self/smaps_rollup").is_file():
+            self.skipTest("Linux smaps_rollup is unavailable")
+        gate = self.root / "measure-renewer.sh"
+        _ = gate.write_text('''set -T
+measure_renewer() {
+    if [[ "${FUNCNAME[1]:-}" == wait_for_token_renewal &&
+          "$BASH_COMMAND" == 'renew_sleep_pid=$!' ]]; then
+        trap - DEBUG
+        while read -r label amount unit; do
+            if [[ "$label" == Pss: ]]; then
+                printf '%s\\n' "$amount"
+                break
+            fi
+        done < "/proc/$BASHPID/smaps_rollup"
+        kill -TERM "$BASHPID"
+    fi
+}
+trap measure_renewer DEBUG
+''')
+        harness = self.root / "measure.sh"
+        functions = shell_functions(VERIFY, "collect_child", "renew_token",
+                                    "wait_for_token_renewal", "start_token_renewer")
+        _ = harness.write_text(functions + '''
+BOARD_HELPER=$1 BOARD_DIR=$2 BOARD_SLOT=holder
+TOKEN_HELD=1 TOKEN_HOLD_S=120 TOKEN_RENEW_S=60
+# The renewer must leave the caller's memory behind.
+printf -v caller_data '%*s' 8388608 ''
+bash "$BOARD_HELPER" acquire "$BOARD_DIR" "$BOARD_SLOT" cargo --pid $$ --hold 120
+start_token_renewer
+wait "$TOKEN_RENEWER_PID"
+bash "$BOARD_HELPER" release "$BOARD_DIR" "$BOARD_SLOT" cargo --pid $$
+''')
+        result = subprocess.run(["bash", "-e", str(harness), str(BOARD), str(self.root / "board")],
+                                cwd=self.root, env={**self.environment, "BASH_ENV": str(gate)},
+                                capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertLessEqual(int(result.stdout.strip()), 2000)
 
     def test_killed_verify_holder_is_reclaimed_promptly(self) -> None:
         self.write_wait_sleep('''if [ "$1" = 3 ]; then

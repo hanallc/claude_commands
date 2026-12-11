@@ -168,10 +168,12 @@ printf '%s\n' "${VERIFY_STEP_LENGTHS[@]}"
                                       {"name": "integration_suite", "kind": ["test"], "test": True,
                                        "src_path": str(root / "tests/integration_suite.rs")}]}],
         }
+        metadata_file = root / "cargo-metadata"
+        _ = metadata_file.write_text(json.dumps(metadata))
         return functions + "\n" + "\n".join((
             "PY=" + shlex.quote(sys.executable),
             "VERIFY_METADATA_SCRIPT=" + shlex.quote(str(VERIFY.with_name("verify_metadata.py"))),
-            "GATE_METADATA=" + shlex.quote(json.dumps(metadata)),
+            "GATE_METADATA_FILE=" + shlex.quote(str(metadata_file)),
             "CMD=test", "DEV_FEATURES=", "METADATA_READY=0",
         )) + "\n"
 

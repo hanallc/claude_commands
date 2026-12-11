@@ -28,7 +28,7 @@ SCRIPTS = VERIFY.parent.parent
 
 
 def token_renewal_functions() -> str:
-    return shell_functions(VERIFY, "collect_child", "start_token_renewer", "stop_token_renewer")
+    return shell_functions(VERIFY, "collect_child", "wait_for_token_renewal", "start_token_renewer", "stop_token_renewer")
 
 
 def token_admission_functions() -> str:
@@ -467,7 +467,7 @@ class LintKeyInputTests(unittest.TestCase):
             config = root / "lint.conf"
             _ = script.write_text(shell_functions(VERIFY, "lint_code_files", "tree_key") + "\n" + r'''
 verify_helper() { printf '%s\0' "$@"; }
-CMD=lint ARGS=(sample) FILTER_RUN=0 CACHE_DIR=cache GATE_METADATA={} VERIFY_USER_ENVIRONMENT=()
+CMD=lint ARGS=(sample) FILTER_RUN=0 CACHE_DIR=cache VERIFY_USER_ENVIRONMENT=()
 TREE_WATCH_SCRIPT=tree_watch.py FIX_RETURN_SCRIPT=fix_return.py
 BUILD_HELPER_ROOT=$HOME/.claude/scripts
 tree_key --with-tree-content
