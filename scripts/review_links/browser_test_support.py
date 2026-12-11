@@ -360,9 +360,11 @@ class Firefox(Browser):
                 stdout=log, stderr=log)
         super().__init__(process)
         with self.stop_on_error():
-            address = ("127.0.0.1", marionette_port(root, process, time.monotonic() + (30 if timeout is None else timeout)))
+            startup_timeout = TEST_HANG_GUARD_SECS if timeout is None else timeout
+            deadline = time.monotonic() + startup_timeout
+            address = ("127.0.0.1", marionette_port(root, process, deadline))
             self.connection: socket.socket = self.resources.enter_context(
-                socket.create_connection(address, timeout=45 if timeout is None else timeout))
+                socket.create_connection(address, timeout=startup_timeout))
             self.stream: BinaryIO = self.resources.enter_context(self.connection.makefile("rb"))
             _ = self.read()
             self.sequence: int = 0
@@ -372,6 +374,7 @@ class Firefox(Browser):
             _ = self.command("WebDriver:NewSession", {"capabilities": {"alwaysMatch": capabilities}})
             initial = cast(dict[str, str], self.command("WebDriver:GetWindowHandle"))
             self.initial: str = initial["value"]
+            self.connection.settimeout(45 if timeout is None else timeout)
 
     def read(self) -> object:
         size = bytearray()
@@ -485,14 +488,17 @@ class MarionetteFirefox(Browser):
                 stdout=log, stderr=log, env=shared_browser_environment())
         super().__init__(process)
         with self.stop_on_error():
-            address = ("127.0.0.1", marionette_port(root, process, time.monotonic() + 30))
-            self.connection: socket.socket = self.resources.enter_context(socket.create_connection(address, timeout=45))
+            deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+            address = ("127.0.0.1", marionette_port(root, process, deadline))
+            self.connection: socket.socket = self.resources.enter_context(
+                socket.create_connection(address, timeout=TEST_HANG_GUARD_SECS))
             self.stream: BinaryIO = self.resources.enter_context(self.connection.makefile("rb"))
             _ = self.read()
             self.sequence: int = 0
             _ = self.command("WebDriver:NewSession", {"capabilities": {"alwaysMatch": {"pageLoadStrategy": "none"}}})
             initial = cast(dict[str, str], self.command("WebDriver:GetWindowHandle"))
             self.initial: str = initial["value"]
+            self.connection.settimeout(45)
 
     def read(self) -> object:
         size = bytearray()

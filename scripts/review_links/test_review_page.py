@@ -6959,7 +6959,7 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
         assert output is not None
         descriptor = output.fileno()
         log = b''
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + TEST_HANG_GUARD_SECS
         with selectors.DefaultSelector() as startup:
             _ = startup.register(output, selectors.EVENT_READ)
             while startup.select(timeout=max(0, deadline - time.monotonic())):
@@ -6981,7 +6981,8 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
                     pass
 
         threading.Thread(target=drain_output, args=(os.dup(descriptor),), daemon=True).start()
-        with socket.create_connection(('127.0.0.1', port), timeout=45) as connection, connection.makefile('rb') as reader:
+        with (socket.create_connection(('127.0.0.1', port), timeout=TEST_HANG_GUARD_SECS) as connection,
+              connection.makefile('rb') as reader):
             def receive() -> object:
                 length = bytearray()
                 while (character := reader.read(1)) != b':':
@@ -7014,6 +7015,7 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
             _ = receive()
             _ = command('WebDriver:NewSession', capabilities={})
             _ = command('WebDriver:SetTimeouts', pageLoad=30000, script=30000)
+            connection.settimeout(45)
             yield command
 
     @contextmanager

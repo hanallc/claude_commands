@@ -1,6 +1,7 @@
 """Tests of the shared browser helpers."""
 from __future__ import annotations
 
+import io
 import os
 import select
 import shutil
@@ -10,7 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from typing import cast
 from unittest.mock import Mock, patch
@@ -65,6 +66,47 @@ class ChromeStartTests(unittest.TestCase):
 
 
 class MarionettePortTests(unittest.TestCase):
+    def startup_connection(self) -> tuple[Mock, Mock]:
+        messages = (b"{}", b"[1,1,null,{}]", b'[1,2,null,{"value":"window"}]')
+        reader = io.BytesIO(b"".join(str(len(message)).encode() + b":" + message for message in messages))
+        command_timeout = Mock()
+        connection = Mock(spec=socket.socket, makefile=Mock(return_value=reader), settimeout=command_timeout)
+        return Mock(return_value=nullcontext(connection)), command_timeout
+
+    def test_the_review_firefox_start_uses_the_hang_guard(self) -> None:
+        from scripts.review_links.test_review_page import ReviewPageTests
+
+        connect, command_timeout = self.startup_connection()
+        with tempfile.TemporaryFile() as output:
+            _ = output.write(b"Listening on port 2828\n")
+            _ = output.seek(0)
+            process = Mock(spec=ManagedProcess, stdout=output)
+            select_output = Mock(return_value=[object()])
+            selector = Mock(select=select_output)
+            with (patch("selectors.DefaultSelector", return_value=nullcontext(selector)),
+                  patch.object(socket, "create_connection", connect),
+                  patch.object(time, "monotonic", return_value=100),
+                  ReviewPageTests.marionette_commands(process)):
+                command_timeout.assert_called_once_with(45)
+        select_output.assert_called_once_with(timeout=TEST_HANG_GUARD_SECS)
+        connect.assert_called_once_with(("127.0.0.1", 2828), timeout=TEST_HANG_GUARD_SECS)
+
+    def test_the_shared_and_private_firefox_starts_use_the_hang_guard(self) -> None:
+        for start in (browser_test_support.MarionetteFirefox, browser_test_support.Firefox):
+            process = Mock(spec=ManagedProcess)
+            connect, command_timeout = self.startup_connection()
+            with (self.subTest(browser=start.__name__), tempfile.TemporaryDirectory() as temporary,
+                  patch.object(browser_test_support, "launch", return_value=process),
+                  patch.object(browser_test_support, "marionette_port", return_value=2828) as port,
+                  patch.object(socket, "create_connection", connect),
+                  patch.object(time, "monotonic", return_value=100)):
+                root = Path(temporary)
+                browser = start(root)
+                self.addCleanup(browser.close)
+                port.assert_called_once_with(root, process, 100 + TEST_HANG_GUARD_SECS)
+                connect.assert_called_once_with(("127.0.0.1", 2828), timeout=TEST_HANG_GUARD_SECS)
+                command_timeout.assert_called_once_with(45)
+
     def test_the_port_wait_reads_the_port_that_firefox_writes_after_it_creates_the_empty_file(self) -> None:
         # Firefox creates the port file empty and then writes the port. An empty read is not the port.
         with tempfile.TemporaryDirectory() as temporary:
