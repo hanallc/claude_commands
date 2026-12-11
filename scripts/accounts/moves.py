@@ -1079,6 +1079,13 @@ class ProfileMoveResult:
     exit_code: int
 
 
+class StaleProfilePreview(ValueError):
+    """The preview no longer matches the requested move."""
+
+    def __init__(self) -> None:
+        super().__init__("the preview is stale or belongs to a different request")
+
+
 @dataclass(frozen=True)
 class ProfileSubmission:
     request_id: str
