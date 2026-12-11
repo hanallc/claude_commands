@@ -70,7 +70,7 @@ from scripts.message.session_send import session_send_argv
 from scripts.lib import file_lock, process_group
 from scripts.lib.file_lock import PROC_LOCKS as PROC_LOCKS
 from scripts.lib import build_folders, conf, finished_output, git_files, removal_guard
-from scripts.production import staff
+from scripts.production import duty_alert, staff
 from scripts.worktree import finished_worktrees, worktree_records, worktrees
 from scripts.lib.display_text import display_field
 from scripts.lib.free_space import free_bytes as free_bytes
@@ -5586,13 +5586,17 @@ class NoSweepNotices:
         """Keep no notice data outside a publishing sweep."""
 
 
+# The lint.conf key that names the duty for a folder that needs a person.
+SWEEP_KEEP_NOTICE_KEY = "sweep_keep_notice_to"
+
 SWEEP_NOTICES: ContextVar[SweepNotices | NoSweepNotices] = ContextVar("SWEEP_NOTICES", default=NoSweepNotices())
 
 
 def send_sweep_keep(path: Path, key: str, reason: str) -> None:
     detail = removal_guard.single_line(reason).rstrip(".")
-    message = f"{path} kept: {detail}. It needs a person before removal."
-    result = subprocess.run(session_send.send_argv("--to", "bob", "--from", "sweep", "--text", message,
+    recipient = duty_alert.configured(conf.read("lint"), SWEEP_KEEP_NOTICE_KEY)
+    message = recipient.message(f"{path} kept: {detail}. It needs a person before removal.")
+    result = subprocess.run(session_send.send_argv("--to", recipient.address, "--from", "sweep", "--text", message,
                                                   "--key", key, "--once-per-key", urgent=False),
                             capture_output=True, text=True, check=False, timeout=send_budget.seconds())
     if result.returncode not in (0, 1):

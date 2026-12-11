@@ -45,6 +45,7 @@ from scripts.lint import sweep, tmp_sweep
 from scripts.lib import cargo_target_config
 from scripts.lib import file_lock
 from scripts.message import send_budget, session_send
+from scripts.message.address import STAFF_PREFIX
 from scripts.message.session_send_test_support import forbid_real_sender
 from scripts.lib import atomic_file, build_folders, conf, copy_record, finished_output, process_group, removal_guard, waits
 from scripts.lib.cargo_output import CargoOutputRoots
@@ -716,7 +717,8 @@ class SweepTests(SweepCase):
     def sweep_staff(self, home: Path, showrunner: str) -> staff.StaffSnapshot:
         parent_id = staff.StaffId("retirement-showrunner")
         unit_id = staff.StaffId("retirement-unit")
-        parent = staff.StaffRow(parent_id, "showrunner", showrunner, staff.STAFF_ROOT, current_session=parent_id)
+        parent = staff.StaffRow(parent_id, "showrunner", showrunner, staff.STAFF_ROOT, current_session=parent_id,
+                                duties=(staff.Duty.KEPT_FOLDER_NOTICES,))
         unit = staff.StaffRow(unit_id, "unit", home.parent.name, staff.ReportsTo(parent_id), current_session=unit_id,
                               worktree=staff.PresentWorktree(local_machine(), home))
         return staff.StaffSnapshot((parent, unit))
@@ -769,10 +771,28 @@ class SweepTests(SweepCase):
         self.assertEqual(commands[0], commands[1])
         command = commands[0]
         row = rows[0]
-        self.assertEqual(command[command.index("--to") + 1], "bob")
+        self.assertEqual(command[command.index("--to") + 1], f"{STAFF_PREFIX}retirement-showrunner")
         self.assertIn("--once-per-key", command)
         self.assertEqual(command[command.index("--text") + 1],
                          f"{row.path} kept: {row.reason.value}. It needs a person before removal.")
+
+    def test_kept_folder_notice_goes_to_the_holder_of_the_configured_duty(self) -> None:
+        path = self.output_root / "kept"
+        holder = staff.StaffId("notice-holder")
+        other = staff.StaffId("other-unit")
+        snapshot = staff.StaffSnapshot((
+            staff.StaffRow(other, "unit", "other", staff.STAFF_ROOT, current_session=other),
+            staff.StaffRow(holder, "showrunner", "holder", staff.STAFF_ROOT, current_session=holder,
+                           duties=(staff.Duty.KEPT_FOLDER_NOTICES,)),
+        ))
+        with (mock.patch.object(staff, "snapshot", return_value=snapshot),
+              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as send):
+            sweep.send_sweep_keep(path, "fixture-key", "uncommitted work")
+        assert send.call_args is not None
+        command = cast(list[str], send.call_args.args[0])
+        self.assertEqual(command[command.index("--to") + 1], f"{STAFF_PREFIX}{holder}")
+        self.assertEqual(command[command.index("--text") + 1],
+                         f"{path} kept: uncommitted work. It needs a person before removal.")
 
     def test_sweep_notices_require_a_second_guard_refusal(self) -> None:
         path = write(self.output_root / "refused/file").parent

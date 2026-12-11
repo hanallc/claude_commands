@@ -570,6 +570,7 @@ TEST_CONFIG_DEFAULTS = {
     "lint.conf": (
         "recent_minutes=60\n"
         "sweep_sender_timeout_seconds=30\n"
+        "sweep_keep_notice_to=kept-folder-notices\n"
         "sweep_history_timeout_seconds=30\n"
         "sweep_floor_skip=.git node_modules\n"
         "sweep_message_path_widths=256 128 96 72 56 40 24 16\n"

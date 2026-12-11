@@ -352,10 +352,11 @@ Only one unused-folder sweep runs at a time. Each run except `--dry-run` holds `
 A push to main starts the sweep and `tips.py landed` by `systemd-run --user`. In a test run, this start needs a `systemd-run` stub in the test folders. With the real `systemd-run`, `output_sweep_request` starts nothing and prints `lint sweep: submission failed: … a test run starts no real detached sweep`.
 The nightly sweep uses both hosts and all managed repositories. When the Mac is off by its switch (`enabled.mac=off`), the sweep prints one line and skips it. That is not a failure, so no alert goes out.
 With `removal.mode=report`, the sweep publishes the list and keeps every folder.
-The sweep sends bob one keyed notice per folder that needs a person. It sends notices in report mode too.
+The sweep sends one keyed notice per folder that needs a person. It sends notices in report mode too.
+The notice goes to the holder of the duty in `lint.conf` `sweep_keep_notice_to` (`kept-folder-notices`).
 A finished worktree with uncommitted work needs a person.
 An expired numbered copy needs a person when it has uncommitted work, commits outside `origin/main`, or ignored files that no tool makes again.
-bob gets one notice for each such copy; the sweep prints its "kept" line on each run.
+The duty holder gets one notice for each such copy; the sweep prints its "kept" line on each run.
 A guard refusal or an incomplete removal needs a person when the next sweep finds the same failure for the folder.
 Report mode runs the claim checks for expired numbered copies and records guard refusals such as protected mounts.
 In remove mode, the sweep also records guard refusals that occur during removal. A held lock is a normal wait.
@@ -397,7 +398,7 @@ So a saved removal whose checkout is still at its own path gets every Git and pr
 A started delete renamed the checkout to its staging path, and a delete that stopped leaves deleted files there.
 So the sweep checks a staged checkout for process use only, and then finishes the removal.
 If the first delete fails with an OSError, the removal puts the partly deleted checkout back at its own path.
-That checkout then gets every Git check, shows deleted files, and stays. Each sweep sends bob a person notice for it.
+That checkout then gets every Git check, shows deleted files, and stays. The sweep sends the duty holder one keyed person notice for it.
 The ignored `target/` folder and use stamp are generated files in a numbered copy.
 The sweep checks a saved checkout at its staging path if the checkout still exists there.
 The sweep checks expiry again under the claim and records each removal with the cause `copy release`.

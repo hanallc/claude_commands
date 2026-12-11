@@ -48,6 +48,7 @@ The first line names the missing duty and gives the `agents duty move` command.
 | `settings-key-notices` | `settings.conf` `local_key_notice_to` |
 | `aws-spending-guard-alerts` | `send.conf` `failed_lookup_owners` entry for `aws-spending-guard` |
 | `vault-save-alerts` | Available for vault save alerts |
+| `kept-folder-notices` | `lint.conf` `sweep_keep_notice_to` |
 
 `Kind` is `Literal["showrunner", "unit", "worker", "producer", "session"]`.
 A session has `StaffRoot` as its parent.
