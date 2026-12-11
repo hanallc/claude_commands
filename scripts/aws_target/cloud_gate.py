@@ -68,6 +68,10 @@ from scripts.production import gate
 from scripts.style.git_process import parse_tree_listing
 from scripts.test_times import gate_record
 
+from scripts.aws_target.controller_lock import ledger_writer
+
+LEDGER_WRITER_PROTOCOL = 3
+
 
 @dataclass(frozen=True)
 class CloudDeclined:
@@ -537,7 +541,7 @@ def write_launch_row(directory: Path, row: dict[str, object], *, gate_job: StepJ
     journal = 'cpu-gate-trial-launches.jsonl' if row.get('mode') == CPU_TRIAL_MODE else 'cloud-gate-launches.jsonl'
     path = directory / journal
     directory.mkdir(parents=True, exist_ok=True)
-    with exclusive(directory / ledger.LAUNCH_JOURNAL_LOCK):
+    with ledger_writer(directory), exclusive(directory / ledger.LAUNCH_JOURNAL_LOCK):
         if row.get('result') == run_cost.SPOT_INTERRUPTED_RESULT:
             result = run_cost.SPOT_INTERRUPTED_RESULT.encode()
             for event in store.streamed_rows(path, lambda line: result in line):
@@ -2199,6 +2203,7 @@ class GateWorker:
                     with self._cli_timing.step('launch_switch'):
                         permission = self.launch_switch(request)
                     if isinstance(permission, CloudDeclined):
+                        stack.close()
                         self.settle_unlaunched(folder, request, owner)
                         return permission
                     uploads = [(gate_source.object_key(request), gate_source.archive_path(folder, request))]
@@ -2226,11 +2231,12 @@ class GateWorker:
         self.api = timing.timed_api(api)
         self.apis = {region: timing.timed_api(regional) for region, regional in apis.items()}
         try:
-            outcome = self._execute(folder, request, deployment)
-            if outcome_path is not None:
-                # The caller reads these samples when it records a fallback.
-                save(outcome_path, {**outcome, **timing.cost_ledger_fields()})
-            return outcome
+            with ledger_writer(self.book.directory):
+                outcome = self._execute(folder, request, deployment)
+                if outcome_path is not None:
+                    # The caller reads these samples when it records a fallback.
+                    save(outcome_path, {**outcome, **timing.cost_ledger_fields()})
+                return outcome
         finally:
             self.api, self.apis = api, apis
             self._cli_timing = _NoGateCliTiming()
@@ -3706,7 +3712,7 @@ def controller_service_command(module: str, arguments: Sequence[str], unit: str,
             cleanup_arguments = ['--paired-cleanup', folder]
         else:
             cleanup_arguments = ['--cleanup' if value == '--worker' else value for value in arguments]
-        command = shlex.join([sys.executable, '-m', module, *cleanup_arguments])
+        command = shlex.join(controller_argv(module, cleanup_arguments))
         cleanup = ['--property=ExecStopPost=' + command.replace('%', '%%').replace('$', '$$')]
     launch = ['--no-block'] if start_only else ['--wait', '--pipe']
     return ['systemd-run', '--user', *launch, '--collect', '--unit=' + unit,
@@ -3715,7 +3721,16 @@ def controller_service_command(module: str, arguments: Sequence[str], unit: str,
             '--property=KillMode=' + ('mixed' if paired else 'control-group'), '--property=UMask=0077',
             '--property=TimeoutStopSec=' + str(stop_timeout),
             '--property=UnsetEnvironment=AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_CONFIG_FILE AWS_PROFILE',
-            '--working-directory=' + str(Path.home() / '.claude'), sys.executable, '-m', module, *arguments]
+            '--working-directory=' + str(Path.home() / '.claude'), *controller_argv(module, arguments)]
+
+
+def controller_argv(module: str, arguments: Sequence[str]) -> list[str]:
+    """Run a gate worker or cleanup through the shared fork server, which holds the imported code once."""
+    if module != 'scripts.aws_target.cloud_gate' or not {'--worker', '--cleanup'} & set(arguments):
+        return [sys.executable, '-m', module, *arguments]
+    waiter = Path(__file__).with_name('gate_fork_waiter.py')
+    return [sys.executable, '-I', '-S', str(waiter), '--memory-max-mib',
+            str(settings().whole('fork_server_memory_max_mib')), module, *arguments]
 
 
 def run_gate_controller(command: Sequence[str], unit: str, folder: Path, stop_timeout: float,
@@ -3882,12 +3897,13 @@ def main() -> int:
                           launch_cleanup=SERVICE_CLEANUP)
 
     if reconcile:
-        gate_worker().reconcile()
+        with ledger_writer(directory):
+            gate_worker().reconcile()
         return 0
     cleanup = cast(Path | None, args.cleanup)
     cleanup_submission = cast(bool, args.cleanup_submission)
     folder = cleanup if cleanup is not None else cast(Path, args.worker)
-    with control_lock(folder):
+    with ledger_writer(directory), control_lock(folder):
         if (cleanup is None or cleanup_submission) and not process_stop.start_gate_controller():
             return 1
         if cleanup is not None:
