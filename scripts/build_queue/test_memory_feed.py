@@ -7893,7 +7893,7 @@ const refresh = createPageRefresh(tick);
             self.assertTrue(path.is_relative_to(self.root), path)
         self.assertEqual(record_store.state_root(), self.root / "list-state")
 
-    def test_the_feed_shows_rows_that_wait_for_approval(self) -> None:
+    def test_the_feed_shows_no_row_for_a_change_that_waits_for_approval(self) -> None:
         with isolated_staff_file(self.root / "staff.json", {}):
             producer = self._fixture_list_keeper()
             item = the_list.add(producer.id, "A queued change", owner=producer.id, source="test",
@@ -7906,9 +7906,7 @@ const refresh = createPageRefresh(tick);
             land_queue.hold_rows(["gamma 1"], [land_queue.ListDestination(producer.id, item.number)])
             page = self.feed_json(reservation_reading())
 
-        self.assertEqual({row["name"]: row["reason"] for row in page["waiters"]
-                          if row["name"] in ("alpha 1", "beta 1", "gamma 1")},
-                         {"alpha 1": "waits for approve by fixture producer", "beta 1": "waits for approve"})
+        self.assertEqual([row["key"] for row in page["waiters"] if str(row["key"]).startswith("land-")], [])
 
     def merge_group_feed(self, group: merge_group_record.GroupRecord, reading: admission_records.QueueRead,
                          *, group_id: str = "", nested_land_pid: int | None = None) -> _MergeFeedRows:
@@ -8016,7 +8014,7 @@ const refresh = createPageRefresh(tick);
         proc = self.root / "proc"
         read_start = functools.partial(process_start.proc_table_start, proc_root=proc)
         with mock.patch.object(land_runs, "process_start", side_effect=read_start):
-            lands, _, _ = memory_feed._land_queue_views(staff.StaffSnapshot(()), self.merge_archive)  # pyright: ignore[reportPrivateUsage]
+            lands, _, _ = memory_feed._land_queue_views(self.merge_archive)  # pyright: ignore[reportPrivateUsage]
         processes = {**gate.process_table(proc), 74: gate.ProcessIdentity(0, "74")}
         lookup = memory_feed._process_land_group  # pyright: ignore[reportPrivateUsage]
         match = memory_feed._LandMatch  # pyright: ignore[reportPrivateUsage]
@@ -9974,6 +9972,22 @@ class BuildsMergeGroupTests(unittest.TestCase):
           document.activeElement === document.querySelector('#walk .merge-group-icon'),
           studioCalls
         ]"""), [False, True, [["prepare"], ["release"]]])
+
+    def test_the_merge_icon_shows_its_count_in_the_page_tooltip(self) -> None:
+        browser = self.merge_group_browser()
+        center = cast(list[float], self.evaluate(browser, """(() => {
+          const icon = document.querySelector('#walk .merge-group-icon');
+          icon.scrollIntoView({block: 'center'});
+          const box = icon.getBoundingClientRect();
+          return [box.x + box.width / 2, box.y + box.height / 2];
+        })()"""))
+        _ = browser.command("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": center[0], "y": center[1]},
+                            browser.session)
+        self.assertEqual(self.evaluate(browser, """(() => {
+          const icon = document.querySelector('#walk .merge-group-icon');
+          return [icon.dataset.tip.startsWith('merge:row:'), document.getElementById('tip').classList.contains('on'),
+            document.getElementById('tip').textContent.trim()];
+        })()"""), [True, True, "Bisecting 2 of 3 changes: 0 merged, 0 sent back"])
 
     def test_refresh_keeps_focus_on_the_member_when_two_changes_share_a_commit(self) -> None:
         browser = self.merge_group_browser(shared_commit=True)
