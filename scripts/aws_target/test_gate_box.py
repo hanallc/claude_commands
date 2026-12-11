@@ -128,7 +128,7 @@ class GateBoxTests(unittest.TestCase):
         with (mock.patch.dict(os.environ, {**environment, "GATE_NIX_TOOL_PROFILE": "  ".join(profile)}, clear=True),
               mock.patch("shutil.which", return_value=None) as lookup,
               mock.patch.object(subprocess, "run", side_effect=[
-                  subprocess.CompletedProcess([], 0, f"{folder}\n", ""),
+                  subprocess.CompletedProcess([], 0, f"{folder / 'python3-3.12'}\n", ""),
                   subprocess.CompletedProcess([], 0, f"{interpreter}\n3.13\n", ""),
                   *(subprocess.CompletedProcess([], 0, version, "") for version in expected.versions[1:-1]),
                   FileNotFoundError("basedpyright"),
