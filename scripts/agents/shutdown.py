@@ -3271,6 +3271,13 @@ def retire_local_unit(unit: RetiringUnit, *, settings: conf.ConfigRead,
             return RetirementResult.COMPLETE
         if duty_to is None:
             _ = staff.hand_over_retirement_duties(record, row, None)
+        elif mark_started is not None and row.duties and row in staff.active(record, "unit"):
+            recipient = record.resolve_member_reference(duty_to)
+            if (not isinstance(recipient, staff.StaffRow) or duty_to not in (recipient.id, recipient.name)
+                    or not staff.can_take_duty(recipient)):
+                raise staff.StaffRefused(f"{duty_to}: choose an active unit, showrunner, or producer by staff ID or unique name")
+            if recipient.id == row.id:
+                raise staff.StaffRefused(f"{duty_to}: choose another staff member to take the duty")
         if mark_started is not None:
             mark_started()
         if duty_to is not None and staff.hand_over_retirement_duties(record, row, duty_to):

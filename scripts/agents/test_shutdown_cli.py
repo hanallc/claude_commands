@@ -5210,6 +5210,26 @@ fi
         self.assertFalse(journal.exists())
         self.assertFalse(worktree_journal.exists())
 
+    def test_remote_retirement_refuses_an_invalid_duty_recipient_before_changes(self) -> None:
+        row = self.move_to_other_machine()
+        _ = staff.move_duty(staff.Duty.SCRATCH_FOLDER_CLEANER, row.id)
+        before = staff.authority_snapshot()
+        worker, = before.find(kind="worker", parent=row.id)
+        journal = shutdown.retirement_journal(row)
+        worktree_journal = self.root / "remote-shutdown/retire-worktrees" / journal.name
+
+        for recipient in ("typo", worker.id, row.id):
+            with self.subTest(recipient=recipient):
+                code, output = self.retire("--duty-to", recipient)
+                self.assertEqual(code, 1, output)
+                self.assertIn(f"{recipient}: choose", output)
+                self.assertIn("Retirement removed nothing", output)
+                self.assertNotIn("Retirement is incomplete", output)
+                self.assertEqual(staff.authority_snapshot(), before)
+                self.assertEqual(self.stops(), [])
+                self.assertFalse(journal.exists())
+                self.assertFalse(worktree_journal.exists())
+
     def test_remote_retirement_keeps_the_forwarding_journal_when_retire_loses_ssh(self) -> None:
         row = self.move_to_other_machine()
         before = staff.authority_snapshot()
