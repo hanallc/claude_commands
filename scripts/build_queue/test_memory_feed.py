@@ -7817,11 +7817,11 @@ const refresh = createPageRefresh(tick);
                                                       "fixture-producer", commit))
         base = "1" * 40
         if queued:
-            for member in members[:changes]:
-                land_queue.add(f"{member.row.unit} 1", invocation=f"{member.line} --started __STARTED__",
-                               destination="sdlc", branch="main", policy="full", item=member.item,
-                               approved_by=member.approved_by)
-            with mock.patch.object(merge_checkpoint, "validate_queued_checkpoint", return_value=None):
+            with mock.patch.object(merge_checkpoint, "validate_queued_checkpoint", return_value=()):
+                for member in members[:changes]:
+                    land_queue.add(f"{member.row.unit} 1", invocation=f"{member.line} --started __STARTED__",
+                                   destination="sdlc", branch="main", policy="full", item=member.item,
+                                   approved_by=member.approved_by)
                 claim = land_queue.claim_group()
             assert claim is not None
             return merge_group_record.load(claim.group_id).update(main_commit=base, base_commit=base)
@@ -7879,8 +7879,10 @@ const refresh = createPageRefresh(tick);
             keeper = self._fixture_list_keeper()
             _ = the_list.add(keeper.id, "A change", owner=keeper.id, source="test", number=2467, changes={})
             _ = the_list.add(keeper.id, "Another item", owner=keeper.id, source="test", number=2470, changes={})
-            _ = land_queue.add("delta 1", invocation=f"delta 1 {'d' * 40} --started __STARTED__",
-                               destination="sdlc", branch="main", policy="all", item=f"{keeper.id}/L2467")
+            # A row saved before List 2467 one source, with no items.
+            with mock.patch.object(merge_checkpoint, "validate_queued_checkpoint", return_value=()):
+                _ = land_queue.add("delta 1", invocation=f"delta 1 {'d' * 40} --started __STARTED__",
+                                   destination="sdlc", branch="main", policy="all", item=f"{keeper.id}/L2467")
             land_queue.hold_rows(["delta 1"], [land_queue.ListDestination(keeper.id, 2467)])
             group, active = self.running_bisect_fixture()
             reading, _ = self.running_bisect_reading(group, active)
@@ -7910,8 +7912,10 @@ const refresh = createPageRefresh(tick);
             for unit, letter, reference in (("alpha", "a", f"{producer.id}/{item.id}"),
                                             ("beta", "b", ""), ("gamma", "c", "")):
                 commit = letter * 40
-                land_queue.add(f"{unit} 1", invocation=f"{unit} 1 {commit} --started __STARTED__",
-                               destination="sdlc", branch="main", policy="all", item=reference)
+                # Rows saved before List 2467 one source, with no items.
+                with mock.patch.object(merge_checkpoint, "validate_queued_checkpoint", return_value=()):
+                    land_queue.add(f"{unit} 1", invocation=f"{unit} 1 {commit} --started __STARTED__",
+                                   destination="sdlc", branch="main", policy="all", item=reference)
             land_queue.hold_rows(["gamma 1"], [land_queue.ListDestination(producer.id, item.number)])
             page = self.feed_json(reservation_reading())
 
@@ -7974,9 +7978,9 @@ const refresh = createPageRefresh(tick);
 
     def test_a_builds_refresh_does_not_save_a_queue_disposition(self) -> None:
         commit = "a" * 40
-        land_queue.add("alpha 1", invocation=f"alpha 1 {commit} --started __STARTED__",
-                       destination="sdlc", branch="main", policy="all", item="L2467", approved_by="fixture-producer")
-        with mock.patch.object(merge_checkpoint, "validate_queued_checkpoint", return_value=None):
+        with mock.patch.object(merge_checkpoint, "validate_queued_checkpoint", return_value=()):
+            land_queue.add("alpha 1", invocation=f"alpha 1 {commit} --started __STARTED__",
+                           destination="sdlc", branch="main", policy="all", item="L2467", approved_by="fixture-producer")
             claim = land_queue.claim_group()
         assert claim is not None
         group = merge_group_record.load(claim.group_id)
