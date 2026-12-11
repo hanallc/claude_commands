@@ -14,11 +14,13 @@ from scripts.alerts import switch
 from scripts.build_hold.override_guard import SharedStateRefused, shared_state_access
 from scripts.build_queue import loan_starts
 from scripts.buildlog import memory, store
+from scripts.lib import agent_scope, conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.display_text import display_field
 
 
 KERNEL_VICTIM = re.compile(r",task=(.*?),pid=([0-9]+)(?:,|$)")
+PROC = Path("/proc")
 
 
 @dataclass(frozen=True)
@@ -27,6 +29,7 @@ class MemoryStop:
     source: str
     command: str
     pid: int
+    pane_scope: Path | None = None
 
 
 class HistoryUnreadable(Enum):
@@ -48,9 +51,13 @@ def journal_stop(entry: memory.JournalEntry) -> MemoryStop | None:
     fields = message.removeprefix("oom-kill:").split(",")
     if "global_oom" in fields:
         source = "Kernel global OOM"
-    elif ("constraint=CONSTRAINT_MEMCG" in fields and (limit := memory.OOM_MEMCG.search(message)) is not None
-          and f"/sys/fs/cgroup{limit.group(1)}" == str(memory.builds_path())):
-        source = "builds.slice MemoryMax"
+    elif "constraint=CONSTRAINT_MEMCG" in fields and (limit := memory.OOM_MEMCG.search(message)) is not None:
+        if f"/sys/fs/cgroup{limit.group(1)}" == str(memory.builds_path()):
+            source = "builds.slice MemoryMax"
+        elif (scope := Path(f"/sys/fs/cgroup{limit.group(1)}")).parent.name == agent_scope.agents_slice():
+            return MemoryStop(entry, "Agent pane limit", victim.group(1), int(victim.group(2)), scope)
+        else:
+            return None
     else:
         return None
     return MemoryStop(entry, source, victim.group(1), int(victim.group(2)))
@@ -145,6 +152,49 @@ def queue_lines(directory: Path, stop_at: float) -> list[str]:
 MEMORY_STOP_ALERT = 60
 
 
+def pane_owner(scope: Path, proc: Path | None = None) -> str:
+    """Address the agent session that runs in a pane scope, from a process that is still in it."""
+    try:
+        pids = (scope / "cgroup.procs").read_text().split()
+    except OSError:
+        return ""
+    for pid in pids:
+        try:
+            environment = ((proc or PROC) / pid / "environ").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        values = dict(item.decode(errors="replace").split("=", 1) for item in environment
+                      if item.startswith((b"CODEX_THREAD_ID=", b"CLAUDE_CODE_SESSION_ID=")))
+        if thread := values.get("CODEX_THREAD_ID"):
+            return f"codex:{thread}"
+        if session := values.get("CLAUDE_CODE_SESSION_ID"):
+            return f"session:{session}"
+    return ""
+
+
+def send_pane_stop(host: str, stop: MemoryStop, scope: Path) -> bool:
+    """Tell the pane owner what the pane limit stopped and why (List 890).
+
+    A pane with no agent session left goes to the unrouted-alerts duty holder.
+    """
+    from scripts.build_queue.admission_service import send_admission_alert
+    from scripts.production import duty_alert, staff
+
+    settings = conf.read("codex_daemon")
+    limit = (f"{settings.number('agent_memory.max_gib'):g} GiB plus "
+             f"{settings.number('agent_memory.swap_max_gib'):g} GiB swap")
+    entry = stop.entry
+    text = (f"Memory stop on {host} at {store.utc_iso(entry.at.timestamp())}.\n"
+            f"The agent pane limit ({limit}) stopped {display_field(stop.command)} (pid {stop.pid}) in {scope.name}.\n"
+            "Reason: the processes in this pane used more memory than the limit. "
+            "The kernel stops the largest process in the pane. The other processes continue.")
+    recipient = pane_owner(scope)
+    if not recipient:
+        duty = duty_alert.recipient(staff.Duty.UNROUTED_ALERTS)
+        recipient, text = duty.address, duty.message(f"No agent session is left in the pane.\n{text}")
+    return send_admission_alert(recipient, text, once_key=f"memory-stop:{host}:{entry.boot_id}:{entry.cursor}:pane")
+
+
 def send_stop(host: str, stop: MemoryStop, directory: Path, killed: list[str] | HistoryUnreadable) -> bool:
     """Report one memory stop. A switched-off alert counts as sent."""
     from scripts.build_queue.admission_service import send_admission_alert
@@ -152,6 +202,8 @@ def send_stop(host: str, stop: MemoryStop, directory: Path, killed: list[str] | 
 
     if not switch.allowed(MEMORY_STOP_ALERT):
         return True
+    if stop.pane_scope is not None:
+        return send_pane_stop(host, stop, stop.pane_scope)
     entry = stop.entry
     text = [f"Memory stop on {host} at {store.utc_iso(entry.at.timestamp())}.",
             f"{stop.source} killed {display_field(stop.command)} (pid {stop.pid})."]

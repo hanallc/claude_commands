@@ -371,7 +371,7 @@ class LaunchWarningTests(unittest.TestCase):
                             current_session=staff.StaffId("launch-session"), duties=(staff.Duty.ACCOUNT_LAUNCH_WARNINGS,))
     warnings = (
         "herdr agents:w16:p6BC: pane is starting",
-        "herdr agents:w16:p6BC tab w16:t4: pane evidence is unknown: two foreground processes; row placement retained",
+        "herdr agents:w16:p6BC tab w16:t4: pane evidence is unknown: agent argv is unavailable; row placement retained",
         "anomaly: worker-1: pane evidence is incomplete; absence is unproved; correct the evidence and retry",
     )
     account_notes = ("claude1: fixture account problem", "mac unavailable: counts are natedev only")
@@ -457,7 +457,8 @@ class LaunchWarningTests(unittest.TestCase):
             "ROW_PANE_EVIDENCE_UNKNOWN": {
                                    "first_line": "herdr agents:w16:p6BC: pane evidence is unknown; row placement retained",
                                    "first_seen": self.start.isoformat(),
-                                    "last_seen": self.start.isoformat(), "read_count": 1, "reported": True},
+                                   "last_seen": self.start.isoformat(), "read_count": 1, "reported": True,
+                                   "reason": "agent argv is unavailable"},
         }})
         _ = self.read(midnight, second)
         self.assertEqual(cast(object, json.loads(self.record.read_text())), {"schema": 3, "day": "2026-11-27", "warnings": {
@@ -662,9 +663,17 @@ class LaunchWarningTests(unittest.TestCase):
         self.assertEqual(self.reports, [self.reports[0]] * 4)
         self.assertEqual(cast(object, json.loads(self.record.read_text())), {"schema": 3, "day": "2026-11-27", "warnings": {}})
 
+    def test_record_keeps_the_fixed_reason_and_discards_the_dynamic_suffix(self) -> None:
+        line = self.warnings[1].replace("; row placement", ". Foreground programs are fixture-private; row placement")
+        _ = self.read(self.start, line)
+        record = self.record.read_text()
+        self.assertIn('"reason": "agent argv is unavailable"', record)
+        self.assertNotIn("fixture-private", record)
+        self.assertNotIn("agent argv is unavailable", self.reports[0].text)
+
     def test_example_drops_the_free_reason_and_unvalidated_location(self) -> None:
         email = "fixture@example.invalid"
-        line = self.warnings[1].replace("two foreground processes", f"unknown login {email}")
+        line = self.warnings[1].replace("agent argv is unavailable", f"unknown login {email}")
         _ = self.read(self.start, line)
         example = "herdr agents:w16:p6BC: pane evidence is unknown; row placement retained"
         self.assertIn(example, self.record.read_text())
@@ -12560,6 +12569,138 @@ class PickerTests(unittest.TestCase):
         self.assertIn("accounts.py move showrunners <claudeN>", str(refused.exception))
         self.assertEqual(stored_group_labels(accounts.groups_file()), {"units": "claude1"})
         self.assertFalse(moved.called)
+
+    def test_console_group_move_rechecks_capacity_after_the_group_claim(self) -> None:
+        path = self.groups(units="claude1", showrunners="claude1")
+        before = path.read_bytes()
+        registry = conf.path("models")
+        _ = registry.write_text("[claude.families]\nfable=fable\n[claude.agents]\nfable=high\n[roles]\nunit=claude:fable:high\n")
+        self.store_fable("claude3", 60)
+        claim_group = accounts.claim_group_selection
+
+        @contextmanager
+        def claim_then_empty(group: accounts.ClaudeGroup, *, wait: moves.HandMoveWait
+                             ) -> Generator[accounts.GroupSelectionClaim]:
+            with claim_group(group, wait=wait) as claim:
+                self.store_fable("claude3", 0)
+                yield claim
+
+        with (patch.object(accounts, "datetime", PickerTime),
+              patch.object(accounts, "claim_group_selection", new=claim_then_empty),
+              patch.object(accounts, "move_sessions") as move):
+            self.assertIsNone(accounts.stored_hand_move_capacity_refusal("units", "claude3", accounts.account_dir("claude3")))
+            result = accounts.move_group("units", "claude3", initiator=moves.MoveInitiator.CONSOLE)
+        self.assertEqual(result, accounts.MoveRefused(
+            "claude3 has no Fable capacity left (0%). The units run on Fable and cannot move to it now."))
+        self.assertEqual(path.read_bytes(), before)
+        move.assert_not_called()
+
+    def test_detached_mac_console_move_checks_the_new_local_quota_before_ssh(self) -> None:
+        path = self.groups()
+        before = path.read_bytes()
+        self.reading("Claude", "third@example.invalid", 60, 1)
+        with (patch.object(accounts, "datetime", PickerTime),
+              patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(role_map, "ssh_role_map") as ssh,
+              patch.object(moves, "record_console_group_refusal") as record):
+            self.assertIsNone(accounts.stored_hand_move_capacity_refusal("units", "claude3", accounts.account_dir("claude3")))
+            self.reading("Claude", "third@example.invalid", 0, 1)
+            log = self.home / "move.log"
+            code, output, error = self.group_cli("console-group-move", "--log", str(log), "units", "claude3")
+        reason = "claude3 has 0% left this week. The units cannot move to it now."
+        self.assertEqual((code, output, error), (1, "", ""))
+        self.assertEqual(log.read_text(), f"{reason}\n")
+        self.assertEqual(path.read_bytes(), before)
+        ssh.assert_not_called()
+        record.assert_called_once_with("units", "claude3", reason)
+
+    def test_mac_console_move_checks_capacity_before_reusing_a_selection(self) -> None:
+        path = self.groups()
+        selected = accounts.set_group_account("units", "claude3", why="another move selected the target")
+        reading = accounts.read_role_map(fresh=True)
+        before = path.read_bytes()
+        self.reading("Claude", "third@example.invalid", 60, 1)
+        target = accounts.MoveTargetReady(accounts.NamedAccount("claude3", accounts.account_dir("claude3")))
+        requests: list[tuple[str, ...]] = []
+
+        def remote(arguments: tuple[str, ...]) -> str:
+            if arguments[0] in ("group-completion-paused", "member-pins-current"):
+                return "no"
+            self.assertEqual(arguments[0], "role-map-write")
+            requests.append(arguments)
+            self.reading("Claude", "third@example.invalid", 0, 1)
+            with patch.object(role_map, "is_role_map_host", return_value=True):
+                code, output, error = self.group_cli(*arguments)
+            self.assertEqual((code, error), (0, ""))
+            return output
+
+        with (patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(role_map, "ssh_role_map", side_effect=remote),
+              patch.object(accounts, "read_role_map", return_value=reading),
+              patch.object(accounts, "check_move_target", return_value=target),
+              patch.object(accounts, "group_move_members") as members,
+              patch.object(moves, "record_console_group_refusal") as record):
+            result = accounts.move_group("units", "claude3", initiator=moves.MoveInitiator.CONSOLE)
+        reason = "claude3 has 0% left this week. The units cannot move to it now."
+        self.assertEqual(result, accounts.MoveRefused(reason))
+        self.assertEqual([request[2:] for request in requests],
+                         [("--check-move-capacity", "--reuse-move-selection", selected.move_id)])
+        self.assertEqual(path.read_bytes(), before)
+        members.assert_not_called()
+        record.assert_called_once_with("units", "claude3", reason)
+
+    def test_mac_console_move_checks_the_selection_when_the_write_reply_times_out(self) -> None:
+        target = accounts.MoveTargetReady(accounts.NamedAccount("claude3", accounts.account_dir("claude3")))
+        for observed, detail in (
+            ("recorded", "natedev recorded the selection. Member moves did not start."),
+            ("different", "Check the current selection in Accounts before you retry."),
+            ("unavailable", "Could not read the selection on natedev."),
+        ):
+            with self.subTest(observed=observed):
+                _ = self.groups()
+                reading = accounts.read_role_map(fresh=True)
+                requests: list[tuple[str, ...]] = []
+
+                def remote_write(arguments: tuple[str, ...], *, record_timeout: bool = True) -> str:
+                    requests.append(arguments)
+                    with patch.object(role_map, "is_role_map_host", return_value=True):
+                        if arguments[0] == "role-map-write":
+                            self.assertEqual(arguments[2:], ("--check-move-capacity",))
+                            if observed == "recorded":
+                                self.assertEqual(self.group_cli(*arguments), (0, "", ""))
+                            elif observed == "different":
+                                role_map.write_role_map(role_map.RoleMapChange(
+                                    "units", "claude3", "A different move selected it.",
+                                    self.now.isoformat(), "different-move"))
+                            raise subprocess.TimeoutExpired("ssh", 20)
+                        self.assertEqual(arguments, ("role-map-read",))
+                        self.assertFalse(record_timeout)
+                        if observed == "unavailable":
+                            raise subprocess.TimeoutExpired("ssh", 20)
+                        return role_map.encode_role_map(role_map.read_role_map(fresh=True))
+
+                with (patch.object(role_map, "is_role_map_host", return_value=False),
+                      patch.object(role_map, "ssh_role_map", side_effect=remote_write),
+                      patch.object(accounts, "read_role_map", return_value=reading),
+                      patch.object(accounts, "check_move_target", return_value=target),
+                      patch.object(accounts, "register_group_batch"),
+                      patch.object(accounts, "finish_group_batch"),
+                      patch.object(accounts, "group_move_members") as members,
+                      patch.object(moves, "record_console_group_refusal") as record):
+                    result = accounts.move_group("units", "claude3", initiator=moves.MoveInitiator.CONSOLE)
+                self.assertEqual(result, accounts.GroupMoveStartFailed(
+                    (), "claude3", "", f"The units move to claude3 is unconfirmed. {detail}\n", 1))
+                self.assertEqual([request[0] for request in requests], ["role-map-write", "role-map-read"])
+                members.assert_not_called()
+                record.assert_not_called()
+
+    def test_console_move_matches_an_empty_meter_to_the_roles_model_family(self) -> None:
+        opus = refusals.ModelFamily("opus")
+        empty = frozenset({opus})
+        self.assertIsNone(accounts.hand_move_capacity_refusal("units", "claude3", False, empty,
+                                                             frozenset({refusals.FABLE_FAMILY})))
+        self.assertEqual(accounts.hand_move_capacity_refusal("units", "claude3", False, empty, empty),
+                         accounts.MoveRefused("claude3 has no Opus capacity left (0%). The units run on Opus and cannot move to it now."))
 
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
     def test_status_starts_with_the_table_and_keeps_groups_in_role_cells(self) -> None:

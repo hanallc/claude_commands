@@ -22013,6 +22013,97 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
         with patch.object(accounts_page, "render_with_facts", return_value=accounts_page.AccountsRender(b"new color", .5, 101)):
             self.assertEqual(self.request(accounts_page.PAGE_PATH).body, page_frame.complete_detail(b"new color"))
 
+    def test_accounts_move_now_refuses_the_latest_empty_quota_for_the_roles_model(self) -> None:
+        from scripts.accounts import accounts, next_moves, role_map
+        from scripts.agents import member_launch, pane_record, restart, stop_resume
+
+        _ = write_config_fixture(conf.path("machines"))
+        directory = self.root / ".claude2"
+        registry = self.root / "models.conf"
+        usage_file = self.root / "usage.json"
+        checked_at = datetime.now(timezone.utc)
+        weekly = usage_store.StoredWindow(left=60, at=checked_at.isoformat(),
+                                          resets=(checked_at + timedelta(days=1)).isoformat())
+        store_key = usage_store.key("Claude", "fixture-login")
+        origin = f"http://127.0.0.1:{self.port}"
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              patch.object(accounts, "claude_account_dir", return_value=directory),
+              patch.object(accounts, "account_identity",
+                           return_value=agent_accounts.NumberedAccount("claude2", directory, "fixture-login")),
+              patch.object(usage_store, "store_file", return_value=usage_file),
+              patch.object(moves, "read_move_progress", return_value=()),
+              patch.object(next_moves, "read_next_moves", return_value=()),
+              patch.object(stop_resume, "detach", return_value=self.root / "move.log") as detach,
+              redirect_stderr(StringIO())):
+            model_catalog = "[claude.families]\nfable=fable\nopus=opus\n[claude.agents]\nfable=high\nopus=high\n"
+            for model, left, reason in (
+                ("opus", 0, "claude2 has 0% left this week. The showrunners cannot move to it now."),
+                ("fable", 60, "claude2 has no Fable capacity left (0%). The showrunners run on Fable and cannot move to it now."),
+            ):
+                with self.subTest(group="showrunners", model=model, left=left):
+                    _ = registry.write_text(model_catalog + f"[roles]\nshowrunner=claude:{model}:high\n")
+                    usage_store.write({store_key: {"weekly": {**weekly, "left": left},
+                                                   "weekly_fable": {**weekly, "left": 0}}})
+                    status, body = self.post(accounts_page.PAGE_PATH, "group=showrunners&move_now=claude2", origin=origin)
+                    self.assertEqual((status, json.loads(body)), (400, {"state": "capacity-refused", "reason": reason}))
+            detach.assert_not_called()
+
+            usage_store.write({store_key: {"weekly": weekly, "weekly_fable": {**weekly, "left": 0}}})
+            producer = fixture_member("producer", name="active-producer")
+            entry = pane_record.launch("w1:p1", str(producer.current_session), str(self.root), {},
+                                       ["claude", "--model", "opus"])
+            fable_refusal = {"state": "capacity-refused", "reason":
+                "claude2 has no Fable capacity left (0%). The producers run on Fable and cannot move to it now."}
+            for model_rows, resumed_model, expected in (
+                ("[roles]\nproducer=claude:fable:high\nproducer.active-producer=claude:opus:high\n",
+                 "opus", (200, {"state": "saved"})),
+                ("[roles]\nproducer=claude:opus:high\nproducer.active-producer=claude:fable:high\n",
+                 "fable", (400, fable_refusal)),
+                ("[producer_defaults]\nmodel=claude:fable:high\n",
+                 "fable", (400, fable_refusal)),
+            ):
+                with self.subTest(group="producers", model_rows=model_rows):
+                    _ = registry.write_text(model_catalog + model_rows)
+                    _, _, arguments = restart.producer_resume(producer, entry, mode=pane_record.NORMAL_CLAUDE_RESUME)
+                    self.assertEqual(arguments[arguments.index("--model") + 1], resumed_model)
+                    detach.reset_mock()
+                    status, body = self.post(accounts_page.PAGE_PATH, "group=producers&move_now=claude2", origin=origin)
+                    self.assertEqual((status, json.loads(body)), expected)
+                    self.assertEqual(detach.call_count, int(status == 200))
+
+            _ = fixture_member("producer", name="default-producer")
+            _ = registry.write_text(model_catalog + "[roles]\nproducer=claude:fable:high\n"
+                                    + "producer.active-producer=claude:opus:high\n")
+            status, body = self.post(accounts_page.PAGE_PATH, "group=producers&move_now=claude2", origin=origin)
+            self.assertEqual((status, json.loads(body)), (400, fable_refusal))
+            detach.assert_not_called()
+
+            detach.reset_mock()
+            _ = registry.write_text(model_catalog + "[roles]\nshowrunner=claude:opus:high\n")
+            status, body = self.post(accounts_page.PAGE_PATH, "group=showrunners&move_now=claude2", origin=origin)
+            self.assertEqual((status, json.loads(body)), (200, {"state": "saved"}))
+            detach.assert_called_once()
+
+            _ = fixture_member("showrunner", name="active-runner")
+            routes = role_map.RoleMap(role_map.StoredGroupSelections(showrunners="claude1"), "codex1")
+            for model, override, expected_status in (("fable", "opus", 400), ("opus", "fable", 200)):
+                with self.subTest(model=model, override=override):
+                    _ = registry.write_text(
+                        model_catalog + f"[roles]\nshowrunner=claude:{model}:high\nshowrunner.active-runner=claude:{override}:high\n")
+                    with role_map.supplied_role_map(routes):
+                        self.assertEqual(member_launch.director_launch("showrunner").model, model)
+                    detach.reset_mock()
+                    status, body = self.post(accounts_page.PAGE_PATH, "group=showrunners&move_now=claude2", origin=origin)
+                    self.assertEqual(status, expected_status)
+                    if expected_status == 400:
+                        self.assertEqual(json.loads(body), {"state": "capacity-refused", "reason":
+                            "claude2 has no Fable capacity left (0%). The showrunners run on Fable and cannot move to it now."})
+                        detach.assert_not_called()
+                    else:
+                        self.assertEqual(json.loads(body), {"state": "saved"})
+                        detach.assert_called_once()
+
     def test_accounts_reuses_gzip_for_the_same_final_page(self) -> None:
         body = b"<p>Cached Accounts page</p>"
         first = body + b"<p>Owner One</p>"

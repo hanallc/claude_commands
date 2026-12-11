@@ -16,11 +16,12 @@ from unittest import mock
 
 from scripts.build_queue import admission_service, head_stall
 from scripts.build_queue.loan_starts import last_kill
-from scripts.buildlog import ci, cli, machine_facts, machine_watch, memory, sample, store
+from scripts.buildlog import ci, cli, machine_facts, machine_watch, memory, memory_stop, sample, store
+from scripts.lib.agent_scope import agents_slice
+from scripts.production import duty_alert, staff
 from scripts.buildlog.test_index import use_test_log
 from scripts.lint.memory_test_support import config_environment
 from scripts.message.session_send_test_support import forbid_real_sender
-from scripts.production import staff
 from scripts.production.staff_test_support import duty_holder_fixture
 
 HOLDER = duty_holder_fixture(staff.Duty.MACHINE_OUTAGE_ALERTS)
@@ -179,6 +180,48 @@ class MemoryStopTests(unittest.TestCase):
                          kernel=True)
         self.check_sample()
         self.assert_notice("builds.slice MemoryMax killed rustc (pid 123)")
+
+    def pane_kill(self) -> Path:
+        scope = f"/user.slice/user-1000.slice/user@1000.service/app.slice/{agents_slice()}/run-p77.scope"
+        self.add_journal("stop", START + 10,
+                         f"oom-kill:constraint=CONSTRAINT_MEMCG,oom_memcg={scope},task_memcg={scope},task=rustc,pid=123",
+                         kernel=True)
+        return Path(f"/sys/fs/cgroup{scope}")
+
+    def test_a_pane_limit_kill_tells_the_pane_owner(self) -> None:
+        self.start()
+        scope = self.pane_kill()
+        owner = self.enterContext(mock.patch.object(memory_stop, "pane_owner", return_value="session:fixture-session"))
+        self.check_sample()
+        owner.assert_called_once_with(scope)
+        self.assertEqual([recipient for recipient, _, _ in self.sent], ["session:fixture-session"])
+        message = self.sent[0][2]
+        self.assertIn("The agent pane limit", message)
+        self.assertIn("stopped rustc (pid 123) in run-p77.scope", message)
+        self.assertIn("Reason: the processes in this pane used more memory than the limit.", message)
+
+    def test_a_pane_limit_kill_with_no_session_goes_to_the_unrouted_duty(self) -> None:
+        self.start()
+        _ = self.pane_kill()
+        _ = self.enterContext(mock.patch.object(memory_stop, "pane_owner", return_value=""))
+        duty = self.enterContext(mock.patch.object(duty_alert, "recipient",
+                                                   return_value=duty_alert.Recipient(staff.StaffId("fixture-holder"))))
+        self.check_sample()
+        duty.assert_called_once_with(staff.Duty.UNROUTED_ALERTS)
+        self.assertEqual([recipient for recipient, _, _ in self.sent], [duty_alert.Recipient(staff.StaffId("fixture-holder")).address])
+        self.assertIn("No agent session is left in the pane.", self.sent[0][2])
+
+    def test_the_pane_owner_is_the_session_of_a_process_left_in_the_scope(self) -> None:
+        scope, proc = self.root / "scope", self.root / "proc"
+        scope.mkdir()
+        _ = (scope / "cgroup.procs").write_text("5\n6\n7\n")
+        for pid, environment in (("6", b"HOME=/h\0"), ("7", b"CLAUDE_CODE_SESSION_ID=abc\0HOME=/h\0")):
+            (proc / pid).mkdir(parents=True)
+            _ = (proc / pid / "environ").write_bytes(environment)
+        self.assertEqual(memory_stop.pane_owner(scope, proc), "session:abc")
+        _ = (proc / "6" / "environ").write_bytes(b"CODEX_THREAD_ID=t1\0")
+        self.assertEqual(memory_stop.pane_owner(scope, proc), "codex:t1")
+        self.assertEqual(memory_stop.pane_owner(self.root / "gone", proc), "")
 
     def test_a_queue_status_137_without_a_journal_kill_sends_nothing(self) -> None:
         self.start()
