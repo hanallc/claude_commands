@@ -273,6 +273,41 @@ class LedgerTests(CostFixture):
             self.assertEqual(reader.read_snapshot().evidence.gate_reservations, [replace(booking, attempt='other')])
             self.assertEqual(read.call_count, 2)
 
+    def test_repeated_spending_checks_decode_the_ledger_once(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        offered = ledger.GateReservation('preview', self.start, self.start + 600, Decimal(1), Decimal(0))
+        reader = ledger.GateSpendingReader(self.state)
+        decode = ledger._read_gate_spending_document  # pyright: ignore[reportPrivateUsage]
+        with mock.patch.object(ledger, '_read_gate_spending_document', wraps=decode) as read:
+            for now in (self.start, self.start + 1):
+                proposal = replace(offered, at=now, expires=now + 600)
+                self.assertEqual(reader.gate_booking_refusal(reader.read_snapshot(), self.settings, proposal), '')
+            read.assert_called_once()
+
+    def test_spending_checks_decode_a_replaced_ledger_again(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        self.costs({'daily_limit_usd': '2'})
+        offered = ledger.GateReservation('preview', self.start, self.start + 600, Decimal(1), Decimal(0))
+        booked = ledger.GateReservation('booked', self.start, self.start + 3600, Decimal(1), Decimal(0))
+        with self.book.transaction() as state:
+            state.gate_reservations.append(booked)
+        reader = ledger.GateSpendingReader(self.state)
+        path = self.book.path
+        before = path.stat()
+        decode = ledger._read_gate_spending_document  # pyright: ignore[reportPrivateUsage]
+        with mock.patch.object(ledger, '_read_gate_spending_document', wraps=decode) as read:
+            self.assertEqual(reader.gate_booking_refusal(reader.read_snapshot(), self.settings, offered), '')
+            with self.book.transaction() as state:
+                state.gate_reservations[0] = replace(booked, usd_per_hour=Decimal(9))
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+            after = path.stat()
+            self.assertEqual((after.st_size, after.st_mtime_ns), (before.st_size, before.st_mtime_ns))
+            self.assertNotEqual(after.st_ino, before.st_ino)
+            self.assertEqual(reader.gate_booking_refusal(reader.read_snapshot(), self.settings, offered), 'daily_limit')
+            self.assertEqual(read.call_count, 2)
+
     def test_version_two_spending_view_matches_the_full_ledger(self) -> None:
         now = self.start + 86400 + 3600
         self.inventory(self.start)
@@ -4001,12 +4036,13 @@ class SpotPriceEvidenceTests(CostFixture):
         reader = ledger.GateSpendingReader(self.state)
         read = ledger._read_gate_spending_document  # pyright: ignore[reportPrivateUsage]
 
-        def rewrite_before_read(path: Path, version: ledger._SpendingFileVersion,  # pyright: ignore[reportPrivateUsage]
+        def rewrite_before_read(path: Path, version: ledger._SpendingFileVersion, *,  # pyright: ignore[reportPrivateUsage]
+                                pricing: bool,
                                 ) -> tuple[dict[str, object], list[ledger.GateReservation]]:
             # A writer replaces the ledger between the version read and the content read.
             with book.transaction() as state:
                 state.charge_refresh_at += 1
-            return read(path, version)
+            return read(path, version, pricing=pricing)
 
         with mock.patch.object(ledger, '_read_gate_spending_document', rewrite_before_read):
             with self.assertRaises(ledger.SpendingInputsChanged) as raised:
