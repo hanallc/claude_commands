@@ -151,11 +151,10 @@ In `config/agent_notes.conf`, `parts.logins.interval_seconds` sets a 120-second 
 The argument-free `agent_notes.main` path does not call this reminder.
 The Mac usage refresher does not call this reminder.
 The module sends only on `login_sitting_machine`.
-It selects the numbered Claude rows through `accounts.read_status(source=StoredUsageOnly())`.
-It reads the current Claude login end from the same credential source as a live status read.
-If the current end is unavailable, it uses the stored date.
-Removed accounts cannot retain a date through an old usage-store directory link.
-This shared status path inspects account readiness but does not refresh usage.
+It reads the current login in each numbered Claude settings file.
+It uses the Accounts date reader to get that login's end date from stored usage.
+It skips removed folders and logins with no stored date.
+The timer does not read credentials, refresh usage, or scan Herdr panes.
 The timer runs `login_sittings exchange` through `ssh -o BatchMode=yes` and `remote.other_machine()`.
 One call sends the current reminder state and returns the peer's login dates.
 The peer writes and flushes the date record before it tries to save the copy.
@@ -1295,6 +1294,7 @@ It also recognizes the earlier row startup message.
 These warnings do not appear in Accounts Problems.
 `~/.local/state/accounts/launch_warnings.json` records the first example, first and last capture times, and read count for each warning kind.
 An example includes the fixed warning text and a validated pane or process identifier when one is available.
+The local record also keeps a fixed reason for unknown pane evidence when the reason is recognized.
 Each read counts each kind at most once.
 The first read of a new UTC day starts a new count.
 Existing reports keep their saved dates and delivery keys.
