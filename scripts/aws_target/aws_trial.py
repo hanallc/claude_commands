@@ -32,7 +32,7 @@ from scripts.aws_target.gate_box import (
     boot_trap as boot_trap, log_push_loop as log_push_loop,
     RUN_FIELDS as RUN_FIELDS, validate_paired_result as validate_paired_result,
 )
-from scripts.aws_target import cloud_gate, gate_source, ledger
+from scripts.aws_target import cloud_gate, cloud_gate_run, gate_source, ledger
 from scripts.aws_target.s3_presign import SigningKey as SigningKey, presign as presign
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable
 from scripts.aws_target.config import read_settings, account_settings_path, gate_deployment, gate_regions, trial_spot_policy
@@ -217,7 +217,7 @@ def cpu_gate_request(repo: Path, folder: Path, trial: PairedTrialRequest, size: 
                        origin_main_tree=checked_git(repo, 'rev-parse', origin_main + '^{tree}'))
     elif int(checked_git(repo, 'rev-list', '--count', commit, '--not', origin_main)):
         bundle = folder / 'source.bundle'
-        cloud_gate.create_source_bundle(repo, bundle, (commit,), exclude=origin_main)
+        cloud_gate_run.create_source_bundle(repo, bundle, (commit,), exclude=origin_main)
         request['source_key'] = 'source/' + sha256(bundle.read_bytes()).hexdigest() + '.bundle'
     return request
 
@@ -368,7 +368,7 @@ def cpu_trial_result(folder: Path, request: dict[str, object], book: ledger.Cost
     outcome = cloud_gate.read(outcome_path)
     if outcome.get('status') != 'complete':
         return {**row, 'reason': outcome.get('reason', outcome.get('status'))}
-    result = cloud_gate.outcome_result(folder, outcome)
+    result = cloud_gate_run.outcome_result(folder, outcome)
     launch = cloud_gate.read(folder / 'launch.json')
     row.update(verdict=result['verdict'], region=launch['region'], gate_seconds=result['gate_s'])
     launched = launch.get('launched_at')
@@ -397,7 +397,7 @@ def sweep_trial_resources(folder: Path, worker: cloud_gate.GateWorker) -> None:
     """Clean expired trials before a new trial reserves boxes."""
     previous_trials = [path for path in sorted(folder.parent.iterdir()) if path != folder and path.is_dir()]
     for previous in previous_trials:
-        cloud_gate.recover_attempt_controllers(previous)
+        cloud_gate_run.recover_attempt_controllers(previous)
     unresolved = {row.attempt for row in worker.book.read_snapshot().gate_reservations if worker.cleanup_due(row)}
     for previous in previous_trials:
         requests = [(path, cloud_gate.read(path)) for path in sorted(previous.glob('*/request.json'))]
@@ -444,7 +444,7 @@ def paired_module(folder: Path, directory: Path, settings_path: Path, connection
         worker = cloud_gate.GateWorker(AwsCli(policy.text('credentials_profile'), policy.text('region'),
             cloud_gate.settings().number('api_timeout_s')), ledger.CostLedger(directory), settings_path,
             folder / 'reservation.cgroup', clock=time.time, cpu_trial_type=size)
-        with redirect_stdout(sys.stderr), cloud_gate.cloud_reservation(
+        with redirect_stdout(sys.stderr), cloud_gate_run.cloud_reservation(
                 folder, worker.sidecar, job, group=group) as slot:
             try:
                 connection.send('ready')
@@ -694,8 +694,8 @@ def paired_worker_main(argv: Sequence[str], settings_path: Path, directory: Path
 def paired_service(command: Sequence[str], folder: Path, stop_timeout: float) -> int:
     """Run the paired controller and stop it after an interrupt."""
     try:
-        return cloud_gate.run_gate_controller(command, paired_unit(folder), folder, stop_timeout,
-                                              cloud_gate.run_user_service)
+        return cloud_gate_run.run_gate_controller(command, paired_unit(folder), folder, stop_timeout,
+                                              cloud_gate_run.run_user_service)
     except KeyboardInterrupt as interrupted:
         if isinstance(interrupted.__cause__, process_stop.GateControllerStopFailed):
             raise interrupted.__cause__ from None
