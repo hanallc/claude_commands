@@ -902,7 +902,8 @@ def claim_group(*, retry_filing: RetryFiling | None = None, destination: tuple[s
             if refused:
                 raise Refusal("; ".join(refused))
             return None
-        if recovery := _recoverable_group(groups):
+        # A group of another destination does not hold this claim (List 2467).
+        if recovery := _recoverable_group(groups, target[:2]):
             raise Refusal(f"Run group {recovery.group_id} before claiming another group.")
         members: list[merge_group_record.Member] = []
         for row, claim in rows:
@@ -1181,12 +1182,16 @@ def resume_group(group_id: str) -> None:
         write_text_atomic(_resume_path(group), _resume_token(group))
 
 
-def _recoverable_group(groups: dict[str, merge_group_record.GroupRecord]) -> merge_group_record.GroupRecord | None:
+def _recoverable_group(groups: dict[str, merge_group_record.GroupRecord],
+                       destination: tuple[str, str] | None = None) -> merge_group_record.GroupRecord | None:
+    """The first group to run again; with a destination, only a group of that destination and branch."""
     from scripts.production import merge_group_record
 
     running = land_runs.running_lands()
     for group in groups.values():
         if group.step is merge_group_record.Step.DONE or _running(group, running):
+            continue
+        if destination is not None and (group.pinned.production, group.pinned.merge_branch) != destination:
             continue
         hold = group.hold
         if (hold is None or hold.reason is merge_group_record.HoldReason.FILING_FAILED
