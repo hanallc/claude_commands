@@ -2483,8 +2483,13 @@ class ReadyListTests(ProducerFixture):
                 self.promote()
                 code, _, warning = self.ready()
                 self.assertEqual((code, warning), (0, ""))
-                row = change_review.pending(self.listing)[-1]
-                self.assertEqual(row["Change"], case)
+                rows = change_review.pending(self.listing)
+                row = next(row for row in reversed(rows) if row["Change"] == case)
+                if case == "conflicting-trailers":
+                    # List 2467 rule 1: the line goes on neither item that the setup commit names, so each
+                    # of the two items gets a text entry.
+                    entry_items = {entry[change_review.ITEM] for entry in rows[rows.index(row) + 1:]}
+                    self.assertEqual(entry_items, {work.id, separate.id})
                 item = the_list.load(KEEPER_ID, row[change_review.ITEM])
                 key = f"top/{row['#']}"
                 if expected:
@@ -2849,6 +2854,17 @@ class ReadyListTests(ProducerFixture):
         _ = change_review.list_ready_rows(self.repo, self.doc, "integration", limit=limit)
         self.assertEqual([row["Change"] for row in change_review.pending(self.listing)], ["Newest"])
         self.assertEqual((limit.read, limit.left), (1, 2))
+
+    def test_an_unreadable_list_leaves_a_merge_of_the_run_incomplete(self) -> None:
+        """List 2467 rule 1: the pair check cannot read the List, so the merge of this run is not finished."""
+        merged = self.merge_change("Change-Review: Panel | Read | Panel result")
+        self.promote()
+        the_list.folder(KEEPER_ID).mkdir(parents=True, exist_ok=True)
+        _ = (the_list.folder(KEEPER_ID) / "L900.md").write_text("This List item has no frontmatter.\n")
+        limit = change_review.ScanLimit(float("inf"), frozenset({merged}))
+        _ = change_review.list_ready_rows(self.repo, self.doc, "integration", limit=limit)
+        self.assertTrue(any("cannot read the List to check entries" in problem for problem in limit.incomplete),
+                        limit.incomplete)
 
     def test_a_scan_reads_the_merges_of_its_run_before_older_merges(self) -> None:
         """List 2607 (morty): the limit can cut only older work, so the first read goes to the merge of this run."""
