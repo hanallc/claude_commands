@@ -30,7 +30,7 @@ from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, ticket_
 from scripts.style.style_plan_test_support import CLASS_RULES, StylePlanFixture, install_unconfigured_board
 from scripts.style.style_selection_compare_support import (
     ComparisonPath, ComparisonReport, ComparisonResult, ComparisonStatus, ComparisonTrial, ScopeReadings,
-    Scenario, SelectionEffects, Trial, TrialReply, summarize_trials,
+    Scenario, SelectionEffects, Trial, TrialReply, restore_python_memo, save_python_memo, summarize_trials,
 )
 
 
@@ -697,9 +697,11 @@ class SelectionMeasureTests(SelectionCompareFixture):
         memory_peak = 2**20
         peak_tasks = 3
         diagnostics: list[str] = []
+        readers: list[str] = []
 
         def fixture_scope(command: list[str], environment: dict[str, str],
                           metrics: Path) -> subprocess.CompletedProcess[str]:
+            readers.append(environment["STYLE_TEST_SELECTION_SOURCE"])
             started = time.monotonic()
             result = selection_compare.selection_process(command, environment)
             if result.returncode not in selection_compare.SELECTION_EXIT_CODES:
@@ -755,23 +757,72 @@ class SelectionMeasureTests(SelectionCompareFixture):
             try:
                 before = files_in(self.root)
                 new_report = self.root / "new-work.json"
-                with redirect_stdout(output), conf_reads.record_reads(read_log):
+                python_report = self.root / "new-work-python.json"
+                readers.clear()
+                with (redirect_stdout(output), conf_reads.record_reads(read_log),
+                      mock.patch.object(os, "getloadavg", return_value=(3.25, 12.0, 18.0)),
+                      mock.patch.object(selection_compare, "private_snapshot",
+                                        wraps=selection_compare.private_snapshot) as capture):
                     code = selection_compare.main(["measure", "--repo", str(self.repo), "--unit", "names",
-                                                   "--trials", "1", "--report", str(new_report), "--new-work"],
+                                                   "--trials", "1", "--warm-trials", "2",
+                                                   "--report", str(new_report), "--new-work",
+                                                   "--python-report", str(python_report)],
                                                   trial_scope=fixture_scope)
                 self.assertEqual(code, 0, output.getvalue() + "\n".join(diagnostics))
+                capture.assert_called_once()
+                self.assertEqual(readers, ["python", "rust"] * 10)
                 measured = style_reader.json_object(cast(object, json.loads(new_report.read_text())))
                 cold = style_reader.json_object(style_reader.json_object(measured["scenarios"])["cold"])
                 trial, = cast(list[Trial], cold["trials"])
                 self.assertEqual(trial["reply_kind"], "assigned")
+                self.assertEqual(trial["load_average_1m"], 3.25)
+                python_measured = style_reader.json_object(cast(object, json.loads(python_report.read_text())))
+                self.assertEqual(python_measured["tip"], measured["tip"])
+                self.assertEqual(python_measured["source"], "python")
+                for scenario, data in style_reader.json_object(python_measured["scenarios"]).items():
+                    with self.subTest(python_scenario=scenario):
+                        group = style_reader.json_object(data)
+                        if scenario != "cold":
+                            warmup = style_reader.json_object(group["warmup"])
+                            self.assertEqual(warmup["status"], "ready")
+                            self.assertEqual(style_reader.json_object(warmup["trial"])["load_average_1m"], 3.25)
+                        trials = cast(list[Trial], group["trials"])
+                        self.assertEqual(len(trials), 1 if scenario == "cold" else 2)
+                        for trial in trials:
+                            self.assertEqual(trial["load_average_1m"], 3.25)
+                            self.assertEqual(trial["rust_stages"], "not measured")
+                            adapter = trial["adapter_stages"]
+                            assert isinstance(adapter, list)
+                            stages = {row["name"]: row["seconds"] for row in adapter[0]["stages"]}
+                            self.assertGreater(stages["selection"], 0)
+                            self.assertGreater(stages["board"], 0)
+                            if scenario == "assign":
+                                self.assertEqual(trial["reply_kind"], "assigned")
                 after = files_in(self.root)
                 del after[new_report]
+                del after[python_report]
                 self.assertEqual(after, before)
             finally:
                 with style_ledger.open_ledger(self.repo) as ledger:
                     ledger.ticket_drop(previous)
         with self.subTest(reply="resume"):
             self.check_resumed_publication(ticket, rule)
+
+    def test_python_memo_restores_only_cache_rows(self) -> None:
+        captured, warm, memo = (self.root / name for name in ("capture.sqlite", "warm.sqlite", "memo.sqlite"))
+        for database, state in ((captured, "capture"), (warm, "warm")):
+            with closing(sqlite3.connect(database)) as connection, connection:
+                _ = connection.executescript("CREATE TABLE tickets (state TEXT); CREATE TABLE refill_cells (cell TEXT);")
+                _ = connection.execute("INSERT INTO tickets VALUES (?)", (state,))
+                _ = connection.execute("INSERT INTO refill_cells VALUES (?)", (state,))
+        restore_python_memo(captured, memo)
+        with closing(sqlite3.connect(captured)) as connection:
+            self.assertEqual(connection.execute("SELECT cell FROM refill_cells").fetchall(), [])
+        save_python_memo(warm, memo)
+        restore_python_memo(captured, memo)
+        with closing(sqlite3.connect(captured)) as connection:
+            self.assertEqual(connection.execute("SELECT cell FROM refill_cells").fetchall(), [("warm",)])
+            self.assertEqual(connection.execute("SELECT state FROM tickets").fetchall(), [("capture",)])
 
     def check_resumed_publication(self, read_ticket: str, rule: str) -> None:
         source = self.sources[0]
@@ -860,7 +911,9 @@ class SelectionMeasureTests(SelectionCompareFixture):
                     _ = metrics.write_text(json.dumps(readings), encoding="utf-8")
                     return subprocess.CompletedProcess(command, exit_code, stdout=reply, stderr="")
 
-                group = selection_compare.measure_scenario(saved, folder, bwrap, "no_change", 2, 1.0, fixture_scope)
+                rust = style_config.ReaderSource.RUST
+                group = selection_compare.measure_scenario(saved, folder, bwrap, "no_change", 2, 1.0, fixture_scope,
+                                                           (rust,))[rust]
                 self.assertEqual(calls, 1)
                 self.assertIn("warmup", group)
                 assert "warmup" in group
@@ -874,7 +927,8 @@ class SelectionSummaryTests(unittest.TestCase):
     def test_cold_uses_maximum_and_warm_uses_p95_without_blocked_replies(self) -> None:
         def trial(seconds: float, kind: TrialReply, exit_code: int = 0) -> Trial:
             return {"seconds": seconds, "reply_kind": kind, "exit_code": exit_code, "memory_peak_bytes": 1024,
-                    "peak_tasks": 1, "adapter_stages": "not measured", "rust_stages": "not measured", "diagnostic": ""}
+                    "peak_tasks": 1, "load_average_1m": 0.0,
+                    "adapter_stages": "not measured", "rust_stages": "not measured", "diagnostic": ""}
 
         trials = [trial(0.5, "assigned") for _ in range(19)]
         trials += [trial(2.0, "assigned"), trial(4.0, "repair_first"), trial(4.0, "unavailable", 4)]

@@ -1730,6 +1730,21 @@ def reload_service(session: str, words: str) -> wire.Ok | wire.Refused:
                                               lambda waiting: None, report_refusal=False))
 
 
+def _view_after_reload() -> records.QueueRead | wire.CloudQueueRead:
+    """Read the queue from the new service, which answers only when it is ready."""
+    from scripts.build_queue import admission_protocol as wire, admission_records as records
+
+    configuration = records.read_memory_config()
+    deadline = CLOCK.monotonic() + configuration.unreachable_limit_seconds
+    while True:
+        try:
+            return view()
+        except wire.AdmissionUnavailable:
+            if CLOCK.monotonic() >= deadline:
+                raise
+            CLOCK.sleep(configuration.query_timeout_seconds)
+
+
 def _print_reload(words: str | wire.WordsNotGiven) -> int:
     """Reload the service, then show the reload time and the queue counts before and after it."""
     from scripts.build_queue import admission_records as records
@@ -1749,7 +1764,7 @@ def _print_reload(words: str | wire.WordsNotGiven) -> int:
         print(f"Refused: {answer.reason}.", file=sys.stderr)
         return 2
     # The old process answers nothing after it accepts the reload, so this answer comes from the new code.
-    after = view().view
+    after = _view_after_reload().view
     seconds = CLOCK.monotonic() - started
     zone = user_zone.user_zone()
     revision = subprocess.run(["git", "-C", str(Path(__file__).resolve().parents[2]), "rev-parse", "--short=10", "HEAD"],
@@ -2130,7 +2145,7 @@ class WaitOutput:
             label = snapshot_codec.wait_line_name(blocker.get("unit", ""), blocker.get("session_name", ""),
                 blocker.get("folder", ""), what, fallback_name=cause.head_name)
             # The service omits the free-memory phrase for a blocker in place one.
-            phrase = snapshot.blocker_phrase or (records.FREE_MEMORY_WAIT if reply.text == "behind #1" else "")
+            phrase = snapshot.blocker_phrase or (records.LOCAL_MEMORY_WAIT if reply.text == "behind #1" else "")
             reasons = (records.blocking_waiter_text(label, phrase),)
         else:
             reasons = wait_reasons(snapshot)
@@ -2419,7 +2434,7 @@ def down_alert() -> int:
         message = (f"The build queue service has not answered for {configuration.silence_seconds:g} seconds. Builds wait.\n"
                    "The service restarts by itself. Read journalctl -u build-admission.service.\n"
                    f"If the user must act, push the phone with this command: {restart}")
-        session_outcome = send(session_send_argv(BUILDS_SESSION, sender="build-admission", lint_settings=settings), message)
+        session_outcome = send(session_send_argv(BUILDS_SESSION, sender="build-admission", lint_settings=settings, urgent=False), message)
         release_outcomes = ("failed", "refused", "retry")
         retained = session_outcome not in release_outcomes
         if session_outcome not in ("sent", "kept"):

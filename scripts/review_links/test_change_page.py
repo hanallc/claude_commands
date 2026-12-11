@@ -1,7 +1,7 @@
 """Test page publication, HTTP forms, verdict calls and checkpoint routing."""
 from __future__ import annotations
 
-from scripts.console_text.test_support import accepting_console_text, rewriting_reader
+from scripts.console_text.test_support import ConsoleEditingReviewer, accepting_console_text, rewriting_reader, using_console_reviewer
 from scripts.console_text import check as console_text
 from scripts.notify import review
 from scripts.production.change_review_test_support import fixture_image, fixture_row_image, pictured_changes, registered_fixture_image
@@ -1702,6 +1702,24 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(status.slots(page, row).question,
                          change_page.AnsweredQuestion("Q1", "Which layout?", answer))
 
+    def test_change_answer_saves_a_checked_rewrite_with_crlf_and_outer_whitespace(self) -> None:
+        status = change_page.DeliveryStatus(self.root)
+        question = status.ask(self.page, "C1", "Which check passed?")
+        assert isinstance(question, change_page.QuestionDelivery)
+        body = "The report is ready.\nThe layout check passed."
+        rewrite = "\r\n" + body.replace("\n", "\r\n") + "\r\n "
+        runner = ConsoleEditingReviewer((
+            {"title": "", "text": rewrite},
+            {"verdict": "send", "title": "", "action": None, "body": rewrite, "questions": [],
+             "failed_rules": [], "preserves_original": True},
+        ))
+        with using_console_reviewer(runner, self.temporary):
+            self.assertTrue(status.answer_question(self.page, "C1", question.question_id, "Read /tmp/report.txt."))
+            self.assertFalse(status.answer_question(self.page, "C1", question.question_id, f"  {body}\n"))
+        self.assertEqual(len(runner.prompts), 2)
+        self.assertEqual(status.slots(self.page, "C1").question,
+                         change_page.AnsweredQuestion(question.question_id, question.text, body))
+
     def test_answer_question_keeps_internal_line_breaks_and_an_identical_rerun_changes_nothing(self) -> None:
         status = change_page.DeliveryStatus(self.root)
         question = status.ask(self.page, 'C1', 'Which steps?')
@@ -2486,7 +2504,7 @@ class ChangePageTests(unittest.TestCase):
         runner = staff.snapshot().by_path("page-owner")
         assert runner is not None
         for header in (send_result.OutcomeHeader("kept", "page-owner is in a review; held in held.md", ""),
-                       send_result.OutcomeHeader("skipped", "key 'review:fixture' is already held for page-owner", "")):
+                       send_result.OutcomeHeader("skipped", "The batch already has the words.", "", send_result.HandoffWait.BATCH)):
             with self.subTest(outcome=header.outcome):
                 kept = send_result.ConfirmedSendOutcome(header)
                 with (patch.object(change_page, "send_message", new=SEND_MESSAGE),

@@ -721,6 +721,7 @@ def release_unit_copies(parent: Path) -> list[CopyRelease]:
 def _remove_claimed_copy(copy: build_folders.NumberedCopySource, claim: ClaimedBuildFolder,
                          parent: build_folders.AuthorizedRemovalParent, expected: os.stat_result, *,
                          verify_owner: Callable[[], None] | None = None,
+                         check_checkout: Callable[[Path], None] | None = None,
                          sweeping: bool = False) -> build_folders.FolderRemovalResult:
     path = copy.path
     location = parent.canonical(path)
@@ -738,10 +739,12 @@ def _remove_claimed_copy(copy: build_folders.NumberedCopySource, claim: ClaimedB
             current = build_folders.numbered_copy_record(path, parent=parent)
             if isinstance(current, build_folders.NumberedCopyRemovalPending) and current.copy == copy:
                 _recover_copy_stage(current, parent, claim.missing_alternates, scope, held, busy_marks,
-                                    tree.child_lease_fds)
+                                    tree.child_lease_fds, check_checkout=check_checkout)
             else:
                 _require_copy_idle(copy, (location,), parent.build_root, claim.missing_alternates,
                                    scope, held, busy_marks, tree.child_lease_fds)
+            if check_checkout is not None:
+                check_checkout(location)
             build_folders.mark_numbered_copy_removal(
                 copy, parent=parent, stage=build_folders.StagedRemoval.from_tree(tree))
 
@@ -769,7 +772,8 @@ def _remove_claimed_copy(copy: build_folders.NumberedCopySource, claim: ClaimedB
 def _recover_copy_stage(record: build_folders.NumberedCopyRemovalPending,
                         parent: build_folders.AuthorizedRemovalParent, known_missing: frozenset[Path],
                         scope: BusyMarkScope, held: ExitStack, busy_marks: ExitStack,
-                        original_fds: tuple[int, ...] = ()) -> None:
+                        original_fds: tuple[int, ...] = (), *,
+                        check_checkout: Callable[[Path], None] | None = None) -> None:
     copy = record.copy
     original = parent.canonical(copy.path)
 
@@ -777,6 +781,8 @@ def _recover_copy_stage(record: build_folders.NumberedCopyRemovalPending,
         stage = tree.authority.canonical(tree.path)
         _require_copy_idle(copy, (original, stage), parent.build_root, known_missing, scope, held, busy_marks,
                            (*original_fds, *tree.child_lease_fds))
+        if check_checkout is not None:
+            check_checkout(stage)
         tree.remove(repair_access=True)
 
     def check_original() -> None:
@@ -824,7 +830,9 @@ def _release_copy(path: Path, *, present: bool) -> CopyRelease:
 
 
 def _finish_saved_removal(path: Path, *, parent: build_folders.AuthorizedRemovalParent,
-                          verify_owner: Callable[[], None] | None = None, sweeping: bool = False) -> CopyRelease:
+                          verify_owner: Callable[[], None] | None = None,
+                          check_checkout: Callable[[Path], None] | None = None,
+                          sweeping: bool = False) -> CopyRelease:
     """Finish a removal that stopped after the checkout left its original path."""
     record = build_folders.numbered_copy_record(path, parent=parent)
     if not isinstance(record, build_folders.NumberedCopyRemovalPending):
@@ -851,7 +859,8 @@ def _finish_saved_removal(path: Path, *, parent: build_folders.AuthorizedRemoval
                     if record.registration is build_folders.NumberedRegistrationRemoval.UNSTAGED:
                         git = held.enter_context(build_folders.hold_numbered_copy_git(record.copy))
                         scope = HeldNumberedCopyBusyMarks(git)
-                    _recover_copy_stage(record, parent, frozenset(), scope, held, busy_marks)
+                    _recover_copy_stage(record, parent, frozenset(), scope, held, busy_marks,
+                                        check_checkout=check_checkout)
                     busy_marks.close()
                     if isinstance(record.registration, build_folders.SavedRegistrationRemoval):
                         if not sweeping:
@@ -1049,7 +1058,8 @@ def _removed_with_pruning(description: str, parent: build_folders.GateTestRunsPa
 
 def remove_numbered_copy(path: Path, *, unused_before: float | Literal["any age"] = "any age",
                          parent: build_folders.AuthorizedRemovalParent | None = None,
-                         require_owner: Callable[[dict[str, object]], None] | None = None) -> CopyRemoval:
+                         require_owner: Callable[[dict[str, object]], None] | None = None,
+                         check_checkout: Callable[[Path], None] | None = None) -> CopyRemoval:
     """Remove a free numbered copy or release the records of an absent copy."""
     sweeping = unused_before != "any age"
     with ExitStack() as opened:
@@ -1075,7 +1085,8 @@ def remove_numbered_copy(path: Path, *, unused_before: float | Literal["any age"
         if not parent.contains(path.name):
             verify_owner()
             if isinstance(build_folders.numbered_copy_record(path, parent=parent), build_folders.NumberedCopyRemovalPending):
-                result = _finish_saved_removal(path, parent=parent, verify_owner=verify_owner, sweeping=sweeping)
+                result = _finish_saved_removal(path, parent=parent, verify_owner=verify_owner,
+                                               check_checkout=check_checkout, sweeping=sweeping)
                 if isinstance(result, KeptCopy):
                     raise BuildFolderInUse(result.reason)
                 return _removed_with_pruning("saved removal of a removed copy", gate_parent)
@@ -1093,7 +1104,7 @@ def remove_numbered_copy(path: Path, *, unused_before: float | Literal["any age"
                 raise CopyNoLongerExpired("the numbered copy no longer meets the expiry cutoff")
             copy = _copy_source(path, parent=parent)
             result = _remove_claimed_copy(copy, claim, parent, expected, verify_owner=verify_owner,
-                                          sweeping=sweeping)
+                                          check_checkout=check_checkout, sweeping=sweeping)
             if result in (build_folders.FolderRemovalResult.PROTECTED, build_folders.FolderRemovalResult.REVIEW_ONLY):
                 raise BuildFolderGuardRefusal(f"{path}: the guarded removal kept the copy")
             if result is not build_folders.FolderRemovalResult.REMOVED and unused_before == "any age":

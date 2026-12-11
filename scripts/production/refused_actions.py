@@ -374,6 +374,17 @@ def _collect_notices(state: UnitRefusals, member: staff.StaffRow, members: staff
                 notices.append(RefusalNotice(member, identity, refusal, recipient))
 
 
+def _send_notice_text(job: RefusalScan, recipient_id: staff.StaffId, key: str, words: str, budget: float) -> None:
+    recipient = f"staff:{recipient_id}"
+    command = session_send.send_argv(
+        "--to", recipient, "--recipient-key", recipient, "--from", "refused-actions",
+        "--once-per-key", "--key", key, "--text", words, send_script=job.send, urgent=False)
+    result = subprocess.run(command, capture_output=True, check=False, timeout=budget)
+    if result.returncode and not (result.returncode == 1 and (result.stdout or b"").startswith(b"QUEUED:")):
+        reason = (result.stderr or b"").decode(errors="replace").strip()
+        raise OSError(f"The refusal notice failed (exit {result.returncode}). {reason}")
+
+
 def _send_notice(job: RefusalScan, notice: RefusalNotice, deadline: float) -> None:
     member = notice.member
     with file_lock.exclusive(job.folder / f"{member.id}.notice.lock", wait=False) as lock:
@@ -396,20 +407,33 @@ def _send_notice(job: RefusalScan, notice: RefusalNotice, deadline: float) -> No
             f"If work continues, run this command in the {unit} session.\n"
             f"{_COMMAND} resumed {identity}\n\n"
             f"If work stops and needs Nate, run this command in the {unit} session.\n"
-            f'{_COMMAND} file {identity} --action "<action>" --why "<why>" '
-            '--answer "<answer>: <effect>" --answer "<answer>: <effect>"'
+            f'{_COMMAND} file {identity} --stopped "<what stopped>" --cause "<why it stopped>" '
+            '--answer "<choice>: <what changes>" --answer "<choice>: <what changes>"\n\n'
+            'Use one plain sentence for what stopped, why it stopped, and each effect. '
+            'Omit tool labels, internal names, and commands.'
         )
-        recipient = f"staff:{notice.recipient}"
-        command = session_send.send_argv(
-            "--to", recipient, "--recipient-key", recipient, "--from", "refused-actions",
-            "--once-per-key", "--key", notice.identity, "--text", words, send_script=job.send)
-        result = subprocess.run(command, capture_output=True, check=False, timeout=budget)
-        if result.returncode and not (result.returncode == 1 and (result.stdout or b"").startswith(b"QUEUED:")):
-            reason = (result.stderr or b"").decode(errors="replace").strip()
-            raise OSError(f"The refusal notice failed (exit {result.returncode}). {reason}")
+        _send_notice_text(job, notice.recipient, notice.identity, words, budget)
         with _locked_state(job.folder, member.id, job.now) as state:
             if (refusal := state["refusals"].get(notice.identity)) is not None:
                 refusal.setdefault("notified", []).append(notice.recipient)
+
+
+@contextmanager
+def _report_filing_fault(job: RefusalScan, member: staff.StaffRow, members: staff.StaffSnapshot) -> Generator[None]:
+    """Notify the showrunner after the refusal state lock releases."""
+    try:
+        yield
+    except update_registration.UnreadableRefusalQuestion as error:
+        try:
+            owner = update_registration.refusal_review_owner(member, members)
+            key = "unreadable-refusal:" + hashlib.sha256(os.fsencode(error.path)).hexdigest()
+            words = (f"{member.name} could not file a refusal question.\n\n"
+                     f"{error}\nQuestion file: {error.path}\n"
+                     "Repair the file, then ask the requester to retry filing.")
+            _send_notice_text(job, owner.id, key, words, rca.send_seconds())
+        except (OSError, ValueError, subprocess.SubprocessError) as send_error:
+            _log_member_error(member, send_error)
+        raise
 
 
 def _send_notices(job: RefusalScan, notices: list[RefusalNotice]) -> None:
@@ -485,8 +509,9 @@ def _notifier_values(path: Path) -> dict[str, str]:
     return dict(line.split("=", 1) for line in path.read_text(encoding="utf-8").splitlines() if "=" in line)
 
 
-def _file_question(record: update_registration.QuestionRecord, members: staff.StaffSnapshot) -> None:
+def _file_question(folder: Path, record: update_registration.QuestionRecord, members: staff.StaffSnapshot) -> None:
     attempts = record.path.with_suffix(".filing-failures")
+    previous_fault = record.item.get("studio_filing_error", "")
     try:
         try:
             update_registration.file_open_refusal_in_studio(record, members)
@@ -499,6 +524,8 @@ def _file_question(record: update_registration.QuestionRecord, members: staff.St
             attempts.unlink(missing_ok=True)
     except OSError as error:
         print(f"refused-actions: cannot save the filing attempts: {error}", file=sys.stderr)
+    if record.item.get("studio_filing_error", "") != previous_fault:
+        _remember_open(folder, record)
 
 
 def _read_repair_record(path: Path) -> update_registration.QuestionRecord | None:
@@ -594,7 +621,7 @@ def _repair_open_questions(folder: Path, members: staff.StaffSnapshot, deadline:
             return opened
         if (record := _read_repair_record(path)) is not None and record.status == "open":
             opened.add(path)
-            _file_question(record, members)
+            _file_question(folder, record, members)
         else:
             marker.unlink(missing_ok=True)
     cursor.unlink(missing_ok=True)
@@ -630,7 +657,7 @@ def _repair_other_questions(folder: Path, members: staff.StaffSnapshot, opened: 
             _remember_open(folder, record, stamp)
             if time.monotonic() >= deadline:
                 break
-            _file_question(record, members)
+            _file_question(folder, record, members)
     if latest is not None:
         write_text_atomic(cursor, f"{latest}\n")
 
@@ -718,9 +745,12 @@ def main(argv: list[str] | None = None) -> int:
     _ = commands.add_parser("pending", help="list the current unit's refusal IDs")
     file = commands.add_parser("file", help="file a question when a refusal stops work")
     _ = file.add_argument("identity", nargs="?", default="", help="one refusal ID from pending")
-    _ = file.add_argument("--action", default="", help="the stopped action in simple words")
-    _ = file.add_argument("--why", default="", help="why the unit ran the command")
-    _ = file.add_argument("--answer", action="append", default=[], help="an answer and its effect, separated by a colon")
+    _ = file.add_argument("--stopped", "--action", dest="action", default="", metavar="SENTENCE",
+                          help="Say what work stopped in one plain sentence.")
+    _ = file.add_argument("--cause", "--why", dest="why", default="", metavar="SENTENCE",
+                          help="Say why the work stopped in plain words. Omit the command and the tool label.")
+    _ = file.add_argument("--answer", action="append", default=[], metavar="CHOICE:EFFECT",
+                          help="Name the choice. After the colon, say what changes in one plain sentence.")
     decode = commands.add_parser("decode", help="decode an archive for the refusal scan service")
     _ = decode.add_argument("archive", type=Path)
     _ = decode.add_argument("source")
@@ -748,7 +778,7 @@ def main(argv: list[str] | None = None) -> int:
         member = members.by_current_session(staff.caller_identity())
         if member is None or member.kind not in ("unit", "showrunner", "producer"):
             raise ValueError("Run this command in the staff session that owns the refusal.")
-        with _locked_state(job.folder, member.id, job.now) as state:
+        with _report_filing_fault(job, member, members), _locked_state(job.folder, member.id, job.now) as state:
             if command == "resumed" and options.all:
                 _ = update_registration.close_refusal_questions(member, datetime.fromtimestamp(job.now, user_zone()))
                 _set_refusal_cutoff(state, max(job.now, state["resumed_through"]))
