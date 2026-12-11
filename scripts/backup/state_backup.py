@@ -7,7 +7,7 @@ except FileNotFoundError:
 
 import argparse
 from collections.abc import Generator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
@@ -21,6 +21,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shlex
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -30,6 +31,7 @@ from typing import BinaryIO, Literal, NotRequired, TypedDict, cast
 import zlib
 
 from scripts.alerts import switch
+from scripts.aws_target.ledger import CostLedger, GATE_BOOKING_HISTORY_NAME, LedgerUnavailable
 from scripts.build_targets import target_config
 from scripts.lib import conf, file_lock
 from scripts.lib.atomic_file import sync_folder, temporary_target
@@ -189,7 +191,7 @@ def walk_failed(error: OSError) -> None:
     raise error
 
 
-def stage_file(source: BinaryIO, output: BinaryIO, relative: PurePosixPath) -> str:
+def stage_file(source: BinaryIO, output: BinaryIO | None, relative: PurePosixPath) -> str:
     digest = sha256()
     overlap = b""
     while block := source.read(READ_BLOCK_SIZE):
@@ -199,8 +201,46 @@ def stage_file(source: BinaryIO, output: BinaryIO, relative: PurePosixPath) -> s
                 raise BackupRefused(f"{str(relative)!r} matches {pattern.pattern.decode('ascii')}")
         overlap = content[-SECRET_SCAN_OVERLAP:]
         digest.update(block)
-        _ = output.write(block)
+        if output is not None:
+            _ = output.write(block)
     return digest.hexdigest()
+
+
+def stage_gate_history(source: Path, source_fd: int, target: Path) -> str:
+    """Make and scan one standalone SQLite snapshot."""
+    relative = PurePosixPath(GATE_BOOKING_HISTORY_NAME)
+    name = relative.name
+    try:
+        original = os.stat(name, dir_fd=source_fd, follow_symlinks=False)
+        if not stat.S_ISREG(original.st_mode):
+            raise BackupRefused("the gate history must be a regular file")
+        uri = (source / name).absolute().as_uri() + "?mode=ro"
+        with private_file(target):
+            pass
+        with (closing(sqlite3.connect(uri, uri=True)) as live,
+              closing(sqlite3.connect(target)) as staged):
+            live.backup(staged)
+            _ = staged.execute("PRAGMA journal_mode=DELETE").close()
+        current = (source / name).stat(follow_symlinks=False)
+        if not os.path.samestat(original, current):
+            raise BackupRefused("the gate history changed files during the backup")
+    except (OSError, sqlite3.Error) as error:
+        raise BackupRefused(f"cannot copy the gate history: {error}") from error
+    with target.open("rb") as snapshot_file:
+        return stage_file(snapshot_file, None, relative)
+
+
+def check_gate_pair(folder: Path) -> None:
+    book = CostLedger(folder)
+    if book.requires_gate_history():
+        try:
+            _ = book.read_snapshot()
+        except LedgerUnavailable as error:
+            raise BackupRefused(f"the gate ledger and history do not match: {error}") from error
+    elif (folder / GATE_BOOKING_HISTORY_NAME).exists():
+        raise BackupRefused("the gate history requires a version 3 cost ledger")
+    elif book.path.exists():
+        _ = book.read_snapshot()
 
 
 def snapshot(settings: BackupSettings, staged_files: Path) -> BackupManifest:
@@ -208,6 +248,8 @@ def snapshot(settings: BackupSettings, staged_files: Path) -> BackupManifest:
     manifest: BackupManifest = {"files": {}}
     source = os.open(settings.source, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     excluded_trees = tuple(pattern for pattern in settings.exclude if pattern[-1] == "**")
+    history = (GATE_BOOKING_HISTORY_NAME,)
+    history_names = (history, *((GATE_BOOKING_HISTORY_NAME + suffix,) for suffix in ("-journal", "-wal", "-shm")))
     try:
         for folder, subfolders, names, directory in os.fwalk(".", dir_fd=source, onerror=walk_failed):
             subfolders[:] = [
@@ -218,7 +260,7 @@ def snapshot(settings: BackupSettings, staged_files: Path) -> BackupManifest:
             ]
             for name in names:
                 relative = PurePosixPath(folder, name)
-                if (temporary_target(name) is not None
+                if (relative.parts in history_names or temporary_target(name) is not None
                         or not any(matches(relative.parts, pattern) for pattern in settings.include)
                         or any(matches(relative.parts, pattern) for pattern in settings.exclude)):
                     continue
@@ -232,6 +274,17 @@ def snapshot(settings: BackupSettings, staged_files: Path) -> BackupManifest:
                     staged.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                     with private_file(staged) as output:
                         manifest["files"][relative.as_posix()] = stage_file(file, output, relative)
+        # History commits before the ledger. Read the ledger first and validate the pair.
+        book = CostLedger(staged_files)
+        requires_history = book.requires_gate_history()
+        if not book.path.is_file() and os.path.lexists(settings.source / GATE_BOOKING_HISTORY_NAME):
+            raise BackupRefused("the gate history requires a readable cost ledger")
+        if (requires_history
+                and any(matches(history, pattern) for pattern in settings.include)
+                and not any(matches(history, pattern) for pattern in settings.exclude)):
+            manifest["files"][GATE_BOOKING_HISTORY_NAME] = stage_gate_history(
+                settings.source, source, staged_files / GATE_BOOKING_HISTORY_NAME)
+        check_gate_pair(staged_files)
     finally:
         os.close(source)
     return manifest
@@ -376,7 +429,8 @@ def run(state: Path) -> int:
                 _ = notify(push_texts.user_send_argv(push, key=ALERT_KEY, self_clearing=True, send_script=send_script))
             return 1
         if not alert.is_symlink() and alert.is_file() and notify(session_send.send_argv(
-                "retire", "--to", "user", "--from", ALERT_SENDER, "--key", ALERT_KEY, send_script=send_script)):
+                "retire", "--to", "user", "--from", ALERT_SENDER, "--key", ALERT_KEY, send_script=send_script,
+                urgent=False)):
             alert.unlink(missing_ok=True)
         return 0
 
@@ -404,6 +458,7 @@ def restore(archive: Path, destination: Path, source: Path) -> None:
             stage = Path(temporary) / "files"
             stage.mkdir(mode=0o700)
             extract_archive(data, stage)
+            check_gate_pair(stage)
             os.rename(stage, destination)
 
 

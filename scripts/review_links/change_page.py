@@ -2145,8 +2145,9 @@ def change_content(row: dict[str, str], content: str) -> str:
     return '<div class="change-text">' + content + '</div>' + thumbnail
 
 
-def document(content: str, title: str = TITLES["changes"]) -> bytes:
-    return ('''<!doctype html>
+def document(content: str, title: str = TITLES["changes"], *, wide: bool = False) -> bytes:
+    main = '<main class="page-wide">' if wide else '<main>'
+    page = ('''<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>''' + html.escape(title) + '''</title><style>
 :root{color-scheme:light dark;font:17px/1.55 system-ui,sans-serif}
@@ -2164,9 +2165,10 @@ section+section{border-top:1px solid #8886;margin-top:36px;padding-top:28px}
 form{margin-top:16px}label,textarea{display:block}textarea{box-sizing:border-box;width:100%;font:inherit;margin:8px 0 16px;resize:vertical}
 button{font:inherit;min-height:44px;max-width:100%;margin:0 8px 8px 0;padding:6px 12px;background:light-dark(#f2f2f2,#303030);color:CanvasText;border:1px solid light-dark(#707070,#a0a0a0)}button[aria-pressed=true]{outline:2px solid currentColor}
 summary{min-height:44px;align-content:center;cursor:pointer}button:focus-visible,summary:focus-visible,textarea:focus-visible,select:focus-visible{outline:2px solid currentColor;outline-offset:2px}
-</style><style>''' + page_frame.COPY_STYLE + '''</style></head><body><main>''' + content
+</style><style>''' + page_frame.COPY_STYLE + '</style></head><body>' + main + content
         + "</main><script>" + page_frame.ZOOM_SCRIPT + page_frame.COPY_SCRIPT + "</script><script>"
         + page_frame.CONSOLE_READY_SCRIPT + "</script></body></html>").encode("utf-8")
+    return page_frame.complete_detail(page)
 
 
 # The static style and script that `document` puts around each page, for `page_version.script_version`.
@@ -2393,6 +2395,25 @@ def review_question_failed(status: DeliveryStatus, page: ReviewPage, row: str,
         return current.attempt == failed["attempt"]
     # Older change records can discard the intent after a failure alert.
     return re.fullmatch(r"C\d+", row) is not None
+
+
+def command_filer_html(filer: new_item_dialog.StaffFiler | new_item_dialog.SessionFiler,
+                       names: staff_names.StaffNames) -> str:
+    if isinstance(filer, new_item_dialog.StaffFiler):
+        return names.html(filer.staff_id, names.members.page_name(filer.staff_id, filer.staff_id))
+    return html.escape(filer.label)
+
+
+def command_filing_source_html(filing: new_item_dialog.CommandFiling, names: staff_names.StaffNames) -> str:
+    label = command_filer_html(filing.filer, names) + new_item_dialog.COMMAND_SOURCE
+    return label + (html.escape(new_item_dialog.NATE_WORDS_SOURCE) if filing.words is new_item_dialog.FilingWords.NATE else "")
+
+
+def filing_words_heading(heading: str, filing: new_item_dialog.CommandFiling | new_item_dialog.NoCommandFiling,
+                         names: staff_names.StaffNames) -> str:
+    if isinstance(filing, new_item_dialog.CommandFiling) and filing.words is new_item_dialog.FilingWords.FILER:
+        return "Words from " + command_filer_html(filing.filer, names)
+    return heading
 
 
 def question_html(question: NoQuestion | OpenQuestion | AnsweredQuestion, *, failed: bool = False,
@@ -2663,21 +2684,26 @@ ConsoleWordsOutcome = send_result.ConfirmedSendOutcome | send_result.Unconfirmed
 
 
 def console_words_outcome(recipient: str, sender: str, message: str, key: str, recipient_key: str,
-                          *options: str, staff_delivery: bool = False, urgent: bool = True) -> tuple[ConsoleWordsOutcome, str]:
+                          *options: str, staff_delivery: bool = False, urgent: bool = True,
+                          accept_handoff: bool = False) -> tuple[ConsoleWordsOutcome, str]:
     """Send the user's words urgently and check session delivery."""
     outcome, error = unrouted_alert.message_outcome(
         recipient, sender, message, *options, *review_send_options(key, recipient_key, urgent=urgent),
         *(("--delivery-id", key) if staff_delivery else ()))
     if isinstance(outcome, send_result.ConfirmedSendOutcome):
         header = outcome.header
-        if header.outcome == "kept" or (header.outcome == "skipped" and " is already held for " in header.detail):
-            return UnprovedDelivery("The message is still held."), error
+        if (wait := send_result.handoff_wait(header)) is not None:
+            if accept_handoff:
+                return outcome, error
+            if wait is not send_result.HandoffWait.QUEUED:
+                return UnprovedDelivery("The message is still held."), error
         if header.outcome == "skipped":
             detail = header.detail.partition(": ")[2] if header.detail.startswith("on ") else header.detail
-            if staff_delivery:
-                from scripts.message.send import is_once_accepted_skip
+            if staff_delivery or accept_handoff:
+                from scripts.message.send import is_key_window_skip, is_once_accepted_skip
 
-                if is_once_accepted_skip(detail):
+                if (staff_delivery and is_once_accepted_skip(detail)
+                        or accept_handoff and is_key_window_skip(detail, key)):
                     return outcome, error
             if not detail.startswith("postmaster confirmed delivery of entry "):
                 # A repeat-window skip can also match a queued copy.
@@ -2708,7 +2734,8 @@ class FinalSendFailure(RuntimeError):
 
 
 def send_message(recipient: str, sender: str, message: str, *, key: str = "",
-                 recipient_key: str = "", review_ask: str = "", purpose: Literal["console words", "alert"] = "console words"
+                 recipient_key: str = "", review_ask: str = "", purpose: Literal["console words", "alert"] = "console words",
+                 staff_delivery: bool = False, on_handoff: Callable[[send_result.HandoffWait], None] | None = None
                  ) -> Literal["skipped", "pending"] | None:
     if not key:
         unrouted_alert.send_message(recipient, sender, message)
@@ -2716,13 +2743,17 @@ def send_message(recipient: str, sender: str, message: str, *, key: str = "",
     outcome: ConsoleWordsOutcome
     if purpose == "console words":
         options = ("--review-ask", review_ask) if review_ask else ()
-        outcome, error = console_words_outcome(recipient, sender, message, key, recipient_key, *options)
+        outcome, error = console_words_outcome(recipient, sender, message, key, recipient_key, *options,
+                                               staff_delivery=staff_delivery, accept_handoff=on_handoff is not None)
     else:
         outcome, error = unrouted_alert.message_outcome(recipient, sender, message, *review_send_options(key, recipient_key))
     # No result header can follow a delivery, and another sender of the key can still deliver it.
     if (isinstance(outcome, (UnprovedDelivery, send_result.UnconfirmedSendOutcome))
             or outcome.header.outcome == "retry"):
         return "pending"
+    if on_handoff is not None and (wait := send_result.handoff_wait(outcome.header)) is not None:
+        on_handoff(wait)
+        return "skipped" if outcome.header.outcome == "skipped" else None
     result = outcome.header.outcome
     if result in ("skipped", "pending"):
         return result
@@ -2964,7 +2995,7 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
         production = change_review.production_doc(production_name)
         with change_review.checked_review_write(page.review_list, status.root, lambda: None):
             current = answer_row(page, row_id)
-            recorded = change_review.linked_verdict(current) if linked is not None else current.get('Verdict')
+            recorded = change_review.linked_verdict_words(current) if linked is not None else current.get('Verdict')
             if recorded == verdict and (linked is None or outcome != 'not works'):
                 cancel_preparation()
                 return repeated_verdict_delivery(status, message_page, row_id, show_delivery_result)
@@ -3944,7 +3975,7 @@ def recover_verdict_cleanups(status: DeliveryStatus, intents: tuple[Path, ...],
                         saved = any(row['#'] == cleanup.row and row['Verdict'] == cleanup.verdict for row in snapshot.reviewed)
                     else:
                         saved = any(row['#'] == cleanup.row and
-                                    change_review.linked_verdict(row, attempt=target.attempt) == cleanup.verdict
+                                    change_review.linked_verdict_for_attempt(row, target.attempt) == cleanup.verdict
                                     for row in (*snapshot.pending, *snapshot.reviewed))
                     if not saved:
                         intent.unlink(missing_ok=True)
@@ -4017,8 +4048,9 @@ def recover_pending(status: DeliveryStatus, *,
                         continue
                     verdict = row.get('Verdict', '')
                     if isinstance(intent := decoded.verdict, DeliveryIntent) and intent.attempt.startswith('list-'):
-                        verdict = change_review.linked_verdict(answer_row(ReviewPage(listing, listing, (row['#'],), ''),
-                                                                        row['#']), attempt=intent.attempt)
+                        verdict = change_review.linked_verdict_for_attempt(
+                            answer_row(ReviewPage(listing, listing, (row['#'],), ''), row['#']), intent.attempt,
+                        )
                         if not verdict:
                             page = ReviewPage(listing, listing, (row['#'],), '')
                             status.clear_locked(page, row['#'], decoded, 'verdict')

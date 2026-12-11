@@ -49,7 +49,7 @@ def _placement_startup_lock() -> int | None:
         os.execve(sys.executable, sys.orig_argv, environment)
 
 
-_PLACEMENT_STARTUP_LOCK = _placement_startup_lock()
+_startup_move_lock = _placement_startup_lock()
 
 try:
     with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
@@ -77,6 +77,8 @@ from scripts.lib import conf, process_stat
 from scripts.lib.atomic_file import atomic_sample, write_text_atomic
 
 BUILDS_SESSION = "builds"
+ITEM_ENV = "BUILDLOG_ITEM"
+ITEM_SOURCE_ENV = "BUILDLOG_ITEM_SOURCE"
 LAUNCH_WAIT_LIMIT_REASON = "launch wait limit reached without admission"
 LOADED_ADMISSION_CODE_VERSION = os.environ.get("BUILDLOG_ADMISSION_CODE_VERSION") or admission_code.admission_code_version()
 
@@ -980,6 +982,14 @@ def _call(request: wire.Request, on_wait: Callable[[wire.Wait], None],
         reason = nested_reservation_reason()
         if reason:
             return refuse(reason)
+        try:
+            if isinstance(request, wire.ServiceEstimateRequest):
+                if request.item is None and (item := _request_item()) is not None:
+                    request = replace(request, item=item)
+            elif request.identity.item is None and (item := _request_item()) is not None:
+                request = replace(request, identity=replace(request.identity, item=item))
+        except ValueError as error:
+            return refuse(str(error), checker=True)
     acquisition = _is_placement_control(request) or isinstance(request, (wire.AdmitRequest, wire.ServiceEstimateRequest, wire.LaunchRequest,
         wire.BuildHistoryRequest, wire.PlacementRequest, wire.PrerequisiteReport))
     retry = _ACQUISITION_RETRY.get() if acquisition else None
@@ -1007,6 +1017,9 @@ def _call(request: wire.Request, on_wait: Callable[[wire.Wait], None],
             reply = _run_admission(request, on_wait, refresh, attempt, retry, resolved, refuse)
         else:
             reply = _control_reply(request, retry, resolved, refuse)
+        if (isinstance(request, wire.PlacementRequest) and isinstance(reply, (wire.Assignment, wire.LocalPlacementGranted))
+                and reply.item is None and request.identity.item is not None):
+            reply = replace(reply, item=request.identity.item)
         if not report_refusal and not isinstance(reply, wire.Refused) and isinstance(resolved, records.MemoryConfig):
             records.warn_configuration_diagnostics(resolved.diagnostics)
         return reply
@@ -1712,6 +1725,21 @@ def reload_service(session: str, words: str) -> wire.Ok | wire.Refused:
                                               lambda waiting: None, report_refusal=False))
 
 
+def _view_after_reload() -> records.QueueRead | wire.CloudQueueRead:
+    """Read the queue from the new service, which answers only when it is ready."""
+    from scripts.build_queue import admission_protocol as wire, admission_records as records
+
+    configuration = records.read_memory_config()
+    deadline = CLOCK.monotonic() + configuration.unreachable_limit_seconds
+    while True:
+        try:
+            return view()
+        except wire.AdmissionUnavailable:
+            if CLOCK.monotonic() >= deadline:
+                raise
+            CLOCK.sleep(configuration.query_timeout_seconds)
+
+
 def _print_reload(words: str | wire.WordsNotGiven) -> int:
     """Reload the service, then show the reload time and the queue counts before and after it."""
     from scripts.build_queue import admission_records as records
@@ -1731,7 +1759,7 @@ def _print_reload(words: str | wire.WordsNotGiven) -> int:
         print(f"Refused: {answer.reason}.", file=sys.stderr)
         return 2
     # The old process answers nothing after it accepts the reload, so this answer comes from the new code.
-    after = view().view
+    after = _view_after_reload().view
     seconds = CLOCK.monotonic() - started
     zone = user_zone.user_zone()
     revision = subprocess.run(["git", "-C", str(Path(__file__).resolve().parents[2]), "rev-parse", "--short=10", "HEAD"],
@@ -2081,7 +2109,7 @@ class WaitOutput:
             label = snapshot_codec.wait_line_name(blocker.get("unit", ""), blocker.get("session_name", ""),
                 blocker.get("folder", ""), what, fallback_name=cause.head_name)
             # The service omits the free-memory phrase for a blocker in place one.
-            phrase = snapshot.blocker_phrase or (records.FREE_MEMORY_WAIT if reply.text == "behind #1" else "")
+            phrase = snapshot.blocker_phrase or (records.LOCAL_MEMORY_WAIT if reply.text == "behind #1" else "")
             reasons = (records.blocking_waiter_text(label, phrase),)
         else:
             reasons = wait_reasons(snapshot)
@@ -2257,13 +2285,31 @@ def end_step_plan(run: wire.RunIdentity) -> None:
         pass
 
 
+def _request_item(item: records.ItemRecord | str | None = None) -> records.ItemRecord | None:
+    if item is None:
+        item = os.environ.get(ITEM_ENV)
+        if not item:
+            return None
+        source = os.environ.get(ITEM_SOURCE_ENV, "SUBMITTED")
+    elif isinstance(item, str):
+        source = "SUBMITTED"
+    else:
+        if item.source == "MISSING":
+            raise ValueError("Use --item L<number> to name the List item.")
+        return item
+    from scripts.build_queue.admission_records import ItemRecord
+
+    return ItemRecord.from_source(item, source)
+
+
 def step_request(argv: list[str], cwd: str, owner: wire.Owner, since: float, sidecar: str,
                  episode: str, profile: records.InferFromArgv | wire.Profile | InferProfileAtUse = INFER_PROFILE_AT_USE,
-                 *, run: wire.RunIdentity | wire.NoRun = wire.NO_RUN
+                 *, run: wire.RunIdentity | wire.NoRun = wire.NO_RUN, item: records.ItemRecord | str | None = None
                  ) -> wire.AdmitRequest:
     from scripts.build_queue import step_estimator, admission_records as records
     from scripts.buildlog import store
 
+    recorded_item = _request_item(item)
     if isinstance(run, wire.NoRun):
         run = parse_run_identity(os.environ.get("BUILDLOG_RUN", ""))
     plan = caller_step_plan()
@@ -2282,7 +2328,8 @@ def step_request(argv: list[str], cwd: str, owner: wire.Owner, since: float, sid
     call = os.environ.get("BUILDLOG_CALL_ID", "")
     caller = records.request_owner(estimate.profile.worktree or os.getcwd())
     refuse_unowned(caller)
-    identity = replace(owned_identity(estimate.profile.step, estimate.profile.worktree, caller), verify=verify_call())
+    identity = replace(owned_identity(estimate.profile.step, estimate.profile.worktree, caller),
+                       verify=verify_call(), item=recorded_item)
     if isinstance(estimate.profile, records.ProgramProfile):
         identity = replace(identity, folder=estimate.profile.worktree)
     return wire.AdmitRequest(episode, owner, tuple(argv), cwd, since, sidecar,
@@ -2351,7 +2398,7 @@ def down_alert() -> int:
         message = (f"The build queue service has not answered for {configuration.silence_seconds:g} seconds. Builds wait.\n"
                    "The service restarts by itself. Read journalctl -u build-admission.service.\n"
                    f"If the user must act, push the phone with this command: {restart}")
-        session_outcome = send(session_send_argv(BUILDS_SESSION, sender="build-admission", lint_settings=settings), message)
+        session_outcome = send(session_send_argv(BUILDS_SESSION, sender="build-admission", lint_settings=settings, urgent=False), message)
         release_outcomes = ("failed", "refused", "retry")
         retained = session_outcome not in release_outcomes
         if session_outcome not in ("sent", "kept"):
@@ -2411,6 +2458,7 @@ class ClientArguments(argparse.Namespace):
     gpu_test_targets: str = ""
     region: str = ""
     run: str = ""
+    item: str | None = None
     parent_episode: str = ""
     call_started: float = 0.0
     assignment_file: Path = Path()
@@ -2446,7 +2494,29 @@ def _print_placement_refusal(reason: str) -> int:
     return 2
 
 
+# The modules place-step loads after startup; the move lock covers their load, never a wait (List 617).
+PLACEMENT_MODULES = (
+    "scripts.aws_target.gate_pin", "scripts.build_hold.override_guard", "scripts.build_hold.owning_session",
+    "scripts.build_queue.admission_protocol", "scripts.build_queue.admission_records", "scripts.build_queue.placement",
+    "scripts.build_queue.step_estimator", "scripts.build_targets.build_targets", "scripts.buildlog.step_context",
+    "scripts.buildlog.store", "scripts.lib.build_steps", "scripts.lib.limit_stops", "scripts.lib.ssh_command",
+    "scripts.lint.tmp_sweep",
+)
+
+
+def _release_placement_startup_lock() -> None:
+    """Load the place-step modules, then free the checkout move lock before the first service call."""
+    global _startup_move_lock
+    if _startup_move_lock is None:
+        return
+    for module in PLACEMENT_MODULES:
+        _ = import_module(module)
+    os.close(_startup_move_lock)
+    _startup_move_lock = None
+
+
 def _place_step(args: ClientArguments, output: WaitOutput) -> int:
+    _release_placement_startup_lock()
     output.local_reason = args.local_reason or output.local_reason
     if args.command == "cancel-placement":
         from scripts.build_queue import placement, admission_records as records
@@ -2522,7 +2592,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
                 already_queued = already_queued or assigned.assignment.episode == episode
         def refresh_local() -> wire.AdmitRequest:
             return step_request(step_argv, os.getcwd(), wire.Owner(args.pid, start), args.since,
-                                args.sidecar, episode, run=parse_run_identity(args.run))
+                                args.sidecar, episode, run=parse_run_identity(args.run), item=args.item)
 
         cargo_folder: placement.CargoFolder | placement.NoCargoFolder = placement.NoCargoFolder()
         if args.cargo_folder is not None:
@@ -2583,12 +2653,6 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
                 if args.parent_episode else placement.NormalStep(),
             route=(route := constrained_step_route(asked_route, constraints)),
             local_from_configuration=route != asked_route)
-        if _PLACEMENT_STARTUP_LOCK is not None:
-            # Load the dependencies of cancellation, socket lookup, and estimate refresh.
-            for module in ("scripts.build_queue.admission_protocol", "scripts.build_hold.override_guard",
-                           "scripts.lint.tmp_sweep"):
-                _ = import_module(module)
-            os.close(_PLACEMENT_STARTUP_LOCK)
         if args.request_file is not None:
             write_text_atomic(args.request_file, wire.encode_request(request), new_file_mode=0o600)
             return 0
@@ -2710,6 +2774,7 @@ def main(argv: list[str] | None = None) -> int:
     for name in ("episode", "repo-root", "package", "kind", "source-key", "target", "session-id", "run", "sidecar", "parent-episode"):
         _ = placement_parser.add_argument("--" + name, default="")
     _ = placement_parser.add_argument("--region", default="")
+    _ = placement_parser.add_argument("--item", metavar="LNNNN")
     _ = placement_parser.add_argument("--gpu-test-targets", default="")
     _ = placement_parser.add_argument("--cargo-folder", type=Path)
     _ = placement_parser.add_argument("--pid", type=int, default=os.getppid())

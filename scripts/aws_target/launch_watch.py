@@ -208,7 +208,7 @@ def _notice(key: str, cause: OpenCause) -> str:
 
 
 def send_notice(receiver: str, text: str, key: str, *, timeout: float) -> bool:
-    command = session_send_argv(receiver, sender="AWS launch watch", once_key=key)
+    command = session_send_argv(receiver, sender="AWS launch watch", once_key=key, urgent=False)
     try:
         result = subprocess.run(command, input=text, text=True, capture_output=True,
                                 timeout=timeout, check=False)

@@ -68,7 +68,7 @@ from scripts.build_queue.system_clock import SystemClock as SystemClock
 from scripts.lint import memory_admit as gate
 from scripts.message.owner_role import OWNER_NOT_RECORDED
 from scripts.build_hold import override_guard
-from scripts.production import staff
+from scripts.production import duty_alert, staff
 
 from scripts.buildlog import repository, store
 from scripts.lib import test_phase
@@ -542,7 +542,7 @@ def send_admission_alert(recipient: str, message: str, *, once_key: str = "") ->
 
     try:
         settings = conf.read("lint")
-        command = session_send_argv(recipient, sender="build-admission", lint_settings=settings, once_key=once_key)
+        command = session_send_argv(recipient, sender="build-admission", lint_settings=settings, once_key=once_key, urgent=False)
         result = run_admission_sender(command, message=message,
                                       timeout=send_budget.seconds(settings.number("sweep_sender_timeout_seconds")))
         if result.returncode in (send_result.EXIT["sent"], send_result.EXIT["queued"]):
@@ -551,6 +551,11 @@ def send_admission_alert(recipient: str, message: str, *, once_key: str = "") ->
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         print(f"memory admission: alert to {recipient} failed: {error}", file=sys.stderr)
     return False
+
+
+def reading_alert_recipient() -> duty_alert.Recipient:
+    """The staff row that holds the build reading alert duty (List 303, List 2578)."""
+    return duty_alert.recipient(staff.Duty.BUILD_READING_ALERTS)
 
 
 def deliver_reading_alert(sender: AdmissionAlertSend, claimed: outage_alerts.AlertClaim,
@@ -564,10 +569,11 @@ def deliver_reading_alert(sender: AdmissionAlertSend, claimed: outage_alerts.Ale
                "Restore the reading on natedev. Admission holds starts until the reading works.")
     delivered = False
     try:
-        if sender.send("natedev", message):
+        target = reading_alert_recipient()
+        if sender.send(target.address, target.message(message)):
             outage_alerts.delivered(claimed)
             delivered = True
-    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+    except (OSError, ValueError, subprocess.TimeoutExpired, conf.Unusable, staff.StaffUnreadable) as error:
         print(f"memory admission: reading alert failed: {error}", file=sys.stderr)
     finally:
         if not delivered:
@@ -952,6 +958,7 @@ class WaiterPlace:
     # The saved job start keeps the place of a CI step through a service restart.
     ci_job_start: records.CiJobStart = field(default=records.NO_JOB_START, kw_only=True)
     lost_launch_at: float | NoLostLaunch = field(default=NoLostLaunch(), kw_only=True)
+    item: records.ItemRecord | None = field(default=None, kw_only=True)
 
 
 def waiter_place(row: records.Waiter, episode: str, *, run: wire.RunIdentity | wire.NoRun = wire.NO_RUN
@@ -960,7 +967,8 @@ def waiter_place(row: records.Waiter, episode: str, *, run: wire.RunIdentity | w
     return WaiterPlace(wire.Owner(row["pid"], row["start_time"]), row["since"], episode,
         row.get("priority_since", OrderNotStarted()), row.get("token_left_at", TokenNotLeft()),
         queue_identity=gate.queue_life_identity(row), move_id=row.get("move_id", ""),
-        ci_runner=row.get("ci_runner", ""), run=run, ci_job_start=records.waiter_job_start(row))
+        ci_runner=row.get("ci_runner", ""), run=run, ci_job_start=records.waiter_job_start(row),
+        item=row.get("item"))
 
 
 @dataclass(frozen=True)
@@ -1103,6 +1111,8 @@ def reservation_row(record: ReservationRecord) -> records.Reservation:
         row["slot_staff"] = record.slot_staff
     if isinstance(record.gate_job, StepJob):
         row["job"] = record.gate_job
+    if "item" in record.queue_waiter:
+        row["item"] = record.queue_waiter["item"]
     if isinstance(record.plan, records.StepPlan):
         row["step_plan"] = record.plan
     if record.plan_ended:
@@ -1749,7 +1759,7 @@ def read_system(plan: SystemReadingPlan, readings: Readings, proc: Proc, clock: 
         memory = records.UnownedSliceMemory(used, swap_bytes=swap,
             pid=run.pid, activity=replace(evidence, run=live_run, session_name=caller.name))
         between.append(records.RunningStep(caller.session_id, caller.name, "between steps",
-            evidence.folder, 0, memory, live_run, live_run.started_at, pid=run.pid, unit=caller.unit))
+            evidence.folder, 0, memory, live_run, live_run.started_at, pid=run.pid, unit=caller.unit, item=place.item))
     host = readings.host()
     # Retain all pressure values so a pending policy can use the same reading.
     pressure_policy = replace(plan.config.policy,
@@ -3915,6 +3925,8 @@ class AdmissionServer:
                 grant = self.reservations.get(place.episode)
                 row: records.Waiter = (grant.queue_waiter if grant is not None else
                     {**place.queue_identity, "need": 0, "ci_runner": place.ci_runner})
+                if grant is None and place.item is not None:
+                    row["item"] = place.item
                 if isinstance(place.ci_job_start, records.JobStart):
                     row = {**row, "ci_job_start": place.ci_job_start}
                 ranked = gate.rank_waiter({**row, "move_id": place.move_id,
@@ -4344,10 +4356,14 @@ class AdmissionServer:
             line = current.unit_place
             if isinstance(line, status_wire.UnitPlace) and not set(machines) <= set(line.machines):
                 named = tuple(dict.fromkeys((*line.machines, *machines)))
-                self.run_places[key] = replace(current, unit_place=replace(line, machines=named))
+                line = replace(line, machines=named)
+            item = row.get("item", current.item)
+            if line is not current.unit_place or item != current.item:
+                self.run_places[key] = replace(current, unit_place=line, item=item)
         elif self._run_alive(run):
             new = wire.RunPlace(run, row["since"], request.owner, request.identity.unit,
-                                session_id=request.identity.session_id, folder=request.identity.folder)
+                                session_id=request.identity.session_id, folder=request.identity.folder,
+                                item=row.get("item"))
             job = records.run_job_name(request.identity.job, request.identity.verify)
             self.run_places[key] = self._take_place(new, row, profile_repository_name(request.profile), job, machines,
                                                     request.identity.replaces)
@@ -4741,6 +4757,8 @@ class AdmissionServer:
         }
         if isinstance(place, WaiterPlace) and place.episode == request.episode and place.move_id:
             row["move_id"] = place.move_id
+        item = place.item if isinstance(place, WaiterPlace) and place.episode == request.episode else None
+        row["item"] = item or identity.item or records.MISSING_ITEM
         if isinstance(request, wire.AdmitRequest) and request.memory_kill_retry:
             row["memory_kill_retry"] = True
             row["need"] = max(row["need"], self._killed_peak(request.run))
@@ -4803,6 +4821,16 @@ class AdmissionServer:
             return self.system_reader.latest.lifetimes.get(record.episode, gate.LiveOwnerProcess())
         return self.proc.lifetime(reservation_row(record), self._live(record.owner))
 
+    def _keep_charge_use(self, episode: str, record: ReservationRecord, phase: records.TestPhaseStarted,
+                         now: float) -> None:
+        """Keep the test-phase charge this pass uses, so the history row shows it."""
+        charge = gate.test_phase_charge(phase)
+        if isinstance(record.charge_use, dict) and record.charge_use["bytes"] == charge:
+            return
+        self.reservations[episode] = replace(record, charge_use={"bytes": charge, "selected_at": now,
+            "reservation_id": record.reservation_id, "need": gate.test_phase_need_record(phase.need)})
+        self.persist()
+
     def _inputs(self, config: records.MemoryConfig, profile_rank: int, profile_share: int,
                 sweep_seconds: float) -> AdmissionPassInputs:
         now = self.clock.now()
@@ -4839,6 +4867,8 @@ class AdmissionServer:
                 with retry_cleanup(Path(record.path)):
                     self._end(episode, record.ending if not isinstance(record.ending, NotEnding) else OwnerExited())
                 continue
+            if isinstance(memory, records.MeasuredMemory) and isinstance(memory.peak_history, records.TestPhaseStarted):
+                self._keep_charge_use(episode, record, memory.peak_history, now)
             resolve_reservation_repository(row, record)
             lifetime = evidence.lifetimes.get(episode, gate.LiveOwnerProcess())
             unscoped_direct = (not record.sidecar and episode not in self.placement_requests
@@ -5000,6 +5030,10 @@ class AdmissionServer:
         cutoff = inputs.now - step_estimator.HISTORY_DAYS * 86400
         for step in inputs.running:
             if not gate.running_has_reservation(step):
+                if step.step == "between steps" and step.item is None and isinstance(step.run, LiveBuildRun):
+                    place = self.run_places.get(records.run_owner(step.run.pid, step.run.start_time))
+                    if place is not None and place.item is not None:
+                        step = replace(step, item=place.item)
                 running.append(step)
                 continue
             row, step, use = next(attributed)
@@ -5404,7 +5438,7 @@ class AdmissionServer:
                         blocker_position = records.BLOCKER_EVIDENCE_UNAVAILABLE
                     blocker_phrase = records.blocking_wait_phrase(blocker.reason, waiting_steps,
                         follower_place=blocker_position, blocker_places=blocker_places)
-                    if text == "behind #1" and blocker_phrase == records.FREE_MEMORY_WAIT:
+                    if text == "behind #1" and blocker_phrase == records.LOCAL_MEMORY_WAIT:
                         blocker_phrase = ""
             reply = wire.Wait(reason, position, "" if floor_wait else label, text,
                 self._wait_snapshot(waiting, decision, inputs, config, reason, holder,
@@ -5601,7 +5635,8 @@ class AdmissionServer:
             waiter = record.queue_waiter
             identity = wire.Identity(waiter.get("session_id", ""), waiter.get("session_name", ""),
                 record.step, record.worktree, waiter.get("unit", ""), job=record.gate_job,
-                verify=waiter.get("verify", records.NotVerifyCall()), gate_targets=waiter.get("gate_targets"))
+                verify=waiter.get("verify", records.NotVerifyCall()), gate_targets=waiter.get("gate_targets"),
+                item=waiter.get("item"))
             sidecar = Path(record.sidecar)
             started_at = step_estimator.epoch(record.admitted_at)
             current = cloud_progress.read(sidecar) if record.sidecar else cloud_progress.NoCloudProgress()
@@ -5722,7 +5757,7 @@ class AdmissionServer:
                     assignment_target="mac-linux",
                     execution=execution_identity.ExecutionEvidenceUnavailable(GUEST_CLEANUP_UNCONFIRMED, now),
                     mac_placement=f"{assignment.episode}/{assignment.attempt}",
-                    what=_guest_slot_name(assignment, request)))
+                    what=_guest_slot_name(assignment, request), item=saved.item))
                 continue
             if request is None:
                 continue
@@ -5769,7 +5804,8 @@ class AdmissionServer:
                         title = f"{project} · {preparation_names.shown(job.step)}"
                     # Kill uses the local job from the reservation.
                     preparations[index] = replace(local_step, project=project, route=request.route,
-                                                  assignment_target=assignment.destination.target, what=title)
+                                                  assignment_target=assignment.destination.target, what=title,
+                                                  item=saved.item or identity.item or local_step.item)
                 continue
             permission = saved.permission
             consumed = current and indexed and isinstance(permission, placement.PermissionConsumed)
@@ -5824,7 +5860,8 @@ class AdmissionServer:
                     if (assignment.destination.provider == "mac" or confirmed is not None or cleanup_unconfirmed
                         or guest and consumed and assignment.episode in self.bumps.moves) else "",
                 what=identity.what,
-                owner_run=(_live_run(request.run) if isinstance(request.run, wire.RunIdentity) else NoLiveBuildRun())))
+                owner_run=(_live_run(request.run) if isinstance(request.run, wire.RunIdentity) else NoLiveBuildRun()),
+                item=saved.item or identity.item))
         if not remote and not preparations:
             return reading
 
@@ -5983,7 +6020,7 @@ class AdmissionServer:
                     project=gate.step_project(row.get("repository_name", "")), run=row.get("build_run", NoLiveBuildRun()),
                     route=records.waiter_route(row), verify=row.get("verify", records.NotVerifyCall()),
                     job=row.get("job", GATE_JOB_NOT_RECORDED), what=row.get("what", ""),
-                    gate_targets=row.get("gate_targets")))
+                    gate_targets=row.get("gate_targets"), item=row.get("item")))
                 continue
             candidates = self.placement_eligibility.get(request.episode, ()) if request is not None else ()
             targets = tuple(dict.fromkeys(item.destination.target for item in candidates
@@ -6002,7 +6039,7 @@ class AdmissionServer:
                 placement_candidates=candidates if "gate_targets" in row else (),
                 gate_targets=row.get("gate_targets"),
                 speculative_copy=request is not None and isinstance(request.purpose, placement.SpeculativeCopy),
-                took_place=took_place, what=row.get("what", ""),
+                took_place=took_place, what=row.get("what", ""), item=row.get("item"),
                 aws_gate_refusal=(self._aws_gate_refusal(request.episode, row.get("gate_targets"), providers, slots_used)
                                   if request is not None and isinstance(reason, records.HomeHeld)
                                   else records.NoAwsGateRefusal())))
@@ -8128,7 +8165,8 @@ done
                  else placement.NoProviderClaim())
         self.assignments[key] = records.SavedPlacementAssignment(assignment, provider=claim,
             assigned_settings_generation=placement.AssignedSettingsGeneration(evidence_key.configuration_generation),
-            remote_start_hold=hold, placement_candidates=self._placement_candidate_reading(request))
+            remote_start_hold=hold, placement_candidates=self._placement_candidate_reading(request),
+            item=request.identity.item or records.MISSING_ITEM)
         if self.lost_move_ids:
             place_key = _place_key(request.owner, request.since)
             place = self.places.get(place_key)
@@ -8325,7 +8363,8 @@ done
             if saved.assignment.destination.provider == "local":
                 replay = self.ledger[request.episode]
                 assert isinstance(replay.reply, wire.Admitted)
-                return wire.LocalPlacementGranted(saved.assignment, replay.reply, diagnostics, disk_exclusions, stale_hana)
+                return wire.LocalPlacementGranted(saved.assignment, replay.reply, diagnostics, disk_exclusions, stale_hana,
+                                                  item=saved.item or request.identity.item)
             if (isinstance(saved.permission, placement.PermissionConsumed)
                     or saved.assignment.destination.provider == "scaler"
                     and isinstance(saved.terminal_report, placement.TerminalAttemptReport)):
@@ -8343,7 +8382,8 @@ done
             if (is_mac_linux_guest(saved.assignment.destination)
                     and isinstance(setup := self.mac_linux_state, MacLinuxStateUnavailable)):
                 return wire.Refused(setup.reason)
-            return wire.Assignment(saved.assignment, diagnostics, disk_exclusions, stale_hana)
+            return wire.Assignment(saved.assignment, diagnostics, disk_exclusions, stale_hana,
+                                   item=saved.item or request.identity.item)
         terminal = [saved for saved in self.assignments.values() if isinstance(saved.state, placement.ClosedAssignment)
                     and saved.state.reason in ("completed", "cancelled")
                     and _placement_history_applies(saved, request)]
@@ -9131,7 +9171,8 @@ done
             self.pass_stale = True
         local = submitted.local
         sidecar = local.sidecar if is_hana_gpu_destination(destination) and isinstance(local, wire.LocalAdmissionContext) else ""
-        return wire.FirstAuthorization(assignment, reference, sidecar=sidecar)
+        return wire.FirstAuthorization(assignment, reference, sidecar=sidecar,
+                                       item=saved.item or submitted.identity.item)
 
     def _guest_took_no_run(self, saved: records.SavedPlacementAssignment, request: wire.ClaimFailure) -> bool:
         """A guest gate that consumed its launch permission took no run and ended.
@@ -9736,6 +9777,8 @@ done
                                               profile_repository_name(request.profile))) is not None:
                 return [refused]
             previous = self.placement_requests.get(request.episode)
+            if previous is None and (refused := _missing_item_refusal(request.identity.item)) is not None:
+                return [refused]
             if not self._placement_owner_live(request.owner):
                 if request.owner.host == self.host and not isinstance(self.system_reader, NoSystemReader):
                     pending = self.pending_coordinators.get(request.owner)
@@ -9757,7 +9800,8 @@ done
             if isinstance(identity, wire.Refused):
                 self.persist()
                 return [identity]
-            request = replace(request, identity=identity)
+            item = previous.identity.item if previous is not None else None
+            request = replace(request, identity=replace(identity, item=item or identity.item or records.MISSING_ITEM))
             if previous is not None:
                 request = replace(request, constraints=episode_constraints(previous.constraints, request.constraints))
             elif (isinstance(folder := request.constraints.cargo_folder, placement.CargoFolder)
@@ -10104,7 +10148,8 @@ done
             build_history_generation=lambda: records.BuildHistoryGeneration(self.build_history_generation),
             location=step_estimator.RepositoryLocation(request.repository, request.worktree))
         label = codec.ci_label(config.ci_label, request.runner, request.job)
-        identity = wire.Identity("", label, estimate.profile.step, request.worktree)
+        identity = wire.Identity("", label, estimate.profile.step, request.worktree,
+                                 item=request.item or records.MISSING_ITEM)
         return ServiceEstimatedAdmission(request.episode, request.owner, request.argv, request.cwd, request.since,
             request.sidecar, identity, records.NoCallRecord(), request.test_width, estimate.profile,
             isinstance(estimate.cache, records.FreshTest), route=request.route, code_version=request.code_version,
@@ -10366,6 +10411,8 @@ done
         configuration = (self.configuration if isinstance(request, (wire.ReleaseRequest, wire.TokenWaitRequest))
                          else self._take_configuration())
         if isinstance(request, (wire.AdmitRequest, wire.LaunchRequest)):
+            if (refused := _missing_item_refusal(request.identity.item)) is not None:
+                return self._mutation_reply(key, refused)
             if not self._live(request.owner):
                 return self._mutation_reply(key, wire.Refused("owner no longer exists"))
             if any(record.owner == request.owner for record in self.reservations.values()):
@@ -10389,7 +10436,7 @@ done
                 identity = self._source_identity(replace(request, identity=identity))
                 if isinstance(identity, wire.Refused):
                     return self._mutation_reply(key, identity)
-                request = replace(request, identity=identity)
+                request = replace(request, identity=replace(identity, item=identity.item or records.MISSING_ITEM))
             if (isinstance(request, wire.AdmitRequest) and isinstance(request.place, wire.CloudPlace)
                     and isinstance(group := request.place.group, status_wire.CloudGroup)):
                 if (refused := self._register_cloud_group(request.place, group, request.identity)) is not None:
@@ -11274,6 +11321,7 @@ done
                             self._send(connection, reply)
                     if self.stopped:
                         return
+                    _notify("WATCHDOG=1")
         configuration_changed = (any(descriptor == self.config_events for descriptor, _events in ready)
                                  and self._configuration_changed())
         if self.clock.monotonic() >= self.next_config_watch_retry:
@@ -11349,11 +11397,17 @@ done
                 self.connections[descriptor] = connection
                 self.epoll.register(descriptor, select.EPOLLIN)
                 readable.append((descriptor, connection))
+        # A burst of slow requests must not hold the loop past the watchdog: the rest stay
+        # ready in the level-triggered epoll for the next turn (builds 20:11 outage).
+        turn_ends = self.clock.monotonic() + half_watchdog_seconds()
         for descriptor, connection in readable:
+            if self.clock.monotonic() >= turn_ends:
+                return
             if self.connections.get(descriptor) is connection and not connection.finished:
                 self._connection_event(connection, select.EPOLLIN)
                 if self.stopped:
                     return
+                _notify("WATCHDOG=1")
 
     def start_reader(self) -> None:
         """Start the reader when a usable configuration exists."""
@@ -11375,8 +11429,7 @@ done
     def serve_forever(self) -> None:
         self.start()
         self.start_reader()
-        watchdog = int(os.environ.get("WATCHDOG_USEC", "0"))
-        timeout = watchdog / 2_000_000 if watchdog > 0 else float("inf")
+        timeout = half_watchdog_seconds()
         while not self.stopped:
             self.run_once(timeout)
 
@@ -11430,10 +11483,15 @@ done
         self.epoll.close()
 
 
+def half_watchdog_seconds() -> float:
+    """Half the systemd watchdog interval, the longest the loop may go without a ping; no watchdog has no limit."""
+    watchdog = int(os.environ.get("WATCHDOG_USEC", "0"))
+    return watchdog / 2_000_000 if watchdog > 0 else math.inf
+
+
 def _join_within_watchdog(threads: Sequence[threading.Thread]) -> None:
     """Join each thread by one shared deadline of half the watchdog interval; without a watchdog, wait for each."""
-    watchdog = int(os.environ.get("WATCHDOG_USEC", "0"))
-    deadline = time.monotonic() + watchdog / 2_000_000 if watchdog > 0 else math.inf
+    deadline = time.monotonic() + half_watchdog_seconds()
     for thread in threads:
         thread.join(None if math.isinf(deadline) else max(0.0, deadline - time.monotonic()))
         if thread.is_alive():
@@ -11452,6 +11510,21 @@ ADMISSION_CALLERS = {
     "offload.py": "mac_test/offload.py",
     "copy_watch.py": "mac_test/copy_watch.py",
 }
+
+def _missing_item_refusal(item: records.ItemRecord | None) -> wire.Refused | None:
+    if item is not None and item.item:
+        return None
+    from scripts.copies import copies
+
+    try:
+        _ = copies.unresolved_job_item(warn=False)
+    except copies.CopyError as error:
+        return wire.Refused(str(error))
+    except conf.Unusable:
+        # The configuration reader already reported the failure.
+        pass
+    return None
+
 
 def read_state(directory: Path) -> ServiceState:
     return parse_service_state((directory / "state.json").read_text())

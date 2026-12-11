@@ -56,6 +56,7 @@ from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.process_start import Gone, Started, Zombie, process_start
 from scripts.lib.socket_test_support import short_socket_address_examples
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import change_review, gate, promotion, staff
 from scripts.production.gate_modules import GateRefused, discover_test_modules
 from scripts.production.test_change_review import ProducerFixture
@@ -1401,6 +1402,61 @@ Path({str(marker)!r}).write_text(merge)
         admitted.assert_called_once()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(observed, ["fixture"])
+
+    def test_direct_checkpoint_gate_submits_its_recorded_delivery_item(self) -> None:
+        fixture_list_items(self.environment, 2467)
+        checkpoint = self.checkpoint_commit(
+            "Checkpoint work\n\nChange-Review: none — fixture\nChange-Review-Item: L2467")
+        self.environment.update(copies.item_environment(admission_records.MISSING_ITEM))
+        expected = admission_records.ItemRecord("L2467", "DELIVERY_RECORD")
+        assignment = placed("natedev")
+
+        @contextmanager
+        def admit(*_arguments: object, **_options: object) -> Generator[object]:
+            self.assertEqual(copies.inherited_job_item(), expected)
+            yield mock.Mock(spec=first_step.FirstStepAdmission, grant=first_step.InheritedGatePlacement(assignment))
+
+        def suites(*_arguments: object, **_options: object) -> gate.GateRun:
+            self.assertEqual(copies.inherited_job_item(), expected)
+            return gate.GateRun((), 0, 0, tests_reused=True)
+
+        with (mock.patch.object(gate, "run_suites", side_effect=suites) as run,
+              mock.patch.object(first_step, "gate_targets", return_value=caller_gate_targets(("natedev",))),
+              mock.patch.object(first_step, "admitted_run", side_effect=admit) as admitted,
+              mock.patch.object(gate, "current_gate_placement", side_effect=[gate.NO_GATE_ASSIGNMENT, assignment])):
+            result = self.run_gate("--phase", "2", checkpoint=checkpoint)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        admitted.assert_called_once()
+        run.assert_called_once()
+        self.assertIn("Change-Review-Item: L2467", self.git(self.checkout, "log", "-1", "--format=%B"))
+
+    def test_natedev_type_check_uses_the_configured_node_heap(self) -> None:
+        config = Path(self.environment["CONF_DIR"]) / "gate.conf"
+        _ = write_config_fixture(config, "type_checker_heap_mib=7168\n")
+        checker = self.bin / "node-options-checker"
+        self.write(checker, '#!/bin/sh\nprintf "%s\\n" "$NODE_OPTIONS" "0 errors, 0 warnings, 0 notes"\n')
+        checker.chmod(0o755)
+        self.environment["GATE_BASEDPYRIGHT"] = str(checker)
+        self.environment["NODE_OPTIONS"] = "--no-warnings"
+
+        result = self.run_gate("--types-only")
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("\n--no-warnings --max-old-space-size=7168\n", result.stdout)
+
+    def test_natedev_type_reservation_covers_the_configured_node_heap(self) -> None:
+        config = Path(self.environment["CONF_DIR"]) / "gate.conf"
+        _ = write_config_fixture(config, "type_checker_heap_mib=7168\n")
+        peaks = Path(self.environment["GATE_STATE_DIR"]) / "types_peak_mib.json"
+        gate.save_measures(peaks, {"scripts": 4500.0})
+
+        with mock.patch.object(gate.SampledRSSAdmission, "reserve", autospec=True,
+                               side_effect=gate.SampledRSSAdmission.reserve) as reserve:
+            result = self.run_gate("--types-only")
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        reserve.assert_called_once()
+        self.assertEqual(reserve.call_args.args[2], 7424)
 
     def test_only_a_main_checkpoint_push_submits_the_sweep(self) -> None:
         def publish_legacy(args: gate.GateArguments) -> Path:

@@ -253,10 +253,10 @@ Both callers read the value when they use it.
 
 ## gate.conf
 
-`nightly_result_push=on` sends the nightly result or the reason that the checks did not run.
-`off` disables both pushes. The user can remove this push later.
-`nightly_result_modules=8` limits the failed test modules named in a result push.
-Both values are read at use. The module limit must be a whole number of at least one.
+`nightly_result_push=on` enables the gate's nightly pushes.
+The gate sends one result push if a failed daily type check on `main` stays unassigned through the assignment window.
+The gate can also send a push if a nightly run on `main` ends without a result.
+The gate reads the setting before it sends either push. Use `off` to disable both.
 `memory_stop_reruns=1` sets the reruns alone after a module exceeds `gate_memory_limit_gib` from `build_admission.conf`.
 The gate reads the retry count at use. It must be a whole number of at least zero.
 Each memory stop sends sdlc the module, peak, limit, gate, and next action.
@@ -517,8 +517,12 @@ The gate reads `needs.claude-aws.claude_commands` and `cap.claude-aws.claude_com
 Hana routes read `needs.hana-gpu.*` and `cap.hana-gpu.*` from the same file.
 If the live file lacks one of these keys, the reader uses the value from the tested checkout.
 This also applies to `machines`, `test_machines`, and `cap.trial` in `cloud_gate.conf`.
-If `CONF_DIR` selects a fixture file, a missing key in that file causes a refusal.
+If `CONF_DIR` selects a fixture file, any key without repository fallback must exist in that fixture.
 An invalid live value also causes a refusal.
+The gate increases its slow-history runtime estimate by `estimate_headroom_percent`.
+If no plan fits in time, the gate checks again without headroom.
+A capacity or API refusal in the first pass prevents the second pass.
+The gate uses the checkout value when the installed file lacks this key.
 It uses the cheapest live Spot offer within the cap.
 List order breaks an exact price tie.
 Test machine trials use `test_machines` and `cap.trial=1.00`.
