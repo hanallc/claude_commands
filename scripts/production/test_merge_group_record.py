@@ -1,6 +1,7 @@
 """Test group records with private gate state."""
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import signal
@@ -11,7 +12,7 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import cast, final, override
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import merge_bisect as bisect, merge_group_record
@@ -72,6 +73,36 @@ class MergeGroupRecordTests(unittest.TestCase):
         members = tuple(_member(row, f"L{2467 + index}") for index, row in enumerate(rows))
         pinned = Pinned("integration", "destination", {"merge_tests": [["verify.sh", "test"]]}, _MAIN, _MAIN)
         return create(members, pinned)
+
+    def test_a_new_group_of_the_same_first_row_in_the_same_second_gets_its_own_id(self) -> None:
+        stamp = datetime(2026, 12, 10, 15, 8, 17, tzinfo=timezone.utc)
+        with patch.object(merge_group_record, "datetime", Mock(wraps=datetime, now=Mock(return_value=stamp))):
+            first = self._create(_A)
+            second = self._create(_A, _B)
+        self.assertEqual((first.group_id, second.group_id),
+                         (f"g-20261210T150817-{_A.commit[:8]}", f"g-20261210T150818-{_A.commit[:8]}"))
+
+    def test_active_groups_follow_the_claim_order_and_not_the_id_time(self) -> None:
+        # Repeated claims of one first row can give an earlier group an ID time after the clock.
+        stamp = datetime(2026, 12, 10, 15, 8, 17, tzinfo=timezone.utc)
+        with patch.object(merge_group_record, "datetime", Mock(wraps=datetime, now=Mock(return_value=stamp))):
+            earlier = self._create(_A)
+        later_stamp = datetime(2026, 12, 10, 15, 8, 16, tzinfo=timezone.utc)
+        with patch.object(merge_group_record, "datetime", Mock(wraps=datetime, now=Mock(return_value=later_stamp))):
+            later = self._create(_B)
+        self.assertLess(later.group_id[2:17], earlier.group_id[2:17])
+        self.assertEqual(list(merge_group_record.active()), [earlier.group_id, later.group_id])
+
+    def test_only_a_row_to_resolve_drops_its_saved_items(self) -> None:
+        members = tuple(dataclasses.replace(_member(row, item), items=(item,))
+                        for row, item in ((_A, "L5"), (_B, "L7")))
+        pinned = Pinned("integration", "destination", {"merge_tests": [["verify.sh", "test"]]}, _MAIN, _MAIN)
+        record = create(members, pinned)
+        inputs = {_A: (f"{members[0].line} --holds 1", "L5"), _B: (members[1].line, "L7")}
+        kept = record.update_member_inputs(inputs)
+        self.assertEqual([member.items for member in load(kept.group_id).members], [("L5",), ("L7",)])
+        changed = kept.update_member_inputs({**inputs, _A: (f"{members[0].line} --list-item L6", "L6")}, resolve={_A})
+        self.assertEqual([member.items for member in load(changed.group_id).members], [(), ("L7",)])
 
     def test_create_saves_the_approved_invocations_and_pinned_inputs(self) -> None:
         before = datetime.now(timezone.utc)
