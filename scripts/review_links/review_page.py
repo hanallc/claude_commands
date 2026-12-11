@@ -384,7 +384,7 @@ def published_list_reviews(records: Mapping[str, ReviewItem], request: ListRevie
 
 def pick_list_review(copies: Iterable[ReviewItem], members: staff.StaffSnapshot, *,
                      prefer_open: bool = True, retained: ReviewItem | None = None) -> ReviewItem | None:
-    """Prefer open copies and keep a saved copy until the next refresh."""
+    """Prefer an open copy. Keep a retained copy until refresh, or use the last copy in queue order."""
     latest = retained
     opened: list[ReviewItem] = []
     for item in copies:
@@ -2203,14 +2203,15 @@ def records_with_shown_id(items: Iterable[ReviewItem], reference: str) -> list[R
 def completed_item(root: Path, reference: str, members: staff.StaffSnapshot, *, legacy: str,
                    allow_shown_id: bool = False) -> ReviewItem | None:
     kinds = {'change': (ReviewType.CHANGE,), 'investigation': review_items.INVESTIGATION_TYPES}.get(legacy, TYPES)
-    matches = review_items.records_by_key(root, reference, members, kinds=kinds, states=(ReviewState.DONE,))[:1]
-    if not matches and (allow_shown_id or legacy):
+    copies = review_items.records_by_key(root, reference, members, kinds=kinds, states=(ReviewState.DONE,))
+    item = pick_list_review(copies, members)
+    if item is None and (allow_shown_id or legacy):
         items = review_items.completed_records_by_shown_id(root, reference, members, kinds)
         matches = (records_with_shown_id(items, reference) if allow_shown_id else
                    [item for item in items if reference in (item.id, item.id.rsplit('/', 1)[-1])])
-    if len(matches) != 1:
-        return None
-    return review_items.apply_list_handoffs(matches, user_zone(), members=members)[0]
+        if len(matches) == 1:
+            item = matches[0]
+    return review_items.apply_list_handoffs([item], user_zone(), members=members)[0] if item is not None else None
 
 
 def icon(kind: ReviewType) -> str:

@@ -11150,22 +11150,18 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIn(source.record.path, opened)
         self.assertNotIn(unrelated.record.path, opened)
 
-    def test_interrupted_review_save_uses_the_archived_question_in_queue_order(self) -> None:
+    def test_interrupted_review_save_uses_the_last_closed_question_in_queue_order(self) -> None:
         case = self.review_fixture()
         _, _, key, current, archive = case.linked_question_copies()
-        words = 'Keep the answer on the archived Question.'
+        words = 'Keep the answer on the selected Question.'
         form = case.card_body(review_page.build_snapshot(case.root), key, 'answer', words)
         attempt = secrets.token_hex(16)
         _ = self.server.review_attempts.start_save(attempt)
         interrupted = self.server.review_attempts.interrupted(attempt)
         assert isinstance(interrupted, serve.InterruptedReviewSave)
         event = review_events.ReviewLog(interrupted.since, 'nate', 'Answer: ' + words)
-        saved = update_registration.read_question_record(archive)
-        update_registration.write_question_record(replace(saved, item={
-            **saved.item, 'review_log': review_events.encode((event,)),
-        }))
         update_registration.write_question_record(replace(current, status='closed', item={
-            **current.item, 'since': '2026-11-12T12:00',
+            **current.item, 'since': '2026-11-12T12:00', 'review_log': review_events.encode((event,)),
         }))
         other_key = case.question('A Question follows the archived copy')
         other = update_registration.read_question_record(case.question_path(other_key))
@@ -11178,6 +11174,38 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual((status, report.get('outcome'), report.get('words_saved')), (200, 'saved', True), report)
         copies = review_items.records_by_key(case.root, key, staff.snapshot(), states=(review_items.ReviewState.DONE,))
         self.assertEqual([review_items.source_path(item) for item in copies], [archive, current.path])
+
+    def test_interrupted_review_save_recovers_the_open_copy_after_a_closed_copy(self) -> None:
+        case = self.review_fixture()
+        _, _, key, current, archive = case.linked_question_copies()
+        update_registration.write_question_record(replace(current, item={
+            **current.item, 'since': '2026-11-14T12:00',
+        }))
+        copies = review_items.records_by_key(case.root, key, staff.snapshot())
+        self.assertEqual([review_items.source_path(item) for item in copies], [archive, current.path])
+        self.assertEqual([item.state for item in copies], [review_items.ReviewState.DONE, review_items.ReviewState.OPEN])
+
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        words = 'Keep the notes on the open Question.'
+        form = case.card_body(cache.get(), key, 'later', words) + '&later=2099-12-02T18%3A30'
+        attempt = secrets.token_hex(16)
+        write_receipt = self.server.review_attempts._write  # pyright: ignore[reportPrivateUsage]
+
+        def omit_saved_receipt(identity: str, receipt: serve.ReviewSaveReceipt | serve.ReviewAttemptHoldReference) -> None:
+            if not isinstance(receipt, serve.SavedReviewAttempt):
+                write_receipt(identity, receipt)
+
+        with (patch.object(self.server, 'root', case.root), patch.object(self.server, 'review_cache', cache),
+              patch.object(self.server, 'delivery_status', case.status), patch.object(change_page, 'send_to_staff')):
+            with patch.object(self.server.review_attempts, '_write', omit_saved_receipt):
+                status, body = self.post(review_page.PAGE_PATH, form, headers={review_page.SAVE_ATTEMPT_HEADER: attempt})
+            self.assertEqual(status, 200, body)
+            self.assertIsInstance(self.server.review_attempts.interrupted(attempt), serve.InterruptedReviewSave)
+            self.assertNotIn(words, archive.read_text())
+            self.assertIn(words, current.path.read_text())
+            status, report = self.review_save_report(form, attempt, 'The reply was lost.')
+        self.assertEqual((status, report.get('outcome'), report.get('words_saved')), (200, 'saved', True), report)
 
     def test_review_restart_recovers_an_interrupted_hold_replay_as_unknown(self) -> None:
         morty, case, cache = self.review_save_bug_fixture()
@@ -16888,6 +16916,28 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertEqual(dialog.status, 200)
         self.assertIn(b'Archived question copy', dialog.body)
         self.assertNotIn(b'Current question copy', dialog.body)
+
+    def test_studio_and_full_review_card_use_the_same_closed_copy(self) -> None:
+        case = self.review_fixture()
+        keeper, identity, key, current, archive = case.linked_question_copies()
+        update_registration.write_question_record(replace(current, status='closed'))
+        cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        snapshot = cache.get()
+        self.assertNotIn(key, snapshot.records)
+        self.assertEqual(review_items.source_path(snapshot.list_detail_records[key]), archive)
+        with (patch.object(self.server, 'root', case.root), patch.object(self.server, 'review_cache', cache)):
+            detail = self.request(studio_page.PAGE_PATH + '?' + urlencode({'item': f'{keeper}/{identity}', 'detail': '1'}))
+            self.assertEqual(detail.status, 200)
+            link = re.search(rb'<a href="([^"]+)" data-list-review-card', detail.body)
+            assert link is not None
+            studio = self.request(html.unescape(link[1].decode()))
+            review = self.request(review_page.card_url(key))
+
+        for reply in (studio, review):
+            self.assertEqual(reply.status, 200)
+            self.assertIn(b'Archived question copy', reply.body)
+            self.assertNotIn(b'Current question copy', reply.body)
 
     def test_studio_question_dialog_keeps_actions_when_a_completed_copy_has_a_list_move(self) -> None:
         case = self.review_fixture()
