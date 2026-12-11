@@ -166,6 +166,10 @@ Stopped by nate's order of 08:49 PST. Its `/quota_refresh` part is in Phase 6e.
 
 **As built:** on branch `pugsley-ip` (`cbf269d2d2`) from main `3a76760255`, familyplan's go. An ended pass with status `interrupted` frees its idle pane the same way as a canceled pass; a pane that is not idle stays kept. This replaces the panedone2 rule that held the pane for a late stage DONE. `worker.py list` shows `worker DONE` while a pass waits for the worker's DONE line.
 
+### Phase 7c — A document job keeps its own launch profile  · status: todo
+
+familyplan's order (19:21 HKT Dec 11, found by morticia, List 2450). A Claude document job launched from a registered unit checkout takes the unit director's model and effort. `member_launch.launch_member` resolves the director by checkout path when the job has no staff row, and `accounts._exec_program` puts the director's arguments before the job's. A job with no staff row keeps its own profile. Add a test that launches a job from a unit checkout and checks the effective profile. No other live role changes.
+
 ### Phase 6a — `/default_models` writes for the role tables  · status: done
 
 **As built:** Phase 6 specs 16 and 17, on branch `pugsley-w6a` (`1c278dfdb9`, brain text fix `547c93b16f`) from join `52d8c5eb2e`. Role-table writes apply only to tasks the role tables resolve; installed-format output matches main byte for byte. `commands/default_models.md` keeps main's text and adds only the after-migration lines; the full new text goes in with the 6b publication. The drain of stale operator editors (spec 16) is a publication step.
