@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# Wait for a process or a user unit to end, with no python process alive during the wait.
+# A tool that must wait replaces itself with this file (exec), so the waiting process keeps the
+# pid of the tool. The file uses bash builtins between checks. It starts a short process only
+# for --unit and --step. config/waits.conf wait_memory_limit_kb is its memory limit.
+#
+# Usage: wait.sh --interval SECONDS [--pid PID] [--unit NAME] [--follow FILE] [--step COMMAND]
+#                [--on-stop COMMAND] [--finish COMMAND]
+#   --pid PID         wait until the process PID ends.
+#   --unit NAME       wait until the user unit NAME is not active.
+#   --follow FILE     print each new line of FILE to standard output at each check.
+#   --step COMMAND    run COMMAND at each check. A status other than 0 ends the wait.
+#   --on-stop COMMAND run COMMAND once at TERM, INT or HUP. Then the wait continues to the end.
+#   --finish COMMAND  replace this process with COMMAND at the end (exec).
+# A COMMAND is one string in shell words, for example from python shlex.join.
+# COMMAND gets WAIT_END: "ended", "stopped" or "step <status>".
+# With no --finish, the exit status is 0 after "ended", 143 after "stopped" and the step status after "step".
+set -u
+
+interval="" pid="" unit="" follow="" step="" on_stop="" finish=""
+while (( $# )); do
+    case "$1" in
+        --interval) interval="$2" ;;
+        --pid) pid="$2" ;;
+        --unit) unit="$2" ;;
+        --follow) follow="$2" ;;
+        --step) step="$2" ;;
+        --on-stop) on_stop="$2" ;;
+        --finish) finish="$2" ;;
+        *) printf 'wait.sh: unknown argument %q\n' "$1" >&2; exit 2 ;;
+    esac
+    (( $# >= 2 )) || { printf 'wait.sh: %s needs a value\n' "$1" >&2; exit 2; }
+    shift 2
+done
+if [[ -z "$interval" || -z "$pid$unit$step" ]]; then
+    printf 'wait.sh: give --interval and at least one of --pid, --unit or --step\n' >&2
+    exit 2
+fi
+
+stopped=0
+stop_requested=0
+# read -t on a pipe with no data is a sleep with no process.
+exec {pause_fd}<> <(:)
+# Bash continues a read after a trap, so the trap writes a line to the pipe to end the pause.
+trap 'stop_requested=1; printf "\n" >&"$pause_fd"' TERM INT HUP
+
+follow_fd=""
+follow_rest=""
+print_new_lines() {
+    [[ -n "$follow" ]] || return 0
+    if [[ -z "$follow_fd" ]]; then
+        [[ -r "$follow" ]] || return 0
+        exec {follow_fd}< "$follow"
+    fi
+    local line
+    while IFS= read -r -u "$follow_fd" line; do
+        printf '%s%s\n' "$follow_rest" "$line"
+        follow_rest=""
+    done
+    # A line with no newline yet stays until its end arrives.
+    follow_rest+="$line"
+}
+
+watch_alive() {
+    if [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then
+        return 1
+    fi
+    if [[ -n "$unit" ]] && ! systemctl --user --quiet is-active "$unit"; then
+        return 1
+    fi
+    return 0
+}
+
+end="ended"
+status=0
+while :; do
+    if (( stop_requested && ! stopped )); then
+        stopped=1
+        end="stopped"
+        status=143
+        if [[ -n "$on_stop" ]]; then
+            eval "$on_stop"
+        fi
+    fi
+    print_new_lines
+    if [[ -n "$step" ]]; then
+        eval "$step"
+        step_status=$?
+        if (( step_status )); then
+            end="step $step_status"
+            status=$step_status
+            break
+        fi
+    fi
+    if [[ -n "$pid$unit" ]] && ! watch_alive; then
+        break
+    fi
+    read -r -t "$interval" -u "$pause_fd" _ 2>/dev/null
+done
+print_new_lines
+[[ -z "$follow_rest" ]] || printf '%s\n' "$follow_rest"
+exec {pause_fd}<&-
+[[ -z "$follow_fd" ]] || exec {follow_fd}<&-
+trap - TERM INT HUP
+export WAIT_END="$end"
+if [[ -n "$finish" ]]; then
+    eval "exec $finish"
+fi
+exit "$status"
