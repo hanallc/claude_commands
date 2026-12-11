@@ -24,7 +24,7 @@ from typing import BinaryIO, TypedDict, Unpack
 
 from scripts.lib import build_folders, atomic_file, cancellation, conf
 from scripts.lib.descendants import reap_exited_children
-from scripts.buildlog import store
+from scripts.buildlog import repository, store
 from scripts.build_queue import admission_records, placement
 from scripts.build_queue import program_start as startup
 from scripts.build_queue import step_estimator
@@ -724,6 +724,24 @@ def queue_place(program: str | Sequence[str], repo: Path, *, batch: bool = False
             grant = reservation.enter_context(held_reservation(RefreshedRequest(setup.request), before_check=before_check))
         with setup.place(grant) as place:
             yield place
+
+
+@contextmanager
+def admitted_step(repo: Path, argv: Sequence[str]) -> Generator[QueuePlace]:
+    """Hold a queue place for the step argv of the repository repo while the step runs.
+
+    A step with no history takes the first peak of a Cargo build. The row shows the repository name.
+    """
+    try:
+        first = step_estimator.memory_config().program_first_peaks.get("cargo")
+    except conf.Unusable as error:
+        raise QueuePlaceRefused(str(error)) from error
+    if first is None:
+        raise QueuePlaceRefused(f"{conf.path('build_admission')}: program_first_peak_gib.cargo is missing or invalid")
+    sizing = admission_records.HistoryPeakSizing(first, admission_records.FirstProgramPeak(first), 0.0)
+    row = RepositoryProgramRow(repository.repo_name(str(repo)) or repo.name)
+    with queue_place(tuple(argv), repo, sizing=sizing, row=row) as place:
+        yield place
 
 
 class ShellArguments(argparse.Namespace):
