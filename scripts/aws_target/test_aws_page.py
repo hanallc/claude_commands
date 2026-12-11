@@ -602,9 +602,10 @@ class AwsPageSpendCardTests(unittest.TestCase):
     """nate's List 1023 picture 58b35fc5f5fd: each card splits the cost inside the daily limit and names the rest."""
 
     def test_today_splits_used_fixed_and_booked_and_keeps_the_outside_line_at_zero(self) -> None:
-        day = ledger.DailySpend('2026-11-30', 'estimate', (ledger.SpendGroupCost('compute', Decimal(2)),), 4,
-                                limit_spend=ledger.DailyLimitSpend(Decimal('2.25'), Decimal(0)),
-                                parts=ledger.SpendParts(Decimal('1.5'), Decimal('.2'), Decimal('.25')))
+        day = ledger.DailySpendWithLimit(
+            '2026-11-30', 'estimate', (ledger.SpendGroupCost('compute', Decimal(2)),), 4,
+            limit_spend=ledger.DailyLimitSpend(Decimal('2.25'), Decimal(0)),
+            parts=ledger.SpendParts(Decimal('1.5'), Decimal('.2'), Decimal('.25')))
         tile = aws_page.day_tile('Today', '2026-11-30', aws_spend.Spend((day,), Decimal(10), Decimal(400)))
         self.assertEqual((tile['usd'], tile.get('inside'), tile.get('outside')),
                          ('$2.25', 'inside the daily limit', {'usd': '$0.00', 'label': 'outside the daily limit'}))
@@ -615,11 +616,12 @@ class AwsPageSpendCardTests(unittest.TestCase):
         self.assertNotIn('title', tile)
 
     def test_outside_runs_count_machine_time_only_and_keep_nate_words(self) -> None:
-        day = ledger.DailySpend('2026-11-30', 'estimate', (ledger.SpendGroupCost('compute', Decimal(2)),), 4,
-                                outside_daily_limit=ledger.OutsideDailyLimitSpend(
-                                    2, Decimal('1.25'), ('run the ten box trials', 'compare the box types')),
-                                limit_spend=ledger.DailyLimitSpend(Decimal('.90'), Decimal('1.75')),
-                                parts=ledger.SpendParts(Decimal('1.5'), booked_outside=Decimal('.5')))
+        day = ledger.DailySpendWithLimit(
+            '2026-11-30', 'estimate', (ledger.SpendGroupCost('compute', Decimal(2)),), 4,
+            outside_daily_limit=ledger.OutsideDailyLimitSpend(
+                2, Decimal('1.25'), ('run the ten box trials', 'compare the box types')),
+            limit_spend=ledger.DailyLimitSpend(Decimal('.90'), Decimal('1.75')),
+            parts=ledger.SpendParts(Decimal('1.5'), booked_outside=Decimal('.5')))
         tile = aws_page.day_tile('Today', '2026-11-30', aws_spend.Spend((day,), Decimal(10), Decimal(400)))
         self.assertEqual((tile['usd'], tile.get('outside')),
                          ('$0.90', {'usd': '$1.75', 'label': 'outside the daily limit'}))
@@ -630,11 +632,10 @@ class AwsPageSpendCardTests(unittest.TestCase):
         self.assertEqual(tile.get('title'), 'Outside the daily limit: run the ten box trials; compare the box types')
 
     def test_yesterday_shows_the_bill_so_far_and_the_highest_limit_of_that_day(self) -> None:
-        day = ledger.DailySpend('2026-11-30', 'estimated from the newest bill',
-                                (ledger.SpendGroupCost('compute', Decimal('64.65')),), 967,
-                                parts=ledger.SpendParts(Decimal(60)),
-                                limit_spend=ledger.DailyLimitSpend(Decimal('37.62'), Decimal(0)),
-                                bill_so_far=ledger.BillSoFar(Decimal('37.62'), Decimal('35.83')))
+        day = ledger.DailySpendWithLimit(
+            '2026-11-30', 'estimated from the newest bill', (ledger.SpendGroupCost('compute', Decimal('64.65')),), 967,
+            parts=ledger.SpendParts(Decimal(60)), limit_spend=ledger.DailyLimitSpend(Decimal('37.62'), Decimal(0)),
+            bill_so_far=ledger.BillSoFar(Decimal('37.62'), Decimal('35.83')))
         # nate's tunes of Nov 29 and Nov 30 (EST): 35 -> 70, 70 -> 10, 10 -> 20.
         changes = aws_spend.limit_changes('\n'.join((
             'commit 1795983001', '@@ -3 +3 @@', '-daily_limit_usd=35', '+daily_limit_usd=70',

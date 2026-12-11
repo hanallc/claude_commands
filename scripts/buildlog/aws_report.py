@@ -33,19 +33,16 @@ def daily_spend_source(spend: ledger.DailySpend) -> str:
     return 'bill' if spend.source == 'AWS bill' else 'estimate'
 
 
-def daily_spend_lines(spends: list[ledger.DailySpend], limit: Decimal, today: str) -> list[str]:
+def daily_spend_lines(spends: list[ledger.DailySpendWithLimit], limit: Decimal, today: str) -> list[str]:
     if not spends:
         return ['No spend days.', '']
     latest = next((row for row in spends if row.day == today), spends[0])
     label = 'Today' if latest.day == today else 'Latest day'
     source = daily_spend_source(latest)
     counted = latest.limit_spend
-    if counted is None:
-        summary = f'{label} (UTC {latest.day}, {source}): daily limit count unavailable.'
-    else:
-        summary = f'{label} ({counted.zone} {latest.day}, {source}): ${counted.counted:.2f} of the ${limit:.2f} daily limit.'
+    summary = f'{label} ({counted.zone} {latest.day}, {source}): ${counted.counted:.2f} of the ${limit:.2f} daily limit.'
     lines = [f'**{summary} {latest.runs} gate runs.**', '']
-    if counted is not None and counted.outside:
+    if counted.outside:
         lines.extend((f'${counted.outside:.2f} outside the daily limit.', ''))
     lines.extend(('| Day (UTC) | Spend total | 32-CPU compute | 16-CPU compute | Kept-machine compute | Storage | Other | Gate runs | Source |',
                   '|---|---:|---:|---:|---:|---:|---:|---:|---|'))

@@ -2345,11 +2345,17 @@ class DailySpend:
     outside_daily_limit: OutsideDailyLimitSpend = OutsideDailyLimitSpend()
     parts: SpendParts = SpendParts()
     bill_so_far: BillSoFar | None = None
-    limit_spend: DailyLimitSpend | None = None
 
     @property
     def usd(self) -> Decimal:
         return sum((row.usd for row in self.groups), Decimal(0))
+
+
+@dataclass(frozen=True, kw_only=True)
+class DailySpendWithLimit(DailySpend):
+    """A spend day with the amount from the gate booking check."""
+
+    limit_spend: DailyLimitSpend
 
 
 def _machine_usage(usage_type: str) -> bool:
@@ -2720,8 +2726,9 @@ def _shown_bills(readings: Sequence[ChargeRead], now: int) -> dict[str, ChargeRe
 
 
 def _spend_parts(state: LedgerEvidence, settings: SpendingSettings, readings: Sequence[ChargeRead], now: int,
-                 days: Sequence[DailySpend], estimate_days: frozenset[str]) -> tuple[DailySpend, ...]:
-    """Add the card parts to each spend day: machine time, Hana storage and the booked rest of the running machines."""
+                 days: Sequence[DailySpend], estimate_days: frozenset[str],
+                 limit_spend: Mapping[str, DailyLimitSpend]) -> tuple[DailySpendWithLimit, ...]:
+    """Add the booking count and the parts that the cards show for each day."""
     utc = ZoneInfo('UTC')
     minimum = settings.box_minimum_seconds
     outside = outside_daily_limit_sources(state.gate_reservations)
@@ -2738,7 +2745,8 @@ def _spend_parts(state: LedgerEvidence, settings: SpendingSettings, readings: Se
         [row for row in hana_intervals(state, now, minimum) if row.source == 'Hana storage'], utc)
     bills = _shown_bills(readings, now)
     zero = Decimal(0)
-    shown: list[DailySpend] = []
+    no_spend = DailyLimitSpend(zero, zero, settings.accounting_zone)
+    shown: list[DailySpendWithLimit] = []
     for day in days:
         bill = bills.get(day.day)
         machine = (_bill_machine(bill) if bill is not None and day.day not in estimate_days
@@ -2748,7 +2756,10 @@ def _spend_parts(state: LedgerEvidence, settings: SpendingSettings, readings: Se
                            max(zero, outside_booked.get(day.day, zero) - outside_used.get(day.day, zero)))
         so_far = (BillSoFar(bill.actual_usd, _bill_machine(bill)) if bill is not None and day.day in estimate_days
                   else None)
-        shown.append(replace(day, parts=parts, bill_so_far=so_far))
+        shown.append(DailySpendWithLimit(
+            day.day, day.source, day.groups, day.runs, day.query_usd, day.intervals,
+            provisional_bill=day.provisional_bill, outside_daily_limit=day.outside_daily_limit,
+            parts=parts, bill_so_far=so_far, limit_spend=limit_spend.get(day.day, no_spend)))
     return tuple(shown)
 
 
@@ -3648,7 +3659,7 @@ class CostLedger:
         self.price_gates(state, self.read_bills(), now)
         return state
 
-    def spend_days(self, settings: SpendingSettings, now: int) -> tuple[DailySpend, ...]:
+    def spend_days(self, settings: SpendingSettings, now: int) -> tuple[DailySpendWithLimit, ...]:
         return GateSpendingReader(self.directory).spend_days(settings, now)
 
     def accrued_cost(self, settings_path: Path, now: int, *,
@@ -5311,7 +5322,7 @@ class GateSpendingReader:
             pricing.minimum_seconds = settings.box_minimum_seconds
         return self._read_bills()
 
-    def spend_days(self, settings: SpendingSettings, now: int) -> tuple[DailySpend, ...]:
+    def spend_days(self, settings: SpendingSettings, now: int) -> tuple[DailySpendWithLimit, ...]:
         """Read the spend days and the amounts that the daily limit counts."""
         snapshot = self.read_snapshot()
         state, journal = snapshot.evidence, snapshot.launch_history
@@ -5327,12 +5338,12 @@ class GateSpendingReader:
         estimate_days = frozenset(history.latest.day for history in _utc_account_bill_reads(histories, now)
                                   if not _bill_is_complete(history, settings, now))
         days = _spend_parts(state, settings, readings, now,
-                            gate_spend_days(state, settings, readings, now, estimate_days=estimate_days), estimate_days)
+                            gate_spend_days(state, settings, readings, now, estimate_days=estimate_days),
+                            estimate_days, limit_spend)
         self._require_current_inputs(snapshot)
         launches = journal.records
         logged_attempts = journal.launches
-        no_spend = DailyLimitSpend(Decimal(0), Decimal(0), zone)
-        return tuple(replace(day, limit_spend=limit_spend.get(day.day, no_spend), runs=sum(
+        return tuple(replace(day, runs=sum(
             row.get('result') == 'launched'
             and datetime.fromtimestamp(float(str(row['time'])), UTC).date().isoformat() == day.day
             for row in launches) + sum(r.attempt not in logged_attempts and isinstance(r.state, (GateRunning, GateTerminated))

@@ -1279,7 +1279,6 @@ class LedgerTests(CostFixture):
         self.assertEqual(self.book.reserve_gate(self.settings, offered, lambda _event: False),
                          ledger.GateCapReached('daily_limit'))
         event, = self.book.read_snapshot().events
-        assert day.limit_spend is not None
         self.assertEqual(event.estimate_usd, day.limit_spend.counted)
 
         approved = replace(offered, usd_per_hour=Decimal('.5'), daily_limit=outside.daily_limit)

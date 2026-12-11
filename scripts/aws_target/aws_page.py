@@ -523,8 +523,6 @@ def day_tile(label: str, day: str, spend: aws_spend.Spend, *, past: bool = False
     if found is None:
         return {'label': label, 'usd': '—', 'note': f'UTC {day}: no spend day yet'}
     limit_spend = found.limit_spend
-    if limit_spend is None:
-        return {'label': label, 'usd': '—', 'note': f'UTC {day}: daily limit count unavailable'}
     if found.provisional_bill or (past and found.bill_so_far is not None):
         source = 'AWS bill so far (it can still change), of'
     else:

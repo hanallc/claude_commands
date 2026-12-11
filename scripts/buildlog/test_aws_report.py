@@ -203,14 +203,15 @@ class AwsReportTests(MeasurementFixture):
     def test_aws_section_groups_bill_and_today_estimate_with_notes(self) -> None:
         numeric_settings(self.settings, {'cost_explorer_interval_seconds': '1'})
         spends = (
-            ledger.DailySpend('2026-01-14', 'AWS bill', (
+            ledger.DailySpendWithLimit('2026-01-14', 'AWS bill', (
                 ledger.SpendGroupCost('gate compute at 32 CPU', Decimal('.30')),
                 ledger.SpendGroupCost('compute at 16 CPU', Decimal('.20')),
                 ledger.SpendGroupCost('storage', Decimal('.40')),
                 ledger.SpendGroupCost('public IPv4', Decimal('.10')),
                 ledger.SpendGroupCost('data transfer', Decimal('.05')),
-                ledger.SpendGroupCost('other', Decimal('.05'))), 2, Decimal('.02')),
-            ledger.DailySpend(DAY, 'estimated from the newest bill', (
+                ledger.SpendGroupCost('other', Decimal('.05'))), 2, Decimal('.02'),
+                limit_spend=ledger.DailyLimitSpend(Decimal('1.10'), Decimal(0))),
+            ledger.DailySpendWithLimit(DAY, 'estimated from the newest bill', (
                 ledger.SpendGroupCost('gate compute at 32 CPU', Decimal('.10')),
                 ledger.SpendGroupCost('storage', Decimal('.20')),
                 ledger.SpendGroupCost('public IPv4', Decimal('.03')),
@@ -254,8 +255,9 @@ class AwsReportTests(MeasurementFixture):
         self.assertNotIn('daily allocation', section)
         self.assertEqual(aws_report.daily_spend_lines([], Decimal(20), DAY), ['No spend days.', ''])
         with mock.patch.object(ledger, 'SPEND_GROUPS', ('renamed compute', *ledger.SPEND_GROUPS[1:])):
-            renamed = ledger.DailySpend(DAY, 'AWS bill', (
-                ledger.SpendGroupCost(ledger.SPEND_GROUPS[0], Decimal('.30')),), 1)
+            renamed = ledger.DailySpendWithLimit(DAY, 'AWS bill', (
+                ledger.SpendGroupCost(ledger.SPEND_GROUPS[0], Decimal('.30')),), 1,
+                limit_spend=ledger.DailyLimitSpend(Decimal('.30'), Decimal(0)))
             self.assertIn('| 2026-01-15 | $0.30 | $0.30 | $0.00 | $0.00 | $0.00 | $0.00 | 1 | bill |',
                           aws_report.daily_spend_lines([renamed], Decimal(20), DAY))
         print('AWS layout fixture:\n### AWS\n' + section)
@@ -275,8 +277,8 @@ class AwsReportTests(MeasurementFixture):
 
     def test_daily_spend_shows_every_month_estimate_day(self) -> None:
         spends = tuple(
-            ledger.DailySpend(day, source, (ledger.SpendGroupCost('storage', Decimal('1')),), 1,
-                              limit_spend=ledger.DailyLimitSpend(Decimal(1), Decimal(0)))
+            ledger.DailySpendWithLimit(day, source, (ledger.SpendGroupCost('storage', Decimal('1')),), 1,
+                                       limit_spend=ledger.DailyLimitSpend(Decimal(1), Decimal(0)))
             for day, source in (
                 ('2026-01-12', 'AWS bill'),
                 ('2026-01-14', 'estimated from the newest bill'),

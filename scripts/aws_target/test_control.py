@@ -784,17 +784,23 @@ region_transfer_usd={"us-west-1":0.00015}
                           'ca-central-1', 'sa-east-1', 'af-south-1', 'me-south-1'])
 
     def test_spend_card_shows_today_yesterday_and_the_month(self) -> None:
-        def day(name: str, source: str, gate: str, runs: int, provisional: bool = False) -> ledger.DailySpend:
-            return ledger.DailySpend(name, source, (ledger.SpendGroupCost(ledger.SPEND_GROUPS[0], Decimal(gate)),
-                                                    ledger.SpendGroupCost('storage', Decimal('1'))), runs, provisional_bill=provisional)
+        def day(name: str, source: str, gate: str, runs: int, counted: str, *,
+                provisional: bool = False) -> ledger.DailySpendWithLimit:
+            return ledger.DailySpendWithLimit(
+                name, source, (ledger.SpendGroupCost(ledger.SPEND_GROUPS[0], Decimal(gate)),
+                               ledger.SpendGroupCost('storage', Decimal('1'))), runs, provisional_bill=provisional,
+                limit_spend=ledger.DailyLimitSpend(Decimal(counted), Decimal(0)))
+
         now = int(datetime(2026, 1, 15, 12, tzinfo=UTC).timestamp())
-        read = spend.Spend((day('2026-01-15', 'estimated from the newest bill', '1', 5),
-                            day('2026-01-14', 'AWS bill', '3', 7, True), day('2026-01-13', 'AWS bill', '1', 2)),
+        # The booking count can exceed the raw spend total.
+        read = spend.Spend((day('2026-01-15', 'estimated from the newest bill', '1', 5, '2.25'),
+                            day('2026-01-14', 'AWS bill', '3', 7, '4', provisional=True),
+                            day('2026-01-13', 'AWS bill', '1', 2, '2')),
                            Decimal(35), Decimal(400))
         data = aws_page.spend_data(read, now, 2)
         self.assertEqual(data['unavailable'], '')
         self.assertEqual([(tile['label'], tile['usd']) for tile in data['tiles']],
-                         [('Today', '$2.00'), ('Yesterday', '$4.00'), ('Month to date', '$8.00')])
+                         [('Today', '$2.25'), ('Yesterday', '$4.00'), ('Month to date', '$8.00')])
         self.assertEqual(data['tiles'][0]['note'], 'UTC 2026-01-15, estimate of the $35.00 daily limit. 5 gate runs.')
         self.assertEqual(data['tiles'][1]['note'], 'UTC 2026-01-14, AWS bill so far (it can still change), of the $35.00'
                          + ' daily limit (the highest limit that day). 7 gate runs.')
@@ -803,7 +809,7 @@ region_transfer_usd={"us-west-1":0.00015}
         self.assertEqual(data['forecast'], 'Month forecast: $57.00 at $3.00 a day, the average of the last 2 billed days. '
                          + '32-CPU gate compute is 67% of the spend on those days.')
         no_bill = aws_page.spend_data(spend.Spend(read.days[:1], Decimal(35), Decimal(400)), now, 2)
-        self.assertEqual([tile['usd'] for tile in no_bill['tiles']], ['$2.00', '—', '—'])
+        self.assertEqual([tile['usd'] for tile in no_bill['tiles']], ['$2.25', '—', '—'])
         self.assertEqual(no_bill['forecast'], '')
         gone = aws_page.spend_data(aws_config.MeasurementUnavailable('ledger unreadable'), now, 2)
         self.assertEqual(gone, {'unavailable': 'AWS spend unavailable: ledger unreadable.', 'tiles': [], 'forecast': ''})

@@ -19,7 +19,7 @@ from scripts.aws_target import config as aws_config, ledger, measurement
 class Spend:
     # Every billed day, each estimate day of the month of the last day through the last day,
     # and each older estimate day after the newest bill; newest first.
-    days: tuple[ledger.DailySpend, ...]
+    days: tuple[ledger.DailySpendWithLimit, ...]
     daily_limit: Decimal
     monthly_limit: Decimal
 
