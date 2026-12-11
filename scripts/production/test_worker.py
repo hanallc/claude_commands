@@ -3667,7 +3667,6 @@ class WorkerCommandTests(unittest.TestCase):
         status = self.run_dir / f"{row.name}_status"
         retry_status = self.run_dir / "retry_status"
         atomic_file.write_text_atomic(retry_status, "running\n")
-        proposed = str(uuid4())
         first = str(uuid4())
         spawn = cast(Callable[[list[str], file_lock.ExclusiveLock, Path], None], getattr(worker, "_spawn_compaction"))
 
@@ -3688,7 +3687,7 @@ class WorkerCommandTests(unittest.TestCase):
 
             retrying = True
             with patch.dict(os.environ, {progress_history.ASSIGN_STATUS_FILE_ENV: str(retry_status)}):
-                code, output, errors = self.command(*command, "--new-pass-instance-id", proposed)
+                code, output, errors = self.command(*command, "--new-pass-instance-id", first)
             self.assertEqual(code, worker.ExitCode.REFUSED, errors)
             self.assertNotIn("submitted", output)
             self.assertIn(f"exit 1 before startup. Log {self.run_dir / f'compact-{first}.log'}", errors)
@@ -4120,6 +4119,39 @@ class WorkerCommandTests(unittest.TestCase):
 
     def test_reassignment_after_a_failed_notice_starts_one_new_turn(self) -> None:
         self.assert_reassignment_after_launcher_error(fail_notice=True)
+
+    def test_the_same_prompt_can_start_a_new_dispatch(self) -> None:
+        command = ("assign", "impl", str(self.prompt), "--name", "impl", "--slot", "impl", "--phase", "8",
+                   "--kind", "assign", "--session-dir", str(self.run_dir), "--reply", str(self.reply),
+                   "--launcher-command", json.dumps(["assign.sh", "--to", "impl"]))
+        first, second = uuid4(), uuid4()
+        for count, instance in enumerate((first, second), start=1):
+            with self.subTest(dispatch=instance):
+                arguments = (*command, "--new-pass-instance-id", str(instance))
+                code, output, errors = self.command(*arguments)
+                self.assertEqual(code, worker.ExitCode.OK, output + errors)
+                self.assertEqual(len(self.agent.submitted), count)
+                self.assertIn(f"DONE {instance}\n", self.agent.submitted[-1][1])
+                code, output, errors = self.command(*arguments)
+                self.assertEqual(code, worker.ExitCode.OK, output + errors)
+                self.assertEqual(len(self.agent.submitted), count)
+                self.assertIs(self.finish(), turn_end.TurnOutcome.DONE)
+                code, output, errors = self.command(*command, "--dispatch-id", str(instance))
+                self.assertEqual(code, worker.ExitCode.OK, output + errors)
+                self.assertEqual(len(self.agent.submitted), count)
+
+        state = self.run_dir / "progress_history_state.json"
+        before = state.read_bytes()
+        code, output, errors = self.command(*command, "--new-pass-instance-id", str(first))
+        self.assertEqual(code, worker.ExitCode.BUSY)
+        self.assertNotIn("submitted", output)
+        self.assertEqual(errors.splitlines(), [f"Dispatch {first} already has a recorded pass; no prompt sent"])
+        code, output, errors = self.command(*command, "--dispatch-id", f"{second}-2")
+        self.assertEqual(code, worker.ExitCode.REFUSED)
+        self.assertNotIn("submitted", output)
+        self.assertEqual(errors, "dispatch id differs from the recorded delivery\n")
+        self.assertEqual(state.read_bytes(), before)
+        self.assertEqual(len(self.agent.submitted), 2)
 
     def test_completed_dispatch_rerun_leaves_the_settled_notice_and_pane_alone(self) -> None:
         self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
@@ -6797,13 +6829,15 @@ class WorkerCommandTests(unittest.TestCase):
                         if failure == "compact":
                             case.assertIn("TEST compact failed; no prompt sent", errors.getvalue())
                             case.assertNotIn("dispatch target is unproved", errors.getvalue())
+                        if failure == "dispatch id":
+                            case.assertEqual(errors.getvalue(), "dispatch id differs from the recorder pass\n")
+                        closed_after_refusal = failure != "dispatch id" and (not existing or existing == "closed")
                         if existing:
                             case.assertEqual(staff.snapshot().rows, before[0])
                             case.assertEqual(set(case.fixture.world.locations), before[1])
-                            case.assertEqual(len(case.fixture.world.closed), closed + (existing == "closed"))
                         else:
                             case.assertEqual(staff.find(kind="worker", parent=case.fixture.parent.id), [])
-                            case.assertEqual(len(case.fixture.world.closed), 1)
+                        case.assertEqual(len(case.fixture.world.closed), closed + closed_after_refusal)
                         case.assertNotIn("cleanup failed", errors.getvalue())
 
     def test_failed_dispatch_closes_its_new_pane_with_a_named_target(self) -> None:

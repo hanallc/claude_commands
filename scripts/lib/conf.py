@@ -35,6 +35,10 @@ if TYPE_CHECKING:
 _LIMIT_PREFIXES = ("# whole:", "# range:", "# one of:", "# agent:")
 _CONF_WHITESPACE = " \t\n\v\f\r"
 RECOVERY_COMMITS_ENV = "CLAUDE_CONFIG_RECOVERY_COMMITS"
+_AWS_TARGET_KEY_RENAMES = {
+    "refresh_interval_s": "account_refresh_interval_seconds",
+    "refresh_timeout_s": "account_refresh_timeout_seconds",
+}
 
 
 _warning_sink: ContextVar[Callable[[str, bool], None] | None] = ContextVar("configuration_warning_sink", default=None)
@@ -548,6 +552,14 @@ def _parse(source: str) -> dict[str, Setting]:
     return dict(_parsed(source))
 
 
+def current_setting_key(stem: str, key: str) -> str:
+    """Return the current key and keep its host suffix."""
+    if stem != "aws_target":
+        return key
+    name, dot, host = key.partition(".")
+    return _AWS_TARGET_KEY_RENAMES.get(name, name) + dot + host
+
+
 def may_have_host_override(source: str) -> bool:
     """Treat every dotted setting as a possible override for a different host."""
     return any("." in key for key, _ in _parsed(source))
@@ -570,7 +582,7 @@ def _parsed(source: str) -> tuple[tuple[str, Setting], ...]:
 
 
 def _read_settings(contents: str, source: Path) -> dict[str, Setting]:
-    """Attach shift marks to actual settings only when a test traces reads."""
+    """Read settings with current keys and attach shift marks for test tracing."""
     settings = _parse(contents)
     if conf_reads.shift_reads_enabled():
         for shift in conf_reads.shifted_values(contents):
@@ -578,6 +590,11 @@ def _read_settings(contents: str, source: Path) -> dict[str, Setting]:
             if setting is not None and setting.line == shift.line:
                 origin = conf_reads.ShiftedConfigKey(source.name, shift)
                 settings[shift.key] = _ShiftedSetting(setting.value, setting.limit, setting.line, origin)
+    if source.name == "aws_target.conf":
+        for key in tuple(settings):
+            current = current_setting_key(source.stem, key)
+            if current != key:
+                _ = settings.setdefault(current, settings.pop(key))
     return settings
 
 
@@ -817,7 +834,7 @@ def effective_line(file: str | Path, key: str) -> tuple[int, str]:
     _require_lower_case(key)
     source = path(file)
     try:
-        setting = _setting(_parse(source.read_text(encoding="utf-8")), key)
+        setting = _setting(_read_settings(source.read_text(encoding="utf-8"), source), key)
     except (OSError, UnicodeError, ValueError) as error:
         raise Unusable(f"{source}: {key}: {error}") from error
     return setting.line, setting.value
@@ -866,11 +883,11 @@ def host_override(settings: dict[str, Setting], key: str) -> str | None:
 
 
 def editable_line(file: str | Path, key: str) -> tuple[int, str]:
-    """Return an exact stored key's line and value when no host override exists."""
+    """Return the key's line and value when no host override exists."""
     _require_lower_case(key)
     source = path(file)
     try:
-        settings = _parse(source.read_text(encoding="utf-8"))
+        settings = _read_settings(source.read_text(encoding="utf-8"), source)
         if key not in settings:
             raise ValueError("exact stored key is missing")
         setting = settings[key]
@@ -888,7 +905,7 @@ def check(file: str | Path, key: str, value: str) -> None:
     _require_lower_case(key)
     source = path(file)
     try:
-        setting = _setting(_parse(source.read_text(encoding="utf-8")), key)
+        setting = _setting(_read_settings(source.read_text(encoding="utf-8"), source), key)
         _limits(setting.limit, value, source, key)
     except (OSError, UnicodeError, ValueError) as error:
         raise Unusable(f"{source}: {key}={value!r}: {error}") from error

@@ -718,6 +718,7 @@ The push names the tested commit, with the approved exception for a settings-onl
 After a push, the showrunner checkout fast-forwards only if it is clean and its tip is an ancestor of the pushed commit.
 The update checks HEAD and the old branch tip before it updates the named branch.
 If the checkout cannot fast-forward, it stays in place and the gate reports the reason.
+After it releases the main push lock, the gate sends the showrunner one message for each reason per merge run.
 
 **Build holds.** SharedMachine waits before jobs, merging, and promotion while another session's natedev hold applies.
 The gate uses `build_targets.caller_holds_only_own`, so the sole holder runs at once.
@@ -1067,8 +1068,35 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   Launch and cleanup registration defer cancellation together. The child restores its signal mask before exec.
   The per-gate job limit still applies. Admission and token waits retain the checkout's shared busy lock.
   Memory waits print when the need or hold reason changes, with a reminder at most once a minute otherwise.
-- **CPU scope.** Once per run, the gate probes `systemd-run --user --scope --quiet --collect --expand-environment=no --slice=builds.slice -- true` with a 10 s timeout. On success it puts the same prefix before each test module's argv, including reruns. The `types` job has no prefix. The scope replaces itself with the command, so the module keeps the `Popen` PID, process group and memory sampling. `builds.slice` has CPUWeight=20; the gate adds no nice value. It skips the prefix when `BUILDLOG_SCOPE=0`, `/proc/self/cgroup` contains `/builds.slice/`, or the probe fails. One line reports the scope or the skip reason.
+- **CPU scope.** Each natedev container module and rerun starts in its own systemd scope.
+  The container scope applies with `BUILDLOG_SCOPE=0` and inside `builds.slice`.
+  For other shared runs, the gate probes `systemd-run --user --scope --quiet --collect --expand-environment=no --slice=builds.slice -- true` once.
+  If the probe passes within 10 seconds, the gate uses the prefix for each module and rerun.
+  The `types` job has no prefix.
+  The scope replaces itself with the command and keeps the process group.
+  The gate includes the container's descendants in memory sampling.
+  `builds.slice` has CPUWeight=20. The gate adds no nice value.
+  The gate skips the optional prefix when `BUILDLOG_SCOPE=0`, the cgroup is in `builds.slice`, or the probe fails.
+  The gate reports the scope or the reason it skipped the prefix.
 - Each attempt has its own `TMPDIR` in a numbered folder such as `m0001`.
+  On natedev, the queue gate starts each test module in Bubblewrap.
+  Bubblewrap mounts the host root read-only.
+  It mounts a private home with private XDG cache, config and data folders.
+  It hides the host account, credential, checkout and session folders in the home.
+  It mounts the run checkout read-only at its original path and at `~/.claude`.
+  It mounts the attempt's empty state folder at `~/.local/state`.
+  It accepts linked worktrees and mounts their shared Git directory read-only.
+  Bubblewrap mounts borrowed repository object folders read-only.
+  It requires each mounted alternate to name a repository's `objects` folder.
+  The Cargo cache is private. Cargo binaries, Rust toolchains and the Nix profile are read-only.
+  Bubblewrap hides the contents of `/build` and restores the run checkout and the writable attempt folder.
+  It hides `/session`, `/run/fcp-server` and `/run/nvidia-xdriver` when present.
+  It provides private `/tmp`, `/var/tmp`, `/dev/shm`, `/dev/mqueue` and an IPC namespace.
+  It creates a private `/run/user/<uid>` and clears the inherited user bus address.
+  It mounts the live `systemd/private` and `bus` sockets read-only when present.
+  It hides all other entries in the live runtime folder.
+  The gate starts and stops the module scope outside Bubblewrap.
+  The gate removes these folders with the existing test run cleanup.
   The parent holds the gate lease and uses a `g-*` name for a gate or a `t-*` name for affected tests.
   The gate reads the owner identity before it masks signals for allocation.
   The gate checks the new directory identity before it records the owner and directory in the lease.
@@ -1316,15 +1344,15 @@ Git, executable stand-ins, and selected unit and child-handoff cases retain real
 
 ### Land line
 
-The showrunner records the producer's go for the exact commit with `add --approved-by` or `approve --by`.
-`list` shows why a row cannot enter a group.
-It shows `waits for approve` when the row needs approval.
-It adds `by <producer>` when it can find the linked List item's producer.
+The land line claims, tests and merges a row with no producer go.
+`add --approved-by` and `approve --by` still record a go for an exact commit; a group member keeps it only for that commit.
+`list` shows why a row cannot enter a group. It shows no `waits for approve` reason.
 `migrate` converts a free old row into one request per commit under the queue lock.
 Each request gets a stable ID when it enters the line.
 Migration gives each resulting request a new ID.
-The showrunner supplies the target and any missing invocation, then records approval for each exact commit.
+The showrunner supplies the target and any missing invocation.
 `next` is an alias for `claim-group`. It prints the group ID, or prints nothing when no rows qualify.
+A group ID holds the claim second and the first row's commit. When that ID exists, the group takes the next free second.
 `take-bump` saves the approved single checkpoint claim before it removes the row.
 Run `take-bump` again to recover the arguments if dispatch stops.
 One worker holds the bump execution lock from input validation through completion.
@@ -1332,12 +1360,29 @@ A refusal releases that worker's claim and returns the same request ID without a
 The queue refuses approval or migration for a checkpoint with a live bump claim.
 A group skips checkpoints with live bump claims.
 `claim-group` selects compatible approved rows in line order by destination, branch, and policy.
+A merge run for one destination claims the first eligible rows of its own destination and branch.
+A row of another destination ahead of them holds none of them.
+A claim waits only for an unfinished group of its own destination and branch.
+Before it takes the queue lock, the queue fetches each unit branch whose commit the merge checkout lacks.
+Each fetch has the configured git step deadline. A failed fetch refuses only that row.
+`add` resolves the List items of a checkpoint row once, the way the merge does, and saves them on the row as `items`.
+The sources are `--item`, the `--list-item` of the invocation, the phase item, the trailers and the subjects.
+`add` refuses a row whose items are not clear or conflict, and a shrink or as-built row outside its scope.
+A queue `--item` that differs from `--list-item`, or that the commit items do not contain, refuses the row.
+The claim, the group record and the row publication read only the saved items.
+A row saved before this rule gets its items at its next claim, from the same resolution, and keeps them.
+A row whose items are not clear stays out of every group, and `list` shows its reason. The other rows still claim.
+A direct batch that requests such a row claims its other requested rows. The batch reports the reason of the refused row.
+The group record saves the items of each member.
 Under the queue lock, it writes the batch file and group record before it marks each row as claimed.
 The group record saves the request ID for each member.
+Each group record saves a claim sequence number. Recovery takes active groups in claim order, not in group ID order.
 `recover-group` finds interrupted work, failed filings, and requested search resumes before the next claim.
 `recover-group` also finds groups held by a merge record refusal that identifies one checkpoint.
 The runner returns that checkpoint with the refusal and plans the remaining rows again.
 If published main contains a checkpoint, the group records it as merged and continues with the remaining checkpoints.
+A saved refusal does not return a row whose batch line changed; the group gates the new line.
+A List that reads as empty is a read fault: the group stays held and returns no row.
 Recovery restores each claim by request ID.
 `recover-group` and `run-group` rebuild a missing batch from the saved members, including for Phase 5 groups.
 `run-group` uses the saved batch and releases the rows when the group ends.
@@ -1357,6 +1402,45 @@ Each nonempty line contains the arguments for one checkpoint.
 Batch lines refuse `--bump`, `--from-child` and `--checkpoint`.
 A batch can contain one checkpoint.
 
+A merge uses the phase item first, then the commit trailers and subjects.
+An item-named phase refuses a delivered commit whose own trailer names another item, also when that commit is a merge.
+The trailers of carried ancestors do not count for that check.
+A merge of a group row uses the saved items of the row.
+A group start resolves only a member that has no saved items, against the real base.
+A member whose items are not clear stays pending. Its merge refuses it, and the group returns that row alone.
+The other rows continue.
+A row with a commit that has no Change-Review line, or a closing row outside its scope, also returns alone.
+A row with review lines on a merge commit also returns alone.
+Each held stop for one row, `ancestry()` included, returns that row alone.
+A failed stop, or a held stop of the merge checkout or the record store, holds the group.
+A machine or tool failure holds the group.
+It writes one `Change-Review-Item:` trailer for each item, also for an item-named phase.
+The gate jobs of a row use its request item, else the first item that the queue row saved.
+The delivery writer records these items and does not resolve again.
+A commit of another item that comes in through a row gets its change from the merge run scan, in the same run.
+A `checkpoint(...)` commit replaces only the review lines of ancestors on its own items.
+A carried ancestor that names another item, in a trailer or an item cell, keeps its line, and the line goes on the entry of that item.
+A checkpoint line with the same change title replaces the ancestor line.
+The scan checks each (commit, item) pair of a merge. Trailers, item cells and saved row items name the items.
+A pair with no ready entry gets a text entry in the same run. A line that waits for a step does not count.
+The text entry uses the line of the commit, or "No visible change: <why>", or the delivery record words.
+The scan reads the merges of its own run first, then the older merges.
+The scan starts no new older merge after half the publication deadline.
+It reports the number of older merges that it left for the next merge run.
+A review list that was not written, a failed fetch of main or an item link that was not saved fails the publication. The merge run does not finish.
+Before the push, the group stops when a saved item has no delivery record.
+A row that main got through another delivery completes only after each of its saved items has a delivery record and an entry.
+The completion writes the missing records and entries.
+A started group refuses a resend that changes the List item or the merge message of a row.
+The check compares each resent row that the group holds, in any order and in a part of the group.
+The refusal names the group. Send the change again after the row returns.
+If the row merges first, the merge run scan adds the change of each of its commits.
+A group that has not started takes the change and resolves the items of that row again.
+Use `--list-item` when the merge metadata names no item.
+The merge refuses a flag that conflicts with its metadata.
+A resume reads the saved merge trailer and refuses a conflicting flag.
+A child hand-off with `--list-item` saves delivery records before the push.
+
 1. Take the production merge lock. Record all running checkpoint commits in `land_runs`.
 2. Fetch the merge branch, main and the unit branches. Resolve each checkpoint to its exact commit.
 3. Open the private gate checkout. Load the saved group or create a `CLAIMED` record with the resolved commits.
@@ -1364,10 +1448,20 @@ A batch can contain one checkpoint.
 5. Save the gate result and file any retry failures before the next action.
 
 A green initial run goes directly to publication.
+A gate whose red modules all passed when they ran again alone counts as green, and the group merges whole.
+Each such module goes to a blocking List item at once, with its log.
+A module that fails again alone makes the run red.
 A red initial run starts the bisect planner.
 The planner checks pinned main with the same scope before it selects a part.
 It tests each part on the latest published tip.
 A test that needs confirmation uses the same tree.
+When main moves, the group first runs `git merge-tree` for each pending row on the new base.
+A row that does not merge by itself goes back at once, before any gate.
+A main check has no rows, so it cannot find such a conflict.
+Then the planner checks the new main.
+A row that failed alone on any tree in the group is a candidate after the move.
+The planner confirms each such candidate on the new main before it tests the other rows.
+The split parts of the other pending rows stay, so the bisect does not start again.
 The planner uses the saved ledger when it already has the necessary test evidence.
 The subset search limit is `merge_groups.subset_run_limit`. Its default is 30.
 

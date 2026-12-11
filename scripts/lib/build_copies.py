@@ -19,7 +19,7 @@ import sys
 import tempfile
 import time
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal, Protocol, cast
 from uuid import uuid4
 
 from scripts.buildlog.store import host_name
@@ -70,6 +70,38 @@ class CopyRepositoryMismatch(ValueError):
 
 class CopyGitFailure(RuntimeError):
     """A Git command or registration cleanup for the copy failed."""
+
+
+@dataclass(frozen=True)
+class CopyStaffNames:
+    """The staff names to use for a numbered copy."""
+
+    unit: str
+    showrunner: str
+
+
+class CopyStaffUnavailable(ValueError):
+    """The caller has no staff owner for a numbered copy."""
+
+
+def copy_staff_names(reference: str) -> CopyStaffNames:
+    """Get the owner's name and the name of its parent from local staff."""
+    from scripts.production import staff
+
+    if not reference:
+        raise CopyStaffUnavailable("the caller has no staff row or unit owner")
+    try:
+        rows = staff.local_snapshot()
+    except staff.StaffAbsent:
+        raise CopyStaffUnavailable("the caller has no staff row or unit owner") from None
+    except staff.StaffUnreadable as error:
+        reason = " ".join(str(error).splitlines())
+        raise CopyStaffUnavailable(f"cannot read the caller's staff record: {reason}") from error
+    member = rows.owner_of(reference)
+    if member is None:
+        raise CopyStaffUnavailable("the caller has no staff row or unit owner")
+    parent = rows.parent_of(member)
+    return CopyStaffNames(unit=member.name, showrunner=parent.name if parent is not None else member.name)
 
 
 def _git(source: Path, *arguments: str, pass_fds: Sequence[int] = (), accepted: tuple[int, ...] = (0,),
@@ -718,10 +750,19 @@ def release_unit_copies(parent: Path) -> list[CopyRelease]:
     return [_release_copy(parent / str(number), present=present) for number, present in sorted(numbers.items())]
 
 
+class CheckoutCheck(Protocol):
+    """Check a copy checkout before its removal.
+
+    delete_started is true only for a staged checkout: the delete renamed it and can have deleted files in it.
+    """
+
+    def __call__(self, location: Path, /, *, delete_started: bool) -> None: ...
+
+
 def _remove_claimed_copy(copy: build_folders.NumberedCopySource, claim: ClaimedBuildFolder,
                          parent: build_folders.AuthorizedRemovalParent, expected: os.stat_result, *,
                          verify_owner: Callable[[], None] | None = None,
-                         check_checkout: Callable[[Path], None] | None = None,
+                         check_checkout: CheckoutCheck | None = None,
                          sweeping: bool = False) -> build_folders.FolderRemovalResult:
     path = copy.path
     location = parent.canonical(path)
@@ -737,14 +778,15 @@ def _remove_claimed_copy(copy: build_folders.NumberedCopySource, claim: ClaimedB
 
         def record_removal(tree: build_folders.CheckedRemovalTree) -> None:
             current = build_folders.numbered_copy_record(path, parent=parent)
-            if isinstance(current, build_folders.NumberedCopyRemovalPending) and current.copy == copy:
-                _recover_copy_stage(current, parent, claim.missing_alternates, scope, held, busy_marks,
+            saved = current if isinstance(current, build_folders.NumberedCopyRemovalPending) and current.copy == copy else None
+            if saved is not None:
+                _recover_copy_stage(saved, parent, claim.missing_alternates, scope, held, busy_marks,
                                     tree.child_lease_fds, check_checkout=check_checkout)
             else:
                 _require_copy_idle(copy, (location,), parent.build_root, claim.missing_alternates,
                                    scope, held, busy_marks, tree.child_lease_fds)
             if check_checkout is not None:
-                check_checkout(location)
+                check_checkout(location, delete_started=False)
             build_folders.mark_numbered_copy_removal(
                 copy, parent=parent, stage=build_folders.StagedRemoval.from_tree(tree))
 
@@ -773,7 +815,7 @@ def _recover_copy_stage(record: build_folders.NumberedCopyRemovalPending,
                         parent: build_folders.AuthorizedRemovalParent, known_missing: frozenset[Path],
                         scope: BusyMarkScope, held: ExitStack, busy_marks: ExitStack,
                         original_fds: tuple[int, ...] = (), *,
-                        check_checkout: Callable[[Path], None] | None = None) -> None:
+                        check_checkout: CheckoutCheck | None = None) -> None:
     copy = record.copy
     original = parent.canonical(copy.path)
 
@@ -782,7 +824,7 @@ def _recover_copy_stage(record: build_folders.NumberedCopyRemovalPending,
         _require_copy_idle(copy, (original, stage), parent.build_root, known_missing, scope, held, busy_marks,
                            (*original_fds, *tree.child_lease_fds))
         if check_checkout is not None:
-            check_checkout(stage)
+            check_checkout(stage, delete_started=True)
         tree.remove(repair_access=True)
 
     def check_original() -> None:
@@ -831,7 +873,7 @@ def _release_copy(path: Path, *, present: bool) -> CopyRelease:
 
 def _finish_saved_removal(path: Path, *, parent: build_folders.AuthorizedRemovalParent,
                           verify_owner: Callable[[], None] | None = None,
-                          check_checkout: Callable[[Path], None] | None = None,
+                          check_checkout: CheckoutCheck | None = None,
                           sweeping: bool = False) -> CopyRelease:
     """Finish a removal that stopped after the checkout left its original path."""
     record = build_folders.numbered_copy_record(path, parent=parent)
@@ -1059,7 +1101,7 @@ def _removed_with_pruning(description: str, parent: build_folders.GateTestRunsPa
 def remove_numbered_copy(path: Path, *, unused_before: float | Literal["any age"] = "any age",
                          parent: build_folders.AuthorizedRemovalParent | None = None,
                          require_owner: Callable[[dict[str, object]], None] | None = None,
-                         check_checkout: Callable[[Path], None] | None = None) -> CopyRemoval:
+                         check_checkout: CheckoutCheck | None = None) -> CopyRemoval:
     """Remove a free numbered copy or release the records of an absent copy."""
     sweeping = unused_before != "any age"
     with ExitStack() as opened:
@@ -1251,14 +1293,15 @@ def _size(path: Path) -> int:
 
 def main(argv: Sequence[str]) -> int:
     import argparse
+    from scripts.production import staff
 
     parser = argparse.ArgumentParser(description="Run a command in a numbered test copy.")
     commands = parser.add_subparsers(required=True)
     run = commands.add_parser("run")
     _ = run.add_argument("--source", type=Path, required=True)
     _ = run.add_argument("--commit", required=True)
-    _ = run.add_argument("--showrunner", required=True)
-    _ = run.add_argument("--unit", required=True)
+    _ = run.add_argument("--showrunner", help="check the caller's staff showrunner")
+    _ = run.add_argument("--unit", help="check the caller's staff unit")
     _ = run.add_argument("--work", required=True)
     _ = run.add_argument("--purpose", required=True)
     _ = run.add_argument("command", nargs=argparse.REMAINDER)
@@ -1267,8 +1310,14 @@ def main(argv: Sequence[str]) -> int:
     if command[:1] == ["--"]:
         command = command[1:]
     try:
-        with take_copy(cast(Path, args.source), cast(str, args.commit), showrunner=cast(str, args.showrunner),
-                       unit=cast(str, args.unit), work=cast(str, args.work), purpose=cast(str, args.purpose),
+        names = copy_staff_names(staff.caller_identity())
+        for option, given, resolved in (
+                ("--unit", cast(str | None, args.unit), names.unit),
+                ("--showrunner", cast(str | None, args.showrunner), names.showrunner)):
+            if given is not None and given != resolved:
+                raise ValueError(f"{option} {given!r} differs from the staff name {resolved!r}")
+        with take_copy(cast(Path, args.source), cast(str, args.commit), showrunner=names.showrunner,
+                       unit=names.unit, work=cast(str, args.work), purpose=cast(str, args.purpose),
                        hold_command=bool(command)) as copy:
             if not command:
                 print(copy.path, flush=True)
