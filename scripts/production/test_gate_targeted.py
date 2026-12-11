@@ -264,17 +264,26 @@ argparse.ArgumentParser.exit = checked_exit
         self.assertEqual(record["dirty_paths"], ["scripts/hooks/affected_subject.py"])
         self.assertEqual(record["dirty_path_count"], 1)
 
-    def test_unrelated_change_can_pass_with_zero_selected_modules(self) -> None:
+    def test_unrelated_change_with_zero_selected_modules_says_no_test_ran_and_writes_no_pass(self) -> None:
         first = self.run_gate()
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        passes = self.pass_records()
         self.write(self.checkout / "subject.txt", "unrelated document\n")
         _ = self.commit(self.checkout, "documentation changed")
         self.clear_gate_events()
         result = self.run_gate()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(f"affected: 0 of {self.module_count} modules", result.stdout)
+        last = result.stdout.strip().splitlines()[-1]
+        self.assertTrue(last.startswith(f"NO TESTS: no test ran. 0 of {self.module_count} modules are affected"), last)
+        self.assertTrue(last.endswith("This is not a pass."), last)
         self.assertEqual(self.module_events(), [])
-        self.assertEqual(self.pass_records()[-1]["kind"], "affected")
+        self.assertEqual(self.pass_records(), passes)
+
+    def test_a_run_with_no_test_ends_no_tests_in_its_record(self) -> None:
+        self.assertEqual(gate.gate_run_end(0, tests_ran=False), "no-tests")
+        self.assertEqual(gate.gate_run_end(1, tests_ran=False), "red")
+        self.assertEqual(gate.gate_run_end(0), "normal")
 
 
 class SelectionReportTests(unittest.TestCase):

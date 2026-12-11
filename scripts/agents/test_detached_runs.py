@@ -4284,6 +4284,16 @@ send.deliver_worker_text = fake_sender
         self.assertNotIn("Stage 2: go", message)
         self.assertEqual(record.get("exit_code"), 76)
 
+    def test_a_gate_with_no_test_is_not_shown_as_a_pass(self) -> None:
+        record = cast(detached_runs.RunRecord, json.loads(self.record(["true"]).read_text()))
+        log = Path(record["log"])
+        _ = log.write_text("affected: 0 of 9 modules\nNO TESTS: no test ran. This is not a pass.\n\n", encoding="utf-8")
+        message = detached_runs.result_text(record, detached_runs.CompletedCommand(0))
+        self.assertIn("Result: NO TESTS (exit 0; no test ran, not a pass)", message)
+        self.assertNotIn("PASS (exit 0)", message)
+        _ = log.write_text("NO TESTS: an earlier line\nGate passed\n", encoding="utf-8")
+        self.assertIn("Result: PASS (exit 0)", detached_runs.result_text(record, detached_runs.CompletedCommand(0)))
+
     def test_stopped_results_keep_the_exit_instructions(self) -> None:
         record = cast(detached_runs.RunRecord, json.loads(self.record(["true"]).read_text()))
         record["stop_reason"] = "Build hold."

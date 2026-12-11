@@ -88,7 +88,7 @@ from scripts.lib.process_start import Started, Unreadable, Zombie, process_start
 from scripts.copies import caller_env
 from scripts.herdr import pane_env
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
-from scripts.lib import build_folders, cancellation, conf, git_files, session_folder
+from scripts.lib import build_folders, cancellation, conf, git_files, run_result, session_folder
 from scripts.lib.command_locks import COMMAND_LOCKS
 from scripts.lib.waiting_rows import matching_worktree_entries
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
@@ -1936,13 +1936,27 @@ def finalize_gate(cloud: AssignedCloudGateRoute, routed: RoutedGateTree, run: Ga
     tree, dirty = read_gate_checkout(cloud, routed.repo)
     if tree != routed.tree or not tested_tree_matches:
         raise GateRefused("The checkout changed during the gate")
-    if run.passed and not dirty and isinstance(pending, PendingTestPass):
-        pending.publish_if_eligible(tree, modules_match)
     if isinstance(pending, PendingEmptyAffectedPass):
+        # No test ran, so the gate writes no pass. The next run selects from the last tree that tests passed.
+        notice = no_tests_notice(pending.selection, len(pending.discovered))
         record_gate_run(pending.ledger, (), (), {}, {}, started_at=pending.started_at, wall_s=0.0,
-                        hold_wait_s=0.0, selection=pending.selection, reused=False, reason="", status=0,
-                        max_jobs=0, peak_mib=0.0, cap_mib=0.0, aborted=False, mode=SuiteMode.TARGETED)
+                        hold_wait_s=0.0, selection=pending.selection, reused=False, reason=notice, status=0,
+                        max_jobs=0, peak_mib=0.0, cap_mib=0.0, aborted=False, mode=SuiteMode.TARGETED,
+                        tests_ran=False)
+        # run_gate_command prints the notice as the last line, where a reader of the result looks.
+        _NO_TESTS_NOTICE.get().append(notice)
+    elif run.passed and not dirty and isinstance(pending, PendingTestPass):
+        pending.publish_if_eligible(tree, modules_match)
     return run
+
+
+# run_gate_command gives each gate its own list. The gate can run in a copied context, so the list is shared, not set.
+_NO_TESTS_NOTICE: ContextVar[list[str]] = ContextVar("no_tests_notice", default=[])
+
+
+def no_tests_notice(selection: AffectedSelection | FullSuite, total: int) -> str:
+    base = selection.base.commit[:12] if isinstance(selection, AffectedSelection) else "none"
+    return f"no test ran. 0 of {total} modules are affected (base {base}). This is not a pass."
 
 
 def full_required() -> FullSuite | NoFullRunRequired:
@@ -2021,8 +2035,10 @@ def gate_folder_end(start: gate_record.GateFolderStart, end: gate_record.GateEnd
     return fields
 
 
-def gate_run_end(status: int) -> gate_record.GateEnd:
-    return "sigterm" if _GATE_RECEIVED_SIGTERM.get() else "red" if status else "normal"
+def gate_run_end(status: int, *, tests_ran: bool = True) -> gate_record.GateEnd:
+    if _GATE_RECEIVED_SIGTERM.get():
+        return "sigterm"
+    return "red" if status else "normal" if tests_ran else "no-tests"
 
 
 def record_gate_run(ledger: PassedTreeLedger, executions: Sequence[GateJobResult],
@@ -2031,10 +2047,10 @@ def record_gate_run(ledger: PassedTreeLedger, executions: Sequence[GateJobResult
                     hold_wait_s: float, selection: AffectedSelection | FullSuite | SelectedModules, reused: bool,
                     reason: str, status: int, max_jobs: int, peak_mib: float, cap_mib: float,
                     aborted: bool, mode: SuiteMode,
-                    folder_start: gate_record.GateFolderStart | GateFolderAllocation = GateFolderAllocation.NOT_ALLOCATED
-                    ) -> None:
+                    folder_start: gate_record.GateFolderStart | GateFolderAllocation = GateFolderAllocation.NOT_ALLOCATED,
+                    tests_ran: bool = True) -> None:
     """Build one gate record without changing the gate verdict."""
-    end = gate_run_end(status)
+    end = gate_run_end(status, tests_ran=tests_ran)
     try:
         slow_test_s = gate_record.slow_test_s()
         recorded_executions = [
@@ -2426,9 +2442,13 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         return (result.memory_stopped and result.returncode != 0 and not result.tripwire_tripped
                 and memory_reruns.get((result.suite, result.module), 0) < memory_stop_reruns)
 
+    # An affected selection with no module runs no test, so the run is not a pass.
+    no_tests = isinstance(selection, AffectedSelection) and not selection.modules and not reused
+    notice = no_tests_notice(selection, module_count) if no_tests and isinstance(selection, AffectedSelection) else ""
+
     def record(status: int, aborted: bool) -> None:
         with cancellation.defer_cleanup_signals():
-            end = gate_run_end(status)
+            end = gate_run_end(status, tests_ran=not no_tests)
             if ledger is None or admission is None or isinstance(selection, NamedModules) or (
                     aborted and not job_started and end != "sigterm"):
                 if not isinstance(journal.start, GateFolderAllocation):
@@ -2438,8 +2458,9 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                 wall_s = time.monotonic() - began - (waited - initial_hold_seconds) if aborted else elapsed
                 record_gate_run(ledger, executions, results, suite_started, suite_finished, started_at=started_at,
                                 wall_s=wall_s, hold_wait_s=waited, selection=selection, reused=reused,
-                                reason=reason, status=status, max_jobs=max_running_jobs, peak_mib=admission.peak_mib,
-                                cap_mib=admission.governor_mib, aborted=aborted, mode=mode, folder_start=journal.start)
+                                reason=notice or reason, status=status, max_jobs=max_running_jobs,
+                                peak_mib=admission.peak_mib, cap_mib=admission.governor_mib, aborted=aborted, mode=mode,
+                                folder_start=journal.start, tests_ran=not no_tests)
             journal.end_write_finished = True
 
     def suite_result() -> GateRun:
@@ -2800,7 +2821,10 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     cpu_jobs = ", ".join(f"{run_cpu[key]:.2f} s {key}" for key in most_cpu) or "(none)"
     print(f"Most CPU: {cpu_jobs}; total {sum(run_cpu.values()):.2f} s", flush=True)
     print(f"One-minute load: start={starting_load:.2f} max={maximum_load:.2f} end={ending_load:.2f}", flush=True)
-    if run.passed and not reused and ledger is not None and isinstance(selection, (AffectedSelection, FullSuite)):
+    if run.passed and no_tests:
+        # run_gate_command prints the notice as the last line, where a reader of the result looks.
+        _NO_TESTS_NOTICE.get().append(notice)
+    elif run.passed and not reused and ledger is not None and isinstance(selection, (AffectedSelection, FullSuite)):
         pending_pass = PendingTestPass(ledger, selection, discovered, required)
         routed = routed_gate_tree(repo)
         if isinstance(routed, RoutedGateTree):
@@ -5433,9 +5457,17 @@ def run_gate_command(args: GateArguments, target: GateTarget) -> int:
         check_named_modules(source, args.modules)
         mode = SuiteMode.TARGETED if args.affected else SuiteMode.GATE
         outer_run = _affected_gate_folder(gate_suite_parent(source, CHECKOUT_TEST_RUNS)) if args.affected else nullcontext()
-        with gate_cleanup_scope(outer_run) as cleanup:
-            assigned = cleanup.enter_context(gate_suite_target(args, source, target))
-            return run_tests_only(args, mode, assigned)
+        notices: list[str] = []
+        token = _NO_TESTS_NOTICE.set(notices)
+        try:
+            with gate_cleanup_scope(outer_run) as cleanup:
+                assigned = cleanup.enter_context(gate_suite_target(args, source, target))
+                status = run_tests_only(args, mode, assigned)
+        finally:
+            _NO_TESTS_NOTICE.reset(token)
+        if status == 0 and notices:
+            print(f"{run_result.NO_TESTS_PREFIX} {notices[-1]}", flush=True)
+        return status
     try:
         if args.nightly:
             if args.nightly_copy_commit is None:

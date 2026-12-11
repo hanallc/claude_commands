@@ -580,38 +580,28 @@ class MergeGateSuitesTests(GateSuitesFixture):
         self.assertEqual(self.pass_records(), before)
 
     @gate_suites("hooks")
-    def test_empty_selection_history_keeps_the_validated_commit_and_branch(self) -> None:
+    def test_empty_selection_records_no_tests_and_writes_no_pass(self) -> None:
         from scripts.aws_target import cloud_gate_run
 
         head = self.git(self.checkout, "rev-parse", "HEAD")
         tree = self.git(self.checkout, "rev-parse", "HEAD^{tree}")
         branch = self.git(self.checkout, "branch", "--show-current")
-        self.write(self.checkout / "subject.txt", "contents of the second commit\n")
-        second = self.commit(self.checkout, "Change the subject")
-        _ = self.git(self.checkout, "reset", "--hard", head)
-        _ = self.git(self.checkout, "branch", "after-validation", second)
         selection = affected_modules.AffectedSelection(
             affected_modules.CertifiedBase(head, "2026-01-15T00:00:00+00:00"), (), ())
-        append_pass = gate.PassedTreeLedger.append_pass
-
-        def move_head_after_validation(ledger: gate.PassedTreeLedger, passed: gate.ValidatedTestPass) -> None:
-            append_pass(ledger, passed)
-            _ = self.git(self.checkout, "checkout", "after-validation")
-
         with (mock.patch.dict(os.environ, self.environment),
               mock.patch.object(cloud_gate_run, "route") as route,
               mock.patch.object(gate, "select_affected", return_value=selection),
-              mock.patch.object(gate.PassedTreeLedger, "append_pass", autospec=True,
-                                side_effect=move_head_after_validation),
+              mock.patch.object(gate.PassedTreeLedger, "append_pass", autospec=True) as append_pass,
               contextlib.redirect_stdout(io.StringIO())):
             self.assertTrue(gate.run_gate_suites(self.checkout, mode=gate.SuiteMode.TARGETED,
                                                  target=gate.NO_GATE_ASSIGNMENT).passed)
             route.assert_not_called()
+            append_pass.assert_not_called()
 
-        self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), second)
-        self.assertEqual(self.git(self.checkout, "branch", "--show-current"), "after-validation")
         record, = self.gate_run_records()
-        self.assertEqual((record["sha"], record["tree"], record["branch"], record["status"]), (head, tree, branch, 0))
+        self.assertEqual((record["sha"], record["tree"], record["branch"], record["status"], record.get("end")),
+                         (head, tree, branch, 0, "no-tests"))
+        self.assertTrue(str(record["reason"]).startswith("no test ran. 0 of "), record["reason"])
 
     @gate_suites("hooks")
     def test_cloud_fallback_records_no_pass_when_the_checkout_changes_during_the_hold(self) -> None:

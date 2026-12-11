@@ -61,7 +61,7 @@ from scripts.agents.detached_run_record import (
 )
 from scripts.buildlog import treekey
 from scripts.direct import recorder_state
-from scripts.lib import (atomic_file, cancellation, conf, process_group, process_start, process_stop, session_call, unit_runs,
+from scripts.lib import (atomic_file, cancellation, conf, process_group, process_start, process_stop, run_result, session_call, unit_runs,
                          verify_script_pin)
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_steps import OtherCommand, live_process_arguments, parse_command_program
@@ -3113,6 +3113,23 @@ def _success_only_delivery(result: CommandResult) -> str:
     return f"nothing delivered: {_exit_words(result)} with a done message"
 
 
+# The last line of a log is within this many bytes of its end.
+LAST_LINE_BYTES = 4096
+
+
+def _last_log_line(log: str) -> str:
+    """Read the last line with text in the run log, or '' when the log is unreadable."""
+    try:
+        with open(log, "rb") as stream:
+            size = stream.seek(0, os.SEEK_END)
+            _ = stream.seek(max(0, size - LAST_LINE_BYTES))
+            tail = stream.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+    lines = [line for line in tail.splitlines() if line.strip()]
+    return lines[-1] if lines else ""
+
+
 def result_text(record: CommandRunRecord, result: CommandResult) -> str:
     exit_code = result.code if isinstance(result, CompletedCommand) else result
     stop_reason = record.get("stop_reason", "")
@@ -3122,6 +3139,8 @@ def result_text(record: CommandRunRecord, result: CommandResult) -> str:
         verdict = f"STOPPED ({_exit_words(result)})"
     elif isinstance(exit_code, SupervisorLost):
         verdict = ORPHAN_VERDICT
+    elif exit_code == 0 and _last_log_line(record['log']).startswith(run_result.NO_TESTS_PREFIX):
+        verdict = "NO TESTS (exit 0; no test ran, not a pass)"
     elif exit_code == 0:
         verdict = "PASS (exit 0)"
     elif exit_code == SUPERSEDED_STATUS:

@@ -92,8 +92,8 @@ class SuiteRun(TypedDict):
     status: int
 
 
-GateEnd = Literal["normal", "red", "sigterm"]
-
+# "no-tests": the gate selected no module, so no test ran and the run is not a pass.
+GateEnd = Literal["normal", "red", "sigterm", "no-tests"]
 
 class GateFolderOwner(TypedDict):
     pid: int
@@ -728,7 +728,7 @@ def gate_folder_status(root: Path) -> list[GateFolderStatus]:
                         candidate.update(sha=sha, step=step)
             else:
                 folders, end = row.get("suite_folders"), row.get("end")
-                if isinstance(folders, list) and end in ("normal", "red", "sigterm"):
+                if isinstance(folders, list) and end in ("normal", "red", "sigterm", "no-tests"):
                     for folder in cast(list[object], folders):
                         if isinstance(folder, str) and (folder, owner) in candidates:
                             ends[folder, owner] = end
