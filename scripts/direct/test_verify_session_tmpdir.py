@@ -123,11 +123,10 @@ testing_folders.prepare_test_runs_parent = prepare_test_runs_parent
         self.assertIn(entry, source)
         _ = script.write_text(source.replace(entry, """
 wait() {
-    if [[ " ${FUNCNAME[*]} " == *" wait_for_verify_step_group "* && -z "${TEST_STEP_WAIT_INTERRUPTED:-}" ]]; then
-        TEST_STEP_WAIT_INTERRUPTED=1
+    if [[ " ${FUNCNAME[*]} " == *" wait_for_verify_step_group "* && ! -e "$TEST_SESSION_TEMP_OBSERVED.interrupted.superseded" ]]; then
         : > "$TEST_SESSION_TEMP_OBSERVED.interrupted"
-        kill -USR1 "$BASHPID"
-        return "$((128 + $(kill -l USR1)))"
+        : > "$TEST_SESSION_TEMP_OBSERVED.interrupted.superseded"
+        return 138
     fi
     builtin wait "$@"
 }
@@ -135,6 +134,7 @@ wait() {
 """ + entry, 1))
         self.check_term_group_lease()
         self.assertTrue((self.fixture.root / "observed-tmpdir.interrupted").exists())
+        self.assertTrue((self.fixture.root / "observed-tmpdir.interrupted.superseded").exists())
 
     def check_term_group_lease(self) -> None:
         run, observed = self.prepare_session_test()
