@@ -1182,7 +1182,7 @@ class MergeGroupRerunTests(group_tests.GroupBatchFixture):
         self.assertEqual(recovered.returns, ())
         member, = recovered.members
         self.assertIs(member.outcome, merge_bisect.Outcome.MERGED)
-        self.assertEqual(member.entry_receipts, ())
+        self.assertEqual(member.entry_receipts, (f"{beta.item} {beta.commit}",))
         self.assertEqual(self.origin_tip("production"), self.start)
         with patch.dict("os.environ", {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
             self.assertTrue(land_runs.last_results()[beta.commit]["landed"])
