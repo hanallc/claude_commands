@@ -17,8 +17,8 @@ import threading
 import time
 import unittest
 from collections.abc import Callable, Generator, Iterator, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, redirect_stdout, suppress
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -31,8 +31,7 @@ from uuid import uuid4
 
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.accounts.move_test_support import write_claude_move_credentials
-from scripts.accounts import accounts, moves, next_moves, pane_moves, role_map, worker_names
-from scripts.accounts.test_accounts import observe_claim_lock_attempt, run_with_claim_lock_contention
+from scripts.accounts import accounts, moves, pane_moves, role_map, worker_names
 from scripts.herdr import herdr, herdr_types, pane_launch, worker_panes
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib import file_lock, machines, models_registry, operation_deadline, process_start as process_probe, unit_runs
@@ -52,13 +51,6 @@ from scripts.whoami.account_test_support import create_claude_account, write_cod
 if TYPE_CHECKING:
     from scripts.accounts.test_accounts import PaneWorkerMoveTests
     from scripts.accounts.test_stop_move import StopMoveTests
-
-
-def hold_past_claim_limit(attempted: threading.Event, work: Future[None]) -> None:
-    if not attempted.wait(5):
-        raise AssertionError("The worker did not attempt the claim lock.")
-    with suppress(TimeoutError):
-        _ = work.exception(timeout=2)
 
 
 class SingleSessionMoveNoticeTests(unittest.TestCase):
@@ -171,117 +163,6 @@ class GroupMoveLockTests(unittest.TestCase):
 
     def hand_wait(self) -> moves.HandMoveWait:
         return moves.HandMoveWait("units", "claude3", moves.MoveInitiator.CONSOLE)
-
-    def test_pending_claim_write_times_out_while_the_claim_lock_is_held(self) -> None:
-        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "waits.conf", "lock.seconds=1\n")
-        member = staff.StaffId(fixture_runtime_id("i1716-gomez-4-claim-lock"))
-        request = moves.MemberMoveRequest("pending", "revision", "claude3")
-        with ThreadPoolExecutor(1) as pool:
-            with moves.claim_lock():
-                queued = pool.submit(moves.queue_member_move, member, request)
-                with self.assertRaisesRegex(TimeoutError, r"Waited 1 seconds .*\(waits.conf lock.seconds\)"):
-                    _ = queued.result(timeout=5)
-        self.assertIs(moves.read_member_move_claims(member).pending, moves.NoPendingMemberMove.NONE)
-        self.assertEqual(moves.queue_member_move(member, request).pending, request)
-
-    def test_authority_admission_waits_after_the_worker_saves_its_request(self) -> None:
-        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "waits.conf", "lock.seconds=1\n")
-        member = self.add_director("i1716-gomez-4-authority-admission")
-        with patch.object(role_map, "is_role_map_host", return_value=True):
-            revision = moves.member_move_revision("units")
-            request = moves.MemberMoveRequest(uuid4().hex, revision, "claude2")
-            _ = moves.queue_member_move(member, request)
-            admission = moves.AccountSelectionAdmission("units")
-            generation = run_with_claim_lock_contention(
-                lambda: moves.admit_authority_member_move(member, admission, request, "claude1"))
-        claim = moves.read_member_move_claims(member).admitted
-        assert isinstance(claim, moves.MemberMoveClaim), claim
-        self.assertEqual((claim.request, claim.generation), (request, generation))
-
-    def test_hand_move_keeps_the_claim_limit_when_progress_cannot_save(self) -> None:
-        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "waits.conf", "lock.seconds=1\n")
-        identity = self.add_director("director")
-        with (patch.object(herdr, "shared_session", return_value="fixture"),
-              patch.object(pane_record, "read_strict", return_value={}),
-              patch.object(moves, "write_move_progress", side_effect=PermissionError("Fixture progress write failed.")),
-              patch.object(stop_resume, "_prepare_move", return_value=stop_results.SessionNotFound(identity)),
-              patch.object(stop_resume, "_alert_pending_moves"),
-              ThreadPoolExecutor(1) as pool):
-            with moves.claim_lock(), observe_claim_lock_attempt() as attempted:
-                work = pool.submit(stop_resume.move_sessions, [identity], "claude2", why="fixture", user_command=True)
-                self.assertTrue(attempted.wait(5))
-                outcome, = work.result(timeout=2)
-        assert isinstance(outcome, stop_results.StopFailed), outcome
-        self.assertIn("Waited 1 seconds for the move claim lock", outcome.reason)
-        self.assertFalse(moves.move_holds_session(identity))
-
-    def test_remote_queue_admission_waits_for_the_profile_claim(self) -> None:
-        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "waits.conf", "lock.seconds=1\n")
-        registry = self.staff_file.parent / "pilot.conf"
-        registry.touch()
-        now = datetime.now(timezone.utc)
-        entry = next_moves.ProfileNextMove("remote-retry", registry, moves.ProfileMoveScope("unit"),
-            moves.ProfileMoveTarget("sol", "high", "codex2"), "codex", next_moves.TargetReset(now), now,
-            registry_host="mac")
-        request = entry.controller_request
-        inputs = moves.profile_submission_inputs(entry.scope, entry.target)
-        with moves.claim_profile_submission(request, inputs, "preview", "{}"):
-            pass
-        with patch.object(role_map, "is_role_map_host", return_value=True):
-            next_moves.add_profile_next_move(entry)
-
-        def authority(arguments: tuple[str, ...]) -> str:
-            with patch.object(role_map, "is_role_map_host", return_value=True):
-                if arguments == ("next-read",):
-                    return next_moves.read_next_move_log_text()
-                self.assertEqual(accounts.main(list(arguments)), 0)
-                return ""
-
-        def apply(preview: str, request_id: str, *, admission: AbstractContextManager[None],
-                  **_options: object) -> None:
-            with moves.claim_profile_submission(request_id, inputs, preview, "{}", admission=admission) as saved:
-                moves.finish_profile_submission(saved, '{"status":"confirmed"}')
-
-        with (patch.dict(os.environ, {moves.PROFILE_PILOT_REGISTRY_ENV: str(registry),
-                                      "MODELS_CONFIG_FILE": str(registry)}),
-              patch.object(next_moves, "profile_registry_host", return_value="mac"),
-              patch.object(role_map, "is_role_map_host", return_value=False),
-              patch.object(role_map, "ssh_role_map", side_effect=authority),
-              patch.object(accounts, "apply_move", side_effect=apply)):
-            result = run_with_claim_lock_contention(lambda: accounts.main(["run-queued-profile", entry.id]))
-        self.assertEqual(result, 0)
-        with patch.object(role_map, "is_role_map_host", return_value=True):
-            self.assertEqual(next_moves.read_profile_next_moves(), (replace(entry, started=True),))
-        saved = moves.profile_submission_for_request(request)
-        assert saved is not None
-        self.assertEqual(json.loads(saved.result), {"status": "confirmed"})
-
-    def test_profile_retry_claims_the_request_after_contended_cleanup(self) -> None:
-        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "waits.conf", "lock.seconds=1\n")
-        request = "profile-retry"
-        operation = uuid4().hex
-        claimed = threading.Event()
-        interrupted = threading.Event()
-
-        def interrupt() -> None:
-            with moves.claim_profile_submission(request, "inputs", "preview", "{}", operation_id=operation):
-                claimed.set()
-                self.assertTrue(interrupted.wait(5))
-                raise RuntimeError("The move interrupted before saving its result.")
-
-        with ThreadPoolExecutor(1) as pool:
-            attempt = pool.submit(interrupt)
-            try:
-                self.assertTrue(claimed.wait(5))
-                with moves.claim_lock(), observe_claim_lock_attempt() as attempted:
-                    interrupted.set()
-                    hold_past_claim_limit(attempted, attempt)
-            finally:
-                interrupted.set()
-            failure = attempt.exception(timeout=5)
-        with moves.claim_profile_submission(request, "inputs", "preview", "{}") as retry:
-            self.assertEqual(retry.operation_id, operation)
-        self.assertIsInstance(failure, RuntimeError)
 
     def wait_for_record(self) -> moves.MoveProgress:
         for _ in range(500):
@@ -673,14 +554,7 @@ class GroupMoveLockTests(unittest.TestCase):
         self.assertEqual(moves.read_latest_request(identity), pending)
 
     def test_profile_group_releases_claims_under_one_lock_and_preserves_pending_moves(self) -> None:
-        for contended in (False, True):
-            with self.subTest(contended=contended):
-                self.check_profile_group_release(contended=contended)
-
-    def check_profile_group_release(self, *, contended: bool) -> None:
-        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "waits.conf", "lock.seconds=1\n")
-        members = [staff.StaffId(fixture_runtime_id(f"i1716-gomez-10-claim-{contended}-{number}"))
-                   for number in range(4)]
+        members = [staff.StaffId(fixture_runtime_id(f"i1716-gomez-10-claim-{number}")) for number in range(4)]
         request = moves.MemberMoveRequest("switch group", "fixture revision", "codex2", moves.ProfileFamilyMove.SWITCH)
         later = moves.MemberMoveRequest("later account move", "later revision", "codex1")
         ordinary = replace(later, operation="ordinary account move")
@@ -724,14 +598,7 @@ class GroupMoveLockTests(unittest.TestCase):
             self.assertEqual(activity, ["lock", "unlock"])
             self.assertEqual([moves.read_member_move_claims(member) for member in members], before)
             activity.clear()
-            if contended:
-                with ThreadPoolExecutor(1) as pool:
-                    with claim_lock(), observe_claim_lock_attempt() as attempted:
-                        release = pool.submit(moves.finish_profile_switch_group, expected)
-                        hold_past_claim_limit(attempted, release)
-                    release.result(timeout=5)
-            else:
-                moves.finish_profile_switch_group(expected)
+            moves.finish_profile_switch_group(expected)
             self.assertEqual(activity, ["lock", *(moves.native_row_key(member) for member in members[:3]), "unlock"])
 
         for member, saved in zip(members[:3], before):
@@ -796,10 +663,6 @@ class GroupMoveLockTests(unittest.TestCase):
             self.assertIs(results[0], moves.NoAdmittedMemberMove.NONE)
             admitted = results[1]
             assert isinstance(admitted, moves.MemberMoveClaim)
-            claim_path = moves.member_move_claim_folder() / moves.native_row_key(member)
-            expired_at = 1_700_000_000_123_000_000
-            os.utime(claim_path, ns=(expired_at, expired_at))
-            saved_lease = claim_path.stat().st_mtime_ns
 
             role_map.write_role_map(role_map.RoleMapChange("units", "claude3", "Fixture group edit.", "2026-12-06T22:01:00Z"))
             next_revision = moves.member_move_revision("units")
@@ -809,12 +672,10 @@ class GroupMoveLockTests(unittest.TestCase):
             saved = moves.read_member_move_claims(member)
             self.assertEqual(saved.admitted, admitted)
             self.assertEqual(saved.pending, pending)
-            self.assertEqual(claim_path.stat().st_mtime_ns, saved_lease)
 
             recovered = moves.admit_member_move(member, admitted.request, next_revision, previous=admitted)
             assert isinstance(recovered, moves.MemberMoveClaim)
             self.assertEqual(recovered.request, replacement)
-            self.assertGreater(claim_path.stat().st_mtime_ns, saved_lease)
             self.assertFalse(moves.finish_member_move(member, admitted))
             self.assertTrue(moves.finish_member_move(member, recovered))
             self.assertIs(moves.admit_member_move(member, pending, first_revision), moves.NoAdmittedMemberMove.NONE)
@@ -933,36 +794,21 @@ class MoveRegistryTests(unittest.TestCase):
         return path
 
     def test_hand_move_retry_keeps_the_queue_format_when_it_transfers(self) -> None:
-        for contended in (False, True):
-            with self.subTest(contended=contended):
-                self.check_hand_move_retry_transfer(contended=contended)
-
-    def check_hand_move_retry_transfer(self, *, contended: bool) -> None:
-        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "waits.conf", "lock.seconds=1\n")
-        identity = fixture_runtime_id(f"registry move with contention {contended}")
         request_id = "a" * 32
         retry = moves.SavedMoveRequestKey("b" * 32, "group:showrunners", False)
         owner = moves.ClaimOwner(123, "parent")
         child = moves.ClaimOwner(456, "child")
-        saved = moves.latest_request_path(identity)
+        saved = moves.latest_request_path(self.identity)
         queue = saved.parent.with_name("hand-move-queues") / saved.name
 
-        self.assertEqual(moves.queue_hand_move(identity, request_id, owner, retry=retry), retry)
+        self.assertEqual(moves.queue_hand_move(self.identity, request_id, owner, retry=retry), retry)
         self.assertEqual(cast(object, json.loads(queue.read_text())), {request_id: [owner.pid, owner.start]})
-        self.assertTrue(moves.set_claim_owner(identity, request_id, child))
+        self.assertTrue(moves.set_claim_owner(self.identity, request_id, child))
         self.assertEqual(cast(object, json.loads(queue.read_text())), {request_id: [child.pid, child.start]})
-        self.assertEqual(moves.queue_hand_move(identity, request_id, child), retry)
+        self.assertEqual(moves.queue_hand_move(self.identity, request_id, child), retry)
 
-        if contended:
-            with ThreadPoolExecutor(1) as pool:
-                with moves.claim_lock(), observe_claim_lock_attempt() as attempted:
-                    leave = pool.submit(moves.end_hand_move, identity, request_id)
-                    hold_past_claim_limit(attempted, leave)
-                leave.result(timeout=5)
-        else:
-            moves.end_hand_move(identity, request_id)
-        self.assertFalse(moves.hand_move_is_queued(identity, request_id))
-        self.assertIsInstance(moves.queue_hand_move(identity, request_id, owner), moves.NoSavedMoveRetry)
+        moves.end_hand_move(self.identity, request_id)
+        self.assertIsInstance(moves.queue_hand_move(self.identity, request_id, owner), moves.NoSavedMoveRetry)
 
     def test_invalid_retry_metadata_does_not_block_a_new_hand_move(self) -> None:
         request_id = "a" * 32
@@ -2350,31 +2196,22 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
                 self.exercise_worker_restart(fixture, module, boundary)
 
     def test_worker_move_renews_its_claim_and_stops_renewing_on_exit(self) -> None:
-        for condition in ("normal", "transient error", "lock contention"):
-            with self.subTest(condition=condition), ExitStack() as scope:
-                self.check_worker_move_renewal(scope, condition=condition)
-
-    def check_worker_move_renewal(self, scope: ExitStack, *,
-                                  condition: Literal["normal", "transient error", "lock contention"]) -> None:
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
 
-        fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests())
+        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
         worker = fixture.worker("i1716-gomez-4-claim-lease")
         fixture.dispatch(worker)
         with (fixture.root / "conf" / "shutdown.conf").open("a", encoding="utf-8") as settings:
             _ = settings.write("\n# range: 1..\nmoves.admitted_claim_lease_seconds=30\n")
-        _ = write_config_fixture(fixture.root / "conf/waits.conf", "lock.seconds=1\n")
 
         renewal: list[Callable[[], None]] = []
         intervals: list[float] = []
         stamps: list[float] = []
+        errors = io.StringIO()
         end = threading.Event()
         stamp = 1_700_000_000
         now = float(stamp)
-        fail_first = condition == "transient error"
-        attempts = 2 if fail_first else 1
         utime = os.utime
-        errors = io.StringIO()
 
         def start_thread(*, target: Callable[[], None], daemon: bool) -> Mock:
             self.assertTrue(daemon)
@@ -2382,31 +2219,24 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
 
         def wait(interval: float) -> bool:
             nonlocal now
-            if end.is_set() or len(intervals) == attempts:
+            if end.is_set() or len(intervals) == 2:
                 return True
             intervals.append(interval)
             now += interval
             return False
 
         def touch(path: Path, times: tuple[float, float]) -> None:
-            if fail_first and len(intervals) == 1:
+            if len(intervals) == 1:
                 raise RuntimeError("Fixture renewal failed once.")
             utime(path, times)
 
         def exit_during_stop(*_args: object, **_kwargs: object) -> None:
             claim_file, = moves.member_move_claim_folder().glob("native-*")
-            os.utime(claim_file, (stamp, stamp))
+            utime(claim_file, (stamp, stamp))
+            renew, = renewal
             with (patch.object(time, "time", side_effect=lambda: now), patch.object(os, "utime", new=touch),
                   redirect_stderr(errors)):
-                renew, = renewal
-                if condition == "lock contention":
-                    with ThreadPoolExecutor(1) as pool:
-                        with moves.claim_lock(), observe_claim_lock_attempt() as attempted:
-                            running = pool.submit(renew)
-                            hold_past_claim_limit(attempted, running)
-                        running.result(timeout=5)
-                else:
-                    renew()
+                renew()
             stamps.append(claim_file.stat().st_mtime)
             raise SystemExit("Fixture exit during the stop.")
 
@@ -2417,11 +2247,10 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
               self.assertRaisesRegex(SystemExit, "Fixture exit during the stop")):
             _ = fixture.move("claude2")
 
-        self.assertEqual(intervals, [10] * attempts)
-        self.assertEqual(stamps, [stamp + 10 * attempts])
+        self.assertEqual(intervals, [10, 10])
+        self.assertEqual(stamps, [stamp + 20])
         self.assertTrue(end.is_set())
-        if fail_first:
-            self.assertIn("could not refresh the admitted move claim: Fixture renewal failed once.", errors.getvalue())
+        self.assertIn("could not refresh the admitted move claim: Fixture renewal failed once.", errors.getvalue())
 
     def test_account_moves_race_a_new_workers_selection(self) -> None:
         from scripts.accounts.test_accounts import PaneWorkerMoveTests

@@ -30,6 +30,7 @@ from scripts.lib.checkout_test_support import write_python_tool
 from scripts.lib.conf_fixture import APPROVED_CLI_CHOICES
 from scripts.lib.rerun_test_support import ScriptRepositoryTestCase
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.notify import review
 from scripts.production import staff
 from scripts.production.cli_fixture import invoke_cli
 
@@ -1684,10 +1685,6 @@ class LaunchSettingsTests(unittest.TestCase):
                                  "\n[claude.agents]\nopus=medium,high\n")
         self.assertEqual(self.settings("message_review", "reviewer"), ("claude", "opus", "medium", ""))
         legacy = "[assignments]\nproduction=claude\n\n[production.claude]\ndirector=opus:high\n"
-        command = [
-            "bash", "-c", 'source "$1" && _agents_resolve_print_in_family message_review.reviewer claude',
-            "settings-test", str(Path(__file__).resolve().parents[1] / "agents/models_config.sh"),
-        ]
         for form in ("[roles]\nunit=claude:opus:high\n", legacy,
                      legacy + "\n[message_review.claude]\nreviewer=opus:high\n"):
             with self.subTest(form=form):
@@ -1695,27 +1692,42 @@ class LaunchSettingsTests(unittest.TestCase):
                 self.assertEqual(self.settings("production", "director"), ("claude", "opus", "high", ""))
                 with self.assertRaisesRegex(ValueError, r"no \[assignments\] entry for 'message_review'"):
                     _ = self.settings("message_review", "reviewer")
-                result = subprocess.run(command, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
-                self.assertEqual(result.returncode, 1, result.stdout)
-        for assignments, family, model in (
-            ("message_review=claude", "claude", "sonnet"),
-            ("message_review=codex\nmessage_review.reviewer=claude", "claude", "sonnet"),
-            ("message_review=codex", "codex", "gpt-test"),
-        ):
-            with self.subTest(assignments=assignments):
-                _ = self.path.write_text(
-                    f"[assignments]\n{assignments}\n\n[message_review.claude]\nreviewer=sonnet:high\n"
-                    + "\n[message_review.codex]\nreviewer=gpt-test:high\n"
-                    + "\n[claude.agents]\nsonnet=high\n\n[codex.agents]\ngpt-test=high\n")
-                result = subprocess.run(command, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                expected = f"task=message_review.reviewer family={family} agent={model} effort=high "
-                self.assertTrue(result.stdout.startswith(expected), result.stdout)
-        with self.subTest(assignments="legacy profile without effort"):
-            _ = self.path.write_text("[assignments]\nmessage_review=claude\n\n[message_review.claude]\nreviewer=sonnet\n"
-                                     + "\n[claude.agents]\nsonnet=high\n")
-            result = subprocess.run(command, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
-            self.assertEqual(result.returncode, 1, result.stdout)
+
+    def test_legacy_message_reviewer_matches_main(self) -> None:
+        fallback = ("opus", "medium")
+        sonnet = ("sonnet", "high")
+        claude_assignment = "message_review=claude\n"
+        codex_assignment = "message_review=codex\n"
+        claude_pair = "sonnet:high"
+        codex_pair = "gpt-test:high"
+        cases = (
+            ("unassigned", "", claude_pair, codex_pair, fallback),
+            ("missing row", claude_assignment, "", "", fallback),
+            ("Claude assignment", claude_assignment, claude_pair, codex_pair, sonnet),
+            ("task assignment", "message_review.reviewer=claude\n", claude_pair, codex_pair, sonnet),
+            ("Claude task override", codex_assignment + "message_review.reviewer=claude\n", claude_pair, codex_pair, sonnet),
+            ("Codex assignment without a Codex row", codex_assignment, claude_pair, "", fallback),
+            ("Codex assignment with an invalid Codex row", codex_assignment, claude_pair, "gpt-test:low", fallback),
+            ("Codex assignment with a valid Codex row", codex_assignment, claude_pair, codex_pair, ("gpt-test", "high")),
+            ("native effort", claude_assignment, "sonnet", "", fallback),
+            ("invalid effort", claude_assignment, "sonnet:low", "", fallback),
+            ("alternate only", claude_assignment, "", codex_pair, fallback),
+        )
+
+        def run(argv: list[str], *, timeout: float, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(argv, timeout=timeout, env=env, capture_output=True, text=True)
+
+        environment = {**os.environ, "MODELS_CONFIG_FILE": str(self.path)}
+        for name, assignments, claude, codex, expected in cases:
+            with self.subTest(case=name):
+                sections = [f"[assignments]\nproduction=claude\n{assignments}"]
+                if claude:
+                    sections.append(f"[message_review.claude]\nreviewer={claude}\n")
+                if codex:
+                    sections.append(f"[message_review.codex]\nreviewer={codex}\n")
+                sections.extend(("[claude.agents]\nsonnet=high\n", "[codex.agents]\ngpt-test=high\n"))
+                _ = self.path.write_text("\n".join(sections))
+                self.assertEqual(review.reviewer_assignment(run, environment, TEST_HANG_GUARD_SECS), expected)
 
     def test_message_reviewer_role_accepts_a_service_tier(self) -> None:
         rows = registry_rows.role_values("[roles]\nmessage_review.reviewer=claude:opus:medium\n"

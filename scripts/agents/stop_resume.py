@@ -2271,7 +2271,7 @@ def _stop(session: str, kind: str = "", *,
             if isinstance(attempt, MoveStopAttempt):
                 attempt.record_admission()
             if isinstance(attempt, MoveStopAttempt) and isinstance(attempt.claim, moves.MemberMoveClaim):
-                with moves.saved_move_state(), moves.claim_lock():
+                with moves.claim_lock():
                     member = staff.StaffId(attempt.target.member.reference)
                     if moves.read_member_move_claims(member).admitted != attempt.claim:
                         return moves.MoveSuperseded(identity)
@@ -4605,7 +4605,6 @@ def _begin_move_progress(batch: MoveBatch, record: StaffSnapshot, entries: Mappi
             isinstance(batch.intent, moves.SelectedGroupMove) and batch.intent.initial_batch):
         try:
             saved = moves.read_tracked_move(batch.request_id).progress
-            moves.record_saved_move_state()
             progress = saved if isinstance(batch.origin, DetachedMoveRequest) else replace(
                 progress, started=saved.started, previous_selection=saved.previous_selection or previous,
                 staged_revision=saved.staged_revision)
@@ -4866,10 +4865,6 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
         with ExitStack() as scope:
             if isinstance(intent, moves.SelectedGroupMove):
                 _ = scope.enter_context(accounts.keep_group_batch_registered(intent.group, batch.request_id))
-            _ = scope.enter_context(moves.track_move_saves())
-            if (isinstance(intent, moves.SelectedGroupMove) or isinstance(request, DetachedMoveRequest)
-                    or batch.preserves_saved_request()):
-                moves.record_saved_move_state()
             _begin_move_progress(batch, record, entries, cause, why)
             for session, refusal in batch.results.items():
                 _write_move_progress(batch, session, refusal)

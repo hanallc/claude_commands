@@ -1078,7 +1078,8 @@ _agents_resolve_print_in_family() {
 _agents_resolve_print_in_family_from_table() {
     local task="$1" family="$2"
     if [[ "$task" == message_review.reviewer && "${_models_approved_role_form:-0}" == 0 ]]; then
-        agents_resolve "$task" || return 1
+        # The legacy reviewer uses the task assignment and requires an effort.
+        _agents_resolve_from_table "$task" || return 1
         [[ -n "$AGENT_EFFORT" ]] || return 1
     else
         AGENT_FAMILY="$family"

@@ -2259,13 +2259,6 @@ def _profile_reset_usage_ready(entry: next_moves.ProfileNextMove, reset: datetim
             and isinstance(row.fable_left_percent, (int, float)))
 
 
-@contextmanager
-def _queued_profile_claim(entry: next_moves.ProfileNextMove) -> Generator[None]:
-    with next_moves.profile_queue_admission(entry):
-        with moves.saved_move_state() if entry.registry_host != role_map.ROLE_MAP_HOST else nullcontext():
-            yield
-
-
 def _apply_queued_profile_move(entry: next_moves.ProfileNextMove) -> bool:
     """Resume a recorded submission or make a fresh preview at the trigger."""
     if not moves.is_profile_pilot_registry(entry.registry):
@@ -2291,7 +2284,7 @@ def _apply_queued_profile_move(entry: next_moves.ProfileNextMove) -> bool:
     else:
         preview_id = saved.preview_id
     _ = apply_move(preview_id, request, scope=entry.scope, target=entry.target,
-                   family=entry.family, pilot=True, admission=_queued_profile_claim(entry))
+                   family=entry.family, pilot=True, admission=next_moves.profile_queue_admission(entry))
     saved = moves.profile_submission_for_request(request)
     return saved is not None and bool(saved.result)
 
@@ -5828,9 +5821,9 @@ def move(session: str, target: str, *, dry_run: bool = False, why: str = "", ale
                             if isinstance(saved, moves.LatestMoveRequest) and saved.target == target:
                                 moves.remove_latest_request(session, saved.request_id)
                         else:
-                            pinned = (member is not None and member.kind != "session"
-                                      and moves.pin_member(member.id, moves.member_group(member), target, test_pin=False))
-                            with (moves.saved_move_state() if pinned else nullcontext()), moves.claim_lock():
+                            if member is not None and member.kind != "session":
+                                _ = moves.pin_member(member.id, moves.member_group(member), target, test_pin=False)
+                            with moves.claim_lock():
                                 moves.latest_request_path(session).unlink(missing_ok=True)
                             return MoveStarted(session, target, f"{matches[0].name}: already on {target}\n", "", 0)
                 if test_member is not None:
