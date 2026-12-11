@@ -1669,6 +1669,10 @@ class MergeGroup(TypedDict):
     sent_back: int
     pending: int
     waiting: bool
+    # What the current run tests: all changes, part of them, main alone, or a part still in preparation.
+    part: Literal["all", "search", "main", "preparing"]
+    # Why a held group waits for a release by the merge unit; empty when the group is not held.
+    hold: str
     round: int
     rounds: list[MergeGroupRound]
     active_items: list[str]
@@ -1711,6 +1715,26 @@ def _merge_member_id(member: merge_group_record.Member) -> str:
     return json.dumps(member.row, separators=(",", ":"))
 
 
+_MERGE_HOLD_WORDS: dict[merge_group_record.HoldReason, str] = {
+    merge_group_record.HoldReason.MAIN_RED: "main fails its tests",
+    merge_group_record.HoldReason.UNSETTLED: "the result of one change is not settled",
+    merge_group_record.HoldReason.NO_VERDICT: "a test run gave no result",
+    merge_group_record.HoldReason.ENTRY_FAILED: "one change was refused",
+    merge_group_record.HoldReason.FILING_FAILED: "the merge unit could not file a failure item",
+    merge_group_record.HoldReason.FOREIGN_MOVE: "main moved outside the merge",
+    merge_group_record.HoldReason.SEARCH_LIMIT: "the search for the failing change reached its limit",
+}
+
+
+def _merge_group_part(group: merge_group_record.GroupRecord, tested: int) -> Literal["all", "search", "main", "preparing"]:
+    if not isinstance(group.progress, merge_group_record.Gating):
+        return "preparing"
+    if not tested or group.progress.run.purpose in (merge_bisect.Purpose.MAIN, merge_bisect.Purpose.CONFIRM_MAIN):
+        return "main"
+    counts = group.counts
+    return "all" if tested == counts.changes and not counts.merged and not counts.sent_back else "search"
+
+
 def _merge_group_view(group: merge_group_record.GroupRecord, items: Mapping[str, the_list.ScannedListRow], *,
                       waiting: bool) -> MergeGroup:
     """Show the current subset and the outcome of each member."""
@@ -1736,7 +1760,8 @@ def _merge_group_view(group: merge_group_record.GroupRecord, items: Mapping[str,
         members.append(row)
     return {"id": group.group_id, "subset": group.subset_id, "changes": counts.changes, "active": len(active),
             "merged": counts.merged, "sent_back": counts.sent_back, "pending": counts.pending,
-            "waiting": waiting, "round": group.run_count, "rounds": _earlier_rounds(group),
+            "waiting": waiting, "part": _merge_group_part(group, len(active)),
+            "hold": _MERGE_HOLD_WORDS[group.hold.reason] if group.hold is not None else "", "round": group.run_count, "rounds": _earlier_rounds(group),
             "active_items": list(dict.fromkeys(member["item"] for member in members if member["active"] and member["item"])),
             "members": members}
 
