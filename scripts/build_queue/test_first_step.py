@@ -23,8 +23,11 @@ from scripts.build_queue.placement_test_support import (
     local_candidate, mac_linux_candidate, placement_request, publish_candidate, register_scaler,
 )
 from scripts.copies import copies
+from scripts.copies.copies_test_support import CALLER_RUN_VARIABLES
 from scripts.lib import build_folders, conf
 from scripts.lib.build_copies import CopyQueuePosition
+from scripts.lib.checkout_test_support import copy_test_runner
+from scripts.lib.git_test_support import commit_repository
 from scripts.lib.build_steps import (
     CLAIM_FAILURE_SUFFIX, GATE_MACHINE_FAILURE_STATUS, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS,
     command_job,
@@ -166,7 +169,13 @@ class FirstStepTests(unittest.TestCase):
         with PlacementFixture() as fixture:
             source = gate_source(fixture, "claude_commands")
             cloud = register_scaler(fixture)
-            with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "natedev"}),
+            copy_test_runner(source)
+            _ = (source / ".gitignore").write_text("__pycache__/\n")
+            _ = commit_repository(source, "Install the gate test runner")
+            environment = {key: value for key, value in os.environ.items()
+                           if key not in (*CALLER_RUN_VARIABLES, "GATE_PARENT_PID", client.RESERVED_STEP_ENV)}
+            environment["BUILDLOG_GATE_TARGETS"] = "natedev"
+            with (mock.patch.dict(os.environ, environment, clear=True),
                   mock.patch.object(copies, "caller_owner", return_value="fixture"),
                   mock.patch.object(copies, "requested_source", return_value=nullcontext(source)),
                   mock.patch.object(build_folders, "tool_folder", return_value=nullcontext(fixture.root)),

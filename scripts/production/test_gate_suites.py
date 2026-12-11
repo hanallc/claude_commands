@@ -1242,7 +1242,7 @@ write_process(Path(os.environ["BUILDLOG_PROC"]), os.getpid(), parent=os.getppid(
     def test_nested_gate(self):
         import subprocess
 
-        source = Path(os.environ["GATE_TEST_REPO"])
+        runtime = state.parent / "tools"
         program = (
             "import sys\\n"
             "sys.path.insert(0, sys.argv[1])\\n"
@@ -1259,9 +1259,10 @@ write_process(Path(os.environ["BUILDLOG_PROC"]), os.getpid(), parent=os.getppid(
             with self.subTest(host=host, parent=parent):
                 environment = {**os.environ, "GATE_GUEST_PARENT_PID": parent}
                 result = subprocess.run(
-                    [str(source / "scripts/lib/py"), "-c", program, str(source), host,
-                     "--tests-only", "--module", "lib/test_second.py"],
-                    env=environment, capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+                    [str(runtime / "scripts/lib/py"), "-IB", "-c", program, str(runtime), host,
+                     "--repo", str(Path.cwd()), "--tests-only", "--module", "lib/test_second.py"],
+                    cwd=runtime, env=environment, capture_output=True, text=True, check=False,
+                    timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
                 if expected:
                     self.assertIn("REFUSED: The guest gate parent is stale or unavailable", result.stderr)

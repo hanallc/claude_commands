@@ -39,7 +39,7 @@ from urllib.parse import unquote, urlsplit
 
 from scripts.agents import worker_lifecycle
 from scripts.lib import (
-    build_folders, cancellation, conf, conf_reads, copy_record, file_lock, git_files, process_start,
+    build_folders, cancellation, conf, conf_reads, copy_record, file_lock, git_files, machines, process_start,
 )
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.command_locks import COMMAND_LOCKS as COMMAND_LOCKS
@@ -78,7 +78,6 @@ LEGACY_WORKER_HOLD_REASON = "legacy crate worker"
 CLONE_STAGE = ".gate-clone"
 active_remote_leases: ContextVar[tuple[tuple[Path, str], ...]] = ContextVar("active_remote_leases", default=())
 PREPARED_GATE_FD = "BUILDLOG_PREPARED_GATE_FD"
-OUTSIDE_GATE_TARGETS_ONLY = "a gate outside the copy requires natedev or mac-linux"
 # A gate reads its placement from these. The gate takes them from its own first step.
 CALLER_PLACEMENT_VARIABLES = ("BUILDLOG_PLACEMENT_FILE", "BUILDLOG_PLACEMENT_EPISODE", "BUILDLOG_PLACEMENT_SIDECAR")
 # copies.py run and a first step export these to their command. A gate that sees them routes
@@ -4592,9 +4591,14 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
 
                     direct = first_step.direct_gate_targets(targets.names)
                     scalers = [name for name in targets.names if name not in direct]
+                    try:
+                        local = next((host.alias for host in machines.workstations() if host.platform == "linux"), "Linux")
+                    except conf.Unusable:
+                        local = "Linux"
+                    reason = f"a gate outside the copy requires {local} or mac-linux"
                     if not direct or (scalers and aws_first_holds(conf.read("build_targets"), targets, scalers)):
-                        raise CopyError(OUTSIDE_GATE_TARGETS_ONLY.capitalize())
-                    targets = targets.restrict(direct, OUTSIDE_GATE_TARGETS_ONLY)
+                        raise CopyError(reason.capitalize())
+                    targets = targets.restrict(direct, reason)
             prepared = scope.enter_context(_command_copy(owner, source, policy, command, merge=merge,
                                                          gate_targets=targets, check_source=check_source,
                                                          replaces=replaces, release_source=release_source,
