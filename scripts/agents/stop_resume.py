@@ -23,7 +23,7 @@ from enum import Enum
 from pathlib import Path
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from collections.abc import Callable, Collection, Generator, Mapping
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from contextvars import ContextVar, copy_context
 from io import StringIO, TextIOWrapper
 from importlib import import_module
@@ -43,13 +43,13 @@ from scripts.accounts import accounts, moves, role_map
 from scripts.production.staff import STAFF_ROOT
 from scripts.whoami import account as account_reader
 from scripts.whoami import agent_accounts, note_file
-from scripts.lib import agent_program, build_folders, conf, file_lock, limit_stops, lock_holder, models_registry, nix_env, operation_deadline, session_folder
+from scripts.lib import agent_program, build_folders, conf, file_lock, limit_stops, lock_holder, models_registry, nix_env, operation_deadline, registry_rows, session_folder
 from scripts.lib.probe_session import PROBE_ENV
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import script_prompt
 from scripts.lib.transcripts import open_transcript, transcript_paths
 from scripts.message import session_records, session_send
-from scripts.agents import code_mode, member_account, member_launch, pane_record, producer_creation, remote, shutdown_record, worker_lifecycle
+from scripts.agents import code_mode, member_account, member_launch, pane_record, producer_creation, remote, shutdown_failures, shutdown_record, worker_lifecycle
 from scripts.agents.launch_names import LaunchNames, LaunchNamesNotRead
 from scripts.agents.profile_switch_journal import (
     NoProfileRollbackFence as NoProfileRollbackFence,
@@ -83,7 +83,7 @@ from scripts.message import sessions
 from scripts.agents.stop_results import shutdown_state_root
 
 if TYPE_CHECKING:
-    from scripts.accounts.unit_watchdog import RestartFailureNotice
+    from scripts.agents.shutdown_failures import RestartFailureNotice
     from scripts.agents.restart import ProfileSwitchLaunch, ProfileSwitchPane, ProfileWorkState, StopReadArguments
     from scripts.herdr import worker_panes
     from scripts.notify.push_texts import RenderedPush
@@ -773,9 +773,13 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
         configured = (member_launch.configured_launch(member.id, configuration=configuration)
                       if isinstance(member, staff.StaffRow)
                       else member_launch.producer_launch(request.name, configuration=configuration))
-        settings = (models_registry.producer_launch_settings(name=request.name, configuration=configuration) if test_role
-                    else models_registry.producer_launch_settings(configuration=configuration))
-        settings = settings._replace(kind=configured.account.tool, model=configured.model, effort=configured.effort)
+        if registry_rows.approved_role_form(configuration.text):
+            tier = configured.service_tier
+        else:
+            legacy = (models_registry.producer_launch_settings(name=request.name, configuration=configuration)
+                      if test_role else models_registry.producer_launch_settings(configuration=configuration))
+            tier = legacy.service_tier
+        settings = models_registry.LaunchSettings(configured.account.tool, configured.model, configured.effort, tier)
         kind = settings.kind
         selected = accounts.configured_launch_account(configured)
         configured_home = selected.dir if isinstance(selected, accounts.NamedAccount) else selected.home
@@ -1172,6 +1176,7 @@ class MoveStopAttempt:
     remote_checked: bool = False
     workers_pool: bool = False
     claim: moves.MemberMoveClaim | moves.NoAdmittedMemberMove = moves.NoAdmittedMemberMove.NONE
+    claim_renewals: ExitStack = field(default_factory=ExitStack)
 
     def admission(self) -> AbstractContextManager[None]:
         if self.group_intent is None:
@@ -1200,6 +1205,8 @@ class MoveStopAttempt:
             if isinstance(self.fence, moves.GroupAdmissionFence):
                 self.claim = moves.admit_group_member(self.fence, target, workers_pool=self.workers_pool)
                 if isinstance(self.claim, moves.MemberMoveClaim):
+                    member = staff.StaffId(self.fence.reference)
+                    self.claim_renewals.enter_context(moves.keep_member_move_claim_fresh(member, self.claim))
                     return
             elif moves.save_group_member_admission(self.batch_id, self.target.member.reference, self.target.identity, target):
                 return
@@ -1492,12 +1499,14 @@ def _admit_profile_switch(row: StaffRow, request: moves.MemberMoveRequest) -> mo
     claims = moves.read_member_move_claims(row.id)
     if isinstance(claims.admitted, moves.MemberMoveClaim):
         if claims.admitted.request == request:
+            moves.renew_profile_move_claim(row.id, claims.admitted)
             return claims.admitted
         raise ValueError("the member has an admitted move")
     _ = moves.queue_member_move(row.id, request)
     claim = moves.admit_member_move(row.id, request, request.revision)
     if isinstance(claim, moves.NoAdmittedMemberMove):
         raise ValueError("the member move request changed before admission")
+    moves.renew_profile_move_claim(row.id, claim)
     return claim
 
 
@@ -1533,21 +1542,22 @@ def switch_profile(row: StaffRow, record: StaffSnapshot, settings: models_regist
                    operation: str, revision: str, original: models_registry.LaunchSettings, *,
                    publish_profile: Callable[[], object], verify_profile: Callable[[], None],
                    restore_profile: Callable[[], None], pin_account: bool = False, retain_claim: bool = False,
-                   legacy_group: bool = False
+                   legacy_group: bool = False, configuration: models_registry.LaunchModelConfiguration | None = None
                    ) -> ProfileSwitchResult:
     """Switch one test owner and confirm its continuation."""
-    stopped = stop_profile_switch(row, record, settings, account, operation, revision, original,
-                                  publish_profile=publish_profile, verify_profile=verify_profile,
-                                  restore_profile=restore_profile, pin_account=pin_account, retain_claim=retain_claim,
-                                  legacy_group=legacy_group)
-    if not isinstance(stopped, ProfileSwitchStopped):
-        return stopped
-    if stopped.needs_export:
-        try:
-            export_profile_switch(operation, (row.id,))
-        except ValueError as error:
-            return ProfileSwitchPending(str(error))
-    return stopped.start()
+    with moves.profile_move_claim_renewals():
+        stopped = stop_profile_switch(row, record, settings, account, operation, revision, original,
+                                      publish_profile=publish_profile, verify_profile=verify_profile,
+                                      restore_profile=restore_profile, pin_account=pin_account, retain_claim=retain_claim,
+                                      legacy_group=legacy_group, configuration=configuration)
+        if not isinstance(stopped, ProfileSwitchStopped):
+            return stopped
+        if stopped.needs_export:
+            try:
+                export_profile_switch(operation, (row.id,))
+            except ValueError as error:
+                return ProfileSwitchPending(str(error))
+        return stopped.start()
 
 
 class ProfileSwitchBackup(Protocol):
@@ -1575,7 +1585,8 @@ def stop_profile_switch(row: StaffRow, record: StaffSnapshot, settings: models_r
                         operation: str, revision: str, original: models_registry.LaunchSettings, *,
                         publish_profile: Callable[[], object], verify_profile: Callable[[], None],
                         restore_profile: Callable[[], None], pin_account: bool, retain_claim: bool, previous_operation: str = "",
-                        preflight_checked: bool = False, legacy_group: bool = False
+                        preflight_checked: bool = False, legacy_group: bool = False,
+                        configuration: models_registry.LaunchModelConfiguration | None = None
                         ) -> ProfileSwitchStopped | ProfileSwitchResult:
     """Save the switch journal, fence the owner and prove the source stopped."""
     from scripts.agents import restart
@@ -1608,7 +1619,7 @@ def stop_profile_switch(row: StaffRow, record: StaffSnapshot, settings: models_r
             claim = _admit_profile_switch(source, request)
             return _recover_profile_source(record, original, settings.kind, operation, path, journal, claim,
                                            restore_profile, retain_claim=retain_claim)
-        launch = restart.prepare_profile_switch(row, record, settings, account, operation)
+        launch = restart.prepare_profile_switch(row, record, settings, account, operation, configuration=configuration)
         if journal.needs_preflight and not preflight_checked:
             preflight_profile_switch((row.id,))
         if journal.step is ProfileSwitchStep.ADMITTED:
@@ -2618,7 +2629,8 @@ def _deliver_move_prompt(identity: str, message: str) -> None:
 
     try:
         operation_deadline.check()
-        options = send.parse(["--here", "--to", address, "--from", sender, "--summary", summary, "--text", message])
+        options = send.parse(session_send.send_arguments(
+            "--here", "--to", address, "--from", sender, "--summary", summary, "--text", message, urgent=False))
         timeout = operation_deadline.remaining(options.timeout)
         result = send.send(options._replace(timeout=timeout, acceptance=acceptance))
     except send.RecipientResolutionFailed as error:
@@ -3513,8 +3525,11 @@ def _watch_resume(identity: str, pane: str, account: str,
             pid = started.pid
         generation = sessions.process_start(pid)
         if generation:
+            kind = "codex" if isinstance(started, herdr.AgentLaunched) else "claude"
+            stay = _failure_stay_deadline(identity, account, pid, generation, kind, observed_at=monotonic())
             _ = _detach(["stay", "--session", identity, "--pane", pane,
                      "--account", account, "--pid", str(pid), "--generation", generation, "--why", why,
+                     *_failure_stay_arguments(stay),
                      *(["--requester", requester] if requester else [])], "stay")
         else:
             print(f"{identity}: observer anomaly: process generation is unavailable", file=sys.stderr)
@@ -3732,20 +3747,93 @@ def _handoff_locked_moves(selected: Mapping[str, str], locks: Mapping[str, Locke
     return {session: MoveHandedOff(identity) for session, identity in selected.items()}
 
 
+@dataclass(frozen=True)
+class FailureStayDeadline:
+    failure_id: str
+    at: float
+    kind: Literal["claude", "codex"]
+
+
+class FailureStaySource(Enum):
+    CAPTURE = "capture"
+
+
+def _failure_stay_deadline(identity: str, account: str, pid: int, generation: str,
+                           kind: Literal["claude", "codex"], *, observed_at: float
+                           ) -> FailureStayDeadline | shutdown_failures.NoActiveRestartFailure:
+    try:
+        failure = shutdown_failures.active(identity, account)
+        if isinstance(failure, shutdown_failures.ActiveRestartFailure):
+            stay = conf.read("shutdown").number("stay_seconds")
+            began = accounts._session_started_at(pid, generation)  # pyright: ignore[reportPrivateUsage]
+            deadline = observed_at + stay
+            if isinstance(began, datetime):
+                age = (datetime.now(timezone.utc) - began).total_seconds()
+                deadline = min(deadline, monotonic() + max(0.0, stay - age))
+            return FailureStayDeadline(failure.id, deadline, kind)
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError) as error:
+        print(f"{identity}: could not read the restart failure: {' '.join(str(error).splitlines())}", file=sys.stderr)
+    return shutdown_failures.NoActiveRestartFailure()
+
+
+def _failure_stay_arguments(stay: FailureStayDeadline | shutdown_failures.NoActiveRestartFailure) -> list[str]:
+    if isinstance(stay, FailureStayDeadline):
+        return ["--failure-id", stay.failure_id, "--failure-deadline", str(stay.at), "--failure-kind", stay.kind]
+    return ["--failure-id", ""]
+
+
+def _confirm_failure_stay(identity: str, account: str, pid: int, generation: str,
+                          stay: FailureStayDeadline) -> bool:
+    try:
+        if monotonic() < stay.at or not _same_process(pid, generation):
+            return False
+        if stay.kind == "codex":
+            native = herdr.native_process(pid, stay.kind)
+            if native.current_identity != identity or native.started != generation:
+                return False
+        shutdown_failures.close(identity, account, stay.failure_id)
+        return True
+    except Exception as error:
+        print(f"{identity}: could not close the restart failure: {' '.join(str(error).splitlines())}", file=sys.stderr)
+        return False
+
+
+def _await_failure_stay(identity: str, account: str, pid: int, generation: str, stay: FailureStayDeadline) -> None:
+    time.sleep(max(0.0, stay.at - monotonic()))
+    _ = _confirm_failure_stay(identity, account, pid, generation, stay)
+
+
 def _check_stay(identity: str, pane: str, account: str, pid: int, generation: str,
-                requester: str = "", why: str = "") -> str:
+                requester: str = "", why: str = "", *,
+                failure_stay: FailureStayDeadline | shutdown_failures.NoActiveRestartFailure |
+                FailureStaySource = FailureStaySource.CAPTURE) -> str:
     """Observe the started generation after the command returns; recovery belongs to the watchdog."""
     settings = conf.read("shutdown")
     stay_seconds = settings.number("stay_seconds")
     began = monotonic()
     deadline = began + stay_seconds
+    if failure_stay is FailureStaySource.CAPTURE:
+        kind = "codex" if account.startswith("codex") else "claude"
+        failure_stay = _failure_stay_deadline(identity, account, pid, generation, kind, observed_at=began)
+    checked_failure_stay = False
     while _same_process(pid, generation):
-        remaining = deadline - monotonic()
+        now = monotonic()
+        remaining = deadline - now
+        if isinstance(failure_stay, FailureStayDeadline) and not checked_failure_stay:
+            until_failure_check = failure_stay.at - now
+            if until_failure_check <= 0:
+                checked_failure_stay = True
+                if _confirm_failure_stay(identity, account, pid, generation, failure_stay):
+                    failure_stay = shutdown_failures.NoActiveRestartFailure()
+                if remaining > 0:
+                    continue
+            else:
+                remaining = min(remaining, until_failure_check)
         if remaining <= 0:
             return ""
         time.sleep(operation_deadline.remaining(min(0.1, remaining)))
-    return _early_exit(identity, pane, account, monotonic() - began, requester=requester, why=why,
-                       generation=generation)
+    return _early_exit(identity, pane, account, monotonic() - began, requester=requester, why=why, generation=generation,
+                       failure_id=failure_stay.failure_id if isinstance(failure_stay, FailureStayDeadline) else "")
 
 
 def _send_move_push(push: RenderedPush, key: str) -> bool:
@@ -3774,22 +3862,60 @@ def _send_move_push(push: RenderedPush, key: str) -> bool:
 RESTART_FAILED_ALERT = 40
 
 
+def restart_failure_recorded(identity: str, account: str) -> bool:
+    try:
+        return isinstance(shutdown_failures.active(identity, account), shutdown_failures.ActiveRestartFailure)
+    except (OSError, ValueError) as error:
+        print(f"{identity}: could not read the restart failure: {error}", file=sys.stderr)
+        return False
+
+
+def has_restart_failures() -> bool:
+    try:
+        return shutdown_failures.any_active()
+    except (OSError, ValueError) as error:
+        print(f"Could not read restart failures: {error}", file=sys.stderr)
+        return False
+
+
+def observe_restart_stay(identity: str, pane: str, kind: Literal["claude", "codex"]) -> None:
+    """Confirm the stay for a restart that returns before the process deadline."""
+    try:
+        live = running_on_account(identity, pane, kind=kind, capture_generation=True)
+        if not isinstance(live, LiveMoveSource) or live.session.account in ("", "unknown account"):
+            return
+        account = live.session.account
+        stay = _failure_stay_deadline(identity, account, live.pid, live.started, kind, observed_at=monotonic())
+        if not isinstance(stay, FailureStayDeadline):
+            return
+        if monotonic() >= stay.at:
+            _ = _confirm_failure_stay(identity, account, live.pid, live.started, stay)
+            return
+        _ = _detach(["stay", "--session", identity, "--pane", pane, "--account", account,
+                     "--pid", str(live.pid), "--generation", live.started, "--confirm-only",
+                     "--requester", "", *_failure_stay_arguments(stay)], "restart-stay")
+    except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+        print(f"{identity}: could not schedule the restart stay: {error}", file=sys.stderr)
+
+
 def send_restart_failure(identity: str, notice: RestartFailureNotice) -> bool:
-    """Push the failed restart to nate. A switched-off alert counts as sent."""
+    """Deliver one alert for the active failure. A switched-off alert counts as sent."""
     from scripts.alerts import switch
     from scripts.notify.push_texts import render
 
     if not switch.allowed(RESTART_FAILED_ALERT):
         return True
-    account = notice["account"]
-    generation = notice["generation"]
-    key = sha256(f"{identity}\0{account}\0{generation}".encode()).hexdigest()
-    return _send_move_push(render("shutdown.restart_failed", account=account, session=notice["session"],
-                                  identity=identity, reference=notice["reference"]), f"resume-ended:{key}")
+    try:
+        return shutdown_failures.deliver(identity, notice, lambda key: _send_move_push(
+            render("shutdown.restart_failed", account=notice["account"], session=notice["session"],
+                   identity=identity, reference=notice["reference"]), key))
+    except (OSError, ValueError) as error:
+        print(f"{identity}: could not record the restart notice: {' '.join(str(error).splitlines())}", file=sys.stderr)
+        return False
 
 
 def _early_exit(identity: str, pane: str, account: str, elapsed: float, *, requester: str = "",
-                why: str = "", failure: str = "", generation: str = "") -> str:
+                why: str = "", failure: str = "", generation: str = "", failure_id: str = "") -> str:
     """Build one actionable outcome for the showrunner, user push and stay log."""
     reporting = _move_failure_reporting.get()
     if isinstance(reporting, DeferredUnitMoveFailure):
@@ -3816,8 +3942,14 @@ def _early_exit(identity: str, pane: str, account: str, elapsed: float, *, reque
         unique = bool(session_name) and len(pane_launch.named_references(session_name, record, entries)) == 1
         reserved = any(session_name == row.name for row in record.retired_producers)
         reference = session_name if unique and not reserved else identity
-        notice = unit_watchdog.RestartFailureNotice(account=account, generation=generation,
-                                                    session=session_name, reference=reference)
+        notice = shutdown_failures.RestartFailureNotice(account=account, generation=generation,
+                                                        session=session_name, reference=reference)
+        if failure_id:
+            notice["failure_id"] = failure_id
+        try:
+            notice = shutdown_failures.prepare(identity, notice)
+        except (OSError, ValueError) as error:
+            print(f"{identity}: could not save the restart failure: {error}", file=sys.stderr)
     exited = unit_watchdog.ExitRecovery(identity, notice, origin=(
         unit_watchdog.WatchdogResumeExit(unit, account) if unit and why == unit_watchdog.RECOVERY_REASON
         else unit_watchdog.OtherResumeExit()))
@@ -3849,7 +3981,8 @@ def _warn_session(session: str, target: str, why: str, seconds: int) -> None:
         return
     try:
         _ = subprocess.run(session_send.send_argv("--to", f"session:{tab.session_id}", "--from", "shutdown",
-            "--text", f"Account move in {seconds} seconds: {why}. You will resume on {target}; continue your work and workers."),
+            "--text", f"Account move in {seconds} seconds: {why}. You will resume on {target}; continue your work and workers.",
+            urgent=False),
             capture_output=True, timeout=_WARN_SEND_SECONDS, check=False)
     except subprocess.TimeoutExpired:
         limit_stops.record(limit_stops.CodeLimit("scripts/agents/stop_resume.py _WARN_SEND_SECONDS"),
@@ -5342,9 +5475,10 @@ def _run_move_pass(sessions: list[str], *, watch: MoveHolderWatch, aliases: dict
                         for group in groups:
                             for session in group:
                                 _write_move_progress(batch, session, moves.MemberMoving(datetime.now(timezone.utc), account))
-                            moved = _move_now(list(group), account, why=why, requester=requester,
-                                              cause=cause, source_accounts=source_accounts, plans=group, locks=locks,
-                                              admitted_record=record)
+                            with ExitStack() as renewals:
+                                moved = _move_now(list(group), account, why=why, requester=requester,
+                                                  cause=cause, source_accounts=source_accounts, plans=group, locks=locks,
+                                                  admitted_record=record, renewals=renewals)
                             results.update(zip(group, moved))
                             for session, result in zip(group, moved):
                                 _write_move_progress(batch, session, result)
@@ -5465,7 +5599,7 @@ def _group_admission_preflight(batch: MoveBatch, plans: Mapping[str, MoveStopTar
 
 def _move_now(selected: list[str], target: str, *, why: str, requester: str,
               cause: moves.MoveCause, source_accounts: Mapping[str, str], plans: Mapping[str, MoveStopTarget],
-              locks: Mapping[str, LockedMoveRow], admitted_record: StaffSnapshot) -> list[MoveResult]:
+              locks: Mapping[str, LockedMoveRow], admitted_record: StaffSnapshot, renewals: ExitStack) -> list[MoveResult]:
     """Stop the selected rows before resuming any of them."""
     from scripts.herdr import worker_panes
 
@@ -5505,6 +5639,7 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
                                   workers_pool=batch.intent is moves.ExplicitMoveTarget.GROUP_ACCOUNT
                                   and target.startswith("codex"))
         attempts[session] = attempt
+        _ = renewals.callback(attempt.claim_renewals.close)
         if session not in failures and isinstance(plan.source, StoppedMoveSource):
             try:
                 attempt.record_request()
@@ -5541,7 +5676,7 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
                     row = plan.member.staff_row(record)
                     if row is None or row.kind != "worker":
                         continue
-                    policy = worker_panes.checked_role_policy(worker_panes.dispatch_role(row))
+                    policy = worker_panes.checked_role_policy(worker_panes.dispatch_role(row), member=row)
                     if isinstance(policy, worker_panes.StartRefused):
                         role_failures[session] = StopFailed(plan.identity, f"{policy.reason.value}: {policy.detail}")
                     else:
@@ -5718,6 +5853,7 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
                 except (OSError, ValueError, subprocess.SubprocessError):
                     outcome = ResumePending(identity, target, "move completion unconfirmed")
             outcomes[index] = outcome
+            attempts[session].claim_renewals.close()
             request = attempts[session].request
             if not isinstance(request, MoveRequestNotRecorded):
                 _record_move_outcome(request.journal, outcome)
@@ -6098,6 +6234,10 @@ def main(argv: list[str] | None = None) -> int:
     _ = stay.add_argument("--requester", default="")
     _ = stay.add_argument("--why", default="")
     _ = stay.add_argument("--pid", type=int, required=True)
+    _ = stay.add_argument("--failure-id")
+    _ = stay.add_argument("--failure-deadline", type=float, default=math.inf)
+    _ = stay.add_argument("--failure-kind", choices=("claude", "codex"), default="claude")
+    _ = stay.add_argument("--confirm-only", action="store_true")
     _ = stay.add_argument("--log", type=Path, default=shutdown_state_root() / "stay.log")
     args = parser.parse_args(argv)
     command = cast(str, args.command)
@@ -6110,16 +6250,37 @@ def main(argv: list[str] | None = None) -> int:
     _ = os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
     if cast(str, args.command) == "stay":
         identity = cast(str, args.session)
+        account = cast(str, args.account)
+        pid = cast(int, args.pid)
+        generation = cast(str, args.generation)
+        log = cast(Path, args.log)
+        failure_id = cast(str | None, args.failure_id)
+        failure_stay: FailureStayDeadline | shutdown_failures.NoActiveRestartFailure | FailureStaySource
+        if failure_id:
+            at = cast(float, args.failure_deadline)
+            if not math.isfinite(at):
+                stay.error("a failure ID requires its stay deadline")
+            failure_stay = FailureStayDeadline(failure_id, at, cast(Literal["claude", "codex"], args.failure_kind))
+        else:
+            failure_stay = (FailureStaySource.CAPTURE if failure_id is None
+                            else shutdown_failures.NoActiveRestartFailure())
+        if cast(bool, args.confirm_only):
+            if not isinstance(failure_stay, FailureStayDeadline):
+                stay.error("a confirmation needs a failure ID")
+            with log.open("a", encoding="utf-8") as output, redirect_stderr(output):
+                _await_failure_stay(identity, account, pid, generation, failure_stay)
+            return 0
         locks = shutdown_state_root() / "stays"
         locks.mkdir(parents=True, exist_ok=True)
         path = locks / (sha256(identity.encode()).hexdigest() + ".lock")
-        log = cast(Path, args.log)
         with file_lock.exclusive(path, wait=False) as lock, log.open("a", encoding="utf-8") as output, redirect_stdout(output):
             if lock is file_lock.LockResult.BUSY:
                 _ = output.write(f"{identity}: a stay check already holds this session\n")
+                if isinstance(failure_stay, FailureStayDeadline):
+                    _await_failure_stay(identity, account, pid, generation, failure_stay)
                 return 0
-            cause = _check_stay(identity, cast(str, args.pane), cast(str, args.account),
-                                cast(int, args.pid), cast(str, args.generation), cast(str, args.requester), cast(str, args.why))
+            cause = _check_stay(identity, cast(str, args.pane), account, pid, generation,
+                                cast(str, args.requester), cast(str, args.why), failure_stay=failure_stay)
             _ = output.write(cause + "\n")
         return int(bool(cause))
     # The batch writes its output to the move log.

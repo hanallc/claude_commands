@@ -20,6 +20,7 @@ import json
 import math
 import os
 import shlex
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -148,6 +149,95 @@ class WatchTime(datetime):
 
 
 @final
+class QueuedProfileWatchTests(unittest.TestCase):
+    def prepare_queue(self) -> tuple[conf.ConfigRead, next_moves.ProfileNextMove, next_moves.ClaudeGroupMove]:
+        home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        queue = home / "next_moves.json"
+        settings = home / "accounts.conf"
+        _ = settings.write_text("# whole: 1..\nusage_stale_minutes=20\n", encoding="utf-8")
+        profile = next_moves.ProfileNextMove("profile-fixture", home / "pilot.conf", moves.ProfileMoveScope("unit"),
+            moves.ProfileMoveTarget("sol", "high", "codex2"), "codex", next_moves.TargetReset(NOW), NOW)
+        account = next_moves.ClaudeGroupMove("account-fixture", "units", 5, 0, "claude2", NOW)
+
+        _ = self.enterContext(patch.object(socket, "gethostname", return_value="natedev"))
+        _ = self.enterContext(patch.object(role_map, "is_role_map_host", return_value=True))
+        _ = self.enterContext(patch.object(refusal_watch, "state_root", return_value=home))
+        _ = self.enterContext(patch.object(moves, "store_file", return_value=home / "moves.jsonl"))
+        _ = self.enterContext(patch.object(next_moves, "next_moves_file", return_value=queue))
+        _ = self.enterContext(patch.object(refusal_watch, "renew_expired_logins", return_value=[]))
+        _ = self.enterContext(patch.object(refusal_watch, "_run", return_value=["Account pass."]))
+        with next_moves.next_moves_lock():
+            next_moves.write_next_moves((account,), profiles=(profile,))
+        return conf.read(settings), profile, account
+
+    @staticmethod
+    def watch(settings: conf.ConfigRead, *, dry_run: bool = False) -> list[str]:
+        return refusal_watch.run(NOW, dry_run=dry_run, recover_units=False, account_config=settings)
+
+    def test_watcher_runs_the_due_profile_without_consuming_the_account_entry(self) -> None:
+        settings, profile, account = self.prepare_queue()
+
+        def publish(request: next_moves.ProfileNextMove) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(next_moves.read_profile_next_moves(), (profile,))
+            self.assertEqual(next_moves.read_next_moves(), (account,))
+            with moves.claim_profile_submission(request.controller_request, "inputs", "preview-id", "{}",
+                                                admission=next_moves.profile_queue_admission(request)) as receipt:
+                self.assertTrue(next_moves.profile_move_admitted(request))
+                moves.finish_profile_submission(receipt, "{}")
+            return subprocess.CompletedProcess([], 0, "", "")
+
+        with (patch.object(shutil, "which", return_value=None) as which,
+              patch.object(subprocess, "run") as run,
+              patch.object(subprocess, "Popen") as child,
+              patch.object(accounts, "_run_queued_profile_move", side_effect=publish) as controller):
+            self.assertIn("unit: would run profile move to codex2", self.watch(settings, dry_run=True))
+            child.assert_not_called()
+            controller.assert_not_called()
+            self.assertEqual(next_moves.read_profile_next_moves(), (profile,))
+            self.assertEqual(self.watch(settings), ["Account pass."])
+            which.assert_called_once_with("systemd-run")
+            run.assert_not_called()
+            child.assert_called_once_with(
+                [sys.executable, str(accounts.SCRIPTS / "accounts/accounts.py"), "run-queued-profiles", profile.id],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True)
+            command = cast(list[str], child.call_args.args[0])
+            self.assertEqual(accounts.main(command[2:]), 0)
+            controller.assert_called_once_with(profile)
+            self.assertEqual(next_moves.read_profile_next_moves(), (profile,))
+            self.assertEqual(self.watch(settings), ["Account pass.", "unit: ran profile move to codex2"])
+            child.assert_called_once()
+            self.assertEqual(next_moves.read_profile_next_moves(), ())
+            self.assertEqual(next_moves.read_next_moves(), (account,))
+
+    def test_watcher_returns_while_the_profile_child_runs(self) -> None:
+        settings, profile, _ = self.prepare_queue()
+
+        def pending(_entry: next_moves.ProfileNextMove) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(self.watch(settings), ["Account pass."])
+            self.assertEqual(accounts.main(["run-queued-profiles", profile.id]), 0)
+            return subprocess.CompletedProcess([], 1, "", "")
+
+        unit = "accounts-queued-profile-moves"
+        status = call(["systemctl", "--user", "is-active", "--quiet", unit], check=False)
+        command = [sys.executable, str(accounts.SCRIPTS / "accounts/accounts.py"), "run-queued-profiles", profile.id]
+        start = call(["systemd-run", "--user", "--collect", "--quiet", f"--unit={unit}", *command],
+                     capture_output=True, text=True, check=False)
+        with (patch.object(shutil, "which", return_value="/fixture/systemd-run"),
+              patch.object(subprocess, "run", side_effect=[subprocess.CompletedProcess([], code) for code in (3, 0, 0)])
+              as run,
+              patch.object(subprocess, "Popen") as child, redirect_stdout(io.StringIO()),
+              patch.object(accounts, "_run_queued_profile_move", side_effect=pending) as controller):
+            self.assertEqual(self.watch(settings), ["Account pass."])
+            self.assertEqual(run.call_args_list, [status, start])
+            controller.assert_not_called()
+            self.assertEqual(accounts.main(command[2:]), 0)
+            self.assertEqual(run.call_args_list, [status, start, status])
+            child.assert_not_called()
+            controller.assert_called_once_with(profile)
+        self.assertEqual(next_moves.read_profile_next_moves(), (profile,))
+
+
 class RefusalWatchTests(unittest.TestCase):
     home: Path = Path()
     owners: list[inventory.Session] = []
@@ -496,15 +586,46 @@ class RefusalWatchTests(unittest.TestCase):
             later = refusal_watch.run(NOW + timedelta(minutes=59))
         probe.assert_called_once()
         self.assertIn("claude2 login renewal failed: probe exited with status 7", first)
-        blocked = ("units 1 → claude2 due, claude2's login expired, and a probe session on it failed "
-                   "(probe exited with status 7). Run claude2 login in a terminal.")
+        blocked = ("units 1 → claude2 due, claude2's login state is unknown. "
+                   "A probe session failed (probe exited with status 7).")
         self.assertIn(blocked, first)
+        self.assertNotIn("Run claude2 login", "\n".join(first))
         self.assertNotIn("login renewal failed:", "\n".join(later))
         self.assertEqual(stored_group_labels(path)["units"], "claude1")
         self.assertEqual(len(self.head_deliveries), 1)
         self.assertEqual(self.head_deliveries[0][0].text, blocked)
         self.assertEqual(accounts.login_renewal_attempts()["claude2"].result,
                          accounts.LoginRenewalFailed("probe exited with status 7"))
+
+    def test_move_reports_expiry_until_renewal_without_writing_the_probe_record(self) -> None:
+        _ = self.groups()
+        self.next_entries(self.low_rule())
+        old_end = NOW + timedelta(days=1)
+        self.write_refresh_expiry("claude2", old_end)
+        usage_store.save([agent_accounts.Report("Claude", email="main@example.invalid",
+            login_ends_at=agent_accounts.LoginEndKnown(old_end),
+            usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)], NOW)
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1, b"Login expired", b"")):
+            lines = refusal_watch.run(NOW)
+        self.assertIn("units 1 → claude2 due, claude2's login expired. Run claude2 login in a terminal.", lines)
+        renewal_file = accounts.login_renewals_file()
+        saved_attempt = renewal_file.read_bytes()
+        self.write_refresh_expiry("claude2", NOW + timedelta(days=6))
+        later = refusal_watch.run_auto_moves(NOW + timedelta(minutes=1))
+        self.assertIn("units 1 → claude2 due, claude2 has no fresh reading since 08:00", later)
+        self.assertNotIn("Run claude2 login", "\n".join(later))
+        self.assertEqual(renewal_file.read_bytes(), saved_attempt)
+
+    def test_confirmed_future_login_end_overrides_a_past_stored_end(self) -> None:
+        path = self.groups()
+        self.next_entries(self.low_rule())
+        usage_store.save([agent_accounts.Report("Claude", email="main@example.invalid",
+            login_ends_at=agent_accounts.LoginEndKnown(NOW - timedelta(hours=1)),
+            usage_read_outcome=agent_accounts.UsageReadOutcome.OK,
+            quotas=[agent_accounts.Quota("Weekly", 20, NOW + timedelta(days=6))])], NOW)
+        lines = refusal_watch.run_auto_moves(NOW)
+        self.assertTrue(any("move from claude1 to claude2" in line for line in lines), lines)
+        self.assertEqual(stored_group_labels(path)["units"], "claude2")
 
     def test_a_probe_refused_by_the_credit_check_does_not_ask_for_a_login(self) -> None:
         _ = self.groups()
@@ -3025,10 +3146,10 @@ class RefusalWatchTests(unittest.TestCase):
         self.write_models()
         with conf.path("models").open("a") as registry:
             _ = registry.write("\n".join((
-                "", "[roles]", "unit.model=codex:gpt-test:high",
-                "unit.i1716-00e4a339-9-east.model=claude:sonnet:high", "unit.i1716-00e4a339-9-west.model=claude:fable:high",
-                "showrunner.model=claude:haiku:medium", "showrunner.i1716-00e4a339-9-ops.model=codex:gpt-test:medium",
-                "producer.i1716-00e4a339-9-brain.model=codex:gpt-test:high", "",
+                "", "[roles]", "unit=codex:gpt-test:high",
+                "unit.i1716-00e4a339-9-east=claude:sonnet:high", "unit.i1716-00e4a339-9-west=claude:fable:high",
+                "showrunner=claude:haiku:medium", "showrunner.i1716-00e4a339-9-ops=codex:gpt-test:medium",
+                "producer=claude:fable:high", "producer.i1716-00e4a339-9-brain=codex:gpt-test:high", "",
             )))
         cases: tuple[tuple[accounts.ClaudeGroup, tuple[str, ...]], ...] = (
             ("units", ("sonnet", "fable")),
@@ -3456,6 +3577,22 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertEqual(stored_group_labels(path)["units"], "claude2")
         self.assertEqual([move.target for move in self.moves.calls], ["claude2"])
         self.assertEqual(next_moves.read_next_moves(), ())
+
+    def test_due_move_refreshes_a_reset_target_with_an_expired_probe(self) -> None:
+        path = self.groups()
+        _ = self.owner("unit", host="unit")
+        self.next_entries(self.low_rule())
+        login = "main@example.invalid"
+        self.reading(login, 0, at=NOW - timedelta(minutes=2), reset=NOW - timedelta(seconds=4))
+        self.expired_login(login)
+        probe = accounts.LoginProbeExpired(login, agent_accounts.LoginEndKnown(FIXTURE_REFRESH_EXPIRY))
+        accounts.save_login_renewal_attempt("claude2", accounts.LoginRenewalAttempt(NOW - timedelta(minutes=1), probe))
+        target = accounts.account_identity(accounts.account_dir("claude2"))
+        with patch.object(agent_accounts, "claude_live", side_effect=self.save_reset_target_reading) as read:
+            lines = refusal_watch.run_auto_moves(NOW)
+        read.assert_called_once_with(target)
+        self.assertTrue(any("move from claude1 to claude2" in line for line in lines), lines)
+        self.assertEqual(stored_group_labels(path)["units"], "claude2")
 
     def test_stop_before_publication_pauses_completion_and_consumes_the_scheduled_move(self) -> None:
         path = self.groups()

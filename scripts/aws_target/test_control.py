@@ -303,9 +303,10 @@ region_transfer_usd={"us-west-1":0.00015}
                 self.assertEqual(len(ledger.rows(document, 'regions')), len(self.regions))
                 self.assertTrue(all(row.read_at == self.clock.now for row in ledger.read_spot_prices(self.state)))
                 self.assertEqual(aws_target.snapshot_failures(document), ())
+                reason = 'timeout' if isinstance(failure, subprocess.TimeoutExpired) else 'QuotaHistoryUnavailable'
                 self.assertEqual(ledger.rows(document, 'quota_requests'), tuple(
-                    {'region': region, 'standard': {'state': 'read_failed', 'reason': 'QuotaHistoryUnavailable'},
-                     'gpu': {'state': 'read_failed', 'reason': 'QuotaHistoryUnavailable'}} for region in self.regions))
+                    {'region': region, 'standard': {'state': 'read_failed', 'reason': reason},
+                     'gpu': {'state': 'read_failed', 'reason': reason}} for region in self.regions))
 
     def test_snapshot_history_shares_one_deadline_across_quota_calls(self) -> None:
         credential = mock.Mock(spec=plan_identity.PlanCredentials, environment=mock.Mock(return_value={}))
@@ -358,10 +359,10 @@ region_transfer_usd={"us-west-1":0.00015}
 
     def test_snapshot_writes_prices_and_quotas_with_one_atomic_write_and_limits_repeats(self) -> None:
         self.assertFalse((self.state / 'gate-deployment.json').exists())
-        with mock.patch.object(aws_target, 'write_text_atomic', wraps=atomic_file.write_text_atomic) as write:
+        with mock.patch.object(ledger, 'publish_spot_snapshot', wraps=ledger.publish_spot_snapshot) as write:
             self.assertEqual(self.snapshot(), 0)
         write.assert_called_once()
-        self.assertEqual(write.call_args.args[0], self.state / 'spot-prices.json')
+        self.assertEqual(write.call_args.args[0], self.state)
         prices = ledger.read_spot_prices(self.state)
         self.assertEqual(len(prices), len(self.regions) * len(self.sizes) * 2)
         self.assertTrue(all(row.read_at == self.clock.now for row in prices))
@@ -1206,15 +1207,16 @@ region_transfer_usd={"us-west-1":0.00015}
     def test_saved_price_read_action_key_survives_a_stop_before_the_success_save(self) -> None:
         self.failure = 'describe-spot-price-history'
         actions = action.ActionStore()
+        publish = ledger.publish_spot_snapshot
 
-        def stop_before_success(path: Path, text: str) -> None:
+        def stop_before_success(directory: Path, text: str) -> None:
             output = ledger.mapping(cast(object, json.loads(text)))
             if ledger.mapping(output['failure_streak']).get('action_created') is True:
                 raise RuntimeError('Fixture stop before the success save.')
-            atomic_file.write_text_atomic(path, text)
+            publish(directory, text)
 
         interval = conf.read(self.settings).whole('price_refresh_seconds')
-        with (mock.patch.object(aws_target, 'write_text_atomic', side_effect=stop_before_success),
+        with (mock.patch.object(ledger, 'publish_spot_snapshot', side_effect=stop_before_success),
               redirect_stderr(StringIO()),
               self.assertRaisesRegex(RuntimeError, 'Fixture stop before the success save')):
             _ = self.snapshot()

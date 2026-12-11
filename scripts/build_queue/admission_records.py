@@ -24,7 +24,8 @@ from scripts.build_queue import progress_profile as progress
 from scripts.build_queue import placement
 from scripts.build_queue import remote_use as remote
 from scripts.build_queue.admission_jobs import (GATE_JOB_NOT_RECORDED, HAND_MADE, VERIFY_VERBS as VERIFY_VERBS,
-    GateJobNotRecorded, NotVerifyCall as NotVerifyCall, StepJob, VerifyCall as VerifyCall,
+    GateJobNotRecorded, ItemPayload as ItemPayload, ItemRecord as ItemRecord, ItemSource as ItemSource,
+    NotVerifyCall as NotVerifyCall, StepJob, VerifyCall as VerifyCall,
     VerifyStep as VerifyStep, VerifyVerb as VerifyVerb)
 from scripts.build_queue.snapshot_codec import parse_snapshot_value, row_what, select_queue_name, snapshot_value, wait_line_name
 from scripts.build_queue.scope_activity import (EmptyBuildScope, IdleService, LiveBuildRun, NoLiveBuildRun,
@@ -154,6 +155,7 @@ class SavedPlacementAssignment:
     guest_start: execution_identity.GuestExecution | GuestStartNotReported = GuestStartNotReported()
     guest_settlement_requested_by_coordinator: bool = False
     aws_refusal: Literal["none", "worker", "caller"] = "none"
+    item: ItemRecord | None = field(default=None, kw_only=True)
 
 # Historical multiplier for saved dev bases from the Phase 24 replay.
 DEV_HEADROOM = 4.2034275337646125
@@ -481,6 +483,9 @@ class StepPlan:
             raise ValueError("the step number must be within the plan")
 
 
+MISSING_ITEM = ItemRecord("", "MISSING")
+
+
 class Reservation(TypedDict):
     pid: int
     start_time: str
@@ -513,6 +518,7 @@ class Reservation(TypedDict):
     step_plan: NotRequired[StepPlan]
     step_plan_ended: NotRequired[bool]
     job: NotRequired[StepJob]
+    item: NotRequired[ItemRecord]
 
 
 @dataclass(frozen=True)
@@ -819,6 +825,7 @@ class Waiter(TypedDict):
     gate_targets: NotRequired[placement.GateTargets]
     # The caller's own text for the work, such as the mac_queue_run --what text.
     what: NotRequired[str]
+    item: NotRequired[ItemRecord]
 
 
 @dataclass(frozen=True)
@@ -1005,6 +1012,7 @@ class EndedStepFacts:
     staff_id: StaffId | NoEndedStepStaff
     job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED
     caller_name: str | EndedStepFactNotRecorded = field(default_factory=EndedStepFactNotRecorded, kw_only=True)
+    item: ItemRecord | None = field(default=None, kw_only=True)
 
 
 class HoldPredatesStepFacts(_FieldlessTag):
@@ -1519,6 +1527,7 @@ class WaitingStep:
     took_place: str = field(default="", kw_only=True)
     what: str = field(default="", kw_only=True)
     aws_gate_refusal: AwsGateRefusal = field(default=NoAwsGateRefusal(), kw_only=True)
+    item: ItemRecord | None = field(default=None, kw_only=True)
 
 
 GUEST_MEMORY_INTERVAL_SECONDS = 5
@@ -1682,6 +1691,7 @@ class RunningStep:
         default_factory=placement.NoProviderClaim, kw_only=True)
     # The copies.py run that owns a remote step; the Builds page stops the run through it (List 1010).
     owner_run: LiveBuildRun | NoLiveBuildRun = field(default=NoLiveBuildRun(), kw_only=True)
+    item: ItemRecord | None = field(default=None, kw_only=True)
 
 
 def execution_host(step: RunningStep, local_host: str) -> str:
@@ -2185,6 +2195,19 @@ class ReplaceAfterFailNotRead(_FieldlessTag):
     """The configuration has no replace-after-fail settings, so no ended run keeps its place."""
 
 
+NAMED_MACHINE_PERMISSION_KEY = "named_machine_permission.unused_minutes"
+
+
+@dataclass(frozen=True)
+class NamedMachinePermission:
+    """List 2602: how long a producer's machine permission waits for a run to use it."""
+    unused_seconds: float
+
+
+class NamedMachinePermissionNotRead(_FieldlessTag):
+    """The configuration has no machine permission setting, so no producer can give one."""
+
+
 @dataclass(frozen=True)
 class MemoryConfig:
     """The configuration holds admission policy, service timings, and memory estimate settings."""
@@ -2218,6 +2241,8 @@ class MemoryConfig:
     free_floor_gib: int | None = field(default=None, kw_only=True)
     replace_after_fail: ReplaceAfterFail | ReplaceAfterFailNotRead = field(
         default=ReplaceAfterFailNotRead(), kw_only=True)
+    named_machine_permission: NamedMachinePermission | NamedMachinePermissionNotRead = field(
+        default=NamedMachinePermissionNotRead(), kw_only=True)
     diagnostics: tuple[ConfigurationDiagnostic, ...] = field(default=(), compare=False)
 
 
@@ -2345,7 +2370,10 @@ def read_memory_config(*, report: bool = True,
                     if settings_read.effective_key("free_floor_gib") in values else None,
                 replace_after_fail=ReplaceAfterFail(whole(REPLACE_AFTER_FAIL_MAX_KEY),
                                                     whole("replace_after_fail.time_limit_minutes") * 60.0)
-                    if settings_read.effective_key(REPLACE_AFTER_FAIL_MAX_KEY) in values else ReplaceAfterFailNotRead())
+                    if settings_read.effective_key(REPLACE_AFTER_FAIL_MAX_KEY) in values else ReplaceAfterFailNotRead(),
+                named_machine_permission=NamedMachinePermission(whole(NAMED_MACHINE_PERMISSION_KEY) * 60.0)
+                    if settings_read.effective_key(NAMED_MACHINE_PERMISSION_KEY) in values
+                    else NamedMachinePermissionNotRead())
         finally:
             diagnostics = configuration_diagnostics(messages)
     config = replace(config, diagnostics=diagnostics)
@@ -2831,7 +2859,8 @@ def behind_place(reason: BehindHead, waiting: Sequence[WaitingStep], *,
                 BlockerAbsentFromView())
 
 
-FREE_MEMORY_WAIT = "free memory"
+# List 2603: name the machine; "free memory" alone does not say what the step waits for.
+LOCAL_MEMORY_WAIT = "memory on natedev"
 
 
 def blocking_waiter_text(label: str, phrase: str = "") -> str:
@@ -2891,7 +2920,7 @@ def reason_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingStep]) -> 
         case NeedsMemory(attempt=RetryAfterMemoryStop()):
             return "retry after a memory stop: no room"
         case NeedsMemory():
-            return FREE_MEMORY_WAIT
+            return LOCAL_MEMORY_WAIT
         case placement.CargoFolderWait():
             return placement.CARGO_FOLDER_WAIT_REASON
         case GpuSlotWait():

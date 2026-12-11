@@ -515,8 +515,9 @@ class DirectOffloadRequest:
 
 @dataclass(frozen=True)
 class AssignedOffloadRequest:
-    """The remote request holds its placement assignment."""
+    """The remote request holds its placement assignment and List item."""
     assignment: placement.PlacementAssignment
+    item: records.ItemRecord | None = None
 
 
 @dataclass(frozen=True)
@@ -3649,11 +3650,15 @@ def remote_test_command(
     environment = "".join(f"{name}={shlex.quote(value)} " for name, value in request.environment)
     run_id = f"BUILDLOG_RUN={shlex.quote(request.run_id)} " if request.run_id else ""
     clear_environment = clear_environment + " && " if clear_environment else ""
-    # The Mac cargo gate passes a placed run; its folder stays ahead of the real cargo.
-    mac_placement = (
-        "MAC_PLACEMENT=" + shlex.quote(request.placement.assignment.episode + "/" + request.placement.assignment.attempt) + " "
-        if isinstance(request.placement, AssignedOffloadRequest) else ""
-    )
+    mac_placement = ""
+    item_environment = ""
+    if isinstance(request.placement, AssignedOffloadRequest):
+        assignment = request.placement.assignment
+        mac_placement = f"MAC_PLACEMENT={shlex.quote(assignment.episode + '/' + assignment.attempt)} "
+        item = request.placement.item
+        if item is not None:
+            item_environment = (f"BUILDLOG_ITEM={shlex.quote(item.item or 'MISSING')} "
+                                f"BUILDLOG_ITEM_SOURCE={shlex.quote(item.source)} ")
     capture = ""
     if request.verb == "nextest":
         limits = nextest_log.output_limits(config.settings)
@@ -3680,7 +3685,7 @@ def remote_test_command(
         f"cd {shlex.quote(folder)} && {target_check}"
         f"{abandoned_sessions}{clear_fetch}{clear_environment}{capture}{environment}"
         f'PATH="{MAC_CARGO_GATE_BIN}:$HOME/.cargo/bin:$PATH" '
-        f"{mac_placement}{run_id}{cargo_output}"
+        f"{mac_placement}{item_environment}{run_id}{cargo_output}"
         "BUILDLOG_CALLER=verify-mac "
         f"BUILDLOG_PINNED_TARGET={shlex.quote(os.environ.get('BUILDLOG_PINNED_TARGET', ''))} "
         f"{repo_identity}"
@@ -5014,8 +5019,11 @@ def claimed_run(
                     break
                 if isinstance(permission.permission, placement.NoLaunchPermission) and permission.reason == "off":
                     return declined("off", started)
-                if (not isinstance(permission.state, placement.CurrentAssignment)
-                        or not isinstance(permission.permission, placement.PermissionAvailable)):
+                # A hold on the target makes the step wait for the release; the step is not refused.
+                target_held = (isinstance(permission.permission, placement.NoLaunchPermission)
+                               and permission.reason in (placement.TARGET_HELD, placement.TARGET_HOLD_CHANGING))
+                if not target_held and (not isinstance(permission.state, placement.CurrentAssignment)
+                                        or not isinstance(permission.permission, placement.PermissionAvailable)):
                     return declined("state", started)
                 from scripts.build_queue import admission_records as records
 
@@ -5600,6 +5608,20 @@ def leased_offload(controller: ProcessController, config: OffloadConfig, request
     return result
 
 
+def stopped_by_target_hold(target: str) -> bool:
+    """Check whether a hold on the target, which does not keep this run, applies now."""
+    from scripts.build_hold import build_hold
+    from scripts.build_hold.shared_state_defaults import ssh_hold_target
+    from scripts.build_targets import build_targets
+
+    try:
+        with ssh_hold_target(target):
+            directory = build_hold.holder_directory()
+            return build_targets.caller_waits_on_hold(build_hold.home_holds(directory), directory)
+    except (OSError, ValueError):
+        return False
+
+
 @contextmanager
 def interrupt_handlers(controller: ProcessController) -> Generator[None, None, None]:
     previous_interrupt = signal.getsignal(signal.SIGINT)
@@ -5682,7 +5704,7 @@ def request_from_arguments(arguments: CliArguments) -> OffloadRequest:
         saved = admission_client.read_assignment(Path(arguments.assignment_file))
         if not isinstance(saved, wire.Assignment):
             raise ValueError("offload requires a remote assignment")
-        assigned = AssignedOffloadRequest(saved.assignment)
+        assigned = AssignedOffloadRequest(saved.assignment, saved.item)
         if saved.assignment.destination.target != "mac" or arguments.target:
             arguments.target = saved.assignment.destination.target
     return OffloadRequest(
@@ -5807,7 +5829,7 @@ def submit_direct_placement(request: OffloadRequest, since: float,
             return replace(request, target=(request.target if reply.assignment.destination.target == "mac"
                                             else reply.assignment.destination.target),
                            slot=reply.assignment.destination.slot or 1,
-                           placement=AssignedOffloadRequest(reply.assignment))
+                           placement=AssignedOffloadRequest(reply.assignment, reply.item))
         if not isinstance(reply, wire.PlacementWait):
             raise wire.AdmissionUnavailable("the fixed remote assignment did not permit execution")
         time.sleep(records.read_memory_config().waiting_pass_seconds)
@@ -5998,8 +6020,14 @@ def main() -> int:
             request = submit_direct_placement(request, since, config, episode=assigned.episode if restarted else "")
         status = publish_offload_result(controller, request, result)
     except OffloadInterrupted as interrupted:
-        result = LostMacRun(elapsed_seconds(started), f"interrupted by signal {interrupted.signal_number}")
-        status = 128 + interrupted.signal_number
+        if interrupted.signal_number == signal.SIGTERM and stopped_by_target_hold(request.target or "mac"):
+            # A clear on this target stopped only this step. The run asks for the step again after the release.
+            result = declined("held", started)
+            status = publish_offload_result(controller, request, result)
+            published = True
+        else:
+            result = LostMacRun(elapsed_seconds(started), f"interrupted by signal {interrupted.signal_number}")
+            status = 128 + interrupted.signal_number
     except Exception:
         if sys.stderr is not None:
             traceback.print_exc()

@@ -11,15 +11,15 @@ The CLI is `"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/review_links/n
 
 The model can refuse a draft once and show feedback. Repeat the command with the same or revised words.
 Keep the same type, assignee, and session for the edit.
-The fixed text rules apply on each call. The command keeps nate's words. It uses the first line as the title for the model and includes that line once.
-A Bug or Enhancement skips the text check and the title limit. nate's words are its description, and no check refuses them.
+The fixed text rules apply on each call. The command keeps the requester's words. It uses the first line as the title for the model and includes that line once.
+A Bug or Enhancement skips the text check and the title limit. The requester's words are its description.
 The command still checks the type, assignee, and required words.
 
 If Send loses its reply, reopen New item in the same tab. Select Retry to recover the submitted item.
 
 ## Title
 
-A Bug or Enhancement has no title line. Its List title is the first line of nate's words, cut at its last full word to at most 120 characters, with an ellipsis, after the send.
+A Bug or Enhancement has no title line. Its List title uses the first line of the requester's words. It ends at a full word within 120 characters.
 For the other types, a title states the work to do. Put results and details in the status.
 Use the first line for the title. The default limit is 200 characters.
 For a Scheduled item, use the instruction as the title.
@@ -27,12 +27,13 @@ For a Scheduled item, use the instruction as the title.
 ## Steps
 
 1. With no arguments, run the CLI with no arguments. It shows the usage and exits 5. Show its output as is and stop.
-2. Split the arguments into the type, the assignee, the description and the extra. Keep nate's words as he wrote them.
-   A Bug or Enhancement asks for a mockup first. When nate says "no mockup", keep those words; the CLI then files No mockup.
+2. Split the arguments into the type, the assignee, the description and the extra. Keep the requester's words as written.
+   A Bug or Enhancement that nate asks for needs a mockup first. Keep the words "no mockup" if nate uses them.
    For `scheduled`, put the instruction, `Start`, and optional `Repeat` in the description.
    For other types, put the final time or order in the extra.
 3. Run the CLI with each part as a separate quoted argument.
    `<CLI> <type> <assignee> "<description>" ["<extra>"]`
+   Add `--for-nate` when you relay nate's request. File your own request with your current session.
    For `scheduled`, first run with `--preview`. On success, show the start and repeat. Then run without `--preview` to save.
    On failure, show the error and stop.
    Use nate's zone unless the start includes an IANA zone or a UTC offset.
@@ -49,9 +50,8 @@ For a Scheduled item, use the instruction as the title.
 6. Exit 4: the output asks about the name. Nothing is filed. Send nate the output as is. On "yes", do step 3 again with the name that the output guessed. Else use the name he gives.
 7. On a model refusal, show nate the feedback. If he gives revised words, run the CLI with those words.
    On another exit 1 or 2, show nate the error and stop.
-8. If the result line says "this session", do the work now. Send no "On deck" line.
-   Else return to the open point. Name it in one full sentence in nate's words.
-   Ask one question with one answer word. For example, say "show it".
-   Do not repeat the choice words of an item that is not on the screen.
+8. If the result line says "this session", do the work now.
+   Otherwise, return to the open point in plain words only if nate is present.
+   While nate waits, let the List carry the result.
 
 The owner receives the private reply command through Review delivery. Keep it in the owner session.

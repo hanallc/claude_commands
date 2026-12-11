@@ -3,14 +3,21 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from typing import cast
 from unittest.mock import Mock, patch
 
-from scripts.lib.process_supervisor import ManagedProcess
+from scripts.lib.process_group import STOP_WAIT_SECONDS
+from scripts.lib.process_supervisor import ManagedProcess, launch
+from scripts.lib.socket_test_support import BROWSER_PREFIX, ShortSocketDirectory
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links import browser_test_support
 
 DEV_SHM = "/dev/shm/"
@@ -40,6 +47,21 @@ class SharedBrowserEnvironmentTests(unittest.TestCase):
                          [(process_cache, "kept")] * 2)
 
 
+class ChromeStartTests(unittest.TestCase):
+    def test_the_first_chrome_command_waits_for_a_cold_start(self) -> None:
+        read_end, write_end = os.pipe()
+        self.addCleanup(os.close, read_end)
+        self.addCleanup(os.close, write_end)
+        process = Mock(stdin=Mock(fileno=Mock(return_value=write_end)))
+        with (tempfile.TemporaryDirectory() as temporary,
+              patch.object(browser_test_support, "start_pipe_chrome", return_value=(process, None)),
+              patch.object(browser_test_support.Chrome, "command", side_effect=StartRefused) as command):
+            with self.assertRaises(StartRefused):
+                _ = browser_test_support.Chrome(Path(temporary))
+        self.assertEqual(command.call_args_list[0].args[0], "Target.createBrowserContext")
+        self.assertEqual(command.call_args_list[0].kwargs.get("timeout"), TEST_HANG_GUARD_SECS)
+
+
 class MarionettePortTests(unittest.TestCase):
     def test_the_port_wait_reads_the_port_that_firefox_writes_after_it_creates_the_empty_file(self) -> None:
         # Firefox creates the port file empty and then writes the port. An empty read is not the port.
@@ -57,6 +79,41 @@ class MarionettePortTests(unittest.TestCase):
             with patch.object(time, "sleep", side_effect=write_port) as sleep:
                 port = browser_test_support.marionette_port(root, firefox, time.monotonic() + 30)
         self.assertEqual((port, sleep.call_count), (2828, 1))
+
+
+class BrowserCleanupTests(unittest.TestCase):
+    def test_interrupt_ends_ownership_before_the_socket_folder_is_removed(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/tmp") as temporary:
+            sockets = ShortSocketDirectory(BROWSER_PREFIX, system_root=Path(temporary))
+            folder = Path(sockets.name)
+            with launch([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                        stdin=subprocess.PIPE) as process:
+                browser = browser_test_support.Browser(process, sockets)
+                cleanup = sockets.cleanup
+                wait = process.wait
+
+                def cleanup_after_exit() -> None:
+                    self.assertIsNotNone(process.poll())
+                    cleanup()
+
+                def interrupt_wait(timeout: float | None = None) -> int:
+                    if timeout == STOP_WAIT_SECONDS:
+                        raise KeyboardInterrupt
+                    return wait(timeout)
+
+                try:
+                    with (patch.object(process, "send_group_signal"),
+                          patch.object(process, "wait", side_effect=interrupt_wait),
+                          patch.object(sockets, "cleanup", side_effect=cleanup_after_exit)):
+                        with self.assertRaises(KeyboardInterrupt):
+                            browser.close()
+                    self.assertTrue(browser.closed)
+                    self.assertIsNotNone(process.poll())
+                    self.assertFalse(folder.exists())
+                    browser.close()
+                finally:
+                    process.close()
+                    cleanup()
 
 
 def dev_shm_files(group: int) -> set[str]:
@@ -97,6 +154,32 @@ class ChromeSharedMemoryTests(unittest.TestCase):
             finally:
                 page.close()
         self.assertEqual((fixture, shared), (set(), set()))
+
+
+@unittest.skipUnless(shutil.which("google-chrome"), "The test needs Chrome")
+class SharedChromeLifetimeTests(unittest.TestCase):
+    def test_chrome_keeps_its_temporary_folder_when_the_first_fixture_ends(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, ExitStack() as cleanup:
+            root = Path(temporary)
+            with tempfile.TemporaryDirectory(dir="/tmp", prefix="move-") as fixture:
+                source = Path(fixture)
+                config = source / "config"
+                config.mkdir()
+                _ = write_config_fixture(config / "build_folders.conf", f"roots.system={source}\n")
+                with (patch.dict(os.environ, {"CONF_DIR": str(config), "XDG_CONFIG_HOME": str(config)}),
+                      patch.object(browser_test_support, "launch", wraps=launch) as start):
+                    chrome = browser_test_support.Chrome(root)
+                    _ = cleanup.callback(chrome.close)
+                environment = cast(dict[str, str], start.call_args.kwargs["env"])
+                socket_folder = Path(environment["TMPDIR"])
+                self.assertTrue(socket_folder.is_dir())
+            self.assertTrue(socket_folder.is_dir(), socket_folder)
+            self.assertEqual(Path(environment["XDG_CONFIG_HOME"]).parent, socket_folder)
+            chrome.navigate("data:text/html,<title>Next fixture</title>")
+            result = chrome.command("Runtime.evaluate", {"expression": "document.title", "returnByValue": True},
+                                    chrome.session)
+            self.assertEqual(cast(dict[str, object], result["result"])["value"], "Next fixture")
+        self.assertFalse(socket_folder.exists())
 
 
 if __name__ == "__main__":

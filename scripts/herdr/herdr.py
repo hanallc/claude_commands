@@ -20,6 +20,7 @@ except FileNotFoundError:
     pass
 
 import base64
+import errno
 import fcntl
 import secrets
 import struct
@@ -37,7 +38,7 @@ import tempfile
 import math
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext, suppress
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from threading import Lock, RLock
@@ -56,8 +57,9 @@ from scripts.herdr import message_proof as _message_proof
 from scripts.agents import member_launch, worker_lifecycle
 from scripts.lib import claude_flags, conf, installed_tools, models_registry, operation_deadline, script_prompts, session_folder
 from scripts.lib.agent_program import is_agent_process, is_claude_process as is_claude_process, is_codex_process as is_codex_process
-from scripts.lib.agent_scope import agents_slice, agent_scope_prefix
+from scripts.lib.agent_scope import agent_scope_command, agent_scope_prefix, agents_slice
 from scripts.lib import legacy_identity
+from scripts.lib import process_start
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import script_prompt
 from scripts.lib.transcripts import claude_transcript_candidates
@@ -210,7 +212,23 @@ class NativeRegistryUnavailable(ValueError):
 
 
 class NativeRegistryChanging(NativeRegistryUnavailable):
-    """The process starts or exits: its registry record is not written yet or is already removed."""
+    """The process exited or its PID belongs to a new process."""
+
+
+class _NativeRegistryMissing(NativeRegistryUnavailable):
+    """The live process has no registry record."""
+
+    def __init__(self, pid: int) -> None:
+        super().__init__(f"pid {pid}: native registry identity is unavailable")
+        self.pid: int = pid
+
+
+class _ClaudeEnvironmentUnavailable(HerdrFailure):
+    """The Mac could not read the Claude process environment."""
+
+    def __init__(self, pid: int, error: Exception) -> None:
+        super().__init__(str(error), error.code if isinstance(error, HerdrFailure) else "")
+        self.pid: int = pid
 
 
 class _DarwinProcessGone(HerdrFailure):
@@ -1065,6 +1083,9 @@ class UnknownPane:
     pane: str
     tab: str
     reason: str
+    starting: bool = False
+    changing: bool = False
+    codex_identity_pending: bool = False
 
 
 @dataclass(frozen=True)
@@ -1677,7 +1698,9 @@ SUBMIT_UNPROVED = SubmitUnproved()
 
 class PaneSessionsStarting(Enum):
     CODEX_IDENTITY = "Codex has no current session identity"
-    CLAUDE_ARGUMENTS = "a new Claude process has no readable arguments"
+    AGENT_ARGUMENTS = "a new agent process has no readable arguments"
+    CLAUDE_REGISTRY = "a new Claude process has no registry record"
+    CLAUDE_ENVIRONMENT = "a new Claude process has no readable environment"
 
 
 @dataclass(frozen=True)
@@ -2502,30 +2525,95 @@ class Herdr:
         terminal = pane.get("terminal_id")
         return self.session, str(pane.get("pane_id", "")), terminal if isinstance(terminal, str) else ""
 
+    def _retry_row_pane_session(self, pane: dict[str, object], info: _PaneProcessInfo,
+                                missing: _PaneArgvUnavailable
+                                ) -> ClaudePaneSession | CodexPaneSession | PaneSessionsStarting | PaneSessionsChanging:
+        shell, foreground = _pane_process_ids(info, "native pane processes")
+        before = _foreground_start(missing.pid, shell, foreground)
+        fresh = info.read_again()
+        if (_pane_process_ids(fresh, "fresh pane processes") != (shell, foreground)
+                or all(process.get("pid") != missing.pid for process in _foreground_processes(fresh))):
+            return PaneSessionsChanging()
+        after = _foreground_start(missing.pid, shell, foreground)
+        if isinstance(before, _ForegroundStartUnavailable) or isinstance(after, _ForegroundStartUnavailable):
+            raise missing
+        if after.generation != before.generation:
+            return PaneSessionsChanging()
+        try:
+            observed = _pane_session(fresh, pane)
+        except CodexPaneStarting as error:
+            if error.state.pid != missing.owner_pid:
+                return PaneSessionsChanging()
+            raise
+        except _PaneArgvUnavailable as error:
+            if (error.pid, error.owner_pid) != (missing.pid, missing.owner_pid):
+                return PaneSessionsChanging()
+            if error.agent_named and self._within_pane_start(pane, error.kind, error.pid, after):
+                return PaneSessionsStarting.AGENT_ARGUMENTS
+            raise
+        if isinstance(observed, NoForegroundAgent) or observed.pid != missing.owner_pid:
+            return PaneSessionsChanging()
+        return observed
+
+    def _within_pane_start(self, pane: Mapping[str, object], kind: str, pid: int,
+                           start: _ForegroundStart) -> bool:
+        limit = _pane_agent_start_limit(pid, self.session, pane.get("terminal_id"), kind)
+        return 0 <= start.age_seconds < limit
+
+    def codex_pane_starting(self, pane: str, pid: int) -> bool | None:
+        """Check the start limit. Return None if the process age is unknown."""
+        try:
+            row = self.pane_row(pane)
+            if isinstance(row, NoPane):
+                return None
+            info = json_object(self.result("pane", "process-info", "--pane", pane).get("process_info"),
+                               "Codex pane process info")
+            shell, foreground = _pane_process_ids(info, "Codex pane process info")
+            if not any(process.get("pid") == pid for process in _foreground_processes(info)):
+                return None
+            start = _foreground_start(pid, shell, foreground)
+            if isinstance(start, _ForegroundStartUnavailable) or not 0 <= start.age_seconds < math.inf:
+                return None
+            return self._within_pane_start(row, "codex", pid, start)
+        except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
+            return None
+
     def _row_pane_sessions(self, pane: dict[str, object], run: PaneEvidenceRun) -> PaneSessions:
         key = self._pane_evidence_key(pane)
         with run.lock:
             if key in run.sessions:
                 return run.sessions[key]
             try:
-                arguments = ("pane", "process-info", "--pane", json_text(pane.get("pane_id"), "pane id"))
+                identity = json_text(pane.get("pane_id"), "pane id")
+                arguments = ("pane", "process-info", "--pane", identity)
                 info = json_object(self.result(*arguments).get("process_info"), "native pane processes")
                 shell, foreground = _pane_process_ids(info, "native pane processes")
                 try:
-                    observed = _pane_session(info, pane)
-                except _ClaudeArgvUnavailable as error:
-                    if not _claude_start_in_progress(error.pid, shell, foreground):
+                    try:
+                        observed = _pane_session(info, pane)
+                    except _PaneArgvUnavailable as error:
+                        reader = self._pane_process_info(info, identity, math.inf)
+                        observed = self._retry_row_pane_session(pane, reader, error)
+                except CodexPaneStarting:
+                    observed = PaneSessionsStarting.CODEX_IDENTITY
+                except HerdrFailure as error:
+                    missing = error if isinstance(error, _ClaudeEnvironmentUnavailable) else error.__cause__
+                    if not isinstance(missing, (_NativeRegistryMissing, _ClaudeEnvironmentUnavailable)):
                         raise
-                    # Read again on the next scan so an expired start reports an unknown.
+                    start = _foreground_start(missing.pid, shell, foreground)
+                    if not isinstance(start, _ForegroundStart) or not self._within_pane_start(
+                            pane, "claude", missing.pid, start):
+                        raise
+                    observed = (PaneSessionsStarting.CLAUDE_REGISTRY if isinstance(missing, _NativeRegistryMissing)
+                                else PaneSessionsStarting.CLAUDE_ENVIRONMENT)
+                if isinstance(observed, (PaneSessionsStarting, PaneSessionsChanging)):
                     if (snapshot := _pane_observations.get()) is not None:
                         _ = snapshot.replies.pop((self.session, arguments), None)
-                    return PaneSessionsStarting.CLAUDE_ARGUMENTS
+                    return observed
                 sessions: PaneSessions = (frozenset() if isinstance(observed, NoForegroundAgent)
                                           else frozenset({observed.session_id}))
                 if not sessions and foreground == shell:
                     run.shell_processes[key] = shell
-            except CodexPaneStarting:
-                sessions = PaneSessionsStarting.CODEX_IDENTITY
             except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
                 if isinstance(error, HerdrFailure) and error.code == "pane_not_found":
                     sessions = _PaneProcessNotFound(str(error))
@@ -2561,29 +2649,28 @@ class Herdr:
                     sessions = uncertain
             if isinstance(sessions, (PaneSessionsStarting, PaneSessionsChanging, PaneSessionsUnknown)):
                 reason = "starting" if isinstance(sessions, PaneSessionsStarting) else sessions.reason
-                unread = UnknownPane(str(pane.get("pane_id", "")), str(pane.get("tab_id", "")), reason)
+                unread = UnknownPane(str(pane.get("pane_id", "")), str(pane.get("tab_id", "")), reason,
+                                     starting=isinstance(sessions, PaneSessionsStarting),
+                                     changing=isinstance(sessions, PaneSessionsChanging),
+                                     codex_identity_pending=sessions is PaneSessionsStarting.CODEX_IDENTITY)
                 unknown.append(unread)
-                if isinstance(sessions, PaneSessionsChanging) or sessions is PaneSessionsStarting.CLAUDE_ARGUMENTS:
+                if not isinstance(sessions, PaneSessionsUnknown):
                     continue
-                if isinstance(sessions, PaneSessionsUnknown):
-                    if launches is None:
-                        try:
-                            launches = pane_launch.read_strict(pane_launch.record_directory() / f"{self.session}.json")
-                        except (OSError, ValueError):
-                            launches = {}
-                    launch = launches.get(unread.pane)
-                    member = launch.get("staff_id", "") if launch is not None else ""
-                    if member and member not in record.rows_by_id:
-                        continue
+                if launches is None:
+                    try:
+                        launches = pane_launch.read_strict(pane_launch.record_directory() / f"{self.session}.json")
+                    except (OSError, ValueError):
+                        launches = {}
+                launch = launches.get(unread.pane)
+                member = launch.get("staff_id", "") if launch is not None else ""
+                if member and member not in record.rows_by_id:
+                    continue
                 notice = (self.session, unread.pane, unread.reason)
                 with run.lock:
                     if notice in run.reported:
                         continue
-                    if isinstance(sessions, PaneSessionsStarting):
-                        print(f"herdr {self.session}:{unread.pane}: pane is starting", file=sys.stderr)
-                    else:
-                        print(f"herdr {self.session}:{unread.pane} tab {unread.tab}: pane evidence is unknown: "
-                              + f"{' '.join(unread.reason.splitlines())}; row placement retained", file=sys.stderr)
+                    print(f"herdr {self.session}:{unread.pane} tab {unread.tab}: pane evidence is unknown: "
+                          + f"{' '.join(unread.reason.splitlines())}; row placement retained", file=sys.stderr)
                     run.reported.add(notice)
             else:
                 for identity in sessions:
@@ -3096,9 +3183,14 @@ class Herdr:
                 directory = pane_launch.record_directory()
                 pane_launch.write(directory / f"{self.session}.json", entry, sources=tuple(directory.glob("*.json")))
             except (CodexPaneStarting, CodexSessionPending) as error:
-                if isinstance(error, CodexPaneStarting) or isinstance(opening, OpeningPrompt):
+                reason = "pane is starting"
+                if isinstance(error, CodexPaneStarting):
+                    if self.codex_pane_starting(pane, error.state.pid) is False:
+                        reason = error.reason
+                        print(f"herdr {name}:{pane}: {reason}; pane retained", file=sys.stderr)
+                elif isinstance(opening, OpeningPrompt):
                     print(f"herdr {name}:{pane}: pane is starting; pane retained", file=sys.stderr)
-                return (_without_prompt_transport(opening, launched_at, PromptNotSubmitted("pane is starting; prompt retained"))
+                return (_without_prompt_transport(opening, launched_at, PromptNotSubmitted(f"{reason}; prompt retained"))
                         if isinstance(opening, OpeningPrompt) else PromptSubmissionNotRequired())
             except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
                 print(f"anomaly: herdr {name}:{pane}: legacy launch publication is unavailable: {error}; launch continues", file=sys.stderr)
@@ -3226,11 +3318,18 @@ class Herdr:
         processes = _foreground_processes(info)
         if foreground == shell:
             activity = PaneAtShell()
-        elif any(is_agent_process(_foreground_arguments(process), kind) for process in processes):
-            activity = AgentProcessPresent()
         else:
-            activity = PaneRunning(tuple(json_text(process.get("name"), "startup process name")
-                                         for process in processes if _foreground_arguments(process)))
+            names: list[object] = []
+            for process in processes:
+                arguments = _foreground_arguments(process)
+                if isinstance(arguments, _MissingForegroundArguments):
+                    continue
+                if is_agent_process(arguments, kind):
+                    activity = AgentProcessPresent()
+                    break
+                names.append(process.get("name"))
+            else:
+                activity = PaneRunning(tuple(json_text(name, "startup process name") for name in names))
         return PaneStartupObservation(PaneShell(shell), activity)
 
     def native_session(self, pane: str, kind: str, timeout: float, *,
@@ -3854,10 +3953,15 @@ class UnprovedForegroundOwner:
 
 
 @dataclass(frozen=True)
-class ClaudeForegroundWithoutArgv(UnprovedForegroundOwner):
-    """One foreground Claude PID has no readable arguments."""
-
+class ForegroundWithoutArgv(UnprovedForegroundOwner):
     pid: int
+    agent_named: bool = True
+    owner_pid: int | None = None
+
+
+@dataclass(frozen=True)
+class ClaudeForegroundWithoutArgv(ForegroundWithoutArgv):
+    """One foreground Claude PID has no readable arguments."""
 
 
 @dataclass(frozen=True)
@@ -4007,18 +4111,19 @@ def _linux_codex_fork_children(codex: Sequence[tuple[dict[str, object], list[str
 
 
 def _codex_foreground(foreground: list[dict[str, object]], process: dict[str, object],
-                      arguments: list[str], *, for_input: bool) -> ProvedCodexForeground:
+                      arguments: list[str], missing_argv: list[_MissingForegroundArguments], *,
+                      for_input: bool) -> ProvedCodexForeground | ForegroundWithoutArgv:
     pid = _foreground_pid(process)
     darwin = _platform() == "darwin"
     proved = {pid}
     states: dict[int, ForegroundProcessState] = {}
     descendants: list[CodexForegroundDescendant] = []
+    unreadable_node: int | None = None
+    unreadable_reason = "a foreground Node process has no arguments"
     for child in foreground:
         if child is process:
             continue
         program = _foreground_program(child)
-        if not _foreground_arguments(child) and program == "codex":
-            raise HerdrFailure("another foreground Codex process has no arguments")
         current = 0
         try:
             current = _foreground_pid(child)
@@ -4046,9 +4151,19 @@ def _codex_foreground(foreground: list[dict[str, object]], process: dict[str, ob
             raise HerdrFailure("foreground process is outside the Codex process tree")
         proved.update(path)
         exited = states[child_pid].exited
-        if not exited and program in ("node", "nodejs") and not _foreground_arguments(child):
-            raise HerdrFailure("a foreground Node process has no arguments")
+        if not exited and program in ("node", "nodejs"):
+            for missing in missing_argv:
+                if missing.process is not child:
+                    continue
+                reason = missing.reason("a foreground Node process has no arguments")
+                if unreadable_node is not None or sum(row.get("pid") == child_pid for row in foreground) != 1:
+                    raise HerdrFailure(reason)
+                unreadable_node, unreadable_reason = child_pid, reason
         descendants.append(CodexForegroundDescendant(child_pid, program, exited))
+    if unreadable_node is not None:
+        programs = ", ".join(_foreground_program(row) for row in foreground)
+        return ForegroundWithoutArgv("codex", f"{unreadable_reason}. Foreground programs are {programs}",
+                                     unreadable_node, agent_named=False, owner_pid=pid)
     return ProvedCodexForeground(pid, arguments, process.get("cwd"), tuple(descendants))
 
 
@@ -4082,23 +4197,32 @@ def _prove_foreground_owner(info: dict[str, object], *, for_input: bool, message
     foreground = _foreground_processes(info)
     claude: list[tuple[dict[str, object], list[str]]] = []
     codex: list[tuple[dict[str, object], list[str]]] = []
-    claude_without_argv: list[dict[str, object]] = []
-    missing_argv: set[str] = set()
+    claude_without_argv: list[_MissingForegroundArguments] = []
+    codex_without_argv: list[_MissingForegroundArguments] = []
     for process in foreground:
         arguments = _foreground_arguments(process)
-        if is_codex_process(arguments):
+        if isinstance(arguments, _MissingForegroundArguments):
+            program = _foreground_program(process)
+            if program == "claude":
+                claude_without_argv.append(arguments)
+            elif program in {"codex", "node", "nodejs"}:
+                codex_without_argv.append(arguments)
+        elif is_codex_process(arguments):
             codex.append((process, arguments))
         elif is_claude_process(arguments):
             claude.append((process, arguments))
-        elif not arguments:
-            program = _foreground_program(process)
-            if program == "claude":
-                claude_without_argv.append(process)
-            missing_argv.add(program)
-    if codex or missing_argv.intersection({"codex", "node", "nodejs"}):
+    if codex_without_argv and not codex:
+        programs = ", ".join(_foreground_program(process) for process in foreground)
+        missing = codex_without_argv[0]
+        reason = f"{missing.reason()}. Foreground programs are {programs}"
+        process = missing.process
+        pid = process.get("pid")
+        if (len(codex_without_argv) == 1 and isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+                and sum(item.get("pid") == pid for item in foreground) == 1):
+            return ForegroundWithoutArgv("codex", reason, pid, agent_named=_foreground_program(process) == "codex")
+        return UnprovedForegroundOwner("codex", reason)
+    if codex:
         try:
-            if not codex:
-                raise HerdrFailure("agent argv is unavailable")
             if _platform() == "linux" and len(codex) > 1:
                 # A Linux task can have the leader's arguments and a different name.
                 threads = _linux_codex_thread_rows(codex)
@@ -4110,13 +4234,22 @@ def _prove_foreground_owner(info: dict[str, object], *, for_input: bool, message
             if len(codex) != 1:
                 raise HerdrFailure(f"expected one foreground codex process, found {len(codex)}")
             process, arguments = codex[0]
-            owner = _codex_foreground(foreground, process, arguments, for_input=for_input)
+            unreadable = [missing for missing in codex_without_argv if _foreground_program(missing.process) == "codex"]
+            if unreadable:
+                reason = unreadable[0].reason("another foreground Codex process has no arguments")
+                missing_pid = _foreground_pid(unreadable[0].process)
+                if len(unreadable) == 1 and sum(row.get("pid") == missing_pid for row in foreground) == 1:
+                    programs = ", ".join(_foreground_program(row) for row in foreground)
+                    return ForegroundWithoutArgv("codex", f"{reason}. Foreground programs are {programs}",
+                                                 missing_pid, agent_named=False, owner_pid=_foreground_pid(process))
+                raise HerdrFailure(reason)
+            owner = _codex_foreground(foreground, process, arguments, codex_without_argv, for_input=for_input)
         except _CodexForegroundProcessGone:
             raise
         except HerdrFailure as error:
             programs = ", ".join(_foreground_program(process) for process in foreground)
             return UnprovedForegroundOwner("codex", f"{error}. Foreground programs are {programs}")
-        if not for_input:
+        if not for_input or isinstance(owner, ForegroundWithoutArgv):
             return owner
         if owner.descendants:
             shell_pid, _ = _pane_process_ids(info, "target process info")
@@ -4136,7 +4269,7 @@ def _prove_foreground_owner(info: dict[str, object], *, for_input: bool, message
             for candidate in candidates:
                 try:
                     native = native_process(candidate.pid, "claude")
-                except NativeRegistryChanging:
+                except (NativeRegistryChanging, _NativeRegistryMissing):
                     continue
                 except _ProcessEnvironmentDenied as error:
                     if for_input or isinstance(message_owner, _message_proof.StrictOwnerProof):
@@ -4158,10 +4291,11 @@ def _prove_foreground_owner(info: dict[str, object], *, for_input: bool, message
             return UnprovedForegroundOwner("claude", str(error))
         return UnprovedForegroundOwner("claude", f"expected one foreground claude process, found {len(claude)}")
     if claude_without_argv:
-        reason = "agent argv is unavailable"
+        missing = claude_without_argv[0]
+        reason = missing.reason()
         if len(claude_without_argv) == 1:
             try:
-                pid = _foreground_pid(claude_without_argv[0])
+                pid = _foreground_pid(missing.process)
             except HerdrFailure:
                 return UnprovedForegroundOwner("claude", reason)
             if sum(process.get("pid") == pid for process in foreground) == 1:
@@ -4262,7 +4396,7 @@ def _foreground_program(process: dict[str, object]) -> str:
     name = process.get("name")
     if isinstance(name, str) and name:
         return Path(name).name or "unknown"
-    arguments = _foreground_arguments(process)
+    arguments = _reported_foreground_arguments(process)
     return Path(arguments[0]).name if arguments else "unknown"
 
 
@@ -4279,34 +4413,116 @@ class CodexPaneSession:
     terminal_input: CodexTerminalInput | CodexTerminalInputUnavailable
 
 
-class _ClaudeArgvUnavailable(HerdrFailure):
-    """Herdr reports one foreground Claude process without arguments."""
+class _PaneArgvUnavailable(HerdrFailure):
+    """Herdr reports one possible foreground agent without arguments."""
 
-    def __init__(self, owner: ClaudeForegroundWithoutArgv) -> None:
+    def __init__(self, owner: ForegroundWithoutArgv) -> None:
         super().__init__(owner.reason)
+        self.kind: str = owner.kind
         self.pid: int = owner.pid
+        self.agent_named: bool = owner.agent_named
+        self.owner_pid: int = owner.pid if owner.owner_pid is None else owner.owner_pid
 
 
-def _claude_start_in_progress(pid: int, shell: int, foreground: int) -> bool:
-    """Check whether the foreground Claude process is within its start period."""
+@dataclass(frozen=True)
+class _ForegroundStart:
+    generation: int
+    age_seconds: float
+
+
+class _ForegroundStartUnavailable(Enum):
+    CURRENT = "foreground process start is unavailable"
+
+
+def _foreground_start(pid: int, shell: int, foreground: int) -> _ForegroundStart | _ForegroundStartUnavailable:
+    """Read the start time and age of a live process in the foreground group."""
     if pid == shell or foreground == shell:
-        return False
+        return _ForegroundStartUnavailable.CURRENT
     try:
         if _platform() == "darwin":
             info = _darwin_process_bsd_info(pid)
             if info.pbi_pgid != foreground or not info.pbi_start_tvsec:
-                return False
-            age = time.time() - (info.pbi_start_tvsec + info.pbi_start_tvusec / 1_000_000)
+                return _ForegroundStartUnavailable.CURRENT
+            started = info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
+            return _ForegroundStart(started, time.time() - started / 1_000_000)
         else:
             fields = _linux_process_stat(pid)
             started = int(fields[19])
             if fields[0] in {"Z", "X", "x"} or int(fields[2]) != foreground or started <= 0:
-                return False
+                return _ForegroundStartUnavailable.CURRENT
             uptime = float((proc_root() / "uptime").read_text().split(maxsplit=1)[0])
-            age = uptime - started / os.sysconf("SC_CLK_TCK")
-        return 0 <= age < conf.read("shutdown").number("start_seconds")
+            return _ForegroundStart(started, uptime - started / os.sysconf("SC_CLK_TCK"))
     except (HerdrFailure, OSError, ValueError, IndexError):
+        return _ForegroundStartUnavailable.CURRENT
+
+
+def _worker_start_marker(session: str, terminal: str, kind: str) -> Path:
+    key = hashlib.sha256(f"{session}\0{terminal}\0{kind}".encode()).hexdigest()
+    return pane_launch.record_directory() / "starting" / key
+
+
+@contextmanager
+def _record_worker_start(session: str, terminal: str, kind: str, timeout_ms: int) -> Generator[None]:
+    """Publish the active worker launch for scans in other processes."""
+    prefix = _worker_start_marker(session, terminal, kind)
+    marker: Path | None = None
+    pid = os.getpid()
+    owner = process_start.process_start(pid)
+    try:
+        if isinstance(owner, process_start.Started):
+            prefix.parent.mkdir(parents=True, exist_ok=True)
+            _ = _active_worker_start(session, terminal, kind)
+            with tempfile.NamedTemporaryFile(dir=prefix.parent, prefix=f"{prefix.name}.{pid}.", delete=False) as output:
+                marker = Path(output.name)
+                started = time.time()
+                deadline = started + operation_deadline.remaining(timeout_ms / 1000)
+                _ = output.write(f"{started} {deadline} {owner.start}".encode())
+    except OSError:
+        pass
+    try:
+        yield
+    finally:
+        if marker is not None:
+            with suppress(OSError):
+                marker.unlink(missing_ok=True)
+
+
+def _active_worker_start(session: str, terminal: object, kind: str) -> bool:
+    if not isinstance(terminal, str) or not terminal:
         return False
+    prefix = _worker_start_marker(session, terminal, kind)
+    now = time.time()
+    active = False
+    for marker in prefix.parent.glob(prefix.name + ".*"):
+        try:
+            launcher, separator, _ = marker.name.removeprefix(prefix.name + ".").partition(".")
+            owner = (process_start.process_start(int(launcher))
+                     if separator and launcher.isascii() and launcher.isdecimal() else None)
+            if isinstance(owner, (process_start.Gone, process_start.Zombie)):
+                marker.unlink(missing_ok=True)
+                continue
+            start_text, deadline_text, *birth = marker.read_text().split(maxsplit=2)
+            started, deadline = float(start_text), float(deadline_text)
+            if now >= deadline or (isinstance(owner, process_start.Started) and birth and owner.start != birth[0]):
+                marker.unlink(missing_ok=True)
+            elif isinstance(owner, process_start.Started) and birth and started <= now < deadline:
+                active = True
+        except (OSError, ValueError):
+            continue
+    return active
+
+
+def _pane_agent_start_limit(pid: int, session: str, terminal: object, kind: str) -> float:
+    active_start = _active_worker_start(session, terminal, kind)
+    try:
+        environment = process_environment(pid)
+    except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
+        worker = active_start
+    else:
+        worker = bool(environment.get("HERDR_AGENT_PANE") == "1" and environment.get("UNIT_TEAM_ROLE"))
+    if worker:
+        return conf.read("direct").number("pane_agent_start_seconds")
+    return conf.read("shutdown").number("start_seconds")
 
 
 @dataclass(frozen=True)
@@ -4385,8 +4601,8 @@ def _relaunch_leads_opening_group(leader: int, claude_pid: int) -> bool:
 def _pane_session(info: dict[str, object], pane: Mapping[str, object], *,
                   for_input: bool = False, for_opening: bool = False) -> ClaudePaneSession | CodexPaneSession | NoForegroundAgent:
     owner = foreground_pane_owner(info, for_input=for_input)
-    if isinstance(owner, ClaudeForegroundWithoutArgv):
-        raise _ClaudeArgvUnavailable(owner)
+    if isinstance(owner, ForegroundWithoutArgv):
+        raise _PaneArgvUnavailable(owner)
     if isinstance(owner, UnprovedForegroundOwner):
         raise HerdrFailure(owner.reason)
     if isinstance(owner, NoForegroundAgent):
@@ -4843,6 +5059,23 @@ def _pane_shell() -> str:
     return "/bin/sh"
 
 
+def refresh_pane_shell() -> str:
+    """Rewrite an existing pane shell wrapper when the agent scope settings changed (List 890).
+
+    New panes then take the new settings without a server restart. Open panes keep their scope.
+    Return the failure reason, or an empty string.
+    """
+    path = _pane_shell_path()
+    try:
+        current = path.read_text(encoding="utf-8")
+        expected = _PANE_SHELL_SCRIPT.replace("@SCOPE_PREFIX@", shlex.join(agent_scope_command()))
+    except FileNotFoundError:
+        return ""
+    except (OSError, conf.Unusable) as error:
+        return str(error)
+    return "" if current == expected else _pane_scopes_unavailable()
+
+
 def _pane_scopes_unavailable() -> str:
     """Probe a scope and write the wrapper. Return the failure reason, or an empty string."""
     prefix, unavailable = agent_scope_prefix()
@@ -5246,7 +5479,8 @@ class CodexPaneStarting(BlockingIOError):
     """A caller needs a conversation while a proved fresh Codex pane starts."""
 
     def __init__(self, state: StartingCodexPane) -> None:
-        super().__init__(f"pid {state.pid}: Codex launch identity is unavailable; pane is starting")
+        self.reason: str = f"pid {state.pid}: Codex launch identity is unavailable"
+        super().__init__(f"{self.reason}; pane is starting")
         self.state: StartingCodexPane = state
 
 
@@ -5276,7 +5510,7 @@ def exited_process_pid(reason: str) -> int | None:
 
 
 def _process_birth(pid: int) -> str:
-    # A pane process can exit after herdr lists it; that process starts or exits, its pane is not unknown.
+    # A pane process can exit after Herdr lists it.
     if _platform() == "darwin":
         try:
             started = darwin_process_identity(pid).started
@@ -5424,7 +5658,12 @@ def native_process(pid: int, kind: str, reported: str | PaneNotRead = PANE_NOT_R
             raise ValueError(place.reason)
         reported = ""
     started = _process_birth(pid)
-    environment = process_environment(pid)
+    try:
+        environment = process_environment(pid)
+    except (HerdrFailure, OSError, subprocess.SubprocessError) as error:
+        if kind != "claude" or _platform() != "darwin" or isinstance(error, (_DarwinProcessGone, ProcessLookupError)):
+            raise
+        raise _ClaudeEnvironmentUnavailable(pid, error) from error
     if kind == "codex":
         identity = codex_launch_identity(pid, reported if isinstance(reported, str) else "")
     elif kind == "claude":
@@ -5433,14 +5672,14 @@ def native_process(pid: int, kind: str, reported: str | PaneNotRead = PANE_NOT_R
         except staff.StaffRefused as error:
             raise ValueError(f"pid {pid}: native registry identity is invalid") from error
         if not current:
-            if _registry_changing(pid, started):
-                raise NativeRegistryChanging(f"pid {pid}: native registry identity is unavailable; process starts or exits")
+            _check_native_generation(pid, started)
+            if not (runtime_sessions.sessions_dir() / f"{pid}.json").exists():
+                raise _NativeRegistryMissing(pid)
             raise NativeRegistryUnavailable(f"pid {pid}: native registry identity is unavailable")
         identity = EnvironmentThread(current)
     else:
         raise ValueError(f"pid {pid}: unknown agent kind {kind}")
-    if _process_birth(pid) != started:
-        raise ValueError(f"pid {pid}: native process start changed")
+    _check_native_generation(pid, started)
     if isinstance(identity, StartingCodexPane):
         raise CodexPaneStarting(identity)
     if isinstance(identity, CodexWrapperPending):
@@ -5450,14 +5689,9 @@ def native_process(pid: int, kind: str, reported: str | PaneNotRead = PANE_NOT_R
     return NativeAgentProcess(identity, started, environment)
 
 
-def _registry_changing(pid: int, started: str) -> bool:
-    """The process exited, or it runs without its registry record: before the first write or after the removal."""
-    try:
-        if _process_birth(pid) != started:
-            return True
-    except ValueError:
-        return True
-    return not (runtime_sessions.sessions_dir() / f"{pid}.json").exists()
+def _check_native_generation(pid: int, started: str) -> None:
+    if _process_birth(pid) != started:
+        raise NativeRegistryChanging(f"pid {pid}: native process start changed")
 
 
 def check_native_target(pid: int, kind: str, expected: NativeAgentProcess) -> bool:
@@ -5745,7 +5979,6 @@ def codex_conversations(*, wanted: str = "") -> CodexConversations:
             observations = _pane_observations.get()
             if (isinstance(error, CodexPaneStarting) and observations is not None
                     and isinstance(observations.process_places.get(pid), HerdrPlace)):
-                print(f"herdr pid {pid}: pane is starting", file=sys.stderr)
                 continue
             if environment is not None:
                 if "--no-daemon" not in arguments:
@@ -5824,12 +6057,48 @@ def _process_arguments(process: Path) -> list[str]:
     return [value for value in process.joinpath("cmdline").read_bytes().decode(errors="replace").split("\0") if value]
 
 
-def _foreground_arguments(process: dict[str, object]) -> list[str]:
-    """Read the supplied arguments. An empty list leaves the arguments unknown."""
+def _reported_foreground_arguments(process: dict[str, object]) -> list[str]:
     arguments = process.get("argv")
     if not isinstance(arguments, list):
         return []
     return [json_text(value, "foreground process argument") for value in cast(list[object], arguments)]
+
+
+@dataclass(frozen=True)
+class _MissingForegroundArguments:
+    process: dict[str, object]
+    proc_detail: str = ""
+
+    def reason(self, message: str = "agent argv is unavailable") -> str:
+        return f"{message}: herdr omitted it; {self.proc_detail}" if self.proc_detail else message
+
+
+def _foreground_arguments(process: dict[str, object]) -> list[str] | _MissingForegroundArguments:
+    """Read omitted Linux arguments only while the process start stays the same."""
+    arguments = _reported_foreground_arguments(process)
+    if arguments:
+        return arguments
+    if _platform() != "linux":
+        return _MissingForegroundArguments(process)
+    try:
+        pid = _foreground_pid(process)
+    except HerdrFailure:
+        return _MissingForegroundArguments(process)
+    try:
+        start = int(_linux_process_stat(pid)[19])
+        raw = (proc_root() / str(pid) / "cmdline").read_bytes()
+        end = int(_linux_process_stat(pid)[19])
+    except OSError as error:
+        name = errno.errorcode.get(error.errno or 0, "failed")
+        return _MissingForegroundArguments(process, f"/proc read {name}")
+    except (ValueError, IndexError):
+        return _MissingForegroundArguments(process, "/proc start time is unavailable")
+    if start != end:
+        return _MissingForegroundArguments(process, "/proc start time changed")
+    fields = raw.removesuffix(b"\0").split(b"\0")
+    if not fields[0]:
+        return _MissingForegroundArguments(process, "/proc cmdline is empty")
+    return [os.fsdecode(field) for field in fields]
 
 
 class _StartupProcessGone(Exception):
@@ -7544,8 +7813,15 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
                 outcome = client.start_agent(server_name, pane, kind, agent_arguments, opening, timeout_ms,
                                              codex_switch_terminal=terminal)
             else:
-                outcome = start_agent(name, pane, kind, agent_arguments, opening, timeout_ms,
-                                      agent=server_name, **launch_options)
+                launch_terminal = terminal
+                worker = bool(prepared.env.get("UNIT_TEAM_ROLE"))
+                if worker and not launch_terminal:
+                    with suppress(HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
+                        launch_terminal = client.command_terminal(pane)
+                with (_record_worker_start(name, launch_terminal, kind, timeout_ms)
+                      if worker and launch_terminal else nullcontext()):
+                    outcome = start_agent(name, pane, kind, agent_arguments, opening, timeout_ms,
+                                          agent=server_name, **launch_options)
         finally:
             script_file.unlink(missing_ok=True)
             forget_pane_evidence(name, pane)

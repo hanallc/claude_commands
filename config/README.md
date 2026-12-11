@@ -190,10 +190,11 @@ Example configuration for the `/blender:bake_textures` command. Copy and modify 
 
 ## models.conf
 
-Global agent registry with three layers: `[assignments]` maps each function to
-an agent family; `[<function>.<family>]` maps each subtask to an
-`agent[:effort]` row; and `[<family>.agents]` catalogs each valid agent and its
-allowed efforts. Omit `:effort` to use the agent CLI's default.
+The shared registry stores role profiles, compact windows, service tiers, and model catalogs.
+In `[roles]`, use `role=family:model:effort` for a default.
+Use `role.name` for a named instance and `worker.staff-id` for a staff worker.
+Add the other family's entry after a comma to keep it available.
+The first entry is active. An empty effort uses the native client default.
 
 Each `[section]` line comes before the comment of its first key block.
 A registry write adds the first row of a section below that comment.
@@ -221,12 +222,13 @@ five minutes, and when a source is newer than the last successful sync. The
 Claude catalog is hand-maintained; the sync warns when the Claude CLI
 advertises a model alias that `[claude.agents]` does not yet list.
 
-`[roles]` stores settings as `role[.instance].setting`.
-Use `.model` for `family:model:effort`, `.service_tier` for the Codex tier, and `.compact_window` for the Claude role window.
-For example, use `unit.east/duplicate.model`, `worker.test.service_tier`, or `unit.compact_window`.
-Encode each instance component with the registry encoder. Use one literal slash between a namesake unit's parent and name.
-An instance inherits the role setting when its row is absent.
-Installed files keep their current format until the configuration migration publishes.
+Use the same key in `[compact_windows]` for a Claude window or in `[service_tiers]` for a Codex tier.
+Use `unit.east/duplicate` for a namesake unit. Encode the parent and unit name separately.
+A named row inherits the role default when the named row is absent.
+A worker checks its staff ID, its kind, then `worker`.
+Use `worker.implement`, `worker.test`, `worker.fix`, or `worker.review` only when the kind needs a different value.
+Use `designer` and `design_reviewer` for the two design roles.
+The installed file keeps its old form until the configuration migration publishes.
 
 `[claude.context]` sets the windows for the auto-compaction trigger.
 It contains `default=<window>` and one `<family>=<first version>:<window>` row per Claude family.
@@ -239,7 +241,8 @@ The per-call message uses `context_usage.conf`.
 
 Use `<tool>.<family>.<field>` for family settings and `<tool>.<setting>` for shared settings.
 Copy a block and change `<tool>` to add a CLI tool. Add a `.role` row only when its code reads one.
-`[assignments]` in `models.conf` selects the active family.
+Use `<tool>.family=claude|codex` to select the family for a tool with model rows.
+Before publication, the CLI can inherit its family from the old assignments.
 `/default_models` puts CLI rows on the `/tune` waiting list; the next merge push or the notes timer adds them to main.
 Each CLI Codex task can have a `.codex.service_tier` row. Select `inherit` to remove it.
 
@@ -250,10 +253,10 @@ Both callers read the value when they use it.
 
 ## gate.conf
 
-`nightly_result_push=on` sends the nightly result or the reason that the checks did not run.
-`off` disables both pushes. The user can remove this push later.
-`nightly_result_modules=8` limits the failed test modules named in a result push.
-Both values are read at use. The module limit must be a whole number of at least one.
+`nightly_result_push=on` enables the gate's nightly pushes.
+The gate sends one result push if a failed daily type check on `main` stays unassigned through the assignment window.
+The gate can also send a push if a nightly run on `main` ends without a result.
+The gate reads the setting before it sends either push. Use `off` to disable both.
 `memory_stop_reruns=1` sets the reruns alone after a module exceeds `gate_memory_limit_gib` from `build_admission.conf`.
 The gate reads the retry count at use. It must be a whole number of at least zero.
 Each memory stop sends sdlc the module, peak, limit, gate, and next action.
@@ -514,8 +517,12 @@ The gate reads `needs.claude-aws.claude_commands` and `cap.claude-aws.claude_com
 Hana routes read `needs.hana-gpu.*` and `cap.hana-gpu.*` from the same file.
 If the live file lacks one of these keys, the reader uses the value from the tested checkout.
 This also applies to `machines`, `test_machines`, and `cap.trial` in `cloud_gate.conf`.
-If `CONF_DIR` selects a fixture file, a missing key in that file causes a refusal.
+If `CONF_DIR` selects a fixture file, any key without repository fallback must exist in that fixture.
 An invalid live value also causes a refusal.
+The gate increases its slow-history runtime estimate by `estimate_headroom_percent`.
+If no plan fits in time, the gate checks again without headroom.
+A capacity or API refusal in the first pass prevents the second pass.
+The gate uses the checkout value when the installed file lacks this key.
 It uses the cheapest live Spot offer within the cap.
 List order breaks an exact price tie.
 Test machine trials use `test_machines` and `cap.trial=1.00`.
@@ -656,7 +663,10 @@ A second stack update then removes the old image permission.
 Then the command deletes the saved gate image, its snapshot, and its cost row.
 Last, it deletes the former builder image, its snapshot, and `image.json`.
 A repeat after a partial removal continues from the live state. A repeat after a full removal changes nothing.
-`aws_target.py serve` reads `refresh_interval_s` between account refresh ticks. `refresh_timeout_s` bounds each tick process.
+`aws_target.py serve` starts a tick at once.
+`account_refresh_interval_seconds` sets the pause between ticks.
+The service checks the AWS switches each second and ends the pause when AWS turns on.
+`account_refresh_timeout_seconds` limits each tick process.
 `remote.py serve` reads `interruption_poll_s` between remote checks.
 The [runbook](../docs/plans/builds-aws-runbook.md) gives the deployment and activation steps.
 
@@ -691,7 +701,6 @@ Confirmed delivery prevents further attempts.
 `aws_target.py tick`, `start`, and `stop` serialize lifecycle actions under `controller.lock`.
 `controller.json` retains instance evidence, action intent, capacity retry time, and the drain deadline.
 `instance_type=m7a.4xlarge` selects the Spot price history.
-`refresh_interval_s` sets the interval between account refresh ticks.
 `aws_timeout_s=30` bounds each AWS command. `snapshot_max_age_s=60` bounds queue evidence.
 The controller reads only the saved admission snapshot and excludes rows that left for a local execution slot.
 `permission_ttl_s=90` bounds remote spending permission.
@@ -807,7 +816,7 @@ Rsync replaces complete files and preserves this host's append files.
 | `interval_seconds` | `3` | Set the interval between readings and the page refresh interval. |
 | `history_days` | `7` | Show this many days of build history and top costs; at least `top_cost_recent_days`. |
 | `swap_rows` | `6` | Show this many of the largest swap users; one line sums the rest. |
-| `report_refresh_seconds` | `300` | Read the history charts and top costs again after this many seconds. |
+| `report_refresh_seconds` | `300` | Refresh the history charts, top costs, and Scheduled runs after this many seconds. Also bound each Scheduled runs systemctl and journalctl call. |
 | `remote_memory_light` / `remote_memory_dark` | `#626a78` / `#a0a8b6` | Color memory bars that do not count against natedev. |
 | `machine_natedev_light` / `machine_natedev_dark` | `#6243a6` / `#bba0ef` | Color the natedev name. |
 | `machine_mac_light` / `machine_mac_dark` | `#526b13` / `#b5ca72` | Color the mac and mac-linux names. |

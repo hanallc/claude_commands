@@ -355,7 +355,14 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      Git checks both paths in a rename. A batch skips tests when every checkpoint meets this rule.
      Main changes that join the merge do not affect this decision. The push and promotion checks still apply.
      When tests run, the merge selects every changed path from before the checkpoint merge through the prepared tip.
-     Packages run through `verify.sh test`, and changed examples run through `verify.sh example`.
+     Packages that can use the same Cargo workspace root share one Verify step list and one queue place.
+     For example, the gate runs `verify.sh test alpha + test beta` from their workspace root.
+     Verify logs each package's exit status. The gate uses that status to name the failed package.
+     A package with its own Cargo configuration below the workspace root runs from its package folder.
+     A standalone package runs from its package folder. A separate workspace gets its own Verify call.
+     A bump gate uses the same joined command to prepare admission and run the first group from the checkout root.
+     When the first group needs another folder, Verify requests admission from that folder.
+     Changed examples run through `verify.sh example`.
      Then each configured Merge tests command runs without a shell.
      Gate commands run through `copies.py run --repo <checkout> --commit <tested tip> -- <command>`.
      The gate uses the copy path for `--checkout` and the normal target selection.
@@ -423,18 +430,15 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      Before it moves the checkout that the running code imports from, `code_pin.pin_before_move` pins later `scripts` imports to that checkout's start commit.
      So a step after the promotion never imports a new module beside old modules in memory. A checkout with local changes under `scripts` is not pinned.
      It pushes main only when main holds no foreign commits outside origin main and the production merge branch.
-     Mac promotion calls `pull_mac_checkout(mac, source)` with the first Promote checkout as source.
-     The Mac pulls through [`main_publish.mac_pull_command`](repair-rounds.md#mac-pulls-and-visible-change-ownership).
-     It reads the printed `rc=` line and uses `mac_pull_tries` and `mac_pull_retry_seconds` from `config/merge_checkpoint.conf`.
-     An unreachable Mac queues its target and source through `main_publish` and permits the merge to finish.
-     An answering Mac whose pull fails still fails promotion.
+     A merge does nothing for the Mac (nate, Dec 11). The Mac's own 15 minute `claude-sync` job (nixos `modules/common/claude-sync.nix`) pulls main from GitHub.
+     A `mac` entry in the Promote line is read and ignored.
   10. Record the code checkpoint's review ledger row and production log line.
      The merge command passes the checkpoint commit as the required `--checkpoint` argument to `review_regime.py add`.
      It also passes the configured plan, unit, phase, merge time, review numbers, and any exclusion.
      The review ledger matches rows by unit, plan, phase and checkpoint.
      The LOG line identifies the checkpoint, merge, tests, push, and promotion.
      An existing matching log line skips the write.
-- **Merge report.** Step 9 prints `into: <path> (<branch>) — <why>; unblocks: <what>` as it reaches each place: the merge-branch checkout (`the merge branch collects every unit's checkpoints`; unblocks `<gate id>: <Waiting cell>` for each Gates row whose **Waits on** is `<unit> phase <N>`, else `no gate`), then each Promote checkout and the Mac (`sessions on <machine> run the installed commands from it`; unblocks `the live gate of <unit> phase <N>`). Only a code checkpoint's first merge names a gate.
+- **Merge report.** Step 9 prints `into: <path> (<branch>) — <why>; unblocks: <what>` as it reaches each place: the merge-branch checkout (`the merge branch collects every unit's checkpoints`; unblocks `<gate id>: <Waiting cell>` for each Gates row whose **Waits on** is `<unit> phase <N>`, else `no gate`), then each Promote checkout (`sessions on <machine> run the installed commands from it`; unblocks `the live gate of <unit> phase <N>`). Only a code checkpoint's first merge names a gate.
 - **Rerun.** A published checkpoint resumes its completion steps.
   A published handoff retries the showrunner fast-forward even when the production has no promotion target.
   The gate can resume an unpublished push only when its exact tip has a matching green record.
@@ -1010,6 +1014,9 @@ Other state changes receive one refusal line.
 3. Mark its answer read with `investigation.py read --id I<n>`.
 4. List waiting investigations with `investigation.py list`.
 5. Include read investigations with `investigation.py list --all`.
+6. Remove an entry from Review with `investigation.py remove --id I<n>`. Use `--owner <staff ID>` for an entry that a descendant owns.
+
+The remove command keeps the native record as List evidence. It refuses a missing entry or an entry outside the caller's staff chain.
 
 Answer and read commands accept `--owner <staff id>` to select another owner's record.
 The native answer command accepts an initial investigation answer without a Review exchange.
@@ -1043,6 +1050,12 @@ New answers mark the navigation entry until the user visits the page.
   `OUTSTANDING` is `<SHOWRUNNER_STATE_DIR>/outstanding/<showrunner staff id>.json`.
   A missing `open_for_user` key preserves the existing items.
   A new question requires its full text.
+  When a title occurs more than once, the command uses its first entry.
+  For an open question or a reminder, the command keeps the stored fields.
+  A rewrite needs a title free of conflicts with open items, sibling entries, and other rewrites in the submission.
+  The title check includes the legacy questions that the list writer keeps.
+  A submitted question without a live record needs review, even if its title and body match a legacy entry.
+  The command ignores outer whitespace when it checks for title conflicts in rewrites and resends.
   The `questions` command uses the same fast check and model review as `ask`.
 
 - `ask --ask "<one line>" [--context "<why now>"] [--item "<entry>" ...] [--recommend "<choice and why>"] [--choice "<answer>" ...] [--unit <unit>]` files a reviewed question without a reply to the user.
@@ -1054,14 +1067,41 @@ New answers mark the navigation entry until the user visits the page.
   This applies to drafts with or without parts and to results that hold the draft.
   A change to the draft, including spaces between parts, requires a new draft verdict.
   The cache reuses independent verdicts for unchanged parts with the same rules, date, and time zone.
-  The check keeps each passed sentence. A later draft fails only on a new or changed sentence, or on one that failed before.
-  A sentence that a model pass did not name stays passed, so a fault that the pass missed in it is not named later.
-  This is the accepted cost of a check that ends (morty, Dec 3).
+  The check keeps passed sentences across edits.
+  After a refusal, the check can keep earlier findings that still match sentences that need review.
+  The rewrite request includes those findings. An accepted draft clears the findings for later drafts.
   On each save, the cache removes verdicts more than seven days old and verdicts without a valid save time.
   It removes the record of a draft inactive for seven days.
   If a cache lock stays busy until the deadline, the filing command holds the draft.
   The review allows at most three questions for missing facts across all verdicts.
   The filing command returns the failed rules and quotes to the writer. The hold keeps the draft.
+  A filing with a stable key can receive one model refusal. Fixed rules apply on every retry.
+  List fields and efficiency candidates show the original refusal.
+  For other drafts, the check can ask for one rewrite after a code or model rule fails.
+  The rewrite keeps the `ask` title and the proposal file stem exact.
+  A finding in one of those fields gives the original refusal without a rewrite.
+  The check runs the code rules again. It sends the original draft and the entire rewrite to the model.
+  The model must confirm that the rewrite preserves every fact, number, name, and choice in a valid verdict.
+  The rewrite and its check must preserve quoted words exactly.
+  If the rewrite passes, the refusal shows it and asks the writer to send it again only if it is clear and accurate.
+  The registration command prints the rewrite verbatim after its report line.
+  The writer can also send their own corrected text.
+  The cache accepts the checked rewrite for the request without a model call on the same local date.
+  A rewrite with a revised `questions` title uses the key for that title.
+  The filing command prepares the rewrite with the same field rules it uses for submitted drafts.
+  Image answers trim outer whitespace. The file checker converts line endings to LF.
+  If the command cannot file the prepared fields, it shows the original refusal.
+  The approval key uses the exact title. It converts CRLF to LF and removes outer whitespace from the full draft.
+  The file checker distinguishes opening prose from an indented code block.
+  If a lock or write fails during cleanup, the check reports the error and accepts the approved draft.
+  An edit to the rewrite follows the normal check.
+  If the rewrite fails or its model is unavailable, the refusal shows the original findings.
+  The command saves an answer to Nate's question on the first call.
+  If the review confirms that a rewrite keeps the original facts, the command saves the rewrite.
+  If the first review fails without rule findings, the command saves the original answer.
+  The command also saves the original answer if the rewrite check fails, times out, or returns an invalid verdict.
+  If the initial model check is unavailable, filing records that result. A cached verdict for an unchanged part can still hold the draft.
+  Mark read checks the words for a question under the List write lock. That check uses only the fast rules.
   A quote that differs from the draft keeps the draft on hold.
   A quote can join lines from several parts with `; ` or a line break. Each piece must be in the draft.
   If the model is unavailable, `ask` records the reason.
@@ -1189,6 +1229,22 @@ Pane labels do not identify a consultation.
   Missing or damaged staff data displays `unassigned`.
   Copied `STAFF_ID`, timer targets, folders, and names do not select a row.
   Quota and notifier refresh paths keep their own behavior.
+
+- **Codex status line.** `scripts/statusline/codex_footer.py` serves the footer through an MCP resource.
+  Set `features.tui_extensions_statusline` and select `local-statusline` and `statusline` in `tui.status_line_provider`.
+  The provider uses the displayed thread ID, folder, model, effort, context use, and quota from Codex.
+  It gets the account label from the local Codex home and account notes.
+  Both footers use the same local row reader and `statusline.jq` formatter.
+  The Codex provider shares one local staff snapshot and reads local action and rebuild records without locks or writes.
+  On natedev, `mcp_servers.local-statusline` looks for the provider in `~/.claude` first and uses the rollout worktree if necessary.
+  The registration uses `/run/current-system/sw/bin/python3 -I -B -S` to skip startup hooks and bytecode writes.
+  The launcher puts the selected checkout first on `sys.path` and uses its module as the entry point.
+  It passes `-c 'import runpy, sys; sys.path.insert(0, sys.argv[1]); runpy.run_module("scripts.statusline.codex_footer", run_name="__main__", alter_sys=True)'` and the selected checkout path.
+  Merge the provider to main, then check the footer in a fresh Codex session.
+  After the check passes, remove the worktree fallback from `~/.codex/config.toml` and `~/.chatgpt-app/codex/config.toml`.
+  Codex draws its own shortcut hints and limits the space for status rows.
+  Codex 0.174.0 shows one status row in inline mode when the shortcut hints are visible.
+  Fullscreen mode can show three status rows with the shortcut hints.
 
 - **Review row.** The status line `Review:` row shows only the session's adhoc review items (List 1096, nate 2026-12-01).
   It shows no production counts in any role, and the status line does not run `counts_row.py`.

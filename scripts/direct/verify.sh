@@ -35,6 +35,7 @@
 #   --no-cache           test, lint: ignore saved results
 #   --attached           build: stay in the foreground; never detach
 #   --target <name>      pin movable steps to one configured target
+#   --item LNNNN        name the List item for all steps
 #   --mac "<reason>"     pin movable steps to the Mac
 #   --local "<reason>"   pin steps to natedev
 #   --session-dir <dir>  use a worker session; put this before the command
@@ -580,6 +581,26 @@ print(" ".join(targets))
         exit 2
     fi
 }
+
+verify_item_args=()
+while (( $# )); do
+    if [[ "$1" == --item ]]; then
+        if [[ ! "${2:-}" =~ ^L[1-9][0-9]*$ ]]; then
+            echo 'verify.sh: Use --item L<number> to name the List item.' >&2
+            exit 2
+        fi
+        export BUILDLOG_ITEM="$2" BUILDLOG_ITEM_SOURCE=SUBMITTED
+        shift 2
+    elif [[ "$1" == --session-dir ]] || verify_option_takes_value "$1"; then
+        verify_item_args+=("${@:1:2}")
+        shift "$(( $# > 1 ? 2 : 1 ))"
+    else
+        verify_item_args+=("$1")
+        shift
+    fi
+done
+set -- "${verify_item_args[@]}"
+unset verify_item_args
 
 VERIFY_QUERY_ARGS=("$@")
 if [[ "${1:-}" == --session-dir ]]; then
@@ -2009,8 +2030,8 @@ workspace_taplo() {
     (
         # Explicit paths retain Taplo's include/exclude rules and omit untracked files.
         cd "$(git rev-parse --show-toplevel)" || return
-        local listing file pattern character index
-        local -a files=()
+        local listing file pattern character index file_status
+        local -a files=() patterns=()
         listing="$(mktemp)" || return
         if ! git ls-files -z -- '*.toml' > "$listing"; then
             rm -f "$listing"
@@ -2026,7 +2047,8 @@ workspace_taplo() {
                     *) pattern+="$character" ;;
                 esac
             done
-            files+=("$pattern")
+            files+=("$file")
+            patterns+=("$pattern")
         done < "$listing"
         rm -f "$listing"
         # No paths means a repository scan to Taplo, so skip the empty set.
@@ -2035,8 +2057,22 @@ workspace_taplo() {
         if [[ -n "${LINT_COPY_TREE:-}" && "${1:-}" != --check ]]; then
             cd "$LINT_COPY_TREE" || return
         fi
-        run taplo fmt "$@" -- "${files[@]}" || status=$?
+        run taplo fmt "$@" -- "${patterns[@]}" || status=$?
         if [[ "$status" != 0 && "${1:-}" == --check ]]; then
+            if (( status == 1 )); then
+                # Keep the workspace verdict if a diagnostic check stops early.
+                (
+                    for index in "${!patterns[@]}"; do
+                        file_status=0
+                        run taplo fmt "$@" -- "${patterns[index]}" >/dev/null 2>&1 || file_status=$?
+                        if (( file_status == 1 )); then
+                            file=${files[index]}
+                            printf 'verify.sh: %s: TOML is invalid or not properly formatted.\n' \
+                                "${file//$'\n'/\\n}" >&2
+                        fi
+                    done
+                ) || :
+            fi
             echo 'verify.sh: TOML check failed; files can be invalid or not properly formatted.' >&2
         fi
         return "$status"
@@ -2356,11 +2392,21 @@ if [[ -z "${UNIT_DETACHED_RUN:-}" && -n "${CODEX_THREAD_ID:-}${CLAUDE_CODE_SESSI
     VERIFY_SELF="$VERIFY_START_DIR/${BASH_SOURCE[0]##*/}"
     if [[ -n "${VERIFY_SCRIPT_REPO:-}" ]]; then VERIFY_SELF="$VERIFY_SCRIPT_REPO/scripts/direct/verify.sh"; fi
     DETACH_STATUS=0
-    verify_helper "$DETACHED_RUNS_SCRIPT" start --session-call "$$" --label "verify.sh ${VERIFY_ORIGINAL_ARGS[*]-}" -- \
+    detach_item_args=()
+    if [[ "${BUILDLOG_ITEM_SOURCE:-}" == SUBMITTED ]]; then detach_item_args+=(--item "$BUILDLOG_ITEM"); fi
+    verify_helper "$DETACHED_RUNS_SCRIPT" start --session-call "$$" --label "verify.sh ${VERIFY_ORIGINAL_ARGS[*]-}" "${detach_item_args[@]}" -- \
         bash "$VERIFY_SELF" ${VERIFY_ORIGINAL_ARGS[@]+"${VERIFY_ORIGINAL_ARGS[@]}"} || DETACH_STATUS=$?
     finish_verify_detach "$DETACH_STATUS"
 fi
 
+resolve_verify_item() {
+    if [[ -n "${BUILDLOG_ITEM:-}" && "$BUILDLOG_ITEM" != MISSING ]]; then return 0; fi
+    local item args=()
+    if [[ -n "${UNIT_SESSION_DIR:-}" ]]; then args+=(--session-dir "$UNIT_SESSION_DIR"); fi
+    item=$(verify_helper "$STEP_COPIES_SCRIPT" resolve-item "${args[@]}") || return $?
+    read -r BUILDLOG_ITEM BUILDLOG_ITEM_SOURCE <<< "$item"
+    export BUILDLOG_ITEM BUILDLOG_ITEM_SOURCE
+}
 # Set the run identity after detachment so the run owns its queue place.
 # shellcheck source=/dev/null
 source "$VERIFY_START_DIR/../lib/buildlog_run.sh"
@@ -2368,6 +2414,7 @@ buildlog_initialize_run verify_helper "$STEP_RECORD_SCRIPT"
 
 shift
 if (( ${#VERIFY_VERBS[@]} || ${#VERIFY_STEP_LENGTHS[@]} )); then
+    resolve_verify_item || exit $?
     run_verify_verbs
     exit 0
 fi
@@ -2396,6 +2443,7 @@ VERIFY_STEP_COUNT=$(verify_step_count "$CMD")
 
 parse_routing_arguments "$@"
 parse_command_arguments "${ARGS[@]}"
+resolve_verify_item || exit $?
 set -- ${COMMAND_ARGS[@]+"${COMMAND_ARGS[@]}"}
 if [[ "$CMD" == final && -z "$VERIFY_PACKAGE" && -z "$PINNED_TARGET" && "$MAC_ONLY" == 0 && "$LOCAL_ONLY" == 0 ]]; then
     if [[ -n "$GPU_TEST_MODE" ]]; then
@@ -4017,6 +4065,7 @@ placement_once() {
         --kind "$CMD" --source-key "$PLACEMENT_SOURCE_KEY" --session-id "$PLACEMENT_SESSION"
         --sidecar "${BUILDLOG_PEAK:+$BUILDLOG_PEAK.cgroup}" --token "$token"
         --assignment-file "$PLACEMENT_ASSIGNMENT_FILE" --shell-state "$PLACEMENT_GRANT_FILE")
+    if [[ "${BUILDLOG_ITEM_SOURCE:-}" == SUBMITTED ]]; then placement_args+=(--item "$BUILDLOG_ITEM"); fi
     if [[ "${GPU_TEST_MODE:-}" == only && ( "${PLACEMENT_COMMAND[0]:-} ${PLACEMENT_COMMAND[1]:-}" == 'cargo nextest'
             || "${PLACEMENT_COMMAND[0]:-} ${PLACEMENT_COMMAND[1]:-}" == 'env HANA_GPU_TEST_MODE=only' ) ]]; then
         placement_args+=(--gpu-test-targets "$GPU_TEST_TARGETS")
@@ -4405,12 +4454,16 @@ route_test() {
             continue
         fi
         if [[ "${LINT_MAC_FIX:-0}" == 1 && "${LAST_TARGET_REASON:-}" != busy && "${LAST_TARGET_REASON:-}" != blocked
-                && "${LAST_TARGET_REASON:-}" != unreachable ]]; then
+                && "${LAST_TARGET_REASON:-}" != held && "${LAST_TARGET_REASON:-}" != unreachable ]]; then
             verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" cancel-placement --episode "$PLACEMENT_EPISODE" \
                 --pid "${PLACEMENT_OWNER_PID:-$$}" --reason "the Mac fix pass did not run" >/dev/null 2>&1 || true
             return "$LINT_LEFT_QUEUE_STATUS"
         fi
         last_decline=${LAST_TARGET_REASON:-}
+        if [[ "$last_decline" == held ]]; then
+            printf 'verify.sh: a hold on %s stopped the %s step; it runs again after the release.\n' \
+                "$STEP_ASSIGNED_TARGET" "$CMD" >&2
+        fi
         if (( admission == 10 )) && [[ "$STEP_ASSIGNED_PLATFORM" == macos \
                 && ( "$last_decline" == busy || "$last_decline" == blocked ) \
                 && "$wait_reason" != "$last_decline" ]]; then
@@ -4418,11 +4471,14 @@ route_test() {
             wait_reason=$last_decline
         fi
         # The queue can assign the Mac while another run takes its claim. A pinned run waits for its turn.
+        # A held target stopped the step; the step waits for the release like a busy target.
         if [[ -n "$PINNED_TARGET" && "${LAST_TARGET_REASON:-}" != source_changed && "${LAST_TARGET_REASON:-}" != busy
+                && "${LAST_TARGET_REASON:-}" != held
                 && ( "$PINNED_TARGET" != mac || "${LAST_TARGET_REASON:-}" != unreachable ) ]]; then
             pinned_target_refuse "${LAST_TARGET_REASON:-runner}"
         fi
-        if [[ "$MAC_ONLY" == 1 && "${LAST_TARGET_REASON:-}" != busy && "${LAST_TARGET_REASON:-}" != unreachable ]]; then
+        if [[ "$MAC_ONLY" == 1 && "${LAST_TARGET_REASON:-}" != busy && "${LAST_TARGET_REASON:-}" != held
+                && "${LAST_TARGET_REASON:-}" != unreachable ]]; then
             mac_only_refuse "${LAST_TARGET_REASON:-runner}"
         fi
         if [[ "$STEP_ASSIGNED_PLATFORM" == macos && "$last_decline" == busy \

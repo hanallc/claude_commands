@@ -295,11 +295,16 @@ class SettingControlsTests(unittest.TestCase):
         fixture.setUp()
         root = fixture.root
         configuration = conf.path("console")
-        placement = testdata / placement_disk.PAGE_NAME
+        jack_panel = root / "jack-panel.html"
+        _ = jack_panel.write_text('<html><head><title>Jack panel</title></head><body>'
+                                  + '<h1>Jack panel</h1><main></main></body></html>', encoding="utf-8")
+        poc_files = {"placement_disk.file": testdata / placement_disk.PAGE_NAME, "jack_panel.file": jack_panel}
         registry = registry_path.read_text().splitlines()
-        _ = configuration.write_text("\n".join(
-            f"placement_disk.file={placement}" if line.startswith("placement_disk.file=") else line
-            for line in registry) + "\n")
+        for index, line in enumerate(registry):
+            key, _, _ = line.partition("=")
+            if key in poc_files:
+                registry[index] = f"{key}={poc_files[key]}"
+        _ = configuration.write_text("\n".join(registry) + "\n")
         aws_folder, builds_folder, disks_folder = (root / name for name in ("aws", "builds", "disks"))
         for folder in (aws_folder, builds_folder, disks_folder):
             folder.mkdir()
@@ -344,6 +349,7 @@ class SettingControlsTests(unittest.TestCase):
 
         fixture_markers = {
             "placement_disk": b"<h1>Placement disk</h1>",
+            "jack_panel": b"<h1>Jack panel</h1>",
             "aws_machines": b'<script type="application/json" id="machines-model">',
         }
         documents: list[tuple[str, str]] = []

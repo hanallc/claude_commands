@@ -74,6 +74,7 @@ class Duty(StrEnum):
     SETTINGS_KEY_NOTICES = "settings-key-notices"
     AWS_SPENDING_GUARD_ALERTS = "aws-spending-guard-alerts"
     VAULT_SAVE_ALERTS = "vault-save-alerts"
+    BUILD_READING_ALERTS = "build-reading-alerts"
 
 
 @dataclass(frozen=True)
@@ -181,16 +182,13 @@ def caller_identity() -> str:
     return os.environ.get("CODEX_THREAD_ID") or os.environ.get("CLAUDE_CODE_SESSION_ID", "")
 
 
-def runtime_id(pid: int | None = None, *, proved: bool = False) -> str:
-    """Read the exact Claude registry pid, or the caller's Codex runtime identity.
-
-    With proved, read only the Claude registry: any process can export a Codex thread id.
-    """
+def runtime_id(pid: int | None = None) -> str:
+    """Read the exact Claude registry pid, or the caller's Codex runtime identity."""
     import subprocess
     from scripts.agents import worker_lifecycle
     from scripts.message import session_records as sessions
 
-    if pid is None and not proved and (thread := os.environ.get("CODEX_THREAD_ID", "")):
+    if pid is None and (thread := os.environ.get("CODEX_THREAD_ID", "")):
         try:
             return str(native_id(thread))
         except StaffRefused:
@@ -1809,6 +1807,28 @@ def _row_lock(key: str) -> tuple[Path, str]:
     return _file().parent / "rows" / f"{key}.lock", "STAFF_ROW_FD_" + key
 
 
+def _current_slot_file(path: Path, descriptor: int) -> bool:
+    try:
+        return os.path.samestat(path.stat(), os.fstat(descriptor))
+    except FileNotFoundError:
+        return False
+
+
+def _prune_slot_file(key: str) -> None:
+    path, _variable = _row_lock(key)
+    try:
+        lock = path.open("rb")
+    except FileNotFoundError:
+        return
+    with lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        if _current_slot_file(path, lock.fileno()):
+            path.unlink()
+
+
 _row_in_operation: ContextVar[StaffRow] = ContextVar("_row_in_operation")
 
 
@@ -1995,22 +2015,27 @@ def _slot_operation(key: str, name: str, *, join: bool = True,
         yield
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+b", buffering=0) as lock:
-        if isinstance(reviewer_wait, ReviewerRowWait):
-            _wait_for_reviewer_row(lock, path, name, reviewer_wait.deadline, slot_key=key)
-        else:
-            _acquire_slot(lock, name, wait_deadline=wait_deadline, slot_key=key)
-        previous = os.environ.get(variable)
-        _write_slot_holder(lock)
-        try:
-            os.environ[variable] = str(lock.fileno())
-            yield
-        finally:
-            _clear_slot_holder(lock)
-            if previous is None:
-                _ = os.environ.pop(variable, None)
+    while True:
+        with path.open("a+b", buffering=0) as lock:
+            if isinstance(reviewer_wait, ReviewerRowWait):
+                _wait_for_reviewer_row(lock, path, name, reviewer_wait.deadline, slot_key=key)
             else:
-                os.environ[variable] = previous
+                _acquire_slot(lock, name, wait_deadline=wait_deadline, slot_key=key)
+            # Retirement can unlink the file while an opener waits for the lock.
+            if not _current_slot_file(path, lock.fileno()):
+                continue
+            previous = os.environ.get(variable)
+            _write_slot_holder(lock)
+            try:
+                os.environ[variable] = str(lock.fileno())
+                yield
+            finally:
+                _clear_slot_holder(lock)
+                if previous is None:
+                    _ = os.environ.pop(variable, None)
+                else:
+                    os.environ[variable] = previous
+            return
 
 
 @contextmanager
@@ -5035,6 +5060,7 @@ class ProfileOperationReceipt:
     profiles: tuple[ProfileRowTransition, ...]
     stage: ProfileStage = ProfilePrepared()
     notice: ProfileNoticeState = ProfileNoticeState.UNSENT
+    approved_rename: bool = False
 
     @property
     def pending(self) -> bool:
@@ -5076,6 +5102,7 @@ class ProfileOperationReceipt:
             "registry": str(self.registry), "registry_revision": self.registry_revision,
             "profiles": [row.encode() for row in self.profiles], "stage": stage, "published_revision": revision,
             "notice": self.notice, "rejection": rejection,
+            **({"approved_rename": True} if self.approved_rename else {}),
         }) + "\n"
 
     @classmethod
@@ -5088,9 +5115,11 @@ class ProfileOperationReceipt:
                         for before, after, old_keys, new_keys in
                         cast(list[tuple[object, object, list[str], list[str]]], fields["members"]))
         parents = tuple(StaffRow.from_json(row) for row in cast(list[object], fields["parents"]))
-        if not members or not all(is_test_role(row.name) for member in members for row in (member.before, member.after)):
+        approved_rename = fields.get("approved_rename") is True and fields["kind"] == "rename"
+        if not members or (not approved_rename and not all(
+                is_test_role(row.name) for member in members for row in (member.before, member.after))):
             raise StaffRefused("the profile receipt does not contain only test members")
-        if not all(is_test_role(parent.name) for parent in parents):
+        if not approved_rename and not all(is_test_role(parent.name) for parent in parents):
             raise StaffRefused("the profile receipt does not contain only test parents")
         after = members[0].after
         match fields["kind"]:
@@ -5122,7 +5151,7 @@ class ProfileOperationReceipt:
                    tuple(ProfileRowTransition(section, key, profile_row_presence(before), profile_row_presence(after))
                          for section, key, before, after in
                          cast(list[tuple[str, str, str | None, str | None]], fields["profiles"])),
-                   stage, ProfileNoticeState(str(notice)))
+                   stage, ProfileNoticeState(str(notice)), approved_rename=approved_rename)
 
 
 def _profile_receipt_directory() -> Path:
@@ -5314,7 +5343,7 @@ def _registry_profile_changes(text: str, members: Sequence[ProfileMemberChange],
             edits.extend(registry_rows.move_role_rows(text, old_role, new_role, role_first=role_first))
     wanted = registry_rows.role_values(registry_rows.replay_role_edits(text, edits))
     return tuple(ProfileRowTransition(*registry_rows.role_write_address(registry_rows.parse_role_key(key),
-                                                                        role_first=role_first),
+            role_first=role_first, approved=registry_rows.approved_role_form(text)),
                                       profile_row_presence(saved.get(("roles", key))),
                                       profile_row_presence(wanted.get(("roles", key)))) for key in keys)
 
@@ -5445,7 +5474,9 @@ def _profile_edit(identity: StaffId, destination: ProfileDestination,
                 _cleanup: dict[StaffId, RetirementCleanupReceipt]) -> StaffRow | ProfileOperationReceipt:
         nonlocal legacy
         before = _required(rows, identity)
-        if not is_test_role(before.name) or before.kind not in ("unit", "showrunner", "producer"):
+        named_role = before.kind in ("unit", "showrunner", "producer")
+        approved_rename = named_role and isinstance(destination, ProfileRename) and _approved_registry_profiles()
+        if not named_role or (not approved_rename and not is_test_role(before.name)):
             legacy = True
             return edit(rows)
         proposed = list(rows)
@@ -5455,7 +5486,7 @@ def _profile_edit(identity: StaffId, destination: ProfileDestination,
         member_ids = _tracked_profile_members(original, desired, identity, destination)
         parents = _profile_parents(original, desired, member_ids)
         affected = (*[row for row in (*rows, *proposed) if row.id in member_ids], *parents)
-        if not all(is_test_role(row.name) for row in affected):
+        if not approved_rename and not all(is_test_role(row.name) for row in affected):
             legacy = True
             rows[:] = proposed
             return after
@@ -5498,7 +5529,8 @@ def _profile_edit(identity: StaffId, destination: ProfileDestination,
             return after
         receipt = ProfileOperationReceipt(attempt_id, request, members, parents,
                                           _profile_staff_revision(rows), path,
-                                          hashlib.sha256(text.encode()).hexdigest(), profiles)
+                                          hashlib.sha256(text.encode()).hexdigest(), profiles,
+                                          approved_rename=approved_rename)
         if pending_profile_owner(tuple(receipt.keys), identity):
             raise _profile_conflict(receipt, "profile change pending")
         _save_profile_receipt(receipt)
@@ -5510,10 +5542,19 @@ def _profile_edit(identity: StaffId, destination: ProfileDestination,
     return _recover_profile_operation(result, publication) if isinstance(result, ProfileOperationReceipt) else result
 
 
+def _approved_registry_profiles() -> bool:
+    from scripts.lib.registry_rows import approved_role_form
+
+    try:
+        return approved_role_form(_profile_registry().registry_text())
+    except (OSError, UnicodeError):
+        return False
+
+
 def _find_profile_rename(old: str, new: str, *, recover: bool) -> StaffRow | None:
     from scripts.production.development_roles import is_test_role
 
-    if not is_test_role(new):
+    if not is_test_role(new) and not _approved_registry_profiles():
         return None
     if not is_owner():
         result = _remote(["profile-operation", "recover-rename" if recover else "pending-rename"],
@@ -6411,12 +6452,24 @@ def settle_priority_request(key: PriorityRequestKey,
     return _staff_transaction(edit)
 
 
+def forget_retired_producer_state(row: StaffRow) -> None:
+    """Remove the retired producer's render cache and idle locks."""
+    render_cache_file = cast(Callable[[str], Path | None],
+                             import_module("scripts.statusline.assignment").render_cache_file)
+    for identity in dict.fromkeys((row.id, row.current_session)):
+        cache = render_cache_file(identity)
+        if cache is not None:
+            cache.unlink(missing_ok=True)
+    for key in (row.id, "producer-first-" + row.name, "producer-marker-" + row.name.casefold()):
+        _prune_slot_file(key)
+
+
 class DutyMove(NamedTuple):
     previous: str
     destination: str
 
 
-def _can_take_duty(row: StaffRow) -> bool:
+def can_take_duty(row: StaffRow) -> bool:
     return (row.kind in ("unit", "showrunner", "producer") and _current_staff_row(row)
             and not isinstance(row.exited, Exited))
 
@@ -6440,7 +6493,7 @@ def move_duty(duty: Duty, to: str, *, expected_holder: StaffId | None = None) ->
         record = StaffSnapshot(tuple(rows))
         old = duty_holder(record, duty)
         new = record.resolve_member_reference(to)
-        if not isinstance(new, StaffRow) or to not in (new.id, new.name) or not _can_take_duty(new):
+        if not isinstance(new, StaffRow) or to not in (new.id, new.name) or not can_take_duty(new):
             raise StaffRefused(f"{to}: choose an active unit, showrunner, or producer by staff ID or unique name")
         if expected_holder is not None:
             if not isinstance(old, StaffRow) or old.id != expected_holder:
@@ -6470,7 +6523,7 @@ def hand_over_retirement_duties(record: StaffSnapshot, row: StaffRow, to: str | 
         return False
     duties = tuple(dict.fromkeys(row.duties))
     if to is None:
-        candidates = sorted((member for member in record.rows if member.id != row.id and _can_take_duty(member)),
+        candidates = sorted((member for member in record.rows if member.id != row.id and can_take_duty(member)),
                             key=lambda member: (member.kind, record.qualified_name(member), member.id))
         names = ", ".join(f"{member.kind} {record.qualified_name(member)} ({member.id})" for member in candidates)
         command = ["agents", "retire", row.id]
@@ -6493,6 +6546,9 @@ def retire(staff_id: StaffId) -> StaffRow | None:
         removed = _transaction(lambda rows: _retire_row(rows, staff_id))
     if removed is not None:
         _forget_restart([staff_id])
+        # A caller with the row lock removes this state after local cleanup.
+        if removed.kind == "producer" and not _joined_operation(*_row_lock(staff_id)):
+            forget_retired_producer_state(removed)
     return removed
 
 

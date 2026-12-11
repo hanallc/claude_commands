@@ -10,6 +10,7 @@ import socket
 import subprocess
 import tempfile
 import unittest
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone, tzinfo
@@ -307,6 +308,34 @@ class RoleMapTests(unittest.TestCase):
         config.parent.mkdir(parents=True, exist_ok=True)
         _ = config.write_text(json.dumps({"workers": workers}))
 
+    def test_next_role_map_write_recovers_interrupted_swap_history(self) -> None:
+        self.seed(self.home, groups={"units": "claude1", "showrunners": "claude2"})
+        stamp = "2026-10-16T15:24:00+00:00"
+        first = role_map.RoleMapChange("units", "claude2", "fixture swap", stamp, uuid4().hex)
+        second = role_map.RoleMapChange("showrunners", "claude1", "fixture swap", stamp, uuid4().hex)
+        later = role_map.RoleMapChange("units", "claude3", "later move", stamp, uuid4().hex)
+        intent = role_map.groups_file().with_name("role-swap-intent.json")
+        append = role_map.append_journal_line
+
+        def interrupt(descriptor: int, document: str, *, valid_row: Callable[[object], bool]) -> None:
+            row = cast(dict[str, object], json.loads(document))
+            if row["move_id"] == second.move_id:
+                _ = os.write(descriptor, b'{"at":')
+                raise KeyboardInterrupt
+            append(descriptor, document, valid_row=valid_row)
+
+        with patch.object(role_map, "is_role_map_host", return_value=True):
+            with (patch.object(role_map, "append_journal_line", new=interrupt),
+                  self.assertRaises(KeyboardInterrupt)):
+                role_map.write_role_swap((first, second),
+                                         resolve_legacy_group_source=lambda _group, _label: role_map.UnrecordedSelectionSource())
+            self.assertTrue(intent.is_file())
+            role_map.write_role_map(later)
+        rows = [cast(dict[str, object], json.loads(line)) for line in accounts.roles_history_file().read_text().splitlines()]
+        self.assertEqual([row["move_id"] for row in rows], [first.move_id, second.move_id, later.move_id])
+        self.assertEqual([row["source_account"] for row in rows], ["claude1", "claude2", "claude2"])
+        self.assertFalse(intent.exists())
+
     def test_workers_read_and_write_the_locked_state_before_and_after_the_move(self) -> None:
         legacy = worker_names.legacy_accounts_state(self.home)
         migrated = worker_names.migrated_accounts_state(self.home)
@@ -543,9 +572,15 @@ class RoleMapTests(unittest.TestCase):
     def test_an_auto_move_read_recovers_interrupted_role_history_conversion(self) -> None:
         history = self.home / "roles.jsonl"
         complete = json.dumps({"group": "units", "cause": "auto", "why": "auto: recovered"}) + "\n"
-        _ = history.write_text(complete[:17] + "damaged old bytes\n")
+        damaged = complete[:17] + "damaged old bytes\n"
+        _ = history.write_text(damaged)
         recovery = history.with_name(f".{history.name}.workers")
         _ = recovery.write_text(complete)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(role_map.read_auto_move_history(history), role_map.UnreadableAutoMoveHistory())
+        self.assertEqual(history.read_text(), damaged)
+        self.assertEqual(recovery.read_text(), complete)
+
         with patch.object(fcntl, "flock", wraps=fcntl.flock) as flock:
             evidence = role_map.recorded_auto_moves(history)
         self.assertEqual(evidence, role_map.RecordedAutoMoves(frozenset({"recovered"})))

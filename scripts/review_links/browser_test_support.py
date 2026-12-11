@@ -25,8 +25,7 @@ from unittest.mock import patch
 from scripts.lib import conf
 from scripts.lib.process_group import STOP_WAIT_SECONDS
 from scripts.lib.process_supervisor import ManagedProcess, launch
-from scripts.lib.socket_test_support import (BROWSER_PREFIX, ShortSocketDirectory, browser_socket_variables,
-                                             short_socket_directory)
+from scripts.lib.socket_test_support import (BROWSER_PREFIX, ShortSocketDirectory, browser_socket_variables)
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links import console, page_frame
@@ -34,11 +33,15 @@ from scripts.review_links import console, page_frame
 
 def start_pipe_chrome(command: list[str], log: BinaryIO, environment: Mapping[str, str]
                       ) -> tuple[ManagedProcess[bytes], ShortSocketDirectory]:
-    """Start Chrome on its debugging pipe with its sockets in a short private folder."""
-    sockets = short_socket_directory(BROWSER_PREFIX)
+    """Start Chrome with a private folder that stays until the process stops."""
+    # The browser can stay open after the current fixture removes its configuration and temporary folders.
+    settings = conf.read(conf.repository_root() / "config" / "build_folders.conf")
+    system_root = Path(settings.text("roots.system")).expanduser()
+    sockets = ShortSocketDirectory(BROWSER_PREFIX, system_root=system_root)
     try:
         process = launch(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0,
-                         env={**environment, **browser_socket_variables(sockets.name)})
+                         env={**environment, **browser_socket_variables(sockets.name),
+                              "XDG_CONFIG_HOME": str(Path(sockets.name) / "config")})
     except BaseException:
         sockets.cleanup()
         raise
@@ -75,15 +78,26 @@ class Browser:
         self.process: ManagedProcess[bytes] = process
         self.closed: bool = False
         self.resources: ExitStack = ExitStack()
-        # The process stops before its socket folder goes.
-        if sockets is not None:
-            _ = self.resources.callback(sockets.cleanup)
-        _ = self.resources.callback(process.stop, STOP_WAIT_SECONDS)
+        self._sockets: ShortSocketDirectory | None = sockets
 
     def close(self) -> None:
-        if not self.closed:
-            self.closed = True
+        if self.closed:
+            return
+        try:
             self.resources.close()
+        finally:
+            try:
+                self.process.stop(STOP_WAIT_SECONDS)
+            except KeyboardInterrupt:
+                self.process.close()
+                self._finish_close()
+                raise
+            self._finish_close()
+
+    def _finish_close(self) -> None:
+        if self._sockets is not None:
+            self._sockets.cleanup()
+        self.closed = True
 
     @contextmanager
     def stop_on_error(self) -> Generator[None]:
@@ -129,7 +143,9 @@ class Chrome(Browser):
             writer = process.stdin
             assert writer is not None
             os.set_blocking(writer.fileno(), False)
-            self.context: str = cast(str, self.command("Target.createBrowserContext", {})["browserContextId"])
+            # The first answer also waits for the Chrome start, which a cold machine can hold past one command deadline.
+            self.context: str = cast(str, self.command("Target.createBrowserContext", {},
+                                                       timeout=TEST_HANG_GUARD_SECS)["browserContextId"])
             self.target: str
             self.session: str
             self.open_fixture_tab()
@@ -186,7 +202,15 @@ class Chrome(Browser):
             self.session_storage_written = False
 
     def stall_text(self) -> str:
-        return chrome_stall_text(self.process, self.last_method, self.last_started)
+        message = chrome_stall_text(self.process, self.last_method, self.last_started)
+        try:
+            with (self.root / "chrome.log").open("rb") as log:
+                size = log.seek(0, os.SEEK_END)
+                _ = log.seek(max(0, size - 8192))
+                stderr = log.read(8192).decode(errors="replace").rstrip()
+        except OSError as error:
+            stderr = str(error)
+        return message + "\nChrome stderr:\n" + (stderr or "(empty)")
 
     def read(self, deadline: float) -> dict[str, object]:
         reader = self.process.stdout
@@ -237,7 +261,7 @@ class Chrome(Browser):
         while data:
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not select.select([], [writer], [], remaining)[1] or time.monotonic() >= deadline:
-                raise TimeoutError(f"{method}: Chrome did not accept the command")
+                raise TimeoutError(f"Chrome did not accept the command. {self.stall_text()}")
             try:
                 written = os.write(writer.fileno(), data)
             except BlockingIOError:
@@ -1002,7 +1026,7 @@ window.fetch=async(url,options={})=>{
   // A wide page uses the pane width; a text page keeps the 1124 px column.
   check(mainBox.width===(main.classList.contains('page-wide')?width:Math.min(width,1124)) &&
    Math.abs(mainBox.left-(width-mainBox.right))<1,'the page uses the shared centered column');
-  check(main.classList.contains('page-wide')===(document.title==='Builds'),'only the Builds page is wide');
+  check(main.classList.contains('page-wide')===['Builds','Alerts'].includes(document.title),'Builds and Alerts use the pane width');
   check(titleBox.x===mainBox.x+32 && headingBox.y===32,'the title starts at the shared column edge');
   const searchField=main.querySelector('[data-review] #list-search');
   const search=searchField?.getBoundingClientRect();
