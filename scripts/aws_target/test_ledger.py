@@ -2533,6 +2533,122 @@ class LedgerTests(CostFixture):
                                  ['running', 'proposal'] if change == 'heartbeat' else
                                  ['running', 'other'] if change == 'new booking' else ['running'])
 
+    def test_compact_start_rechecks_bookings_changed_during_calculation(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        self.costs({'daily_limit_usd': '2.50', 'monthly_limit_usd': '100'})
+        running = ledger.GateReservation('running', self.start, self.start + 3600, Decimal(1), Decimal(0),
+                                         ledger.GateRunning('i-running'), 'm7a.4xlarge', region='us-east-2')
+        with self.book.transaction() as state:
+            state.gate_reservations.append(running)
+        proposal = replace(running, attempt='proposal', state=ledger.GateLaunchPending())
+        price = ledger.CostLedger.priced_reservation_breach
+
+        for change in ('heartbeat', 'new booking', 'ended booking'):
+            with self.subTest(change=change):
+                folder = self.root / change
+                self.book.stage_gate_start(folder, self.settings, self.start)
+                book = ledger.CostLedger(folder)
+
+                def during_calculation(*_args: object, **_kwargs: object) -> object:
+                    with mock.patch.object(ledger.CostLedger, 'priced_reservation_breach', staticmethod(price)):
+                        if change == 'heartbeat':
+                            book.record_gate_runtime(running.attempt, 'i-running',
+                                                     ledger.GateGuestRuntime(self.start, self.start + 1))
+                        elif change == 'new booking':
+                            other = replace(proposal, attempt='other')
+                            self.assertIsInstance(book.reserve_gate(self.settings, other), ledger.GateReserved)
+                        else:
+                            book.resolve_gate(running.attempt, ledger.GateTerminated(self.start + 1, 'i-running'),
+                                              settings_path=self.settings)
+                    return cast(object, mock.DEFAULT)
+
+                with mock.patch.object(ledger.CostLedger, 'priced_reservation_breach', wraps=price,
+                                       side_effect=during_calculation):
+                    if change == 'heartbeat':
+                        self.assertIsInstance(book.reserve_gate(self.settings, proposal), ledger.GateReserved)
+                        saved = book.read_gate_booking(running.attempt)
+                        assert saved is not None
+                        self.assertEqual(saved.instance_last_seen_at, self.start + 1)
+                    else:
+                        with self.assertRaises(ledger.SpendingInputsChanged):
+                            _ = book.reserve_gate(self.settings, proposal)
+                        self.assertIsNone(book.read_gate_booking(proposal.attempt))
+                if change == 'new booking':
+                    reader = ledger.GateSpendingReader(folder)
+                    self.assertEqual(reader.gate_booking_refusal(reader.read_snapshot(), self.settings, proposal),
+                                     'daily_limit')
+
+    def test_compact_start_checks_launch_prices_during_calculation_and_publication(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        running = ledger.GateReservation('other', self.start, self.start + 3600, Decimal(1), Decimal(0),
+                                         ledger.GateRunning('i-other'), 'm7a.4xlarge', region='us-east-2')
+        with self.book.transaction() as state:
+            state.gate_reservations.append(running)
+        proposal = replace(running, attempt='proposal', at=self.start + 1, state=ledger.GateLaunchPending())
+        lock = ledger.CostLedger._gate_start_publication_locks  # pyright: ignore[reportPrivateUsage]
+
+        for change in ('outcome', 'same terms', 'new price'):
+            with self.subTest(change=change):
+                folder = self.root / change
+                self.book.stage_gate_start(folder, self.settings, self.start)
+                book = ledger.CostLedger(folder)
+                reader = ledger.GateSpendingReader(folder)
+                snapshot = reader.read_snapshot()
+                store.append_line(book.launch_history_path, {'result': 'finished', 'time': self.start + 1, 'attempt': 'other'})
+
+                @contextmanager
+                def before_publish(target: ledger.CostLedger, wait: ledger.LedgerLockDeadline | Literal['until available']
+                                   ) -> Generator[None]:
+                    result = 'finished' if change == 'outcome' else 'launched'
+                    size = 'c7a.8xlarge' if change == 'new price' else running.instance_type
+                    store.append_line(book.launch_history_path, {'result': result, 'time': self.start,
+                                                                 'attempt': 'other', 'instance_type': size})
+                    with lock(target, wait):
+                        yield
+
+                with mock.patch.object(ledger.CostLedger, '_gate_start_publication_locks', before_publish):
+                    if change == 'new price':
+                        with self.assertRaises(ledger.SpendingInputsChanged):
+                            _ = reader.reserve_start_record(snapshot, self.settings, proposal)
+                        self.assertIsNone(book.read_gate_booking(proposal.attempt))
+                    else:
+                        self.assertIsInstance(reader.reserve_start_record(snapshot, self.settings, proposal),
+                                              ledger.GateReserved)
+
+    def test_compact_start_checks_launch_counts_used_for_s3_prices(self) -> None:
+        day_end = self.start + 86400
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        trial = ledger.GateTrialBudget('trial', Decimal(10))
+        ended = ledger.GateReservation('ended', self.start, self.start + 3600, Decimal(1), Decimal(0),
+            ledger.GateTerminated(self.start + 1800, 'i-ended'), 'm7a.4xlarge', region='us-east-2',
+            mode='gpu-size-trial', trial=trial)
+        with self.book.transaction() as state:
+            state.gate_reservations.append(ended)
+        bill = ledger.ChargeRead('2026-01-15', day_end, self.start, day_end, Decimal(1), Decimal(0), Decimal(0),
+                                 (ledger.UsageTypeCost('Requests-Tier1', Decimal(1)),))
+        self.write_complete_bill_fixture(bill)
+        staging = self.root / 'staging'
+        self.book.stage_gate_start(staging, self.settings, day_end)
+        bill_path, = self.book.bill_paths()
+        (staging / 'charges').mkdir()
+        write_text_atomic(staging / 'charges' / bill_path.name, bill_path.read_text())
+        book = ledger.CostLedger(staging)
+        launch = {'attempt': 'ended', 'time': self.start, 'instance_type': ended.instance_type, 'result': 'launched'}
+        store.append_line(book.launch_history_path, launch)
+        reader = ledger.GateSpendingReader(staging)
+        snapshot = reader.read_snapshot()
+        proposal = replace(ended, attempt='proposal', at=day_end, expires=day_end + 3600, state=ledger.GateLaunchPending())
+
+        store.append_line(book.launch_history_path, {**launch, 'attempt': 'another-day', 'time': day_end})
+        self.assertEqual(reader.gate_booking_refusal(snapshot, self.settings, proposal), '')
+        store.append_line(book.launch_history_path, {**launch, 'attempt': 'same-day'})
+        with self.assertRaises(ledger.SpendingInputsChanged):
+            _ = reader.reserve_start_record(snapshot, self.settings, proposal)
+        self.assertIsNone(book.read_gate_booking(proposal.attempt))
+
     def test_compact_publish_holds_the_launch_writer_lock_during_replace(self) -> None:
         self.inventory(self.start)
         self.observe(self.start, 'terminated')
