@@ -1546,7 +1546,7 @@ These callers always give an owner, also under systemd or with no session:
   See [Targeted tests](merge-gate-and-test-speed.md#targeted-tests).
   `run_tests_only` reads `copies.source_owner` only when `request_owner("")` gives `OwnerNotGiven`:
   the caller set no owner variable and its process family names no owner, so a run from a terminal keeps `terminal`.
-- `cloud_gate.service_command`: `owner_environment()` passes the owner variables to the systemd unit.
+- `cloud_gate_run.service_command`: `owner_environment()` passes the owner variables to the systemd unit.
   A state-root staff caller started the work, so it passes its staff id in `BUILDLOG_OWNER_STAFF_ID`.
   Another family owner passes `CLAUDE_SESSION_NAME`.
 - A gate test module: `test_module_environment` sets `CLAUDE_SESSION_NAME=gate module` when it inherits no owner.
