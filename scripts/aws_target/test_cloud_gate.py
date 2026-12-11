@@ -45,7 +45,7 @@ from scripts.aws_target.config import AwsOn, CloudGateDisabled, SpotPolicy, read
 from scripts.aws_target import machines
 from scripts.aws_target.test_gate_box import unpack_boot_script
 from scripts.aws_target.test_machines import machine_entries
-from scripts.aws_target.controller_lock import control_lock
+from scripts.aws_target.controller_lock import account_stack_lock, control_lock
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, OutsideDailyLimit
 from scripts.aws_target.gate_pin import BOX_TYPE_PIN, REGION_PIN, GatePin, gate_pin
 from scripts.aws_target.ledger_test_support import (
@@ -502,6 +502,39 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         booked, = self.book.gate_claim_reservations(binding.claim.claim_id)
         self.assertIsInstance(booked.state, ledger.GateAbsent)
         self.assertEqual(gate_dispatch.GateDispatchJournal(binding.journal).read().state, 'no launch')
+
+    def test_dispatch_closes_an_unsent_compact_booking_and_keeps_a_prepared_token(self) -> None:
+        now = int(self.now)
+        folder = self.root / 'compact'
+        self.book.stage_gate_start(folder, self.settings, now)
+        book = ledger.CostLedger(folder)
+        assigned, _ = self.write_scaler_binding(aws_gate_assignment().assignment)
+        for token in ('', 'prepared-token'):
+            with self.subTest(token=token):
+                attempt = self.root / (token or 'unsent')
+                attempt.mkdir()
+                cloud_gate.save(attempt / 'request.json', {**self.request, 'attempt': attempt.name})
+                binding = replace(assigned, directory=folder, journal=attempt / 'dispatch.json')
+                journal = gate_dispatch.GateDispatchJournal(binding.journal)
+                holder = placement.ClaimHolderIdentity('fixture', 1, 'start')
+                journal.begin(binding, holder)
+                journal.register(binding.claim, holder, attempt)
+                booking = ledger.gate_booking(cloud_gate.settings(), attempt.name, now, now + 1200)
+                self.assertIsInstance(book.reserve_gate(self.settings, booking), ledger.GateReserved)
+                if token:
+                    with book.gate_launch_transaction(attempt.name, 'us-east-2', self.settings, client_token=token):
+                        pass
+                with mock.patch.object(time, 'time', return_value=self.now):
+                    result = journal.settle(binding.claim, holder)
+                saved = book.read_gate_booking(attempt.name)
+                assert saved is not None
+                if token:
+                    self.assertIsInstance(result, placement.DispatchPathPending)
+                    self.assertIsInstance(saved.state, ledger.GateLaunchPending)
+                    self.assertEqual(saved.client_token, token)
+                else:
+                    self.assertEqual(result, 'no launch')
+                    self.assertEqual(saved.state, ledger.GateAbsent(now))
 
     def test_scaler_permission_refusal_does_not_launch_and_closes_the_booking(self) -> None:
         assignment = aws_gate_assignment().assignment
@@ -2554,9 +2587,6 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             dict(InstanceType=size, AvailabilityZone=zone, SpotPrice='.3',
                  Timestamp=datetime.fromtimestamp(self.now, UTC).isoformat())
             for size in ('m7a.8xlarge', 'm7a.4xlarge') for zone in ('a', 'b', 'us-west-2a', 'us-west-2b')]
-        from scripts.aws_target.controller_lock import account_stack_lock
-        from scripts.lib.file_lock import LockResult
-
         self.current_files_fixture()
         archive = self.folder / gate_source.SOURCE_ARCHIVE
         contents = archive.read_bytes()
@@ -2597,9 +2627,6 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertNotIn('UserData', saved)
 
     def test_current_files_launch_refuses_while_teardown_has_the_lock(self) -> None:
-        from scripts.aws_target.controller_lock import account_stack_lock
-        from scripts.lib.file_lock import LockResult
-
         self.current_files_fixture()
         worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=self.fake), self.book,
             self.settings, self.folder / 'reservation', clock=lambda: self.now, pause=self.advance)
@@ -4571,6 +4598,40 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(settle.call_args_list[0].args, settle.call_args_list[1].args)
         self.assertIsInstance(self.book.read_snapshot().gate_reservations[0].state, ledger.GateAbsent)
         self.assertFalse(any('put-object' in command for command in self.fake.commands))
+
+    def test_upload_decline_releases_stack_lock_during_compact_settlement_retries(self) -> None:
+        staging = self.root / 'staged'
+        self.book.stage_gate_start(staging, self.settings, int(self.now))
+        self.book = ledger.CostLedger(staging)
+        cloud_gate.save(staging / 'gate-deployment.json', self.deployment)
+        self.request['source_form'] = gate_source.SOURCE_FORM
+        expires = ledger.instant(self.request, 'expires')
+        poll = cloud_gate.settings().number('result_poll_s')
+        reason = 'The AWS switch closed before upload'
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=self.fake),
+            self.book, self.settings, self.folder / 'reservation', clock=lambda: self.now, pause=self.advance)
+
+        def decline(_request: dict[str, object]) -> cloud_gate.CloudDeclined:
+            with account_stack_lock(staging) as access:
+                self.assertIs(access, LockResult.BUSY)
+            self.now = expires - poll - 1
+            return cloud_gate.CloudDeclined(reason, 'aws_closed')
+
+        def conflict(*_args: object, **_kwargs: object) -> None:
+            with account_stack_lock(staging) as access:
+                self.assertIs(access, LockResult.ACQUIRED)
+            raise ledger.SpendingInputsChanged('The bill changed')
+
+        with (mock.patch.object(worker, 'launch_switch', side_effect=decline),
+              mock.patch.object(self.book, 'resolve_gate', side_effect=conflict) as settle):
+            outcome = worker.execute(self.folder, self.request, self.deployment)
+
+        self.assertEqual(settle.call_count, 2)
+        self.assertEqual(self.now, expires)
+        self.assertEqual(outcome, {'status': gate_dispatch.AWS_CLOSED, 'reason': reason})
+        booking, = self.book.read_open_gate_evidence().gate_reservations
+        self.assertIsInstance(booking.state, ledger.GateLaunchPending)
+        self.assertFalse(any('put-object' in command or 'run-instances' in command for command in self.fake.commands))
 
     def test_upload_error_saves_the_original_outcome_if_close_conflicts_persist(self) -> None:
         reason = 'The upload failed'
