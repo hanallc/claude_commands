@@ -32,10 +32,24 @@ def children(pid: int) -> list[int]:
     return found
 
 
+# The signals that wait.sh traps. A signal sent before its trap is set ends the shell.
+STOP_SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+
+
+def traps_set(pid: int) -> bool:
+    """Return True when the shell catches each stop signal (SigCgt in /proc status)."""
+    for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+        name, _, value = line.partition(":")
+        if name == "SigCgt":
+            caught = int(value, 16)
+            return all(caught >> (number - 1) & 1 for number in STOP_SIGNALS)
+    return False
+
+
 def paused(pid: int) -> bool:
-    """Return True when the shell sleeps in its read with no child process."""
+    """Return True when the shell has its traps and sleeps in its read with no child process."""
     status = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-    return status[0] == "S" and not children(pid)
+    return status[0] == "S" and not children(pid) and traps_set(pid)
 
 
 class WaitShellTests(unittest.TestCase):
@@ -109,7 +123,7 @@ class WaitShellTests(unittest.TestCase):
         self.assertFalse(Path(f"/proc/{target}").exists() and "sleep" in Path(f"/proc/{target}/comm").read_text())
 
     def test_a_stop_with_no_finish_exits_128_plus_the_signal(self) -> None:
-        for number, status in ((signal.SIGHUP, 129), (signal.SIGINT, 130), (signal.SIGTERM, 143)):
+        for number, status in zip(STOP_SIGNALS, (129, 130, 143), strict=True):
             with self.subTest(signal=number.name):
                 target = self.sleeper()
                 wait = self.start("--interval", "3", "--pid", str(target), "--on-stop", f"kill {target}")
@@ -129,7 +143,7 @@ class WaitShellTests(unittest.TestCase):
         self.assertEqual(out, "step 1\n")
 
     def test_the_stop_command_gets_the_signal_and_a_later_step_keeps_it(self) -> None:
-        for number, status in ((signal.SIGHUP, 129), (signal.SIGINT, 130), (signal.SIGTERM, 143)):
+        for number, status in zip(STOP_SIGNALS, (129, 130, 143), strict=True):
             with self.subTest(signal=number.name):
                 marker = self.make_folder() / "stopped"
                 step = f"test ! -e {marker} || (exit 17)"
