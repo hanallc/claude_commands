@@ -3379,7 +3379,8 @@ try {
               assert.equal(rows.runAge, `${runAgeMinutes}m`);
               assert.equal(rows.keptDeadline, `until ${keptUntil.split(' ', 1)[0]}`);
               assert.equal(rows.keptStep, 'test all');
-              assert.match(rows.keptNote, /last run failed in test all/);
+              // The failed job is the Step cell, so the note does not repeat it (List 2696).
+              assert.match(rows.keptNote, /its last run failed$/);
               assert.doesNotMatch(rows.keptNote, /\bgate\b/);
               if (width === 1440) assert.ok(rows.handleFits, 'The move handle covers the waiting name at 1440 px.');
               if (width !== 900) assert.equal(rows.tight, width === 800, `The walk at ${width} px has the wrong tight state.`);
