@@ -9110,6 +9110,31 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertNotIn(pane, self.fixture.world.locations)
         self.assertEqual(staff.by_id(replacement.row.id), replacement.row)
 
+    def test_end_keeps_an_interrupted_pass_with_an_unfinished_completion(self) -> None:
+        canceled_run = self.run_dir.with_name("canceled-run")
+        canceled_run.mkdir()
+        state = unit_runs.STATE_FILE
+        _ = (canceled_run / state).write_bytes((self.run_dir / state).read_bytes())
+        row, pane, canceled, _ = self.reused_canceled_pass(canceled_run)
+        interrupted = worker_panes.worker_pass(row, self.run_dir)
+        self.assertEqual(interrupted["status"], "interrupted")
+        instance = pass_recorder.string(interrupted["instance_id"])
+        reply = self.run_dir / "earlier-reply.md"
+        atomic_file.write_text_atomic(reply, f"DONE {instance}\n")
+        completion = progress_history.HookCompletion("done", str(reply))
+        progress_history.save_hook_completion(self.run_dir, instance, completion)
+
+        with (patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
+              patch("scripts.production.staff_sources.require_worker_stopped")):
+            code, output, errors = self.command("end", row.name)
+
+        self.assertEqual((code, output), (worker.ExitCode.KEPT, ""), errors)
+        self.assertIn(f"interrupted pass {instance} in {self.run_dir} is unfinished", errors)
+        self.assertEqual(staff.by_id(row.id), row)
+        self.assertIn(pane, self.fixture.world.locations)
+        self.assertFalse(pass_notices.is_settled(canceled_run, canceled, "stopped"))
+        self.assertEqual(progress_history.hook_completion(worker_panes.worker_pass(row, self.run_dir)), completion)
+
     def test_end_retries_the_retained_cancellation_notice(self) -> None:
         row, pane, instance, _ = self.reused_canceled_pass(self.run_dir, fail_notice=True)
         self.agent.notice_failures = 1

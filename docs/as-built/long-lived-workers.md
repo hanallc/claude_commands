@@ -1091,6 +1091,10 @@ A repeated `finish-pass --status canceled` can retry closure for the same pass.
 The stop report names each pane that stays open.
 `worker.py end` recovers a matching DONE before it retires the worker.
 It also retries a saved unfinished completion.
+If the slot is interrupted or empty, `worker.py end` can use a newer retained canceled pass for the same worker session.
+It uses the saved STOPPED receipt to recover that pass.
+An unfinished saved completion in the interrupted slot blocks the switch.
+`end` keeps the worker and names the interrupted pass and its run.
 It keeps the staff row if the notice or role release remains pending.
 `worker.py end` and `worker.py answer` read the same receipt, `dispatch_receipt`, for the active pass.
 A detached run result that arrives after the DONE needs a new matching DONE.

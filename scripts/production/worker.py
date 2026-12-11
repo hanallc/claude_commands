@@ -3293,6 +3293,12 @@ def end(parent: StaffId, name: WorkerName, *,
                     print(f"{row.name}: {retained.blocker}", file=sys.stderr)
                     return ExitCode.KEPT
                 if isinstance(selected, RetainedStoppedPass):
+                    slot_completion = progress_history.hook_completion(passed)
+                    if isinstance(slot_completion, progress_history.HookCompletion) and not slot_completion.finished:
+                        instance = pass_recorder.string(passed.get("instance_id"))
+                        print(f"{row.name}: the completion hook for interrupted pass {instance} in {run} is unfinished",
+                              file=sys.stderr)
+                        return ExitCode.KEPT
                     run, passed = selected.run, selected.passed
                 delivery = pass_recorder.dispatch_delivery(passed)
                 completion = progress_history.hook_completion(passed)
