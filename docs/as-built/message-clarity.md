@@ -259,8 +259,10 @@ A queue entry stores the native conversation or staff ID and the process generat
 The queue reader checks the current native owner before it prints the message.
 An explicit staff queue request reads the queue for that staff ID.
 The reader preserves the original bytes of entries with invalid, ambiguous, or conflicting recipient fields.
-An unknown owner or a peer mismatch fails the send.
-An offline staff queue requires proof of absence.
+An ordinary staff send uses the staff queue whenever routing cannot prove a live owner.
+An unreadable Claude registry or an unavailable messaging socket can send the message to this queue.
+A failure to read the staff record still stops the lookup.
+The restarted session reads the message from the staff queue after its registry record is current.
 SSH forwards native session addresses as conversations and staff addresses as staff IDs.
 
 Registered Claude delivery uses the checked relay. The Python postmaster records include the recipient PID and process start.
@@ -583,16 +585,13 @@ New escalate holds retain their registered template and values.
   At silence release, Pushover reads the session and account from the old saved text and renders the current push.
   Pushover drops an old push with one log entry if the saved text lacks either value.
 - `nixos.gpu_stopped`: sender `gpu`, need `decision` (priority 0 without an in-window `--due`), values `xid`, `meaning`, and `time` as `HH:MM <zone>` in the user's zone; wording lives in `push_catalog.py`. `scripts/notify/gpu_xid.py` owns the code-to-meaning table and CLI: `gpu_xid.py <code>` prints the meaning and exits 0; an unknown code exits 2.
-- `nightly.result` reports the branch, finish time, type result and full test result.
-  `nightly.not_run` shows `Nightly check did not run`, the reason, and the next scheduled run in the user's time zone.
-  Both texts use sender `nightly`, need `note`, and key `nightly-result`.
-  The gate sends `nightly.not_run` with an empty action.
-  `ActionTemplate(omit_when_empty=True)` omits the action line when its value is empty.
-  The timer keeps the `github-warmup` action line when GitHub credentials are cold.
-  Silence keeps only the newest push and delivers it when silence ends.
-  The gate reads `nightly_result_push=on` and `nightly_result_modules=8` from `gate.conf` at use.
-  `off` disables both pushes. The module limit controls how many failed modules the result names.
-  The timer script handles notifications for failures before `gate.py` starts.
+- `nightly.result` shows `Nightly check failed` when the daily type check fails and stays unassigned through the assignment window.
+  Each failed result has its own key, `nightly-result:<id>`.
+- `nightly.not_run` shows `Nightly check did not run`, the reason, and the next scheduled run in the user's time zone.
+  It uses the key `nightly-result`. Silence keeps the newest push for each key.
+  The gate omits the action line. The timer sends its own push with the `github-warmup` action when GitHub credentials are cold.
+  Both push texts use sender `nightly` and need `note`.
+  The gate reads `nightly_result_push` from `gate.conf` before it sends either push. Use `off` to disable the gate's pushes.
 - `auto_mode.refused` has need `decision`. Auto mode refuses commands; the session continues its other work.
   Title: `{sender}: {session} {noun} refused`. The first body line is `Session: {session}`.
   Action: `On {machine}, in the {session} pane, type: Go: run the refused {noun}`.

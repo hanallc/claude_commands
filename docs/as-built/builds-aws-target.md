@@ -474,6 +474,7 @@ The live registry has no AWS scaler entry.
 
 The queue checks slot availability and daily spending room before it grants AWS.
 The availability and spending checks use `GateSpendingReader`.
+
 Each check runs in a child process of the admission service (`scripts/build_queue/scaler_reading.py`).
 A child without an answer within `api_timeout_s` ends, and the check shows "the AWS child process gave no answer in N s".
 The next check starts a new child.
@@ -721,6 +722,56 @@ The controller launches no retry box for that result.
 It marks the result as consumed so a new gate run can launch.
 If the result is missing or names another attempt, the controller treats the box as lost.
 
+### Compact ledger staging
+
+The staged version 3 `cost-ledger.json` holds open bookings, quota refusals, and spending totals.
+`cost-ledger-history.sqlite` stores ended bookings by booking ID and the account evidence for each ledger epoch.
+`CostLedger.migrate_gate_start_copy` reads a legacy ledger and its pricing inputs from a source folder.
+It publishes both files together in a new scratch folder after it checks that the source revision still matches.
+It keeps the original booking facts and uses the saved pricing inputs to calculate the spending totals.
+For a migrated ledger, admission reads ended bookings before it takes the lock.
+It adds their charges in the version 2 order to preserve the same Decimal rounding.
+The backup stages the ledger before it takes an SQLite snapshot of the history.
+Backup and restore check that the snapshot contains the ledger's ended bookings.
+Other staged ledgers use grouped closed charges while the input revision and accounting day match.
+It reads the shared resource evidence from the start record when the evidence fits within the 32 KiB target.
+The worker prepares spending before it acquires `cost-ledger.lock` and checks the revision before it replaces the record.
+The worker takes `cloud-gate-launches.lock` before it takes `cost-ledger.lock`.
+If the ledger lock is busy, the worker releases the launch journal lock before it waits.
+It holds both locks during the version check and replacement.
+The launch journal lock protects launch appends and Spot snapshot replacements.
+The Spot refresh syncs the temporary file before it takes the launch journal lock.
+The check compares the bill and Hana provider directory versions without scanning their files under the ledger lock.
+Cleanup writes the confirmed outcome to history before it replaces the start record.
+A retry keeps the first outcome for an unchanged booking.
+A history row can change only if the booking ID matches, the open booking changed, and the close revision is newer.
+A crash can leave a provisional absence in history while the booking stays open.
+The worker retries a conflicted close within the request or cleanup deadline.
+After the deadline, the worker leaves settlement pending for reconciliation.
+The worker keeps the launch decline if settlement remains pending.
+Confirmed termination retries use the same termination evidence.
+`aws_target.py migrate-ledger` compares versions 2 and 3 in a temporary folder outside the live ledger folder.
+It checks the source locks to settle abandoned GPU copies in the comparison.
+It releases the reserve for an abandoned copy with no parts at risk.
+It reports the exact spending totals, admission decisions, and installed writers that need version 3 support.
+Version 3 account writes save an immutable revision in SQLite.
+The JSON record selects the current revision and marks spending totals stale after an account change.
+The writer checks the spending inputs before it replaces JSON.
+An archive allowance update uses the booking number and preserves the confirmed end facts.
+Install the version 3 writers and stop any processes that loaded older writer code before using `--apply`.
+The migration fences new writers and drains writers that hold the shared account lock.
+It saves a checksummed backup of version 2 and the inputs used to price it.
+It restores that backup into scratch space and runs the same comparison as the dry run.
+It publishes and syncs SQLite before it replaces `cost-ledger.json`.
+The JSON replacement selects version 3.
+If the final sync fails, the fence stays until a later apply verifies the published pair.
+Keep the verified version 2 backup for recovery.
+An older request uses the record's spending time if that time is later.
+The start record stores the closed charges for trials with open bookings.
+The worker uses that subtotal while the spending inputs match.
+A booking for a trial without a subtotal reads that trial's ended bookings from history.
+The deployed ledger still uses version 2.
+
 ### Current files for a gate run
 
 A gate deploy omits `source_tool_paths` from `gate-deployment.json`.
@@ -926,7 +977,9 @@ The hourly timer starts one hour after the last run ends, so two hourly reads ar
 A failed regional read can leave older values in the snapshot.
 It tries `deploy_price_fill_attempts=3` times, `deploy_price_fill_pause_s=10` seconds apart, while IAM shows the new policy.
 The deploy prints the reasons and sends no alert; a failed fill does not fail the deploy, and the hourly refresh sends the alert.
-The snapshot takes `spot-prices.lock` without blocking.
+The snapshot takes `spot-prices.lock` without blocking to prevent overlapping refreshes.
+It takes `cloud-gate-launches.lock` only when it publishes the snapshot.
+A refresh can read from AWS while the ledger commits a booking.
 It reads each distinct `spot_candidate_regions` region once.
 Each regional read requests Linux/UNIX prices for all standard and GPU types.
 The AWS CLI reads all pages, and the reader selects the latest price for each type and zone.
