@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import os
+import select
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -142,6 +144,18 @@ class ChromeSharedMemoryTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("google-chrome"), "The test needs Chrome")
 class SharedChromeLifetimeTests(unittest.TestCase):
+    def test_chrome_starts_when_the_session_bus_does_not_answer(self) -> None:
+        with (tempfile.TemporaryDirectory(dir="/tmp") as temporary,
+              socket.socket(socket.AF_UNIX) as bus, ExitStack() as cleanup):
+            root = Path(temporary)
+            address = root / "bus"
+            bus.bind(str(address))
+            bus.listen()
+            with patch.dict(os.environ, {"DBUS_SESSION_BUS_ADDRESS": f"unix:path={address}"}):
+                chrome = browser_test_support.Chrome(root)
+                _ = cleanup.callback(chrome.close)
+            self.assertEqual(select.select([bus], [], [], 0)[0], [])
+
     def test_chrome_keeps_its_temporary_folder_when_the_first_fixture_ends(self) -> None:
         with tempfile.TemporaryDirectory() as temporary, ExitStack() as cleanup:
             root = Path(temporary)

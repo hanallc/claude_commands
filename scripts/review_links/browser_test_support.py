@@ -38,10 +38,13 @@ def start_pipe_chrome(command: list[str], log: BinaryIO, environment: Mapping[st
     settings = conf.read(conf.repository_root() / "config" / "build_folders.conf")
     system_root = Path(settings.text("roots.system")).expanduser()
     sockets = ShortSocketDirectory(BROWSER_PREFIX, system_root=system_root)
+    socket_folder = Path(sockets.name)
     try:
         process = launch(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0,
                          env={**environment, **browser_socket_variables(sockets.name),
-                              "XDG_CONFIG_HOME": str(Path(sockets.name) / "config")})
+                              "XDG_CONFIG_HOME": str(socket_folder / "config"),
+                              # A stalled session bus can block Chrome before it replies to DevTools.
+                              "DBUS_SESSION_BUS_ADDRESS": f"unix:path={socket_folder / 'absent-bus'}"})
     except BaseException:
         sockets.cleanup()
         raise
