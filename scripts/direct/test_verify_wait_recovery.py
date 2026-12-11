@@ -30,7 +30,7 @@ stop_at_handoff() {
         'VERIFY_WAIT_RECOVERY_FILE='*)
             if [[ "$TEST_GAP_PHASE" == 1 ]]; then phase_wait_start memory "memory admission"; fi
             ;;
-        'exec "$BASH" "$waiter"'*)
+        'exec env -u SHELLOPTS "$BASH" "$waiter"'*)
             printf '%s\n' "$VERIFY_WAIT_RECOVERY_FILE" > "$TEST_GAP_RECORD"
             if [[ -n "${TEST_GAP_SEED_CLAIM:-}" ]]; then
                 "$TEST_REAL_PYTHON" "$TEST_GAP_SEED_CLAIM" "$VERIFY_WAIT_RECOVERY_FILE"

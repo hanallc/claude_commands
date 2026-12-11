@@ -164,7 +164,7 @@ if arguments[:1] == ["metadata"]:''', 1))
         startup = root / "verify-clock.sh"
         _ = startup.write_text('''if [[ ${0##*/} == verify.sh ]]; then
     unset EPOCHREALTIME
-    EPOCHREALTIME="$(date +%s).000000"
+    EPOCHREALTIME="1797000000.000000"
 fi
 ''')
         token_clock = root / "token-clock"
@@ -254,7 +254,7 @@ else:
         startup = root / "verify-clock.sh"
         _ = startup.write_text('''if [[ ${0##*/} == verify.sh ]]; then
     unset EPOCHREALTIME
-    EPOCHREALTIME="$(date +%s).000000"
+    EPOCHREALTIME="1797000000.000000"
 fi
 ''')
         self.fixture.environment.update({"BUILDLOG_OFF": "0", "BASH_ENV": str(startup)})
@@ -310,7 +310,7 @@ elif Path({str(canceled)!r}).is_file():
         startup = root / "verify-clock.sh"
         _ = startup.write_text('''if [[ ${0##*/} == verify.sh ]]; then
     unset EPOCHREALTIME
-    EPOCHREALTIME="$(date +%s).000000"
+    EPOCHREALTIME="1797000000.000000"
 fi
 ''')
         self.fixture.environment.update({"BUILDLOG_OFF": "0", "BASH_ENV": str(startup),
@@ -398,7 +398,7 @@ directory = Path(os.environ["BUILDLOG_HOLD_WAIT_FILE"]).parent
 sample, = directory.glob("placement-call-*.pending/sample-*")
 elapsed = int(sample.read_text())
 owner = int(Path("poll-owner").read_text())
-assert os.getppid() == owner
+assert os.getsid(0) == os.getsid(owner)
 Path("poll-sample").write_text(str(elapsed))
 os.kill(owner, signal.SIGTERM)
 """)
@@ -409,17 +409,17 @@ os.kill(owner, signal.SIGTERM)
         startup = self.fixture.root / "interrupt-placement.sh"
         _ = startup.write_text('''\
 if [[ ${0##*/} == verify.sh ]]; then
-    wait() {
-        local status=0
-        builtin wait "$@" || status=$?
-        if [[ ${PLACEMENT_CLIENT_ACTIVE:-0} == 1 && $1 == "$HOLD_WAITER_PID" && $status == 78 ]]; then
+    set -T
+    stop_before_placement_reply() {
+        if [[ "${FUNCNAME[1]:-}" == finish_placement_request &&
+                "$BASH_COMMAND" == 'HOLD_WAITER_PID=""' && "${status:-}" == 78 ]]; then
             local sample
             IFS= read -r sample < "$wait_result" || return 2
             printf '%s\\n' "$sample" > poll-sample
             kill -s TERM "$BASHPID"
         fi
-        return "$status"
     }
+    trap stop_before_placement_reply DEBUG
 fi
 ''')
         self.fixture.environment["BASH_ENV"] = str(startup)

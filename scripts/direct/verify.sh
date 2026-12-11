@@ -4398,8 +4398,10 @@ exec_verify_wait() {
     local state_file finish stop wait_pid=$2
     local waiter="$VERIFY_START_DIR/../lib/wait.sh"
     [[ -r "$waiter" ]] || return 1
+    # The placement request can hold the helper lock until the wait ends.
+    local state_helper="$VERIFY_START_DIR/verify_wait_state.py"
     if [[ -z "${VERIFY_WAIT_OWNER_START:-}" ]]; then
-        VERIFY_WAIT_OWNER_START=$(verify_helper "$VERIFY_START_DIR/verify_wait_state.py" start "$$") || return $?
+        VERIFY_WAIT_OWNER_START=$("$PY" "$state_helper" start "$$") || return $?
         [[ -n "$VERIFY_WAIT_OWNER_START" ]] || return 1
     fi
     state_file=$(mktemp "$HOLD_WAIT_DIR/wait-state.XXXXXX") || return $?
@@ -4425,7 +4427,7 @@ exec_verify_wait() {
         local-step) child_group=$RUN_STEP_PID ;;
         mac-runner) child_runner=$MAC_RUNNER_PID ;;
     esac
-    if ! VERIFY_WAIT_RECOVERY_FILE=$(verify_helper "$VERIFY_START_DIR/verify_wait_state.py" save \
+    if ! VERIFY_WAIT_RECOVERY_FILE=$("$PY" "$state_helper" save \
             "$BUILDLOG_CALL_ID" "$$" "$VERIFY_WAIT_OWNER_START" "$VERIFY_WAIT_KIND" "$wait_pid" \
             "$child_group" "$child_runner" "${STEP_ASSIGNED_TARGET:-}" "${STEP_ASSIGNED_SETTINGS:-}" \
             "${VERIFY_REPO_ROOT:-$PWD}" "$HOLD_WAIT_DIR" "${PHASE_WAIT_SESSION:-}" "${TREE_WATCH_DIR:-}" \
@@ -4465,7 +4467,8 @@ exec_verify_wait() {
     if [[ -n "${VERIFY_SESSION_TEMP_FD:-}" ]]; then
         export WAIT_HELD_FDS="$VERIFY_SESSION_TEMP_FD:$VERIFY_SESSION_STEP_TEMP.lock"
     fi
-    exec "$BASH" "$waiter" --interval 0.05 --pid "$wait_pid" \
+    # A timed read in wait.sh returns nonzero while the child is still active.
+    exec env -u SHELLOPTS "$BASH" "$waiter" --interval 0.05 --pid "$wait_pid" \
         --on-stop "{ $stop; } 2>/dev/null || true" --finish "$finish"
 }
 
