@@ -733,8 +733,8 @@ A new admission wait clears an inherited queue identity. A rejoining step restor
 An interrupted run stops and reaps both log readers after recording its result. This also handles a blocked output pipe.
 
 - A producer's natedev pin runs the call on natedev and records `declined` / `local_flag` with `BUILDLOG_LOCAL_REASON`.
-  The reason must be present, nonblank, and must not start with `--`.
-  Reservation words also refuse with exit 2 before work starts.
+  The queue checks the reason when the producer gives the permission (`admission_client.py allow-machine`).
+  A natedev permission whose words name a reservation is refused there.
   The words are reserve, reserved, reservation, hold, holds, held, blocked, claim, claims, busy, showrunner, and ruling.
   The refusal points to `/build:mac block <why>` for a reservation.
   The reason does not enter the tree key or Cargo arguments.

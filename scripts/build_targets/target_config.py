@@ -97,7 +97,7 @@ class PinnedTarget:
     target: str
 
 
-def _cargo_words(command: Sequence[str]) -> list[str] | None:
+def cargo_words(command: Sequence[str]) -> list[str] | None:
     """The words after cargo and its toolchain, past a leading env; None when the command is not cargo."""
     words = list(command)
     if words[:1] == ["env"]:
@@ -114,7 +114,7 @@ def _cargo_words(command: Sequence[str]) -> list[str] | None:
 
 def command_writes_tree(command: Sequence[str]) -> bool:
     """cargo fmt, or cargo mend or clippy with --fix, writes the tree; the same rule as step_writes_tree in verify.sh."""
-    words = _cargo_words(command)
+    words = cargo_words(command)
     if words is None:
         return False
     if words[:1] == ["fmt"]:
@@ -127,13 +127,13 @@ def command_writes_tree(command: Sequence[str]) -> bool:
 
 def command_is_lint(command: Sequence[str]) -> bool:
     """cargo clippy or cargo mend that only checks: the queue reads a lint step from its command, not its kind (List 2602)."""
-    words = _cargo_words(command)
+    words = cargo_words(command)
     return words is not None and words[:1] in (["mend"], ["clippy"]) and not command_writes_tree(command)
 
 
 def command_is_nextest(command: Sequence[str]) -> bool:
     """cargo nextest: the only command that a Mac copy of a natedev test step runs (List 2602)."""
-    words = _cargo_words(command)
+    words = cargo_words(command)
     return words is not None and words[:1] == ["nextest"]
 
 
@@ -502,6 +502,14 @@ def read_targets(path: Path | None = None, *, selected: str = "", target_name: s
     """Read the targets that local and SSH commands can use."""
     return tuple(target for target in read_registered_targets(path, selected=selected, target_name=target_name,
         purpose=purpose, configuration=configuration) if not isinstance(target, ScalerTarget))
+
+
+def local_target() -> LocalTarget:
+    """Return the one local target: the home machine, which runs the build queue."""
+    local = tuple(target for target in read_targets() if isinstance(target, LocalTarget))
+    if len(local) != 1:
+        raise ConfigError(f"targets: expected one local target, found {len(local)}")
+    return local[0]
 
 
 def read_registered_targets(path: Path | None = None, *, selected: str = "", target_name: str = "",
