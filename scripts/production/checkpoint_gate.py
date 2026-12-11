@@ -251,7 +251,7 @@ def checkpoint_gate_targets(command: Sequence[str], folder: Path) -> tuple[str, 
     from scripts.build_queue.first_step import FirstStepRefused, gate_targets
     try:
         start = copies.gate_program_start(command)
-        with copies.gate_target_environment(copies.gate_assignments(command[:start]), folder):
+        with copies.gate_target_environment(copies.gate_assignments(command[:start])):
             return gate_targets(command[start:], folder).names
     except FirstStepRefused as error:
         reason = str(error)

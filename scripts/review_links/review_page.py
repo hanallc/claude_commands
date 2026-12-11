@@ -2241,6 +2241,9 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
                (('answer', 'question') if inline else ('answer',)) if studio_answer else item.actions)
     if linked is not None and not actions and not acknowledge:
         return ''
+    selected = NoMatchingVerdictAction.ABSENT
+    if linked is not None:
+        selected = linked_verdict_action(item)
     for index, action in enumerate(actions):
         if (action == 'read' and isinstance(item.exchange_handoff, review_items.FiledReviewExchange)
                 and not item.unread_answer):
@@ -2252,7 +2255,7 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
                           if action == page_frame.VerdictAction.WORKS else page_frame.SendWithoutName.UNAVAILABLE)
             button = page_frame.verdict_button(
                 page_frame.VerdictItemType.CHANGE, page_frame.VerdictAction(action), primary=primary,
-                selected=linked is not None and linked_change_verdict(item) == action,
+                selected=selected == action,
                 receiver=receiver, with_words=with_words)
         else:
             style = ' class="primary"' if primary else ''
@@ -2375,7 +2378,9 @@ def question_log_replies(item: ReviewItem, record: update_registration.QuestionR
     return replies | unpositioned
 
 
-def log_html(item: ReviewItem, inputs: ReviewBodyInputs, owner: str) -> str:
+def log_html(item: ReviewItem, inputs: ReviewBodyInputs, owner: str,
+             filing: new_item_dialog.CommandFiling | new_item_dialog.NoCommandFiling =
+                 new_item_dialog.NoCommandFiling.RECORDED) -> str:
     rows: dict[int, str] = {}
     response = item.response
     handoff = item.exchange_handoff
@@ -2392,7 +2397,9 @@ def log_html(item: ReviewItem, inputs: ReviewBodyInputs, owner: str) -> str:
         actor_label = owner if response is not None and entry.who == item.owner else entry.who
         if inputs.linked_change is not None:
             actor_label = review_items.name(staff.StaffId(entry.who), inputs.members)
-        actor = inputs.names.html(entry.who, actor_label)
+        actor = (change_page.command_filing_source_html(filing, inputs.names)
+                 if index == 0 and isinstance(filing, new_item_dialog.CommandFiling)
+                 else inputs.names.html(entry.who, actor_label))
         rows[index] = (f'<li data-log-index="{index}"><time datetime="{time}">'
                        +entry.time.astimezone(inputs.zone).strftime('%b %d %H:%M')+'</time><span>'
                        +html.escape(words)+' <small>— '+actor+'</small></span></li>')
@@ -2585,13 +2592,19 @@ def read_linked_change_candidates(root: Path, keys: frozenset[str], members: sta
         yield from (item for key, item in linked.projected_changes.items() if key in keys)
 
 
-def linked_change_verdict(item: ReviewItem) -> str:
+class NoMatchingVerdictAction(Enum):
+    ABSENT = 'no matching verdict action'
+
+
+def linked_verdict_action(item: ReviewItem) -> page_frame.VerdictAction | NoMatchingVerdictAction:
     source = item.source
     assert isinstance(source, review_items.ChangeSource)
-    verdict = change_review.linked_verdict(source.row)
-    if change_review.lands(verdict):
-        return 'works'
-    return 'not works' if re.match(r'^not works(?:\s|:|$)', verdict, re.IGNORECASE) else ''
+    words = change_review.linked_verdict_words(source.row)
+    if change_review.lands(words):
+        return page_frame.VerdictAction.WORKS
+    if re.match(r'^not works(?:\s|:|$)', words, re.IGNORECASE):
+        return page_frame.VerdictAction.NOT_FIXED
+    return NoMatchingVerdictAction.ABSENT
 
 
 def linked_change_state(item: ReviewItem) -> ReviewState:
@@ -2780,6 +2793,7 @@ def shown_filed_followups(item: ReviewItem, *, studio_card: bool) -> frozenset[i
 
 
 def question_body(question: update_registration.OutstandingItem, filed_followups: frozenset[int], *,
+                  heading: str = "Question",
                   targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
                   location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.STUDIO_PAGE) -> str:
     """Render the question with its List links when targets are available."""
@@ -2794,7 +2808,7 @@ def question_body(question: update_registration.OutstandingItem, filed_followups
     lead = change_page.review_text_html(ask, inline=True)
     if targets:
         lead = item_links.link_html(lead, targets.get, location)
-    return '<section><h3>Question</h3>'+lead+content+choices+'</section>'
+    return f'<section><h3>{heading}</h3>'+lead+content+choices+'</section>'
 
 
 def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
@@ -2819,8 +2833,11 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
     studio_question = studio_question_open(item)
     filed_followups = shown_filed_followups(item, studio_card=studio_card)
     response = item.response
+    origin = review_items.submission_origin(item)
+    filing = (new_item_dialog.command_filing(origin.notice) if isinstance(origin, new_item_dialog.ReviewSubmission)
+              else new_item_dialog.NoCommandFiling.RECORDED)
     if response is not None:
-        body = section('You asked', response.question)
+        body = section(change_page.filing_words_heading('You asked', filing, names), response.question)
         hides_answer = (isinstance(source, (review_items.QuestionSource, review_items.UnownedQuestionSource))
                         and len(source.record.item.get('followups', ())) - 1 in filed_followups)
         if not hides_answer:
@@ -2832,7 +2849,9 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
                      +names.html(item.owner, owner)+'</h3>'+timestamp+change_browser.answer_html(response.answer)+'</section>')
     elif isinstance(source, (review_items.QuestionSource, review_items.UnownedQuestionSource)):
         question_location = link_location if studio_card else item_links.ItemLinkLocation.REVIEW_DIALOG
-        body = question_body(source.record.item, filed_followups, targets=inputs.item_targets, location=question_location)
+        heading = change_page.filing_words_heading("Question", filing, names)
+        body = question_body(source.record.item, filed_followups, heading=heading,
+                             targets=inputs.item_targets, location=question_location)
         if isinstance(source, review_items.UnownedQuestionSource):
             body += '<p>No showrunner owns this question.</p>'
     elif isinstance(source, review_items.ChangeSource):
@@ -2872,14 +2891,15 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
                     +html.escape(path,quote=True)+'" target="_blank" rel="noopener"><img src="'
                     +html.escape(path,quote=True)+'" alt="'+alt+'"></a>')
     elif isinstance(source, review_items.InvestigationSource):
-        body = section('You asked', source.record.question)
+        body = section(change_page.filing_words_heading('You asked', filing, names), source.record.question)
         if isinstance(destination, investigation.ListDestination):
             body = f'<p><a href="{report_url(destination)}">Open List item {destination.number}</a></p>' + body
         if source.record.answer and not (isinstance(item.exchange_handoff, review_items.FiledReviewExchange)
                                          and item.exchange_handoff.filed_investigation_answer):
             body += answer_section(source.record.answer)
     elif isinstance(source, review_items.ProposalSource):
-        body = ('<section><h3>Proposal</h3><div data-proposal-body>'
+        heading = change_page.filing_words_heading('Proposal', filing, names)
+        body = (f'<section><h3>{heading}</h3><div data-proposal-body>'
                 +inputs.assets[item.key]+'</div></section>')
     elif isinstance(source, review_items.EfficiencySource):
         body = section('Proposal', item.title)
@@ -2928,7 +2948,7 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
         meta = ('<div class="review-box-meta"><span>Change</span>'
                 + names.html(item.owner, owner) + f'<span class="list-state{tone}">{state}</span>'
                 + f'<time datetime="{item.times.filed.isoformat()}">{age_label}</time>' + waiting + '</div>')
-        log = record_table.log_panel(log_id, log_html(item, inputs, owner))
+        log = record_table.log_panel(log_id, log_html(item, inputs, owner, filing))
         return ('<div class="studio-change-card">' + meta + '<div data-review-body>' + body + '</div>'
                 + log + footer + exchange + actions + '</div>')
     if isinstance(filed, review_items.FiledReviewExchange):
@@ -2936,7 +2956,7 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
         target = filed_item_target(filed.destination, inputs.item_targets)
         body += '<p>' + target.review_dialog(f'{label} on List item {target.number}', only_item=False) + '</p>'
     return ('<div class="list-panel review-panel '+item.type+'"><div>'+fallback+handoff+'<div data-review-body>'+body+'</div></div>'
-            +'<div class="review-log-column">'+record_table.log_panel(log_id, log_html(item, inputs, owner))+exchange+'</div>'
+            +'<div class="review-log-column">'+record_table.log_panel(log_id, log_html(item, inputs, owner, filing))+exchange+'</div>'
             +actions+footer+'</div>')
 
 
