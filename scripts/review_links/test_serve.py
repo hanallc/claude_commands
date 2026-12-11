@@ -21774,6 +21774,39 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             self.assertIn(f"{key}=3", config.read_text())
             self.assertIn(f"{cloud_key}=8", config.read_text())
 
+    def test_builds_tune_holds_writes_for_undo_and_replays_only_a_confirmed_hold(self) -> None:
+        path = console_tune.PAGE_PATH
+        origin = f"http://127.0.0.1:{self.port}"
+        result = console_tune.TuneOutcome(console_tune.Saved(), conf.UsableLiveValue("off"), 123.0)
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(settings_page, "undo_seconds", return_value=30),
+              patch.object(console_tune, "save", return_value=result) as save):
+            form = {"page": "builds", "key": "enabled.mac-linux", "shown_value": "on", "value": "off",
+                    "token": self.server.new_item_token}
+            headers = {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: send_hold.new_hold_id()}
+            status, _ = self.post(path, urlencode({**form, "token": "wrong"}), origin=origin, headers=headers)
+            self.assertEqual(status, 403)
+            status, _ = self.post(path, urlencode(form), origin=origin,
+                                  headers={send_hold.REPLAY_HEADER: "1", send_hold.REPLAY_PROOF_HEADER: "wrong"})
+            self.assertEqual(status, 409)
+            for undo in (True, False):
+                hold = send_hold.new_hold_id()
+                status, body = self.post(path, urlencode(form), origin=origin,
+                                         headers={**headers, send_hold.REQUEST_HEADER: hold})
+                self.assertEqual(status, 202, body)
+                save.assert_not_called()
+                endpoint = f"{send_hold.HOLD_PATH}/{hold}"
+                if undo:
+                    self.assertEqual(self.post(endpoint + "/undo", "", origin=origin)[0], 200)
+                    self.assertFalse(self.server.send_holds.send_now(hold))
+                else:
+                    self.assertTrue(self.server.send_holds.send_now(hold))
+                    response = self.request(endpoint)
+                    self.assertEqual(response.status, 200, response.body)
+                    self.assertEqual(json.loads(response.body),
+                                     {"state": "saved", "live_value": "off", "live_read_at": 123.0})
+                    save.assert_called_once_with("builds", "enabled.mac-linux", "off", shown_value="on")
+
     def test_console_tune_reports_live_value_after_publish_failure_and_refusal(self) -> None:
         key = "faster_box_max_cost_ratio"
         document = "console_tune_test"
