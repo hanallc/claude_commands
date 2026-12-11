@@ -1856,13 +1856,51 @@ run_step() {
         if [[ -n "${TREE_WATCH_DIR:-}" ]]; then cancel_tree_run; fi
         step_state local_noncompiling
     }
+    run_local_step_child() {
+        local step_log=$1
+        shift
+        if [[ -n "${VERIFY_SESSION_STEP_TEMP:-}" ]]; then
+            export TMPDIR="$VERIFY_SESSION_STEP_TEMP"
+        fi
+        if [[ -n "${VERIFY_SESSION_TEMP_FD:-}" ]]; then
+            eval "exec $VERIFY_SESSION_TEMP_FD<&-"
+        fi
+        # The step and all of its children use the run output streams.
+        [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
+        set +m
+        if (
+            step_token_before=${TOKEN_HELD:-0}
+            if (( LINT_REPAIR_REUSED_GRANT )) || [[ "${LINT_MEND_WAIT:-0}" == 1 ]]; then
+                BUILDLOG_PRELAUNCH_OUTCOME=abandon
+            fi
+            # The pipeline shell owns tokens taken during memory admission.
+            trap 'status=$?; finish_step_token "$step_token_before" "$status"; exit $?' EXIT
+            run_once "$@"
+        ) 2>&1 | tee "$step_log" ${CLIPPY_LOG:+"$CLIPPY_LOG"} ${MEND_LOG:+"$MEND_LOG"}; then
+            exit 0
+        else
+            exit "${PIPESTATUS[0]}"
+        fi
+    }
+    save_verify_step_context() {
+        VERIFY_WAIT_STEP=$(declare -p command cargo_index BUILDLOG_VERIFY_POSITION linux_coverage coverage_candidate \
+            VERIFY_WAIT_DIR PINNED_TARGET HANA_GPU_COST_ACTIVE HANA_GPU_LOCAL_LINT HANA_GPU_COST_ARGS \
+            BUILDLOG_VERIFY_VERB BUILDLOG_VERIFY_CALL BUILDLOG_VERIFY_TOTAL BUILDLOG_STEP_PLAN verify_step_numbered \
+            attempt started step_log monitor LINT_REPAIR_REUSED_GRANT RUN_MEMORY_KILL_RETRY STEP_WRITES_TREE \
+            VERIFY_COPY_SOURCE VERIFY_COPY_TREE VERIFY_COPY_HEAD)
+    }
     local verify_can_resume_placement=0
     if [[ ( "$CMD" == check || "$CMD" == build ) && -n "${VERIFY_ENTRY_SCRIPT:-}" && "${FUNCNAME[1]:-}" == run &&
         ( "${FUNCNAME[2]:-main}" == main || "${FUNCNAME[2]:-}" == continue_verify_wait ) ]]; then
         verify_can_resume_placement=1
     fi
+    local resumed_local_step=0
     if [[ "${VERIFY_WAIT_RESTORING:-0}" == 1 ]]; then
         eval "$VERIFY_WAIT_STEP"
+        if [[ "$VERIFY_WAIT_KIND" == local-step ]]; then
+            VERIFY_WAIT_RESTORING=0
+            resumed_local_step=1
+        fi
     else
         local -a command=("$@")
         local cargo_index=0 BUILDLOG_VERIFY_POSITION=1
@@ -1975,101 +2013,119 @@ run_step() {
         attempt=1
     fi
     while :; do
-        LINT_REPAIR_REUSED_GRANT=0
-        if [[ -f "${HOLD_WAIT_DIR:-/nonexistent}/lint-held" ]]; then HOLD_LINT=1; fi
-        if buildlog_step_compiles "$@"; then
+        if (( resumed_local_step )); then
+            resumed_local_step=0
+            if [[ ! -r "$VERIFY_WAIT_STATUS_PATH" ]] || ! read -r status < "$VERIFY_WAIT_STATUS_PATH" ||
+                [[ ! "$status" =~ ^[0-9]+$ ]]; then
+                status=2
+            fi
+            rm -f -- "$VERIFY_WAIT_STEP_WORKER" "$VERIFY_WAIT_STATUS_PATH"
+        else
+            LINT_REPAIR_REUSED_GRANT=0
+            if [[ -f "${HOLD_WAIT_DIR:-/nonexistent}/lint-held" ]]; then HOLD_LINT=1; fi
             if (( verify_can_resume_placement )); then
                 VERIFY_WAIT_COMMAND=("$@")
                 VERIFY_WAIT_HELD_BEFORE=${held_before:-0}
-                VERIFY_WAIT_STEP=$(declare -p command cargo_index BUILDLOG_VERIFY_POSITION linux_coverage coverage_candidate \
-                    VERIFY_WAIT_DIR PINNED_TARGET HANA_GPU_COST_ACTIVE HANA_GPU_LOCAL_LINT HANA_GPU_COST_ARGS \
-                    BUILDLOG_VERIFY_VERB BUILDLOG_VERIFY_CALL BUILDLOG_VERIFY_TOTAL BUILDLOG_STEP_PLAN verify_step_numbered \
-                    attempt started step_log monitor LINT_REPAIR_REUSED_GRANT RUN_MEMORY_KILL_RETRY STEP_WRITES_TREE \
-                    VERIFY_COPY_SOURCE VERIFY_COPY_TREE VERIFY_COPY_HEAD)
+                save_verify_step_context
             fi
-            route_compiling_step "$@" || { status=$?; finish_hana_gpu_cost; rm -f "$step_log"; return "$status"; }
-            finish_hana_gpu_cost
-            if [[ "$STEP_RAN_ON_MAC" == 1 ]]; then
-                rm -f "$step_log"
-                if (( coverage_candidate )) && [[ "${LINT_MAC_FIX:-0}" == 0 ]] && needs_natedev_followup; then
-                    local mac_target=$BUILDLOG_TARGET
-                    step_state local_noncompiling
-                    PLACEMENT_EPISODE="" PLACEMENT_OUTCOME=""
-                    status=0
-                    judge_coverage_tree "$MAC_COVERAGE_SOURCE_KEY" run_natedev_followup run_step "$@" || status=$?
-                    if (( status == 0 )); then
-                        STEP_PASSED_MAC_TARGET=$mac_target
-                    else
-                        LINT_NATEDEV_FOLLOWUP_STATUS=$status
+            if buildlog_step_compiles "$@"; then
+                route_compiling_step "$@" || { status=$?; finish_hana_gpu_cost; rm -f "$step_log"; return "$status"; }
+                finish_hana_gpu_cost
+                if [[ "$STEP_RAN_ON_MAC" == 1 ]]; then
+                    rm -f "$step_log"
+                    if (( coverage_candidate )) && [[ "${LINT_MAC_FIX:-0}" == 0 ]] && needs_natedev_followup; then
+                        local mac_target=$BUILDLOG_TARGET
+                        step_state local_noncompiling
+                        PLACEMENT_EPISODE="" PLACEMENT_OUTCOME=""
+                        status=0
+                        judge_coverage_tree "$MAC_COVERAGE_SOURCE_KEY" run_natedev_followup run_step "$@" || status=$?
+                        if (( status == 0 )); then
+                            STEP_PASSED_MAC_TARGET=$mac_target
+                        else
+                            LINT_NATEDEV_FOLLOWUP_STATUS=$status
+                        fi
+                        return "$status"
                     fi
-                    return "$status"
+                    return 0
                 fi
-                return 0
+                if [[ "${LINT_MAC_FIX:-0}" == 1 ]]; then rm -f "$step_log"; return "$LINT_LEFT_QUEUE_STATUS"; fi
             fi
-            if [[ "${LINT_MAC_FIX:-0}" == 1 ]]; then rm -f "$step_log"; return "$LINT_LEFT_QUEUE_STATUS"; fi
-        fi
-        if buildlog_step_compiles "$@"; then
-            if [[ -n "${coverage_source_key:-}" ]]; then require_coverage_source; fi
-            if [[ "$CMD" == doc ]]; then
-                BUILDLOG_TREE="${DOC_SOURCE_KEY:-$BUILDLOG_TREE}"
-            fi
-            step_state on_natedev
-        else
-            acquire_token local || { status=$?; rm -f "$step_log"; return "$status"; }
-            record_token_wait
-            step_state local_noncompiling
-        fi
-        export BUILDLOG_TARGET=natedev
-        if [[ "${VERIFY_SESSION_TEMP_REQUESTED:-0}" == 1 && "${MAC_ONLY:-0}" == 0 ]] && buildlog_step_compiles "$@"; then
-            open_verify_session_temp
-        fi
-        started="$(date '+%Y-%m-%d %H:%M:%S %z')"
-        monitor=0
-        [[ $- != *m* ]] || monitor=1
-        # The step group stays in the caller's session for guardian cleanup.
-        set -m
-        RUN_STEP_PREVIOUS_JOB=${!:-}
-        RUN_STEP_LAUNCHING=1
-        (
-            if [[ -n "${VERIFY_SESSION_STEP_TEMP:-}" ]]; then
-                export TMPDIR="$VERIFY_SESSION_STEP_TEMP"
-            fi
-            if [[ -n "${VERIFY_SESSION_TEMP_FD:-}" ]]; then
-                eval "exec $VERIFY_SESSION_TEMP_FD<&-"
-            fi
-            # The step and all of its children use the run output streams.
-            [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-            set +m
-            if (
-                step_token_before=${TOKEN_HELD:-0}
-                if (( LINT_REPAIR_REUSED_GRANT )) || [[ "${LINT_MEND_WAIT:-0}" == 1 ]]; then
-                    BUILDLOG_PRELAUNCH_OUTCOME=abandon
+            if buildlog_step_compiles "$@"; then
+                if [[ -n "${coverage_source_key:-}" ]]; then require_coverage_source; fi
+                if [[ "$CMD" == doc ]]; then
+                    BUILDLOG_TREE="${DOC_SOURCE_KEY:-$BUILDLOG_TREE}"
                 fi
-                # The pipeline shell owns tokens taken during memory admission.
-                trap 'status=$?; finish_step_token "$step_token_before" "$status"; exit $?' EXIT
-                run_once "$@"
-            ) 2>&1 | tee "$step_log" ${CLIPPY_LOG:+"$CLIPPY_LOG"} ${MEND_LOG:+"$MEND_LOG"}; then
-                exit 0
+                step_state on_natedev
             else
-                exit "${PIPESTATUS[0]}"
+                acquire_token local || { status=$?; rm -f "$step_log"; return "$status"; }
+                record_token_wait
+                step_state local_noncompiling
             fi
-        ) &
-        RUN_STEP_PID=$!
-        RUN_STEP_LAUNCHING=0
-        if [[ "$monitor" == 0 ]]; then set +m; fi
-        if [[ -n "${TREE_WATCH_DIR:-}" ]]; then
-            printf 'group %s\n' "$RUN_STEP_PID" > "$TREE_WATCH_DIR/state.tree_changed.workload"
-            cancel_tree_run
-        fi
-        # The Mac copy watcher (copy_watch.py) reads the step's group and log here.
-        if [[ -n "${VERIFY_STEP_INFO_FILE:-}" ]]; then
-            printf 'pgid=%s\nlog=%s\n' "$RUN_STEP_PID" "$step_log" > "$VERIFY_STEP_INFO_FILE.new"
-            mv -f "$VERIFY_STEP_INFO_FILE.new" "$VERIFY_STEP_INFO_FILE"
-        fi
-        if wait_for_verify_child "$RUN_STEP_PID"; then
+            export BUILDLOG_TARGET=natedev
+            if [[ "${VERIFY_SESSION_TEMP_REQUESTED:-0}" == 1 && "${MAC_ONLY:-0}" == 0 ]] && buildlog_step_compiles "$@"; then
+                open_verify_session_temp
+            fi
+            started="$(date '+%Y-%m-%d %H:%M:%S %z')"
+            monitor=0
+            [[ $- != *m* ]] || monitor=1
+            # The step group stays in the caller's session for guardian cleanup.
+            RUN_STEP_PREVIOUS_JOB=${!:-}
+            RUN_STEP_LAUNCHING=1
+            local step_worker="" step_result="" step_ready_fd="" step_stdout_fd step_stderr_fd
+            local RUN_STEP_SUPERVISOR_PID=""
+            if (( verify_can_resume_placement )) && [[ -r "$VERIFY_START_DIR/verify_wait_child.sh" ]]; then
+                step_worker=$(mktemp "$HOLD_WAIT_DIR/step-worker.XXXXXX") || return $?
+                step_result=$step_worker.status
+                if ! save_verify_wait_state "$step_worker" ||
+                    ! printf 'set -euo pipefail\nSECONDS=%q\nrun_local_step_child ' "$SECONDS" >> "$step_worker" ||
+                    ! printf '%q ' "$step_log" "$@" >> "$step_worker" ||
+                    ! printf '\n' >> "$step_worker"; then
+                    rm -f -- "$step_worker"
+                    return 2
+                fi
+                exec {step_stdout_fd}>&1 {step_stderr_fd}>&2
+                set -m
+                exec {step_ready_fd}< <(
+                    if [[ -n "${VERIFY_SESSION_TEMP_FD:-}" ]]; then eval "exec $VERIFY_SESSION_TEMP_FD<&-"; fi
+                    [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
+                    exec "$BASH" "$VERIFY_START_DIR/verify_wait_child.sh" "$step_result" 1 \
+                        "$step_stdout_fd" "$step_stderr_fd" "$BASH" "$step_worker"
+                )
+                RUN_STEP_SUPERVISOR_PID=$!
+                if [[ "$monitor" == 0 ]]; then set +m; fi
+                if ! IFS= read -r -u "$step_ready_fd" RUN_STEP_PID; then
+                    exec {step_ready_fd}<&- {step_stdout_fd}>&- {step_stderr_fd}>&-
+                    RUN_STEP_LAUNCHING=0
+                    return 2
+                fi
+                exec {step_ready_fd}<&- {step_stdout_fd}>&- {step_stderr_fd}>&-
+                step_ready_fd=""
+            else
+                set -m
+                (run_local_step_child "$step_log" "$@") &
+                RUN_STEP_PID=$!
+                if [[ "$monitor" == 0 ]]; then set +m; fi
+            fi
+            RUN_STEP_LAUNCHING=0
+            if [[ -n "${TREE_WATCH_DIR:-}" ]]; then
+                printf 'group %s%s\n' "$RUN_STEP_PID" "${RUN_STEP_SUPERVISOR_PID:+ $RUN_STEP_SUPERVISOR_PID}" > "$TREE_WATCH_DIR/state.tree_changed.workload"
+                cancel_tree_run
+            fi
+            # The Mac copy watcher reads the step group and log here.
+            if [[ -n "${VERIFY_STEP_INFO_FILE:-}" ]]; then
+                printf 'pgid=%s\nlog=%s\n' "$RUN_STEP_PID" "$step_log" > "$VERIFY_STEP_INFO_FILE.new"
+                mv -f "$VERIFY_STEP_INFO_FILE.new" "$VERIFY_STEP_INFO_FILE"
+            fi
             status=0
-        else
-            status=$?
+            if [[ -n "$RUN_STEP_SUPERVISOR_PID" ]]; then
+                save_verify_step_context
+                local VERIFY_WAIT_STEP_WORKER=$step_worker
+                exec_verify_wait local-step "$RUN_STEP_SUPERVISOR_PID" "$step_result" || true
+                wait_for_verify_child "$RUN_STEP_SUPERVISOR_PID" || status=$?
+                rm -f -- "$step_worker" "$step_result"
+            else
+                wait_for_verify_child "$RUN_STEP_PID" || status=$?
+            fi
         fi
         finish_local_step_wait "$VERIFY_COPY_SOURCE" "$VERIFY_COPY_TREE"
         if [[ "$status" == 0 ]]; then
@@ -3029,7 +3085,7 @@ cancel_tree_run() {
     if declare -F release_token >/dev/null; then release_token || true; fi
     if [[ -n "${RUN_STEP_PID:-}" ]]; then
         "${STEP_RECORD_SCRIPT%/*}/../lib/py" "${STEP_RECORD_SCRIPT%/*}/../lib/process_group.py" "$RUN_STEP_PID" KILL 2>/dev/null || { [[ $? == 3 ]] || printf 'verify.sh: process group helper failed for pid %s\n' "$RUN_STEP_PID" >&2; }
-        wait_for_verify_child "$RUN_STEP_PID" 2>/dev/null || true
+        wait_for_verify_child "${RUN_STEP_SUPERVISOR_PID:-$RUN_STEP_PID}" 2>/dev/null || true
         # Cleanup goes on after a failed group wait. The exit status reports the failure.
         wait_for_verify_step_group "$RUN_STEP_PID" || status=$?
         RUN_STEP_PID=""
@@ -3503,7 +3559,7 @@ try_mac_test() {
         MAC_RUNNER_LAUNCHING=0
         eval "exec $runner_stdout_fd>&- $runner_stderr_fd>&-"
         if [[ -n "${TREE_WATCH_DIR:-}" ]]; then
-            printf 'child %s\n' "$MAC_RUNNER_PID" > "$TREE_WATCH_DIR/state.tree_changed.workload"
+            printf 'child %s%s\n' "$MAC_RUNNER_PID" "${MAC_RUNNER_SUPERVISOR_PID:+ $MAC_RUNNER_SUPERVISOR_PID}" > "$TREE_WATCH_DIR/state.tree_changed.workload"
             cancel_tree_run
         fi
         if [[ -n "$MAC_RUNNER_SUPERVISOR_PID" ]]; then
@@ -4162,7 +4218,8 @@ save_verify_wait_state() (
 continue_verify_wait() {
     local resume_file=$1 end=$2 status=0
     rm -f -- "$resume_file" || true
-    SECONDS=$VERIFY_WAIT_SECONDS
+    local elapsed=$(( ${BASH_MONOSECONDS:-$EPOCHSECONDS} - VERIFY_WAIT_STARTED ))
+    SECONDS=$(( VERIFY_WAIT_SECONDS + (elapsed > 0 ? elapsed : 0) ))
     if [[ -n "$VERIFY_WAIT_HELPER_INPUT" ]]; then
         exec 70>&"$VERIFY_WAIT_HELPER_INPUT" 71<&"$VERIFY_WAIT_HELPER_OUTPUT"
         eval "exec $VERIFY_WAIT_HELPER_INPUT>&- $VERIFY_WAIT_HELPER_OUTPUT<&-"
@@ -4198,7 +4255,7 @@ exec_verify_wait() {
     local waiter="$VERIFY_START_DIR/../lib/wait.sh"
     [[ -r "$waiter" ]] || return 1
     state_file=$(mktemp "$HOLD_WAIT_DIR/wait-state.XXXXXX") || return $?
-    local VERIFY_WAIT_SECONDS=$SECONDS
+    local VERIFY_WAIT_SECONDS=$SECONDS VERIFY_WAIT_STARTED=${BASH_MONOSECONDS:-$EPOCHSECONDS}
     local VERIFY_WAIT_KIND=$1 VERIFY_WAIT_STATUS_PATH=$3 VERIFY_WAIT_SAMPLE_PATH=${4:-} VERIFY_WAIT_PENDING_PATH=${5:-}
     local VERIFY_WAIT_HELPER_INPUT="" VERIFY_WAIT_HELPER_OUTPUT=""
     # Bash closes its coprocess descriptors at exec. Open a new copy of each pipe.
@@ -4226,6 +4283,9 @@ exec_verify_wait() {
     if [[ "$VERIFY_WAIT_KIND" == mac-runner ]]; then
         printf -v stop 'case "$WAIT_END" in "stopped HUP") kill -HUP %q ;; *) kill -TERM %q ;; esac' \
             "$MAC_RUNNER_PID" "$MAC_RUNNER_PID"
+    elif [[ "$VERIFY_WAIT_KIND" == local-step ]]; then
+        printf -v stop '%q ' "${STEP_RECORD_SCRIPT%/*}/../lib/py" "${STEP_RECORD_SCRIPT%/*}/../lib/process_group.py" "$RUN_STEP_PID"
+        stop+=' "${WAIT_END#stopped }"'
     else
         printf -v stop '%q ' "${STEP_RECORD_SCRIPT%/*}/../lib/py" "${STEP_RECORD_SCRIPT%/*}/../lib/process_group.py" \
             "$wait_pid" TERM
@@ -6189,13 +6249,16 @@ exit_diagnostics="$(mktemp "${TMPDIR:-/tmp}/verify-exit.XXXXXX" 2>/dev/null)" ||
 trap 'verify_exit "$?" "$BASH_COMMAND"' EXIT
 stop_verify_step() {
     local latest_job=${!:-} step_pid=$RUN_STEP_PID
+    if [[ -z "$step_pid" && -n "${step_ready_fd:-}" ]]; then
+        IFS= read -r -u "$step_ready_fd" step_pid || true
+    fi
     if [[ -z "$step_pid" && "${RUN_STEP_LAUNCHING:-0}" == 1 && "$latest_job" != "$RUN_STEP_PREVIOUS_JOB" ]]; then
         step_pid=$latest_job
     fi
     if [[ -n "$step_pid" ]]; then
         "${STEP_RECORD_SCRIPT%/*}/../lib/py" "${STEP_RECORD_SCRIPT%/*}/../lib/process_group.py" "$step_pid" "$1" 2>/dev/null || { [[ $? == 3 ]] || printf 'verify.sh: process group helper failed for pid %s\n' "$step_pid" >&2; }
         release_token || true
-        wait_for_verify_child "$step_pid" 2>/dev/null || true
+        wait_for_verify_child "${RUN_STEP_SUPERVISOR_PID:-$step_pid}" 2>/dev/null || true
         # Cleanup goes on after a failed group wait. The exit status reports the failure.
         wait_for_verify_step_group "$step_pid" || EXIT_STATUS=$?
         RUN_STEP_PID=""

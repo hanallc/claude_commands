@@ -327,15 +327,18 @@ def parent_alive(pid: int) -> bool:
 def stop_workload(registration: Path, parent: int) -> None:
     """Send TERM to the registered child or to the group it leads."""
     try:
-        mode, pid_text = registration.read_text().split()
+        mode, pid_text, *supervisor = registration.read_text().split()
         pid = int(pid_text)
-        if pid <= 1 or pid == parent:
+        if pid <= 1 or pid == parent or len(supervisor) > 1:
             return
-        if sys.platform == "linux":
-            if read_process_parent(pid).parent != parent:
+        lineage = [pid, *(int(value) for value in supervisor), parent]
+        for child, expected_parent in zip(lineage, lineage[1:]):
+            if child <= 1 or child == expected_parent:
                 return
-        elif int(run("ps", "-o", "ppid=", "-p", pid_text)) != parent:
-            return
+            actual_parent = (read_process_parent(child).parent if sys.platform == "linux" else
+                             int(run("ps", "-o", "ppid=", "-p", str(child))))
+            if actual_parent != expected_parent:
+                return
         if mode == "group" and os.getpgid(pid) == pid:
             send_process_group(pid, signal.SIGTERM)
         elif mode == "child":
