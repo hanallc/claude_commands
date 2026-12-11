@@ -695,7 +695,7 @@ let content=contentProxy(),owner='',show=defaultShow,query='',sort='',direction=
 const pendingFilterIds=new Set();
 let linkedItem='',revealedLinkedItem='',pendingItem=false,awaitedJump='',awaitedReveal='';
 let placeHash=location.hash;
-let highlightedRow,highlightTimer;
+let clearHighlight;
 const opened=new Set(),filterNames=options.filters || [],filters={};
 const columns=[...content.querySelectorAll('[data-sort]')].map(button=>button.textContent);
 const rowMotion=new Map(),actionNotices=new Map();
@@ -1568,6 +1568,27 @@ function scrollRecordRow(row){
  if(typeof measurePageActions==='function') measurePageActions();
  row.scrollIntoView({block:'start',behavior:'instant'});
 }
+function highlightRecordRow(row){
+ row.dataset.recordHighlight='';
+ const animation=row.getAnimations().find(animation=>animation.animationName==='record-highlight');
+ const clear=()=>{
+  if(clearHighlight!==clear) return;
+  clearHighlight=undefined;
+  clearTimeout(timer);
+  row.removeEventListener('animationend',onEnd);
+  row.removeAttribute('data-record-highlight');
+ };
+ const onEnd=event=>{
+  if(event.target===row && event.animationName==='record-highlight' && animation.playState==='finished') clear();
+ };
+ const timer=animation ? undefined : setTimeout(clear,1200);
+ clearHighlight=clear;
+ if(animation){
+  row.addEventListener('animationend',onEnd);
+  // Clear the highlight if the browser cancels the animation.
+  animation.finished.catch(clear);
+ }
+}
 function jump(key,{pushPlace=true,focusTarget=true,keepMatchingFilters=false,preserveFilters=false,unresolved=false,
  keepItemOnMissing=options.keepItemOnMissingLink,revealInView=false}={}){
  key=resolveStoredItem(key);
@@ -1624,15 +1645,12 @@ function jump(key,{pushPlace=true,focusTarget=true,keepMatchingFilters=false,pre
   return;
  }
  const row=mountedTarget.querySelector('.list-row');
- highlightedRow?.removeAttribute('data-record-highlight');
- clearTimeout(highlightTimer);
+ clearHighlight?.();
  // The frozen top can change size after its last measure, so measure it before the scroll.
  if(typeof measurePageActions==='function') measurePageActions();
  row.querySelector('.list-toggle').focus({preventScroll:true});
  scrollRecordRow(row);
- row.dataset.recordHighlight='';
- highlightedRow=row;
- highlightTimer=setTimeout(()=>row.removeAttribute('data-record-highlight'),1200);
+ highlightRecordRow(row);
 }
 function openCard(key){
  if(!opened.has(key)) openSession++;

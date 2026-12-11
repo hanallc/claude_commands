@@ -2115,13 +2115,14 @@ document.addEventListener('DOMContentLoaded',async()=>{
         # The closed case reads no Closed rows, so its link shows the closed notice.
         closed_read_fails = [False]
         listing = listing.replace(b'<head>', b'''<head><script>
-window.highlightedRows=new WeakSet();
-// Record the highlight when the page sets it. Firefox can dispatch animation events later.
-new MutationObserver(changes=>{
- for(const change of changes){
-  if(change.oldValue===null) window.highlightedRows.add(change.target);
- }
-}).observe(document,{subtree:true,attributeFilter:['data-record-highlight'],attributeOldValue:true});
+window.startedHighlights=new WeakSet();
+window.endedHighlights=new WeakSet();
+document.addEventListener('animationstart',event=>{
+ if(event.animationName==='record-highlight') window.startedHighlights.add(event.target);
+},true);
+document.addEventListener('animationend',event=>{
+ if(event.animationName==='record-highlight') window.endedHighlights.add(event.target);
+},true);
 </script>''', 1)
         listing = listing.replace(b'data-page-facts ', b'data-page-facts data-read-error="Test read failed" ', 1)
         listing = listing.replace(b'</body>', b'''<script>
@@ -2226,6 +2227,12 @@ frame.addEventListener('load',async()=>{
    addEventListener('message',record);
    const timeout=setTimeout(done,1500);
   });
+  if(scenario==='producer'){
+   // Delay the animation past the time when the old timer removed the highlight.
+   const style=doc.createElement('style');
+   style.textContent='.list-row[data-record-highlight]{animation-delay:1500ms}';
+   doc.head.append(style);
+  }
   win.postMessage({clickListLink:number,pendingWords,tallBanner:scenario==='banner'},location.origin);await updated;await frames(win);
   const rowExpected=number!=='99' && scenario!=='closed';
   for(let tries=0;tries<100 && rowExpected && !row(number);tries++) await frames(win);
@@ -2258,7 +2265,16 @@ frame.addEventListener('load',async()=>{
    check(selected('show')===(fallback ? 'all' : 'working'),'the view after the click is '+selected('show'));
    check(!target.hidden && expanded(target),'the target is visible and open');
    check(inView(title),'the target row is outside the viewport at '+title.getBoundingClientRect().top);
-   check(win.highlightedRows.has(title),'the target row receives the highlight');
+   const highlightStarted=()=>win.startedHighlights.has(title);
+   const highlightEnded=()=>win.endedHighlights.has(title);
+   const end=performance.now()+10000;
+   while(!highlightStarted() && performance.now()<end) await frames(win);
+   check(highlightStarted(),'the target row has a short highlight');
+   if(scenario==='producer' && highlightStarted()){
+    while(!highlightEnded() && performance.now()<end) await frames(win);
+    check(highlightEnded() && !title.hasAttribute('data-record-highlight'),
+     'The delayed highlight runs to its end and clears.');
+   }
    if(scenario==='banner'){
     const frozen=banner.closest('.page-top'), box=frozen.getBoundingClientRect();
     const top=target.getBoundingClientRect().top;
