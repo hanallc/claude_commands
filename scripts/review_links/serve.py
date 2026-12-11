@@ -67,7 +67,7 @@ NEW_ITEM_PATHS = frozenset((review_page.NEW_ITEM_PATH, new_item_dialog.NEW_ITEM_
 CARD_SAVE_PATHS = frozenset((review_page.PAGE_PATH, list_page.STUDIO_CARD_PATH))
 ATTACHMENT_PATHS = frozenset((review_page.ATTACHMENT_PATH, review_page.SAVED_ATTACHMENT_PATH))
 HELD_SEND_PATHS = CARD_SAVE_PATHS | NEW_ITEM_PATHS | frozenset((
-    list_page.PAGE_PATH, studio_page.PAGE_PATH, images.PAGE_PATH, for_you_page.CLEAR_PATH))
+    list_page.PAGE_PATH, studio_page.PAGE_PATH, images.PAGE_PATH, for_you_page.CLEAR_PATH, console_tune.PAGE_PATH))
 SCREENSHOT_RELOAD = "Reload the page to send the screenshot."
 STALE_NEW_ITEM_TOKEN = "The New item token expired. Try Send again."
 ATTACHMENT_MEDIA = {f"image.{extension}": media for media, extension in new_item_dialog.IMAGE_FORMATS.items()}
@@ -4420,33 +4420,51 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if not self.same_origin(required=True):
             self.json_response(403, {"reason": "Open the Go button on this console."})
             return
+        server = cast(ReviewLinksServer, self.server)
+        replay = self.headers.get(send_hold.REPLAY_HEADER) == "1"
+        proof = self.headers.get(send_hold.REPLAY_PROOF_HEADER, "")
         try:
-            if query or self.headers.get_content_type() != "application/x-www-form-urlencoded":
-                raise ValueError("Use the Go button on the console page.")
-            length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 4096:
-                raise ValueError("Invalid tune request size.")
-            fields = parse_qs(self.rfile.read(length).decode("utf-8"), keep_blank_values=True)
+            with server.send_holds.replay_handler(proof) if replay else nullcontext(True) as accepted:
+                if not accepted:
+                    self.json_response(409, {"reason": "The hold is no longer active."})
+                    return
+                lengths = self.headers.get_all("Content-Length", [])
+                if query or len(lengths) != 1 or self.headers.get("Transfer-Encoding"):
+                    raise ValueError("Use the Go button on the console page.")
+                length = int(lengths[0])
+                if not 0 < length <= 4096:
+                    raise ValueError("Invalid tune request size.")
+                body = self.rfile.read(length)
+                if len(body) != length:
+                    raise ValueError("The tune request is incomplete.")
+                self.tune_save(self.tune_form(body, replay=replay))
+        except PermissionError as error:
+            self.json_response(403, {"reason": str(error)})
         except ValueError as error:
             self.json_response(400, {"reason": str(error)})
-            return
+
+    def tune_form(self, body: bytes, *, replay: bool = False) -> dict[str, str]:
+        if self.headers.get_content_type() != "application/x-www-form-urlencoded":
+            raise ValueError("Use the Go button on the console page.")
+        if not 0 < len(body) <= 4096:
+            raise ValueError("Invalid tune request size.")
+        fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, max_num_fields=5)
         tokens = fields.pop("token", [])
-        if len(tokens) != 1 or not self.valid_request_token(tokens[0]):
-            self.json_response(403, {"reason": "The Go token expired. Confirm again."})
-            return
+        if len(tokens) != 1 or (not replay and not self.valid_request_token(tokens[0])):
+            raise PermissionError("The Go token expired. Confirm again.")
         expected = {"page", "key", "value"}
         builds = fields.get("page") == [console_tune.BUILDS_PAGE]
         if builds:
             expected.add("shown_value")
         if set(fields) != expected or any(len(values) != 1 for values in fields.values()):
             reason = "Send one page, key, value and displayed limit." if builds else "Send one page, key and value."
-            self.json_response(400, {"reason": reason})
-            return
-        if builds:
-            outcome = console_tune.save(fields["page"][0], fields["key"][0], fields["value"][0],
-                                        shown_value=fields["shown_value"][0])
-        else:
-            outcome = console_tune.save(fields["page"][0], fields["key"][0], fields["value"][0])
+            raise ValueError(reason)
+        return {name: values[0] for name, values in fields.items()}
+
+    def tune_save(self, fields: dict[str, str]) -> None:
+        arguments = (fields["page"], fields["key"], fields["value"])
+        outcome = (console_tune.save(*arguments, shown_value=fields["shown_value"]) if "shown_value" in fields
+                   else console_tune.save(*arguments))
         result = outcome.result
         response: dict[str, object] = {
             "live_value": outcome.live.value if isinstance(outcome.live, conf.UsableLiveValue) else None,
@@ -5423,7 +5441,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             except OSError as error:
                 print(f"review-links hold refusal {attempt}: {error}", file=sys.stderr)
             fields['failure_attempt'] = attempt
-        marker = send_hold.HoldHeader.REFUSED if path in LIST_ACTION_PATHS or path == for_you_page.CLEAR_PATH else None
+        marker = (send_hold.HoldHeader.REFUSED
+                  if path in LIST_ACTION_PATHS or path in (for_you_page.CLEAR_PATH, console_tune.PAGE_PATH) else None)
         self.json_response(status, fields, hold=marker)
 
     def hold_post(self, route: SplitResult, seconds: int, request_id: str, review_attempt: str, *,
@@ -5456,6 +5475,16 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if route.path == for_you_page.CLEAR_PATH:
             try:
                 _ = self.for_you_clear_form(body)
+            except PermissionError as error:
+                self.hold_admission_refusal(route.path, 403, str(error))
+                return
+            except ValueError as error:
+                self.hold_admission_refusal(route.path, 400, str(error))
+                return
+        if route.path == console_tune.PAGE_PATH:
+            try:
+                if self.tune_form(body)["page"] != console_tune.BUILDS_PAGE:
+                    raise ValueError("Use Undo on the Builds page.")
             except PermissionError as error:
                 self.hold_admission_refusal(route.path, 403, str(error))
                 return
@@ -5914,7 +5943,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
         else:
             self.send_holds = StudioSendHolds(
                 self.root / send_hold.HOLD_FOLDER, replay, record_replay=self.review_attempts.record_hold_replay,
-                tracked_paths=frozenset((images.PAGE_PATH, kill_action.PATH, for_you_page.CLEAR_PATH)))
+                tracked_paths=frozenset((images.PAGE_PATH, kill_action.PATH, for_you_page.CLEAR_PATH,
+                                         console_tune.PAGE_PATH)))
         self._image_request_lock: threading.Lock = threading.Lock()
         self._image_request_receipts: deque[tuple[str, int]] = deque(maxlen=256)
         self._image_requests_started: deque[str] = deque(maxlen=256)
