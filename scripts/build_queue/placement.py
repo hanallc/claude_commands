@@ -661,6 +661,11 @@ PLACEMENT_REASON_TEXT = {
 }
 
 
+TARGET_HELD = "build hold"
+# The launch asks again on the next pass while a target hold changes.
+TARGET_HOLD_CHANGING = "build hold changing"
+
+
 def _retry_closed_scaler(reason: str) -> bool:
     # The worker uses aws_closed for both a temporary closure and a settings refusal.
     words = reason.removeprefix("AWS gate took no run. ").removeprefix("The AWS scaler is ")
@@ -691,7 +696,7 @@ def retry_decision(destination: PlacementDestination, reason: str | execution_id
     if destination.provider == "scaler":
         return RetryAt(now + wait_seconds)
     remote_decline = destination.provider == "mac"
-    delay = wait_seconds if remote_decline and reason not in ("busy", "blocked", "disk") else 0
+    delay = wait_seconds if remote_decline and reason not in ("busy", "blocked", "disk", TARGET_HELD) else 0
     return RetryAt(now + delay)
 
 

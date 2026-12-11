@@ -56,6 +56,7 @@ from scripts.build_queue.admission_records import (
     ActiveGate, CopyAdmissionRefused as CopyAdmissionRefused, CopyError as CopyError, ItemRecord, checked_owner,
     copy_owner_admission, default_owner, precheck_copy_owner as precheck_copy_owner, recorded_owner as recorded_owner,
 )
+from scripts.production import item_refs
 from scripts.production.staff import CopyOwner, RoleCopyOwner, StaffCopyOwner, StaffRow, copy_owner
 from scripts.lib.build_steps import (
     GATE_PRELAUNCH_REFUSED_STATUS, GATE_SCRIPTS,
@@ -558,14 +559,12 @@ def delivery_job_item(revision: str) -> ItemRecord | None:
 
 
 def commit_job_item(message: str) -> ItemRecord | None:
-    from scripts.production import merge_records
-
     subject = message.partition("\n")[0]
     phase = re.fullmatch(r"Merge .+ phase (\S+)(?: shrink| as-built)? \([0-9a-f]+\) into \S+", subject)
-    items = merge_records.resolve_items("", (message,), (subject,))
+    items = item_refs.resolve_items("", (message,), (subject,))
     if len(items) == 1:
         return submitted_item(items[0])
-    if not items and phase and (item := merge_records.phase_item(phase[1])):
+    if not items and phase and (item := item_refs.phase_item(phase[1])):
         return ItemRecord(item, "PHASE")
     return None
 
@@ -640,11 +639,8 @@ def resolve_item(value: str | None, command: Sequence[str] = (), *, owner: str =
             return item
     if inherited is not None and inherited.item:
         return inherited
-    if phase:
-        from scripts.production.merge_records import phase_item
-
-        if item := phase_item(phase):
-            return ItemRecord(item, "PHASE")
+    if phase and (item := item_refs.phase_item(phase)):
+        return ItemRecord(item, "PHASE")
     if run is None and (reference := owner or os.environ.get("BUILDLOG_OWNER_STAFF_ID") or staff.caller_identity()):
         with suppress(staff.StaffUnreadable):
             row = staff.local_snapshot().owner_of(reference)
@@ -655,9 +651,7 @@ def resolve_item(value: str | None, command: Sequence[str] = (), *, owner: str =
 
         with suppress(ValueError, recorder_state.OldRecorderState):
             if phases := recorder_state.read_open_phase_ids(run):
-                from scripts.production.merge_records import phase_item
-
-                items = {item for name in phases if (item := phase_item(name))}
+                items = {item for name in phases if (item := item_refs.phase_item(name))}
                 if len(items) == 1:
                     return ItemRecord(items.pop(), "PHASE")
     if merge_source is not None and revision:
@@ -1950,7 +1944,6 @@ def standing(owner: str, repo: str | Path, policy: SourcePolicy, *,
              merge: MergePolicy = NO_MERGE, step: str = "", hold_command: bool = False) -> Generator[Path]:
     """Hold a numbered copy through preparation and use."""
     from scripts.lib import build_copies, scratch
-    from scripts.production import staff
 
     owner = checked_owner(owner)
     source_path = Path(repo).expanduser().absolute()
@@ -1972,23 +1965,17 @@ def standing(owner: str, repo: str | Path, policy: SourcePolicy, *,
                     _ = git(canonical, "fetch", "-q", "--", str(source), base)
         work = step or "build"
         purpose = read_step_names().shown(work)
-        unit = owner
         caller = copy_owner(owner)
-        showrunner = owner
+        names = build_copies.CopyStaffNames(unit=owner, showrunner=owner)
         if isinstance(caller, StaffCopyOwner):
             try:
-                rows = staff.local_snapshot()
-                member = rows.owner_of(caller.row_id)
-                if member is not None:
-                    unit = member.name
-                    parent = rows.parent_of(member)
-                    showrunner = parent.name if parent is not None else member.name
-            except staff.StaffUnreadable:
+                names = build_copies.copy_staff_names(caller.row_id)
+            except build_copies.CopyStaffUnavailable:
                 pass
         with ExitStack() as held_copy:
             with _copy_preparation():
-                copy = held_copy.enter_context(build_copies.take_copy(canonical, base, showrunner=showrunner,
-                    unit=unit, work=work, purpose=purpose, hold_command=hold_command))
+                copy = held_copy.enter_context(build_copies.take_copy(canonical, base, showrunner=names.showrunner,
+                    unit=names.unit, work=work, purpose=purpose, hold_command=hold_command))
             tree = copy.path
             publication = (build_folders.held_publication_descriptors() if hold_command else ())
             token = COMMAND_LOCKS.set(tuple(dict.fromkeys((*COMMAND_LOCKS.get(), *copy.pass_fds, *publication))))
@@ -2416,6 +2403,27 @@ class OrdinaryCopyRemoval:
 ORDINARY_COPY_REMOVAL = OrdinaryCopyRemoval()
 
 
+@contextmanager
+def hold_retirement_mirror_leases(owner: str) -> Generator[frozenset[RemoteMirror]]:
+    """Reserve the owner's mirrors before retirement changes staff or sessions."""
+    with ExitStack() as locks:
+        try:
+            mirrors = frozenset(owned_remote_mirrors(owner))
+            for mirror in sorted(mirrors, key=remote_record_path):
+                _ = locks.enter_context(remote_lease(mirror))
+            for mirror in sorted(mirrors, key=remote_record_path):
+                request_mirror_removal(mirror, mode=MirrorRemovalMode.CHECK)
+        except RemoteHostUnreachable:
+            raise
+        except (CopyError, OSError, subprocess.SubprocessError) as error:
+            raise RemoteMirrorKept(str(error)) from error
+        token = _retirement_mirror_leases.set(mirrors)
+        try:
+            yield mirrors
+        finally:
+            _retirement_mirror_leases.reset(token)
+
+
 def remove_trees(owner: str, repo: RepositoryScope = ALL_REPOSITORIES, *,
                  retirement: staff.RetiredCopyCleanupRequest | OrdinaryCopyRemoval = ORDINARY_COPY_REMOVAL) -> None:
     """Remove an owner's idle trees within the selected repository scope."""
@@ -2435,7 +2443,8 @@ def remove_trees(owner: str, repo: RepositoryScope = ALL_REPOSITORIES, *,
         mirrors: list[RemoteMirror] = []
         for mirror in owned_mirrors:
             try:
-                locks.enter_context(remote_lease(mirror))
+                if mirror not in _retirement_mirror_leases.get():
+                    _ = locks.enter_context(remote_lease(mirror))
                 with suppress(FileNotFoundError):
                     if read_remote_registration(remote_record_path(mirror)) == mirror:
                         mirrors.append(mirror)
@@ -2689,6 +2698,9 @@ class RemoteMirror:
     removal: RemoteRemoval = RemoteRemoval.KEEP
     task: str = ""
     retirement: staff.RetiredCopyCleanupRequest | OrdinaryCopyRemoval = ORDINARY_COPY_REMOVAL
+
+
+_retirement_mirror_leases: ContextVar[frozenset[RemoteMirror]] = ContextVar("retirement_mirror_leases", default=frozenset())
 
 
 @dataclass(frozen=True)
@@ -3587,10 +3599,12 @@ def hold_mirror_use_names(tree: Path, paths: tuple[Path, ...]) -> Generator[None
 
 
 @contextmanager
-def _open_checked_mirror_lock(parent: build_folders.AuthorizedRemovalParent, name: str) -> Generator[TextIO]:
-    descriptor = os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+def _open_checked_mirror_lock(parent: build_folders.AuthorizedRemovalParent, name: str, *,
+                             create: bool = True) -> Generator[TextIO]:
+    access = os.O_RDWR | os.O_CREAT if create else os.O_RDONLY
+    descriptor = os.open(name, access | os.O_NOFOLLOW | os.O_NONBLOCK,
                          mode=0o666, dir_fd=parent.directory)
-    with os.fdopen(descriptor, "a+") as stream:
+    with os.fdopen(descriptor, "a+" if create else "r") as stream:
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode) or not os.path.samestat(info, parent.check_entry(name)):
             raise BlockingIOError(f"{parent.path / name}: the mirror lock changed")
@@ -3742,7 +3756,12 @@ def target_mirror_leases(targets: Sequence[str]) -> Generator[frozenset[Path]]:
 
 
 class RemoteHostUnreachable(CopyError):
-    """The removal command could not connect to the mirror host."""
+    """The request could not connect to the mirror host."""
+
+
+class MirrorRemovalMode(Enum):
+    CHECK = "check"
+    REMOVE = "remove"
 
 
 # Leave time for SSH startup, child termination, and the receiver reply.
@@ -3761,13 +3780,21 @@ def retirement_mirror_request(owner: str, token: str, machine: str) -> staff.Ret
 
 def remove_remote_mirror(mirror: RemoteMirror, *,
                          retirement: staff.RetiredCopyCleanupRequest | OrdinaryCopyRemoval = ORDINARY_COPY_REMOVAL) -> None:
+    request_mirror_removal(mirror, mode=MirrorRemovalMode.REMOVE, retirement=retirement)
+    unregister_remote(mirror.host, mirror.path)
+
+
+def request_mirror_removal(mirror: RemoteMirror, *, mode: MirrorRemovalMode,
+                           retirement: staff.RetiredCopyCleanupRequest | OrdinaryCopyRemoval = ORDINARY_COPY_REMOVAL) -> None:
     from scripts.mac_test import mac_transport
 
     request = mirror.retirement if isinstance(retirement, OrdinaryCopyRemoval) else retirement
     allowance = load_config().git_timeout_seconds
     reserve = min(MIRROR_REMOVAL_REPLY_RESERVE_SECONDS, allowance / 2)
     options = ["--host", mirror.host]
-    if not isinstance(request, OrdinaryCopyRemoval):
+    if mode is MirrorRemovalMode.CHECK:
+        options.append("--check")
+    elif not isinstance(request, OrdinaryCopyRemoval):
         options.extend(["--cleanup-token", request.token, "--cleanup-machine", request.machine])
     command = (f"{MIRROR_REMOVAL_DEADLINE_ENV}={allowance - reserve} " +
                remote_copies_command("mirror-remove", mirror, *options))
@@ -3791,7 +3818,6 @@ def remove_remote_mirror(mirror: RemoteMirror, *,
     if answer.status != 0:
         command_result = subprocess.CompletedProcess(["ssh"], answer.status, answer.output, answer.stderr)
         raise CopyError(f"{mirror.host}:{mirror.path}: rc={answer.status}; {failure_detail(command_result)}")
-    unregister_remote(mirror.host, mirror.path)
 
 
 def _remove_mirror_tree(tree: Path, pending: dict[str, object], parent: build_folders.AuthorizedRemovalParent, *,
@@ -3916,7 +3942,8 @@ def _require_unclaimed_mirror(tree: Path, canonical: Path, current: Path, raw: d
 
 
 @contextmanager
-def mirror_metadata_locks(tree: Path, *, parent: build_folders.AuthorizedRemovalParent | None = None
+def mirror_metadata_locks(tree: Path, *, parent: build_folders.AuthorizedRemovalParent | None = None,
+                          mode: MirrorRemovalMode = MirrorRemovalMode.REMOVE
                           ) -> Generator[floor_claims.ClaimSnapshot]:
     """Read claims, then lock the record while the caller holds the mirror lease."""
     from scripts.mac_test import floor_claims
@@ -3933,6 +3960,10 @@ def mirror_metadata_locks(tree: Path, *, parent: build_folders.AuthorizedRemoval
     if parent is None:
         with location.open("a", encoding="utf-8") as lock:
             worker_lifecycle.acquire_flock(lock)
+            yield claims
+    elif mode is MirrorRemovalMode.CHECK:
+        with ExitStack() as locks:
+            probe_mirror_lock(locks, parent, location.name)
             yield claims
     else:
         with _open_checked_mirror_lock(parent, location.name) as lock:
@@ -4067,7 +4098,8 @@ def mirror_publication_names(tree: Path, *paths: Path, build: Path | None = None
 
 @contextmanager
 def hold_mirror_removal(tree: Path, parent: build_folders.AuthorizedRemovalParent, *extra: Path,
-                        removing: bool = False) -> Generator[tuple[Path, Path | None, build_folders.PublicationHold]]:
+                        removing: bool = False, mode: MirrorRemovalMode = MirrorRemovalMode.REMOVE
+                        ) -> Generator[tuple[Path, Path | None, build_folders.PublicationHold]]:
     """Hold the mirror, its stages, and its records before the subject locks."""
     from scripts.lib import scratch
     from scripts.mac_test import floor_claims
@@ -4096,7 +4128,8 @@ def hold_mirror_removal(tree: Path, parent: build_folders.AuthorizedRemovalParen
             if gate_saved is not None:
                 paths.append(gate_saved)
     names = mirror_publication_names(tree, *paths, build=parent.build_root)
-    with build_folders.hold_publication_names(names, extend=True) as publication:
+    with build_folders.hold_publication_names(
+            names, extend=True, check_only=mode is MirrorRemovalMode.CHECK) as publication:
         if names:
             location, _ = mirror_removal_location(tree)
             parent.recheck(location)
@@ -4143,6 +4176,42 @@ def checked_mirror_lease(tree: Path, parent: build_folders.AuthorizedRemovalPare
             yield
 
 
+def probe_mirror_lock(locks: ExitStack, parent: build_folders.AuthorizedRemovalParent, name: str) -> None:
+    """Probe an existing lock without creating a file."""
+    try:
+        lock = locks.enter_context(_open_checked_mirror_lock(parent, name, create=False))
+    except FileNotFoundError:
+        return
+    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if not os.path.samestat(os.fstat(lock.fileno()), parent.check_entry(name)):
+        raise BlockingIOError(f"{parent.path / name}: the mirror lock changed")
+
+
+@contextmanager
+def probe_mirror_removal(tree: Path, parent: build_folders.AuthorizedRemovalParent,
+                         enclosing: build_folders.AuthorizedRemovalParent, outer_name: str) -> Generator[None]:
+    """Check the receiver's locks and processes without creating lock files."""
+    from scripts.mac_test import floor_claims
+
+    with ExitStack() as locks:
+        try:
+            with cancellation.deferred_stops():
+                _ = locks.enter_context(build_folders.mac_mirror_hold(
+                    tree, build_folders.MacMirrorHold.CHECK_REMOVAL, removal_parent=parent, check_stop=cancellation.check))
+                location, root = parent.canonical(tree), parent.build_root
+                for folder in reversed((location, *location.parents)):
+                    cancellation.check()
+                    if folder != root and folder.is_relative_to(root):
+                        _ = locks.enter_context(build_folders.build_folder_claim_lock(
+                            folder, root, exclusive=False, create=False, checked_parent=parent))
+            probe_mirror_lock(locks, enclosing, outer_name)
+            probe_mirror_lock(locks, parent, floor_claims.mirror_lock_path(tree).name)
+            _check_held_mirror_processes(tree, parent, ignore_system_processes=False)
+            yield
+        except (BlockingIOError, build_folders.BuildFolderClaimHeld) as error:
+            raise CopyError(f"{tree}: busy; a mirror lease, claim, or process is active") from error
+
+
 def remove_leased_mirror(tree: Path, args: CopyArguments) -> int:
     from scripts.lib import scratch
     from scripts.mac_test import floor_claims
@@ -4155,15 +4224,18 @@ def remove_leased_mirror(tree: Path, args: CopyArguments) -> int:
             return 0
         enclosing, outer_name = opened.enter_context(_mirror_lease_parent(tree, parent))
         in_scratch = parent.path == copy_record.root().resolve()
-        try:
-            _ = opened.enter_context(build_folders.mac_mirror_hold(
-                tree, build_folders.MacMirrorHold.EXCLUSIVE, removal_parent=parent))
-        except BlockingIOError as error:
-            raise CopyError(f"{tree}: busy; a Mac run or the floor sweep holds the mirror") from error
+        mode = MirrorRemovalMode.CHECK if args.check else MirrorRemovalMode.REMOVE
+        if mode is MirrorRemovalMode.REMOVE:
+            try:
+                _ = opened.enter_context(build_folders.mac_mirror_hold(
+                    tree, build_folders.MacMirrorHold.EXCLUSIVE, removal_parent=parent))
+            except BlockingIOError as error:
+                raise CopyError(f"{tree}: busy; a Mac run or the floor sweep holds the mirror") from error
         stage, gate_stage, _ = opened.enter_context(hold_mirror_removal(
-            tree, parent, enclosing.path / outer_name, removing=True))
-        with (_hold_checked_mirror_lease(tree, parent, enclosing, outer_name),
-              mirror_metadata_locks(tree, parent=parent) as claims):
+            tree, parent, enclosing.path / outer_name, removing=True, mode=mode))
+        lease = (probe_mirror_removal(tree, parent, enclosing, outer_name) if mode is MirrorRemovalMode.CHECK
+                 else _hold_checked_mirror_lease(tree, parent, enclosing, outer_name))
+        with lease, mirror_metadata_locks(tree, parent=parent, mode=mode) as claims:
             check_mirror_removal(tree, parent)
             if args.cleanup_token or args.cleanup_machine:
                 from scripts.production import staff
@@ -4208,6 +4280,8 @@ def remove_leased_mirror(tree: Path, args: CopyArguments) -> int:
             if (not isinstance(marker_owner, str) or copy_owner(marker_owner) != copy_owner(args.owner)
                     or raw.get("repo") != args.repository):
                 raise CopyError(f"{tree}: remote mirror belongs to another owner or repository")
+            if args.check:
+                return 0
             if parent.contains(authority.name):
                 pending = _read_checked_mirror_record(parent, authority.name)
                 recover_mirror_stage(tree, pending, parent)
@@ -5105,6 +5179,7 @@ class CopyArguments(argparse.Namespace):
     clear_fetch: str = ""
     cleanup_token: str = ""
     cleanup_machine: str = ""
+    check: bool = False
     repo: str | None = None
     commit: str = ""
     item: str | None = None
@@ -5157,6 +5232,7 @@ def parse_copy_arguments(argv: list[str] | None) -> CopyArguments:
             _ = remote.add_argument("--host", default="")
             _ = remote.add_argument("--cleanup-token", default="")
             _ = remote.add_argument("--cleanup-machine", default="")
+            _ = remote.add_argument("--check", action="store_true")
         _ = remote.add_argument("--path", required=True)
         _ = remote.add_argument("--owner", required=True)
         _ = remote.add_argument("--repository", required=True)
