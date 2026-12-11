@@ -248,12 +248,12 @@ class LedgerTests(CostFixture):
                 with self.book.transaction() as state:
                     state.gate_reservations = [booking]
                     state.gpu_closure_copies = [copy]
-                with (mock.patch.object(Path, 'read_bytes', autospec=True, side_effect=Path.read_bytes) as read,
+                with (mock.patch.object(Path, 'open', autospec=True, side_effect=Path.open) as open_path,
                       mock.patch.object(ledger, 'write_text_atomic', wraps=write_text_atomic) as save):
                     with self.book.gate_launch_transaction(booking.attempt, 'us-east-2') as launch:
                         self.assertEqual(launch.check_launch_booking(self.settings, booking.attempt, self.start), reason)
                         save.assert_not_called()
-                    self.assertEqual(read.call_args_list.count(mock.call(self.book.path)), 1)
+                    self.assertEqual(sum(call.args[0] == self.book.path for call in open_path.call_args_list), 1)
                     save.assert_called_once()
                     self.assertEqual(save.call_args.args[0], self.book.path)
                 state = self.book.read_snapshot()
