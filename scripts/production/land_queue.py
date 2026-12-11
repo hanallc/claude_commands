@@ -1111,6 +1111,7 @@ def _recoverable_group(groups: dict[str, merge_group_record.GroupRecord]) -> mer
             continue
         hold = group.hold
         if (hold is None or hold.reason is merge_group_record.HoldReason.FILING_FAILED
+                or group.held_input_refusal() is not None
                 or hold.reason is merge_group_record.HoldReason.SEARCH_LIMIT and _resume_requested(group)
                 or hold.release is merge_group_record.Release.ITEMS_CLOSED and hold.items
                 and all(_closed_item(reference) for reference in hold.items)):
