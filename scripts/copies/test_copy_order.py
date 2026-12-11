@@ -327,7 +327,7 @@ class CopyOrderTests(unittest.TestCase):
             _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
 
     def start(self, command: tuple[str, ...], *options: str, since_age: float = 0,
-              separate_command: bool = True, real: bool = False) -> Launcher:
+              separate_command: bool = True, real: bool = False, exec_gap: str = "") -> Launcher:
         """Fork the copies launcher from this process; it needs no new Python with its imports.
 
         real=True starts the real command line `python3 -m scripts.copies.copies` with its three pipes.
@@ -336,7 +336,8 @@ class CopyOrderTests(unittest.TestCase):
         argv = ["run", "--repo", str(self.source), "--commit", "HEAD", *options, *separator, *command]
         if real:
             assert not since_age, "the real launcher has no clock patch"
-            launched = subprocess.Popen([sys.executable, "-m", "scripts.copies.copies", *argv], cwd=CHECKOUT,
+            entry = ["-c", exec_gap] if exec_gap else ["-m", "scripts.copies.copies"]
+            launched = subprocess.Popen([sys.executable, *entry, *argv], cwd=CHECKOUT,
                 env=dict(os.environ), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             self.processes.append(launched)
             return launched
@@ -682,7 +683,7 @@ placement_once
         # nate, List 1010: TERM reaches the gate child first; the run ends only after the child exits.
         self.queue.hold_starts()
         process = self.start((sys.executable, str(self.source / "gate.py"), "--tests-only"),
-                             separate_command=False)
+                             separate_command=False, real=True)
         self.assertTrue(self.waiting.wait(TEST_HANG_GUARD_SECS), "the copy run did not enter the memory queue")
         write_pressure_reading(self.queue.readings.pressure_path)
         self.queue.server.wake_loop()
@@ -692,6 +693,8 @@ placement_once
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, copies.TERMINATED_EXIT, output + errors)
         self.assertEqual(build_folders.build_folder_state(checkout), "free")
+        self.assertIs(build_folders.folder_lease_fields(checkout)["released"], True)
+        self.assertFalse((self.copy_root / "copies-source").exists())
         self.assertEqual(list(build_folders.held_folder_leases()), [])
         self.assertTrue(self.queue.callers_released())
 
@@ -905,7 +908,100 @@ placement_once
         self.assertEqual(self.requests, [])
         self.finish(process)
         self.assertEqual(build_folders.build_folder_state(checkout), "free")
+        self.assertIs(build_folders.folder_lease_fields(checkout)["released"], True)
+        self.assertFalse((self.copy_root / "copies-source").exists())
         self.assertEqual(self.requests, [])
+
+    @unittest.skipUnless(sys.platform == "linux", "requires the Linux copy waiter")
+    def test_copy_wait_preserves_failure_and_stop_statuses(self) -> None:
+        program = ("import json, os, sys; print(json.dumps({'cwd': os.getcwd()}), flush=True); "
+                   "sys.stdin.read(1); raise SystemExit(23)")
+        for signum, expected in ((None, 23), (signal.SIGINT, 130), (signal.SIGHUP, 129), (signal.SIGTERM, 143)):
+            with self.subTest(signum=signum):
+                process = self.start((sys.executable, "-c", program), real=True)
+                checkout = Path(self.next_step(process)["cwd"])
+                self.assertEqual(build_folders.build_folder_state(checkout), "held")
+                owner = Path(f"/proc/{process.pid}")
+                children = (owner / "task" / str(process.pid) / "children").read_text().split()
+                self.assertEqual(len(children), 1, children)
+                for pid in (str(process.pid), *children):
+                    pss = next(line for line in Path(f"/proc/{pid}/smaps_rollup").read_text().splitlines()
+                               if line.startswith("Pss:"))
+                    kib = int(pss.split()[1])
+                    print(f"copy wait PID {pid} Pss {kib} kB", flush=True)
+                    self.assertLessEqual(kib, 2048, pss)
+                if signum is not None:
+                    process.send_signal(signum)
+                else:
+                    self.finish_step(process)
+                output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(process.returncode, expected, output + errors)
+                if signum == signal.SIGTERM:
+                    self.assertIn("stopped by TERM", errors)
+                self.assertIs(build_folders.folder_lease_fields(checkout)["released"], True)
+                self.assertEqual(build_folders.build_folder_state(checkout), "free")
+                self.assertFalse((self.copy_root / "copies-source").exists())
+
+    @unittest.skipUnless(sys.platform == "linux", "requires the Linux copy waiter")
+    def test_copy_killed_in_exec_gap_allows_the_next_run(self) -> None:
+        gap = dedent("""\
+            import os
+            from scripts.copies import copies
+
+            execvpe = os.execvpe
+            def cut(file, args, environment):
+                if file == 'bash' and args[1:3] == ('-s', '--'):
+                    with open(environment['BASH_ENV'], 'wb') as bootstrap:
+                        bootstrap.write(b'kill -KILL $$\\n')
+                execvpe(file, args, environment)
+            os.execvpe = cut
+            raise SystemExit(copies.main())
+            """)
+        command = (sys.executable, "-c", "print('started', flush=True)")
+        process = self.start(command, real=True, exec_gap=gap)
+        output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(process.returncode, -signal.SIGKILL, output + errors)
+        self.assertEqual(output, "")
+        checkout = self.copy_root / "origin/copy-order/1"
+        self.assertEqual(build_folders.build_folder_state(checkout), "free")
+        self.assertIs(build_folders.folder_lease_fields(checkout)["released"], False)
+        self.assertTrue((self.copy_root / "copies-source").is_dir())
+        next_run = self.start(command, real=True)
+        output, errors = next_run.communicate(timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(next_run.returncode, 0, output + errors)
+        self.assertEqual(output, "started\n")
+        self.assertIs(build_folders.folder_lease_fields(checkout)["released"], True)
+        self.assertFalse((self.copy_root / "copies-source").exists())
+
+    @unittest.skipUnless(sys.platform == "linux", "requires the Linux copy waiter")
+    def test_copied_gate_keeps_its_assignment_owner_during_the_wait(self) -> None:
+        gate = self.source / "scripts/production/gate.py"
+        gate.parent.mkdir(parents=True)
+        _ = gate.write_text(dedent("""\
+            import os
+            from pathlib import Path
+            import sys
+
+            sys.path.insert(0, os.environ['COPY_ORDER_CHECKOUT'])
+            from scripts.build_queue.first_step import checked_gate_assignment
+
+            with os.fdopen(int(os.environ['BUILDLOG_PREPARED_GATE_FD']), 'rb') as token:
+                assert token.read(32) == f'{os.getpid()}\\n'.encode('ascii')
+            file = Path(os.environ['BUILDLOG_PLACEMENT_FILE'])
+            grant = checked_gate_assignment((sys.executable, *sys.argv), Path.cwd(), file, ('natedev',))
+            assert grant.assignment.episode == os.environ['BUILDLOG_PLACEMENT_EPISODE']
+            print(Path.cwd(), flush=True)
+            """))
+        _ = copies.git(self.source, "add", "scripts/production/gate.py")
+        _ = copies.git(self.source, "commit", "-qm", "Add the fixture gate")
+        process = self.start((sys.executable, "scripts/production/gate.py", "--tests-only"), "--targets", "natedev", real=True)
+        output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(process.returncode, 0, output + errors)
+        checkout = self.copy_root / "origin/copy-order/1"
+        self.assertIn(str(checkout), output.splitlines())
+        self.assertIs(build_folders.folder_lease_fields(checkout)["released"], True)
+        self.assertFalse((self.copy_root / "copies-source").exists())
+        self.assertTrue(self.queue.callers_released())
 
     def test_snapshot_command_inherits_the_runner_session(self) -> None:
         keys = ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID")

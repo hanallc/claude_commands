@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # Report the child PID and keep its exit status after Verify execs.
 verify_wait_interval=0.05
-if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return; fi
+if [[ "${BASH_SOURCE[0]}" != "$0" && "${COPIES_WAIT_SUPERVISOR_ENTRY:-0}" != 1 ]]; then return; fi
+if [[ "${COPIES_WAIT_SUPERVISOR_ENTRY:-0}" == 1 ]]; then
+    # The copy owner forwards stop signals to the command. Keep its supervisor alive for the status.
+    trap ':' INT HUP TERM
+fi
+unset COPIES_WAIT_SUPERVISOR_ENTRY
 set -u
 
 owner_pid="" owner_start=""
@@ -24,6 +29,11 @@ if [[ "$separate_group" == 1 ]]; then set -m; else set +m; fi
 ) <&0 >&"$output_fd" 2>&"$error_fd" &
 child_pid=$!
 set +m
+if [[ -v copies_wait_close_fds ]]; then
+    for close_fd in "${copies_wait_close_fds[@]}"; do
+        exec {close_fd}>&-
+    done
+fi
 printf '%s\n' "$child_pid"
 exec 1>&-
 eval "exec $output_fd>&- $error_fd>&-"

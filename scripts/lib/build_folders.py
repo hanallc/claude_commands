@@ -556,6 +556,45 @@ _unit_lock_claims_guard = Lock()
 _shared_folder_claims: ContextVar[Mapping[Path, int]] = ContextVar("shared_folder_claims", default={})
 
 
+@dataclass(frozen=True)
+class FolderRelease:
+    """The folder and lock that the same process must release after exec."""
+
+    path: Path
+    root: Path
+    descriptor: int
+    device: int
+    inode: int
+    stage: Path | None = None
+    gate: Path | None = None
+    repository: str = ""
+    machine: str = ""
+    commit: str = ""
+
+
+_folder_releases: ContextVar[dict[Path, FolderRelease] | None] = ContextVar("folder_releases", default=None)
+
+
+@contextmanager
+def capture_folder_releases() -> Generator[dict[Path, FolderRelease]]:
+    """Capture the release data for tool folders and numbered copies."""
+    releases: dict[Path, FolderRelease] = {}
+    token = _folder_releases.set(releases)
+    try:
+        yield releases
+    finally:
+        _folder_releases.reset(token)
+
+
+def _capture_folder_release(scope: ExitStack, path: Path, spec: BuildFolderSpec, descriptor: int,
+                            allocated: os.stat_result, *, stage: Path | None = None, gate: Path | None = None) -> None:
+    if (releases := _folder_releases.get()) is not None:
+        commit = spec.copy_checkout.commit if isinstance(spec.copy_checkout, CopyCheckout) else ""
+        releases[path] = FolderRelease(path, spec.parent, descriptor, allocated.st_dev, allocated.st_ino,
+                                       stage, gate, spec.repository, spec.machine, commit)
+        _ = scope.callback(releases.pop, path, None)
+
+
 def _folder_number(number: int) -> str:
     if isinstance(number, bool) or number < 1:
         raise InvalidFolderForm("a folder number must be a positive integer")
@@ -4410,6 +4449,9 @@ def _create_build_folder(request: _AllocationRequest,
                         elif isinstance(command_use, AllocateCommandFolder):
                             _ = request.cleanup.enter_context(prefix.pop_all())
                         retains_prefix = keep_release_prefix or isinstance(command_use, AllocateCommandFolder)
+                        if spec.kind == "tool" and request.keep_on_exit == "remove":
+                            _capture_folder_release(request.cleanup, path, allocation, descriptor, allocated,
+                                                    stage=cleanup_stage if retains_prefix else None, gate=gate)
                         _ = request.cleanup.callback(_finish_temporary, path, parent, allocated,
                                                      descriptor=descriptor, temporary=not stable,
                                                      test_run_owner=test_run_owner,
@@ -6227,19 +6269,58 @@ def fixed_folder_cleanup_lease(path: Path, record: Path) -> Generator[HeldFixedF
 def copy_build_folder(spec: BuildFolderSpec) -> Generator[Path]:
     """Keep the checkout locked and record its last use before release."""
     path = create_build_folder(spec)
-    try:
-        yield path
-    finally:
+    with ExitStack() as release:
         try:
-            if spec.kind == "copy":
-                mark_folder_use(path)
-            with build_folder_lock.folder_parent(path, spec.parent, create=False) as directory:
-                if spec.kind == "copy" and not _copy_is_kept(path, directory):
-                    with suppress(FileNotFoundError):
-                        os.unlink(copy_keep_file(path).name, dir_fd=directory)
-                _write_lease(path, directory, spec, request=spec, released=True)
+            if _folder_releases.get() is not None and spec.kind == "copy":
+                _capture_folder_release(release, path, spec, build_folder_lock_fd(path),
+                                        path.stat(follow_symlinks=False))
+            yield path
         finally:
-            _release_build_folder(path)
+            _finish_copy_build_folder(path, spec)
+
+
+def _finish_copy_build_folder(path: Path, spec: BuildFolderSpec) -> None:
+    try:
+        if spec.kind == "copy":
+            mark_folder_use(path)
+        with build_folder_lock.folder_parent(path, spec.parent, create=False) as directory:
+            if spec.kind == "copy" and not _copy_is_kept(path, directory):
+                with suppress(FileNotFoundError):
+                    os.unlink(copy_keep_file(path).name, dir_fd=directory)
+            _write_lease(path, directory, spec, request=spec, released=True)
+    finally:
+        _release_build_folder(path)
+
+
+def finish_folder_release(release: FolderRelease) -> None:
+    """Release a tool folder or numbered copy through its inherited lock."""
+    path, descriptor = release.path, release.descriptor
+    registered = False
+    try:
+        if descriptor < 3:
+            raise ValueError(f"{path}: invalid folder release")
+        with authorized_removal_parent(path, root=release.gate or release.root) as parent:
+            allocated = parent.check_entry(path.name)
+            if ((allocated.st_dev, allocated.st_ino) != (release.device, release.inode)
+                    or not build_folder_lock.lock_current(path, parent.directory, descriptor)
+                    or not _exclusive_publication_lock(descriptor)):
+                raise RemovalTreeChanged(f"{path}: the folder or its inherited lock changed before release")
+            fields = _read_folder_lease(path, parent.directory, authorized=parent)
+            if fields.get("pid") != os.getpid():
+                raise RemovalTreeChanged(f"{path}: the folder owner changed before release")
+            _register_build_lock(descriptor, path)
+            registered = True
+            if release.commit:
+                spec = BuildFolderSpec(kind="copy", parent=release.root, suffix_length=0, repository=release.repository,
+                                       machine=release.machine, copy_checkout=CopyCheckout(path, release.commit))
+                _finish_copy_build_folder(path, spec)
+            else:
+                _finish_temporary(path, parent, allocated, descriptor=descriptor, temporary=True,
+                                  test_run_owner="not-test-run", release_stage=release.stage, gate=release.gate)
+    finally:
+        if not registered and descriptor >= 3:
+            with suppress(OSError):
+                os.close(descriptor)
 
 
 def _unlink_transient_lock(lease: HeldFolderRemovalLease, *, require_current_parent: bool = False) -> None:

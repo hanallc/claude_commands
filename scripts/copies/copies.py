@@ -11,7 +11,7 @@ import ast
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum, auto
 import errno
@@ -66,6 +66,7 @@ from scripts.lib.build_steps import (
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.folder_publication import LockedPublicationHold, PublicationKey, publication_hold
 if TYPE_CHECKING:
     from scripts.build_queue import admission_wire, first_step, placement
     from scripts.lib import removal_guard
@@ -4487,8 +4488,189 @@ def replaced_runs(values: Sequence[str]) -> tuple[admission_wire.RunIdentity, ..
     return tuple(runs)
 
 
+@dataclass(frozen=True)
+class CopyAdmissionRelease:
+    path: Path
+    episode: str
+    since: float
+    grant: str
+    gate_request: str
+
+
+@dataclass(frozen=True)
+class CopyPublicationHold:
+    keys: tuple[PublicationKey, ...]
+    state: Path
+    descriptors: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class CopyRunWait:
+    owner: int
+    original: Path
+    arguments: tuple[str, ...]
+    command: tuple[str, ...]
+    tree: Path
+    pin: Path
+    output: str
+    status: Path
+    locks: tuple[int, ...]
+    retained: tuple[int, ...]
+    assignments: dict[str, str]
+    environment: dict[str, str]
+    before: tuple[dict[str, str], ...]
+    releases: tuple[build_folders.FolderRelease, ...]
+    admission: CopyAdmissionRelease | None
+    publication: CopyPublicationHold | None
+
+    def start(self) -> NoReturn:
+        from scripts.build_queue import admission_wire, first_step
+        from scripts.copies import copy_wait
+
+        self.status.unlink(missing_ok=True)
+        self.status.with_suffix(".error").unlink(missing_ok=True)
+        child_environment = {**os.environ, **self.assignments, **self.environment}
+        _ = child_environment.pop(PREPARED_GATE_FD, None)
+        _ = child_environment.pop("COPIES_RUN_PID", None)
+        paths = command_write_paths(self.tree, child_environment)
+        hold = build_folders.command_publication_hold(paths)
+        child_fds = build_folders.command_publication_descriptors(paths, self.locks, hold)
+        build_folders.check_command_output_links(self.tree, child_environment, self.command)
+        with ExitStack() as opened:
+            if child_environment.get("COPIES_STEP_SOURCE") == str(self.tree):
+                child_fds = (*child_fds, opened.enter_context(build_folders.pin_publication_checkout(self.tree, *paths[1:])))
+            child_environment["COPIES_COMMAND_LEASE_FDS"] = ",".join(map(str, child_fds))
+            copy_wait.run(self.command, cwd=self.tree, environment=child_environment, child_fds=child_fds,
+                          retained_fds=self.retained, state=admission_wire.encode_record(self), pin=self.pin,
+                          original=self.original, original_args=self.arguments, status=self.status,
+                          prepared_gate=first_step.canonical_gate_command(self.command, self.tree))
+
+
+def save_copy_admission(admission: first_step.FirstStepAdmission) -> CopyAdmissionRelease | None:
+    from scripts.build_queue import admission_wire, first_step
+
+    grant = admission.grant
+    if isinstance(grant, (first_step.HandedOff, first_step.InheritedGatePlacement)):
+        return None
+    request = admission_wire.encode_request(grant.request) if isinstance(grant, first_step.OwnedGatePlacement) else ""
+    reply = admission_wire.encode_reply(grant.grant if isinstance(grant, first_step.OwnedGatePlacement) else grant)
+    return CopyAdmissionRelease(admission.assignment_file, admission.queue_position.episode,
+                                admission.queue_position.since, reply, request)
+
+
+def load_copy_admission(saved: CopyAdmissionRelease) -> first_step.FirstStepAdmission:
+    from scripts.build_queue import admission_wire, first_step
+    from scripts.lib.build_copies import CopyQueuePosition
+
+    grant = admission_wire.parse_reply(saved.grant)
+    position = CopyQueuePosition(saved.episode, saved.since)
+    if saved.gate_request:
+        request = admission_wire.parse_request(saved.gate_request)
+        if (not isinstance(request, admission_wire.PlacementRequest)
+                or not isinstance(grant, (admission_wire.LocalPlacementGranted, admission_wire.Assignment))):
+            raise CopyError("invalid saved gate request")
+        return first_step.FirstStepAdmission(position, first_step.OwnedGatePlacement(grant, request), saved.path)
+    if not isinstance(grant, (admission_wire.Admitted, admission_wire.LocalPlacementGranted, admission_wire.Assignment)):
+        raise CopyError("invalid saved copy admission")
+    return first_step.FirstStepAdmission(position, grant, saved.path)
+
+
+def finish_copy_result(result: subprocess.CompletedProcess[str], scope: ExitStack, *,
+                       tree: Path, command: Sequence[str], paths: Sequence[str],
+                       before: Sequence[PublicationCandidates], captured: str) -> int:
+    from scripts.build_queue import first_step
+
+    if result.stderr:
+        _ = sys.stderr.write(result.stderr)
+    command_exit = result.returncode if result.returncode >= 0 else 128 - result.returncode
+    selection = PublicationSelection.CHANGED
+    if command_exit == 0 and not isinstance(verify_command(command), VerifyCommand):
+        tool = tuple(build_call_arguments(command)[:1])
+        if tool in (("cargo",), ("cargo-nextest",)) or isinstance(command_job(command), StepJob):
+            selection = PublicationSelection.AVAILABLE
+
+    def publish() -> None:
+        publish_files(tree, paths, before, command_exit, selection=selection, captured=captured)
+
+    if first_step.is_gate_placement_exit(command_exit) and command_program(command) in GATE_SCRIPTS:
+        first_step.close_gate_preserving_status(publish)
+        first_step.close_gate_preserving_status(scope.close)
+    else:
+        publish()
+    return command_exit
+
+
+def finish_copy_run(args: CopyArguments, descriptor: int) -> int:
+    from scripts.build_queue import admission_wire, first_step
+    from scripts.copies import copy_wait
+
+    if descriptor < 3:
+        raise CopyError("invalid copy wait descriptor")
+    try:
+        with os.fdopen(descriptor, encoding="utf-8") as source:
+            state = admission_wire.parse_record(source.read(), CopyRunWait)
+    except (OSError, ValueError) as error:
+        raise CopyError(f"cannot read the copy wait state: {error}") from error
+    if state.owner != os.getpid() or Path(__file__).resolve().parents[1] != state.pin:
+        raise CopyError("the copy wait state has a different owner or script tree")
+    for fd in state.retained:
+        os.set_inheritable(fd, False)
+    end = os.environ.pop("WAIT_END", "")
+    with ExitStack() as scope:
+        _ = scope.enter_context(term_ends_run())
+        hold = state.publication
+        if hold is not None:
+            _ = scope.enter_context(build_folders.borrow_publication_hold(
+                LockedPublicationHold(frozenset(hold.keys), hold.state, hold.descriptors)))
+        _ = scope.enter_context(_command_locks(state.locks))
+        admission: first_step.FirstStepAdmission | None = None
+
+        def close_admission() -> None:
+            if admission is not None:
+                if admission.preserve_exit_status:
+                    first_step.close_gate_preserving_status(admission.close)
+                else:
+                    admission.close()
+
+        for release in state.releases:
+            _ = scope.callback(build_folders.finish_folder_release, release)
+            if state.admission is not None and state.admission.path.parent == release.path:
+                _ = scope.callback(close_admission)
+        if state.admission is not None:
+            admission = load_copy_admission(state.admission)
+        if end == "stopped TERM":
+            raise RunTerminated
+        if end in ("stopped INT", "stopped HUP"):
+            return 130 if end == "stopped INT" else 129
+        if end != "ended":
+            raise CopyError(f"invalid copy wait result: {end}")
+        if (error := state.status.with_suffix(".error")).exists():
+            raise CopyError(error.read_text())
+        try:
+            result = subprocess.CompletedProcess(state.command, copy_wait.read_status(state.status), stderr="")
+        except (OSError, ValueError) as error:
+            raise CopyError(f"cannot read the copy command status: {error}") from error
+        if admission is not None:
+            admitted = admission
+            finished = iter((result,))
+
+            def launch() -> subprocess.CompletedProcess[str]:
+                previous = next(finished, None)
+                if previous is not None:
+                    return previous
+                replace(state, admission=save_copy_admission(admitted)).start()
+
+            # List 2710 leaves the placement retry in the existing queue code.
+            result = admitted.run_gate(launch)
+        before: list[PublicationCandidates] = [{Path(name): PublicationState[value] if value in PublicationState.__members__
+                                               else bytes.fromhex(value) for name, value in group.items()}
+                                               for group in state.before]
+        return finish_copy_result(result, scope, tree=state.tree, command=state.command,
+                                  paths=args.publish, before=before, captured=state.output)
+
+
 def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, merge: MergePolicy, *,
-             assignments: Mapping[str, str] | None = None) -> int:
+             assignments: Mapping[str, str] | None = None, wait_args: Sequence[str] | None = None) -> int:
     """Run verify from a snapshot and other commands under a numbered copy lease."""
     from scripts.build_queue import first_step
 
@@ -4521,8 +4703,17 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
         scope.enter_context(term_ends_run())
         scope.enter_context(export_item(item))
         starting_directory = Path.cwd()
+        releases = scope.enter_context(build_folders.capture_folder_releases()) if wait_args is not None else {}
+        original = Path(__file__).resolve()
 
         def release_source(snapshot: Path) -> None:
+            if wait_args is not None:
+                pin = snapshot.parent / "run-code"
+                root = original.parents[2]
+                with build_folders.hold_path_changes((pin,)):
+                    _ = shutil.copytree(root / "scripts", pin / "scripts", symlinks=True,
+                                        ignore=shutil.ignore_patterns("__pycache__"))
+                    _ = shutil.copytree(root / "config", pin / "config", symlinks=True)
             os.chdir(snapshot)
             _ = scope.callback(restore_copy_cwd)
             if os.environ.get("UNIT_DETACHED_RECORD"):
@@ -4594,6 +4785,21 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
         environment["COPIES_COMMAND_LEASE_FDS"] = ",".join(map(str, locks))
         before = publication_candidates(tree, target, arguments, args.publish)
 
+        if wait_args is not None:
+            pin = Path.cwd().parent / "run-code"
+            hold = publication_hold.get()
+            publication = (CopyPublicationHold(tuple(hold.keys), hold.state, hold.descriptors)
+                           if isinstance(hold, LockedPublicationHold) else None)
+            retained = tuple(dict.fromkeys((*locks, *build_folders.held_build_folder_descriptors(),
+                                           *build_folders.held_publication_descriptors())))
+            before_record = tuple({str(path): value.hex() if isinstance(value, bytes) else value.name
+                                   for path, value in group.items()} for group in before)
+            admission = save_copy_admission(prepared.admission) if isinstance(prepared, AdmittedCommandCopy) else None
+            state = CopyRunWait(os.getpid(), original, tuple(wait_args), tuple(arguments), tree, pin / "scripts",
+                                captured, pin.parent / "command.status", locks, retained, dict(assignments), environment,
+                                before_record, tuple(releases.values()), admission, publication)
+            state.start()
+
         def launch() -> subprocess.CompletedProcess[str]:
             child_environment = {**os.environ, **assignments, **environment}
             _ = child_environment.pop(PREPARED_GATE_FD, None)
@@ -4603,25 +4809,10 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
 
         if isinstance(prepared, AdmittedCommandCopy):
             result = prepared.admission.run_gate(launch)
-            if result.stderr:
-                _ = sys.stderr.write(result.stderr)
         else:
             result = launch()
-        command_exit = result.returncode if result.returncode >= 0 else 128 - result.returncode
-        selection = PublicationSelection.CHANGED
-        if command_exit == 0 and not isinstance(verification, VerifyCommand):
-            tool = tuple(build_call_arguments(command)[:1])
-            if tool in (("cargo",), ("cargo-nextest",)) or isinstance(command_job(command), StepJob):
-                selection = PublicationSelection.AVAILABLE
-        def publish() -> None:
-            publish_files(tree, args.publish, before, command_exit, selection=selection, captured=captured)
-
-        if first_step.is_gate_placement_exit(command_exit) and command_program(command) in GATE_SCRIPTS:
-            first_step.close_gate_preserving_status(publish)
-            first_step.close_gate_preserving_status(scope.close)
-        else:
-            publish()
-        return command_exit
+        return finish_copy_result(result, scope, tree=tree, command=command,
+                                  paths=args.publish, before=before, captured=captured)
 
 
 def run_gate_step(args: CopyArguments, command: Sequence[str]) -> int:
@@ -5307,8 +5498,12 @@ def recorder_source_publication(source: Path, *, when_passed: bool = False) -> G
 
 
 def main(argv: list[str] | None = None) -> int:
+    from scripts.copies import copy_wait
+
     try:
         args = parse_copy_arguments(argv)
+        if argv is None and args.action == "run" and (resumed := os.environ.pop(copy_wait.RESUME_FD, "")):
+            return finish_copy_run(args, int(resumed))
         if args.action in ("register-remote", "unregister-remote"):
             if args.action == "unregister-remote":
                 unregister_remote(args.host, args.path)
@@ -5377,7 +5572,8 @@ def main(argv: list[str] | None = None) -> int:
             detached = detach_run(sys.argv[1:] if argv is None else argv)
             if detached is not None:
                 return detached
-            return run_copy(args, command, policy, merge, assignments=assignments)
+            wait_args = sys.argv[1:] if argv is None and sys.platform == "linux" else None
+            return run_copy(args, command, policy, merge, assignments=assignments, wait_args=wait_args)
         if args.action == "gate-step":
             try:
                 return run_gate_step(args, args.command)

@@ -1,5 +1,6 @@
 """Test Builds Stop when the shared supervisor starts the gate."""
 from pathlib import Path
+import select
 import shutil
 import subprocess
 import sys
@@ -8,6 +9,7 @@ import unittest
 
 from scripts.build_queue import test_kill_action
 from scripts.lib.process_supervisor import launch
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
 class CopyGateStopTests(unittest.TestCase):
@@ -21,48 +23,43 @@ class CopyGateStopTests(unittest.TestCase):
         supervisor = direct / "verify_wait_child.sh"
         source = Path(__file__).resolve().parents[1]
         _ = shutil.copyfile(source / "direct" / supervisor.name, supervisor)
+        library = scripts / "lib"
+        library.mkdir()
+        _ = shutil.copyfile(source / "lib/wait.sh", library / "wait.sh")
         gate = scripts / "gate.py"
         _ = gate.write_text("""\
-import os, signal, sys
-with os.fdopen(int(sys.argv[1]), 'rb') as ready:
-    assert ready.read(1) == b'x'
+import os, signal
+with os.fdopen(int(os.environ.pop('BUILDLOG_PREPARED_GATE_FD')), 'rb') as ready:
+    assert ready.read(32) == f'{os.getpid()}\\n'.encode('ascii')
 print(os.getpid(), flush=True)
 signal.pause()
 """)
         status = fixture.root / "status"
         copies = scripts / "copies" / "copies.py"
         copies.parent.mkdir()
+        _ = shutil.copyfile(source / "copies/copy_wait.py", copies.with_name("copy_wait.py"))
         _ = copies.write_text("""\
-import os, shlex, subprocess, sys, tempfile
+import os, sys
 from pathlib import Path
-supervisor_script, status, gate, waiter = sys.argv[1:]
-output = os.dup(1)
-reader, writer = os.pipe()
-started = Path('/proc/self/stat').read_text().rsplit(') ', 1)[1].split()[19]
-supervisor = subprocess.Popen(['bash', supervisor_script, '--watch-owner', str(os.getpid()), started,
-                               status, '0', str(output), '2', sys.executable, gate, str(reader)],
-                              stdout=subprocess.PIPE, pass_fds=(output, reader))
-os.close(output)
-os.close(reader)
-assert supervisor.stdout is not None
-assert int(supervisor.stdout.readline()) > 0
-supervisor.stdout.close()
-step = f'if [[ -z ${{ready:-}} ]]; then printf x >&{writer}; exec {writer}>&-; ready=1; fi'
-finish = shlex.join((sys.executable, '-c',
-    'from pathlib import Path; import sys; sys.exit(int(Path(sys.argv[1]).read_text()))', status))
-options = (waiter, '--interval', '0.05', '--pid', str(supervisor.pid), '--step', step, '--finish', finish)
-with tempfile.TemporaryFile() as bootstrap:
-    fd = bootstrap.fileno()
-    bootstrap.write(f'exec {fd}<&-; unset BASH_ENV; source {shlex.join(options)}; exit $?\\n'.encode())
-    bootstrap.seek(0)
-    os.set_inheritable(fd, True)
-    os.set_inheritable(writer, True)
-    os.execvpe('bash', ['bash', '-s', '--', sys.argv[0], 'run', '--repo', str(Path.cwd()), '--',
-                       sys.executable, gate, '--tests-only'], dict(os.environ, BASH_ENV=f'/proc/self/fd/{fd}'))
+root = Path(__file__).resolve().parents[2]
+source, status = sys.argv[-2:]
+sys.path.insert(0, source)
+from scripts.copies import copy_wait
+
+if descriptor := os.environ.get(copy_wait.RESUME_FD):
+    with os.fdopen(int(descriptor)) as state:
+        assert state.read() == 'fixture'
+    raise SystemExit(copy_wait.read_status(Path(status)))
+copy_wait.run(sys.argv[5:-2], cwd=root, environment=dict(os.environ), child_fds=(), retained_fds=(),
+              state='fixture', pin=root / 'scripts', original=Path(__file__), original_args=sys.argv[1:],
+              status=Path(status), prepared_gate=True)
 """)
-        run = self.enterContext(launch([sys.executable, str(copies), str(supervisor), str(status), str(gate),
-                                        str(source / "lib" / "wait.sh")], stdout=subprocess.PIPE))
+        # Place the fixture paths after -- so the live reader still sees a copies run.
+        run = self.enterContext(launch([sys.executable, str(copies), "run", "--repo", str(fixture.root), "--",
+                                        sys.executable, str(gate), "--tests-only", str(source.parent), str(status)],
+                                       stdout=subprocess.PIPE))
         assert run.stdout is not None
+        self.assertTrue(select.select([run.stdout], [], [], TEST_HANG_GUARD_SECS)[0])
         gate_pid = int(cast(bytes, run.stdout.readline()))
         self.assertEqual(fixture.gate_target(run).route.pid, gate_pid)
         fixture.assert_gate_run_kill(run)

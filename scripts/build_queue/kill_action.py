@@ -814,7 +814,7 @@ def gate_child_route(run: GateRunCandidate, processes: dict[int, memory_admit.Pr
     name = program(pid, processes)
     if name == child:
         return GateChild(pid, processes[pid].start, child)
-    if child != "gate.py" or name != "verify_wait_child.sh" or not gate_step_supervisor(run, pid, processes[pid].start):
+    if name != "verify_wait_child.sh" or not gate_step_supervisor(run, pid, processes[pid].start, child):
         return NoStopRoute()
     command = [member for member, process in processes.items()
                if process.parent == pid and int(process.start) >= int(processes[pid].start)]
@@ -823,7 +823,7 @@ def gate_child_route(run: GateRunCandidate, processes: dict[int, memory_admit.Pr
     return GateChild(command[0], processes[command[0]].start, child)
 
 
-def gate_step_supervisor(run: GateRunCandidate, pid: int, start: str) -> bool:
+def gate_step_supervisor(run: GateRunCandidate, pid: int, start: str, child: str = "gate.py") -> bool:
     """Check for the shared step supervisor from the copies.py script tree."""
     owner_args = live_process_arguments(PROC / str(run.row_pid), run.row_start)
     child_args = live_process_arguments(PROC / str(pid), start)
@@ -842,9 +842,11 @@ def gate_step_supervisor(run: GateRunCandidate, pid: int, start: str) -> bool:
         if tuple(arguments[1:3]) != (str(run.row_pid), run.row_start):
             return False
         arguments = arguments[3:]
+    elif child != "gate.py":
+        return False
     return (owner_path.name == "copies.py" and script == str(supervisor)
             and len(arguments) >= 5 and arguments[1] in ("0", "1")
-            and all(word.isdecimal() for word in arguments[2:4]) and command_program(arguments[4:]) == "gate.py")
+            and all(word.isdecimal() for word in arguments[2:4]) and command_program(arguments[4:]) == child)
 
 
 def gate_target(run: GateRunCandidate, members: staff.StaffSnapshot,
@@ -872,7 +874,12 @@ def copies_verify_target(run: KillCandidate, members: staff.StaffSnapshot,
         if parent is None or int(parent.start) > int(process.start):
             return NoStopRoute()
         if program(pid, processes) == "verify.sh":
-            copies = GateRunCandidate(process.parent, parent.start, run.session, "verify.sh")
+            owner = process.parent
+            if program(owner, processes) == "verify_wait_child.sh":
+                owner, parent = parent.parent, processes.get(parent.parent)
+                if parent is None:
+                    return NoStopRoute()
+            copies = GateRunCandidate(owner, parent.start, run.session, "verify.sh")
             target = gate_target(copies, members, processes, "verify.sh")
             return target if isinstance(target, GateKillTarget) and target.route.pid == pid else NoStopRoute()
         pid = process.parent
