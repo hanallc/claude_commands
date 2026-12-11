@@ -76,7 +76,10 @@ def alert_unclean_end(marker: Path) -> None:
                                  + 'Live runs continue in their own units.')
         command = session_send.send_argv('--to', recipient.address, '--from', 'gate-fork-server', '--text', text,
                                          python_interpreter=Path.cwd() / 'scripts/lib/py', urgent=True)
-        _ = subprocess.run(command, input='', text=True, capture_output=True, check=False, timeout=send_budget.seconds())
+        # Send from a separate unit, so the sender's memory and file cache do not count against the server cap.
+        _ = subprocess.run(['systemd-run', '--user', '--collect', '--quiet', '--wait', '--pipe',
+                            '--working-directory=' + str(Path.cwd()), '--', *command],
+                           input='', text=True, capture_output=True, check=False, timeout=send_budget.seconds())
     except (OSError, subprocess.TimeoutExpired, conf.Unusable) as error:
         print(f'fork server: restart alert failed: {error}', file=sys.stderr, flush=True)
 
