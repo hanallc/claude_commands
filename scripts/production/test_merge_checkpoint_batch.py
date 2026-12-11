@@ -586,6 +586,39 @@ with open(sys.argv[1], "a") as lock:
                 _ = self.assert_landed(start, [first, second])
                 self.assertEqual([row["Change"] for row in change_review.pending(review)], ["Alpha changes", "Beta changes"])
 
+    def test_a_publication_deadline_after_this_runs_merges_does_not_fail_the_batch(self) -> None:
+        """List 2607 harden (sdlc 12-11): a slow scan record save past the deadline keeps the merge run green."""
+        for _ in self.batch_cases((None,)):
+            self.push = "git"
+            self.promotions = str(self.promote)
+            review = Path(self.env["HOME"]) / "rust/hanadocs/change-review/change-review - example.md"
+            self.production_doc(change_review=review)
+            start = self.git("rev-parse", "HEAD")
+            first = self.checkpoint(subject="checkpoint(alpha): batch change\n\n"
+                                    + "Change-Review: Alpha changes | Open alpha | Result | image 012345abcdef")
+            second = self.beta_checkpoint("src/beta.txt", "beta change\n", visible=True)
+            batch = [self.batch_line("alpha", "2", first), self.batch_line("beta", "2", second)]
+            code = self.root / "publisher"
+            config = Path(self.env["CONF_DIR"]) / "merge_checkpoint.conf"
+            _ = config.write_text("# whole: 1..\nreview_publication_timeout_seconds=2\n")
+            # The publisher has the merges of this run on the lists, then its save of older merges is slow.
+            self.write(code, "scripts/production/merge_checkpoint.py", f"""\
+import signal
+import sys
+
+assert sys.stdin.read()
+print("change review: ok — {merge_checkpoint.OWN_MERGES_PUBLISHED}", flush=True)
+signal.pause()
+""")
+            with patch.object(code_pin, "CODE_ROOT", code):
+                landed = self.land_batch(batch)
+            config.unlink()
+            self.assertEqual(landed.returncode, 0, landed.stdout + landed.stderr)
+            self.assertIn("change review: warning — publication passed its 2-second deadline after the merges of this "
+                          + "run were published; the next merge run reads the older merges", landed.stdout)
+            self.assertNotIn("change review: failed", landed.stdout)
+            _ = self.assert_landed(start, [first, second])
+
     def test_rerun_resumes_promotion_of_merged_items_before_new_items_land(self) -> None:
         for dirty in self.batch_cases((False, True)):
             with self.subTest(dirty=dirty):

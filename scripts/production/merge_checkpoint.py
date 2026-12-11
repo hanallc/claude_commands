@@ -65,6 +65,11 @@ def _publication_list(sources: Iterable[Path], record: staff.StaffSnapshot | Non
         step_report.report("change review", "ok", "the production doc has no Change review line; no rows written")
 
 
+# The publisher prints this line when the lists and the scan record hold the merges of this run. A deadline after
+# it cuts only the scan of older merges, which the next merge run reads, so the run does not fail.
+OWN_MERGES_PUBLISHED = "the merges of this run are published"
+
+
 def _write_publication_changes(repo: Path, production: Path, branch: str, doc: Path, report_unchanged: bool,
                                record: staff.StaffSnapshot | None,
                                known_producer: change_review.KnownMergeProducer | change_review.UnknownProducer,
@@ -132,7 +137,8 @@ def _publish_review_command(arguments: list[str]) -> int:
     production = cast(Path, args.production)
     report_unchanged = not cast(bool, args.quiet)
     written = True
-    for review_list in _publication_list(cast(list[Path], args.review_doc) or [production], record, report_unchanged):
+    lists = list(_publication_list(cast(list[Path], args.review_doc) or [production], record, report_unchanged))
+    for index, review_list in enumerate(lists):
         from scripts.production import change_review
 
         producer = cast(list[str] | None, args.producer)
@@ -141,6 +147,9 @@ def _publish_review_command(arguments: list[str]) -> int:
         seconds = cast(float | None, args.scan_seconds)
         required = frozenset(cast(list[str], args.require_merge))
         limit = change_review.ScanLimit(started + seconds, required) if seconds is not None else None
+        if limit is not None and index == len(lists) - 1 and written:
+            # Each list before this one is written in full, so this marker says every list has this run's merges.
+            limit.published = lambda: step_report.report("change review", "ok", OWN_MERGES_PUBLISHED)
         # A list that was not written fails the publication, so the merge run cannot finish without its entries.
         written = _write_publication_changes(cast(Path, args.repo), production, cast(str, args.branch),
                                              review_list.path, report_unchanged, record, known, limit) and written
@@ -1166,10 +1175,14 @@ def _publication_failure(production: ProductionDocument, review_docs: tuple[Path
     return checkpoint_gate.Stop("change review", "failed", detail, "repair publication and resend the checkpoint")
 
 
-def _report_publisher_output(stream: IO[str], destination: IO[str]) -> None:
+def _report_publisher_output(stream: IO[str], destination: IO[str]) -> bool:
+    """Print the publisher output without its OWN_MERGES_PUBLISHED line; return whether that line was there."""
     _ = stream.seek(0)
-    if text := stream.read():
-        print(text, end="", file=destination, flush=True)
+    marker = f"change review: ok — {OWN_MERGES_PUBLISHED}\n"
+    text = stream.read()
+    if shown := text.replace(marker, ""):
+        print(shown, end="", file=destination, flush=True)
+    return marker in text
 
 
 def _run_review_publisher(command: list[str], snapshot: str, descriptors: tuple[int, ...], timeout: int) -> str:
@@ -1182,17 +1195,24 @@ def _run_review_publisher(command: list[str], snapshot: str, descriptors: tuple[
         child = subprocess.Popen(command, stdin=payload, stdout=output, stderr=errors, text=True,
                                  start_new_session=True, pass_fds=descriptors)
         failure = ""
+        late = False
         try:
             with process_group.watch_group_leader_exit(child) as await_exit:
                 await_exit(timeout)
         except subprocess.TimeoutExpired:
             with suppress(ProcessLookupError):
                 process_group.send_process_group(child.pid, signal.SIGKILL)
+            late = True
             failure = f"publication exceeded its {timeout}-second deadline"
         finally:
             process_group.stop_process_group(child)
-        _report_publisher_output(output, sys.stdout)
-        _report_publisher_output(errors, sys.stderr)
+        published = _report_publisher_output(output, sys.stdout)
+        _ = _report_publisher_output(errors, sys.stderr)
+        if late and published:
+            step_report.report("change review", "warning",
+                               f"publication passed its {timeout}-second deadline after the merges of this run "
+                               + "were published; the next merge run reads the older merges")
+            return ""
         return failure or (f"publication exited {child.returncode}" if child.returncode else "")
 
 

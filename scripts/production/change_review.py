@@ -1001,12 +1001,17 @@ class _ReadinessCommits:
         self.pending[path] = (subject if rows else previous, count + len(rows))
 
     def commit(self) -> None:
-        for path, (subject, _) in self.pending.items():
+        """Commit each pending list. A committed list leaves pending, so a later commit of this scan skips it."""
+        for path, (subject, _) in list(self.pending.items()):
+            # _commit records its own failure in self.failures; a path with no new failure is committed.
+            _ = self.failures.pop(path, None)
             try:
                 with _list_lock(path):
                     _commit([path], subject, readiness=self)
             except OSError as error:
                 self.failures[path] = next(iter(str(error).splitlines()), type(error).__name__)
+            if path not in self.failures:
+                del self.pending[path]
 
     def report(self) -> None:
         for path, reason in self.failures.items():
@@ -6177,6 +6182,10 @@ class _ScannedMerges:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with self.path.open("a", encoding="utf-8") as saved:
                 _ = saved.write("".join(lines))
+            # A later save of this scan skips the merges this save wrote.
+            for line in lines:
+                merge, short, *paths = line.rstrip("\n").split("\t")
+                self.done[merge] = (short, tuple(map(Path, paths)))
         return len(lines)
 
 
@@ -6196,9 +6205,24 @@ class ScanLimit:
     left: int = 0
     # List 2467 rule 1: a fetch or item link failure of this scan. The publisher then exits nonzero.
     incomplete: list[str] = field(default_factory=list[str])
+    # Called once, when the lists hold the merges of this run and the record has them; older merges come after.
+    published: Callable[[], None] | None = None
 
     def over(self) -> bool:
         return time.monotonic() >= self.stop_at
+
+
+def _publish_own_merges(commits: _ReadinessCommits, scanned: _ScannedMerges, limit: ScanLimit) -> None:
+    """Commit and record the merges of this run before the scan reads older merges.
+
+    The publisher can be killed at its deadline. After this step a kill loses only older merges, which the next
+    merge run reads.
+    """
+    commits.commit()
+    failed = {*commits.failures, *commits.unbound}
+    limit.recorded += scanned.save(failed)
+    if not failed and not limit.incomplete and limit.published is not None:
+        limit.published()
 
 
 class _Exclusions:
@@ -6321,7 +6345,7 @@ def list_ready_rows(repo: Path, production: Path, merge_branch: str, *,
     if scanned is not None:
         recorded = scanned.save({*commits.failures, *commits.unbound})
         if limit is not None:
-            limit.recorded = recorded
+            limit.recorded += recorded
             limit.incomplete.extend(f"the item links of {path} were not saved" for path in sorted(commits.unbound))
     return rows
 
@@ -6434,9 +6458,13 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
     if limit is not None:
         # The merges of this run come first, so the time limit can cut only older work (List 2607, astra P1-2).
         merges = sorted(merges, key=lambda entry: entry.split("\t", 1)[0] not in limit.required)
+    own_published = False
     for entry in merges:
         merge, subject = entry.split("\t", 1)
         if limit is not None:
+            if merge not in limit.required and not own_published and scanned is not None:
+                own_published = True
+                _publish_own_merges(commit_report, scanned, limit)
             if limit.over() and merge not in limit.required:
                 limit.left += 1
                 continue
@@ -6556,6 +6584,8 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
                 close_confirmed_hidden(target, written, merge, production, stamp.date())
         if scanned is not None and merge not in waiting:
             scanned.finished.append((merge, short, tuple(dict.fromkeys(path for path, _ in routed))))
+    if limit is not None and not own_published and scanned is not None:
+        _publish_own_merges(commit_report, scanned, limit)
     if isinstance(selection, CompletedStep) and not matched_step:
         raise ChangeReviewError(f"{selection.merged}: no change waits for step {selection.step!r}; no row added")
     return rows

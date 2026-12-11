@@ -1321,6 +1321,8 @@ The text entry uses the line of the commit, or "No visible change: <why>", or th
 The scan reads the merges of its own run first, then the older merges.
 The scan starts no new older merge after half the publication deadline.
 It reports the number of older merges that it left for the next merge run.
+After the merges of its own run, the scan commits the lists and saves its record, then tells the merge run so.
+A deadline after that point is a warning, not a failure: the merge run finishes, and the next merge run reads the older merges.
 A review list that was not written, a failed fetch of main or an item link that was not saved fails the publication. The merge run does not finish.
 Before the push, the group stops when a saved item has no delivery record.
 A row that main got through another delivery completes only after each of its saved items has a delivery record and an entry.

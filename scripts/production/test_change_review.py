@@ -2837,6 +2837,24 @@ class ReadyListTests(ProducerFixture):
         self.assertEqual([row["Change"] for row in change_review.pending(self.listing)], ["Newest"])
         self.assertEqual((limit.read, limit.left), (1, 2))
 
+    def test_a_scan_commits_and_records_the_merges_of_its_run_before_older_merges(self) -> None:
+        """List 2607 harden (sdlc 12-11): a kill after this point keeps the merges of this run; older merges follow."""
+        shot = self.root / "shot.png"
+        _ = shot.write_bytes(b"fixture image")
+        identity = image_store.register_change(shot)
+        names = ("Oldest", "Middle", "Newest")
+        merges = [self.merge_change(f"Change-Review: {name} | Read | {name} result | image {identity}",
+                                    branch=f"{name.lower()}-branch") for name in names]
+        self.promote()
+        seen: list[tuple[list[str], int]] = []
+        limit = change_review.ScanLimit(float("inf"), frozenset({merges[-1]}))
+        limit.published = lambda: seen.append(([row["Change"] for row in change_review.pending(self.listing)],
+                                                limit.recorded))
+        _ = change_review.list_ready_rows(self.repo, self.doc, "integration", limit=limit)
+        self.assertEqual(seen, [(["Newest"], 1)])
+        self.assertEqual(sorted(row["Change"] for row in change_review.pending(self.listing)), sorted(names))
+        self.assertEqual((limit.read, limit.recorded, limit.left), (3, 3, 0))
+
     def test_list_ready_and_live_copy_images_page_ids_without_removing_the_sources(self) -> None:
         images = self.root / "links" / image_store.IMAGES_FOLDER
         single = self.root / "single.png"
