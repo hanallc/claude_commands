@@ -30,7 +30,7 @@ from scripts.review_links.test_page_question import FakeQuestionTransport, quest
 from scripts.production import (change_routing, delivery_state, investigation, list_exchange, repeat_rule,
                                 session_pane, staff, the_list, unrouted_alert)
 from scripts.review_links import go_ledger, list_page, serve, staff_names
-from scripts.review_links import answer_sources, change_page, question_record
+from scripts.review_links import answer_sources, change_page, decision_items, question_record
 from scripts.review_links import review_actions, review_events, review_items, review_page, send_hold
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.test_staff_names import without_role_colors
@@ -2224,6 +2224,21 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_list_shows_saved_actions_and_refreshes_until_delivery_ends(self) -> None:
+        item = self.add("Own actions", number=1)
+        self.check_studio_saved_actions(item)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_studio_proposal_ask_and_feedback_show_saved_words_and_later_updates(self) -> None:
+        proposal = self.root / "P1.md"
+        _ = proposal.write_text(
+            "---\nstatus: open\ntags: [proposal]\nstage: backlog\nproposal_id: P1\n---\n"
+            + "# Use smaller checks\n\nRun fewer checks.\n", encoding="utf-8")
+        destination = decision_items.file_proposal(proposal, staff.snapshot(), OWNER.id)
+        item = the_list.load(destination.keeper, f"L{destination.number}")
+        self.assertEqual(the_list.item_type(item), the_list.ItemType.PROPOSAL)
+        self.check_studio_saved_actions(item)
+
+    def check_studio_saved_actions(self, item: the_list.ListItem) -> None:
         steps = r'''
  const view=document.querySelector('[data-record-inline-view]');
  const detail=()=>view.querySelector('[data-record-inline-detail]');
@@ -2232,10 +2247,12 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
   dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
   await flush();
  };
- const html=detail().innerHTML;
- form.elements.words.value='Check the logs.';
+ const html=detail().innerHTML,words='Check the logs.';
+ const ask=ACTION==='question';
+ form.elements.words.value=words;
  form.elements.words.dispatchEvent(new Event('input'));
  submit(ACTION);
+ check(requests.at(-1).get('words')===words,'The request includes the words.');
  const body=words=>'<p>'+words+'</p>'+html;
  const fresh=(revision,words)=>{
   const page=list().cloneNode(true);
@@ -2244,8 +2261,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
   recordDetails(fresh).innerHTML=body(words);
   return studioFixtureMarkup(page);
  };
- const ask=ACTION==='question';
- const savedBody='Saved '+(ask ? 'question' : 'feedback')+'.';
+ const savedBody='Saved '+(ask ? 'question' : 'feedback')+': '+words;
  refreshMarkup=fresh('saved',savedBody);
  deliveryPending=true;
  const result={item_state:'Working',unread:'false',detail_revision:'saved',delivery_pending:true,delivery:'fixture-delivery'};
@@ -2262,13 +2278,14 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
  await refresh();
  check(pageReads===reads+2 && detail().textContent.includes('Delivery ended.'),
   'The next refresh applies the completed delivery result.');
-
+ refreshMarkup=fresh('later','A new owner update.');
+ await refresh();
+ check(detail().textContent.includes('A new owner update.'),'A later owner update appears in the open row.');
 '''
-        _ = self.add("Own actions", number=1)
         for action in ("tell", "question"):
             with self.subTest(action=action):
                 script = steps.replace("ACTION", json.dumps(action))
-                self.browser_action_sequence(script, reduced_motion=True, add_item=False)
+                self.browser_action_sequence(script, reduced_motion=True, add_item=False, open_number=item.number)
 
     def test_delivery_notices_color_staff_names_and_keep_the_recorded_words(self) -> None:
         item = self.add("Delivery notice")

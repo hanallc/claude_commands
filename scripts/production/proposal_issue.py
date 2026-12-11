@@ -1204,6 +1204,14 @@ def decision_file(path: Path, *, rule: str, crate: str, rule_blob: str, owner: s
             or DecisionNotFiled(path))
 
 
+def ensure_decision_list_report(path: Path, folder: Path, *, owner: staff.StaffId | None) -> None:
+    """Confirm the List row for a decision found in the production's folders."""
+    members = staff.snapshot()
+    if owner is None:
+        owner = _proposal_owner(folder, "", members)
+    _file_list_report(path, members, owner)
+
+
 def create(path: Path, project: str, short: str, proposed_by: str, tags: list[str],
            rule: str, crate: str, rule_blob: str, count: int, body: str, template: Path,
            today: date, proposed_ranking: str = "", rule_urls: tuple[str, ...] = (), *,
