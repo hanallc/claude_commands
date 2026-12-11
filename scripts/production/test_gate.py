@@ -56,6 +56,7 @@ from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.process_start import Gone, Started, Zombie, process_start
 from scripts.lib.socket_test_support import short_socket_address_examples
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import change_review, gate, promotion, staff
 from scripts.production.gate_modules import GateRefused, discover_test_modules
 from scripts.production.test_change_review import ProducerFixture
@@ -63,6 +64,7 @@ from scripts.production.staff_test_support import (
     build_fixture_sessions, fixture_member, fixture_unit_location, isolated_source_readers, isolated_staff_file, source_environment,
 )
 from scripts.production.gate_handoff_test_support import GATE_EVENTS, record_gate_event
+from scripts.production.change_review_test_support import fixture_list_items
 from scripts.production.gate_test_support import (
     FIXTURE_FOLDERS, MergeGateFixture, SUITE_MODULE, gate_suites, write_nightly_child_program,
 )
@@ -1304,6 +1306,8 @@ class MergeGateCheckpointTests(MergeGateFixture):
         self.environment.update(environment)
         _ = self.enterContext(cast(AbstractContextManager[object], mock.patch.dict(os.environ, environment)))
         _ = self.enterContext(isolated_source_readers())
+        # List 2607: the fixture changes go on List items L1 and L2 of this test's List.
+        fixture_list_items(self.environment, 1, 2, 3, 4)
 
     def review_producer(self, doc: Path) -> staff.StaffId:
         """Give the checkpoint unit a private staff record and a `.unit.toml` whose plan names its checkpoints."""
@@ -1398,6 +1402,61 @@ Path({str(marker)!r}).write_text(merge)
         admitted.assert_called_once()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(observed, ["fixture"])
+
+    def test_direct_checkpoint_gate_submits_its_recorded_delivery_item(self) -> None:
+        fixture_list_items(self.environment, 2467)
+        checkpoint = self.checkpoint_commit(
+            "Checkpoint work\n\nChange-Review: none — fixture\nChange-Review-Item: L2467")
+        self.environment.update(copies.item_environment(admission_records.MISSING_ITEM))
+        expected = admission_records.ItemRecord("L2467", "DELIVERY_RECORD")
+        assignment = placed("natedev")
+
+        @contextmanager
+        def admit(*_arguments: object, **_options: object) -> Generator[object]:
+            self.assertEqual(copies.inherited_job_item(), expected)
+            yield mock.Mock(spec=first_step.FirstStepAdmission, grant=first_step.InheritedGatePlacement(assignment))
+
+        def suites(*_arguments: object, **_options: object) -> gate.GateRun:
+            self.assertEqual(copies.inherited_job_item(), expected)
+            return gate.GateRun((), 0, 0, tests_reused=True)
+
+        with (mock.patch.object(gate, "run_suites", side_effect=suites) as run,
+              mock.patch.object(first_step, "gate_targets", return_value=caller_gate_targets(("natedev",))),
+              mock.patch.object(first_step, "admitted_run", side_effect=admit) as admitted,
+              mock.patch.object(gate, "current_gate_placement", side_effect=[gate.NO_GATE_ASSIGNMENT, assignment])):
+            result = self.run_gate("--phase", "2", checkpoint=checkpoint)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        admitted.assert_called_once()
+        run.assert_called_once()
+        self.assertIn("Change-Review-Item: L2467", self.git(self.checkout, "log", "-1", "--format=%B"))
+
+    def test_natedev_type_check_uses_the_configured_node_heap(self) -> None:
+        config = Path(self.environment["CONF_DIR"]) / "gate.conf"
+        _ = write_config_fixture(config, "type_checker_heap_mib=7168\n")
+        checker = self.bin / "node-options-checker"
+        self.write(checker, '#!/bin/sh\nprintf "%s\\n" "$NODE_OPTIONS" "0 errors, 0 warnings, 0 notes"\n')
+        checker.chmod(0o755)
+        self.environment["GATE_BASEDPYRIGHT"] = str(checker)
+        self.environment["NODE_OPTIONS"] = "--no-warnings"
+
+        result = self.run_gate("--types-only")
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("\n--no-warnings --max-old-space-size=7168\n", result.stdout)
+
+    def test_natedev_type_reservation_covers_the_configured_node_heap(self) -> None:
+        config = Path(self.environment["CONF_DIR"]) / "gate.conf"
+        _ = write_config_fixture(config, "type_checker_heap_mib=7168\n")
+        peaks = Path(self.environment["GATE_STATE_DIR"]) / "types_peak_mib.json"
+        gate.save_measures(peaks, {"scripts": 4500.0})
+
+        with mock.patch.object(gate.SampledRSSAdmission, "reserve", autospec=True,
+                               side_effect=gate.SampledRSSAdmission.reserve) as reserve:
+            result = self.run_gate("--types-only")
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        reserve.assert_called_once()
+        self.assertEqual(reserve.call_args.args[2], 7424)
 
     def test_only_a_main_checkpoint_push_submits_the_sweep(self) -> None:
         def publish_legacy(args: gate.GateArguments) -> Path:
@@ -1826,6 +1885,26 @@ gate.run_gate_suites = fail_suites
         self.assertIn("merge HEAD differs from origin merge branch", result.stderr)
         self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), merged)
         self.assertEqual(self.git(self.origin, "rev-parse", "integration"), self.base)
+
+    def test_the_gate_fetches_main_before_the_first_delivery_record(self) -> None:
+        from scripts.production import merge_records
+
+        calls: list[str] = []
+        fetch, record = gate.fetch_branches, merge_records.record_delivery
+
+        def fetched(repo: Path, *branches: str) -> None:
+            calls.extend(f"fetch {branch}" for branch in branches)
+            fetch(repo, *branches)
+
+        def recorded(*arguments: object, **options: object) -> object:
+            calls.append("record")
+            return record(*arguments, **options)  # pyright: ignore[reportArgumentType]
+
+        with (mock.patch.object(gate, "fetch_branches", side_effect=fetched),
+              mock.patch.object(merge_records, "record_delivery", side_effect=recorded)):
+            result = self.run_gate()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertLess(calls.index("fetch main"), calls.index("record"), calls)
 
     def test_checkpoint_retry_refuses_a_recorded_merge_for_another_checkpoint(self) -> None:
         with mock.patch.object(promotion, "push_integration", side_effect=GateRefused("injected push failure")):
@@ -2301,7 +2380,7 @@ gate.run_gate_suites = fail_suites
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         merged = self.git(self.checkout, "rev-parse", "--short=8", "HEAD")
         written = review.read_text(encoding="utf-8").splitlines()[-1]
-        rows = {f"| C8 | The grid fades gently | {day} · {merged} | not yet | Run `hana` in a natedev terminal. You see: The grid lines fade out farther away | {production} | {producer} | 012345abcdef |  |" for day in days}
+        rows = {f"| C8 | The grid fades gently | {day} · {merged} | not yet | Run `hana` in a natedev terminal. You see: The grid lines fade out farther away | {production} | {producer} | 012345abcdef | L2 |" for day in days}
         self.assertRegex(written, r"^\| C8 \| [^|]+ \| \d{4}-\d\d-\d\d \d\d:\d\d · ")
         self.assertIn(re.sub(r" \d\d:\d\d · ", " · ", written, count=1), rows)
         self.assertIn(f"Change review: {written}", result.stdout)
@@ -2365,17 +2444,20 @@ gate.run_gate_suites = fail_suites
         self.assertIn("pass --production <name>: the gate adds this merge's change-review rows to its list",
                       result.stderr)
 
-    def test_a_production_without_a_list_still_merges_a_checkpoint_with_its_line(self) -> None:
+    def test_a_production_without_a_list_refuses_the_merge_and_names_the_fix(self) -> None:
+        """Opus read tip 2c, point 1: no Change review line is no off switch; main does not move."""
         doc = self.checkout / "production.md"
         with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as stream:
             _ = stream.write(f"\n/{doc.name}\n")
         self.write(doc, "# Production\n")
         _ = self.review_producer(doc)
+        main = self.git(self.origin, "rev-parse", "main")
         checkpoint = self.checkpoint_commit("checkpoint(fixture): grid fades\n\nChange-Review: none — the gate script")
         result = self.run_gate("--promote", "--production", "fixture-showrunner", checkpoint=checkpoint)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("Change review: the production doc has no Change review line; no rows written",
-                      result.stdout)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("a change for an item and no change list for", result.stdout + result.stderr)
+        self.assertIn("Fix: give", result.stdout + result.stderr)
+        self.assertEqual(self.git(self.origin, "rev-parse", "main"), main)
 
 
     @gate_suites(*FIXTURE_FOLDERS)
@@ -2390,7 +2472,7 @@ gate.run_gate_suites = fail_suites
         self.assertEqual(self.git(self.checkout, "rev-list", "--parents", "-n", "1", "HEAD").split(),
                          [head, self.base, self.checkpoint])
         message = self.git(self.checkout, "log", "-1", "--format=%B")
-        self.assertIn(f"Merge fixture phase-2 ({self.checkpoint}) into integration", message)
+        self.assertIn(f"Merge fixture l2 ({self.checkpoint}) into integration", message)
         self.assertIn("Fixture checkpoint gate.", message)
         starts = [row for row in self.module_events() if row["event"] == "start"]
         self.assertCountEqual([(row["suite"], row["module"]) for row in starts],
@@ -2443,7 +2525,7 @@ gate.run_gate_suites = fail_suites
 
         arguments = ["--repo", str(self.checkout), "--merge-branch", "integration",
                      "--unit-branch", "unit-phase", "--checkpoint", self.checkpoint,
-                     "--previous-checkpoint", self.base, "--unit", "fixture", "--phase", "phase-2",
+                     "--previous-checkpoint", self.base, "--unit", "fixture", "--phase", "l2",
                      "--body", "Fixture checkpoint gate.",
                      "--main-repo", str(self.main),
                      "--ssh", str(self.bin / "ssh"), "--production", "quiet"]

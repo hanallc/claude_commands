@@ -212,6 +212,19 @@ class AgentsUsageTests(unittest.TestCase):
                 status = int(str(error.code))
         return status, output.getvalue(), errors.getvalue()
 
+    def test_duty_list_shows_unknown_duties_after_known_duties(self) -> None:
+        identity = StaffId("s00000000001")
+        row = staff.StaffRow(identity, "producer", "fixture", staff.StaffRoot(), current_session=identity,
+                             unknown_duties=("future-duty", "another-future-duty"))
+        with mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((row,))):
+            status, output, errors = self.invoke(["duty", "list"])
+        self.assertEqual((status, errors), (0, ""))
+        self.assertEqual(output.splitlines(), [
+            *(f"{duty}: no holder" for duty in staff.Duty),
+            f"future-duty: fixture ({identity}) (unknown to this copy)",
+            f"another-future-duty: fixture ({identity}) (unknown to this copy)",
+        ])
+
     def test_no_arguments_print_the_help_usage_and_exit_zero(self) -> None:
         empty = self.invoke([])
         self.assertEqual(empty[0], 0)
@@ -7194,7 +7207,7 @@ class UnitRenameTests(UnitRenameFixture):
                         return "probe-pane"
 
                     def capture_transport(command: list[str], *arguments: object, **options: object) -> subprocess.CompletedProcess[str]:
-                        if command[:2] == session_send.send_argv():
+                        if command[:2] == session_send.send_argv(urgent=False):
                             recipient = command[command.index("--to") + 1]
                             attempted.append(recipient)
                             if followup in {"first notice timeout", "rename again with pending notice"} and len(attempted) == 1:

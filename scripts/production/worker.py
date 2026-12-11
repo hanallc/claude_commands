@@ -884,9 +884,85 @@ def dispatch_receipt(row: staff.StaffRow, line: str, dispatch_id: str, *,
     return reply
 
 
+def _retained_worker_passes(row: staff.StaffRow, director: StaffId, runs: Iterable[Path]
+                            ) -> Generator[tuple[Path, dict[str, object]]]:
+    for run in runs:
+        state = worker_panes.run_state(run)
+        if state.get(unit_runs.OWNER_FIELD) != director:
+            continue
+        for passed in pass_recorder.retained_passes(state).values():
+            if passed.get("worker_id") == row.id:
+                yield run, passed
+
+
+@dataclass(frozen=True)
+class RetainedStoppedPass:
+    run: Path
+    passed: dict[str, object]
+    receipt: progress_history.StoppedPassReceipt
+
+
+class NoRetainedStoppedPass(Enum):
+    CURRENT_SLOT = "no retained stopped pass replaces the current slot"
+
+
+def retained_stopped_pass(row: staff.StaffRow, run: Path, passed: dict[str, object], record: staff.StaffSnapshot,
+                          ) -> RetainedStoppedPass | NoRetainedStoppedPass:
+    """Select a newer retained cancellation for the current worker session."""
+    parent = record.parent_of(row)
+    if parent is None or (passed and passed.get("status") != "interrupted"):
+        return NoRetainedStoppedPass.CURRENT_SLOT
+    # The run can contain only retained passes for this worker.
+    runs = _assignment_runs(record, parent.id, row, additional=(run,)).by_worker[row.id]
+    no_pass: dict[str, object] = {}
+    canceled_run, newer = max(_retained_worker_passes(row, parent.id, runs),
+        key=lambda entry: pass_recorder.number(entry[1].get("started_at")), default=(run, no_pass))
+    started = pass_recorder.number(passed.get("started_at"), float("inf") if passed else float("-inf"))
+    if newer.get("status") != "canceled" or pass_recorder.number(newer.get("started_at")) <= started:
+        return NoRetainedStoppedPass.CURRENT_SLOT
+    instance = newer.get("instance_id")
+    if not passed:
+        latest = progress_history.last_dispatch(row.id)
+        if not isinstance(latest, progress_history.RecordedDispatch) or latest.instance_id != instance:
+            return NoRetainedStoppedPass.CURRENT_SLOT
+    for receipt in progress_history.stopped_pass_receipts(canceled_run, row.id):
+        if receipt.instance_id == instance and receipt.worker_session and receipt.worker_session == row.current_session:
+            return RetainedStoppedPass(canceled_run, newer, receipt)
+    return NoRetainedStoppedPass.CURRENT_SLOT
+
+
+def _cancellation_supersedes_delivery(row: staff.StaffRow, run: Path,
+                                     delivery: pass_recorder.DispatchDelivery) -> bool:
+    record = staff.local_snapshot()
+    passed = worker_panes.worker_pass(row, run, record=record)
+    if passed.get("status") != "interrupted" or pass_recorder.dispatch_delivery(passed) != delivery:
+        return False
+    parent = record.parent_of(row)
+    if parent is None or not isinstance(worker_panes.observe_worker(parent.id, row, record), worker_panes.StoppedWorker):
+        return False
+    stopped = retained_stopped_pass(row, run, passed, record)
+    if not isinstance(stopped, RetainedStoppedPass):
+        return False
+    receipt = stopped.receipt
+    reply = dispatch_receipt(row, receipt.line, receipt.completion_id, run=stopped.run, require_transcript=True,
+                             pane_pass=receipt)
+    completion = progress_history.hook_completion(stopped.passed)
+    saved_reply = (isinstance(completion, progress_history.HookCompletion)
+                   and completion.stopped_reply is progress_history.StoppedReplyDisposition.SAVED
+                   and isinstance(_saved_reply_evidence(reply, completion.reply_file), worker_panes.CloseAllowed))
+    runs = _assignment_runs(record, parent.id, row, additional=(run,)).by_worker[row.id]
+    return (saved_reply or isinstance(reply, (DispatchNotSubmitted, DispatchSubmitted))) and all(
+        isinstance(progress_history.active_dispatch(row.id, directory, record=record), progress_history.NoActiveDispatch)
+        and not detached_runs.live_runs(directory / detached_runs.DETACHED_RUNS_DIR, row.name, identity=row.id)
+        for directory in runs
+    )
+
+
 def completion_close_evidence(row: staff.StaffRow, delivery: pass_recorder.DispatchDelivery, *,
                               run: Path, reply_file: str) -> worker_panes.CloseAllowed | worker_panes.Kept:
     receipt = dispatch_receipt(row, delivery.line, delivery.completion_id, run=run, require_transcript=True)
+    if isinstance(receipt, (DispatchNotSubmitted, DispatchSubmitted)) and _cancellation_supersedes_delivery(row, run, delivery):
+        return worker_panes.CloseAllowed()
     return _saved_reply_evidence(receipt, reply_file)
 
 
@@ -1515,6 +1591,9 @@ class CompletionNotices(Protocol):
                            pane: worker_panes.CloseCompletedPane | worker_panes.ReuseCompletedPane | worker_panes.KeepCompletedPane = worker_panes.CloseCompletedPane.CLOSE,
                            ) -> CompletionRecovery: ...
 
+    def recover_stopped_in_run(self, run: Path, identity: StaffId, *, hold: worker_panes.WorkerLockHold, pass_instance: str,
+                               ) -> CompletionRecovery: ...
+
     def retry_completed_notice(self, worker_name: str, parent: staff.StaffRow, run: Path,
                                passed: dict[str, object]) -> Callable[[], None]: ...
 
@@ -1668,6 +1747,7 @@ def _recover_stop_before_assignment(row: staff.StaffRow, record: staff.StaffSnap
 def admit_dispatch(parent: StaffId, name: WorkerName | progress_history.DispatchTargetAtUse, role: WorkerRole, prompt: Path, *,
                    session_dir: Path, slot: str, phase: str, launcher_command: list[str],
                    work: progress_history.DispatchWork, prompt_source: Path | bytes, record: staff.StaffSnapshot,
+                   dispatch_id: str = "", new_pass_instance_id: uuid.UUID | None = None,
                    lock: worker_panes.WorkerLockAtUse | worker_panes.WorkerLockHold = worker_panes.WorkerLockAtUse.ACQUIRE,
                    ) -> pass_recorder.DispatchSelection | ExitCode:
     """Check the proposed dispatch without changing files or sending a prompt."""
@@ -1675,6 +1755,30 @@ def admit_dispatch(parent: StaffId, name: WorkerName | progress_history.Dispatch
         prompt=prompt, launcher_command=launcher_command, work=work, target=name, prompt_source=prompt_source)
     if isinstance(selection, pass_recorder.ActiveDispatchPromptConflict):
         return _prompt_conflict(selection)
+    matched = selection.action
+    if dispatch_id or new_pass_instance_id is not None:
+        if (isinstance(matched, pass_recorder.MatchedDispatch)
+                and (new_pass_instance_id is None or str(new_pass_instance_id) == matched.instance_id)
+                and (not dispatch_id or dispatch_id in (
+                    matched.instance_id, worker_panes.stage_two_completion_id(matched.instance_id)))):
+            predecessor = selection.predecessor
+            assert isinstance(predecessor, pass_recorder.DispatchPredecessor)
+            if dispatch_id and dispatch_id != (predecessor.completion_id or matched.instance_id):
+                print("dispatch id differs from the recorded delivery", file=sys.stderr)
+                return ExitCode.REFUSED
+        else:
+            requested = new_pass_instance_id
+            if dispatch_id:
+                try:
+                    requested = uuid.UUID(dispatch_id)
+                except ValueError:
+                    print("dispatch id differs from the recorder pass", file=sys.stderr)
+                    return ExitCode.REFUSED
+                if str(requested) != dispatch_id:
+                    print("dispatch id must use the canonical UUID form", file=sys.stderr)
+                    return ExitCode.REFUSED
+            assert requested is not None
+            selection = replace(selection, action=pass_recorder.NewDispatchWithId(requested))
     # Under the lock, recovery precedes startup. Dispatch uses the startup observation.
     if isinstance(lock, worker_panes.WorkerLockHold) or isinstance(name, progress_history.DispatchTargetAtUse):
         return selection
@@ -1734,6 +1838,10 @@ def dispatch(parent: StaffId, name: WorkerName, role: WorkerRole, prompt: Path, 
              configuration: models_registry.LaunchModelConfiguration | None = None,
              ) -> DispatchSubmission | ExitCode:
     """Record the hook destinations, submit one prompt, and return at once."""
+    if dispatch_id and new_pass_instance_id is not None and dispatch_id not in (
+            str(new_pass_instance_id), worker_panes.stage_two_completion_id(str(new_pass_instance_id))):
+        print("dispatch id differs from the requested pass", file=sys.stderr)
+        return ExitCode.REFUSED
     record = staff.snapshot()
     owner = record.by_id(parent)
     if owner is None:
@@ -1784,7 +1892,8 @@ def dispatch(parent: StaffId, name: WorkerName, role: WorkerRole, prompt: Path, 
                 return ExitCode.REFUSED
         selection = admit_dispatch(parent, name, role, prompt, session_dir=session_dir, slot=slot, phase=phase,
             launcher_command=launcher_command, work=progress_history.DispatchWork(kind, lens, fix_pass),
-            prompt_source=prompt, record=record, lock=hold)
+            prompt_source=prompt, record=record, dispatch_id=dispatch_id, new_pass_instance_id=new_pass_instance_id,
+            lock=hold)
         if isinstance(selection, ExitCode):
             return selection
         matched = selection.action
@@ -1816,6 +1925,10 @@ def dispatch(parent: StaffId, name: WorkerName, role: WorkerRole, prompt: Path, 
         if dispatch_id and new_pass_instance_id is not None and is_test_role(owner.name) and (
                 row is None or not is_test_role(row.name)):
             print("The restored assignment has no current test worker", file=sys.stderr)
+            return ExitCode.REFUSED
+        if dispatch_id and isinstance(matched, pass_recorder.NewDispatchWithId) and (
+                is_test_role(owner.name) or row is not None and is_test_role(row.name)):
+            print("The test worker requires a verified dispatch restore", file=sys.stderr)
             return ExitCode.REFUSED
         fields = worker_panes.dispatch_run_fields(parent, session_dir, record=record)
         if isinstance(fields, worker_panes.AdmissionRefused):
@@ -1925,6 +2038,8 @@ def dispatch(parent: StaffId, name: WorkerName, role: WorkerRole, prompt: Path, 
             _ = cleanup.pop_all()
             _ = on_submission()
 
+        if isinstance(matched, pass_recorder.NewDispatchWithId):
+            new_pass_instance_id = matched.instance_id
         try:
             if enrolled and record_status:
                 _ = os.environ.pop(progress_history.ASSIGN_STATUS_FILE_ENV, None)
@@ -1939,9 +2054,6 @@ def dispatch(parent: StaffId, name: WorkerName, role: WorkerRole, prompt: Path, 
         finally:
             if enrolled and record_status:
                 os.environ[progress_history.ASSIGN_STATUS_FILE_ENV] = record_status
-        if dispatch_id and dispatch_id not in (instance, worker_panes.stage_two_completion_id(instance)):
-            print("dispatch id differs from the recorder pass", file=sys.stderr)
-            return ExitCode.REFUSED
         saved = pass_recorder.dispatch_delivery(worker_panes.worker_pass(started.row, session_dir))
         if not saved.line:
             dispatch_id = dispatch_id or instance
@@ -2223,6 +2335,13 @@ def _stopped_notice_settled(run: Path, instance: str) -> bool:
     from scripts.herdr import pass_notices
 
     return pass_notices.is_settled(run, instance, "stopped")
+
+
+def _stopped_notice_pending(run: Path, instance: str) -> bool:
+    from scripts.herdr import pass_notices
+
+    record = pass_notices.read(run, instance)
+    return record is not None and (notice := record.notices.get("stopped")) is not None and not notice.settled
 
 
 def _dispatch_failure_step(identity: StaffId, step: str, action: Callable[[], None]) -> bool:
@@ -2668,11 +2787,18 @@ def assign(parent: StaffId, role: WorkerRole, prompt: Path, *, session_dir: Path
            configuration: models_registry.LaunchModelConfiguration | None = None) -> DispatchSubmission | ExitCode:
     with ExitStack() as cleanup, ExitStack() as notices, ExitStack() as operations:
         record = staff.snapshot()
+        if not name and new_pass_instance_id is not None:
+            identity = progress_history.assignment_launch_worker_id(session_dir, new_pass_instance_id)
+            if not isinstance(identity, progress_history.AssignmentLaunchNotRecorded):
+                assigned = record.by_id(identity)
+                if assigned is not None and assigned.kind == "worker" and assigned.reports_to(parent):
+                    name = assigned.name
         if not name:
             source = prompt.resolve()
             selection = admit_dispatch(parent, progress_history.DispatchTargetAtUse.FROM_LAUNCHER, role, source,
                 session_dir=session_dir, slot=slot, phase=phase, launcher_command=launcher_command,
-                work=progress_history.DispatchWork(kind, lens, fix_pass), prompt_source=source, record=record)
+                work=progress_history.DispatchWork(kind, lens, fix_pass), prompt_source=source, record=record,
+                dispatch_id=dispatch_id, new_pass_instance_id=new_pass_instance_id)
             if isinstance(selection, ExitCode):
                 return selection
             if isinstance(selection.action, pass_recorder.MatchedDispatch):
@@ -3153,6 +3279,27 @@ def _end_refusal(row: staff.StaffRow, record: staff.StaffSnapshot, reason: str |
     return f"{text}. Run worker.py answer {row.name} --text TEXT from the {owner.name} session to ask the worker for the DONE."
 
 
+def _retained_cancellation_before_end(row: staff.StaffRow, director: staff.StaffRow, run: Path,
+                                      record: staff.StaffSnapshot, selected: RetainedStoppedPass | NoRetainedStoppedPass,
+                                      ) -> worker_panes.CloseAllowed | worker_panes.Kept:
+    runs = _assignment_runs(record, director.id, row, additional=(run,)).by_worker[row.id]
+    for directory, passed in _retained_worker_passes(row, director.id, runs):
+        if passed.get("status") != "canceled":
+            continue
+        instance = pass_recorder.string(passed.get("instance_id"))
+        if (isinstance(selected, RetainedStoppedPass) and directory == selected.run
+                and instance == selected.receipt.instance_id):
+            continue
+        completion = progress_history.hook_completion(passed)
+        if isinstance(completion, progress_history.HookCompletion) and completion.finished:
+            continue
+        if _stopped_notice_pending(directory, instance):
+            return worker_panes.Kept(f"the STOPPED notice for pass {instance} in {directory} is pending")
+        if isinstance(completion, progress_history.HookCompletion) and completion.outcome == "stopped":
+            return worker_panes.Kept(f"the completion hook for canceled pass {instance} in {directory} is unfinished")
+    return worker_panes.CloseAllowed()
+
+
 def end(parent: StaffId, name: WorkerName, *,
         lock: worker_panes.WorkerLockHold | worker_panes.WorkerLockAtUse = worker_panes.WorkerLockAtUse.ACQUIRE,
         retire: bool = True, expected_worker: StaffId | WorkerIdAtUse = WorkerIdAtUse.BY_NAME) -> ExitCode:
@@ -3178,9 +3325,17 @@ def end(parent: StaffId, name: WorkerName, *,
         if retire and director is not None:
             run = worker_panes.worker_run(row, record=record)
             passed = worker_panes.worker_pass(row, run, record=record)
-            delivery = pass_recorder.dispatch_delivery(passed)
-            completion = progress_history.hook_completion(passed)
+            selected = NoRetainedStoppedPass.CURRENT_SLOT
             try:
+                selected = retained_stopped_pass(row, run, passed, record)
+                retained = _retained_cancellation_before_end(row, director, run, record, selected)
+                if isinstance(retained, worker_panes.Kept):
+                    print(f"{row.name}: {retained.blocker}", file=sys.stderr)
+                    return ExitCode.KEPT
+                if isinstance(selected, RetainedStoppedPass):
+                    run, passed = selected.run, selected.passed
+                delivery = pass_recorder.dispatch_delivery(passed)
+                completion = progress_history.hook_completion(passed)
                 receipt = (dispatch_receipt(row, delivery.line, delivery.completion_id, run=run, require_transcript=True)
                            if passed.get("status") in ("active", "refused") and delivery.line else DispatchNotSubmitted())
                 if (isinstance(completion, progress_history.NoHookCompletion)
@@ -3205,9 +3360,14 @@ def end(parent: StaffId, name: WorkerName, *,
                 canceled_without_hook = (passed.get("status") == "canceled"
                                          and isinstance(completion, progress_history.NoHookCompletion))
                 if unfinished or canceled_without_hook or isinstance(receipt, DispatchComplete):
-                    recovery = _completion_notices().recover_completion(row, director, run, hold, record=record)
                     instance = passed.get("instance_id")
-                    delivered_stop = (recovery is CompletionRecovery.WAITING_ON_REPLY
+                    if isinstance(selected, RetainedStoppedPass):
+                        recovery = _completion_notices().recover_stopped_in_run(run, row.id, hold=hold,
+                                                                               pass_instance=selected.receipt.instance_id)
+                    else:
+                        recovery = _completion_notices().recover_completion(row, director, run, hold, record=record)
+                    delivered_stop = (not isinstance(selected, RetainedStoppedPass)
+                                      and recovery is CompletionRecovery.WAITING_ON_REPLY
                                       and isinstance(completion, progress_history.HookCompletion)
                                       and completion.outcome == "stopped" and passed.get("status") == "canceled"
                                       and isinstance(instance, str)
@@ -3217,7 +3377,9 @@ def end(parent: StaffId, name: WorkerName, *,
                             and not delivered_stop and not no_late_reply):
                         reason: str | CompletionRecovery = recovery
                         if recovery is CompletionRecovery.PENDING_CLOSE:
-                            saved = progress_history.hook_completion(worker_panes.worker_pass(row, run))
+                            latest = (progress_history.pass_for_finalization(run, selected.receipt.instance_id)
+                                      if isinstance(selected, RetainedStoppedPass) else worker_panes.worker_pass(row, run))
+                            saved = progress_history.hook_completion(latest)
                             if isinstance(saved, progress_history.HookCompletion) and saved.details:
                                 detail = " ".join(saved.details[-1].splitlines())
                                 reason = f"{recovery.value}: {detail}"
@@ -3225,7 +3387,11 @@ def end(parent: StaffId, name: WorkerName, *,
                         return ExitCode.KEPT
             except (OSError, ValueError, recorder_state.OldRecorderState, herdr_types.HerdrFailure, subprocess.SubprocessError,
                     staff.StaffRefused, staff.StaffUnreadable) as error:
-                print(f"{row.name}: completion recovery failed: {' '.join(str(error).splitlines())}", file=sys.stderr)
+                action = "completion recovery"
+                with suppress(OSError, ValueError):
+                    if isinstance(selected, RetainedStoppedPass) and _stopped_notice_pending(run, selected.receipt.instance_id):
+                        action = f"the STOPPED notice for pass {selected.receipt.instance_id} in {run}"
+                print(f"{row.name}: {action} failed: {' '.join(str(error).splitlines())}", file=sys.stderr)
                 return ExitCode.KEPT
         if recovery is not CompletionRecovery.RECOVERED:
             # A dead worker sends no DONE: a stopped pane closes when that wait is its only hold.
@@ -3267,7 +3433,12 @@ def resume_step(row: staff.StaffRow, dispatch: progress_history.ActiveDispatch, 
     """Use the transcript receipt to select one step for every resume path."""
     receipt = resume_receipt(row, dispatch, run=run)
     if isinstance(receipt, DispatchNotSubmitted):
-        return UnsubmittedAssignment(dispatch.instance_id, dispatch.launcher_command)
+        command = dispatch.launcher_command
+        if len(command) > 1 and command[0] == "bash" and Path(command[1]).name == "assign.sh":
+            passed = worker_panes.worker_pass(row, run)
+            if passed.get("instance_id") == dispatch.instance_id and passed.get("dispatch_kind") == "assign":
+                command += ("--retry-pass", dispatch.instance_id, "--session-dir", str(run.absolute()))
+        return UnsubmittedAssignment(dispatch.instance_id, command)
     if isinstance(receipt, (DispatchSubmitted, DispatchAwaitingReply)):
         return BusyPass(dispatch.instance_id)
     return receipt if isinstance(receipt, DispatchEvidenceUnknown) else NO_OWN_PASS
@@ -4251,7 +4422,7 @@ def list_all_workers(record: staff.StaffSnapshot, *, selection: WorkerFilter = W
                 if pane != "-":
                     item["pane"] = pane
             if _waiting_on_done(row, detached, record):
-                item["waiting_on"] = "transcript verification"
+                item["waiting_on"] = "worker DONE"
             elif parked or not as_json:
                 item["waiting_on"] = _waiting_on(row, detached)
             listing.append(item)
@@ -4323,7 +4494,7 @@ def list_workers(parent: StaffId, record: staff.StaffSnapshot, *, as_json: bool 
                 fields["list_activity"] = (dispatch.role if isinstance(dispatch, progress_history.RecordedDispatch)
                                            and dispatch.status in ("active", "refused") else fields["role"])
             if _waiting_on_done(state.row, detached, record):
-                fields["waiting_on"] = "transcript verification"
+                fields["waiting_on"] = "worker DONE"
             elif parked or not as_json:
                 fields["waiting_on"] = _waiting_on(state.row, detached)
             listing.append(fields)

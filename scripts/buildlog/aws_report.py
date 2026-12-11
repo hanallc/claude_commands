@@ -85,8 +85,7 @@ def gate_type_report(directory: Path, day: str, days: int, *,
     end = datetime.fromisoformat(day).replace(tzinfo=UTC) + timedelta(days=1)
     start = end - timedelta(days=days)
     book = ledger.CostLedger(directory)
-    with ledger.read_only_gate_launches():
-        measured = run_cost.gate_runs(book, start, end, conf.read_or_repository('aws_target').text('region'))
+    measured = run_cost.gate_runs(book, start, end, conf.read_or_repository('aws_target').text('region'))
     runs, omitted, fallbacks = measured.runs, measured.omitted, measured.fallbacks
     kinds = run_cost.KINDS
     if isinstance(settlement, run_cost.UseAccountBillSettlementPolicy):

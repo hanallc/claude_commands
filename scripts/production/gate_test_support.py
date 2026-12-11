@@ -40,6 +40,7 @@ from scripts.lint import memory_admit, sweep
 from scripts.lint.memory_test_support import config_environment, fake_memory_readings, write_config_fixture
 from scripts.production import change_review, gate, showrunners, staff, unit_lookup
 from scripts.production.checkpoint_gate import PromotionCiPolicy
+from scripts.production.change_review_test_support import fixture_list_items
 from scripts.production.staff_test_support import build_fixture_sessions, fixture_member, isolated_staff_file
 from scripts.production.cli_fixture import invoke_cli
 from scripts.test_times.gate_record import GateRunRecord
@@ -587,7 +588,7 @@ class MergeGateFixture(unittest.TestCase):
         self.configure_gate("program_first_peak_gib.gate=4\n")
         # The fixture tree has few sources. Extraction in the gate process costs less than
         # nine spawned workers; test_affected_modules covers the worker pool.
-        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "gate.conf", "affected.extract.processes=1\n")
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "gate.conf", "affected_tests.extract.processes=1\n")
         seed = self.fixture_seeds[folders]
         self.base, self.checkpoint = seed.base, seed.checkpoint
         if restart_admission:
@@ -704,6 +705,9 @@ class MergeGateFixture(unittest.TestCase):
             descriptor = os.open(self.environment["BUILDLOG_JOBSERVER_FIFO"], os.O_RDWR | os.O_NONBLOCK)
             self.addCleanup(os.close, descriptor)
             _ = os.write(descriptor, b"+" * 31)
+            # List 2607: the fixture changes go on List items L1 and L2; the List lives under this case's root.
+            with isolated_staff_file(Path(self.environment["STAFF_FILE"]), self.environment):
+                fixture_list_items(self.environment, 1, 2, 3, 4)
 
     def jobserver_tokens(self) -> bytes:
         """Read the private pool without changing the available slots."""
@@ -817,8 +821,9 @@ class MergeGateFixture(unittest.TestCase):
                 VALUES (?, '2000-01-01', 'gate', ?, ?, 0, 0, 'full', 1000000)""",
                 [(f"fixture-normal-{jobs}", vcpus, jobs) for jobs in range(1, vcpus + 1)]).close()
         (self.root / "home").mkdir()
-        # A production with no Change review line: a gate always names one, and these write no rows.
-        self.write(self.quiet_production, "# Quiet production\n")
+        # A gate always names a production. List 2607: a merge with a change for an item needs a change list,
+        # so the fixture production has one, found from its showrunner, and the List has the fixture items.
+        self.write(self.quiet_production, "# Quiet production\n\n- **Change review:**\n")
         with isolated_staff_file(Path(self.environment["STAFF_FILE"]), self.environment):
             _ = fixture_member("showrunner", name="quiet", doc=staff.LiveDoc(remote.local_machine(), self.quiet_production))
         _ = self.git(self.root, "init", "--bare", str(self.origin))
@@ -908,7 +913,7 @@ class MergeGateFixture(unittest.TestCase):
              "--merge-branch", "integration", "--unit-branch", "unit-phase",
              "--checkpoint", checkpoint or self.checkpoint,
              "--previous-checkpoint", previous or self.base,
-             "--unit", "fixture", "--phase", "phase-2",
+             "--unit", "fixture", "--phase", "l2",
              "--body", "Fixture checkpoint gate.",
              "--main-repo", str(self.main),
              "--ssh", str(self.bin / "ssh"),
@@ -1055,8 +1060,12 @@ class MergeGateFixture(unittest.TestCase):
         with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as stream:
             _ = stream.write(f"\n/{doc.name}\n")
         self.write(doc, f"# p\n\n## Production Context\n\n- **Change review:** `{review}`\n")
+        # The quiet production merges into the same branch. With a list of its own it would take this merge.
+        self.write(self.quiet_production, "# Quiet production\n")
         with isolated_staff_file(Path(self.environment["STAFF_FILE"]), self.environment):
             _ = fixture_member("showrunner", name="fixture-showrunner", doc=staff.LiveDoc(remote.local_machine(), doc))
+            # The fixture unit runs phase l2, so its change goes on List item L2.
+            fixture_list_items(self.environment, 2)
         return review, doc
 
     def save_ci_receipt(self, tip: str, *, production: str = "quiet",

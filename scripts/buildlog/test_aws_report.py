@@ -208,7 +208,10 @@ class AwsReportTests(MeasurementFixture):
             state.gate_reservations.append(closed)
         before = self.render()
         self.assertIn('1 gate runs.', before)
-        self.assertTrue(book.migrate_history(aws_config.read_settings(self.settings), NOW))
+        staging = self.root / 'compact'
+        book.stage_gate_start(staging, self.settings, NOW)
+        for name in (ledger.GATE_BOOKING_HISTORY_NAME, book.path.name):
+            _ = (staging / name).replace(self.state / name)
         self.assertEqual(self.render(), before)
 
     def test_aws_section_groups_bill_and_today_estimate_with_notes(self) -> None:

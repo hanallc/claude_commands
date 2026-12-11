@@ -65,17 +65,21 @@ class ScalerChildTests(unittest.TestCase):
             _ = child.read(SuiteMode.GATE)
 
     def test_a_child_without_an_answer_in_the_limit_ends_and_the_next_reading_starts_a_new_child(self) -> None:
-        child = ScalerChild(__name__, answer_limit=lambda: SHORT_ANSWER_LIMIT_SECONDS)
+        # Only the silent request gets the short limit: under load, a new child can take longer than it to start.
+        limit = [ANSWER_LIMIT_SECONDS]
+        child = ScalerChild(__name__, answer_limit=lambda: limit[0])
         try:
             self.assertEqual(child.read(SuiteMode.TARGETED), placement.TemporaryExclusion(TARGETED_FULL))
             silent = child.availability.process
             assert silent is not None
+            limit[0] = SHORT_ANSWER_LIMIT_SECONDS
             started = time.monotonic()
             with self.assertRaises(ScalerReadingFailed) as failed:
                 _ = child.read(SuiteMode.GATE, OutsideDailyLimit("nate: test"))
             self.assertLess(time.monotonic() - started, SHORT_ANSWER_LIMIT_SECONDS * 10)
             self.assertEqual(str(failed.exception), no_answer_in(SHORT_ANSWER_LIMIT_SECONDS))
             self.assertIsNotNone(silent.poll())
+            limit[0] = ANSWER_LIMIT_SECONDS
             self.assertEqual(child.read(SuiteMode.TARGETED), placement.TemporaryExclusion(TARGETED_FULL))
             self.assertIsNot(child.availability.process, silent)
         finally:
@@ -170,7 +174,8 @@ class ScalerChildTests(unittest.TestCase):
                 with mock.patch.object(ledger.GateSpendingReader, 'gate_booking_refusal', write_during_check):
                     for _ in range(3):
                         self.assertEqual(aws_gate_spending((), now, spending_reader=reader), changed)
-                self.assertEqual(len(writes), 3)
+                    self.assertEqual(aws_gate_spending((), now), changed)
+                self.assertEqual(len(writes), 4)
                 self.assertEqual(aws_gate_spending((), now, spending_reader=reader), placement.AllowedHost())
                 with book.transaction() as state:
                     state.gate_reservations.append(ledger.GateReservation('open', now, now + 3600,

@@ -80,7 +80,6 @@ from scripts.lib.folder_publication import (
     WorktreeOutput as WorktreeOutput,
     gate_root_for as gate_root_for,
     hold_publication_names as hold_publication_names,
-    keep_host_folder_settings as keep_host_folder_settings,
     linux_mounts as linux_mounts,
     live_build_root as live_build_root,
     parse_resolved_form as parse_resolved_form,
@@ -7142,12 +7141,12 @@ def _recover_staged_folder(path: Path, parent: AuthorizedRemovalParent, *, wait:
             return False
 
 
-def sweep_temporary_build_folders(parent: Path, *, wait: bool = True) -> None:
+def sweep_temporary_build_folders(parent: Path, *, wait: bool = True,
+                                  root: Path | UseConfiguredValue = UseConfiguredValue.CURRENT) -> None:
     """Remove free allocations in a parent reserved for temporary maker folders.
     With wait False, a held folder costs one lock try, not the probe wait."""
     try:
-        root: Path | UseConfiguredValue = UseConfiguredValue.CURRENT
-        if parent.name == TEST_RUNS_NAME:
+        if root is UseConfiguredValue.CURRENT and parent.name == TEST_RUNS_NAME:
             inherited = inherited_temporary_parent().resolve()
             test_root = _test_run_temporary_root(inherited)
             if test_root != inherited and parent.absolute() == test_root / TEST_RUNS_NAME:
@@ -7549,6 +7548,21 @@ def main(argv: Sequence[str]) -> int:
                 _release_build_folder(path, descriptor=descriptor)
 
 
+def _prune_roots(*, apply: bool) -> int:
+    """Print each missing root record and drop it with --apply (List 2635)."""
+    host = folder_publication.publication_digest((socket.gethostname(),))
+    state = folder_publication.account_publication_state(host)
+    verdicts = folder_publication.prune_missing_roots(state, apply=apply)
+    present = sum(verdict.reason == "present" for verdict in verdicts)
+    print(f"{state / 'roots.json'}: {len(verdicts)} roots, {present} present")
+    for verdict in verdicts:
+        if verdict.reason != "present":
+            print(f"{'drop' if verdict.dropped else 'keep'} {verdict.root}: {verdict.reason}")
+    dropped = sum(verdict.dropped for verdict in verdicts)
+    print(f"dropped {dropped}" if apply else f"dry run: {dropped} to drop; nothing written")
+    return 0
+
+
 def _command(argv: Sequence[str]) -> int:
     import argparse
 
@@ -7600,8 +7614,13 @@ def _command(argv: Sequence[str]) -> int:
     _ = pin.add_argument("--phase", choices=("attached", "setup", "sweep"), default="attached")
     run_temp = commands.add_parser("run-temp-path")
     _ = run_temp.add_argument("run", type=Path)
+    prune_roots = commands.add_parser("prune-roots", help="drop the root records of missing roots with no held name")
+    _ = prune_roots.add_argument("--apply", action="store_true", help="write the change; without it, a dry run")
     per_unit = commands.add_parser("require-per-unit")
     _ = per_unit.add_argument("machine")
+    prune_locks = commands.add_parser("prune-locks", help="count the unheld publication lock files; --apply removes them")
+    _ = prune_locks.add_argument("--apply", action="store_true")
+    _ = prune_locks.add_argument("--limit", type=int, help="stop after this many unheld files in each state")
     run = commands.add_parser("run")
     _ = run.add_argument("--owner", default="")
     _ = run.add_argument("--showrunner", default="")
@@ -7680,6 +7699,14 @@ def _command(argv: Sequence[str]) -> int:
             if removal is not FolderRemovalResult.REMOVED:
                 print(f"build folders: {path}: {removal.value}", file=sys.stderr)
                 return 1
+            return 0
+        if command == "prune-roots":
+            return _prune_roots(apply=cast(bool, args.apply))
+        if command == "prune-locks":
+            for pruned in folder_publication.prune_account_locks(apply=cast(bool, args.apply),
+                                                                  limit=cast(int | None, args.limit)):
+                verb = "removed" if cast(bool, args.apply) else "unheld"
+                print(f"{pruned.state}: {verb} {pruned.unheld}, held {pruned.held}")
             return 0
         if command == "run-temp-path":
             from scripts.lib import unit_runs

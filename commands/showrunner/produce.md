@@ -103,9 +103,8 @@ The question form for every question to the user is defined by this import:
 
 @~/.claude/docs/question_template.md
 
-Your text to nate while he is away follows this import:
-
-@~/.claude/docs/idle_update.md
+When you wait for nate, let the List carry the result.
+When you have no text for nate, end the turn with `—` alone.
 
 ---
 
@@ -217,8 +216,8 @@ Your text to nate while he is away follows this import:
   - Send the user's words to the child showrunner for that production with `send.py`.
     Begin with `From the user (via <your name>): `.
     The child showrunner relays the words to its unit or its child showrunner.
-  - **An item for the user**, when you are not the root, is asked in your own
-    reply as always and set in your own `open_for_user`: your own count and
+  - **An item for the user**, when you are not the root, is set in your own
+    `open_for_user` and asked in your own reply when nate writes to you: your own count and
     `/next` show it. Do not send it to the root, which shows only its own
     production (user, 2026-10-27). Clear it the moment it is answered or no
     longer needed, wherever the answer came from, the user typing in your own
@@ -316,13 +315,12 @@ Your text to nate while he is away follows this import:
     choice only the user knows the answer to (what the product should do,
     their priorities, what they intend, and their taste where the guide is
     silent, <DesignAuthority/>). Never bring them a choice you can settle.
-- **Open questions.** Ask the user each question once, in full, in the reply
-  where it first comes up (in idle update mode, the short form of <IdleUpdate/>), in the question form imported above <Throughout/>. Set it
-  in `open_for_user` in that turn (**Open-questions list** below). After that turn no reply
-  restates the question or its choices; the full item after he says the word in idle update mode is not a restatement. The user sees only their count n, where n counts every `OUTSTANDING` item now due: everything that
-  waits on the user, a step only they can run included. n counts this
-  production's items only; the showrunners below count theirs
-  (**Nested showrunners** above).
+- **Open questions.** Add each new question to `open_for_user` (**Open-questions list** below).
+  When nate writes, ask the first due question once in full, in the form above <Throughout/>; the List keeps the rest.
+  While nate is away, the List carries the question; the turn ends with `—` alone.
+  The status line gives the count of `OUTSTANDING` items due now.
+  Include steps that only the user can do.
+  Count only this production's items. Child showrunners count their items (**Nested showrunners** above).
   Use the producer route in **Designs and add-ons** for design questions.
   File other questions from unit directors with `/showrunner:question`.
   Keep those questions out of replies to the user.
@@ -574,6 +572,7 @@ Routing arrivals and ordering that queue are the showrunner's calls.
 <MergeCheckpoint>
 Input: the unit, phase, hash, shots, and `review trial:` line from its notice.
 Read the phase start time from the unit's `phase_started` record in `progress_history`.
+Read the gate result from buildlog `gate_runs` by the hash, not from a log path.
 
 The showrunner first judges the following points. A held judgment returns the
 notice to the unit director before any merge command runs:
@@ -612,26 +611,27 @@ notice to the unit director before any merge command runs:
    rule and the fix, and do not merge. Never ask the user whether a visible
    defect matters. User rule 2026-10-01 (nightly review): the unit judges its
    own shots before it moves on, so holds are not found after it has.
-4. **Producer code review.** A change that carries a top item waits for
-   <ProducerCodeReview/>. Merge it only after its producer answers `reviewed, go`.
-5. **Run the checkpoint.** Name the production whose repo holds the checkpoint as the destination.
+4. **Queue the checkpoint.** Name the production whose repo holds the checkpoint as the destination.
    Give the order to a merge unit that serves the destination under `commands/unit/merge.md`.
    Use a merge unit under the destination's showrunner or one of its ancestors.
-   Without a merge unit, start a detached run:
-   `~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py start --session-dir "<STATE_DIR>"
-   --label "merge <unit> phase <phase>" -- ~/.claude/scripts/lib/py
-   ~/.claude/scripts/production/merge_checkpoint.py --production
-   <destination production> <unit> <phase> <hash> --started <ISO>
-   --review-trial "<the complete review trial: line>"
-   --delivers "<one line of what the phase delivers>"`.
-   Group pending notices by destination production.
-   Use one batch file per destination. Keep its notices in arrival order.
-   Write each item's arguments after `--production` as shell words on a separate line in `<file>`.
-   Use the same detached start for `merge_checkpoint.py --production <destination production> --batch <file>`.
+   Queue each checkpoint with `land_queue.py add "<label>" --invocation "<arguments after --production NAME>" --destination <production> --branch <branch> --policy <policy>`.
+   Start the invocation with `<unit> <phase> <hash> --started <ISO> --review-trial <line> --delivers <summary>`.
+   Give the List item with `--item` and include `--list-item` in the invocation.
+   Convert each free old row with `land_queue.py migrate --label "<label>" --destination <production> --branch <branch> --policy <policy>`.
+   Add `--invocation "<checkpoint arguments>"` for an old row with one commit and no batch file.
+   `migrate` refuses an old row with several explicit commits and no batch file and keeps the row.
+   Run `list` to get the split labels and record approval for each exact commit.
+   Use `add --replace` for a free row with a new checkpoint.
+   Use `withdraw` to remove a free row. Wait for a claimed group to finish before adding its replacement.
+5. **No producer go.** No row waits for a producer go. The line claims, tests and merges each row without one.
+   nate, Dec 11 (List 2467): "the code fix needs to be put out to production now without waiting".
+6. **Run the checkpoint.**
+   Follow <MergeQueue/> in `commands/unit/merge.md` to dispatch the line.
+   Without a merge unit, start its command with `detached_runs.py start --session-dir <STATE_DIR> -- <command>`.
    Stop a detached merge with `detached_runs.py stop --reason "<why>" <record>`.
    A showrunner can always stop its own merge batch.
    Keep each item's flags on its line.
-   Use single commands for `--bump` and child handoffs.
+   Set `--bump` on a bump row. Use single commands for child handoffs.
    Add one `--trailer <line>` per required attribution line. Use
    `--regime trial` if the broad review used the craft lens. The default regime is `after`.
    Use `--holds <K>` for the number of held checkpoints in this phase.
@@ -652,9 +652,7 @@ notice to the unit director before any merge command runs:
    in a detached clone in the background; red goes to the unit and the
    showrunner, green to the showrunner. It refuses `--shrink`, `--as-built`
    and `--from-child`. The script checks ancestry, origin, scope, conflicts, and overlaps before it merges.
-   A single checkpoint reruns red packages. A fresh batch can drop one row after module probes prove its failure.
-   If a survivor rebuild stops before publication, resend the same full batch.
-   Return every stopped row to its requester. Proceed with the next queued item.
+   A group bisects red results and publishes each green part. Follow its recorded holds and returns.
    Read the `send <unit>:` lines on every exit, including exit 0. Send each line to its unit director.
    A `merge director:` line names red tests or modules that are red on the
    base without the checkpoint. It goes to the merge director, who repairs
@@ -724,13 +722,11 @@ each item in its `related_to` and `blocked_by`.
    send its producer one message in the same turn. Give the item number, the
    repo or worktree path, the branch, the base hash, the tip hash, and one line
    on what changed.
+   If the producer's session is unavailable, send the change to Morty.
+   Morty reviews in the producer's place.
 2. **Wait in the line.** The review runs while the change waits in the merge
    line. Do not hold its test run for the review.
-3. **Merge on the answer.** Merge the change only after the producer answers
-   `reviewed, go`. Only the producer answers; a peer word for it is not the answer.
-   If the producer's session is not live, send the change to morty. morty
-   reviews in its place.
-4. **Findings.** Findings come to you. Decide the repair and send it to the unit.
+3. **Findings.** Findings come to you. Decide the repair and send it to the unit.
    Send the repaired change to the producer again, with the new tip hash and
    the changed files only.
 </ProducerCodeReview>

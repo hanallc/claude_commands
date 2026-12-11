@@ -95,16 +95,19 @@ If notice delivery fails, the assign returns uncertain and reports the pending n
 A replacement for a failed pass starts after the hook delivers the pending notice.
 The recorder gives the replacement a new pass id even when the assignment inputs match.
 
-A dispatch retry matches the slot, phase, role, prompt path, launcher arguments, and saved prompt content digest.
+Each assign call takes a new pass id before submission, so a repeat of a completed dispatch submits its prompt again.
+A dispatch match uses the slot, phase, role, prompt path, launcher arguments, and saved prompt content digest.
 The pass records the digest before submission.
 Changed content at the same prompt path starts a new pass after completion.
 With an active pass, changed content returns busy and names that pass without printing `submitted`.
 This refusal applies when the launcher arguments change.
 The recorder repeats the content check under its lock before it changes the pass.
 The intentional second review stage keeps its existing pass across its separate prompt path.
-An identical rerun of a completed dispatch uses the saved pass notice.
+Only `worker.py restore` retries a recorded assign pass.
+When the pane has no receipt of the prompt, restore reruns the saved `assign.sh` command with `--retry-pass <pass id>`.
+The retry submits the saved prompt once, and refuses when the recorded assignment or prompt changed.
+An identical rerun of a completed managed Astra review uses the saved pass notice.
 It saves the reply without typing another prompt.
-This rule also applies to a completed managed Astra review.
 The saved completion includes the reason and pane for a close anomaly.
 A completed rerun sets its status file to `done` before it checks the notice.
 A replay of a settled hook event sends no second message.
@@ -200,7 +203,7 @@ Reap uses `result_push_retry_seconds` in `detached_runs.conf` as the minimum int
 Reap also checks pending verification for workers that have no detached runs.
 The hook can submit a finished result while verification remains pending.
 Verification continues until completion or a pass or stage change.
-The `worker.py list` command shows `transcript verification` while the pass waits.
+The `worker.py list` command shows `worker DONE` while the pass waits for the worker's DONE line.
 Recovery requires an occurrence cursor before it accepts a saved DONE.
 The hook checks command exits separately from result delivery.
 A live detached run holds DONE.
@@ -909,7 +912,7 @@ After the stop or recorder cancellation, the normal close path closes the idle p
 Restore can close the same idle pane while a stopped reply remains pending.
 A closed or stopped pane sends no DONE, so it ends the stopped reply wait for restore, `end`, and assignment.
 An unconfirmed result stops holding the pass after its alert is sent, when the open pane is idle and its transcript has no entry after the submit. The result is never sent twice; a late arrival reaches the worker once.
-`end` also closes a stopped pane whose only hold is the DONE wait of an interrupted pass; a live run still keeps it.
+`end` can close an idle or stopped pane after an interrupted pass if no live run holds it.
 Restore skips a finished result marked `already delivered` with no receipt: the transcript proved that delivery.
 The pane close keeps the staff row and native conversation.
 The close checks the current pass under the worker lock after the recorder releases its lock.
@@ -1070,8 +1073,8 @@ Detached command records retain their own process and working directory checks.
 The completion hook closes a worker pane after DONE.
 An immediate repair or phase dispatch can retain the pane.
 A canceled pass permits closure when the agent is idle and no live run holds the pane.
-An interrupted pass keeps its pane until the saved stage receipt and reply match.
-Pruning uses the same receipt and reply for results from the current pass.
+An interrupted pass permits closure under the same conditions before the matching DONE arrives.
+Pruning checks the saved receipt and reply for results from the current pass.
 A finished hook permits closure of an idle pane after pruning removes the detached run records.
 An idle worker parks when its pass waits only on live runs that name the pass.
 Parking closes the pane and keeps the pass, launch settings, and conversation.
