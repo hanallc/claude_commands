@@ -838,6 +838,10 @@ def gate_step_supervisor(run: GateRunCandidate, pid: int, start: str) -> bool:
         return False
     supervisor = owner_path.parent.parent / "direct" / "verify_wait_child.sh"
     script, arguments = command
+    if arguments and arguments[0] == "--watch-owner":
+        if tuple(arguments[1:3]) != (str(run.row_pid), run.row_start):
+            return False
+        arguments = arguments[3:]
     return (owner_path.name == "copies.py" and script == str(supervisor)
             and len(arguments) >= 5 and arguments[1] in ("0", "1")
             and all(word.isdecimal() for word in arguments[2:4]) and command_program(arguments[4:]) == "gate.py")

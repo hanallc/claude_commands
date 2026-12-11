@@ -19,27 +19,49 @@ class CopyGateStopTests(unittest.TestCase):
         direct = scripts / "direct"
         direct.mkdir(parents=True)
         supervisor = direct / "verify_wait_child.sh"
-        _ = shutil.copyfile(Path(__file__).resolve().parents[1] / "direct" / supervisor.name, supervisor)
+        source = Path(__file__).resolve().parents[1]
+        _ = shutil.copyfile(source / "direct" / supervisor.name, supervisor)
         gate = scripts / "gate.py"
-        _ = gate.write_text("import os, signal\nprint(os.getpid(), flush=True)\nsignal.pause()\n")
+        _ = gate.write_text("""\
+import os, signal, sys
+with os.fdopen(int(sys.argv[1]), 'rb') as ready:
+    assert ready.read(1) == b'x'
+print(os.getpid(), flush=True)
+signal.pause()
+""")
         status = fixture.root / "status"
         copies = scripts / "copies" / "copies.py"
         copies.parent.mkdir()
         _ = copies.write_text("""\
-import os, subprocess, sys
+import os, shlex, subprocess, sys, tempfile
 from pathlib import Path
+supervisor_script, status, gate, waiter = sys.argv[1:]
 output = os.dup(1)
-with subprocess.Popen(['bash', sys.argv[1], sys.argv[2], '0', str(output), '2',
-                       sys.executable, sys.argv[3]], stdout=subprocess.PIPE,
-                      pass_fds=(output,)) as supervisor:
-    os.close(output)
-    assert supervisor.stdout is not None
-    supervisor.stdout.readline()
-    supervisor.wait()
-sys.exit(int(Path(sys.argv[2]).read_text()))
+reader, writer = os.pipe()
+started = Path('/proc/self/stat').read_text().rsplit(') ', 1)[1].split()[19]
+supervisor = subprocess.Popen(['bash', supervisor_script, '--watch-owner', str(os.getpid()), started,
+                               status, '0', str(output), '2', sys.executable, gate, str(reader)],
+                              stdout=subprocess.PIPE, pass_fds=(output, reader))
+os.close(output)
+os.close(reader)
+assert supervisor.stdout is not None
+assert int(supervisor.stdout.readline()) > 0
+supervisor.stdout.close()
+step = f'if [[ -z ${{ready:-}} ]]; then printf x >&{writer}; exec {writer}>&-; ready=1; fi'
+finish = shlex.join((sys.executable, '-c',
+    'from pathlib import Path; import sys; sys.exit(int(Path(sys.argv[1]).read_text()))', status))
+options = (waiter, '--interval', '0.05', '--pid', str(supervisor.pid), '--step', step, '--finish', finish)
+with tempfile.TemporaryFile() as bootstrap:
+    fd = bootstrap.fileno()
+    bootstrap.write(f'exec {fd}<&-; unset BASH_ENV; source {shlex.join(options)}; exit $?\\n'.encode())
+    bootstrap.seek(0)
+    os.set_inheritable(fd, True)
+    os.set_inheritable(writer, True)
+    os.execvpe('bash', ['bash', '-s', '--', sys.argv[0], 'run', '--repo', str(Path.cwd()), '--',
+                       sys.executable, gate, '--tests-only'], dict(os.environ, BASH_ENV=f'/proc/self/fd/{fd}'))
 """)
-        run = self.enterContext(launch([sys.executable, str(copies), str(supervisor), str(status), str(gate)],
-                                       stdout=subprocess.PIPE))
+        run = self.enterContext(launch([sys.executable, str(copies), str(supervisor), str(status), str(gate),
+                                        str(source / "lib" / "wait.sh")], stdout=subprocess.PIPE))
         assert run.stdout is not None
         gate_pid = int(cast(bytes, run.stdout.readline()))
         self.assertEqual(fixture.gate_target(run).route.pid, gate_pid)
