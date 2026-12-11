@@ -360,7 +360,7 @@ def page_document(interval_seconds: float) -> str:
     # The Kill send uses the console held send, so the page needs heldFetch even with no New item dialog.
     held_send = f'<script>{page_frame.HELD_SEND_SCRIPT}</script>'
     return page.replace('</head>', staff_names.script({}) + held_send + setting_controls.REQUEST_ASSET
-                        + getattr(page_frame, "STUDIO_CARD_HOST", "") + '</head>', 1)
+                        + page_frame.STUDIO_CARD_HOST + '</head>', 1)
 
 
 page_html = page_document
@@ -2061,10 +2061,14 @@ class _WaitingMergeGroup(WaitRow):
     place: Literal[0]
 
 
-def _land_wait_row(label: str, key: str, detail: str, reason: str) -> WaitRow:
-    return {**process_row_labels(ProcessName(label)), "key": key, "item": admission_records.MISSING_ITEM,
-            "showrunner": "", "unit": "", "pid": 0, "detail": detail, "need": 0.0, "since": 0.0,
-            "reason": reason, "fits": False, "why": reason, "machine_waits": []}
+def _merge_group_wait_row(key: str, group: MergeGroup) -> _WaitingMergeGroup:
+    """A claimed merge group waits as one row from the time in its group ID."""
+    reason = "waits to run" if group["waiting"] else "starts"
+    since = datetime.strptime(key[2:17], "%Y%m%dT%H%M%S").replace(tzinfo=UTC).timestamp()
+    return {**process_row_labels(ProcessName("Merge group")), "key": f"land-group:{key}",
+            "item": admission_records.MISSING_ITEM, "showrunner": "", "unit": "", "pid": 0, "detail": "",
+            "need": 0.0, "since": since, "reason": reason, "fits": False, "why": reason, "machine_waits": [],
+            "merge_group": group, "place": 0}
 
 
 def _list_items_for(references: set[str]) -> dict[str, the_list.ScannedListRow]:
@@ -2140,8 +2144,7 @@ def _process_land_group(processes: Mapping[int, gate.ProcessIdentity], lands: _L
     return _LandMatch.NO_RECORD
 
 
-def _land_queue_views(members: staff.StaffSnapshot,
-                      merge_archive: MergeArchive) -> tuple[_LandGroups, list[WaitRow], dict[str, _MergeOutcomes]]:
+def _land_queue_views(merge_archive: MergeArchive) -> tuple[_LandGroups, list[WaitRow], dict[str, _MergeOutcomes]]:
     """Read the land line and give each active group one view."""
     lands = {(land["pid"], land["start"]): land.get("group_id", "") for land in land_runs.running_land_records()}
     running = {group_id for group_id in lands.values() if group_id}
@@ -2163,36 +2166,9 @@ def _land_queue_views(members: staff.StaffSnapshot,
     archived, finished = merge_archive.refresh()
     visible = {key: group for key, group in groups.items()
                if key in visible_ids and key not in archived and group.step is not merge_group_record.Step.DONE}
-    references = {member.item for group in visible.values() for member in group.members}
-    approvals = [item for item in items if not item.get("claimed_by")
-                 and re.fullmatch(r"\S+ \S+", item["label"]) and not item["batch"]
-                 and len(item["commits"]) == 1 and re.fullmatch(r"[0-9a-f]{9}", item["commits"][0][:9])
-                 and land_queue._claim_request(item) is not None  # pyright: ignore[reportPrivateUsage]
-                 and not land_queue._approved(item)]  # pyright: ignore[reportPrivateUsage]
-    references.update(item.get("item", "") for item in approvals)
-    references.update(blocker for item in approvals for blocker in item.get("held_on", []) if "/" in blocker)
-    linked_items = _list_items_for(references)
+    linked_items = _list_items_for({member.item for group in visible.values() for member in group.members})
     views = {key: _merge_group_view(group, linked_items, waiting=key not in running) for key, group in visible.items()}
-    rows: list[WaitRow] = []
-    for key in visible:
-        if key not in claimed:
-            continue
-        group = views[key]
-        reason = "waits to run" if group["waiting"] else "starts"
-        row: _WaitingMergeGroup = {**_land_wait_row("Merge group", f"land-group:{key}", "", reason),
-                                   "merge_group": group, "place": 0,
-                                   "since": datetime.strptime(key[2:17], "%Y%m%dT%H%M%S").replace(tzinfo=UTC).timestamp()}
-        rows.append(row)
-    closed_items = {reference for reference, row in linked_items.items()
-                    if "/" in reference and row.item.state is the_list.ItemState.CLOSED}
-    for item in approvals:
-        if not closed_items.issuperset(item.get("held_on", [])):
-            continue
-        linked = linked_items.get(item.get("item", ""))
-        producer = members.page_name(linked.item.producer, unavailable="") if linked and linked.item.producer else ""
-        reason = f"waits for approve by {producer}" if producer else "waits for approve"
-        label = item["label"]
-        rows.append(_land_wait_row(label, f"land-approval:{label}", item["commits"][0][:9], reason))
+    rows: list[WaitRow] = [_merge_group_wait_row(key, views[key]) for key in visible if key in claimed]
     land_groups: _LandGroups = {identity: views.get(group_id, _LandMatch.GROUP_UNAVAILABLE)
                                 if group_id else _LandMatch.STANDALONE for identity, group_id in lands.items()}
     return land_groups, rows, finished
@@ -2203,6 +2179,7 @@ class MemoryWaitRow(WaitRow):
 
     place: int
     order_since: float
+    failed_run_since: NotRequired[float]
     candidate_reasons: NotRequired[str]
     # A Claude gate that waits for AWS shows these lines in place of its reasons.
     wait_lines: NotRequired[list[str]]
@@ -3086,6 +3063,11 @@ def machine_wait_reasons(waiter: admission_records.WaitingStep, notes: TargetNot
     return result
 
 
+def local_memory_wait_text(need: float, free: float) -> str:
+    """Name the machine, the memory the step needs and the free memory (List 2603)."""
+    return f"{LOCAL_TARGET}: needs {need:.1f} GiB of memory; {free:.1f} GiB is free"
+
+
 def home_hold_reason(wait: admission_records.HomeHeld) -> str:
     return admission_records.held_text(wait) + " | " + hold_words.words_line(wait.words)
 
@@ -3116,6 +3098,9 @@ def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
     aws = admission_records.aws_gate_state_text(step.aws_gate_refusal)
     mac_assignment_wait = False
     local_cause = step.reason.cause if isinstance(step.reason, admission_records.HeadAdmissionStatus) else step.reason
+    # The row reason names the natedev memory wait (List 2603), so this line leaves it out.
+    named_in_reason = (isinstance(local_cause, admission_records.NeedsMemory)
+                       and not isinstance(local_cause.attempt, admission_records.RetryAfterMemoryStop))
     for candidate in step.placement_candidates:
         state = candidate.eligibility
         destination = candidate.destination
@@ -3126,6 +3111,8 @@ def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
         elif destination.provider == "local" and isinstance(local_cause, admission_records.BuildSpaceHold):
             reason = reason_phrase(local_cause, ())
         elif isinstance(state, placement.AllowedHost):
+            if destination.provider == "local" and named_in_reason:
+                continue
             reason = wait_why(local_cause) if destination.provider == "local" else "eligible"
         else:
             reason = candidate_reason_words(state.reason)
@@ -3134,7 +3121,7 @@ def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
             if reason == placement.PLACEMENT_REASON_TEXT["busy"]:
                 reason = "busy"
         _ = reasons.setdefault(destination.target, route_reason(reason) or GATE_REASON_NOT_RECORDED)
-    if len(reasons) > 1 or mac_assignment_wait or aws:
+    if len(reasons) + named_in_reason > 1 or mac_assignment_wait or aws:
         parts = [f"{target}: {reason}" for target, reason in reasons.items()]
         if aws:
             parts.append(aws)
@@ -5056,7 +5043,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         return step_job(step.step, step.pid, PROC, start_time=start)
 
     processes: dict[int, gate.ProcessIdentity] | None = None
-    land_groups, land_waits, finished_merge_groups = _land_queue_views(staff_display.members, merge_archive or MergeArchive())
+    land_groups, land_waits, finished_merge_groups = _land_queue_views(merge_archive or MergeArchive())
     has_running_group = any(not isinstance(group, _LandMatch) for group in land_groups.values())
 
     @lru_cache(maxsize=None)
@@ -5542,6 +5529,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         floor_wait = numbered_place == 0
         check = checks.get(waiter.pid)
         need = check.need if check is not None else waiter.need
+        free = (gib(max(0, check.room)) if check is not None else
+                gib(waiter.reason.free) if isinstance(waiter.reason, admission_records.NeedsMemory) else gib(ram["room_bytes"]))
         ci_label = recorded_ci_label(waiter, ci_runners)
         owner = step_page_owner(waiter, labels, ci_runners, members, machine, ci_label=ci_label)
         identity = owner.labels
@@ -5562,6 +5551,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 wait_reason_places.add(blocker.place)
             reason = admission_records.blocking_wait_phrase(waiter.reason, numbered_waiters, follower_place=numbered_place,
                                                             blocker_places=blocker_places)
+        elif isinstance(cause, admission_records.NeedsMemory) and not isinstance(cause.attempt, admission_records.RetryAfterMemoryStop):
+            reason = local_memory_wait_text(need, free)
         else:
             reason = reason_phrase(waiter.reason, numbered_waiters)
         job = NotGateStep() if ci_label else local_job(waiter)
@@ -5608,8 +5599,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                                 and (check.passes if check is not None else need <= captured.signed_room),
                         "place": 0 if floor_wait else waiting_position,
                         "machine_waits": [],
-                        "free": gib(max(0, check.room)) if check is not None else
-                                gib(waiter.reason.free) if isinstance(waiter.reason, admission_records.NeedsMemory) else gib(ram["room_bytes"]),
+                        "free": free,
                         "why": reason if floor_wait else
                                 "target" if targets and not isinstance(cause, admission_records.HomeHeld)
                                 else wait_why(waiter.reason),
@@ -5626,6 +5616,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             waiters[place]["order_note"] = "Newest eligible copy starts first"
         elif waiter.took_place:
             waiters[place]["order_note"] = f"Took the place of its {waiter.took_place} run."
+        if waiter.took_place == "failed" and order_since < waiter.since:
+            waiters[place]["failed_run_since"] = order_since
         if isinstance(waiter.ci_job_start, admission_records.JobStart):
             waiters[place]["job_start"] = job_start_text(waiter.ci_job_start, explanation.now, zone)
         if member is not None:

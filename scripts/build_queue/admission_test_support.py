@@ -16,6 +16,7 @@ import errno
 import math
 import os
 import json
+import re
 from pathlib import Path
 import select
 from selectors import EVENT_READ, EVENT_WRITE
@@ -41,7 +42,7 @@ from scripts.build_queue import admission_records as records
 from scripts.build_queue import named_machines
 from scripts.build_queue import admission_service as service
 from scripts.build_queue import placement, queue_snapshot
-from scripts.production import staff
+from scripts.production import duty_alert, staff
 from scripts.mac_test import claim_state
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_queue.queue_fixture import blocking_slot, fixture_reservation, write_process, write_scope
@@ -50,6 +51,8 @@ from scripts.lib.socket_test_support import short_socket_directory
 
 NOW = datetime(2026, 10, 31, 12, tzinfo=UTC).timestamp()
 GIB = records.GIB
+# The fixture holder of the build reading alert duty.
+READING_ALERT_HOLDER = duty_alert.Recipient(staff.StaffId(str(uuid.UUID(int=303))))
 DEFAULT_WIDTH = records.RequestedTestWidth(8)
 DEFAULT_CALL = test_phase.CallRecord("call-1")
 FIXTURE_POLICY = admission_policy_fixture()
@@ -469,6 +472,8 @@ class AdmissionFixture(ExitStack):
             # The server sends alerts from a background thread, so an alert can come after a test's own sender
             # patch ends. This patch lasts until the server closes; a test that checks an alert patches over it.
             _ = self.enter_context(mock.patch.object(service, "run_admission_sender", side_effect=refuse_real_sender))
+            # The reading alert goes to the duty holder; the fixture reads no live staff record.
+            _ = self.enter_context(mock.patch.object(service, "reading_alert_recipient", return_value=READING_ALERT_HOLDER))
             self.temporary: Path = self.root / "tmp"
             self.temporary.mkdir(parents=True, exist_ok=True)
             logs = log_dir if log_dir is not None else self.root / "log"
@@ -781,11 +786,23 @@ class AdmissionFixture(ExitStack):
                 return [wire.parse_reply(stream.readline())]
 
     def occupy_host(self) -> wire.Admitted:
-        """Keep one measured run active without another memory keep-aside."""
+        """Keep one measured run active without another memory keep-aside.
+
+        The scenery run gets room to start, then the test's own memory reading returns (List 2671).
+        """
+        meminfo = self.readings.host_path
+        saved = meminfo.read_text() if meminfo.exists() else None
+        if saved is not None:
+            _ = meminfo.write_text(re.sub(r"^MemAvailable:.*$", "MemAvailable: " + str(60 * GIB // 1024) + " kB",
+                                          saved, flags=re.MULTILINE))
         with self.loop_turn():
             request = self.request(need=GIB, run=self.run_owner())
             request = replace(request, sidecar=str(self.scope(request.owner)))
-            grant = only_admitted(self.server.handle_request(request))
+            try:
+                grant = only_admitted(self.server.handle_request(request))
+            finally:
+                if saved is not None:
+                    _ = meminfo.write_text(saved)
             self.scenery_reservations.add(grant.reservation)
             self.allow_next_start()
             return grant

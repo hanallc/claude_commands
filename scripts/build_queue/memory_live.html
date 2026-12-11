@@ -264,7 +264,7 @@ __PAGE_FRAME_STYLE__
 /* nate, 12-06 (List 2472): the run tooltip is narrow and stays inside the window.
    A long value (Work, Bump, Folder, Testing, Machine 1) wraps onto more lines, and a word never breaks.
    This replaces List 875 (each machine run on one line) and, here only, the List 1086 width of the longest line. */
-#tip[data-running] > .tip:not(.call-tip, :has(.program-memory)) { max-width: min(24rem, var(--tip-width, 24rem)); }
+#tip[data-running] > .tip:not(.call-tip, :has(.program-memory)) { max-width: min(376px, var(--tip-width, 376px)); }
 #tip[data-running] > .tip:not(.call-tip, :has(.program-memory)) > dd:not(.title) { white-space: normal; overflow-wrap: break-word; }
 /* Targets show the Machine column icons, with a gap that leaves room for each badge. */
 .tip dt.target-icons { align-self: center; }
@@ -2276,7 +2276,7 @@ function doneText(row) {
 function durationColor(minutes) {
   const m = Math.max(0, Math.min(60, minutes));
   if (m < 20) return [135 - m / 20 * 30, 60, 55];
-  if (m < 40) return [58 - (m - 20) / 20 * 12, 88, 57];
+  if (m <= 40) return [58 - (m - 20) / 20 * 12, 88, 57];
   const t = (m - 40) / 20;
   return [4, 55 + 37 * t, 64 - 8 * t];
 }
@@ -2417,6 +2417,12 @@ function stepTooltip(key, data, {machineWaits = [], displayedAws} = {}) {
     : stepTitle(row, row.kind === 'mac-unavailable' ? row.status : [state, duration].filter(Boolean).join(' '));
   const rows = [title];
   if (row.merge_group) rows.push(field('', mergeGroupTip(row.merge_group), 'caption'));
+  if (waiting && recorded(row.failed_run_since)) {
+    rows.push(...groupRows([
+      field('Failed run wait', ago(row.failed_run_since, row.since)),
+      field('New run wait', ago(row.since, data.read_at)),
+    ]));
+  }
   // Each gate job carries a changes value. It is empty when the job only tests, and then the Changes line stays hidden.
   const gateJob = typeof row.changes === 'string';
   if (gateJob && !unavailable) rows.push(...detailRows('Work', row.about));
@@ -2508,7 +2514,7 @@ function machineRunRows(row, data) {
     field('', 'The run continued with the tests that had not passed', 'long')];
 }
 function tipDuration(key, row, data) {
-  const since = key.startsWith('wait:') ? row.since : row.started_at;
+  const since = key.startsWith('wait:') ? row.failed_run_since ?? row.since : row.started_at;
   return recorded(since) ? ago(since, data.read_at) : '';
 }
 function tooltipRows(key, rawData) {
@@ -2954,6 +2960,11 @@ function pageTooltipHtml(key, data) {
     return row ? tipRowsHtml([field(row.command, "", "title"), field("PID", String(row.pid)),
       field("Age", outsideQueueAge(row)), field("Current CPU", outsideQueueCpu(row)),
       field("CPU total", outsideQueueTotal(row))]) : "";
+  }
+  if (key.startsWith("merge:")) {
+    const rowKey = key.slice("merge:".length);
+    const group = stepRow(rowKey, rowKey.startsWith("wait:") && displayedQueue ? displayedQueue : data)?.merge_group;
+    return group ? tipRowsHtml([field(mergeGroupTip(group), "", "title")]) : "";
   }
   if (key.startsWith("call:")) {
     const rowKey = key.slice("call:".length);
@@ -3826,8 +3837,9 @@ new ResizeObserver(placeLimitLabels).observe($("gauges"));
 function rowAdd(name) {
   return `<button type="button" class="row-add" aria-label="New item for ${esc(name)}"><svg class="lucide lucide-plus" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg></button>`;
 }
-function mergeGroupButton(group) {
-  return `<button type="button" class="merge-group-icon" data-merge-group="${esc(group.id)}"
+function mergeGroupButton(group, rowKey) {
+  const hint = rowKey ? ` data-tip="merge:${esc(rowKey)}"` : "";
+  return `<button type="button" class="merge-group-icon" data-merge-group="${esc(group.id)}"${hint}
     aria-haspopup="dialog" aria-controls="merge-group-dialog" aria-label="${esc(mergeGroupTip(group))}">
     <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/>
     <circle cx="18" cy="18" r="3"/><path d="M6 9v6m0-6c0 6 7 9 9 9"/></svg>${esc(group.changes)}</button>`;
@@ -4829,7 +4841,7 @@ function renderWalk(d) {
     const step = `<span class="cell-text">${stepText(labels.step, waiting)}</span>`;
     tableRows.push(`<tr class="${className}"${hint}><td class="place"${look.stage ?? ""}>${esc(place)}</td><td class="done"${look.done ?? ""}>${esc(done)}</td>` +
       `<td class="duration"${look.duration ?? ""}>${esc(duration || "—")}</td><th scope="row" class="step"${labels.command && tip ? ` data-tip="call:${esc(tip)}"` : ""}>` +
-      (mergeGroup ? `<div class="merge-step">${step}${mergeGroupButton(mergeGroup)}</div>` : step) + "</th>" +
+      (mergeGroup ? `<div class="merge-step">${step}${mergeGroupButton(mergeGroup, tip)}</div>` : step) + "</th>" +
       target + (waiting ? "" : `<td class="vcpus">${typeof vcpus === "number" ? vcpus : "—"}</td>` +
         `<td class="cpu">${cpu}</td>`) +
       `<td class="row-action">${actionName ? rowAdd(actionName) : ""}</td>` +
@@ -4891,7 +4903,8 @@ function renderWalk(d) {
     const target = waitingTargetCell(w.targets?.length ? w.targets : w.machine ? [w.machine] : [],
       w.machine_waits?.length ? `machine:${tip}` : "", w.target_machine_kinds);
     const labels = queueRowLabels(w);
-    cells(place, labels, ago(w.since, d.read_at), w.pid, target, null, tip, rowClass, "—", w.name, "", "—", {}, w.merge_group);
+    cells(place, labels, ago(w.failed_run_since ?? w.since, d.read_at), w.pid, target, null, tip, rowClass,
+      "—", w.name, "", "—", {}, w.merge_group);
     const note = w.order_note
       || (["build hold", "build space", "the build in the same Cargo folder", "machine choice"].includes(w.why) ? w.reason : "");
     const showReason = w.place === 0 || w === firstNumberedWaiter || (place === "cloud" && w === d.waiters[0]) || w.show_reason;
