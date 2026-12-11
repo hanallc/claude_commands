@@ -718,6 +718,18 @@ class LandQueueTests(unittest.TestCase):
                 self.assertTrue(error.startswith("land_queue: "))
         self.assertIsInstance(land_queue.read_items(), land_queue.NoLine)
 
+    def test_a_row_with_no_producer_go_is_claimed_and_tested(self) -> None:
+        # nate, Dec 11 (List 2467): no row waits for a producer go before its claim and test run.
+        self._private_list()
+        top = the_list.add(OTHER.id, "The top item", owner=RUNNER.id, source="test", changes={"producer": OTHER.id})
+        _ = staff.set_producer_top_item(OTHER.id, staff.TopItem(top.number))
+        self.assertEqual(self.run_line("add", *self._row_args("unit l1", "a" * 40, item=top.id)), (0, "", ""))
+        self.assertEqual(self.run_line("list"), (0, "1. unit l1: aaaaaaaaa\n", ""))
+
+        group = self._claim()
+
+        self.assertEqual([(member.row.commit, member.approved_by) for member in group.members], [("a" * 40, "")])
+
     def test_list_shows_approval_waits_after_other_holds_close(self) -> None:
         self._private_list()
         label, commit = "unit l1", "a" * 40
