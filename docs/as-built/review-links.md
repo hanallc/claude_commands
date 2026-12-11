@@ -643,6 +643,10 @@ The page renders these controls with the following functions.
 Go reads the request token from `GET /console/tune`.
 `POST /console/tune` accepts the fields `page`, `key`, `value`, and `token`.
 The POST requires a same-origin Origin header and the current request token.
+A Builds request uses the send hold: the console holds it, returns HTTP 202 and shows Undo on the page.
+The console saves a held request when the hold ends. Undo cancels it before the save.
+The console refuses a held request from any other page with HTTP 400.
+A replay of a held request needs the hold replay proof in place of the request token.
 `console_tune.SETTINGS` registers allowed page and key pairs with the target document, range and step.
 The server validates exact decimal steps from the minimum.
 It refuses pairs absent from the table.
