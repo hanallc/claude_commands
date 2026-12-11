@@ -193,7 +193,8 @@ class PlacementWaitModeTests(unittest.TestCase):
                 "start_routing_wait() { :; }",
                 "build_hold_nothing_held() { return 0; }",
                 *(shell_function(source, name) for name in
-                  ("wait_for_placement", "placement_wait_stamp", "placement_wait_clock", "wait_placement_step")),
+                  ("wait_for_placement", "placement_wait_stamp", "placement_wait_clock", "wait_placement_step",
+                   "placement_wait_sleep")),
                 "wait_for_placement",
             ))
             started = time.monotonic()
