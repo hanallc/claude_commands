@@ -27,6 +27,7 @@ from scripts.build_queue.admission_wire import (
     DEFAULT_ADMISSION_SOCKET, KnownPlacementStatus, ParentGateTargets, read_assignment,
 )
 from scripts.build_queue.placement import MAC_LINUX_START_UNCONFIRMED
+from scripts.build_queue.step_estimator import NIGHTLY_TYPE_DIRS
 from scripts.lib.build_steps import (
     CLAIM_FAILURE_SUFFIX, GATE_MACHINE_FAILURE_STATUS, GATE_PRELAUNCH_REFUSED_STATUS, GATE_SCRIPTS,
     GATE_UNSETTLED_LAUNCH_STATUS,
@@ -241,6 +242,9 @@ def _program_request(command: Sequence[str], source: Path, owner: wire.Owner,
         if word.startswith(('--type-dirs=', '--type-dir=')):
             arguments.extend(('--type-dirs', word.partition('=')[2]))
             break
+    else:
+        if '--types-only' in script_arguments or '--nightly' in script_arguments:
+            arguments.extend(('--type-dirs', *NIGHTLY_TYPE_DIRS))
     def refresh() -> wire.AdmitRequest:
         request = client.step_request(arguments, str(source), owner, position.since, '', position.episode, profile, run=run)
         return replace(request, identity=replace(request.identity, job=job, what=what, gate_targets=targets, replaces=replaces))

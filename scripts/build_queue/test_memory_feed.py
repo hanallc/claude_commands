@@ -1960,6 +1960,37 @@ document.getElementById("result").textContent =
                 self.assertIn(f'data-machine="hana-gpu"{badge} role="img"', cell)
                 self.assertIn('<use href="#machine-cloud">', cell)
 
+    def test_failed_run_replacement_shows_the_full_wait_and_its_parts(self) -> None:
+        base = queued_reading(reservation_reading(), ())
+        now = base.explanation.now
+        first, second = base.view.waiting[:2]
+        retry = replace(first, since=now - 32 * 60, took_place="failed")
+        ordinary = replace(second, since=retry.since)
+        earlier = now - 77 * 60
+        ordered: list[tuple[Path, admission_records.RankedWaiter]] = [
+            (Path(f"/fixture/wait-{step.pid}"), {"pid": step.pid, "start_time": str(step.pid), "need": step.need,
+                "since": step.since, "order_since": earlier, "order": admission_records.NormalOrder()})
+            for step in (retry, ordinary)
+        ]
+        reading = replace(base, view=replace(base.view, waiting=(retry, ordinary)), ordered=ordered)
+        with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)):
+            page = memory_feed.reading()
+        retry_row, ordinary_row = page["waiters"]
+        self.assertEqual(retry_row.get("failed_run_since"), earlier)
+        self.assertNotIn("failed_run_since", ordinary_row)
+        payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+        tips, table = self.render_assignment_table(payload)
+        for row, duration in ((retry_row, "1h 17m"), (ordinary_row, "32m")):
+            key = memory_feed.step_key(row)
+            cells = table.split(f'data-tip="wait:{key}" tabindex="0"', 1)[1].split("</tr>", 1)[0]
+            self.assertIn(f'<td class="duration">{duration}</td>', cells)
+        retry_tip, ordinary_tip = tips["waiters"]
+        self.assertTrue(retry_tip[0].endswith("waiting 1h 17m"), retry_tip)
+        self.assertIn("Failed run wait  45m\nNew run wait  32m", retry_tip[1])
+        self.assertTrue(ordinary_tip[0].endswith("waiting 32m"), ordinary_tip)
+        self.assertNotIn("Failed run wait", ordinary_tip[1])
+        self.assertNotIn("New run wait", ordinary_tip[1])
+
     def test_kept_place_feed_names_the_verify_and_step_of_its_run(self) -> None:
         # List 834: a kept place fills the Verify and Step cells as a run row does.
         names = read_step_names()
@@ -3868,9 +3899,9 @@ process.stdout.write(JSON.stringify({
             (["gate.py", "--tests-only"], StepJob("test-all")),
             (["gate.py", "--tests-only", "--module=a", "--module", "b"], StepJob("test-modules", modules=2)),
             (["gate.py", "--nightly", "--merge-branch", "sdlc"], StepJob("test-nightly", branch="sdlc")),
-            (["gate.py", "--types-only"], StepJob("test-nightly")),
-            (["gate.py", "--types-only", "--merge-branch", "main"], StepJob("test-nightly", branch="main")),
-            (["gate.py", "--types-only", "--nightly-report", "--merge-branch", "main"],
+            # The daily type check keeps the nightly job name.
+            (["./scripts/lib/py", "scripts/production/gate.py", "--types-only", "--nightly-report",
+              "--merge-branch", "main"],
              StepJob("test-nightly", branch="main")),
             (["gate.py", "--promote-only", "--merge-branch", "sdlc"], StepJob("promote", branch="sdlc")),
             (["python3", "-m", "scripts.production.gate", "--tests-only"], StepJob("test-all")),
@@ -5671,7 +5702,7 @@ const refresh = createPageRefresh(tick);
             (admission_records.StartSpacingWait(200_010), "another step just started; the queue waits a few seconds between starts", False),
             (placement.CargoFolderWait(), placement.CARGO_FOLDER_WAIT_REASON, False),
             (admission_records.BehindHead("first", 1, "head-session"), "behind", False),
-            (admission_records.BehindHead("compiler", 2, "second-session"), "behind compiler: nextest, which waits for free memory", True),
+            (admission_records.BehindHead("compiler", 2, "second-session"), "behind compiler: nextest, which waits for memory on natedev", True),
             (held_step.reason, hold_reason + " | " + hold_words.words_line(words), False),
         )
         for reason, expected, has_blocker in reasons:
@@ -5755,7 +5786,7 @@ const refresh = createPageRefresh(tick);
             after = queue_snapshot.read_view_snapshot(fixture.state_dir).reading
             self.assertEqual([row.pid for row in after.view.waiting], [other.owner.pid, head.owner.pid, follower.owner.pid])
             self.assertEqual(server.waiters[follower.episode].last_reply, wait)
-            expected = "behind builds: test-affected, which waits for free memory"
+            expected = "behind builds: test-affected, which waits for memory on natedev"
             with redirect_stderr(io.StringIO()) as output:
                 admission_client.WaitOutput()(wait)
             self.assertIn(f"reason: {expected}", output.getvalue().split("; "))
@@ -5809,7 +5840,7 @@ const refresh = createPageRefresh(tick);
                              [request.owner.pid for request in (other, head, middle, follower)])
             wait = saved[follower.episode].last_reply
             assert isinstance(wait, wire.Wait)
-            expected = "behind queue: nextest, which waits for behind builds: test-affected, which waits for free memory"
+            expected = "behind queue: nextest, which waits for behind builds: test-affected, which waits for memory on natedev"
             with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
                   redirect_stderr(io.StringIO()) as output):
                 page = memory_feed.reading()
@@ -6421,7 +6452,7 @@ const refresh = createPageRefresh(tick);
                 else:
                     _ = fixture.occupy_host()
                     fixture.free(0)
-                    expected = "behind builds: test-affected, which waits for free memory"
+                    expected = "behind builds: test-affected, which waits for memory on natedev"
                 head = fixture.request(step="test-affected", since=fixture.clock.now() - 1)
                 head = replace(head, identity=replace(head.identity, unit="builds"))
                 follower = fixture.request(step="test-affected", need=gib)
@@ -6464,7 +6495,7 @@ const refresh = createPageRefresh(tick);
                   mock.patch.object(admission_client, "CLOCK", fixture.clock), redirect_stderr(io.StringIO()) as output):
                 page = memory_feed.reading()
                 admission_client.WaitOutput()(decoded)
-            expected = "behind compiler: nextest, which waits for free memory"
+            expected = "behind compiler: nextest, which waits for memory on natedev"
             row, = (row for row in page["waiters"] if row["pid"] == follower.owner.pid)
             with self.subTest(display="Builds"):
                 self.assertEqual(row["reason"], expected)
@@ -7034,7 +7065,7 @@ const refresh = createPageRefresh(tick);
                 if len(rows) > 1:
                     self.assertIn(memory_feed.MachineWait(machine="natedev", place=1, reason="memory"),
                                   waiters[1]["machine_waits"])
-                    self.assertEqual(waiters[2]["reason"], "behind compiler: nextest, which waits for free memory")
+                    self.assertEqual(waiters[2]["reason"], "behind compiler: nextest, which waits for memory on natedev")
                     self.assertEqual([row["pid"] for row in waiters if row.get("show_reason")],
                                      [ordinary["pid"], follower["pid"]])
 
@@ -9718,6 +9749,15 @@ const refresh = createPageRefresh(tick);
 
 
 class PageTextTests(unittest.TestCase):
+    def test_the_builds_page_shows_a_list_item_only_in_the_studio_item_overlay(self) -> None:
+        """dwight 12-10 (List 2626): one item overlay, the Studio's own; the Builds page holds no copy of it."""
+        document = memory_feed.page_document(0)
+        self.assertEqual(document.count(page_frame.STUDIO_CARD_HOST), 1)
+        own = document.replace(page_frame.STUDIO_CARD_HOST, "")
+        for overlay_part in ("data-list-review-dialog", "data-list-linked-overlay", "list-review-heading",
+                             "showListCard", "data-list-card-only"):
+            self.assertNotIn(overlay_part, own)
+
     def test_the_builds_template_has_no_local_item_overlay(self) -> None:
         template = PAGE_SOURCE.read_text(encoding="utf-8")
         overlay = r"review-bug-dialog|studio-card-host|studio-item-dialog|(?:builds-)?item-(?:overlay|modal|dialog)"
@@ -10599,3 +10639,34 @@ def write_browser_fixture(folder: Path) -> None:
         _ = (folder / "fixtures.json").write_text(json.dumps(pages))
     finally:
         _ = fixture.doCleanups()
+
+
+class LocalMemoryWaitTextTest(unittest.TestCase):
+    """List 2603: a waiting run names the machine and the memory it waits for, one time."""
+
+    @staticmethod
+    def memory_waiter(reason: admission_records.WaitingStepReason) -> GatePlacementWaiter:
+        scope = RepositoryScope("hana")
+        candidates = (
+            placement.CandidateEligibility(placement.PlacementDestination("local", "natedev", "natedev", scope),
+                                           placement.AllowedHost()),
+            placement.CandidateEligibility(placement.PlacementDestination("mac", "mac", "mac", scope),
+                                           placement.TemporaryExclusion("busy")),
+        )
+        return GatePlacementWaiter(200, "fixture", "assembly", "nextest", "/fixture", 10, admission_records.GIB,
+                                   reason, placement_candidates=candidates)
+
+    def test_the_row_reason_names_the_need_and_the_free_memory(self) -> None:
+        self.assertEqual(memory_feed.local_memory_wait_text(15.2, 9.5),
+                         "natedev: needs 15.2 GiB of memory; 9.5 GiB is free")
+
+    def test_the_machine_line_leaves_out_the_natedev_memory_wait(self) -> None:
+        self.assertEqual(memory_feed.waiting_candidate_reasons(self.memory_waiter(admission_records.NeedsMemory())),
+                         "mac: busy")
+
+    def test_the_machine_line_keeps_natedev_for_another_wait(self) -> None:
+        self.assertEqual(memory_feed.waiting_candidate_reasons(self.memory_waiter(admission_records.MemoryPressure(30.0))),
+                         "natedev: memory pressure · mac: busy")
+
+    def test_a_follower_says_the_head_waits_for_memory_on_natedev(self) -> None:
+        self.assertEqual(admission_records.reason_phrase(admission_records.NeedsMemory(), ()), "memory on natedev")

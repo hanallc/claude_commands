@@ -257,20 +257,6 @@
       "time": "2026-10-27T11:40:34.667654-04:00"
     }
   },
-  "nightly.incomplete": {
-    "runner_failed": {
-      "objections": [],
-      "reviewer": "user-spec: Nate approved the List 2508 push image on 2026-12-07 at 17:29 EST.",
-      "sha256": "9c5e07de21ae4fd13435e17323e372f37e1a2a821a25e1982bc7fa98005060b3",
-      "time": "2026-12-07T17:29:00-05:00"
-    },
-    "tests_stopped": {
-      "objections": [],
-      "reviewer": "user-spec: Nate approved the List 2508 push image on 2026-12-07 at 17:29 EST.",
-      "sha256": "9c5e07de21ae4fd13435e17323e372f37e1a2a821a25e1982bc7fa98005060b3",
-      "time": "2026-12-07T17:29:00-05:00"
-    }
-  },
   "nightly.not_run": {
     "cold_credentials": {
       "objections": [

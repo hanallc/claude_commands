@@ -30,6 +30,35 @@ def bump_record(root: Path) -> checkpoint_gate.BumpGateRecord:
 
 
 class BumpGateTests(unittest.TestCase):
+    def test_package_tests_prepare_one_joined_verify_call(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            verify = str(root / "verify.sh")
+            record_path = root / "bump-gate.json"
+            record = bump_record(root)
+            record["merge_tests"] = []
+            record["paths"] = ["crates/alpha/src/lib.rs", "crates/beta/src/lib.rs"]
+            _ = (root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\n')
+            for name in ("alpha", "beta"):
+                package = root / "crates" / name
+                (package / "src").mkdir(parents=True)
+                _ = (package / "Cargo.toml").write_text(f'[package]\nname = "{name}"\nversion = "0.1.0"\n')
+                (package / "src/lib.rs").touch()
+
+            command = ["bash", verify, "test", "alpha", "+", "test", "beta"]
+            rows = "verify.sh: step result: test alpha exit=0\nverify.sh: step result: test beta exit=0\n"
+            checkpoint_gate.save_record(record_path, record)
+            with (mock.patch.dict(os.environ, {"MERGE_CHECKPOINT_VERIFY": verify}),
+                  mock.patch.object(copies, "requested_source", return_value=nullcontext(root)),
+                  mock.patch.object(copies, "command_tree", return_value=nullcontext(root)) as tree,
+                  mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(command, 0, "", rows)) as run,
+                  mock.patch.object(bump_gate, "complete_gate")):
+                self.assertEqual(bump_gate.run_gate(record_path), 0)
+
+            tree.assert_called_once_with("owner", root, copies.CommittedSource("HEAD"), command, step="integrate")
+            run.assert_called_once_with(command, cwd=root, capture_output=True, text=True, check=False, pass_fds=())
+            self.assertIn(rows, Path(record["log"]).read_text())
+
     def test_named_gate_leaves_placement_to_the_checkpoint_caller(self) -> None:
         with TemporaryDirectory() as temporary:
             root = Path(temporary)

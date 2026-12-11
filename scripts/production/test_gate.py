@@ -56,6 +56,7 @@ from scripts.lib.git_test_support import commit_repository, fixture_git_environm
 from scripts.lib.process_start import Gone, Started, Zombie, process_start
 from scripts.lib.socket_test_support import short_socket_address_examples
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import change_review, gate, promotion, staff
 from scripts.production.gate_modules import GateRefused, discover_test_modules
 from scripts.production.test_change_review import ProducerFixture
@@ -1557,6 +1558,34 @@ Path({str(marker)!r}).write_text(merge)
         admitted.assert_called_once()
         run.assert_called_once()
         self.assertIn("Change-Review-Item: L2467", self.git(self.checkout, "log", "-1", "--format=%B"))
+
+    def test_natedev_type_check_uses_the_configured_node_heap(self) -> None:
+        config = Path(self.environment["CONF_DIR"]) / "gate.conf"
+        _ = write_config_fixture(config, "type_checker_heap_mib=7168\n")
+        checker = self.bin / "node-options-checker"
+        self.write(checker, '#!/bin/sh\nprintf "%s\\n" "$NODE_OPTIONS" "0 errors, 0 warnings, 0 notes"\n')
+        checker.chmod(0o755)
+        self.environment["GATE_BASEDPYRIGHT"] = str(checker)
+        self.environment["NODE_OPTIONS"] = "--no-warnings"
+
+        result = self.run_gate("--types-only")
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("\n--no-warnings --max-old-space-size=7168\n", result.stdout)
+
+    def test_natedev_type_reservation_covers_the_configured_node_heap(self) -> None:
+        config = Path(self.environment["CONF_DIR"]) / "gate.conf"
+        _ = write_config_fixture(config, "type_checker_heap_mib=7168\n")
+        peaks = Path(self.environment["GATE_STATE_DIR"]) / "types_peak_mib.json"
+        gate.save_measures(peaks, {"scripts": 4500.0})
+
+        with mock.patch.object(gate.SampledRSSAdmission, "reserve", autospec=True,
+                               side_effect=gate.SampledRSSAdmission.reserve) as reserve:
+            result = self.run_gate("--types-only")
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        reserve.assert_called_once()
+        self.assertEqual(reserve.call_args.args[2], 7424)
 
     def test_only_a_main_checkpoint_push_submits_the_sweep(self) -> None:
         def publish_legacy(args: gate.GateArguments) -> Path:
