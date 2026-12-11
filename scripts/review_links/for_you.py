@@ -428,6 +428,22 @@ def _refusal_question_paths(sources: list[Path], unavailable: list[UnavailableSo
     return paths
 
 
+def _refusal_card_text(item: update_registration.OutstandingItem) -> tuple[str, str]:
+    """Read the session's words from a filed refusal question."""
+    title, body = item["text"], item.get("question", "")
+    lead, _, details = body.partition("\n\n")
+    if not lead.startswith("The permission check refused this "):
+        return title, body
+    if (command := page_frame.CODE_BLOCK.match(details)) is not None:
+        details = details[command.end():]
+    # The filing command indents each command line, including blank lines.
+    _, heading, words = details.partition("\n\nWhy the unit ran the command\n\n")
+    if not heading:
+        return title, body
+    _, _, stopped = title.partition(" is stopped: ")
+    return stopped or title, words
+
+
 def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
                            unavailable: list[UnavailableSource]) -> list[ForYouRow]:
     from scripts.production import the_list
@@ -466,8 +482,9 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
         except (OSError, ValueError) as error:
             reason = update_registration.studio_filing_reason(error, reading=True)
             unavailable.append(UnavailableSource("Studio", "The question link could not be read."))
-        rows.append(ForYouRow(key, "action", question.item["text"], "", "", "",
-                              names.get(question.asker, question.asker), question.item.get("question", ""),
+        card_title, card_words = _refusal_card_text(question.item)
+        rows.append(ForYouRow(key, "action", card_title, "", "", "",
+                              names.get(question.asker, question.asker), card_words,
                               "", question.item["since"], "open", "automatic", "",
                               requester_reference=question.asker, question_href=href, refusal_episode=episode,
                               filing_failures=0 if href else refused_actions.filing_failures(question, sources=sources),
