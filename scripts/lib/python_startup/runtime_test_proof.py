@@ -179,7 +179,7 @@ def _launching_gate(parent: str, descriptor: int) -> bool:
     return _gate_command(parent)
 
 
-def _descends_from_gate_module() -> bool:
+def _descends_from_gate_module(expected_parent: str = "") -> bool:
     """Use the module's exec environment when a descendant replaces its environment."""
     pid = os.getppid()
     for _ in range(_GATE_ANCESTOR_LIMIT):
@@ -193,7 +193,7 @@ def _descends_from_gate_module() -> bool:
         except (OSError, IndexError, ValueError):
             return False
         # The gate starts each module in a new session.
-        if pid == session:
+        if pid == session and (not expected_parent or str(parent) == expected_parent):
             try:
                 with open(f"/proc/{pid}/environ", "rb") as source:
                     contents = source.read(_GATE_ENVIRONMENT_LIMIT)
@@ -208,6 +208,11 @@ def _descends_from_gate_module() -> bool:
                 pass
         pid = parent
     return False
+
+
+def has_gate_ancestor(pid: str) -> bool:
+    """Check the named gate through the launch proof of one of its modules."""
+    return bool(pid) and sys.platform == "linux" and _descends_from_gate_module(pid)
 
 
 def _has_linux_test_scope() -> bool:

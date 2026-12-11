@@ -1243,11 +1243,28 @@ write_process(Path(os.environ["BUILDLOG_PROC"]), os.getpid(), parent=os.getppid(
         import subprocess
 
         source = Path(os.environ["GATE_TEST_REPO"])
-        result = subprocess.run(
-            [str(source / "scripts/lib/py"), str(source / "scripts/production/gate.py"),
-             "--tests-only", "--module", "lib/test_second.py"],
-            capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        program = (
+            "import sys\\n"
+            "sys.path.insert(0, sys.argv[1])\\n"
+            "from unittest import mock\\n"
+            "from scripts.production import gate\\n"
+            "with mock.patch.object(gate, 'is_gate_guest', return_value=sys.argv[2] == 'guest'):\\n"
+            "    raise SystemExit(gate.main(sys.argv[3:]))\\n"
+        )
+        for host, parent, expected in (
+            ("guest", os.environ["GATE_GUEST_PARENT_PID"], 0),
+            ("workstation", os.environ["GATE_GUEST_PARENT_PID"], 1),
+            ("guest", str(os.getpid()), 1),
+        ):
+            with self.subTest(host=host, parent=parent):
+                environment = {**os.environ, "GATE_GUEST_PARENT_PID": parent}
+                result = subprocess.run(
+                    [str(source / "scripts/lib/py"), "-c", program, str(source), host,
+                     "--tests-only", "--module", "lib/test_second.py"],
+                    env=environment, capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                if expected:
+                    self.assertIn("REFUSED: The guest gate parent is stale or unavailable", result.stderr)
 ''')
         selected = gate.NamedModules(("scripts/hooks/test_first.py",))
         server = self.admission.server
@@ -1273,6 +1290,26 @@ write_process(Path(os.environ["BUILDLOG_PROC"]), os.getpid(), parent=os.getppid(
         root = self.root / "mac-linux-gate"
         root.mkdir()
         self.check_nested_guest_gate(gate.MacLinuxGuestGateParent(root, Path(self.environment["HOME"])))
+
+    @gate_suites("lib")
+    def test_prepared_gate_runs_all_three_modes_for_another_repository(self) -> None:
+        _ = self.git(self.checkout, "remote", "set-url", "origin", str(self.root / "hana.git"))
+        environment = {**self.environment, "BUILDLOG_PREPARED_COPY": str(self.checkout)}
+        for arguments, expected in (
+            (["--tests-only"], "lib: OK"),
+            (["--affected", "--full"], "lib: OK"),
+            (["--types-only", "--merge-branch", "main"], "basedpyright: OK"),
+        ):
+            output = io.StringIO()
+            with (self.subTest(arguments=arguments), mock.patch.dict(os.environ, environment, clear=True),
+                  mock.patch.object(copies, "take_prepared_gate_handoff", return_value=True),
+                  mock.patch.object(gate, "nightly_owner", return_value="fixture"),
+                  contextlib.redirect_stdout(output), contextlib.redirect_stderr(output)):
+                self.assertEqual(gate.main([*arguments, "--repo", str(self.checkout)]), 0, output.getvalue())
+                self.assertIn(expected, output.getvalue())
+        starts = [row["module"] for row in self.module_events() if row["event"] == "start"]
+        self.assertCountEqual(starts, ["test_first.py", "test_second.py"] * 2)
+        self.assertEqual(len([call for call in self.calls() if call["tool"] == "basedpyright"]), 1)
 
     def test_a_named_module_needs_tests_only(self) -> None:
         with contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit):

@@ -4682,6 +4682,28 @@ class GateAssignmentRefused(GateRefused):
     """The gate could not verify the placement supplied by the caller."""
 
 
+DIRECT_GATE_TARGETS_ONLY = "direct gates require natedev or mac-linux"
+
+
+def gate_placement_targets(args: GateArguments, source: Path) -> placement.GateTargets:
+    """Limit direct checkpoint and nightly gates to the hosts they can use."""
+    from scripts.build_queue import first_step
+    from scripts.build_targets.gate_targets import home_only_reason
+
+    requested = first_step.gate_targets(args.command, source)
+    if not requested.names:
+        return requested
+    if (flag := gate_natedev_only_flag(args.command)) is not None:
+        reason = home_only_reason(flag)
+        if "natedev" not in requested.names:
+            raise GateAssignmentRefused(reason)
+        return requested.restrict(("natedev",), reason)
+    targets = first_step.direct_gate_targets(requested.names)
+    if not targets:
+        raise GateAssignmentRefused(DIRECT_GATE_TARGETS_ONLY.capitalize())
+    return requested.restrict(targets, DIRECT_GATE_TARGETS_ONLY)
+
+
 @contextmanager
 def gate_suite_target(args: GateArguments, source: Path, target: GateTarget) -> Generator[GateTarget]:
     """Keep the placement for the test checkout until the suites end."""
@@ -4691,7 +4713,7 @@ def gate_suite_target(args: GateArguments, source: Path, target: GateTarget) -> 
         return
     if args.tests_only or args.affected or args.types_only:
         raise GateAssignmentRefused("The gate has no queue placement")
-    targets = first_step.gate_targets(args.command, source)
+    targets = gate_placement_targets(args, source)
     if not targets.names:
         yield "natedev"
         return
@@ -4731,10 +4753,20 @@ def checked_gate_target(args: GateArguments) -> GateTarget:
     source = Path(args.repo).expanduser().resolve() if args.affected or args.tests_only or args.types_only else None
     placed = current_gate_placement(SuiteMode.TARGETED if args.affected else SuiteMode.GATE, args.gate_job, source=source)
     target = placement_target(placed)
+    if isinstance(target, AwsGateAssignment) and not args.prepared_copy:
+        raise GateAssignmentRefused("A direct gate cannot take an AWS assignment")
     flag = gate_natedev_only_flag(args.command)
     if flag is not None and not isinstance(placed, NoGateAssignment) and placed.assignment.destination.target != "natedev":
         raise GateAssignmentRefused(
             f"gate.py {flag} runs only on natedev and cannot take the {placed.assignment.destination.target} assignment")
+    if isinstance(target, NoGateAssignment) and args.prepared_copy and source is not None:
+        try:
+            repository = build_folders.repo_word(source)
+        except build_folders.InvalidFolderForm:
+            pass
+        else:
+            if repository != "claude":
+                return "natedev"
     return target
 
 
@@ -5385,13 +5417,27 @@ def submit_committed_gate(repo: Path, arguments: Sequence[str], modules: Sequenc
     with admission_records.default_owner(owner):
         try:
             return copies.run_copy(copies.CopyArguments(repo=str(repo), owner=owner), command,
-                                   copies.CommittedSource(commit), copies.NO_MERGE)
+                                   copies.CommittedSource(commit), copies.NO_MERGE,
+                                   assignments={"BUILDLOG_GATE_TARGETS": ""})
         except copies.RunTerminated:
             print("REFUSED: TERM stopped the queued gate.", file=sys.stderr, flush=True)
             return copies.TERMINATED_EXIT
         except (copies.CopyError, first_step.FirstStepRefused) as error:
             print(f"REFUSED: {error}", file=sys.stderr, flush=True)
             return error.exit_code
+
+
+def is_gate_guest() -> bool:
+    """Identify an EC2 instance or the Mac Linux guest."""
+    if sys.platform != "linux":
+        return False
+    # The Mac Linux guest mounts the Mac's SSH public keys here.
+    if Path("/var/guest-keys").is_mount():
+        return True
+    try:
+        return Path("/sys/class/dmi/id/sys_vendor").read_text(encoding="utf-8").strip() == "Amazon EC2"
+    except (OSError, UnicodeError):
+        return False
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -5436,10 +5482,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 target = ParentGateAssignment()
             elif needs_placement and not args.prepared_copy:
                 if guest_parent := os.environ.get(GUEST_GATE_PARENT_PID):
-                    from scripts.build_hold import build_hold
+                    from scripts.lib.python_startup import runtime_test_proof
 
-                    ancestors = build_hold.caller_processes(build_hold.PROC_ROOT, os.getppid())
-                    if not any(str(process.pid) == guest_parent for process in ancestors):
+                    if not is_gate_guest() or not runtime_test_proof.has_gate_ancestor(guest_parent):
                         raise GateAssignmentRefused("The guest gate parent is stale or unavailable")
                     target = ParentGateAssignment()
                 elif "GATE_PARENT_PID" in os.environ:

@@ -961,6 +961,37 @@ class GoneUnitLockTests(unittest.TestCase):
 
 
 class RunCopyTests(unittest.TestCase):
+    def test_only_a_prepared_gate_can_take_aws_placement(self) -> None:
+        installed = str(Path(copies.__file__).resolve().parents[1] / "production/gate.py")
+        tree = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        aws_and_local = ("claude-aws", "natedev")
+        for script, requested, expected in (
+            ("scripts/production/gate.py", aws_and_local, aws_and_local),
+            ("{tree}/scripts/production/gate.py", aws_and_local, aws_and_local),
+            (installed, aws_and_local, aws_and_local),
+            ("gate.py", aws_and_local, ("natedev",)),
+            ("gate.py", ("claude-aws",), ()),
+        ):
+            command = ["python3", script, "--checkout", "{tree}", "--tests-only"]
+            launched = mock.Mock(return_value=subprocess.CompletedProcess(command, 17))
+            admitted = mock.Mock(spec=first_step.FirstStepAdmission, run_gate=launched)
+            with (self.subTest(script=script, requested=requested), redirect_stderr(io.StringIO()) as errors,
+                  mock.patch.object(copies, "caller_owner", return_value="fixture"),
+                  mock.patch.object(first_step, "gate_targets", return_value=placement.GateTargets(
+                      requested, (), caller_supplied=True)),
+                  mock.patch.object(copies, "_command_copy", return_value=nullcontext(
+                      copies.AdmittedCommandCopy(tree, admitted))) as prepare):
+                status = copies.main(["run", "--repo", str(tree), "--commit", "HEAD", "--item", "L2467", "--", *command])
+            if expected:
+                self.assertEqual(status, 17, errors.getvalue())
+                prepare.assert_called_once()
+                targets = cast(placement.GateTargets, prepare.call_args.kwargs["gate_targets"])
+                self.assertEqual(targets.names, expected)
+            else:
+                self.assertIn("A gate outside the copy requires natedev or mac-linux", errors.getvalue())
+                self.assertNotEqual(status, 0)
+                prepare.assert_not_called()
+
     def test_remote_copy_commands_keep_the_plain_path_in_argv(self) -> None:
         for path, path_word in (
             ("state/mac's mirrors/cargo-liner", """'state'/'mac'"'"'s mirrors'/'cargo-liner'"""),
@@ -4768,6 +4799,56 @@ with patch.object(subprocess, 'run', pause_clone):
                 result = self.run_cli(command=(sys.executable, script, *arguments))
                 self.assertEqual(result.returncode, 2)
                 self.assertEqual(result.stderr, "copies: The snapshot parser ran\n")
+
+    def test_installed_gate_validates_named_modules_in_the_snapshot_before_admission(self) -> None:
+        _ = self.commit_gate_validator()
+        launcher = Path(__file__).resolve().parents[1] / "production/gate.py"
+        command = (sys.executable, str(launcher), "--checkout", "{tree}", "--tests-only", "--module", "lib/test_new.py")
+        with mock.patch.object(first_step, "admitted_run",
+                               side_effect=first_step.FirstStepRefused("Fixture reached admission")) as admit:
+            missing = self.run_cli(command=command)
+            self.assertEqual(missing.returncode, 2)
+            self.assertIn("--module 'lib/test_new.py' does not name a test module", missing.stderr)
+            admit.assert_not_called()
+
+            module = self.source / "scripts/lib/test_new.py"
+            module.parent.mkdir(parents=True, exist_ok=True)
+            module.touch()
+            _ = self.git(self.source, "add", str(module))
+            _ = self.git(self.source, "commit", "-qm", "Add the named module to the snapshot")
+            found = self.run_cli(command=command)
+            self.assertNotEqual(found.returncode, 0)
+            self.assertEqual(found.stderr, "copies: Fixture reached admission\n")
+            admit.assert_called_once()
+
+    def test_gate_started_by_a_shell_in_a_copy_submits_its_commit(self) -> None:
+        commit = self.commit_gate_script(f"""\
+            import sys
+            from pathlib import Path
+            from unittest.mock import patch
+
+            sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})
+            from scripts.production import gate
+
+            def submit(args, command, policy, merge, *, assignments):
+                assert Path(args.repo) == Path.cwd(), args.repo
+                assert Path(args.repo) != Path({str(self.source)!r}), args.repo
+                assert policy.revision == gate.checked_git(Path.cwd(), "rev-parse", "HEAD")
+                assert command == ["./scripts/lib/py", "scripts/production/gate.py",
+                                   "--tests-only", "--repo", "{{tree}}"], command
+                assert assignments == {{"BUILDLOG_GATE_TARGETS": ""}}, assignments
+                return 17
+
+            with patch.object(gate.copies, "run_copy", side_effect=submit) as submit_run:
+                result = gate.main()
+                submit_run.assert_called_once()
+            raise SystemExit(result)
+            """)
+        with mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "natedev"}):
+            result = self.cli("run", "--repo", str(self.source), "--commit", commit, "--item", "L2467",
+                              "--", "sh", "-c", 'exec "$@"', "gate-shell", sys.executable,
+                              "scripts/production/gate.py", "--tests-only")
+        self.assertEqual(result.returncode, 17, result.stdout + result.stderr)
 
     def test_run_refuses_a_module_with_the_scripts_prefix_before_admission(self) -> None:
         _ = self.commit_gate_validator()

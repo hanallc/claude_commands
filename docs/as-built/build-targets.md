@@ -58,9 +58,9 @@ The record includes module times and Mac load at the start and end.
 A nested gate reuses its parent's placement and runs one job at a time.
 On natedev, the gate checks the live parent reservation.
 In a guest, it checks the parent gate process proof.
-Copy wrappers apply this rule before target overrides.
 Promotion without tests uses natedev.
-Explicit targets take precedence over `BUILDLOG_GATE_TARGETS`, which takes precedence over the default.
+A hand test or type check uses the configured targets even when `BUILDLOG_GATE_TARGETS` is set.
+For a copy command that accepts named targets, explicit targets take precedence over `BUILDLOG_GATE_TARGETS`.
 Only a producer session can ask for named machines (List 845, List 2602). A unit asks its producer to run the command.
 A named-machine request is a `--targets` list, `BUILDLOG_GATE_TARGETS`, or a `verify.sh --target` pin.
 The admission service reads the peer process from the socket and walks its parent chain to the first Claude session.

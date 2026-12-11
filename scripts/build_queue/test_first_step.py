@@ -160,6 +160,27 @@ class FirstStepTests(unittest.TestCase):
                     self.fail("The gate received admission without a live process identity")
                 process_start.assert_called_once_with(os.getpid())
 
+    def test_hand_gate_uses_default_targets_despite_the_caller_environment(self) -> None:
+        from scripts.production import gate
+
+        with PlacementFixture() as fixture:
+            source = gate_source(fixture, "claude_commands")
+            cloud = register_scaler(fixture)
+            with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "natedev"}),
+                  mock.patch.object(copies, "caller_owner", return_value="fixture"),
+                  mock.patch.object(copies, "requested_source", return_value=nullcontext(source)),
+                  mock.patch.object(build_folders, "tool_folder", return_value=nullcontext(fixture.root)),
+                  mock.patch.object(first_step, "_placement_grant",
+                                    side_effect=first_step.FirstStepRefused("Fixture received the request")) as submit,
+                  forbid_admission_calls()):
+                self.assertEqual(gate.main(["--tests-only", "--repo", str(source)]), 1)
+            submit.assert_called_once()
+            request, = cast(tuple[wire.PlacementRequest], submit.call_args.args)
+            self.assertEqual(request.constraints.candidates, (cloud, mac_linux_candidate(), local_candidate(fixture)))
+            targets = request.identity.gate_targets
+            assert targets is not None
+            self.assertFalse(targets.caller_supplied)
+
     def test_gate_modes_submit_one_default_request(self) -> None:
         self.check_gate_mode_candidates(register_aws=True)
 

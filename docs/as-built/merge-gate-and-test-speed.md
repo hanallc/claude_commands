@@ -92,10 +92,11 @@ The gate keeps merge writes, validation, push, promotion and nightly publication
 The local runner keeps the queue grant until the suites end.
 The suites publish progress to the sidecar from the granted request.
 Standalone named module tests use the same default targets as full gates.
-A nested gate runs one job at a time under a live local reservation that the queue confirms.
-The gate checks the parent reservation and its current queue placement.
-Copy wrappers consider parent reuse before target overrides for named modules.
-A full gate through a copy wrapper requests its own placement.
+A nested gate runs one job at a time under its parent placement.
+On natedev, the queue must confirm the parent reservation and its current placement.
+In an AWS or Mac Linux guest, `GATE_GUEST_PARENT_PID` names the parent gate.
+The nested gate requires the existing module launch proof for that exact parent process.
+An independent gate in a copy requests its own placement.
 `--promote-only` runs on natedev.
 Named module results supply no pass certificate.
 If the gate cannot verify a supplied assignment, it reports the reason and starts no runner.
