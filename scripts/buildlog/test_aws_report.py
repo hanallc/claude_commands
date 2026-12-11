@@ -291,11 +291,10 @@ class AwsReportTests(MeasurementFixture):
                 lines = report.spend_analysis(days, limit, today, pace_days)
                 data = aws_page.spend_data(Spend(tuple(days), Decimal(20), limit), NOW, pace_days)
                 month_tile = data['tiles'][2]
-                outside = month_tile.get('outside')
-                assert outside is not None, month_tile
-                shown_total = Decimal(month_tile['usd'].removeprefix('$')) + Decimal(outside['usd'].removeprefix('$'))
+                shown_total = month_tile['usd']
                 with self.subTest(check='same month total'):
-                    self.assertIn(f'**Month to date (UTC 2026-01): ${shown_total:.2f} of ', lines[0])
+                    self.assertIn(f'**Month to date (UTC 2026-01): {shown_total} of ', lines[0])
+                    self.assertIn({'label': 'Total', 'usd': shown_total, 'kind': 'total'}, month_tile.get('breakdown', []))
                 self.assertEqual(lines[0], f'**Month to date (UTC 2026-01): ${total} of the $100.00 monthly limit. '
                                  + f'Month forecast: ${forecast} at ${pace} a day, the average of {sample}.**')
                 self.assertIn(f'32-CPU gate compute is {share} of the spend on those days.', lines)

@@ -546,9 +546,9 @@ def without_prices(table: spot_table.Table) -> spot_table.Table:
 
 
 def card_tile(label: str, card: aws_spend.CardSpend, note: str, words: Sequence[str] = (), *,
-              include_outside: bool = False) -> SpendTile:
+              month_total: Decimal | None = None) -> SpendTile:
     """Build a tile from the amounts rounded to cents."""
-    total = f'${card.total() if include_outside else card.inside_usd:.2f}'
+    total = f'${card.inside_usd if month_total is None else month_total:.2f}'
     outside: OutsidePart = {'usd': f'${card.outside:.2f}', 'label': 'outside the daily limit'}
     breakdown: list[SpendRow] = [
         {'label': 'Used', 'usd': f'${card.used:.2f}', 'kind': ''},
@@ -556,7 +556,7 @@ def card_tile(label: str, card: aws_spend.CardSpend, note: str, words: Sequence[
         {'label': 'Hana storage', 'usd': f'${card.hana_storage:.2f}', 'kind': 'sub'},
         {'label': 'Booked rest of running machines', 'usd': f'${card.booked:.2f}', 'kind': ''},
     ]
-    if include_outside:
+    if month_total is not None:
         breakdown.append({'label': outside['label'], 'usd': outside['usd'], 'kind': 'outside'})
     breakdown.append({'label': 'Total', 'usd': total, 'kind': 'total'})
     tile: SpendTile = {
@@ -681,7 +681,7 @@ def spend_data(spend: aws_spend.Spend | aws_config.MeasurementUnavailable, now: 
     month_days = tuple(day for day in days if day.day.startswith(period))
     words = tuple(dict.fromkeys(words for day in month_days for words in day.outside_daily_limit.words))
     tile = card_tile('Month to date', month.card, f'UTC {period}, of the ${spend.monthly_limit:.2f} monthly limit. '
-                     + 'The monthly limit counts both amounts.', words, include_outside=True)
+                     + 'The monthly limit counts both amounts.', words, month_total=month.to_date)
     runs = sum(max(day.runs, day.outside_daily_limit.runs) for day in month_days)
     tile['period'] = period
     unrounded = sum((aws_spend.day_card(day, bill_so_far=day.day < today_key).total() for day in month_days), Decimal(0))
