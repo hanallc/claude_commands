@@ -18,7 +18,7 @@ import sys
 import time
 from typing import Literal, TypedDict, cast
 
-from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, role_activity, session_state
+from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, refusals, role_activity, session_state
 from scripts.hooks import context_usage
 from scripts.lib import atomic_file, autocompact, conf, file_lock, live_settings, models_registry, registry_rows, waiting_rows
 from scripts.production import development_roles, staff
@@ -437,6 +437,12 @@ def _reset_text(at: datetime, zone: tzinfo) -> str:
     return next_moves.reset_minute(at).astimezone(zone).strftime(next_moves.RESET_TIME_FORMAT)
 
 
+def _default_move_measure(group: accounts.ClaudeGroup) -> next_moves.QuotaMeasure:
+    if refusals.FABLE_FAMILY in accounts.group_model_families(group):
+        return next_moves.QuotaMeasure.FABLE
+    return next_moves.QuotaMeasure.ALL_MODELS
+
+
 def _codex_workers_line(row: accounts.BoardRow, account: accounts.StatusRow) -> bool:
     group = row.get("group")
     return account.tool == "codex" and group is not None and group["group"] == accounts.CODEX_ROLE
@@ -461,10 +467,13 @@ def _next_cell(row: accounts.BoardRow, account: accounts.StatusRow, move: NextMo
     pair_tip = (f"pair-auto-{account.label}", pair_text) if pair_text else None
     content = _next_text(move, labels, zone, pair_tip=pair_tip)
     if editable:
+        group = editable["group"]
+        default_measure = (f' data-move-default-measure="{_default_move_measure(group).value}"'
+                           if group != "workers" and move == "none" else "")
         auto = " data-move-auto" if _codex_workers_line(row, account) else ""
         content += (f'<button type="button" class="next-button" data-next-button data-next-target="{html.escape(target, quote=True)}" '
-                    + f'data-move-account="{html.escape(editable["account"], quote=True)}" data-move-group="{editable["group"]}"{auto} '
-                    + f'aria-label="Choose the next account for {editable["group"]}" aria-haspopup="dialog" aria-expanded="false">'
+                    + f'data-move-account="{html.escape(editable["account"], quote=True)}" data-move-group="{group}"{auto}{default_measure} '
+                    + f'aria-label="Choose the next account for {group}" aria-haspopup="dialog" aria-expanded="false">'
                     + page_frame.icon_svg("chevron-down") + '</button>')
     return content
 
@@ -1096,8 +1105,8 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
     scheduled_targets_json = html.escape(json.dumps(scheduled_targets), quote=True)
     first = reading.first_next_moves
     percent = next_moves.format_next_move_percent(next_moves.console_next_move_percent())
-    # A reset entry offers the configured percent for the percent choice.
-    # Its time shows until it passes; the entry then waits for room, and the dialog offers the target's next reset.
+    # A reset entry uses the default threshold and measure for the percent choice.
+    # After the saved reset time passes, the dialog offers the target's next reset.
     next_settings: dict[next_moves.NextMoveGroup, list[str]] | None = None
     if isinstance(first, accounts.FirstNextMoveEntries):
         next_settings = {}
@@ -1105,7 +1114,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             if isinstance(entry, next_moves.ClaudeGroupMove) and isinstance(entry.at_reset, next_moves.TargetReset):
                 at = entry.at_reset.at
                 reset_fields = [at.isoformat(), _reset_text(at, reading.zone)] if at > now else ["", ""]
-                next_settings[group] = [percent, next_moves.QuotaMeasure.ALL_MODELS.value, *reset_fields]
+                next_settings[group] = [percent, _default_move_measure(entry.group).value, *reset_fields]
             else:
                 measure = entry.measure if isinstance(entry, next_moves.ClaudeGroupMove) else next_moves.QuotaMeasure.ALL_MODELS
                 next_settings[group] = [next_moves.format_next_move_percent(entry.at_percent), measure.value, "", ""]
@@ -2281,11 +2290,13 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
     profiles = _role_profiles(snapshot.text, profile_revision) if private_move else ""
     move_dialog = MOVE_DIALOG.format(profile_fields=MOVE_PROFILE_FIELDS if private_move else "",
                                      preview=MOVE_PREVIEW if private_move else "")
+    with snapshot.share():
+        board = _board(reading, alerts, accounts.read_role_arrivals(history, reading.checked_at), context,
+                       pilot_groups=pilot_groups, pilot_enabled=pilot_enabled)
     body = (moves_board(history, reading.checked_at, reading.zone, retryable=retryable)
             + logins_board(reading)
             + github_unlock_board(reading, notice_days=accounts.github_unlock_notice_days())
-            + _board(reading, alerts, accounts.read_role_arrivals(history, reading.checked_at), context,
-                     pilot_groups=pilot_groups, pilot_enabled=pilot_enabled)
+            + board
             + profiles + models_board(reading) + tokens_board(reading))
     settings = conf.read("review_links")
     refresh_seconds = settings.number("page_refresh_seconds")
@@ -4110,11 +4121,12 @@ function pilotMoveTargets(){
 }
 function showAccountMove(){
  const card=view.querySelector('[data-move-targets]');
- const {moveAccount:account,moveGroup:group,nextTarget:target}=moveAccountButton.dataset;
+ const {moveAccount:account,moveGroup:group,nextTarget:target,moveDefaultMeasure}=moveAccountButton.dataset;
  const settings=JSON.parse(card.dataset.nextSettings), unavailable=settings===null;
  const targets=pilotEntry ? pilotMoveTargets() :
   JSON.parse(group==='workers' ? card.dataset.workersTargets : card.dataset.moveTargets);
- const [percent,measure,reset,resetText,defaultTarget]=settings?.[group] ?? [card.dataset.movePercent,'all-models','',''];
+ const [percent,measure,reset,resetText,defaultTarget]=settings?.[group] ??
+  [card.dataset.movePercent,moveDefaultMeasure ?? 'all-models','',''];
  const legacy=group==='workers' && target==='claude';
  const selectedTarget=legacy ? defaultTarget || undefined : target ?? '';
  const draft=pilotEntry?.groupDraft;
