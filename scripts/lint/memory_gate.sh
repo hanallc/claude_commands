@@ -174,6 +174,8 @@ buildlog_wait_for_memory() {
     BUILDLOG_STEP_UNIT=""
     if [[ -n "${BUILDLOG_SELECTED_LOCAL_GRANT:-}" ]]; then
         source "$BUILDLOG_SELECTED_LOCAL_GRANT" || return $?
+        # A lint repair reuses the judgment grant; it runs outside the unit, which keeps the judgment's result (List 2681).
+        if [[ "${LINT_REPAIR_REUSED_GRANT:-0}" == 1 ]]; then BUILDLOG_STEP_UNIT=""; fi
         return 0
     fi
     if buildlog_target_admitted || [[ "${OSTYPE:-}" == darwin* && -z "${BUILDLOG_MEMINFO+x}" ]]; then
