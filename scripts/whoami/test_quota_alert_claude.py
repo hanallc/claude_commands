@@ -128,6 +128,38 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         self.assertEqual(accounts.group_accounts().get("showrunners"), owner.label)
         self.assertEqual(next_moves.read_next_moves(), ())
 
+    def test_claude_reminder_uses_the_selection_after_a_queued_move(self) -> None:
+        note, owner, selection = self.claude_zero_fixture("none")
+        self.configure_reminder_models()
+        target, login = "claude4", "claude4@example.invalid"
+        self.save_reminder_target(target, 80, self.now)
+        destination = agent_accounts.NumberedAccount(target, accounts.account_dir(target), login)
+        _ = accounts.set_group_account("units", owner.label, why="fixture", now=self.now)
+        _ = next_moves.add_next_move("units", 0, target, hold_minutes=0)
+        member = accounts.LiveGroupMember("fixture-session", "fixture", "units", owner.home)
+
+        with (isolated_hard_stop(),
+              mock.patch.object(accounts, "is_mac_stop_authority", return_value=False),
+              mock.patch.object(accounts, "move_target_sign_in",
+                                return_value=accounts.MoveTargetSignedIn(
+                                    destination, agent_accounts.LoginEndKnown(self.now + timedelta(days=7)))),
+              mock.patch.object(accounts, "live_group_members", return_value={"units": [member]}),
+              mock.patch.object(accounts, "move_sessions", return_value=()) as move):
+            _ = self.alert([note], self.now, selection=selection)
+
+        move.assert_called_once()
+        self.assertEqual(accounts.group_accounts().get("units"), target)
+        self.assertEqual(next_moves.read_next_moves(), ())
+        self.assertEqual(self.noted, [])
+
+        _ = accounts.set_group_account("showrunners", owner.label, why="fixture", now=self.now)
+        _ = note.path.write_text(note.path.read_text().replace("role: unit", "role: [units, showrunners]"))
+        shared_note = read_note(note.path)
+        assert isinstance(shared_note, note_file.Note)
+        with isolated_hard_stop(), mock.patch.object(accounts, "is_mac_stop_authority", return_value=False):
+            _ = self.alert([shared_note], self.now, selection=selection)
+        self.assertEqual([push.title for push in self.noted], ["claude3 (showrunners) has 0% left with no move"])
+
     def test_claude_weekly_zero_stops_and_records_only_the_exhausted_account(self) -> None:
         note, owner, selection = self.claude_zero_fixture("claude2")
         other = self.root / "other-home"
@@ -555,6 +587,17 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         self.assertEqual(len(self.noted), 2)
         self.assertEqual(self.sent, [])
 
+    def test_claude_reminder_stays_silent_after_a_role_selects_codex(self) -> None:
+        note = self.note("claude2.md", "active", "1")
+        selections = role_map.StoredGroupSelections(units=role_map.StoredGroupSelection(
+            label="codex2", move_id="fixture", cause="by hand", window="unknown"))
+        routes = role_map.RoleMap(groups=selections, workers="codex1")
+
+        with mock.patch.object(role_map, "read_authoritative_role_map", return_value=routes):
+            _ = self.alert([note], self.now)
+
+        self.assertEqual(self.noted, [])
+
     def test_claude_reminder_keeps_the_full_label_and_formats_whole_percent(self) -> None:
         label = "claude123456789012345678"
         for left, expected in (
@@ -567,16 +610,15 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         _ = self.alert([self.note(f"{label}.md", "active", "0.9")], self.now)
         self.assertEqual([push.title for push in self.noted], [f"{label} (units) has <1% left with no move"])
 
-    def test_claude_account_used_only_by_producers_records_a_status_note(self) -> None:
+    def test_claude_account_used_only_by_producers_sends_no_low_quota_reminder(self) -> None:
         note = self.note("claude2.md", "active", "1")
         _ = note.path.write_text(note.path.read_text().replace("role: unit", "role: producer"))
         loaded = note_file.read_note(note.path)
         assert isinstance(loaded, note_file.Note)
         self.assertEqual(loaded.get_list("role"), ("producer",))
 
-        log = self.alert([loaded], self.now)
+        _ = self.alert([loaded], self.now)
 
-        self.assertIn("quota status claude2: no Claude group uses this account", log)
         self.assertEqual((self.noted, self.pushed, self.sent), ([], [], []))
 
     def test_self_targeting_entry_does_not_silence_the_two_percent_claude_reminder(self) -> None:
@@ -613,6 +655,9 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         self.assertEqual((self.sent, self.pushed), ([], []))
 
     def test_claude_reminder_is_suppressed_only_when_every_group_on_the_account_has_an_entry(self) -> None:
+        self.configure_reminder_models()
+        self.save_reminder_target("claude3", 80, self.now)
+        self.save_reminder_target("claude1", 80, self.now)
         note = self.note("claude2.md", "active", "1")
         _ = note.path.write_text(note.path.read_text().replace("role: unit", "role: [units, showrunners]"))
         note = note_file.read_note(note.path)
@@ -620,6 +665,8 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         unit = next_moves.add_next_move("units", 1, "claude3")
         _ = next_moves.add_next_move("showrunners", 1, "claude1")
         _ = self.alert([note], self.now)
+        self.save_reminder_target("claude3", 80, self.now + timedelta(minutes=30))
+        self.save_reminder_target("claude1", 80, self.now + timedelta(minutes=30))
         _ = self.alert([note], self.now + timedelta(minutes=30))
         self.assertEqual((self.noted, self.sent, self.pushed), ([], [], []))
         next_moves.remove_next_move("showrunners", next_moves.GroupPosition(1))

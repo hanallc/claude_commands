@@ -68,7 +68,7 @@ from scripts.build_queue.system_clock import SystemClock as SystemClock
 from scripts.lint import memory_admit as gate
 from scripts.message.owner_role import OWNER_NOT_RECORDED
 from scripts.build_hold import override_guard
-from scripts.production import staff
+from scripts.production import duty_alert, staff
 
 from scripts.buildlog import repository, store
 from scripts.lib import test_phase
@@ -542,7 +542,7 @@ def send_admission_alert(recipient: str, message: str, *, once_key: str = "") ->
 
     try:
         settings = conf.read("lint")
-        command = session_send_argv(recipient, sender="build-admission", lint_settings=settings, once_key=once_key)
+        command = session_send_argv(recipient, sender="build-admission", lint_settings=settings, once_key=once_key, urgent=False)
         result = run_admission_sender(command, message=message,
                                       timeout=send_budget.seconds(settings.number("sweep_sender_timeout_seconds")))
         if result.returncode in (send_result.EXIT["sent"], send_result.EXIT["queued"]):
@@ -551,6 +551,11 @@ def send_admission_alert(recipient: str, message: str, *, once_key: str = "") ->
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         print(f"memory admission: alert to {recipient} failed: {error}", file=sys.stderr)
     return False
+
+
+def reading_alert_recipient() -> duty_alert.Recipient:
+    """The staff row that holds the build reading alert duty (List 303, List 2578)."""
+    return duty_alert.recipient(staff.Duty.BUILD_READING_ALERTS)
 
 
 def deliver_reading_alert(sender: AdmissionAlertSend, claimed: outage_alerts.AlertClaim,
@@ -564,10 +569,11 @@ def deliver_reading_alert(sender: AdmissionAlertSend, claimed: outage_alerts.Ale
                "Restore the reading on natedev. Admission holds starts until the reading works.")
     delivered = False
     try:
-        if sender.send("natedev", message):
+        target = reading_alert_recipient()
+        if sender.send(target.address, target.message(message)):
             outage_alerts.delivered(claimed)
             delivered = True
-    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+    except (OSError, ValueError, subprocess.TimeoutExpired, conf.Unusable, staff.StaffUnreadable) as error:
         print(f"memory admission: reading alert failed: {error}", file=sys.stderr)
     finally:
         if not delivered:
@@ -4847,6 +4853,16 @@ class AdmissionServer:
             return self.system_reader.latest.lifetimes.get(record.episode, gate.LiveOwnerProcess())
         return self.proc.lifetime(reservation_row(record), self._live(record.owner))
 
+    def _keep_charge_use(self, episode: str, record: ReservationRecord, phase: records.TestPhaseStarted,
+                         now: float) -> None:
+        """Keep the test-phase charge this pass uses, so the history row shows it."""
+        charge = gate.test_phase_charge(phase)
+        if isinstance(record.charge_use, dict) and record.charge_use["bytes"] == charge:
+            return
+        self.reservations[episode] = replace(record, charge_use={"bytes": charge, "selected_at": now,
+            "reservation_id": record.reservation_id, "need": gate.test_phase_need_record(phase.need)})
+        self.persist()
+
     def _inputs(self, config: records.MemoryConfig, profile_rank: int, profile_share: int,
                 sweep_seconds: float) -> AdmissionPassInputs:
         now = self.clock.now()
@@ -4883,6 +4899,8 @@ class AdmissionServer:
                 with retry_cleanup(Path(record.path)):
                     self._end(episode, record.ending if not isinstance(record.ending, NotEnding) else OwnerExited())
                 continue
+            if isinstance(memory, records.MeasuredMemory) and isinstance(memory.peak_history, records.TestPhaseStarted):
+                self._keep_charge_use(episode, record, memory.peak_history, now)
             resolve_reservation_repository(row, record)
             lifetime = evidence.lifetimes.get(episode, gate.LiveOwnerProcess())
             unscoped_direct = (not record.sidecar and episode not in self.placement_requests
@@ -5452,7 +5470,7 @@ class AdmissionServer:
                         blocker_position = records.BLOCKER_EVIDENCE_UNAVAILABLE
                     blocker_phrase = records.blocking_wait_phrase(blocker.reason, waiting_steps,
                         follower_place=blocker_position, blocker_places=blocker_places)
-                    if text == "behind #1" and blocker_phrase == records.FREE_MEMORY_WAIT:
+                    if text == "behind #1" and blocker_phrase == records.LOCAL_MEMORY_WAIT:
                         blocker_phrase = ""
             reply = wire.Wait(reason, position, "" if floor_wait else label, text,
                 self._wait_snapshot(waiting, decision, inputs, config, reason, holder,

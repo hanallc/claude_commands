@@ -253,10 +253,10 @@ Both callers read the value when they use it.
 
 ## gate.conf
 
-`nightly_result_push=on` sends the nightly result or the reason that the checks did not run.
-`off` disables both pushes. The user can remove this push later.
-`nightly_result_modules=8` limits the failed test modules named in a result push.
-Both values are read at use. The module limit must be a whole number of at least one.
+`nightly_result_push=on` enables the gate's nightly pushes.
+The gate sends one result push if a failed daily type check on `main` stays unassigned through the assignment window.
+The gate can also send a push if a nightly run on `main` ends without a result.
+The gate reads the setting before it sends either push. Use `off` to disable both.
 `memory_stop_reruns=1` sets the reruns alone after a module exceeds `gate_memory_limit_gib` from `build_admission.conf`.
 The gate reads the retry count at use. It must be a whole number of at least zero.
 Each memory stop sends sdlc the module, peak, limit, gate, and next action.
