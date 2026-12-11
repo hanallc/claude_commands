@@ -784,9 +784,10 @@ function finishMeasure(next) {
     target.legacyTerminal = false;
     if ("attempt_id" in root && "attempt_id" in target) {
       const advanced = root.attempt_id > target.attempt_id;
+      const newerWalk = root.walked_at != null && (target.walked_at == null || root.walked_at > target.walked_at);
       const restarted = root.attempt_id < target.attempt_id && next.updated_at > request.updated_at;
       const joined = target.state === "walking" && root.attempt_id === target.attempt_id;
-      if (root.state !== "walking" && (advanced || restarted || joined)) {
+      if (root.state !== "walking" && (advanced || newerWalk || restarted || joined)) {
         request.pending.delete(root.path);
       }
       continue;

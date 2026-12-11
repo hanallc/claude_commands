@@ -527,7 +527,43 @@ START
 })().catch(error=>{console.error(error);process.exitCode=1;});
 """.replace("FINISHED_STATE", json.dumps(state)))
 
-    def test_a_lower_attempt_requires_a_newer_report_time_and_a_finished_walk(self) -> None:
+    def test_measure_now_requires_new_terminal_evidence(self) -> None:
+        for state, first_id, next_id in (("ready", 1, 2), ("error", 1, 2), ("ready", 1, 1), ("ready", 2, 1)):
+            with self.subTest(state=state, first_id=first_id, next_id=next_id):
+                self.assert_status_scenario(r"""
+const [state,firstId,nextId]=WALK;
+const baseline=now/1000-2;
+const nextReportTime=firstId>nextId?baseline:baseline+1;
+const root={path:'/build',state,attempt_id:firstId,walked_at:state==='ready'?baseline-1:null,
+  error:state==='error'?'The root could not be read.':null,folders:{}};
+let report={version:2,updated_at:baseline,publication_ns:'1796750000000000001',render_seconds:.01,roots:[root]};
+function render(){}
+const fetch=async(url)=>{
+ if(url===MEASURE) return jsonReply({...report,failures:[]});
+ if(url===DATA_FILE) return {ok:false,status:404};
+ return jsonReply(report);
+};
+START
+(async()=>{
+ await pageRefresh.refresh();
+ await measureButton.press();
+ report={...report,updated_at:nextReportTime,publication_ns:'1796750001000000001'};
+ await pageRefresh.refresh();
+ if(!measureButton.disabled) throw new Error('A republished result must leave the request pending.');
+ report={...report,publication_ns:'1796750001000000002',
+   roots:[{...root,state:'walking',attempt_id:nextId}]};
+ await pageRefresh.refresh();
+ if(!measureButton.disabled) throw new Error('An active walk must leave the request pending.');
+ report={...report,publication_ns:'1796750001000000003',
+   roots:[{...root,attempt_id:nextId,walked_at:state==='ready'?nextReportTime:null}]};
+ await pageRefresh.refresh();
+ if(measureButton.disabled || parts.word.textContent!=='Live')
+  throw new Error(`The new ${state} result must complete Measure now.`);
+ console.log('PASS');
+})().catch(error=>{console.error(error);process.exitCode=1;});
+""".replace("WALK", json.dumps((state, first_id, next_id))))
+
+    def test_a_lower_attempt_without_a_newer_walk_requires_a_newer_report_time(self) -> None:
         restart = (FIXTURES / "restart.json").read_text()
         self.assert_status_scenario(r"""
 const restart=RESTART_REPORT;
@@ -544,13 +580,14 @@ START
 (async()=>{
  await pageRefresh.refresh();
  await measureButton.press();
- report={...report,publication_ns:'1796750029000000002',roots:restart.roots};
+ const failedRoot={...restart.roots[0],state:'error',walked_at:null,error:'The root could not be read.'};
+ report={...report,publication_ns:'1796750029000000002',roots:[failedRoot]};
  await pageRefresh.refresh();
  if(!measureButton.disabled) throw new Error('A lower ID in the baseline second does not prove a restart.');
- report={...restart,roots:[{...restart.roots[0],state:'walking'}]};
+ report={...restart,roots:[{...failedRoot,state:'walking',error:null}]};
  await pageRefresh.refresh();
  if(!measureButton.disabled) throw new Error('The first walk after restart must finish.');
- report=restart;
+ report={...restart,roots:[failedRoot]};
  await pageRefresh.refresh();
  if(measureButton.disabled) throw new Error('The completed first walk after restart must finish the request.');
  console.log('PASS');
