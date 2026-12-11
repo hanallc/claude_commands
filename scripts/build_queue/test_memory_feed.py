@@ -8059,6 +8059,43 @@ const refresh = createPageRefresh(tick);
         self.assertLess(len(active), 3)
         return group, active
 
+    def test_a_merge_row_names_its_real_state_and_cause(self) -> None:
+        group = self.merge_group_fixture()
+        state = memory_feed._merge_group_state  # pyright: ignore[reportPrivateUsage]
+        line = memory_feed._MergeLine  # pyright: ignore[reportPrivateUsage]
+        result: land_runs.LandResult = {"commit": "1" * 40, "production": "linus", "unit": "queue", "phase": "p",
+                                        "landed": False, "step": "promote", "state": "failed",
+                                        "detail": "mac ~/.claude: rc=128 ssh failed", "time": "2026-12-11T09:00:08+00:00",
+                                        "group_id": group.group_id}
+        later: land_runs.LandResult = {**result, "commit": "2" * 40, "group_id": "g-other", "state": "",
+                                       "time": "2026-12-11T09:01:00+00:00"}
+        with mock.patch.object(land_runs, "last_results", return_value={"a": result, "b": later}):
+            stops = memory_feed._merge_group_stops()  # pyright: ignore[reportPrivateUsage]
+        held = group.update(hold=merge_group_record.Hold(merge_group_record.HoldReason.NO_VERDICT, (),
+                                                          merge_group_record.Release.RESEND))
+        self.assertEqual(list(stops), [group.group_id])
+        self.assertEqual([
+            state(group, running=True, line=line({}, "", 0)),
+            state(held, running=False, line=line(stops, "", 0)),
+            state(group, running=False, line=line(stops, "linus x", 63)),
+            state(group, running=False, line=line({group.group_id: {**result, "detail": "copy refused"}}, "", 0)),
+            state(group, running=False, line=line({group.group_id: {**result, "step": "run"}}, "", 0)),
+            state(group, running=False, line=line({}, "linus x", 63)),
+            state(group, running=False, line=line({}, "", 63)),
+            state(group, running=False, line=line({}, "", 0))], [
+            f"Test run {group.run_count} runs now",
+            "Held: a test run gave no result. Waits for the merge unit to send it again",
+            "Stopped: the copy to the Mac failed at the last step",
+            "Stopped: the copy to the live folders failed at the last step",
+            "Stopped: the merge run failed in its run step",
+            "Waits for the bump of linus x to merge first",
+            "Waits for the batch of 63 changes",
+            "Waits for its first test run"])
+        view = memory_feed._merge_group_view(group, {}, waiting=True)  # pyright: ignore[reportPrivateUsage]
+        row = memory_feed._merge_group_wait_row(group.group_id, view, "Waits for its first test run")  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual((row["name"], row["reason"]),
+                         (f"Merge batch of {view['changes']} changes: 0 merged, {view['pending']} wait", "Waits for its first test run"))
+
     def test_the_merge_group_view_names_the_part_each_run_tests(self) -> None:
         def part(group: merge_group_record.GroupRecord) -> str:
             return memory_feed._merge_group_view(group, {}, waiting=False)["part"]  # pyright: ignore[reportPrivateUsage]
@@ -10034,7 +10071,8 @@ class BuildsMergeGroupTests(unittest.TestCase):
           return [mergeGroupTip({...group, merged: 0, active: 63, part: "all"}),
             mergeGroupTip({...group, part: "search"}), mergeGroupTip({...group, active: 38, part: "search"}),
             mergeGroupTip({...group, active: 0, part: "main"}), mergeGroupTip({...group, active: 0, part: "preparing"}),
-            mergeGroupTip({...group, changes: 14, merged: 0, active: 0, waiting: true, part: "preparing"})];
+            mergeGroupTip({...group, changes: 14, merged: 0, active: 0, waiting: true, part: "preparing", round: 0}),
+            mergeGroupTip({...group, merged: 34, sent_back: 0, active: 0, waiting: true, part: "preparing", round: 52})];
         })()"""), [
             "Merge group of 63 changes. This run tests all 63 together.",
             "Merge group of 63 changes: 25 merged, 0 sent back. "
@@ -10042,30 +10080,48 @@ class BuildsMergeGroupTests(unittest.TestCase):
             "Merge group of 63 changes: 25 merged, 0 sent back. This run tests the other 38 together.",
             "Merge group of 63 changes: 25 merged, 0 sent back. This run tests main without them.",
             "Merge group of 63 changes: 25 merged, 0 sent back. The next part is in preparation.",
-            "14 changes wait to merge as one group"])
+            "14 changes wait to merge as one group",
+            "Merge group of 63 changes: 34 merged, 0 sent back. Its last run was test run 52."])
 
-    def test_a_waiting_merge_group_tooltip_names_what_it_waits_for(self) -> None:
+    def test_a_waiting_merge_group_row_shows_its_progress_state_and_start_time(self) -> None:
+        browser = self.merge_group_browser()
+        self.assertEqual(self.evaluate(browser, """(async () => {
+          const group = {...fixtureReading.walk.find(row => row.merge_group).merge_group, id: "g-waiting", changes: 63,
+            merged: 34, sent_back: 0, pending: 29, active: 0, waiting: true, part: "preparing", hold: "", round: 52};
+          const state = "Stopped: the copy to the Mac failed at the last step";
+          const row = {...fixtureReading.waiters[0], key: "land-group:g-waiting", place: 0,
+            name: "Merge batch of 63 changes: 34 merged, 29 wait", unit: "", showrunner: "", pid: 0, need: 0,
+            since: fixtureReading.read_at - 90000, reason: state, why: state, merge_group: group};
+          fixtureReading.waiters = [row];
+          fixtureReading.read_at += 1;
+          await pageRefresh.refresh(true);
+          const label = document.querySelector('.wrow[data-tip="wait:land-group:g-waiting"]');
+          const cell = document.querySelector('tr[data-tip="wait:land-group:g-waiting"] td.duration');
+          return [label.querySelector('.name').textContent, label.querySelector('[data-inline-wait-reason]').textContent,
+            cell.textContent, tooltipRows("wait:land-group:g-waiting", fixtureReading).slice(1).map(line => [line.label, line.value])];
+        })()"""), ["Merge batch of 63 changes: 34 merged, 29 wait", "Stopped: the copy to the Mac failed at the last step",
+                   "1d 1h since start",
+                   [["", "Merge group of 63 changes: 34 merged, 0 sent back. Its last run was test run 52."],
+                    ["State", "Stopped: the copy to the Mac failed at the last step"]]])
+
+    def test_a_waiting_merge_group_tooltip_names_its_state(self) -> None:
         browser = self.merge_group_browser()
         self.assertEqual(self.evaluate(browser, """(() => {
           const running = {...fixtureReading.walk.find(row => row.merge_group), unit: "natemerge"};
           const group = {...running.merge_group, id: "g-waiting", changes: 14, active: 0, waiting: true,
             part: "preparing", hold: ""};
-          const row = {...fixtureReading.waiters[0], key: "land-group:g-waiting", name: "Merge group", unit: "",
-            pid: 0, need: 0, since: fixtureReading.read_at - 3600, reason: "waits to run", why: "waits to run",
-            merge_group: group};
-          const lines = (held, waiting = true) => {
+          const row = {...fixtureReading.waiters[0], key: "land-group:g-waiting", name: "Merge batch of 14 changes: 0 merged, 14 wait",
+            unit: "", pid: 0, need: 0, since: fixtureReading.read_at - 3600, merge_group: group};
+          const lines = (state, waiting = true) => {
             const data = {...fixtureReading, walk: [running],
-              waiters: [{...row, merge_group: {...group, hold: held, waiting}}]};
+              waiters: [{...row, reason: state, why: state, merge_group: {...group, round: 0, waiting}}]};
             return tooltipRows("wait:land-group:g-waiting", data).slice(1).map(line => [line.label, line.value]);
           };
-          return [ownerText(running.unit), lines(""), lines("one change was refused"), lines("", false)];
+          return [lines("Waits for the batch of 63 changes"), lines("Test run 1 runs now", false)];
         })()"""), [
-            "natemerge",
-            [["", "14 changes wait to merge as one group"], ["Waits for", "the merge test run of natemerge that runs now"]],
-            [["", "14 changes wait to merge as one group"],
-             ["Waits for", "a release by the merge unit: one change was refused"]],
+            [["", "14 changes wait to merge as one group"], ["State", "Waits for the batch of 63 changes"]],
             [["", "Merge group of 14 changes: 0 merged, 0 sent back. The next part is in preparation."],
-             ["Waits for", "the next step of its merge test run"]]])
+             ["State", "Test run 1 runs now"]]])
 
     def test_refresh_keeps_focus_on_the_member_when_two_changes_share_a_commit(self) -> None:
         browser = self.merge_group_browser(shared_commit=True)

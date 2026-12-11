@@ -502,6 +502,8 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 .wrow.wait-first::before { content: ""; position: absolute; top: 0; left: 0; width: 100%; border-top: 1px solid var(--line); pointer-events: none; }
 .wrow.held .row-label { grid-column: 1 / -1; }
 .walk.beside .wrow.held .row-label { max-width: calc(var(--table-left) - var(--gap)); }
+/* A merge batch needs no memory, so its progress line runs over its empty memory track (List 2696). */
+.wrow.merge-wait .row-label .name { overflow: visible; }
 /* nate, 12-01 (List 1092): Free shows in the Waiting title row. Its bar is beside the title, and its amount is under the bar end. */
 .walk-chart .queue-head { position: relative; display: grid; grid-template-columns: var(--amt) minmax(0, 1fr); gap: var(--gap);
   align-items: start; height: auto; min-height: 44px; padding-top: var(--row-inset); box-sizing: border-box; }
@@ -2389,23 +2391,17 @@ function bisectingGroup(group) {
 }
 // dwight for nate, Dec 11 10:18 (List 2696): the line says what the current run tests, with the real counts.
 function mergeGroupTip(group) {
-  if (group.waiting) return `${group.changes} changes wait to merge as one group`;
+  if (group.waiting && !group.round) return `${group.changes} changes wait to merge as one group`;
   const head = `Merge group of ${group.changes} changes`;
-  if (group.part === "all") return `${head}. This run tests all ${group.changes} together.`;
+  if (group.part === "all" && !group.waiting) return `${head}. This run tests all ${group.changes} together.`;
   const counted = `${head}: ${group.merged} merged, ${group.sent_back} sent back.`;
   const others = group.changes - group.merged - group.sent_back;
+  if (group.waiting) return `${counted} Its last run was test run ${group.round}.`;
   if (group.part === "main") return `${counted} This run tests main without them.`;
   if (group.part === "search") return group.active === others
     ? `${counted} This run tests the other ${others} together.`
     : `${counted} This run tests ${group.active} of the other ${others} to find the change that fails.`;
   return `${counted} The next part is in preparation.`;
-}
-// A merge group row names what it waits for: a release of a held group, its own next step, or the merge run that runs now.
-function mergeGroupWait(group, data) {
-  if (group.hold) return `a release by the merge unit: ${group.hold}`;
-  if (!group.waiting) return "the next step of its merge test run";
-  const running = data.walk?.find(row => row.merge_group && row.merge_group.id !== group.id && ownerText(row.unit));
-  return running ? `the merge test run of ${ownerText(running.unit)} that runs now` : "the merge unit to start its run";
 }
 function stepTooltip(key, data, {machineWaits = [], displayedAws} = {}) {
   const row = stepRow(key, data);
@@ -2448,7 +2444,7 @@ function stepTooltip(key, data, {machineWaits = [], displayedAws} = {}) {
     : stepTitle(row, row.kind === 'mac-unavailable' ? row.status : [state, duration].filter(Boolean).join(' '));
   const rows = [title];
   if (row.merge_group && row.key?.startsWith('land-group:')) {
-    return [title, field('', mergeGroupTip(row.merge_group), 'caption'), field('Waits for', mergeGroupWait(row.merge_group, data))];
+    return [title, field('', mergeGroupTip(row.merge_group), 'caption'), field('State', row.reason)];
   }
   if (row.merge_group) rows.push(field('', mergeGroupTip(row.merge_group), 'caption'));
   if (waiting && recorded(row.failed_run_since)) {
@@ -5007,15 +5003,18 @@ function renderWalk(d) {
     const rowClass = `wait${i === 0 ? " wait-first" : ""}${state}`;
     const target = waitingTargetCell(w.targets?.length ? w.targets : w.machine ? [w.machine] : [],
       w.machine_waits?.length ? `machine:${tip}` : "", w.target_machine_kinds);
-    const labels = queueRowLabels(w);
-    cells(place, labels, ago(w.failed_run_since ?? w.since, d.read_at), w.pid, target, null, tip, rowClass,
+    // nate via dwight, Dec 11 (List 2696): a merge row shows its progress whole, and its time says what it counts.
+    const mergeRow = w.key?.startsWith("land-group:");
+    const labels = mergeRow ? {name: w.name, unit: "", owner: "", step: ""} : queueRowLabels(w);
+    const waited = ago(w.failed_run_since ?? w.since, d.read_at);
+    cells(place, labels, mergeRow ? `${waited} since start` : waited, w.pid, target, null, tip, rowClass,
       "—", w.name, "", "—", {}, w.merge_group);
     const note = w.order_note
       || (["build hold", "build space", "the build in the same Cargo folder", "machine choice"].includes(w.why) ? w.reason : "");
     const showReason = w.place === 0 || w === firstNumberedWaiter || (place === "cloud" && w === d.waiters[0]) || w.show_reason;
     const candidateReasons = w.wait_lines?.join("\n") || w.candidate_reasons || "";
     const reason = showReason && !w.wait_lines && w.reason !== note && w.reason !== candidateReasons ? w.reason : "";
-    rows.push(`<div class="wrow ${rowClass}${w.kind === "cloud" ? " cloud-work" : ""}" data-tip="${tip}">${grip(w)}${rowLabel(labels, note, reason, candidateReasons)}` +
+    rows.push(`<div class="wrow ${rowClass}${w.kind === "cloud" ? " cloud-work" : ""}${mergeRow ? " merge-wait" : ""}" data-tip="${tip}">${grip(w)}${rowLabel(labels, note, reason, candidateReasons)}` +
       (w.kind === "cloud" ? cloudStatus(w, tip) : rowMemory(tip)) +
       `</div>`);
   });
@@ -5270,7 +5269,7 @@ function fitWalkDetails(reading) {
   // Measure labels and order notes with their reorder handle space.
   // fitWaitNotes gives inline wait reasons and candidate reasons the free space on their row.
   const labels = [...walk.querySelectorAll(
-    ".wrow:not(.held) .row-label :is(.name, .owner, .wait-note):not([data-inline-wait-reason], [data-candidate-reasons])"
+    ".wrow:not(.held, .merge-wait) .row-label :is(.name, .owner, .wait-note):not([data-inline-wait-reason], [data-candidate-reasons])"
   )].map(label =>
     [label, label.textContent, parseFloat(getComputedStyle(label.closest(".row-label")).paddingInlineStart)]);
   // The label column keeps the width of the Free label it held before List 1092.

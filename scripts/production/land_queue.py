@@ -456,7 +456,7 @@ def add(label: str, *, batch: str = "", commits: list[str] | None = None, first:
         elif _item_destination(item) is None:
             raise Refusal("Use a List item reference such as L123 or keeper/L123.")
     with _reconciled() as (items, _groups):
-        pending = _pending_bump()
+        pending = pending_bump()
         _check_bump_owner(pending, destination, branch, request)
         if pending is not None and pending["label"] == label:
             raise Refusal(f"The bump claim already owns {label}.")
@@ -536,7 +536,7 @@ def approve(label: str, commit: str, by: str) -> None:
     with _reconciled() as (items, _groups):
         row = items[position(items, label)]
         _free(row)
-        pending = _pending_bump()
+        pending = pending_bump()
         destination, branch, _ = _target(row)
         _check_bump_owner(pending, destination, branch, _request_row(row))
         if pending is not None and not row.get("invocation"):
@@ -574,7 +574,7 @@ def migrate(label: str, *, destination: str, branch: str, policy: str, invocatio
         index = position(items, label)
         row = items[index]
         if row.get("invocation"):
-            _check_bump_owner(_pending_bump(), *_target(row)[:2], _request_row(row))
+            _check_bump_owner(pending_bump(), *_target(row)[:2], _request_row(row))
             return
         _free(row)
         check_label(label)
@@ -609,7 +609,7 @@ def migrate(label: str, *, destination: str, branch: str, policy: str, invocatio
             if not HASH.fullmatch(commit) or sum(full.startswith(commit) for full in commits) != 1:
                 raise Refusal(f"The old row needs an invocation for {commit}.")
 
-        pending = _pending_bump()
+        pending = pending_bump()
         labels = {item["label"] for item in items}
         if pending is not None:
             labels.add(pending["label"])
@@ -821,7 +821,7 @@ def claim_group(*, retry_filing: RetryFiling | None = None, destination: tuple[s
 
     with _reconciled() as (items, groups):
         _release_item_holds(items, groups, retry_filing=retry_filing)
-        pending = _pending_bump()
+        pending = pending_bump()
         with _check_holds(items, retry_filing) as held:
             eligible = [(row, entry) for row in items if _ready(row) and not held(row)
                         and not row.get("bump", False) and isinstance(entry := _checked_claim_request(row), BatchEntry)
@@ -864,7 +864,7 @@ def _read_bump() -> BumpClaim | None:
         return None
 
 
-def _pending_bump() -> LineItem | None:
+def pending_bump() -> LineItem | None:
     claim = _active_bump()
     return claim["row"] if claim is not None else None
 
