@@ -14,7 +14,7 @@ import sys
 import syslog
 import time
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from functools import partial
@@ -767,9 +767,9 @@ def read_compared_changes(config: str | Path, answer: RebuildAnswer, *,
 
 
 def read(config: str | Path = DEFAULT_CONFIG, *, clock: Callable[[], float] = time.time,
-         watch: need.SourceWatch | None = None) -> RebuildAnswer:
-    """Combine the cached comparison with open rebuild needs."""
-    answer = _read_cache(config, clock, watch=watch)
+         watch: need.SourceWatch | None = None, read_only: bool = False) -> RebuildAnswer:
+    """Combine cached comparisons and open rebuild needs. A read-only call leaves observations intact."""
+    answer = _read_cache(config, clock, watch=watch, read_only=read_only)
     errors: list[str] = []
     try:
         needs = tuple(need.read_needs(errors) if watch is None else need.read_needs(errors, watch=watch))
@@ -880,11 +880,11 @@ def _observe_machine_need(cache: Path, machine: str, answer: RebuildAnswer, *,
     except (OSError, ValueError, RecursionError) as error:
         _report_observation_failure(cache, machine, error, report_failure, watch)
         return ObservedMachineNeed(comparison.needed, True)
-    return ObservedMachineNeed(comparison.needed, not locked)
+    return ObservedMachineNeed(comparison.needed, False)
 
 
 def _read_cache(config: str | Path, clock: Callable[[], float], *,
-                watch: need.SourceWatch | None = None) -> RebuildAnswer:
+                watch: need.SourceWatch | None = None, read_only: bool = False) -> RebuildAnswer:
     """Read the configured comparison cache without evaluating systems."""
     try:
         source = conf.path(config)
@@ -892,20 +892,21 @@ def _read_cache(config: str | Path, clock: Callable[[], float], *,
             watch.watch(source)
         cache = cache_path(config)
     except (OSError, ValueError, KeyError) as error:
-        _report_cache_path_failure(Path(config), Path(config), error)
+        if not read_only:
+            _report_cache_path_failure(Path(config), Path(config), error)
         return RebuildAnswer((), False)
-    if not cache.exists():
+    if not read_only and not cache.exists():
         # Lock files beside a missing cache would change the folder that its watchers read.
         answer = _read_cache_file(source, cache, clock, watch)
         if not answer.configured_revision():
             return answer
-    with _lock_observations(cache, watch=watch) as unavailable:
-        answer = _read_cache_file(source, cache, clock, watch)
+    with (nullcontext(set[str]()) if read_only else _lock_observations(cache, watch=watch)) as unavailable:
+        answer = _read_cache_file(source, cache, clock, watch, read_only=read_only)
         if answer.configured_revision():
             answer = _with_saved_running_paths(answer, lambda: _read_changes(cache, watch))
             compared: list[str] = []
             for machine in MACHINES:
-                result = _observe_machine_need(cache, machine, answer, locked=machine not in unavailable,
+                result = _observe_machine_need(cache, machine, answer, locked=not read_only and machine not in unavailable,
                                                report_failure=_report_comparison_failure, watch=watch)
                 if result.needed:
                     compared.append(machine)
@@ -962,7 +963,7 @@ def _decode_machine_comparison(machine: str, marker: RebuildNeedMarker, *,
 
 
 def _read_cache_file(config: Path, cache: Path, clock: Callable[[], float],
-                     watch: need.SourceWatch | None) -> RebuildAnswer:
+                     watch: need.SourceWatch | None, *, read_only: bool = False) -> RebuildAnswer:
     """Read the comparison cache without evaluating systems."""
     try:
         if watch is not None:
@@ -972,10 +973,12 @@ def _read_cache_file(config: Path, cache: Path, clock: Callable[[], float],
             stamp = os.fstat(stream.fileno())
         config_stamp = config.stat()
     except (OSError, ValueError) as error:
-        _report_cache_path_failure(config, cache, error)
+        if not read_only:
+            _report_cache_path_failure(config, cache, error)
         return RebuildAnswer((), True)
-    with _cache_path_failure_lock:
-        _ = _cache_path_failures.pop(config, None)
+    if not read_only:
+        with _cache_path_failure_lock:
+            _ = _cache_path_failures.pop(config, None)
     try:
         if len(lines) < 4 or not lines[1].isascii() or not lines[1].isdecimal():
             return RebuildAnswer((), True)

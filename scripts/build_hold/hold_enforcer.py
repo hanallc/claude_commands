@@ -20,7 +20,8 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -28,11 +29,12 @@ from typing import Literal, cast
 
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import build_hold
-from scripts.build_queue import admission_protocol, admission_service
+from scripts.build_queue import admission_protocol, admission_service, placement
 from scripts.build_targets import target_config
 from scripts.mac_test import claim_state
 from scripts.build_hold import override_guard
 from scripts.build_hold.shared_state_defaults import DEFAULT_ENFORCER_DIRECTORY as DEFAULT_STATE_DIRECTORY
+from scripts.build_hold.shared_state_defaults import hold_target, ssh_hold_target, target_directory
 from scripts.buildlog.parse import CARGO_BUILD_VERBS, cargo_subcommand
 from scripts.lib.suite_runners import SUITE_RUNNERS, starts_suite_runner
 
@@ -106,6 +108,98 @@ def reservation_owners(state: admission_service.ServiceState) -> frozenset[build
 def admitted_processes() -> frozenset[build_hold.ProcessIdentity]:
     """Read durable grants, which precede replies and the next decision pass."""
     return reservation_owners(admission_state())
+
+
+# Seconds between TERM and KILL for a stopped build, and the base wait to confirm a stopped step runner.
+TERM_GRACE_SECONDS = 2
+
+
+def remote_runners(target: str) -> frozenset[build_hold.ProcessIdentity]:
+    """Read the local runner of each started step on the target.
+
+    A queued step needs no stop: the queue gives it no launch permission while the target is held.
+    """
+    try:
+        state = admission_service.read_state(store.root() / "admission")
+    except FileNotFoundError:
+        return frozenset()
+    host = store.host_name()
+    runners: set[build_hold.ProcessIdentity] = set()
+    for key in state.current_assignments.values():
+        saved = state.assignments.get(key)
+        if saved is None:
+            continue
+        assignment = saved.assignment
+        runner = saved.holder
+        if (assignment.destination.target != target or assignment.owner.host != host
+                or not isinstance(saved.state, placement.CurrentAssignment)
+                or not isinstance(saved.terminal_report, placement.NoTerminalReport)
+                or not isinstance(saved.permission, placement.PermissionConsumed)
+                or not isinstance(runner, placement.ClaimHolderIdentity) or runner.host != host):
+            continue
+        runners.add(build_hold.ProcessIdentity(runner.pid, runner.start_time))
+    return frozenset(runners)
+
+
+def step_runs_again(process: build_hold.AuditProcess, processes: Mapping[int, build_hold.AuditProcess]) -> bool:
+    """Tell if the stopped runner is an offload.py step under a verify.sh call that asks for the step again.
+
+    The Mac Linux holder is the gate process itself, and a direct offload.py call has no verify.sh call above it:
+    a stop ends the whole run.
+    """
+    target = python_target(process.argv[1:]) if process.argv and Path(process.argv[0]).name.startswith("python") else ()
+    return (bool(target) and Path(target[0]).name == "offload.py"
+            and any(verify_arguments(parent.argv) for parent in build_hold.audit_ancestors(process, processes)))
+
+
+def kept_remote_runs(target: str, processes: Mapping[int, build_hold.AuditProcess]) -> tuple[build_hold.ProcessIdentity, ...]:
+    """Keep the run of each started step on the target, as natedev does.
+
+    BUILDLOG_RUN names the run. A step with no recorded run keeps its outermost gate, or its runner.
+    """
+    kept: list[build_hold.ProcessIdentity] = []
+    for runner in sorted(remote_runners(target), key=lambda identity: identity.pid):
+        process = processes.get(runner.pid)
+        if process is None or process.identity != runner:
+            continue
+        lineage = (process, *build_hold.audit_ancestors(process, processes))
+        runs = recorded_runs({runner}, processes)
+        gates = [item.identity for item in lineage if is_outermost_gate(item, build_hold.audit_ancestors(item, processes))]
+        kept.extend(runs or gates or (runner,))
+    return tuple(dict.fromkeys(kept))
+
+
+def stop_step_runner(identity: build_hold.ProcessIdentity, proc_root: Path, *,
+                     signal_process: Callable[[int, int], None] = os.kill,
+                     clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep) -> None:
+    """Send TERM to a step runner and confirm its exit; a runner that ignores TERM gets one KILL.
+
+    The KILL ends the stop, so the enforcer does not send TERM again on its next pass.
+    """
+    signal_process(identity.pid, signal.SIGTERM)
+    if runner_ended(identity, proc_root, clock=clock, sleep=sleep):
+        return
+    if build_hold.process_start_time(identity.pid, proc_root) == identity.start_time:
+        with suppress(ProcessLookupError):
+            signal_process(identity.pid, signal.SIGKILL)
+
+
+def runner_ended(identity: build_hold.ProcessIdentity, proc_root: Path, *,
+                 clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep) -> bool:
+    """Confirm that a stopped step runner exited. It stops its remote command and gives its claim back first."""
+    from scripts.lib import conf
+
+    try:
+        with conf.diagnostics(report=False):
+            cleanup = conf.read("mac_test").number("leftover_timeout_s")
+    except conf.Unusable:
+        cleanup = 0
+    deadline = clock() + TERM_GRACE_SECONDS + cleanup
+    while build_hold.process_start_time(identity.pid, proc_root) == identity.start_time:
+        if clock() >= deadline:
+            return False
+        sleep(0.2)
+    return True
 
 
 @dataclass(frozen=True)
@@ -318,6 +412,9 @@ def drain_identities(
     A gate that only waits under no taken run is not kept: it waits for the release like new work.
     """
     processes = build_hold.read_audit_processes(proc_root, build_hold.DRAIN_BUILD_AUDIT)
+    if target := hold_target():
+        # Keep the run, not only its step runner: each later verify.sh call of a kept run passes the hold.
+        return kept_remote_runs(target, processes)
     admission: admission_service.ServiceState | AdmissionUnreadable
     try:
         admission = admission_state()
@@ -361,7 +458,7 @@ def wait_for_kept_runs(
     except KeyboardInterrupt:
         print("drain interrupted; the hold remains active", flush=True)
         return 130
-    print("drained; natedev stays held until release", flush=True)
+    print(f"drained; {hold_target() or 'natedev'} stays held until release", flush=True)
     return 0
 
 
@@ -571,10 +668,23 @@ def stop_waiting_run(
     ancestors = build_hold.audit_ancestors(process, processes)
     recipients = notice_recipients(run.owner, build_hold.run_agent(process, ancestors))
     entry = restart_entry(detached, process, (process, *ancestors), recipients, proc_root)
-    if isinstance(detached, DetachedRun) and isinstance(entry, dict):
+    target = hold_target()
+    step_only = bool(target) and step_runs_again(process, processes)
+    if step_only:
+        # The run asks the queue for the step again and waits for the release, so it needs no restart notice.
+        entry, recipients = NO_RUN_NOTICE, ()
+    elif isinstance(detached, DetachedRun) and isinstance(entry, dict):
         recipients = (entry["session_id"],)
 
     def stop(request_id: str) -> bool:
+        if target and identity not in remote_runners(target):
+            return False
+        if step_only:
+            # Stop only the step runner on the held target; the run and its steps on other machines go on.
+            if not gate_is_current():
+                return False
+            stop_step_runner(identity, proc_root, signal_process=signal_process)
+            return True
         if isinstance(detached, DetachedRun):
             supervised = detached
             return detached_runs.stop_command(
@@ -589,7 +699,7 @@ def stop_waiting_run(
     if not stop_with_restart_notice(build, holder, proc_root, identity, entry, recipients, stop,
                                     build_hold.register_wait, runner_record=runner_record):
         return RunIdentityChanged(run)
-    if isinstance(detached, NoDetachedRun):
+    if isinstance(detached, NoDetachedRun) and not step_only:
         for item in processes.values():
             if (process in build_hold.audit_ancestors(item, processes)
                     and not isinstance(keeping_holder(item, build_hold.audit_ancestors(item, processes),
@@ -606,7 +716,7 @@ def clear_queued_runs(proc_root: Path) -> None:
     """Stop existing gates outside the hold's allow rules."""
     try:
         processes = read_processes(proc_root, os.getuid())
-        claims = claimed_processes(proc_root)
+        claims = build_hold.LiveClaims(frozenset()) if hold_target() else claimed_processes(proc_root)
     except (OSError, ValueError) as error:
         print(f"Clear unavailable: {error}", file=sys.stderr)
         return
@@ -614,7 +724,8 @@ def clear_queued_runs(proc_root: Path) -> None:
         print(f"claims unreadable; clear waits: {claims.reason}", file=sys.stderr)
         return
     holders = build_hold.home_holds(build_hold.holder_directory()).in_force
-    stop_queued_runs(processes, holders, os.getuid(), os.getpid(), claims.identities, proc_root)
+    before = {holder.key: read_clear_cutoff(holder) for holder in holders} if hold_target() else None
+    stop_queued_runs(processes, holders, os.getuid(), os.getpid(), claims.identities, proc_root, before=before)
 
 
 def stop_queued_runs(
@@ -625,9 +736,16 @@ def stop_queued_runs(
     signal_process: Callable[[int, int], None] = os.kill,
 ) -> None:
     """Apply the clear rule after checking claims and the current holder set."""
-    for decision in decide_builds(processes, holders, uid, enforcer_pid, claimed, drain=True):
+    target = hold_target()
+    try:
+        selected = remote_runners(target) if target else None
+    except (OSError, ValueError) as error:
+        print(f"{target} work is unreadable; clear waits: {error}", file=sys.stderr)
+        return
+    for decision in decide_builds(processes, holders, uid, enforcer_pid, claimed, drain=True, selected=selected):
         if (not isinstance(decision, WouldStopBuild)
-                or not is_outermost_gate(decision.process, build_hold.audit_ancestors(decision.process, processes))):
+                or not target
+                and not is_outermost_gate(decision.process, build_hold.audit_ancestors(decision.process, processes))):
             continue
         identity = decision.process.identity
         if stopped is not None and identity in stopped:
@@ -708,6 +826,8 @@ def keeping_holder(
 
 
 def state_directory() -> Path:
+    if target := hold_target():
+        return target_directory(target) / "enforcer"
     return Path(os.environ.get("BUILD_HOLD_ENFORCER_DIR", str(Path.home() / DEFAULT_STATE_DIRECTORY)))
 
 
@@ -749,8 +869,9 @@ def end_holds_at_end_time(
         if not result.startswith("released"):
             continue
         try:
-            text = (f"Your natedev hold for {holder.purpose} ended at its end time "
-                    + f"{build_hold.release_eta_text(end)}. New natedev work may start.")
+            target = hold_target() or "natedev"
+            text = (f"Your {target} hold for {holder.purpose} ended at its end time "
+                    + f"{build_hold.release_eta_text(end)}. New {target} work may start.")
             sent = send(holder.key, text)
         except Exception as error:
             sent = build_hold.HolderMessageFailed(str(error))
@@ -933,14 +1054,14 @@ def protected_reason(
     process: build_hold.AuditProcess, ancestors: Sequence[build_hold.AuditProcess],
     owner: OwningSession | NoOwningSession,
     holders: Sequence[build_hold.Holder], enforcer_ancestors: frozenset[build_hold.ProcessIdentity],
-    *, drain: bool = False,
+    *, drain: bool = False, selected: bool = False,
 ) -> str:
     if process.identity in enforcer_ancestors:
         return "enforcer or its ancestor"
     if build_hold.owner_is_sole_holder(owner, holders):
         return "owned by the sole in-force holder"
     call_id = process.environment.get("BUILDLOG_CALL_ID", "")
-    if call_id:
+    if call_id and not selected:
         record = step_record.read(call_id)
         if isinstance(record, step_record.StepRecord):
             if process.identity == build_hold.ProcessIdentity(record.pid, record.proc_start):
@@ -949,7 +1070,7 @@ def protected_reason(
                 return f"step {call_id} is {record.state.value}"
         # Missing, stale and unreadable records grant no permission.
         return ""
-    if is_waiting_gate(process):
+    if not selected and is_waiting_gate(process):
         return "" if drain else "verify.sh or a suite runner waits at its own hold gate"
     if any(is_sccache_server(item) for item in (process, *ancestors)):
         return "sccache server compiles for the holder too"
@@ -976,7 +1097,7 @@ def gate_job_root(
 def decide_builds(
     processes: Mapping[int, build_hold.AuditProcess], holders: Sequence[build_hold.Holder],
     uid: int, enforcer_pid: int, claimed: frozenset[build_hold.ProcessIdentity],
-    *, drain: bool = False,
+    *, drain: bool = False, selected: Collection[build_hold.ProcessIdentity] | None = None,
 ) -> tuple[BuildDecision, ...]:
     protected: frozenset[build_hold.ProcessIdentity] = frozenset()
     if enforcer_pid in processes:
@@ -984,7 +1105,8 @@ def decide_builds(
         protected = frozenset(item.identity for item in (enforcer, *build_hold.audit_ancestors(enforcer, processes)))
     decisions: list[BuildDecision] = []
     for process in sorted(processes.values(), key=lambda item: (len(build_hold.audit_ancestors(item, processes)), item.identity.pid)):
-        if process.uid != uid or not is_build_like(process):
+        matches = is_build_like(process) if selected is None else process.identity in selected
+        if process.uid != uid or not matches:
             continue
         ancestors = build_hold.audit_ancestors(process, processes)
         owner = build_hold.audit_owner(process, ancestors)
@@ -993,7 +1115,8 @@ def decide_builds(
                 and isinstance(owner, NoOwningSession)):
             continue
         reason = ("holds a live Mac or AWS claim" if holds_claim(process, processes, claimed)
-                  else protected_reason(process, ancestors, owner, holders, protected, drain=drain))
+                  else protected_reason(process, ancestors, owner, holders, protected, drain=drain,
+                                        selected=selected is not None))
         if reason or not holders:
             decisions.append(AllowedBuild(process, owner, reason or "no hold is in force"))
             continue
@@ -1218,7 +1341,7 @@ class StopBuildsAndTests:
             if isinstance(keeping_holder(process, parents, processes, holders), build_hold.Holder):
                 continue
             if process.identity not in self.terminating and self.signal_if_current(process.identity, signal.SIGTERM):
-                self.terminating[process.identity] = self.clock() + 2
+                self.terminating[process.identity] = self.clock() + TERM_GRACE_SECONDS
                 stopped = True
             pending.extend(child for child in children.get(process.identity.pid, [])
                            if int(child.identity.start_time) >= int(process.identity.start_time))
@@ -1229,9 +1352,14 @@ def start() -> None:
     """Keep an active unit; otherwise start the service or one detached fallback."""
     script = Path(__file__).resolve()
     python = str(script.parents[1] / "lib/py")
+    target = hold_target()
+    unit = f"build-hold-enforcer-{target}" if target else "build-hold-enforcer"
+    command = [python, str(script), "run"]
+    if target:
+        command.extend(("--target", target))
     if shutil.which("systemctl"):
         try:
-            active = subprocess.run(["systemctl", "--user", "is-active", "build-hold-enforcer"],
+            active = subprocess.run(["systemctl", "--user", "is-active", unit],
                                     capture_output=True, text=True, timeout=5)
             if active.returncode == 0 or active.stdout.strip() == "activating":
                 return
@@ -1241,13 +1369,13 @@ def start() -> None:
     if bus and shutil.which("systemd-run"):
         try:
             launched = subprocess.run([
-                "systemd-run", "--user", "--unit=build-hold-enforcer", "--collect", "--", python, str(script), "run",
+                "systemd-run", "--user", f"--unit={unit}", "--collect", "--", *command,
             ], capture_output=True, text=True, timeout=5)
             if launched.returncode == 0:
                 return
         except (OSError, subprocess.TimeoutExpired):
             pass
-    _ = subprocess.Popen([python, str(script), "run"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+    _ = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
 
 
@@ -1283,7 +1411,8 @@ def run(
             if not holders:
                 return 0
             processes = read_processes(proc_root, uid, cgroup_root)
-            claims = claimed_processes(proc_root)
+            target = hold_target()
+            claims = build_hold.LiveClaims(frozenset()) if target else claimed_processes(proc_root)
             if isinstance(claims, build_hold.ClaimsUnreadable):
                 if not claims_unreadable:
                     print(f"claims unreadable; enforcement waits: {claims.reason}", file=sys.stderr)
@@ -1297,6 +1426,9 @@ def run(
             before = {holder.key: read_clear_cutoff(holder) for holder in holders}
             stop_queued_runs(processes, holders, uid, enforcer_pid, claimed, proc_root,
                              before=before, stopped=cleared, signal_process=stopper.signal_process)
+            if target:
+                sleep(1)
+                continue
             stopper.kill_survivors(processes, holders, enforcer_pid, claimed)
             for decision in decide_builds(processes, holders, uid, enforcer_pid, claimed):
                 if isinstance(decision, WouldStopBuild):
@@ -1328,6 +1460,9 @@ def report(proc_root: Path, directory: Path, *, drain: bool = False) -> list[str
     lines = [f"kept by {holder.name}: pid {run.pid}, start {run.start_time}"
              for holder in holders for run in build_hold.live_kept_runs(holder, proc_root)]
     processes = read_processes(proc_root, os.getuid())
+    if target := hold_target():
+        return lines + decision_lines(decide_builds(
+            processes, holders, os.getuid(), os.getpid(), frozenset(), drain=drain, selected=remote_runners(target)))
     claims = claimed_processes(proc_root) if holders else build_hold.LiveClaims(frozenset())
     if isinstance(claims, build_hold.ClaimsUnreadable):
         lines.append(f"claims unreadable: {claims.reason}")
@@ -1353,14 +1488,16 @@ def main(arguments: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("command", choices=("run", "scan"))
     _ = parser.add_argument("--proc-root", type=Path, default=build_hold.PROC_ROOT)
+    _ = parser.add_argument("--target", default="")
     options = parser.parse_args(arguments)
     proc_root = cast(Path, options.proc_root)
     try:
         if cast(str, options.command) == "scan":
             scan(proc_root, build_hold.holder_directory(), os.getuid(), os.getpid())
             return 0
-        return run(proc_root, build_hold.holder_directory(), state_directory(),
-                   uid=os.getuid(), enforcer_pid=os.getpid(), stopper=StopBuildsAndTests(proc_root))
+        with ssh_hold_target(cast(str, options.target)):
+            return run(proc_root, build_hold.holder_directory(), state_directory(),
+                       uid=os.getuid(), enforcer_pid=os.getpid(), stopper=StopBuildsAndTests(proc_root))
     except override_guard.SharedStateWriteRefused as error:
         print(f"hold enforcer: {error}", file=sys.stderr)
         return 2

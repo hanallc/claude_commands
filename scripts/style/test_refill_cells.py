@@ -27,6 +27,35 @@ class JudgmentCellsTests(LedgerTestCase):
         with self.ledger() as reopened:
             self.assertEqual(actual, self.coverage(reopened))
 
+    def test_tip_reads_migration_adds_a_missing_column_and_keeps_an_existing_column(self) -> None:
+        rule = self.rule("read")
+        self.set_tip(self.initial_tip)
+        self.record(rule, self.sources[0], self.initial_tip)
+        with self.ledger() as ledger:
+            _ = self.coverage(ledger)
+            database = ledger.database
+        for has_column in (False, True):
+            with self.subTest(has_column=has_column):
+                copy = self.root / f"refill-migration-{has_column}.sqlite"
+                with closing(sqlite3.connect(database)) as source, closing(sqlite3.connect(copy)) as target, target:
+                    source.backup(target)
+                    query = "SELECT tip_reads FROM refill_cells ORDER BY consumer_key"
+                    reads = cast(list[tuple[str]], target.execute(query).fetchall())
+                    witnesses = target.execute("SELECT * FROM refill_cell_ancestors").fetchall()
+                    self.assertTrue(any(value for (value,) in reads))
+                    self.assertTrue(witnesses)
+                    _ = target.execute("UPDATE schema_version SET version=53")
+                    if not has_column:
+                        _ = target.execute("ALTER TABLE refill_cells DROP COLUMN tip_reads")
+                        _ = target.execute("DROP TABLE refill_cell_ancestors")
+                with style_ledger.Ledger(self.repo, copy):
+                    pass
+                with closing(sqlite3.connect(copy)) as target:
+                    self.assertEqual(target.execute("SELECT version FROM schema_version").fetchone(), (54,))
+                    self.assertEqual(target.execute(query).fetchall(), reads if has_column else [("",)] * len(reads))
+                    self.assertEqual(target.execute("SELECT * FROM refill_cell_ancestors").fetchall(),
+                                     witnesses if has_column else [])
+
     def test_cell_states_match_after_source_and_membership_changes(self) -> None:
         read = self.rule("read")
         modules = self.rule("modules", "tier: C\nfamily: modules\ninput_scope: crate\n")
@@ -74,6 +103,69 @@ class JudgmentCellsTests(LedgerTestCase):
                 "SELECT DISTINCT source_kind FROM refill_dependencies WHERE consumer_table='refill_cells'").fetchall())
             kinds = {kind for (kind,) in rows}
             self.assertLessEqual(kinds, {"judgments", "lint_tool"})
+
+    def test_a_new_tip_keeps_the_cell_rows_and_their_edges(self) -> None:
+        read = self.rule("read")
+        self.set_tip(self.initial_tip)
+        self.record(read, self.sources[0], self.initial_tip)
+        self.assert_full_recomputation()
+        rows = ("SELECT rowid FROM refill_cells UNION ALL SELECT -1 UNION ALL "
+                + "SELECT rowid FROM refill_dependencies WHERE consumer_table='refill_cells' ORDER BY 1")
+        with self.ledger() as ledger, closing(sqlite3.connect(ledger.database)) as connection:
+            before = cast(list[tuple[int]], connection.execute(rows).fetchall())
+            identities = self.stored_cells(connection)
+        self.assertTrue(identities)
+        self.write("crates/alpha/src/unrelated.rs", "pub fn unrelated() {}\n")
+        self.set_tip(self.commit("An unrelated file"))
+        self.assert_full_recomputation()
+        with self.ledger() as ledger, closing(sqlite3.connect(ledger.database)) as connection:
+            after = cast(list[tuple[int]], connection.execute(rows).fetchall())
+            changed = self.stored_cells(connection)
+        self.assertEqual({key: changed[key] for key in identities}, identities)
+        self.assertEqual(len(changed), len(identities) + 1)
+        self.assertLessEqual(set(before), set(after))
+
+    def stored_cells(self, connection: sqlite3.Connection) -> dict[str, tuple[int, str]]:
+        rows = cast(list[tuple[str, int, str]], connection.execute(
+            "SELECT consumer_key,rowid,input_identity FROM refill_cells").fetchall())
+        return {key: (rowid, identity) for key, rowid, identity in rows}
+
+    def test_an_unrelated_commit_writes_no_cell_rows(self) -> None:
+        rule = self.rule("modules", "tier: C\nfamily: modules\ninput_scope: crate\n")
+        lint = self.rule("lint", "tier: A\nmechanism: clippy\n")
+        self.write("notes.txt", "Before\n")
+        base = self.commit("Add notes")
+        self.set_tip(base)
+        self.record(rule, self.sources[0], base)
+        self.assert_full_recomputation()
+        with self.ledger() as ledger, closing(sqlite3.connect(ledger.database)) as connection, connection:
+            before = self.stored_cells(connection)
+            _ = connection.execute("CREATE TABLE cell_writes (operation TEXT)")
+            for operation in ("INSERT", "UPDATE", "DELETE"):
+                _ = connection.execute(f"CREATE TRIGGER log_cell_{operation} AFTER {operation} ON refill_cells "
+                                       + f"BEGIN INSERT INTO cell_writes VALUES ('{operation}'); END")
+        self.assertTrue(before)
+        self.write("notes.txt", "After\n")
+        tip = self.commit("Edit notes")
+        self.set_tip(tip)
+        self.assert_full_recomputation()
+        with self.ledger() as ledger, closing(sqlite3.connect(ledger.database)) as connection:
+            self.assertEqual(self.stored_cells(connection), before)
+            self.assertEqual(connection.execute("SELECT operation FROM cell_writes").fetchall(), [])
+        self.assertEqual(self.states(rule)[self.sources[0]], "current")
+        self.assertEqual(self.states(lint)[self.sources[0]], "open")
+
+    def test_cell_ancestry_changes_when_the_synced_tip_moves_back(self) -> None:
+        rule = self.rule("read")
+        _ = self.git("commit", "--allow-empty", "-m", "Record the judgment after the base")
+        judged = self.git("rev-parse", "HEAD")
+        self.set_tip(judged)
+        self.record(rule, self.sources[0], judged)
+        for tip, state in ((judged, "current"), (self.initial_tip, "stale"), (judged, "current")):
+            with self.subTest(tip=tip, state=state):
+                self.set_tip(tip)
+                self.assert_full_recomputation()
+                self.assertEqual(self.states(rule)[self.sources[0]], state)
 
     def test_unchanged_reopen_reads_no_historical_judgment_source(self) -> None:
         rule = self.rule("modules", "tier: C\nfamily: modules\ninput_scope: crate\n")

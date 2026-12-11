@@ -7454,7 +7454,7 @@ class UnitRenameTests(UnitRenameFixture):
                         return "probe-pane"
 
                     def capture_transport(command: list[str], *arguments: object, **options: object) -> subprocess.CompletedProcess[str]:
-                        if command[:2] == session_send.send_argv():
+                        if command[:2] == session_send.send_argv(urgent=False):
                             recipient = command[command.index("--to") + 1]
                             attempted.append(recipient)
                             if followup in {"first notice timeout", "rename again with pending notice"} and len(attempted) == 1:
