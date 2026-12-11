@@ -734,7 +734,11 @@ The backup stages the ledger before it takes an SQLite snapshot of the history.
 Backup and restore check that the snapshot contains the ledger's ended bookings.
 Other staged ledgers use grouped closed charges while the input revision and accounting day match.
 It reads the shared resource evidence from the start record when the evidence fits within the 32 KiB target.
-The worker prepares spending before it acquires `cost-ledger.lock` and checks the revision before it replaces the record.
+The worker prepares spending before it acquires `cost-ledger.lock`.
+Under the lock, it checks that bookings, spending totals, account evidence, and pricing inputs still match the projection.
+An open booking uses the same spending formula before and after launch.
+The worker accepts changes to the runtime facts of open bookings, including heartbeats and launch and cleanup details.
+It keeps the latest facts and increments the current revision.
 The worker takes `cloud-gate-launches.lock` before it takes `cost-ledger.lock`.
 If the ledger lock is busy, the worker releases the launch journal lock before it waits.
 It holds both locks during the version check and replacement.
@@ -742,6 +746,7 @@ The launch journal lock protects launch appends and Spot snapshot replacements.
 The Spot refresh syncs the temporary file before it takes the launch journal lock.
 The check compares the bill and Hana provider directory versions without scanning their files under the ledger lock.
 Cleanup writes the confirmed outcome to history before it replaces the start record.
+Before cleanup publishes, it also checks that the booking it closes still has the same owner, instance, and runtime facts.
 A retry keeps the first outcome for an unchanged booking.
 A history row can change only if the booking ID matches, the open booking changed, and the close revision is newer.
 A crash can leave a provisional absence in history while the booking stays open.

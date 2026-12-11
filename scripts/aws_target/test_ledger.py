@@ -18,7 +18,7 @@ import subprocess
 from threading import Barrier, Event
 import time
 from types import SimpleNamespace
-from typing import cast, override
+from typing import Literal, cast, override
 from unittest import mock
 import unittest
 from zoneinfo import ZoneInfo
@@ -1911,6 +1911,32 @@ class LedgerTests(CostFixture):
         book.record_price(ledger.PriceSample(self.start, Decimal('0.2'), 'fixture'))
         self.assertEqual(book.read_snapshot().prices[-1].usd_per_hour, Decimal('0.2'))
 
+    def test_compact_account_pricing_keeps_a_newer_heartbeat(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        running = ledger.GateReservation('running', self.start, self.start + 3600, Decimal(1), Decimal(0),
+                                         ledger.GateRunning('i-running'), 'm7a.4xlarge', region='us-east-2')
+        with self.book.transaction() as state:
+            state.gate_reservations.append(running)
+        folder = self.root / 'compact'
+        self.book.stage_gate_start(folder, self.settings, self.start)
+        book = ledger.CostLedger(folder)
+        now = self.start + 1
+        original = book._keep_established_reconciliations  # pyright: ignore[reportPrivateUsage]
+
+        def heartbeat(state: ledger.LedgerEvidence, costs: ledger.CostEstimate) -> None:
+            book.record_gate_runtime(running.attempt, 'i-running', ledger.GateGuestRuntime(self.start, now))
+            original(state, costs)
+
+        with (mock.patch.object(ledger, 'account_settings_path', return_value=self.settings),
+              mock.patch.object(book, '_keep_established_reconciliations', side_effect=heartbeat)):
+            self.assertEqual(book.estimate(config.read_settings(self.settings), now).at, now)
+        record = book.read_open_gate_evidence().gate_start_record
+        assert record is not None
+        self.assertEqual(record.revision, 2)
+        self.assertEqual(record.bookings[0].reservation.instance_last_seen_at, now)
+        self.assertTrue(record.account_revision)
+
     def test_compact_account_keeps_hana_evidence_and_ends_archive_allowance_by_booking(self) -> None:
         self.inventory(self.start)
         self.observe(self.start, 'stopped')
@@ -2362,12 +2388,15 @@ class LedgerTests(CostFixture):
         self.book.stage_gate_start(staging, self.settings, self.start)
         book = ledger.CostLedger(staging)
 
-        def move_owner_before_publish(path: Path, content: str, *, before_replace: Callable[[], None] | None = None) -> None:
-            if before_replace is not None:
-                book.gate_owner(request.attempt, current)
-            write_text_atomic(path, content, before_replace=before_replace)
+        publication_locks = book._gate_start_publication_locks  # pyright: ignore[reportPrivateUsage]
 
-        with mock.patch.object(ledger, 'write_text_atomic', side_effect=move_owner_before_publish):
+        @contextmanager
+        def move_owner_before_publish(wait: ledger.LedgerLockDeadline | Literal['until available']) -> Generator[None]:
+            book.gate_owner(request.attempt, current)
+            with publication_locks(wait):
+                yield
+
+        with mock.patch.object(book, '_gate_start_publication_locks', side_effect=move_owner_before_publish):
             with self.assertRaises(ledger.SpendingInputsChanged):
                 book.resolve_gate(request.attempt, ledger.GateAbsent(self.start + 1), expected_owner=previous,
                                   settings_path=self.settings)
@@ -2423,8 +2452,8 @@ class LedgerTests(CostFixture):
 
         def change_price_during_preparation(path: Path, content: str, *, before_replace: Callable[[], None] | None = None) -> None:
             def replace_after_price_change() -> None:
-                ledger.write_spot_prices(staging, (ledger.RegionalSpotPrice(
-                    pending.region, 'us-east-2a', pending.instance_type, Decimal('.9'), self.start),))
+                # Replace the fixture directly because a Spot writer must take the journal lock.
+                write_text_atomic(staging / 'spot-prices.json', '{}')
                 assert before_replace is not None
                 before_replace()
 
@@ -2447,6 +2476,62 @@ class LedgerTests(CostFixture):
               mock.patch.object(Path, 'glob', autospec=True, side_effect=check_scan)):
             fcntl.flock(refresh, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.assertIsInstance(book.reserve_gate(self.settings, pending), ledger.GateReserved)
+
+    def test_compact_start_merges_heartbeats_and_refuses_changes_to_spending(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        running = ledger.GateReservation('running', self.start, self.start + 3600, Decimal(1), Decimal(0),
+                                         ledger.GateRunning('i-running'), 'm7a.4xlarge', region='us-east-2')
+        with self.book.transaction() as state:
+            state.gate_reservations.append(running)
+        proposal = replace(running, attempt='proposal', state=ledger.GateLaunchPending())
+        lock = ledger.CostLedger._gate_start_publication_locks  # pyright: ignore[reportPrivateUsage]
+
+        for change in ('heartbeat', 'new booking', 'total'):
+            with self.subTest(change=change):
+                folder = self.root / change
+                self.book.stage_gate_start(folder, self.settings, self.start)
+                book = ledger.CostLedger(folder)
+                reader = ledger.GateSpendingReader(folder)
+                snapshot = reader.read_snapshot()
+                book.record_gate_runtime(running.attempt, 'i-running', ledger.GateGuestRuntime(self.start, self.start + 1))
+
+                @contextmanager
+                def before_publish(target: ledger.CostLedger, wait: ledger.LedgerLockDeadline | Literal['until available']
+                                   ) -> Generator[None]:
+                    if change == 'heartbeat':
+                        book.record_gate_runtime(running.attempt, 'i-running',
+                                                 ledger.GateGuestRuntime(self.start, self.start + 2))
+                    elif change == 'new booking':
+                        with mock.patch.object(ledger.CostLedger, '_gate_start_publication_locks', lock):
+                            self.assertIsInstance(book.reserve_gate(self.settings, replace(proposal, attempt='other')),
+                                                  ledger.GateReserved)
+                    else:
+                        document = ledger.mapping(cast(object, json.loads(book.path.read_text())))
+                        totals = ledger.mapping(document['spending_totals'])
+                        monthly = next(iter(ledger.mapping(totals['monthly']).values()))
+                        ledger.mapping(monthly)['reserve_usd'] = '9'
+                        document['revision'] = ledger.nonnegative_integer(document, 'revision') + 1
+                        write_text_atomic(book.path, json.dumps(document))
+                    with lock(target, wait):
+                        yield
+
+                with mock.patch.object(ledger.CostLedger, '_gate_start_publication_locks', before_publish):
+                    if change == 'heartbeat':
+                        self.assertIsInstance(reader.reserve_start_record(snapshot, self.settings, proposal),
+                                              ledger.GateReserved)
+                    else:
+                        with self.assertRaisesRegex(ledger.SpendingInputsChanged, 'Cost files changed'):
+                            _ = reader.reserve_start_record(snapshot, self.settings, proposal)
+
+                saved = reader.read_snapshot().start_record
+                assert saved is not None
+                self.assertEqual(saved.revision, 3 if change == 'heartbeat' else 2)
+                self.assertEqual(saved.bookings[0].reservation.instance_last_seen_at,
+                                 self.start + (2 if change == 'heartbeat' else 1))
+                self.assertEqual([row.reservation.attempt for row in saved.bookings],
+                                 ['running', 'proposal'] if change == 'heartbeat' else
+                                 ['running', 'other'] if change == 'new booking' else ['running'])
 
     def test_compact_publish_holds_the_launch_writer_lock_during_replace(self) -> None:
         self.inventory(self.start)
