@@ -7,6 +7,7 @@ import os
 import re
 import shlex
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -25,8 +26,8 @@ from typing import TYPE_CHECKING, Literal, NotRequired, ReadOnly, TypedDict, Pro
 
 from scripts.accounts import role_map, worker_names
 from scripts.agents.stop_results import MoveHandedOff, StopFailed
-from scripts.lib import conf, file_lock, machines, process_start
-from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib import build_folder_lock, conf, file_lock, machines, process_start, waits
+from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_text_atomic
 from scripts.message import session_records
 from scripts.production import development_roles, staff
 from scripts.whoami.note_file import NumberedAccountLabel, parse_account_label
@@ -549,7 +550,7 @@ def keep_member_move_claim_fresh(member: staff.StaffId, claim: MemberMoveClaim) 
                     return False
                 now = time.time()
                 os.utime(path, (now, now))
-        except (OSError, ValueError) as error:
+        except Exception as error:
             print(f"{member}: could not refresh the admitted move claim: {error}", file=sys.stderr)
         return True
 
@@ -678,7 +679,20 @@ def _write_member_move_claims(member: staff.StaffId, claims: MemberMoveClaims) -
         if isinstance(claims.admitted.continuation, WorkerContinuationIntent):
             fields["continuation_prompt"] = claims.admitted.continuation.prompt
             fields["continuation_delivery"] = claims.admitted.continuation.delivery.value
-    write_text_atomic(path, json.dumps(fields), new_file_mode=0o600)
+    content = json.dumps(fields)
+    if isinstance(claims.admitted, MemberMoveClaim):
+        prior = _read_member_move_claims(path).admitted
+        if isinstance(prior, MemberMoveClaim) and prior.generation == claims.admitted.generation:
+            # Set the lease timestamp before readers can see the replacement.
+            version = path.stat()
+            with prepared_replacement(path, content, mode=stat.S_IMODE(version.st_mode)) as temporary:
+                with temporary.open("rb") as file:
+                    os.utime(file.fileno(), ns=(version.st_atime_ns, version.st_mtime_ns))
+                    os.fsync(file.fileno())
+                os.replace(temporary, path)
+                sync_folder(path.parent)
+            return
+    write_text_atomic(path, content, new_file_mode=0o600)
 
 
 def queue_member_move(member: staff.StaffId, request: MemberMoveRequest) -> MemberMoveClaims:
@@ -3033,10 +3047,13 @@ def latest_request_path(native_session: str) -> Path:
 def claim_lock() -> Generator[None]:
     """Make each read, check and write of the latest-request files one atomic step."""
     path = latest_request_path("").parent.with_name("latest-requests.lock")
+    limit = waits.read(waits.WaitKind.LOCK)
+    timing = build_folder_lock.ProbeTiming(limit.seconds, file_lock.LOCK_RETRY_SECONDS)
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        if not build_folder_lock.take_lock(descriptor, fcntl.LOCK_EX, timing):
+            raise TimeoutError(limit.limit_message("the move claim lock"))
         yield
     finally:
         os.close(descriptor)

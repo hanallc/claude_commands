@@ -199,6 +199,16 @@ class RegistryPublicationTests(ScriptRepositoryTestCase):
               patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account")):
             pure = models_registry.preview_role_migration(self.repo)
             published = models_registry.preview_role_migration(self.repo, publication=True)
+            approved = self.repo / "config/models.conf"
+            for profile, expected in (("codex:gpt-test:high, claude:opus:high", "claude:opus:high"),
+                                      ("codex:gpt-test:high", "claude:opus:medium")):
+                with self.subTest(profile=profile):
+                    _ = self.write(approved, published.after.models.replace(
+                        "message_review.reviewer=claude:opus:medium", f"message_review.reviewer={profile}", 1))
+                    _ = self.git("add", str(approved))
+                    _ = self.git("commit", "--quiet", "-m", "Set the message reviewer profile")
+                    preview = models_registry.preview_role_migration(self.repo, publication=True)
+                    self.assertEqual(preview.selections["message_review.reviewer"].profile.value(), expected)
         key = "message_review.reviewer"
         self.assertNotIn(key, registry_rows.parse_registry(pure.after.models)["roles"])
         self.assertIn("\nunit=claude:opus:xhigh\n\n# text: family:model:effort for one or both families\n" +
@@ -1596,6 +1606,11 @@ class RegistryRowReplayTests(unittest.TestCase):
         self.assertEqual(published_roles["producer"], "claude:fable:medium, codex:astra:medium")
         self.assertEqual(published_roles["showrunner"], "claude:opus:high, codex:sol:high")
         self.assertEqual(published_roles["worker.review"], "codex:sol:high, claude:opus:")
+        for unit_line in ("", "unit =claude:opus:medium\n", "unit=claude:opus:medium # note\n"):
+            with self.subTest(unit_line=unit_line):
+                changed = after._replace(models=after.models.replace("unit=claude:opus:medium\n", unit_line, 1))
+                with self.assertRaisesRegex(ValueError, r"\[roles\] unit line"):
+                    _ = models_registry._migration_publication_edits(changed)  # pyright: ignore[reportPrivateUsage]
 
     def test_role_row_requires_a_value_separator(self) -> None:
         with self.assertRaisesRegex(ValueError, "missing value separator for role key 'unit'"):
@@ -1668,13 +1683,19 @@ class LaunchSettingsTests(unittest.TestCase):
         _ = self.path.write_text("[roles]\nunit=claude:opus:high\nmessage_review.reviewer=claude:opus:medium\n" +
                                  "\n[claude.agents]\nopus=medium,high\n")
         self.assertEqual(self.settings("message_review", "reviewer"), ("claude", "opus", "medium", ""))
-        for form in ("[roles]\nunit=claude:opus:high\n",
-                     "[assignments]\nproduction=claude\n\n[production.claude]\ndirector=opus:high\n"):
+        legacy = "[assignments]\nproduction=claude\n\n[production.claude]\ndirector=opus:high\n"
+        for form in ("[roles]\nunit=claude:opus:high\n", legacy,
+                     legacy + "\n[message_review.claude]\nreviewer=opus:high\n"):
             with self.subTest(form=form):
                 _ = self.path.write_text(form + "\n[claude.agents]\nopus=medium,high\n")
                 self.assertEqual(self.settings("production", "director"), ("claude", "opus", "high", ""))
                 with self.assertRaisesRegex(ValueError, r"no \[assignments\] entry for 'message_review'"):
                     _ = self.settings("message_review", "reviewer")
+                result = subprocess.run([
+                    "bash", "-c", 'source "$1" && _agents_resolve_print_in_family message_review.reviewer claude',
+                    "settings-test", str(Path(__file__).resolve().parents[1] / "agents/models_config.sh"),
+                ], capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(result.returncode, 1, result.stdout)
 
     def test_message_reviewer_role_accepts_a_service_tier(self) -> None:
         rows = registry_rows.role_values("[roles]\nmessage_review.reviewer=claude:opus:medium\n"

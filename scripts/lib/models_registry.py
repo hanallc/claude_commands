@@ -1981,7 +1981,11 @@ def _migration_role_selections(configuration: LaunchModelConfiguration, *,
             if alternate == "claude":
                 member_launches[label] = _MigrationRoleLaunch(role, selected, tier)
     if canonical and isinstance(_profile_setting((MESSAGE_REVIEW_MODEL_KEY,), configuration), RoleSettingValue):
-        reviewer = launch_settings("message_review", "reviewer", configuration=configuration)
+        try:
+            reviewer = launch_settings("message_review", "reviewer", "claude", configuration=configuration)
+        except ValueError:
+            model, _, effort = MIGRATION_MESSAGE_REVIEW_PROFILE.model_pair().partition(":")
+            reviewer = LaunchSettings("claude", model, effort, "")
         selections[MESSAGE_REVIEW_TASK] = _migration_selection(configuration, reviewer, "",
             partial(_migration_role_claude_home, "message_review"))
     return selections, unavailable, member_launches
@@ -2414,7 +2418,23 @@ MIGRATION_MESSAGE_REVIEW_PROFILE = role_profile("claude", "opus", "medium")
 
 def _migration_publication_edits(pure: ConfigurationPair) -> ConfigurationPair:
     """Apply the approved edits to the converted role profiles."""
-    roles = registry_rows.parse_registry(pure.models)["roles"]
+    roles = registry_rows.parse_registry(pure.models).get("roles", {})
+    models = pure.models
+    if MESSAGE_REVIEW_TASK not in roles:
+        unit = roles.get("unit", "")
+        unit_line = f"unit={unit}\n"
+        lines = models.splitlines(keepends=True)
+        in_roles = False
+        for index, line in enumerate(lines):
+            if line.startswith("["):
+                in_roles = line == "[roles]\n"
+            if in_roles and unit and line == unit_line:
+                reviewer_line = f"{MESSAGE_REVIEW_TASK}={MIGRATION_MESSAGE_REVIEW_PROFILE.value()}\n"
+                lines[index + 1:index + 1] = ["\n", f"# text: {MIGRATION_ROLE_PROFILE_FORMAT}\n", reviewer_line]
+                models = "".join(lines)
+                break
+        else:
+            raise ValueError("Publication requires the canonical [roles] unit line (unit=family:model:effort).")
     edits: list[registry_rows.RowChange] = []
     for key, replacement in MIGRATION_APPROVED_PROFILES:
         value = roles.get(key, roles["worker"])
@@ -2428,12 +2448,7 @@ def _migration_publication_edits(pure: ConfigurationPair) -> ConfigurationPair:
                             and profile.effort == ConfiguredEffort("xhigh") else profile for profile in profiles)
         if updated != profiles:
             edits.append(registry_rows.RowChange("roles", key, f"{key}={_profile_entries(updated)}"))
-    models = registry_rows.replay(pure.models, edits, False) if edits else pure.models
-    if MESSAGE_REVIEW_TASK not in roles:
-        unit_line = f"\nunit={roles['unit']}\n"
-        reviewer_line = f"{MESSAGE_REVIEW_TASK}={MIGRATION_MESSAGE_REVIEW_PROFILE.value()}\n"
-        models = models.replace(unit_line, f"{unit_line}\n# text: {MIGRATION_ROLE_PROFILE_FORMAT}\n{reviewer_line}", 1)
-    return pure._replace(models=models)
+    return pure._replace(models=registry_rows.replay(models, edits, False) if edits else models)
 
 
 def _verified_migration(repo: Path, before: ConfigurationPair, *,

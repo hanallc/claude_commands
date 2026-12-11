@@ -164,6 +164,18 @@ class GroupMoveLockTests(unittest.TestCase):
     def hand_wait(self) -> moves.HandMoveWait:
         return moves.HandMoveWait("units", "claude3", moves.MoveInitiator.CONSOLE)
 
+    def test_pending_claim_write_times_out_while_the_claim_lock_is_held(self) -> None:
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "waits.conf", "lock.seconds=1\n")
+        member = staff.StaffId(fixture_runtime_id("i1716-gomez-4-claim-lock"))
+        request = moves.MemberMoveRequest("pending", "revision", "claude3")
+        with ThreadPoolExecutor(1) as pool:
+            with moves.claim_lock():
+                queued = pool.submit(moves.queue_member_move, member, request)
+                with self.assertRaisesRegex(TimeoutError, r"Waited 1 seconds .*\(waits.conf lock.seconds\)"):
+                    _ = queued.result(timeout=5)
+        self.assertIs(moves.read_member_move_claims(member).pending, moves.NoPendingMemberMove.NONE)
+        self.assertEqual(moves.queue_member_move(member, request).pending, request)
+
     def wait_for_record(self) -> moves.MoveProgress:
         for _ in range(500):
             if records := moves.read_move_progress():
@@ -663,6 +675,10 @@ class GroupMoveLockTests(unittest.TestCase):
             self.assertIs(results[0], moves.NoAdmittedMemberMove.NONE)
             admitted = results[1]
             assert isinstance(admitted, moves.MemberMoveClaim)
+            claim_path = moves.member_move_claim_folder() / moves.native_row_key(member)
+            expired_at = 1_700_000_000_123_000_000
+            os.utime(claim_path, ns=(expired_at, expired_at))
+            saved_lease = claim_path.stat().st_mtime_ns
 
             role_map.write_role_map(role_map.RoleMapChange("units", "claude3", "Fixture group edit.", "2026-12-06T22:01:00Z"))
             next_revision = moves.member_move_revision("units")
@@ -672,10 +688,12 @@ class GroupMoveLockTests(unittest.TestCase):
             saved = moves.read_member_move_claims(member)
             self.assertEqual(saved.admitted, admitted)
             self.assertEqual(saved.pending, pending)
+            self.assertEqual(claim_path.stat().st_mtime_ns, saved_lease)
 
             recovered = moves.admit_member_move(member, admitted.request, next_revision, previous=admitted)
             assert isinstance(recovered, moves.MemberMoveClaim)
             self.assertEqual(recovered.request, replacement)
+            self.assertGreater(claim_path.stat().st_mtime_ns, saved_lease)
             self.assertFalse(moves.finish_member_move(member, admitted))
             self.assertTrue(moves.finish_member_move(member, recovered))
             self.assertIs(moves.admit_member_move(member, pending, first_revision), moves.NoAdmittedMemberMove.NONE)
@@ -2196,9 +2214,14 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
                 self.exercise_worker_restart(fixture, module, boundary)
 
     def test_worker_move_renews_its_claim_and_stops_renewing_on_exit(self) -> None:
+        for fail_first in (False, True):
+            with self.subTest(fail_first=fail_first), ExitStack() as scope:
+                self.check_worker_move_renewal(scope, fail_first=fail_first)
+
+    def check_worker_move_renewal(self, scope: ExitStack, *, fail_first: bool) -> None:
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
 
-        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
+        fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests())
         worker = fixture.worker("i1716-gomez-4-claim-lease")
         fixture.dispatch(worker)
         with (fixture.root / "conf" / "shutdown.conf").open("a", encoding="utf-8") as settings:
@@ -2210,6 +2233,9 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
         end = threading.Event()
         stamp = 1_700_000_000
         now = float(stamp)
+        attempts = 2 if fail_first else 1
+        utime = os.utime
+        errors = io.StringIO()
 
         def start_thread(*, target: Callable[[], None], daemon: bool) -> Mock:
             self.assertTrue(daemon)
@@ -2217,16 +2243,22 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
 
         def wait(interval: float) -> bool:
             nonlocal now
-            if end.is_set() or intervals:
+            if end.is_set() or len(intervals) == attempts:
                 return True
             intervals.append(interval)
             now += interval
             return False
 
+        def touch(path: Path, times: tuple[float, float]) -> None:
+            if fail_first and len(intervals) == 1:
+                raise RuntimeError("Fixture renewal failed once.")
+            utime(path, times)
+
         def exit_during_stop(*_args: object, **_kwargs: object) -> None:
             claim_file, = moves.member_move_claim_folder().glob("native-*")
             os.utime(claim_file, (stamp, stamp))
-            with patch.object(time, "time", side_effect=lambda: now):
+            with (patch.object(time, "time", side_effect=lambda: now), patch.object(os, "utime", new=touch),
+                  redirect_stderr(errors)):
                 for renew in renewal:
                     renew()
             stamps.append(claim_file.stat().st_mtime)
@@ -2239,9 +2271,11 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
               self.assertRaisesRegex(SystemExit, "Fixture exit during the stop")):
             _ = fixture.move("claude2")
 
-        self.assertEqual(intervals, [10])
-        self.assertEqual(stamps, [stamp + 10])
+        self.assertEqual(intervals, [10] * attempts)
+        self.assertEqual(stamps, [stamp + 10 * attempts])
         self.assertTrue(end.is_set())
+        if fail_first:
+            self.assertIn("could not refresh the admitted move claim: Fixture renewal failed once.", errors.getvalue())
 
     def test_account_moves_race_a_new_workers_selection(self) -> None:
         from scripts.accounts.test_accounts import PaneWorkerMoveTests

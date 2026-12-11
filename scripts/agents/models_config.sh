@@ -844,6 +844,8 @@ _agents_resolve_in_family() {
 _agents_resolve_in_family_from_table() {
     local task="$1" family="$2" function subtask section pair configured allowed_families
 
+    # Message review uses only the approved role profile.
+    [[ "$task" != message_review.reviewer ]] || return 1
     function="${task%%.*}"
     subtask="${task#*.}"
     section="$function.$family"
