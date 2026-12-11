@@ -160,7 +160,11 @@ START_MODULES: Final = (_ENTRY_MODULES - {"scripts.direct.progress_history"}) | 
     "scripts.lib.session_call", "scripts.lib.suite_runners", "scripts.lib.test_phase", "scripts.mac_test",
     "scripts.mac_test.claim_state", "scripts.mac_test.mirror_root",
 })
-FINISH_MODULES: Final = _ENTRY_MODULES | {"scripts.astra.astra_roles", "scripts.lint.style_review"}
+FINISH_MODULES: Final = _ENTRY_MODULES | {
+    "scripts.astra.astra_roles", "scripts.build_hold.override_guard", "scripts.build_hold.shared_state_defaults",
+    "scripts.lint.style_review",
+}
+DELIVER_MODULES: Final = _ENTRY_MODULES
 
 
 # Exit status of `start` when no worker or director owns the run: run the command attached.
@@ -4669,32 +4673,26 @@ def command_launch(args: argparse.Namespace) -> int:
 def command_escalate_stop(args: argparse.Namespace) -> int:
     """Send KILL to the saved command group if it survives TERM."""
     path = Path(cast(str, args.record))
-    waiter, child = cast(int, args.waiter), cast(int, args.child)
-    if os.getppid() != waiter:
-        return 0
+    child = cast(int, args.child)
     try:
-        with process_group.watch_process_exit(waiter, "detached waiter") as wait_for_exit:
-            if os.getppid() != waiter:
-                return 0
-            record = _read_record_if_present(path)
-            if record is None or record["pid"] != waiter or record.get("command_pid") != child:
-                return 0
-            group = _recorded_group(record)
-            if group is None or group.group != child or not _group_is_live(child):
-                return 0
-            try:
-                wait_for_exit(cast(float, args.grace))
-                return 0
-            except subprocess.TimeoutExpired:
-                pass
-            if os.getppid() != waiter or not _group_is_live(child):
-                return 0
-            if isinstance(_saved_process(child, group.started), (SavedProcessIdReused, process_start.Unreadable)):
-                return 0
-            process_group.send_process_group(child, signal.SIGKILL)
+        record = _read_record_if_present(path)
+        if record is None or record.get("command_pid") != child:
+            return 0
+        group = _recorded_group(record)
+        if group is None or group.group != child or not _group_is_live(child):
+            return 0
+        identity = _saved_process(child, group.started)
+        if isinstance(identity, SavedProcessIdReused):
+            return 0
+        if isinstance(identity, process_start.Unreadable):
+            raise ValueError(identity.reason)
+        process_group.send_process_group(child, signal.SIGKILL)
     except ProcessLookupError:
-        return 0
-    return 137
+        pass
+    except (OSError, ValueError) as error:
+        print(f"detached_runs: {path.stem}: stop escalation needs another attempt: {error}", file=sys.stderr)
+        return os.EX_TEMPFAIL
+    return 0
 
 
 def command_to_exec(record: RunRecord, path: Path, environment: dict[str, str], prefix: list[str]) -> list[str]:
@@ -5062,9 +5060,7 @@ def main(argv: list[str] | None = None) -> int:
     launch.set_defaults(handler=command_launch)
     escalate = verbs.add_parser("escalate-stop", help="kill the saved group if it survives the stop grace")
     _ = escalate.add_argument("record")
-    _ = escalate.add_argument("waiter", type=int)
     _ = escalate.add_argument("child", type=int)
-    _ = escalate.add_argument("grace", type=float)
     escalate.set_defaults(handler=command_escalate_stop)
     finish = verbs.add_parser("finish", help="finish a command or attempt one result retry")
     _ = finish.add_argument("record")

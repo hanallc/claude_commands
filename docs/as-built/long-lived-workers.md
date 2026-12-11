@@ -786,11 +786,13 @@ The run record saves the caller's staff ID. The waiter starts in a separate proc
 After the waiter starts, `start` prints the start line and cleans up old runs.
 An error when it finishes old run results or prunes finished runs prints one warning line, and the start still exits 0 (List 433).
 `send.py` uses the saved staff ID to deliver the result to the current session or queue it during a move.
-No Python process waits for a detached command. `detached_wait.sh` waits. Python runs only to start and to finish.
+No Python process waits for a detached command. `detached_wait.sh` waits.
 The launcher saves the command PID, group, and start identity before it executes the command.
 On TERM, INT, or HUP, the waiter sends TERM to the command group.
-If the command still runs at the end of `stop_grace_seconds`, the waiter sends KILL.
-The waiter saves the exit status in a file beside the run record with an atomic rename.
+A shell process waits for `stop_grace_seconds`. It then runs a short Python command to check the group and send KILL.
+The check uses the saved command identity even if the waiter has exited.
+If the identity read fails, the shell uses `result_push_retry_seconds` before it tries again.
+The waiter saves the group leader's exit status in a file beside the run record with an atomic rename.
 The waiter then starts `detached_runs.py finish <record>` from the saved source checkout.
 A pinned Verify command runs from its pin. Its completion and retries use the source checkout.
 `finish` records the command exit before it starts delivery.

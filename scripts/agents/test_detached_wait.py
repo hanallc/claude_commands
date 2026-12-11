@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 from scripts.agents import detached_run_process, detached_run_record, detached_runs
 from scripts.agents.detached_wait_test_support import private_waiter
-from scripts.lib import conf, module_budget, process_start
+from scripts.lib import conf, module_budget, process_group, process_start
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.process_supervisor import launch
 from scripts.lint.memory_test_support import copy_config_file_fixture
@@ -93,7 +93,8 @@ class DetachedWaitTests(unittest.TestCase):
     def test_verify_waiter_removes_its_pin_after_stop_or_interrupted_handover(self) -> None:
         cases = ((signal.SIGTERM, "leader"), (signal.SIGINT, "leader"), (signal.SIGHUP, "leader"),
                  (signal.SIGTERM, "resistant leader"), (signal.SIGTERM, "resistant descendant"),
-                 (signal.SIGTERM, "handover"))
+                 (signal.SIGTERM, "handover"), (signal.SIGTERM, "waiter gone"),
+                 (signal.SIGTERM, "unreadable identity"))
         for number, command in cases:
             with (self.subTest(number=number, command=command),
                   tempfile.TemporaryDirectory(prefix="waiter-pin-", dir="/tmp") as directory):
@@ -113,14 +114,41 @@ class DetachedWaitTests(unittest.TestCase):
         pin = root / "verify-scripts.fixture"
         source = root / "source"
         entry = Path("scripts/direct/verify.sh")
+        grace_ready, grace_control, escalation = (root / name for name in ("grace-ready", "grace-control", "escalated"))
+        for fifo in (grace_ready, grace_control, escalation):
+            os.mkfifo(fifo)
+        binaries = root / "bin"
+        binaries.mkdir()
+        pause = binaries / "sleep"
+        write_text_atomic(pause, f"""#!/bin/sh
+if mkdir '{root / "grace-began"}' 2>/dev/null; then
+    printf ready > '{grace_ready}'
+    read -r resume < '{grace_control}'
+else
+    exec {shutil.which("sleep")} "$@"
+fi
+""")
+        pause.chmod(0o755)
         production_import = f"sys.argv[0] = {str(SCRIPT)!r}\nfrom scripts.agents import detached_runs\n"
         waiter = private_waiter(pin / "scripts", production_import
             + "import os, signal\n"
+            + "from pathlib import Path\n"
             + "detached_runs.__file__ = __file__\n"
             + 'assert sys.argv[1] != "finish"\n'
             + ("if sys.argv[1] == 'accept-pin':\n"
                + "    detached_runs.main(sys.argv[1:])\n"
                + "    signal.raise_signal(signal.SIGTERM)\n" if command == "handover" else "")
+            + ("if sys.argv[1] == 'escalate-stop':\n"
+               + f"    retry = Path({str(root / 'identity-miss')!r})\n"
+               + "    if not retry.exists():\n"
+               + "        retry.touch()\n"
+               + "        from scripts.lib import process_start\n"
+               + "        process_start.process_start = lambda pid, **kw: process_start.Unreadable('fixture identity')\n"
+               if command == "unreadable identity" else "")
+            + ("if sys.argv[1] == 'escalate-stop':\n"
+               + "    status = detached_runs.main(sys.argv[1:])\n"
+               + f"    Path({str(escalation)!r}).write_text(str(status))\n"
+               + "    raise SystemExit(status)\n" if command == "waiter gone" else "")
             + "raise SystemExit(detached_runs.main(sys.argv[1:]))\n")
         _ = private_waiter(source / "scripts", production_import
             + "from pathlib import Path\n"
@@ -139,7 +167,8 @@ sh -c 'trap "" TERM; printf "%s\n" "$$" > "$3"; printf ready > "$1"; read -r lin
 wait
 """)
         else:
-            write_text_atomic(pin / entry, ("trap '' TERM\n" if command == "resistant leader" else "") +
+            write_text_atomic(pin / entry, ("trap '' TERM\n" if command in
+                              ("resistant leader", "waiter gone", "unreadable identity") else "") +
                               'printf ready > "$1"\nread -r line < "$2"\n')
         commit = "a" * 40
         _ = (pin / ".verify-source").write_bytes(os.fsencode(source) + b"\0" + commit.encode() + b"\0")
@@ -159,8 +188,12 @@ wait
         reader, writer = os.pipe()
         with (os.fdopen(reader, "rb") as acknowledgement, os.fdopen(writer, "wb") as transfer,
               ready.open("r+b", buffering=0) as ready_pipe, control.open("r+b", buffering=0) as control_pipe,
+              grace_ready.open("r+b", buffering=0) as grace_started,
+              grace_control.open("r+b", buffering=0) as release_grace,
+              escalation.open("r+b", buffering=0) as escalation_done,
               log.open("wb") as output, launch(
                   [str(waiter), str(path), "0.1"], cwd=root, env={**environment,
+                      "PATH": f"{binaries}{os.pathsep}{environment.get('PATH', os.defpath)}",
                       "VERIFY_SCRIPT_PIN": str(pin), "VERIFY_SCRIPT_REPO": str(source), "VERIFY_SCRIPT_COMMIT": commit,
                       detached_runs.PIN_READY_FD: str(writer), "DETACHED_FINISH_SOURCE_ROOT": str(source)},
                   pass_fds=(writer,), stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT) as process):
@@ -177,18 +210,41 @@ wait
                         group = detached_run_record.read_detached_record(path).get("command_group")
                         self.assertEqual(os.getpgid(descendant), group)
                     process.send_signal(number)
+                    self.assertTrue(select.select([grace_started], [], [], 20)[0], log.read_text())
+                    self.assertEqual(grace_started.read(5), b"ready")
+                    if sys.platform == "linux":
+                        guardian = process._guardian  # pyright: ignore[reportPrivateUsage]
+                        descendants = fixture_descendant_programs(guardian)
+                        self.assertIn(process.pid, descendants)
+                        self.assertFalse([name for name in descendants.values() if "python" in name.lower()], descendants)
+                    if command == "waiter gone":
+                        child = detached_run_record.read_detached_record(path).get("command_pid")
+                        assert isinstance(child, int)
+                        with process_group.watch_process_exit(child, "fixture command") as command_exited:
+                            process.kill()
+                            self.assertEqual(process.wait(timeout=20), -signal.SIGKILL)
+                            _ = release_grace.write(b"continue\n")
+                            self.assertTrue(select.select([escalation_done], [], [], 20)[0], log.read_text())
+                            self.assertEqual(escalation_done.read(1), b"0")
+                            command_exited(20)
+                        self.assertFalse(path.with_suffix(".source-finish").exists())
+                        return
+                    _ = release_grace.write(b"continue\n")
                 self.assertEqual(process.wait(timeout=20), 0, log.read_text())
                 if command == "resistant descendant":
                     self.assertIsInstance(process_start.process_start(int((root / "descendant").read_text())),
                                           (process_start.Gone, process_start.Zombie))
             finally:
                 _ = control_pipe.write(b"done\n")
+                _ = release_grace.write(b"continue\n")
         self.assertFalse(pin.exists())
-        status = 137 if command.startswith("resistant") else 143
+        status = 137 if command in ("resistant leader", "unreadable identity") else 143
         self.assertEqual(path.with_suffix(".source-finish").read_text(), f"{status}\n")
         self.assertFalse(path.with_suffix(".exit").exists())
         saved = detached_run_record.read_detached_record(path)
         self.assertEqual((saved["status"], saved.get("exit_code")), ("finished", status))
+        if command == "unreadable identity":
+            self.assertIn("stop escalation needs another attempt: fixture identity", log.read_text())
 
     def test_the_waiter_retries_when_the_first_finish_cannot_import(self) -> None:
         with tempfile.TemporaryDirectory(prefix="waiter-", dir="/tmp") as directory:

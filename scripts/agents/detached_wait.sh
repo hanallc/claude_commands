@@ -22,7 +22,12 @@ stop_command() {
     stop_grace=$("$python" "${0%/*}/../lib/conf.py" get shutdown stop_grace_seconds) || stop_grace=0
     "$python" "${0%/*}/../lib/process_group.py" "$child" TERM 2>/dev/null ||
         kill -TERM "$child" 2>/dev/null || :
-    "$python" "$script" escalate-stop "$record" "$$" "$child" "$stop_grace" &
+    (
+        sleep "$stop_grace"
+        until "$python" "$script" escalate-stop "$record" "$child"; do
+            sleep "$delay"
+        done
+    ) &
     escalation=$!
 }
 
@@ -59,8 +64,6 @@ run_command() {
         if [ -n "$escalation" ]; then
             # The group can still run after its leader exits.
             wait "$escalation"
-            escalation_status=$?
-            if [ "$escalation_status" -eq 137 ]; then status=$escalation_status; fi
             escalation=
         fi
         child=

@@ -19,6 +19,7 @@ import select
 import shutil
 import signal
 import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -7052,33 +7053,30 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 self.assertEqual(len(self.notices), 1)
 
     def test_finish_delivers_the_worker_result_and_releases_its_held_role(self) -> None:
-        entry = self.fixture.root / "measure-worker-finish.py"
-        root = Path(__file__).resolve().parents[2]
-        write_text_atomic(entry, f"""import sys
-sys.path.insert(0, {str(root)!r})
-from scripts.agents.test_detached_runs import PaneRunDeliveryTests
-case = PaneRunDeliveryTests("runTest")
-try:
-    case.setUp()
-    case.measure_worker_finish(prepare_only=(sys.argv[1] == "prepare"))
-finally:
-    case.doCleanups()
-""")
-        setup = module_budget.loaded_modules(entry, ["prepare"], os.environ)
-        full = module_budget.loaded_modules(entry, ["finish"], os.environ)
-        finish_imports = full - setup
-        self.assertIn("scripts.astra.astra_roles", finish_imports)
-        script = Path(detached_runs.__file__).resolve()
-        base = module_budget.loaded_modules(script, ["finish", str(self.fixture.root / "absent.json")], os.environ)
-        loaded = base | finish_imports
-        self.assertEqual(module_budget.extra_modules(loaded, detached_runs.FINISH_MODULES), [])
-        count = sum(module.startswith("scripts.") for module in loaded)
-        print(f"finish: {count} repo modules (CLI entry and imports after worker fixture setup)")
-
-    def measure_worker_finish(self, *, prepare_only: bool) -> None:
-        """Run finish with a private worker, pane, transcript and held role."""
         agent = test_worker.DispatchAgent(self.fixture)
         agent.pane_commands(self)
+        with self.held_worker_result(agent) as (row, pane, dispatch, path, hold):
+            def deliver_and_reply(result_path: Path) -> int:
+                status = deliver_in_fixture(result_path)
+                self.assertEqual(status, 0)
+                (target, message), = self.inputs
+                self.assertEqual(target, pane)
+                self.assertIn(f"Detached run: {path.stem}", message)
+                self.assertIn("Result: PASS (exit 0)", message)
+                agent.append(pane, "assistant", f"The check passed.\nDONE {dispatch}")
+                self.fixture.world.locations[pane]["agent_status"] = "done"
+                return status
+
+            with (patch.object(detached_runs, "deliver_in_fresh_process", new=deliver_and_reply),
+                  patch.object(astra_roles, "release", wraps=astra_roles.release) as release):
+                self.assertEqual(waiter_fixture.finish(path, 0), 0)
+            release.assert_called_once_with(row.id)
+            self.assertFalse(hold.exists())
+        self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], f"sent: worker {row.name} at {pane}")
+        self.assertIn("phase 40: done", agent.notices[-1])
+
+    @contextlib.contextmanager
+    def held_worker_result(self, agent: test_worker.DispatchAgent) -> Generator[tuple[staff.StaffRow, str, str, Path, Path]]:
         row = self.fixture.worker("finish-held", family="codex")
         pane = "w1:p1"
         self.fixture.world.add(row, pane, family="codex")
@@ -7093,36 +7091,159 @@ finally:
         write_text_atomic(path, json.dumps(record))
         hold_root = self.fixture.root / "held-finish"
         pid = self.fixture.world.foreground[pane][0]
-
-        def deliver_and_reply(result_path: Path) -> int:
-            status = deliver_in_fixture(result_path)
-            self.assertEqual(status, 0)
-            (target, message), = self.inputs
-            self.assertEqual(target, pane)
-            self.assertIn(f"Detached run: {record['run_id']}", message)
-            self.assertIn("Result: PASS (exit 0)", message)
-            current = progress_history.dispatch_delivery(worker_panes.worker_pass(row, self.run_dir))
-            agent.append(pane, "assistant", f"The check passed.\nDONE {current.completion_id}")
-            self.fixture.world.locations[pane]["agent_status"] = "done"
-            return status
-
         with (patch.dict(os.environ, {"ASTRA_ROLES_STATE": str(hold_root)}),
-              self.fixture.world.process_starts(),
-              patch.object(detached_runs, "deliver_in_fresh_process", new=deliver_and_reply)):
+              self.fixture.world.process_starts()):
             started = process_start.Started(self.fixture.world.processes[pid].started)
             held = astra_roles.hold("reviewer", astra_roles.ExecProcess(pid, started), row.id)
             self.assertNotIsInstance(held, astra_roles.HoldWorkerUnavailable)
             hold = hold_root / f"{row.id}.json"
             self.assertTrue(hold.is_file())
-            # Let the measured process count the import during finish.
-            del sys.modules["scripts.astra.astra_roles"]
-            delattr(import_module("scripts.astra"), "astra_roles")
-            if prepare_only:
-                return
-            self.assertEqual(waiter_fixture.finish(path, 0), 0)
+            yield row, pane, dispatch, path, hold
+
+    def test_worker_finish_and_fresh_deliver_module_budgets(self) -> None:
+        agent = test_worker.DispatchAgent(self.fixture)
+        world = self.fixture.world
+        config = self.fixture.root / "conf"
+        scratch = self.fixture.root / "scratch"
+        copies = self.fixture.root / "copies"
+        scratch.mkdir()
+        copies.mkdir()
+        _ = write_config_fixture(config / "build_folders.conf",
+            f"roots.scratch={scratch}\nroots.workspace={copies}\nroots.copies={copies}\n")
+        _ = write_config_fixture(config / "scratch.conf", f"holds_file={scratch / 'holds.json'}\n")
+        with self.held_worker_result(agent) as (row, pane, dispatch, path, hold), short_socket_directory() as sock:
+            address = str(Path(sock) / "fixture")
+            exchange = self.worker_finish_exchange(agent, pane, dispatch)
+
+            class FixtureRequest(socketserver.StreamRequestHandler):
+                @override
+                def handle(self) -> None:
+                    verb, arguments = cast(tuple[str, list[str]], json.loads(self.rfile.readline()))
+                    try:
+                        reply: object = exchange(verb, arguments)
+                    except (AssertionError, ValueError, herdr_types.HerdrFailure) as error:
+                        reply = {"fixture_error": str(error)}
+                    _ = self.wfile.write(json.dumps(reply).encode() + b"\n")
+
+            entry, launcher, deliver_modules = self.worker_finish_cli_fixture(address)
+            atomic_file.write_text_atomic(path.with_suffix(".exit"), "0\n")
+            with (socketserver.UnixStreamServer(address, FixtureRequest) as server, ThreadPoolExecutor(1) as pool):
+                serving = pool.submit(server.serve_forever)
+                try:
+                    finish = module_budget.loaded_modules(entry, ["finish", str(path)], {
+                        **os.environ, "CLAUDE_PYTHON": str(launcher),
+                    })
+                finally:
+                    server.shutdown()
+                serving.result()
+            deliver = frozenset(deliver_modules.read_text().splitlines())
+            (target, message), = self.inputs
+            self.assertEqual(target, pane)
+            self.assertIn(f"Detached run: {path.stem}", message)
+            self.assertIn("Result: PASS (exit 0)", message)
+            current = worker_lifecycle.read_json_object(path)
+            self.assertEqual(current["delivery"], f"sent: worker {row.name} at {pane}")
+            self.assertEqual(current["status"], "finished")
             self.assertFalse(hold.exists())
-        self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], f"sent: worker {row.name} at {pane}")
-        self.assertIn("phase 40: done", agent.notices[-1])
+            self.assertNotIn(pane, world.locations)
+            self.assertTrue(any("phase 40: done" in text for _, text in self.notices), self.notices)
+            self.assertIn("scripts.astra.astra_roles", finish)
+            for verb, loaded, stated in (("finish", finish, detached_runs.FINISH_MODULES),
+                                         ("deliver", deliver, detached_runs.DELIVER_MODULES)):
+                with self.subTest(verb=verb):
+                    self.assertEqual(module_budget.extra_modules(loaded, stated), [])
+                    count = sum(module.startswith("scripts.") for module in loaded)
+                    print(f"{verb}: {count} repo modules", file=sys.__stdout__)
+
+    def worker_finish_exchange(self, agent: test_worker.DispatchAgent, pane: str, dispatch: str
+                               ) -> Callable[[str, list[str]], object]:
+        world = self.fixture.world
+
+        def exchange(verb: str, arguments: list[str]) -> object:
+            if verb == "result":
+                return world.result(*arguments)
+            if verb == "run":
+                output = world.run(*arguments)
+                if arguments[:3] == ["agent", "prompt", pane]:
+                    agent.append(pane, "assistant", f"The check passed.\nDONE {dispatch}")
+                    world.locations[pane]["agent_status"] = "done"
+                return output
+            if verb == "scan":
+                read = world.scan_row_panes(staff.snapshot(), [dict(row) for row in world.locations.values()])
+                self.assertEqual(read.unknown, [])
+                return read.found
+            if verb == "native":
+                process = world.native_pane_process(arguments[0], arguments[1], 1)
+                return process.current_identity, process.started, process.environment
+            if verb == "notify":
+                recipient, notice = arguments
+                self.notices.append((recipient, notice))
+                return None
+            raise AssertionError(f"unexpected fixture request {verb}")
+
+        return exchange
+
+    def worker_finish_cli_fixture(self, address: str) -> tuple[Path, Path, Path]:
+        script = Path(detached_runs.__file__).resolve()
+        root = script.parents[2]
+        entry = self.fixture.root / "fixture-cli.py"
+        launcher = self.fixture.root / "fixture-python"
+        modules = self.fixture.root / "deliver-modules"
+        write_text_atomic(entry, f"""import json
+import runpy
+import socket
+import sys
+sys.path.insert(0, {str(root)!r})
+from scripts.herdr import herdr
+from scripts.message import send
+
+def exchange(verb, *arguments):
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(10)
+        connection.connect({address!r})
+        connection.sendall(json.dumps([verb, arguments]).encode() + b'\\n')
+        with connection.makefile('r') as response:
+            answer = json.loads(response.readline())
+    if isinstance(answer, dict) and 'fixture_error' in answer:
+        raise AssertionError(answer['fixture_error'])
+    return answer
+
+def native(self, pane, kind, timeout, **options):
+    identity, started, environment = exchange('native', pane, kind)
+    session = herdr.PaneSessionReport(identity) if kind == 'codex' else herdr.EnvironmentThread(identity)
+    return herdr.NativeAgentProcess(session, started, environment)
+
+def send_notice(options, **kwargs):
+    exchange('notify', options.to, send.body_text(options))
+    return send.Result('sent', 'private director')
+
+def forbidden_transport(*args, **kwargs):
+    raise AssertionError('unexpected external Herdr operation')
+
+herdr.Herdr.run = lambda self, *args, **kw: exchange('run', *args)
+herdr.Herdr.result = lambda self, *args, **kw: exchange('result', *args)
+herdr.Herdr.scan_row_panes = lambda self, *args, **kw: herdr.RowPaneScan(exchange('scan'), [])
+herdr.Herdr.native_pane_process = native
+herdr.Herdr.socket_request = forbidden_transport
+herdr.run_program = forbidden_transport
+herdr.check_target = lambda target, *, place, **kw: target == exchange('native', place.pane, 'codex')[0]
+send._send = send_notice
+sys.argv[0] = {str(script)!r}
+runpy.run_path(sys.argv[0], run_name='__main__')
+""")
+        write_text_atomic(launcher, f"""#!{sys.executable}
+import os
+import sys
+if sys.argv[1:3] != [{str(script)!r}, 'deliver']:
+    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
+sys.path.insert(0, {str(root)!r})
+from pathlib import Path
+from scripts.lib import module_budget
+loaded = module_budget.loaded_modules(Path({str(entry)!r}), sys.argv[2:], os.environ)
+Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
+""")
+        launcher.chmod(0o755)
+        return entry, launcher, modules
 
     def test_deliver_keeps_done_pending_until_the_stopped_group_ends(self) -> None:
         agent = test_worker.DispatchAgent(self.fixture)
