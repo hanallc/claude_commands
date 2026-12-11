@@ -67,7 +67,7 @@ NEW_ITEM_PATHS = frozenset((review_page.NEW_ITEM_PATH, new_item_dialog.NEW_ITEM_
 CARD_SAVE_PATHS = frozenset((review_page.PAGE_PATH, list_page.STUDIO_CARD_PATH))
 ATTACHMENT_PATHS = frozenset((review_page.ATTACHMENT_PATH, review_page.SAVED_ATTACHMENT_PATH))
 HELD_SEND_PATHS = CARD_SAVE_PATHS | NEW_ITEM_PATHS | frozenset((
-    list_page.PAGE_PATH, studio_page.PAGE_PATH, images.PAGE_PATH, for_you_page.CLEAR_PATH))
+    list_page.PAGE_PATH, studio_page.PAGE_PATH, images.PAGE_PATH, for_you_page.CLEAR_PATH, console_tune.PAGE_PATH))
 SCREENSHOT_RELOAD = "Reload the page to send the screenshot."
 STALE_NEW_ITEM_TOKEN = "The New item token expired. Try Send again."
 ATTACHMENT_MEDIA = {f"image.{extension}": media for media, extension in new_item_dialog.IMAGE_FORMATS.items()}
@@ -201,11 +201,15 @@ def published_console_page(root: Path, path: str) -> str:
     return page if path == f"/{relative.as_posix()}" else ""
 
 
+POC_DOCUMENTS = {
+    placement_disk.PAGE_PATH: ("placement_disk", "Placement disk POC"),
+    placement_disk.JACK_PANEL_PATH: ("jack_panel", "Jack panel"),
+}
 CONSOLE_DOCUMENTS = {
     accounts_page.PAGE_PATH: "accounts", alerts_page.PAGE_PATH: "alerts", images.PAGE_PATH: "images", list_page.PAGE_PATH: "list",
     review_page.PAGE_PATH: "review", f"/console/{change_page.REBUILDS_NAME}": "rebuilds",
-    placement_disk.PAGE_PATH: "placement_disk", settings_page.PAGE_PATH: "settings", studio_page.PAGE_PATH: "list",
-    for_you_page.PAGE_PATH: "review",
+    settings_page.PAGE_PATH: "settings", studio_page.PAGE_PATH: "list", for_you_page.PAGE_PATH: "review",
+    **{path: page for path, (page, _) in POC_DOCUMENTS.items()},
 }
 
 # Keep the old action path for open tabs and held sends.
@@ -874,7 +878,7 @@ class AccountsPageCache:
     condition: threading.Condition = field(default_factory=threading.Condition)
     context_save_lock: threading.Lock = field(default_factory=threading.Lock)
     context_save_version: int = 0
-    context_saves: dict[models_registry.CompactRole, int] = field(default_factory=dict)
+    context_saves: dict[models_registry.CompactRole, models_registry.CompactWindow] = field(default_factory=dict)
 
     def save_context(self, role: str, tokens: str) -> accounts_page.ContextWindowSaved | accounts_page.Refused | accounts_page.SaveFailed:
         with self.context_save_lock:
@@ -2152,14 +2156,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 return None
             self.html_response(200, owned_document(content, "alerts"))
             return None
-        if route.path == placement_disk.PAGE_PATH:
+        if poc := POC_DOCUMENTS.get(route.path):
+            page, title = poc
             try:
-                content = placement_disk.render()
+                content = placement_disk.render(page)
             except (OSError, ValueError) as error:
-                print(f"review-links placement disk: {error}", file=sys.stderr)
-                self.html_response(503, change_page.document("<p>The Placement disk POC page is not available.</p>"))
+                print(f"review-links {page.replace('_', ' ')}: {error}", file=sys.stderr)
+                self.html_response(503, change_page.document(f"<p>The {title} page is not available.</p>"))
                 return None
-            self.html_response(200, owned_document(content, "placement_disk"))
+            self.html_response(200, owned_document(content, page))
             return None
         try:
             location = old_console_link(root, self.path)
@@ -4415,33 +4420,51 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if not self.same_origin(required=True):
             self.json_response(403, {"reason": "Open the Go button on this console."})
             return
+        server = cast(ReviewLinksServer, self.server)
+        replay = self.headers.get(send_hold.REPLAY_HEADER) == "1"
+        proof = self.headers.get(send_hold.REPLAY_PROOF_HEADER, "")
         try:
-            if query or self.headers.get_content_type() != "application/x-www-form-urlencoded":
-                raise ValueError("Use the Go button on the console page.")
-            length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 4096:
-                raise ValueError("Invalid tune request size.")
-            fields = parse_qs(self.rfile.read(length).decode("utf-8"), keep_blank_values=True)
+            with server.send_holds.replay_handler(proof) if replay else nullcontext(True) as accepted:
+                if not accepted:
+                    self.json_response(409, {"reason": "The hold is no longer active."})
+                    return
+                lengths = self.headers.get_all("Content-Length", [])
+                if query or len(lengths) != 1 or self.headers.get("Transfer-Encoding"):
+                    raise ValueError("Use the Go button on the console page.")
+                length = int(lengths[0])
+                if not 0 < length <= 4096:
+                    raise ValueError("Invalid tune request size.")
+                body = self.rfile.read(length)
+                if len(body) != length:
+                    raise ValueError("The tune request is incomplete.")
+                self.tune_save(self.tune_form(body, replay=replay))
+        except PermissionError as error:
+            self.json_response(403, {"reason": str(error)})
         except ValueError as error:
             self.json_response(400, {"reason": str(error)})
-            return
+
+    def tune_form(self, body: bytes, *, replay: bool = False) -> dict[str, str]:
+        if self.headers.get_content_type() != "application/x-www-form-urlencoded":
+            raise ValueError("Use the Go button on the console page.")
+        if not 0 < len(body) <= 4096:
+            raise ValueError("Invalid tune request size.")
+        fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, max_num_fields=5)
         tokens = fields.pop("token", [])
-        if len(tokens) != 1 or not self.valid_request_token(tokens[0]):
-            self.json_response(403, {"reason": "The Go token expired. Confirm again."})
-            return
+        if len(tokens) != 1 or (not replay and not self.valid_request_token(tokens[0])):
+            raise PermissionError("The Go token expired. Confirm again.")
         expected = {"page", "key", "value"}
         builds = fields.get("page") == [console_tune.BUILDS_PAGE]
         if builds:
             expected.add("shown_value")
         if set(fields) != expected or any(len(values) != 1 for values in fields.values()):
             reason = "Send one page, key, value and displayed limit." if builds else "Send one page, key and value."
-            self.json_response(400, {"reason": reason})
-            return
-        if builds:
-            outcome = console_tune.save(fields["page"][0], fields["key"][0], fields["value"][0],
-                                        shown_value=fields["shown_value"][0])
-        else:
-            outcome = console_tune.save(fields["page"][0], fields["key"][0], fields["value"][0])
+            raise ValueError(reason)
+        return {name: values[0] for name, values in fields.items()}
+
+    def tune_save(self, fields: dict[str, str]) -> None:
+        arguments = (fields["page"], fields["key"], fields["value"])
+        outcome = (console_tune.save(*arguments, shown_value=fields["shown_value"]) if "shown_value" in fields
+                   else console_tune.save(*arguments))
         result = outcome.result
         response: dict[str, object] = {
             "live_value": outcome.live.value if isinstance(outcome.live, conf.UsableLiveValue) else None,
@@ -4561,21 +4584,35 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(200, {**saved, "processing_seconds": time.monotonic() - started})
 
     def alerts_post(self, query: str) -> None:
-        """Save one alert switch from the Alerts page."""
+        """Save an alert switch or move an alert receiver."""
         if not self.same_origin(required=True):
             self.json_response(403, {"reason": "Open Alerts on this console."})
             return
         try:
             if query or self.headers.get_content_type() != "application/x-www-form-urlencoded":
-                raise ValueError("Use the Alerts switch.")
+                raise ValueError("Use the Alerts page controls.")
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 64:
+            if not 0 < length <= 512:
                 raise ValueError("Invalid Alerts request size.")
             fields = parse_qs(self.rfile.read(length).decode("utf-8"), keep_blank_values=True)
-            if set(fields) != {"alert", "switch"} or any(len(values) != 1 for values in fields.values()):
-                raise ValueError("Use the Alerts switch.")
+            if any(len(values) != 1 for values in fields.values()):
+                raise ValueError("Use the Alerts page controls.")
         except ValueError as error:
             self.json_response(400, {"reason": str(error)})
+            return
+        if fields.keys() == {"alert", "duty", "recipient"}:
+            try:
+                moved = alerts_page.move_receiver(fields["alert"][0], fields["duty"][0], fields["recipient"][0])
+            except (KeyError, ValueError, staff.StaffRefused) as error:
+                self.json_response(400, {"reason": str(error)})
+            except OSError as error:
+                self.json_response(503, {"reason": str(error)})
+            else:
+                cast(ReviewLinksServer, self.server).clear_staff_snapshot()
+                self.json_response(200, {"receiver": moved.destination})
+            return
+        if fields.keys() != {"alert", "switch"}:
+            self.json_response(400, {"reason": "Use the Alerts page controls."})
             return
         result = alerts_page.save_switch(fields["alert"][0], fields["switch"][0])
         if isinstance(result, console_tune.Refused):
@@ -4774,7 +4811,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 server.accounts_cache = AccountsPageCache()
             self.json_response(503, reply)
         elif isinstance(result, accounts_page.ContextWindowSaved):
-            self.json_response(200, {"state": "saved", "window": result.window, "notice": result.notice})
+            window = 0 if result.window is models_registry.AutomaticWindow.AUTO else result.window
+            self.json_response(200, {"state": "saved", "window": window, "notice": result.notice})
         elif isinstance(result, (accounts_page.Refused, accounts_page.SaveFailed)):
             status = 400 if isinstance(result, accounts_page.Refused) else 503
             if action == move_fields:
@@ -5403,7 +5441,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             except OSError as error:
                 print(f"review-links hold refusal {attempt}: {error}", file=sys.stderr)
             fields['failure_attempt'] = attempt
-        marker = send_hold.HoldHeader.REFUSED if path in LIST_ACTION_PATHS or path == for_you_page.CLEAR_PATH else None
+        marker = (send_hold.HoldHeader.REFUSED
+                  if path in LIST_ACTION_PATHS or path in (for_you_page.CLEAR_PATH, console_tune.PAGE_PATH) else None)
         self.json_response(status, fields, hold=marker)
 
     def hold_post(self, route: SplitResult, seconds: int, request_id: str, review_attempt: str, *,
@@ -5436,6 +5475,16 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if route.path == for_you_page.CLEAR_PATH:
             try:
                 _ = self.for_you_clear_form(body)
+            except PermissionError as error:
+                self.hold_admission_refusal(route.path, 403, str(error))
+                return
+            except ValueError as error:
+                self.hold_admission_refusal(route.path, 400, str(error))
+                return
+        if route.path == console_tune.PAGE_PATH:
+            try:
+                if self.tune_form(body)["page"] != console_tune.BUILDS_PAGE:
+                    raise ValueError("Use Undo on the Builds page.")
             except PermissionError as error:
                 self.hold_admission_refusal(route.path, 403, str(error))
                 return
@@ -5894,7 +5943,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
         else:
             self.send_holds = StudioSendHolds(
                 self.root / send_hold.HOLD_FOLDER, replay, record_replay=self.review_attempts.record_hold_replay,
-                tracked_paths=frozenset((images.PAGE_PATH, kill_action.PATH, for_you_page.CLEAR_PATH)))
+                tracked_paths=frozenset((images.PAGE_PATH, kill_action.PATH, for_you_page.CLEAR_PATH,
+                                         console_tune.PAGE_PATH)))
         self._image_request_lock: threading.Lock = threading.Lock()
         self._image_request_receipts: deque[tuple[str, int]] = deque(maxlen=256)
         self._image_requests_started: deque[str] = deque(maxlen=256)
