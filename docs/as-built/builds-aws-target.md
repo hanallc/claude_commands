@@ -552,6 +552,10 @@ A second caller waits in its own process and uses the current caller's verified 
 The caller waits at `result_poll_s` intervals for up to the gate request lifetime.
 It releases the request lock and waits outside the checkout controller lock.
 `cloud_gate.py --check-request JOURNAL CLAIM_ID` checks the holder identity and result in the saved dispatch.
+The queue removes the journal after it forgets the ended episode.
+The waiter keeps the result path from its last journal read.
+A removed journal then gives the saved result, or `ended with no result`, and the second caller claims.
+`--result-file PATH` gives `--check-request` the saved result to read when the journal is gone.
 The second caller can start cleanup after the current caller exits.
 It launches only if the current caller has no result and the journal confirms closure.
 The queue syncs the ledger directory before it records closure.
