@@ -182,7 +182,7 @@ class FirstStepTests(unittest.TestCase):
                   mock.patch.object(first_step, "_placement_grant",
                                     side_effect=first_step.FirstStepRefused("Fixture received the request")) as submit,
                   forbid_admission_calls()):
-                self.assertEqual(gate.main(["--tests-only", "--repo", str(source)]), 1)
+                self.assertEqual(gate.main(["--tests-only", "--repo", str(source)]), 2)
             submit.assert_called_once()
             request, = cast(tuple[wire.PlacementRequest], submit.call_args.args)
             self.assertEqual(request.constraints.candidates, (cloud, mac_linux_candidate(), local_candidate(fixture)))

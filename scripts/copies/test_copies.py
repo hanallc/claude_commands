@@ -41,7 +41,7 @@ from scripts.accounts import accounts
 from scripts.direct import recorder_state
 from scripts.lib import build_folders, conf, copy_record, git_files, nix_env, process_start, scratch, session_call, session_folder, folder_publication
 from scripts.lib.build_copies_test_support import fixture_live_build_root, private_copy_config
-from scripts.lib.checkout_test_support import copy_test_runner
+from scripts.lib.checkout_test_support import copy_runtime, copy_test_runner
 from scripts.lib.python_startup.sitecustomize import TEST_RUNNER_FILES
 from scripts.lib.fork_test_support import ForkChild, ForkChildren
 from scripts.lint import folder_audit, tmp_sweep
@@ -4825,14 +4825,14 @@ with patch.object(subprocess, 'run', pause_clone):
             admit.assert_called_once()
 
     def test_gate_started_by_a_shell_in_a_copy_submits_its_commit(self) -> None:
+        runtime = self.base / "tools"
+        copy_runtime(runtime)
         copy_test_runner(self.source)
         _ = self.git(self.source, "add", "--", *TEST_RUNNER_FILES)
         commit = self.commit_gate_script(f"""\
-            import sys
             from pathlib import Path
             from unittest.mock import patch
 
-            sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})
             from scripts.production import gate
 
             def submit(args, command, policy, merge, *, assignments):
@@ -4854,7 +4854,8 @@ with patch.object(subprocess, 'run', pause_clone):
         environment["BUILDLOG_GATE_TARGETS"] = "natedev"
         with mock.patch.dict(os.environ, environment, clear=True):
             result = self.cli("run", "--repo", str(self.source), "--commit", commit, "--item", "L2467",
-                              "--", "sh", "-c", 'exec "$@"', "gate-shell", sys.executable,
+                              "--", "sh", "-c", 'exec "$@"', "gate-shell", "env",
+                              f"VERIFY_SCRIPT_PIN={runtime}", str(runtime / "scripts/lib/py"),
                               "scripts/production/gate.py", "--tests-only")
         self.assertEqual(result.returncode, 17, result.stdout + result.stderr)
 
