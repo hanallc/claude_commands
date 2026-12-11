@@ -8,6 +8,7 @@ from datetime import datetime
 from enum import Enum, StrEnum
 from functools import lru_cache
 from importlib import import_module
+from itertools import chain
 import json
 import logging
 import os
@@ -658,7 +659,8 @@ def validation_log_label(words: str, validator: str) -> str:
 
 def change_item(path: Path, row: dict[str, str], assignment: change_routing.ChangeAssignment,
                 members: staff.StaffSnapshot, queue: str, current: Path,
-                slots: delivery_state.DeliverySlots, *, zone: ZoneInfo, handed_at: datetime | None = None,
+                slots: delivery_state.DeliverySlots, *, zone: ZoneInfo,
+                handed_at: datetime | None = None,
                 validators: tuple[staff.StaffId, ...] = (),
                 answered_at: question_path.AnswerTime = question_path.NO_ANSWER_TIME,
                 answered_by: staff.StaffId = NO_SAVED_CHANGE_ANSWERER,
@@ -851,7 +853,7 @@ def change_items(root: Path, members: staff.StaffSnapshot, *, zone: ZoneInfo, do
                     owner_options[identity] = owner_name(identity, members)
         list_items: list[ReviewItem] = []
         with guard_source(path, sources, change_list=document is not None):
-            for row in (*snapshot.pending, *snapshot.reviewed):
+            for row in chain(snapshot.pending, snapshot.reviewed):
                 key = path.stem.removeprefix(change_review.PREFIX)+'/'+row['#']
                 if not selection.includes(path, key):
                     continue
@@ -1352,13 +1354,12 @@ def validation_problem(item: ReviewItem, list_number: int, start: ValidationLogS
         else:
             return ''
 
-    prefix = 'Check found a problem: '
     problem = ''
     for event in events:
         if event.words.partition(':')[0] == 'validate':
             break
-        if event.words.startswith(prefix):
-            problem = event.words.removeprefix(prefix)
+        if event.words.startswith(change_review.VALIDATION_FAULT_PREFIX):
+            problem = event.words.removeprefix(change_review.VALIDATION_FAULT_PREFIX)
     return problem
 
 

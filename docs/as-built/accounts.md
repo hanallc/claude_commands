@@ -52,6 +52,33 @@ Herdr upkeep handles producer recovery, layout saves and detection rules.
 It reads its interval and process limit from `config/herdr_upkeep.conf`.
 Neither job collects recovery snapshots or a desktop session note.
 
+## Weekly forecast log
+
+The notes part passes its saved account status to `scripts/accounts/forecast_log.py` before the fault watch runs.
+The first notes pass in each UTC hour records one `forecast` row per account.
+The row records the weekly percent left, the read time, the usage rate, the reset time and the predicted empty time.
+The recorder uses the same reading and usage rate as the Accounts page.
+An unavailable value is `null`.
+
+The recorder compares the saved weekly reading with the last reading it sampled for that account.
+Only a newer reading can add an event.
+
+1. `empty` marks the first weekly reading at zero in an episode. It uses the time of that reading.
+2. `reset` marks a refill of at least one percentage point or a later boundary after the prior boundary passes.
+   It uses the prior boundary when the new boundary confirms a reset. Otherwise it uses the refill read time.
+3. `roles` records effective assignments using the role fallback rules. It uses the journal move time or the confirmed restoration time.
+
+`~/.local/state/accounts/forecast_log.jsonl` stores all timestamps in UTC.
+The first pass each UTC day removes rows older than `forecast_log.retention_days`.
+The default is 35 days.
+Other passes read from the end of the log and append new rows.
+The recorder skips invalid JSON and invalid `state` rows.
+The last valid `state` row records each account's last weekly reading and the progress of the role events.
+If the log contains no valid `state` row, the recorder keeps the complete rows within the retention period.
+The forecast log uses `lock.seconds` in `waits.conf` as the wait limit for its directory lock.
+The recorder stores account labels and role names. It makes no new account request.
+A file or data error prints one diagnostic. It leaves the result of the notes part unchanged.
+
 ## Producer folder sizes
 
 `Part.FOLDER_SIZE` checks active producers' recorded folders below `producer_folder_root`.
@@ -169,10 +196,19 @@ It also holds the last observed end for each machine and account, plus the key a
 When an end moves later, it saves the observation time and the new end.
 The difference gives the login lifetime from the observation time.
 The probe attempt file `login_renewals.json` tracks attempts to recover expired or missing logins.
-Each attempt is `renewed`, `failed` or `refused`.
+Each attempt is `renewed`, `failed`, `refused` or `login_expired`.
 The launch check records `refused` when credit use is off and no weekly usage is left.
-Only a `failed` attempt adds the step `Run <label> login in a terminal.` to the blocked move line.
-With a `refused` attempt and an expired or missing token, `renewal_waits_for_reset` makes the row reading current: no problem line, no `*` on the read time, and `read_ok` true.
+A generic probe failure leaves the login state unknown.
+The page gives a login step when the stored login end has passed or a probe explicitly reports expiry.
+An explicit probe expiry applies to the login that the probe checked.
+The probe saves the previous login end for comparison.
+Status retires a probe expiry when it sees a later login end that is still in the future.
+It keeps the retry time.
+The move check uses expiry evidence only for a move already blocked by a missing or expired token.
+It compares the login end from the live sign-in check with the usage store and uses the later date.
+It leaves the probe record unchanged.
+If the probe was refused and the stored login end has passed, the page still shows the login step.
+For other refused probes with an expired or missing token, status omits the problem line and the `*` and marks `read_ok` true.
 An observation removes a named record only when the same machine and account have a different known end date.
 A missing date keeps the named record.
 Cached peer dates remain current evidence until the next successful peer read replaces them.
@@ -278,13 +314,17 @@ The Roles table shows each role's compaction point in whole thousands of tokens.
 The tooltip shows the exact window and compaction point.
 The pencil opens the max context editor.
 The stepper moves in 25k steps from 200k to 950k.
-The edit tooltip shows the exact window that Save writes and the compaction point it gives.
-Save adds the token reserve to the displayed value and writes the role's window to the model registry.
+The edit tooltip shows the window and compaction point for the draft.
+Default sits beside Save and shows the role's default compaction point.
+Default sets the draft to automatic and disables the button.
+An explicit draft keeps Default enabled, even if both show the same number.
+Save writes `auto` for a default draft, which lets Claude choose the window at launch.
+For an explicit draft, Save adds the token reserve to the displayed value and writes the window to the model registry.
 Save validates the complete section before it writes.
 The reply and the page cache use the window from the saved registry.
 A refresh uses one registry snapshot for the role windows and model aliases.
 If the registry read fails, the page shows the error and keeps the last good windows, including confirmed saves.
-A tab uses its previous window for a role only when the failed refresh supplies no window for that role.
+A failed refresh keeps the server's last confirmed context, including automatic context.
 The change takes effect at the next session start.
 The unit session's recorded window takes precedence over its role setting.
 An explicit move saves a group selection.
@@ -1149,6 +1189,14 @@ The usage reader takes the date from `claudeAiOauth.refreshTokenExpiresAt` in th
 Both live paths use this source, so the disk identity shortcut still avoids a Claude process start.
 The usage store and the timer cache preserve the date without storing other credential fields.
 An accepted reading without a date removes the stored date.
+The Accounts board prefers a newer weekly observation from the shared account note.
+The observation must match the local login and describe an open weekly window.
+The notes writer records the exact reset in `weekly_usage_resets_at` beside the observation.
+The writer preserves fractional seconds in the observation time.
+If the shared note lacks an exact reset, the board uses the local reading.
+The shared observation supplies the weekly percent, reset, and read time.
+The Claude launch credit check uses the local reading.
+The local store and probe results supply login evidence.
 Both renderers use the same problem lines from `StatusReading.notes`, including shared-home repairs.
 JSON `problems` matches the text board's problem lines, with only the `* ` footnote prefix removed.
 Each account row exports `sessions` beside `role_counts`.
@@ -1490,7 +1538,7 @@ The relay has used this design since 2026-10-01.
 ## Account faults
 
 `StatusReading.hand_steps` holds the notes whose cause kind is in `accounts.HAND_STEP_KINDS`: a login, a sign-in, a home or an account note.
-Every other note is a fault. The Accounts page shows only the hand steps.
+The Accounts page shows only the hand steps.
 The notes job uses its one stored-usage status read for the Roles samples and for `account_faults.run()`.
 Only natedev runs the fault watch, because the List lives there.
 `account_faults.fault_key()` keeps the words and account names of a note and replaces each other number with `#`, so claude3 and claude5 have different keys.
@@ -1509,8 +1557,10 @@ Every other ended bug stays open until its producer closes it with the root caus
 A fault that comes back while its bug is open takes up its count again and rewrites the evidence line.
 A closed bug and the same fault again start a new hold. The new bug is related to the closed one.
 A bug that cannot be read starts a new hold, and the new bug has no relation.
-An expired or missing login whose renewal probe failed has the cause kind `signed out`, so it is a hand step and not a fault.
+Proven login expiry has the cause kind `signed out`, so it is a hand step.
 Its step says `Run <label> login in a terminal.`
+The status reader sets `StatusNote.login_state_unknown` when a generic probe failure leaves the login state unknown.
+The fault watch skips these notes. It also recognizes the old wording in notes without this field.
 A note that names the Mac makes no fault while `mac_test.machine_switched_off("mac")` is true.
 `account_faults.active()` gives the faults whose last time equals `checked`, for the Accounts page Active faults dialog.
 The page reads only this file and the List titles. It does not read the Mac setting.
