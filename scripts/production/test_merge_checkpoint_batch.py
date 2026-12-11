@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import fcntl
-from collections.abc import Callable, Generator, Iterable
+from collections.abc import Callable, Generator, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager
 import os
@@ -3181,15 +3181,26 @@ if not changed.exists():
 
     def save_legacy_merge_record_hold(self, *rows: GroupRow) -> merge_group_record.GroupRecord:
         delivery_items = merge_records.delivery_items
+        unnamed = {row.commit for row in rows if not row.names_item}
 
         def old_refusal(repo: Path, kind: merge_records.DeliveryKind, source: str, base: str, *, phase: str = "",
-                        subject: str = "") -> tuple[str, ...]:
-            try:
-                return delivery_items(repo, kind, source, base, phase=phase, subject=subject)
-            except merge_records.DeliveryInputRefused as error:
-                raise merge_records.MergeRecordRefused(str(error)) from error
+                        subject: str = "", list_item: str | None = None,
+                        exclude: Sequence[str] = ()) -> tuple[str, ...]:
+            # The old code raised the plain MergeRecordRefused for a row whose commit names no item.
+            # The --list-item fallback now names one, so the fixture makes the old refusal itself.
+            if source in unnamed:
+                raise merge_records.MergeRecordRefused(merge_records.refusal(kind, source))
+            return delivery_items(repo, kind, source, base, phase=phase, subject=subject, list_item=list_item,
+                                  exclude=exclude)
 
-        with patch.object(merge_records, "delivery_items", side_effect=old_refusal):
+        # The old claim and group start saved no items, so the refusal came at the gate merge of the row.
+        def no_items(_batch: object, members: tuple[merge_group_record.Member, ...], *_: object
+                     ) -> tuple[merge_group_record.Member, ...]:
+            return members
+
+        with (patch.object(merge_records, "delivery_items", side_effect=old_refusal),
+              patch.object(merge_checkpoint, "validate_queued_checkpoint", return_value=()),
+              patch.object(merge_checkpoint, "_resolve_member_items", side_effect=no_items)):
             result = self.batch(*rows)
         self.assertEqual(result.returncode, 1, self.last_batch_output)
         held = self.group()

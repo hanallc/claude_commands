@@ -1407,12 +1407,8 @@ def request_items(request: MergeRequest, base: str, *, exclude: Sequence[str] = 
                                         list_item=request.list_item, exclude=exclude)
 
 
-def item_trailers(message: str, request: MergeRequest, items: Sequence[str]) -> str:
+def item_trailers(message: str, items: Sequence[str]) -> str:
     """Add a trailer for each resolved item, so the delivery record keeps the whole checked set."""
-    from scripts.production import merge_records
-
-    if merge_records.phase_item(request.phase):
-        return message
     lines = message.splitlines()
     added = [line for item in items if (line := f"{change_review.WORK_ITEM_TRAILER}: {item}") not in lines]
     return message + ("\n\n" + "\n".join(added) if added else "")
@@ -1474,7 +1470,7 @@ def merge(request: MergeRequest, *, batch_checkout: BatchGateRun | NoBatchGateRu
     except merge_records.MergeRecordRefused as error:
         stop = _MergeInputRefused if isinstance(error, merge_records.DeliveryInputRefused) else checkpoint_gate.Stop
         raise stop("merge", "held", str(error), "name the List item, then send the checkpoint again") from error
-    message = item_trailers(message, request, items)
+    message = item_trailers(message, items)
     with build_folders.tool_folder("merge-message") as directory:
         message_path = Path(directory) / f"merge_{short}.msg"
         _ = message_path.write_text(message + "\n", encoding="utf-8")
@@ -4859,16 +4855,34 @@ def _merge_message_arguments(line: str) -> tuple[object, ...]:
     return tuple(values[name] for name in ("shrink", "as_built", "delivers", "trailer", "list_item"))
 
 
+def _message_changed_rows(batch: _GroupBatch, group: merge_group_record.GroupRecord) -> frozenset[land_queue.BatchCommit]:
+    """The pending rows whose new invocation changes the merge message, and so can change the List items."""
+    return frozenset(member.row for member in group.members if member.outcome is merge_bisect.Outcome.PENDING
+                     and member.line != (line := batch.requests[member.row].batch_argument_line)
+                     and _merge_message_arguments(member.line) != _merge_message_arguments(line))
+
+
 def _keeps_merge_inputs(batch: _GroupBatch, group: merge_group_record.GroupRecord,
                         inputs: merge_group_record.Pinned) -> bool:
-    if inputs.gate_policy != group.pinned.gate_policy:
-        return False
-    for member in group.members:
-        line = batch.requests[member.row].batch_argument_line
-        if (member.outcome is merge_bisect.Outcome.PENDING and member.line != line
-                and _merge_message_arguments(member.line) != _merge_message_arguments(line)):
-            return False
-    return True
+    return inputs.gate_policy == group.pinned.gate_policy and not _message_changed_rows(batch, group)
+
+
+def _group_started(group: merge_group_record.GroupRecord) -> bool:
+    return group.step is not merge_group_record.Step.CLAIMED or bool(group.pinned.start_tip)
+
+
+def _refuse_started_group_change(batch: _GroupBatch, group: merge_group_record.GroupRecord) -> None:
+    """A started group takes no change to the List items or the merge message of its rows (List 2467 rule D).
+
+    The saved items stay the only source for the merge and its delivery records. A changed request applies
+    after its row returns. A row that merges first keeps its saved items; the record command adds another.
+    """
+    if not _group_started(group) or not (changed := _message_changed_rows(batch, group)):
+        return
+    rows = ", ".join(f"{row.unit} {row.phase}" for row in batch.requests if row in changed)
+    raise Refusal(f"Group {group.group_id} has started. It takes no changed List item or merge message for {rows}. "
+                  + "Send the change again after the row returns. If the row merges first, add an item with "
+                  + "merge_records.py record --kind merge --commit <merge commit> --item L123.")
 
 
 def _saved_member_inputs(batch: _GroupBatch, group: merge_group_record.GroupRecord, *, keep_items: bool = False
@@ -4953,11 +4967,10 @@ def _resume_group_base(batch: _GroupBatch, group: merge_group_record.GroupRecord
     group = _reopen_provisional_ancestor_rows(group)
     if restart:
         group = group.restart_gate(replace(inputs, start_tip=base), _saved_member_inputs(batch, group), scope,
-                                   upstream_commit=published)
+                                   upstream_commit=published, resolve=_message_changed_rows(batch, group))
         return _save_missing_member_items(batch, group, base)
     if keep_plan:
         group = group.update_member_inputs(_saved_member_inputs(batch, group, keep_items=True))
-        group = _save_missing_member_items(batch, group, base)
         if not upstream_moved and (base, main) == (group.base_commit, group.pinned.main_commit):
             group = _regate_after_invocation_change(_with_member_items(batch, group), group)
             if group.hold is None:
@@ -5397,13 +5410,15 @@ def run_batch(requests: tuple[MergeRequest, ...], *, group_id: str | None = None
         group = merge_group_record.load(claim.group_id)
     elif group_id is None:
         group = land_queue.reconcile_group(group.group_id)
+    if tuple(batch.requests) == group.intent_inputs().rows:
+        _refuse_started_group_change(batch, group)
     refused = False
     try:
         rows = group.intent_inputs().rows
         land_runs.update_landing([row.commit for row in rows], [f"{row.unit} {row.phase}" for row in rows],
                                  group_id=group.group_id)
         batch = _restore_group_batch(batch, group, use_saved=new_claim)
-        if group.step is merge_group_record.Step.CLAIMED and not group.pinned.start_tip:
+        if not _group_started(group):
             group = _start_group(batch, published, group)
         elif group.step is not merge_group_record.Step.DONE:
             # A group saved before its claim kept items resolves them one time now.

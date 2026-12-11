@@ -372,10 +372,18 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                 line, "test", "example", "")._replace(items=("L2467",))
             with mock.patch.object(merge_checkpoint, "request_items", side_effect=AssertionError("resolved again")):
                 self.assertIn("Change-Review-Item: L2467",
-                              merge_checkpoint.item_trailers(merge_checkpoint.merge_message(request), request,
-                                                             request.items))
+                              merge_checkpoint.item_trailers(merge_checkpoint.merge_message(request), request.items))
                 head = merge_checkpoint.merge(request, save_delivery=False)
         self.assertIn("Change-Review-Item: L2467", self.git("show", "-s", "--format=%B", head))
+
+    def test_an_item_named_phase_gets_a_trailer_for_each_checked_item(self) -> None:
+        line = shlex.join(("alpha", "2", "0" * 40, "--started", STARTED, "--review-trial", TRIAL,
+                           "--delivers", "Delivers plain work."))
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            request = merge_checkpoint._batch_request(  # pyright: ignore[reportPrivateUsage]
+                line, "test", "example", "")._replace(phase="l2467", items=("L2467", "L5"))
+            message = merge_checkpoint.item_trailers("Merge l2467", request.items)
+        self.assertIn("Change-Review-Item: L2467\nChange-Review-Item: L5", message)
 
     def _saved_item_merge(self) -> tuple[merge_checkpoint.MergeRequest, str]:
         """Merge a commit that names L5 for a row whose group saved L6."""

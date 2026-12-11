@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
@@ -781,13 +781,13 @@ class GroupRecord:
 
         return self._save(resume)
 
-    def _with_member_inputs(self, inputs: Mapping[Row, tuple[str, str]]) -> GroupRecord:
+    def _with_member_inputs(self, inputs: Mapping[Row, tuple[str, str]], resolve: Collection[Row]) -> GroupRecord:
         members: list[Member] = []
         for member in self.members:
             if member.outcome is bisect.Outcome.PENDING:
                 line, item = inputs[member.row]
-                # A changed invocation can change the items. The group resolves them again before a merge.
-                items = member.items if (member.line, member.item) == (line, item) else ()
+                # Only a row of a group that has not started can change its List items. The group resolves them again.
+                items = () if member.row in resolve else member.items
                 member = replace(member, line=line, item=item, items=items)
             members.append(member)
         return replace(self, members=tuple(members))
@@ -797,16 +797,16 @@ class GroupRecord:
         return self._save(lambda current: replace(current, members=tuple(
             replace(member, items=items[member.row]) if member.row in items else member for member in current.members)))
 
-    def update_member_inputs(self, inputs: Mapping[Row, tuple[str, str]]) -> GroupRecord:
-        """Save new invocations and item references for pending rows."""
-        return self._save(lambda current: current._with_member_inputs(inputs))
+    def update_member_inputs(self, inputs: Mapping[Row, tuple[str, str]], *, resolve: Collection[Row] = ()) -> GroupRecord:
+        """Save new invocations for pending rows. The rows in resolve lose their saved List items."""
+        return self._save(lambda current: current._with_member_inputs(inputs, resolve))
 
     def restart_gate(self, inputs: Pinned, member_inputs: Mapping[Row, tuple[str, str]], scope: frozenset[str], *,
-                     upstream_commit: str) -> GroupRecord:
+                     upstream_commit: str, resolve: Collection[Row] = ()) -> GroupRecord:
         """Keep past receipts and start new gate evidence for the changed inputs."""
         def restart(current: GroupRecord) -> GroupRecord:
             current._require_failure_items(final=True)
-            members = current._with_member_inputs(member_inputs).members
+            members = current._with_member_inputs(member_inputs, resolve).members
             pending = {member.row.commit for member in members if member.outcome is bisect.Outcome.PENDING}
             plan = current.plan
             restarted = replace(current, plan_offset=current.run_count)
