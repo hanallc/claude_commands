@@ -203,6 +203,15 @@ def read_block_notice(path: Path) -> SavedBlockNotice | NoSavedNotice:
     return {"since": float(cast(float, since)), "sent": cast(list[str], sent)}
 
 
+def switched_off(machine: str) -> bool:
+    """The machine switch is off. The Linux guest runs on the Mac, so a Mac switched off turns it off too."""
+    from scripts.mac_test import mac_test
+    from scripts.mac_test.eligibility import MAC_LINUX_CLAIM_TARGET, MAC_LINUX_TARGET
+
+    machines = (machine, MAC_LINUX_CLAIM_TARGET) if machine == MAC_LINUX_TARGET else (machine,)
+    return any(mac_test.machine_switched_off(name) for name in machines)
+
+
 def notice_seconds(machine: str, settings: conf.ConfigRead) -> float:
     """Read the machine key, else the key for all machines.
 
@@ -660,7 +669,6 @@ def watch_idle_block(machine: str, paths: WatchPaths, now: float, notice: float)
 def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, settings: conf.ConfigRead) -> None:
     """Apply the notice rule to one machine."""
     from scripts.build_targets.target_config import ScalerTarget, SshTarget, uses_legacy_mac_layout
-    from scripts.mac_test import mac_test
     from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 
     notice = notice_seconds(target.name, settings)
@@ -674,7 +682,7 @@ def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, setti
     blocked_scalers = blocked_gate_scalers(settings) if isinstance(target, ScalerTarget) else ()
     # Only the first scaler reports a block that affects the complete gate queue.
     reports_block = bool(blocked_scalers and target.name == blocked_scalers[0])
-    if not reports_block and (mac_test.machine_switched_off(target.name) or target.name in blocked_scalers):
+    if not reports_block and (switched_off(target.name) or target.name in blocked_scalers):
         path.unlink(missing_ok=True)
         return
     saved = read_notice(path, include_waiting_since=True)
@@ -744,11 +752,10 @@ def watch_once(paths: WatchPaths, now: float) -> None:
 
 
 def cleared(machine: str, since: float) -> bool:
-    """The clear check of a phone push: the machine switch is off, or the saved push outage ended."""
-    from scripts.mac_test import mac_test
+    """The clear check of a phone push: the switch of the machine or its Mac is off, or the saved push outage ended."""
     from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 
-    if mac_test.machine_switched_off(machine):
+    if switched_off(machine):
         return True
     path = watch_paths().state / f"{machine}.json"
     if not path.exists():

@@ -65,7 +65,7 @@ from scripts.build_queue.admission_jobs import GateJobNotRecorded, StepJob
 from scripts.lib.user_zone import user_zone
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.message import session_send
-from scripts.production import staff
+from scripts.production import duty_alert, staff
 from scripts.message.session_send_test_support import forbid_real_sender
 from scripts.message.roster import UnitLabels
 from scripts.lint.build_shape import build_shape
@@ -76,8 +76,8 @@ from scripts.build_queue import admission_records as records, progress_profile a
 from zoneinfo import ZoneInfo
 from scripts.build_queue.queue_fixture import write_memory_config, write_process, write_scope
 from scripts.build_queue.admission_test_support import (
-    AdmissionFixture, FixedSystemReader, GIB, InjectedCrash, SocketPeer, caller_admission, only_admitted,
-    real_run_admission_sender,
+    READING_ALERT_HOLDER, AdmissionFixture, FixedSystemReader, GIB, InjectedCrash, SocketPeer, caller_admission,
+    only_admitted, real_run_admission_sender,
 )
 from scripts.build_targets.gate_targets import PARENT_RESERVATION
 
@@ -7841,7 +7841,7 @@ class ReadingAlertTests(unittest.TestCase):
                 if recipient == "bob":
                     bob_started.set()
                     return bob_release.wait(3)
-                self.assertEqual(recipient, "natedev")
+                self.assertEqual(recipient, READING_ALERT_HOLDER.address)
                 health_sent.set()
                 return True
 
@@ -7861,6 +7861,30 @@ class ReadingAlertTests(unittest.TestCase):
                     bob_release.set()
                     _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
                     self.finish_delivery(fixture)
+
+    def test_the_reading_alert_goes_to_the_holder_of_its_staff_duty(self) -> None:
+        # List 303, List 2578: an alert to an agent goes to a staff duty, never a config key that names the agent.
+        holder = duty_alert.Recipient(staff.StaffId("reading-duty-holder"))
+        with mock.patch.object(duty_alert, "recipient", return_value=holder) as recipient:
+            self.assertEqual(service.reading_alert_recipient(), holder)
+        recipient.assert_called_once_with(staff.Duty.BUILD_READING_ALERTS)
+        missing = duty_alert.Recipient(holder.staff_id, staff.Duty.BUILD_READING_ALERTS)
+        with AdmissionFixture() as fixture, mock.patch.object(service, "reading_alert_recipient", return_value=missing):
+            fixture.configure(reading_alert_seconds=1)
+            (fixture.root / "pressure").unlink()
+            sent: list[tuple[str, str]] = []
+
+            def send(recipient: str, message: str) -> bool:
+                sent.append((recipient, message))
+                return True
+
+            with mock.patch.object(service, "send_admission_alert", side_effect=send):
+                self.assertIsInstance(fixture.server.handle_request(fixture.request())[0], wire.Wait)
+                fixture.clock.advance(1)
+                _ = fixture.run_pass()
+                self.finish_delivery(fixture)
+            self.assertEqual([recipient for recipient, _ in sent], [missing.address])
+            self.assertTrue(sent[0][1].startswith("No staff row holds build-reading-alerts;"))
 
     def test_one_message_per_unreadable_stretch_and_another_after_recovery(self) -> None:
         with AdmissionFixture() as fixture:
@@ -7888,7 +7912,7 @@ class ReadingAlertTests(unittest.TestCase):
                 self.finish_delivery(fixture)
                 self.assertEqual(len(messages), 1)
                 command, message = messages[0]
-                self.assertEqual(command[command.index("--to") + 1], "natedev")
+                self.assertEqual(command[command.index("--to") + 1], READING_ALERT_HOLDER.address)
                 self.assertEqual(command[command.index("--from") + 1], "build-admission")
                 self.assertIn(str(path), message)
                 self.assertIn("10 seconds", message)

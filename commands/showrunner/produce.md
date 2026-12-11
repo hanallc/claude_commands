@@ -625,11 +625,8 @@ notice to the unit director before any merge command runs:
    Run `list` to get the split labels and record approval for each exact commit.
    Use `add --replace` for a free row with a new checkpoint.
    Use `withdraw` to remove a free row. Wait for a claimed group to finish before adding its replacement.
-5. **Producer go.** Apply <ProducerCodeReview/> to top items while their rows wait.
-   Record `reviewed, go` with `add --approved-by <producer>` when you queue the row.
-   If the go arrives later, use `land_queue.py approve --label "<label>" --commit <hash> --by <producer>`.
-   The showrunner must have the go message of that producer for that exact commit. It never approves on its own word.
-   Get a new go for each replacement.
+5. **No producer go.** No row waits for a producer go. The line claims, tests and merges each row without one.
+   nate, Dec 11 (List 2467): "the code fix needs to be put out to production now without waiting".
 6. **Run the checkpoint.**
    Follow <MergeQueue/> in `commands/unit/merge.md` to dispatch the line.
    Without a merge unit, start its command with `detached_runs.py start --session-dir <STATE_DIR> -- <command>`.

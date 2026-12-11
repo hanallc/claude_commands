@@ -2542,8 +2542,11 @@ def relay_transcript_received(receipt: RelayTranscriptReceipt) -> bool:
 
     try:
         for source in sessions.transcript_locations(receipt["session"]):
-            for entry in worker_admission.transcript_entries(source, set()):
-                if isinstance(entry, str) and entry.startswith("user:\n") and receipt["text"] in entry.splitlines():
+            for record in worker_admission.transcript_records(source):
+                if isinstance(record, worker_admission.TornTranscriptRecord):
+                    continue
+                entry = worker_admission.transcript_entry(record, set(), include_meta_user=True)
+                if entry.startswith("user:\n") and receipt["text"] in entry.splitlines():
                     return True
     except (OSError, ValueError):
         pass
@@ -4895,7 +4898,8 @@ def _log_relay_mismatch(target: object, sent: object, *, summary_changed: bool) 
 
 
 def read_relay(observed: RelayTransportResponse, text: str, *, summary: str | None = None,
-               review_delivery: bool = False, staff_delivery: bool = False) -> CheckedRelayAcceptance | Result:
+               review_delivery: bool = False, staff_delivery: bool = False,
+               review_batch: bool = False) -> CheckedRelayAcceptance | Result:
     """Check the proxy write and the result for the approved tool ID."""
     events = [as_dict(loads(line)) for line in observed.stdout.splitlines()]
     sends = [part for event in events if event.get("type") == "assistant"
@@ -4947,7 +4951,8 @@ def read_relay(observed: RelayTransportResponse, text: str, *, summary: str | No
     answer = result_text(result.get("content"))
     success = as_dict(loads(answer)).get("success")
     tool_detail = describe(answer) if observed.tool_output is RelayToolOutput.INCLUDE else ""
-    if success is False and approved_forward and (review_delivery or staff_delivery):
+    # A failed reply after a batch write leaves delivery unconfirmed.
+    if success is False and approved_forward and (review_delivery or staff_delivery) and not review_batch:
         detail = tool_detail or "SendMessage rejected the message"
         return CheckedRelayRejection("failed", detail) if staff_delivery else Result("failed", detail)
     if result.get("is_error") is True or success is not True:
@@ -5813,7 +5818,8 @@ def relay(message: Message, timeout: float) -> Result:
     fallback = isinstance(claim, DirectRelayClaim) and claim.key.startswith(DIRECTOR_FALLBACK_PREFIX)
     result = read_relay(observed, agent_text(message, via_relay=True), summary=quote_sender_lines(message.summary),
                         review_delivery=message.review_delivery or fallback,
-                        staff_delivery=isinstance(message.acceptance, StaffTransportAcceptance))
+                        staff_delivery=isinstance(message.acceptance, StaffTransportAcceptance),
+                        review_batch=message.review_batch)
     if isinstance(result, CheckedRelayAcceptance):
         _save_transport_proof(message.acceptance, "accepted")
     elif isinstance(result, CheckedRelayRejection):
