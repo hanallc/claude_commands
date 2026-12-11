@@ -1701,6 +1701,30 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
                                              open_number=494, window_size=(width, 900))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_a_tag_word_in_the_description_filters_the_list(self) -> None:
+        source = self.add("Use the GPU", number=2517)
+        other = self.add("Another GPU item", number=2518)
+        _ = self.add("No tag", number=2519)
+        for item in (source, other):
+            _ = the_list.add_tag(MORTY.id, item.id, the_list.Tag("gpuhana"), source="morty")
+        _ = the_list.update(MORTY.id, source.id, {
+            "description": "Same GPU work as #gpuhana and #2518. Keep #unknown as text.",
+        }, source="morty")
+        self.browser_action_sequence(r'''
+ const description=recordDetails(row).querySelector('[data-description-text]');
+ const links=[...description.querySelectorAll('a')];
+ check(links.map(link=>link.textContent).join(',')==='#gpuhana,#2518',
+  'Only the known tag and the item number are links.');
+ const filtered=new Promise(resolve=>addEventListener('hashchange',resolve,{once:true}));
+ links[0].click();
+ await filtered;
+ const shown=[...document.querySelectorAll('[data-list-item]')].filter(item=>!item.hidden)
+  .map(item=>item.dataset.number).sort().join(',');
+ check(shown==='2517,2518','The tag link shows only the items with that tag.');
+ check(document.querySelector('[data-picker="tag"] [data-value-pill="gpuhana"]'),'The Tag filter shows the tag.');
+''', reduced_motion=True, add_item=False, open_number=source.number)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_opens_an_item_number_in_the_description(self) -> None:
         target = self.add("The title of the linked item", number=2262)
         source = self.add("Compare the results", number=2268)
