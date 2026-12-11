@@ -2108,6 +2108,24 @@ class LaunchSettingsTests(unittest.TestCase):
         self.assertEqual(saved.text, self.path.read_text(encoding="utf-8"))
         self.assertEqual(models_registry.checked_compact_windows(saved.text), {"producer": "auto", "unit": "308000"})
 
+    def test_save_automatic_compact_window_preserves_the_approved_role_format(self) -> None:
+        before = ("[roles]\nunit=claude:opus:high\n\n"
+                  "[compact_windows]\nunit=300000\nunit.east/duplicate=320000\n")
+        _ = self.path.write_text(before, encoding="utf-8")
+
+        with patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(self.path)}):
+            saved = models_registry.save_compact_window("unit", models_registry.AutomaticWindow.AUTO)
+            configuration = models_registry.current_launch_snapshot()
+
+        self.assertEqual(saved.text, self.path.read_text(encoding="utf-8"))
+        self.assertEqual(registry_rows.parse_registry(saved.text), {
+            "roles": {"unit": "claude:opus:high"},
+            "compact_windows": {"unit": "auto", "unit.east/duplicate": "320000"},
+        })
+        self.assertEqual(models_registry.compact_window_arguments("unit", configuration=configuration), [])
+        self.assertEqual(models_registry.compact_window_arguments("unit", instance=("east", "duplicate"),
+                         configuration=configuration), ["--autocompact", "320000"])
+
     def test_a_bad_compact_window_prints_one_anomaly_and_keeps_the_settings_json_window(self) -> None:
         from scripts.lib.test_names import fixture_names
 

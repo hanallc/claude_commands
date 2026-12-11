@@ -19,7 +19,7 @@ from glob import escape as glob_escape
 from itertools import takewhile
 from pathlib import Path
 from threading import Thread
-from typing import Literal, NamedTuple, TypedDict, cast, overload
+from typing import Literal, NamedTuple, NotRequired, TypedDict, cast, overload
 
 from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG
 from scripts.buildlog.parse import PASSED as NEXTEST_PASSED, TEST_LINE as NEXTEST_RESULT, TIMED_OUT as NEXTEST_TIMED_OUT
@@ -251,7 +251,7 @@ def checkpoint_gate_targets(command: Sequence[str], folder: Path) -> tuple[str, 
     from scripts.build_queue.first_step import FirstStepRefused, gate_targets
     try:
         start = copies.gate_program_start(command)
-        with copies.gate_target_environment(copies.gate_assignments(command[:start]), folder):
+        with copies.gate_target_environment(copies.gate_assignments(command[:start])):
             return gate_targets(command[start:], folder).names
     except FirstStepRefused as error:
         reason = str(error)
@@ -824,6 +824,13 @@ def _gate_failure(step: CheckpointTestStep, result: subprocess.CompletedProcess[
     return merge_bisect.NoVerdict(failure_detail(result))
 
 
+def _only_load_reds(output: str, retried: frozenset[str]) -> bool:
+    """Tell if the red modules of a gate all passed again alone, with no other red step (List 2467 Phase 10)."""
+    red = {match[1] for match in GATE_RED.finditer(output) if match[2] != "0"}
+    return (bool(retried) and red <= retried and "basedpyright: RED" not in output
+            and not GATE_IMPORT_ERROR.search(output) and not GATE_DID_NOT_START.search(output))
+
+
 def _run_full_step(step: CheckpointTestStep, log: Path, merge_head: str, checkout: Path) -> CommandRun:
     gate = is_gate_command(step.command)
     retried = frozenset[str]()
@@ -846,6 +853,9 @@ def _run_full_step(step: CheckpointTestStep, log: Path, merge_head: str, checkou
     if (status in (GATE_MACHINE_FAILURE_STATUS, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS)
             or not 0 < status < 125 or status == TREE_CHANGED_STATUS):
         return CommandRun(step, merge_bisect.NoVerdict(failure_detail(result)), retried)
+    if gate and _only_load_reds(output, retried):
+        # Each red module passed when it ran again alone. The group merges whole and files each module at once.
+        return CommandRun(step, merge_bisect.PASSED, retried)
     if gate:
         return CommandRun(step, _gate_failure(step, result, checkout, merge_head, retried), retried)
     names = _nextest_failures(output) - retried
@@ -959,6 +969,8 @@ class BumpGateRecord(TypedDict):
     started: str
     pid: int
     proc_start: str
+    # The transient unit under builds.slice that holds the gate; older records have none.
+    scope: NotRequired[str]
     result: Literal["pending", "green", "red", "blocked"]
     detail: str
     log: str

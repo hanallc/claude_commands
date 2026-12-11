@@ -305,10 +305,10 @@ Selected-row links with `--production NAME C27` still open their own signed `cha
 The console sends `Cache-Control: no-store`, a same-origin content policy, and permits same-origin framing.
 Its title is **Hana console**, followed by the selected page title.
 
-The navigation shows Accounts, AWS, AWS Machines, Builds, Disks, Mockups, Studio, Review and Placement disk POC.
+The navigation shows Accounts, AWS, AWS Machines, Builds, Disks, Mockups, Studio, Review, Placement disk POC, and Jack panel.
 The desktop has no top bar: each page shows its title once, as its own heading.
-Every page uses `page_frame.STYLE`, except the Placement disk POC page.
-That page is a standalone document with its own layout and styles, and it has no status line.
+The two POC pages use their own layouts and styles. Each has a title and owner control.
+The other pages use `page_frame.STYLE`.
 Each page centers its main column in the console frame, with a maximum width of 1124px.
 A page whose `main` has the `page-wide` class uses the full pane width instead; the Builds page is the only one.
 The title starts 32px from the top and left edges of that column.
@@ -1496,6 +1496,7 @@ Investigations offer Mark read and Send feedback in that group.
 Proposals and efficiencies offer Approve, Decline and Send feedback in that group.
 A plan backlog proposal has no issue to hold an answer, so it offers only Later; the user answers it in chat.
 Cards with actions offer Ask question in the return group and **Later** in its own group.
+A question card has no Later; the user answers it at once (List 2412).
 The menu has three presets.
 
 1. **1 hour** adds `later_soon_minutes` to the current time. The label follows the setting.
@@ -1911,7 +1912,8 @@ Otherwise the reset choice shows the target's next weekly reset from the status 
 A target with no future reset turns off the reset choice and shows **<target> has no known reset time.** below it.
 A typed percent, or a click on the percent or its measure, checks the percent choice.
 **No next move** turns off the When choices.
-An empty group uses `next_move_percent` from `config/accounts.conf` and the **all models** measure.
+The percent choice uses `next_move_percent` from `config/accounts.conf` if the group has no next move or has a saved reset move.
+The editor selects **Fable** if the group launches Fable. Other groups start with **all models**.
 An unreadable queue shows **The next moves cannot be read now.**
 The dialog disables **Save** and the choices in that case.
 Editing a field changes only the form.
@@ -1996,8 +1998,8 @@ Codex workers keep their own moves; the menu shows no Codex account.
 
 On the Mac, the page shows the data of the Mac:
 
-- **left** and the dot come from the Mac usage store. Each machine reads usage with its own login token.
-  When the Mac token of an account has expired, the Mac keeps its last good reading and the dot shows it as stale.
+- **left** uses the newest valid weekly reading for the same login from the Mac usage store or the shared account note.
+  The dot also reflects the local read outcome. A failed usage or renewal check leaves the login state unknown.
 - **used / hour** and **empty at** show a dash. The rate reads `~/.local/state/agent-notes/readings.jsonl`, and only the natedev notes job writes that file.
 - Each **next** cell shows `unavailable`, with the title **First targets require the role-map host.** Natedev owns the role map.
 - The Roles and Models counts are local, as on natedev. With no Claude session on the Mac, they show 0.
@@ -2131,6 +2133,12 @@ Select a row to open it.
 If a row save is in progress, the List refreshes when that save ends.
 
 The `/new_item` command (`scripts/review_links/new_item.py`) sends the dialog request to the same New item endpoint.
+The source names the filing agent or the session ID with “no staff row”.
+The command uses the strict `nate_turns` reader for the caller's Claude transcript.
+It checks typed prompts and queued prompts that the model received against the prompt ledger.
+Only the words Nate typed outside a paste count as his.
+When it finds the description, the record names Nate as requester and the page labels the words as his.
+Otherwise, the record and page attribute the words to the filer.
 The server checks the producer against current staff under the List lock.
 If the producer is active, the server writes the row in morty's List folder before it sends the notice.
 The server reply contains the Review item ID and key.
@@ -3630,7 +3638,14 @@ After a restart interrupts a held Mark read, Studio checks the List receipt.
 A missing receipt confirms that the interrupted Mark read did not save.
 A saved receipt clears the unknown outcome message.
 Studio applies the receipt to the open dialog for that item, including a dialog that the user reopened.
-If a new reply arrives, Studio says “A new answer arrived. Read it, then press Mark read again.”
+The ask or park log entry saves the previous update fingerprint.
+**Mark read** accepts the previous update fingerprint when only asks or parks changed after the form opened.
+When **Mark read** closes the Question, it clears all unread updates.
+The Closed card hides ask controls, and Console counts no unread update for the close.
+When **Mark read** leaves the Question open, it reads the shown reply and keeps the newer ask or park unread.
+Studio refuses a reply that the form did not show.
+When Studio refuses a stale read and a reply is unread, it says “A new answer arrived. Read it, then press Mark read again.”
+When Studio refuses a stale read with no unread reply, it says “The question changed. Read it, then press Mark read again.”
 The asker can close a question in **Working**.
 The asker or the item's producer can also close an unanswered **New** question.
 **Tell** sends to the question owner. **Ask question** sends to the recipient named in the form.
@@ -3992,13 +4007,22 @@ The command exits with status 1 if any item fails.
 ### Placement disk POC page
 
 `/console/placement-disk.html` shows the placement disk proof of concept from Hanadocs.
-It is the last navigation entry, with the label `Placement disk POC` and the `torus` icon.
+It uses the label `Placement disk POC` and the `torus` icon.
 The server reads the HTML file named by `placement_disk.file` in `config/console.conf` on each request.
 It does not copy the file, so an edit to the file shows after a page refresh.
 The server adds the page owner control at the first `<h1>` after `<main>`.
 The panel adds the frozen top height to its top padding when it scrolls a control into view.
 When the file is missing or unreadable, or the `~` path names an unknown user, the server returns 503 with `The Placement disk POC page is not available.`
 The page loads three.js from cdnjs. Served page documents send no Content-Security-Policy, so the load works in the console frame.
+
+### Jack panel POC page
+
+`/console/jack-panel.html` shows the Jack panel proof of concept from Hanadocs.
+The `Jack panel` tab follows `Placement disk POC` and uses the `plug` icon.
+The server reads `jack_panel.file` from `config/console.conf` on each request.
+The server adds the owner control at the panel heading.
+The server returns 503 when it cannot read the file.
+The page uses WebGL and loads three.js from cdnjs.
 
 ### Rebuilds page
 
@@ -4238,10 +4262,13 @@ Each verdict saves the text from **Your words** as its comment.
 The existing `change_review.lands` function decides whether the verdict lands or returns the row.
 
 An open Studio item shows the changes that name the item and have a saved link on it.
-The Changes heading counts Works verdicts as closed.
+The **Changes** heading counts **Done** rows with a **Works** verdict and rows with a current backfill closure.
+The backfill skips rows with a saved verdict, including a validator's fault.
 Each change row shows its number and title, On main, ETA and Verdict.
 A change always has its merged commit, so On main reads **on main** or **not yet** and ETA shows —.
 The Verdict column has three icon buttons with labels that show on hover and focus.
+For a backfill closure, the column shows the saved verdict on one line below the buttons.
+The line uses an ellipsis when the text does not fit. Its tooltip shows the full text.
 Unselected icons are grey. The selected icon uses green for **Works**, red for **Does not work**, or blue for **Showrunner checks**.
 An unavailable button has `aria-disabled="true"` and keeps its color. It shows its label on focus and ignores activation.
 The thumbs set or change a verdict without opening the change card.
@@ -4987,7 +5014,7 @@ The alert guard uses only the configured folder.
 `REVIEW_LINKS_ROOT` overrides the delivery folder.
 The page, the footer and `/next` use these same folder readers.
 
-`placement_disk.file` in `config/console.conf` names the Placement disk POC file; see [Placement disk POC page](#placement-disk-poc-page).
+`placement_disk.file` and `jack_panel.file` in `config/console.conf` name the POC files.
 A `~` at the start of the path expands to the home folder.
 `studio_avatar_root` in `config/review_links.conf` names the Studio picture folder; see [The Studio page](#the-studio-page).
 It must be an absolute path or start with `~`.

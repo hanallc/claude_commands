@@ -93,6 +93,7 @@ class Arguments(argparse.Namespace):
     image: list[str] = []
     operation: AssignmentOperation = AssignmentOperation.DISPATCH
     completion_actions: str = "{}"
+    retry_pass: uuid.UUID | None = None
     resume_pass: str = ""
     dispatch_id: str = ""
     launch_configuration: models_registry.LaunchModelConfiguration | None = None
@@ -151,8 +152,9 @@ def recovery_options_allowed() -> bool:
     return row is not None and row.kind in ("unit", "showrunner") and is_test_role(row.name)
 
 
-def parse_arguments() -> Arguments:
-    if any(argument.partition("=")[0] == "--summary" for argument in sys.argv[1:]):
+def parse_arguments(arguments: list[str] | None = None) -> Arguments:
+    argv = sys.argv[1:] if arguments is None else arguments
+    if any(argument.partition("=")[0] == "--summary" for argument in argv):
         print("assign: --summary was renamed to --reply-file; give an absolute path to the reply file", file=sys.stderr)
         raise SystemExit(2)
     parser = argparse.ArgumentParser(prog="assign.sh", allow_abbrev=False)
@@ -176,8 +178,9 @@ def parse_arguments() -> Arguments:
         _ = parser.add_argument("--" + option, default="")
     _ = parser.add_argument("--reply-file", type=absolute_reply_file, default=argparse.SUPPRESS)
     _ = parser.add_argument("--completion-actions", default="{}")
+    _ = parser.add_argument("--retry-pass", type=uuid.UUID, help="retry the recorded pass in --session-dir")
     recovery_flags = ("--resume-pass", "--dispatch-id")
-    if any(argument.partition("=")[0] in recovery_flags for argument in sys.argv[1:]) and recovery_options_allowed():
+    if any(argument.partition("=")[0] in recovery_flags for argument in argv) and recovery_options_allowed():
         for option in recovery_flags:
             _ = parser.add_argument(option, default="")
     _ = parser.add_argument("--prompt", default="")
@@ -185,7 +188,7 @@ def parse_arguments() -> Arguments:
     _ = parser.add_argument("--lens", choices=PHASE_REVIEW_LENSES, default="")
     _ = parser.add_argument("--pass", dest="pass_number", type=int, default=1)
     _ = parser.add_argument("--image", action="append", default=[])
-    args = parser.parse_args(namespace=Arguments())
+    args = parser.parse_args(argv, namespace=Arguments())
     if args.role in ("designer", "reviewer"):
         if not args.request_id.strip() or not args.prompt or args.new_worker or args.to or args.parent or args.policy:
             parser.error("a document job requires --request-id and --prompt and chooses its own worker address")
@@ -212,7 +215,11 @@ def parse_arguments() -> Arguments:
         if (not args.resume_pass or args.dispatch_id not in (args.resume_pass, f"{args.resume_pass}-2")
                 or not args.session_dir or args.target != "staff-worker" or args.operation is not AssignmentOperation.DISPATCH):
             parser.error("A restored assignment requires --session-dir, --resume-pass and the saved --dispatch-id")
-    if not args.prompt and not args.resume_pass and args.target == "staff-worker":
+    if args.retry_pass is not None and (args.resume_pass or args.dispatch_id or not args.session_dir
+            or args.target != "staff-worker" or args.operation is not AssignmentOperation.DISPATCH
+            or args.role not in ("implement", "fix", "test", "review")):
+        parser.error("--retry-pass requires --session-dir and an ordinary staff assignment")
+    if not args.prompt and not args.resume_pass and args.retry_pass is None and args.target == "staff-worker":
         parser.error("--prompt is required")
     if args.operation == AssignmentOperation.ASTRA_REVIEW and not args.new_worker:
         parser.error("astra-review requires --new-worker")
@@ -715,22 +722,14 @@ def assignment_prompt(args: Arguments, run: Path, phase: str, role: staff.Worker
     state = read_object(run / unit_runs.STATE_FILE)
     passed = object_map(object_map(state.get("pass")).get(selected))
     saved_path = text(passed.get("prompt_file"))
-    if saved_path:
+    if saved_path and not args.style_since and not progress_history.dispatch_delivery(passed).actions.style_directory:
         saved = Path(saved_path)
-        style_path = progress_history.dispatch_delivery(passed).actions.style_directory
-        style = StyleAssignment(Path(style_path), summary) if style_path else NoStyleAssignment()
-        if bool(style_path) == bool(args.style_since) and saved.is_file():
-            expected = content
-            if isinstance(style, StyleAssignment):
-                addition = artifacts.read(style.directory / "assignment.md")
-                if addition:
-                    expected += "\n" + addition
-            if artifacts.read(saved) == expected:
-                matched = progress_history.dispatch_worker(run, slot=slot, phase=phase, role=role,
-                    prompt=saved.resolve(), launcher_command=launcher,
-                    work=progress_history.DispatchWork("assign", args.lens, args.pass_number if role == "fix" else 0))
-                if isinstance(matched, progress_history.MatchedDispatch):
-                    return saved, style
+        if saved.is_file() and artifacts.read(saved) == content:
+            matched = progress_history.dispatch_worker(run, slot=slot, phase=phase, role=role,
+                prompt=saved.resolve(), launcher_command=launcher,
+                work=progress_history.DispatchWork("assign", args.lens, args.pass_number if role == "fix" else 0))
+            if isinstance(matched, progress_history.MatchedDispatch):
+                return saved, NoStyleAssignment()
 
     phase_instance = next((text(item.get("instance_id")) for item in recorder_state.open_phases(state)
                            if item.get("id") == phase), "")
@@ -773,6 +772,12 @@ def bind_assignment_worker(args: Arguments, record: staff.StaffSnapshot, parent:
     return binding
 
 
+def assignment_suffix(args: Arguments, role: staff.WorkerRole) -> str:
+    if args.lens:
+        return f"_{args.lens}_{args.pass_number}"
+    return f"_{args.pass_number}" if role == "review" else ""
+
+
 def execute_herdr(args: Arguments, run: Path, phase: str, prompt: Path,
                   role: staff.WorkerRole, paths: list[str], env: dict[str, str]) -> int:
     """Check the worker before publishing assignment files."""
@@ -802,9 +807,10 @@ def execute_herdr(args: Arguments, run: Path, phase: str, prompt: Path,
         return 3
     directory = phase_reservation.phase_directory(run, phase)
     launcher = launcher_command()
+    instance = uuid.uuid4()
     named = args.to or args.new_worker
     slot = named or role
-    suffix = f"_{args.lens}_{args.pass_number}" if args.lens else f"_{args.pass_number}" if role == "review" else ""
+    suffix = assignment_suffix(args, role)
     content = prompt.read_text() + "\n" + RULES + "\nAuthorized paths:\n" + "\n".join(paths)
     content += image_note(args.image)
     if role == "review":
@@ -840,15 +846,13 @@ def execute_herdr(args: Arguments, run: Path, phase: str, prompt: Path,
                 addition = artifacts.read(Path(style_directory) / "assignment.md")
                 if addition:
                     proposed += "\n" + addition
-        retry = staff_worker.admit_dispatch(parent.id, progress_history.DispatchTargetAtUse.FROM_LAUNCHER,
+        admission = staff_worker.admit_dispatch(parent.id, progress_history.DispatchTargetAtUse.FROM_LAUNCHER,
             role, candidate, session_dir=run, slot=slot, phase=phase, launcher_command=launcher,
-            work=work, prompt_source=proposed.encode("utf-8"), record=record)
-        if isinstance(retry, staff_worker.ExitCode):
-            return retry
+            work=work, prompt_source=proposed.encode("utf-8"), record=record, new_pass_instance_id=instance)
+        if isinstance(admission, staff_worker.ExitCode):
+            return admission
         if named:
             chosen = staff.WorkerName.parse(named)
-        elif isinstance(retry.action, pass_recorder.MatchedDispatch):
-            chosen = staff.WorkerName.parse(retry.action.worker_name)
         else:
             select_for_profile = configuration is None
             chosen = staff_worker.select_worker(parent.id, role, record, additional_runs=(run,),
@@ -874,7 +878,8 @@ def execute_herdr(args: Arguments, run: Path, phase: str, prompt: Path,
             candidate = directory / f"{slot}_prompt{suffix}.txt"
             proposed = content
         admission = staff_worker.admit_dispatch(parent.id, chosen, role, candidate, session_dir=run, slot=slot,
-            phase=phase, launcher_command=launcher, work=work, prompt_source=proposed.encode("utf-8"), record=record)
+            phase=phase, launcher_command=launcher, work=work, prompt_source=proposed.encode("utf-8"), record=record,
+            new_pass_instance_id=instance)
         if isinstance(admission, staff_worker.ExitCode):
             return admission
     if not enrolled:
@@ -890,14 +895,15 @@ def execute_herdr(args: Arguments, run: Path, phase: str, prompt: Path,
         return _execute_herdr(args, run, phase, role, paths, env, lock.fileno(), artifacts,
                               directory=directory, launcher=launcher, slot=slot, suffix=suffix, content=content,
                               bound_settings=bound_settings, record=record, select_for_profile=select_for_profile,
-                              parent=parent if isinstance(parent, staff.StaffRow) else None)
+                              parent=parent if isinstance(parent, staff.StaffRow) else None, instance=instance)
 
 
 def _execute_herdr(args: Arguments, run: Path, phase: str, role: staff.WorkerRole, paths: list[str],
                    env: dict[str, str], prompt_lock: int, artifacts: staff_worker.CompletionArtifacts, *,
                    directory: Path, launcher: list[str], slot: str,
                    suffix: str, content: str, bound_settings: models_registry.LaunchSettings | None = None,
-                   record: staff.StaffSnapshot, parent: staff.StaffRow | None, select_for_profile: bool) -> int:
+                   record: staff.StaffSnapshot, parent: staff.StaffRow | None, select_for_profile: bool,
+                   instance: uuid.UUID) -> int:
     from tempfile import TemporaryFile
 
     from scripts.direct import pass_record as pass_recorder
@@ -980,7 +986,6 @@ def _execute_herdr(args: Arguments, run: Path, phase: str, role: staff.WorkerRol
         actions = replace(actions, status_file=str(status))
     else:
         worker_env[progress_history.ASSIGN_STATUS_FILE_ENV] = str(status)
-    instance = uuid.uuid4()
     command += ["--launcher-command", json.dumps(launcher), "--completion-actions", json.dumps(asdict(actions)),
                 "--new-pass-instance-id", str(instance)]
     post_launch_board(artifacts, slot, "register", f"role={role}; status in {status}", env)
@@ -1394,6 +1399,83 @@ def assignment_launch_kind(args: Arguments, env: dict[str, str]) -> Literal["cla
     return None
 
 
+def execute_retry_assignment(args: Arguments, env: dict[str, str], instance: uuid.UUID) -> int:
+    """Submit the recorded pass with its saved prompt and destinations."""
+    from scripts.direct import pass_record, phase_reservation, progress_history
+    from scripts.herdr import worker_panes
+    from scripts.lib import unit_runs
+    from scripts.production import staff, worker
+    from scripts.worktree.worktree_records import resolve_saved_path
+
+    run = Path(args.session_dir).expanduser().absolute()
+    try:
+        record = staff.snapshot()
+        state = read_object(pass_record.state_path(run))
+        owner = unit_runs.run_owner(state, record)
+    except (OSError, ValueError, staff.StaffUnreadable) as error:
+        refuse(" ".join(str(error).splitlines()))
+    if not isinstance(owner, staff.StaffRow) or owner.current_session != staff.runtime_id():
+        refuse("The caller does not own the recorded run")
+    passed = next((item for item in pass_record.pass_slots(state).values()
+                   if item.get("instance_id") == str(instance)), None)
+    if passed is None:
+        refuse("The requested assignment pass is unavailable")
+    row = record.by_id(staff.StaffId(text(passed.get("worker_id"))))
+    role = "impl" if args.role == "implement" else cast(staff.WorkerRole, args.role)
+    if (passed.get("dispatch_kind") != "assign" or passed.get("kind") != role
+            or row is None or row.kind != "worker" or not row.reports_to(owner.id)):
+        refuse("The requested assignment pass is unavailable")
+    launcher = pass_record.string_list(passed.get("launcher_command"))
+    if len(launcher) < 2 or launcher[0] != "bash" or Path(launcher[1]).name != "assign.sh":
+        refuse("The recorded launcher command is unavailable")
+    saved = parse_arguments(launcher[2:])
+    slot = pass_record.record_slot(passed)
+    phase = text(object_map(passed.get("phase")).get("id"))
+    lens = text(passed.get("lens"))
+    fix_pass = pass_record.integer(passed.get("fix_pass"))
+    prompt = Path(text(passed.get("prompt_file")))
+    name = staff.WorkerName.parse(row.name)
+    selection = progress_history.select_dispatch(run, slot=slot, phase=phase, role=role,
+        prompt=prompt, launcher_command=launcher, work=progress_history.DispatchWork("assign", lens, fix_pass),
+        target=name, prompt_source=prompt)
+    if (not isinstance(selection, pass_record.DispatchSelection)
+            or not isinstance(selection.action, pass_record.MatchedDispatch)
+            or selection.action.instance_id != str(instance)):
+        refuse("The recorded assignment or prompt has changed")
+
+    directory = phase_reservation.phase_directory(run, phase)
+    delivery = pass_record.dispatch_delivery(passed)
+    actions, reply, early_ready = delivery.actions, delivery.reply_file, delivery.early_ready
+    worker_env = dict(env)
+    _ = worker_env.pop(progress_history.ASSIGN_STATUS_FILE_ENV, None)
+    if not delivery.line:
+        suffix = assignment_suffix(saved, role)
+        reply = str(directory / f"{slot}_reply{suffix}.txt")
+        status = actions.status_file or str(directory / f"{slot}_status{suffix}")
+        enrolled = worker.CompletionArtifacts(owner, run).protected
+        early_ready = str(Path(saved.early_ready).absolute() if enrolled else Path(saved.early_ready).resolve()) if saved.early_ready else ""
+        actions = pass_record.CompletionActions(summary_file=str(directory / f"{slot}_summary{suffix}.txt"),
+            report_file=saved.reply_file, status_file=status if enrolled else "",
+            style_directory=str(prompt.parent) if saved.style_since else "",
+            resolve_fix=role == "fix" and env.get("UNIT_RESOLVES_ROUND") == "1", review_pass=saved.pass_number)
+        if not enrolled:
+            worker_env[progress_history.ASSIGN_STATUS_FILE_ENV] = status
+    _ = worker_env.pop(worker_panes.CLAIMED_WORKING_DIR_ENV, None)
+    if role != "review" and phase != pass_record.AS_BUILT_PHASE:
+        requested = resolve_saved_path(Path(saved.cwd).expanduser().absolute()).resolve()
+        claimed = phase_reservation.claimed_launch_directory(directory, requested)
+        worker_env[worker_panes.CLAIMED_WORKING_DIR_ENV] = str(claimed.resolve())
+    command = [PYTHON, str(SCRIPTS / "../production/worker.py"), "assign", role, str(prompt),
+        "--session-dir", str(run), "--phase", phase, "--slot", slot, "--name", name.value, "--kind", "assign",
+        "--reply", reply, "--early-ready", early_ready, "--lens", lens, "--fix-cause", saved.fix_cause,
+        "--fix-pass", str(fix_pass), "--launcher-command", json.dumps(launcher),
+        "--completion-actions", json.dumps(asdict(actions)), "--new-pass-instance-id", str(instance)]
+    if saved.model or saved.effort:
+        _, model, effort, _ = resolve_model(saved, role, worker_env)
+        command += ["--model", model, "--effort", effort]
+    return call(command, worker_env, check=False).returncode
+
+
 def execute_restored_assignment(args: Arguments, env: dict[str, str]) -> int:
     from scripts.direct import pass_record, phase_reservation, progress_history
     from scripts.herdr import worker_panes
@@ -1460,6 +1542,8 @@ def main() -> int:
     env = dict(os.environ)
     if held := worker_panes.start_hold(lambda: assignment_launch_kind(args, env)):
         refuse(held.refusal())
+    if args.retry_pass is not None:
+        return execute_retry_assignment(args, env, args.retry_pass)
     from scripts.worktree.worktree_records import resolve_saved_path
 
     if args.cwd:
