@@ -976,14 +976,17 @@ class GateRecovery:
                 except FileNotFoundError:
                     descriptor = -1
                 try:
+                    return_to_fifo = False
                     if descriptor >= 0:
                         status = os.fstat(descriptor)
                         # The jobserver device reclaims tokens from a dead owner.
-                        if (stat.S_ISFIFO(status.st_mode)
-                                and (status.st_dev, status.st_ino) == (token.device, token.inode)):
-                            _ = os.write(descriptor, bytes.fromhex(token.value))
+                        return_to_fifo = (stat.S_ISFIFO(status.st_mode)
+                                          and (status.st_dev, status.st_ino) == (token.device, token.inode))
                     _ = self.tokens.pop()
+                    # Publish the removal before the FIFO can receive the token.
                     self.save()
+                    if return_to_fifo:
+                        _ = os.write(descriptor, bytes.fromhex(token.value))
                 finally:
                     if descriptor >= 0:
                         os.close(descriptor)

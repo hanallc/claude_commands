@@ -1008,10 +1008,22 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   The gate reports the scope or the reason it skipped the prefix.
 - Each attempt has its own `TMPDIR` in a numbered folder such as `m0001`.
   On natedev, the queue gate starts each test module in Bubblewrap.
-  Bubblewrap mounts the run checkout read-only at `~/.claude`.
+  Bubblewrap mounts the host root read-only.
+  It mounts a private home with private XDG cache, config and data folders.
+  It hides the host account, credential, checkout and session folders in the home.
+  It mounts the run checkout read-only at its original path and at `~/.claude`.
   It mounts the attempt's empty state folder at `~/.local/state`.
-  The checkout must own its `.git` directory.
-  Bubblewrap mounts the installed repository's approved object store read-only when the checkout borrows objects from it.
+  It accepts linked worktrees and mounts their shared Git directory read-only.
+  Bubblewrap mounts borrowed repository object folders read-only.
+  It requires each mounted alternate to name a repository's `objects` folder.
+  The Cargo cache is private. Cargo binaries, Rust toolchains and the Nix profile are read-only.
+  Bubblewrap hides the contents of `/build` and restores the run checkout and the writable attempt folder.
+  It hides `/session`, `/run/fcp-server` and `/run/nvidia-xdriver` when present.
+  It provides private `/tmp`, `/var/tmp`, `/dev/shm`, `/dev/mqueue` and an IPC namespace.
+  It creates a private `/run/user/<uid>` and clears the inherited user bus address.
+  It mounts the live `systemd/private` and `bus` sockets read-only when present.
+  It hides all other entries in the live runtime folder.
+  The gate starts and stops the module scope outside Bubblewrap.
   The gate removes these folders with the existing test run cleanup.
   The parent holds the gate lease and uses a `g-*` name for a gate or a `t-*` name for affected tests.
   The gate reads the owner identity before it masks signals for allocation.

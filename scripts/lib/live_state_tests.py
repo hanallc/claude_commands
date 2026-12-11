@@ -134,7 +134,7 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
          'origin = conf.read(file).origin("usage_stale_minutes", int)'),
     )),
     KeptPlace("scripts/lib/test_container.py", "test_gate_parent_through_bwrap", Access.SERVICE,
-              "Check that the systemd user manager responds before the test starts a private scope.", Effect.READ,
+              "Check the AWS gate fixture’s user manager before the test starts a private scope.", Effect.READ,
               'manager = subprocess.run(["systemctl", "--user", "show", "--property=Version", "--value"],'),
     *kept_sites("scripts/notify/test_pushover.py", Access.PROCESS, Effect.READ,
                 "Expect the runner's parent PID that cancel names as its default source.", (
