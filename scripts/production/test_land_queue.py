@@ -469,7 +469,8 @@ class LandQueueTests(unittest.TestCase):
                 raise production_doc.Refusal(reason)
             return ("L1",)
 
-        with patch.object(merge_checkpoint, "validate_queued_checkpoint", side_effect=check):
+        with (patch.object(merge_checkpoint, "validate_queued_checkpoint", side_effect=check),
+              patch.object(merge_checkpoint, "queued_commit_items", return_value=())):
             claim = land_queue.claim_group()
             status, listing, _ = self.run_line("list")
         assert claim is not None
@@ -493,7 +494,8 @@ class LandQueueTests(unittest.TestCase):
                 raise production_doc.Refusal("2222222222 names no List item; nothing was pushed.")
             return ("L1", "L7") if unit == "unit-3" else ("L1",)
 
-        with patch.object(merge_checkpoint, "validate_queued_checkpoint", side_effect=check):
+        with (patch.object(merge_checkpoint, "validate_queued_checkpoint", side_effect=check),
+              patch.object(merge_checkpoint, "queued_commit_items", return_value=())):
             claim = land_queue.claim_group()
         assert claim is not None
         group = merge_group_record.load(claim.group_id)
@@ -517,7 +519,8 @@ class LandQueueTests(unittest.TestCase):
             return ("L1",)
 
         with (patch.object(merge_checkpoint, "validate_queued_checkpoint", side_effect=check),
-              patch.object(merge_checkpoint, "queued_ancestry", return_value={descendant: frozenset({ancestor})})):
+              patch.object(merge_checkpoint, "queued_ancestry", return_value={descendant: frozenset({ancestor})}),
+              patch.object(merge_checkpoint, "queued_commit_items", return_value=())):
             claim = land_queue.claim_group()
         assert claim is not None
         self.assertEqual(checked, [("unit-2", ()), ("unit-1", (ancestor,))])

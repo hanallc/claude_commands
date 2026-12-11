@@ -93,13 +93,15 @@ class MergeGroupRecordTests(unittest.TestCase):
         self.assertLess(later.group_id[2:17], earlier.group_id[2:17])
         self.assertEqual(list(merge_group_record.active()), [earlier.group_id, later.group_id])
 
-    def test_a_changed_invocation_drops_the_saved_items_of_its_member(self) -> None:
+    def test_only_a_row_to_resolve_drops_its_saved_items(self) -> None:
         members = tuple(dataclasses.replace(_member(row, item), items=(item,))
                         for row, item in ((_A, "L5"), (_B, "L7")))
         pinned = Pinned("integration", "destination", {"merge_tests": [["verify.sh", "test"]]}, _MAIN, _MAIN)
         record = create(members, pinned)
-        changed = record.update_member_inputs({_A: (f"{members[0].line} --list-item L6", "L6"),
-                                               _B: (members[1].line, "L7")})
+        inputs = {_A: (f"{members[0].line} --holds 1", "L5"), _B: (members[1].line, "L7")}
+        kept = record.update_member_inputs(inputs)
+        self.assertEqual([member.items for member in load(kept.group_id).members], [("L5",), ("L7",)])
+        changed = kept.update_member_inputs({**inputs, _A: (f"{members[0].line} --list-item L6", "L6")}, resolve={_A})
         self.assertEqual([member.items for member in load(changed.group_id).members], [(), ("L7",)])
 
     def test_create_saves_the_approved_invocations_and_pinned_inputs(self) -> None:

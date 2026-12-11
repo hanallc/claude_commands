@@ -784,7 +784,8 @@ class MergeGroupRerunTests(group_tests.GroupBatchFixture):
                     _ = batch.write_text(f"{saved.members[0].line} {option}\n", encoding="utf-8")
                     result = self.invoke(["--production", "example", "--batch", str(batch)])
 
-                self.assertEqual(result.returncode, int(changes_commit), result.stdout + result.stderr)
+                # List 2467 rule D: a started group refuses a change to the merge message and runs no gate.
+                self.assertEqual(result.returncode != 0, changes_commit, result.stdout + result.stderr)
                 self.outcomes(alpha=merge_bisect.Outcome.PENDING if changes_commit else merge_bisect.Outcome.MERGED)
                 calls = [call for call in self.gates if (call.tree, call.command) == (target.tree, target.command)]
                 self.assertEqual(len(calls), 2)
@@ -963,40 +964,43 @@ class MergeGroupRerunTests(group_tests.GroupBatchFixture):
         assert not isinstance(queue, land_queue.NoLine)
         self.assertFalse(any(blocker in row.get("held_on", []) for row in queue))
 
-    def test_return_notice_uses_the_changed_list_item(self) -> None:
-        beta = self.row("beta", 1, names_item=False)
-        fixture_list_items(self.env, 2)
-        changed = beta._replace(item="L2")
-        run_gate = merge_checkpoint._run_group_gate  # pyright: ignore[reportPrivateUsage]
+    def test_a_row_on_main_completes_with_a_record_and_an_entry_for_each_saved_item(self) -> None:
+        alpha = self.row("alpha", 1)
+        with self.gate(lambda _: self.red()):
+            with patch.object(merge_checkpoint, "_run_group_gate", side_effect=Killed), self.assertRaises(Killed):
+                _ = self.batch(alpha)
+            _ = self.git("push", "origin", f"{alpha.commit}:main", cwd=self.other)
+            _ = self.push_main_change("src/main.txt", "New main.\n")
+            result = self.batch(alpha)
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        member, = self.group().members
+        self.assertIs(member.outcome, merge_bisect.Outcome.MERGED)
+        receipt, = member.entry_receipts
+        item, merge = receipt.split()
+        self.assertEqual(item, "L1")
+        self.assertTrue(change_review.entry_added(self.entries(), "L1", merge), self.entries())
 
-        def stop_after_gate(batch: merge_checkpoint._GroupBatch, group: merge_group_record.GroupRecord  # pyright: ignore[reportPrivateUsage]
-                            ) -> merge_group_record.GroupRecord:
-            _ = run_gate(batch, group)
-            raise Killed()
-
-        with self.gate(self._verdict):
-            with patch.object(merge_checkpoint, "_run_group_gate", side_effect=stop_after_gate), self.assertRaises(Killed):
-                _ = self.batch(beta)
-            original = self.group()
-            self.assertEqual(original.returns, ())
-            _ = self.push_main_change("src/new-main.txt", "Independent change.\n")
-            result = self.batch(changed)
-
-        self.assertEqual(result.returncode, 1, self.last_batch_output)
-        self.outcomes(beta=merge_bisect.Outcome.SENT_BACK)
-        group = self.group()
-        self.assertEqual(group.group_id, original.group_id)
-        returned, = group.returns
-        self.assertEqual(returned.item, "L2")
-        self.assertIn(f"send beta: phase 2 ({beta.commit[:12]}). List item L2.", result.stdout)
-
-    def test_a_changed_list_item_resolves_the_saved_items_again_before_the_merge(self) -> None:
+    def test_a_started_group_refuses_a_changed_list_item_and_keeps_its_items(self) -> None:
         beta = self.row("beta", 1, names_item=False)
         fixture_list_items(self.env, 2)
         with self.gate(lambda _: self.red()):
             with patch.object(merge_checkpoint, "_run_group_gate", side_effect=Killed), self.assertRaises(Killed):
                 _ = self.batch(beta)
-            self.assertEqual([member.items for member in self.group().members], [(beta.item,)])
+            original = self.group()
+            result = self.batch(beta._replace(item="L2"))
+        self.assertNotEqual(result.returncode, 0, self.last_batch_output)
+        self.assertIn(f"Group {original.group_id} has started", self.last_batch_output)
+        self.assertIn("merge_records.py record --kind merge", self.last_batch_output)
+        self.assertEqual(self.group(), original)
+        self.assertFalse(self.gates)
+
+    def test_a_group_that_has_not_started_resolves_a_changed_list_item(self) -> None:
+        beta = self.row("beta", 1, names_item=False)
+        fixture_list_items(self.env, 2)
+        with self.gate(lambda _: self.red()):
+            with patch.object(merge_checkpoint, "_start_group", side_effect=Killed), self.assertRaises(Killed):
+                _ = self.batch(beta)
+            self.assertIs(self.group().step, merge_group_record.Step.CLAIMED)
             result = self.batch(beta._replace(item="L2"))
         self.assertEqual(result.returncode, 0, self.last_batch_output)
         member, = self.group().members
@@ -1178,7 +1182,7 @@ class MergeGroupRerunTests(group_tests.GroupBatchFixture):
         self.assertEqual(recovered.returns, ())
         member, = recovered.members
         self.assertIs(member.outcome, merge_bisect.Outcome.MERGED)
-        self.assertEqual(member.entry_receipts, ())
+        self.assertEqual(member.entry_receipts, (f"{beta.item} {beta.commit}",))
         self.assertEqual(self.origin_tip("production"), self.start)
         with patch.dict("os.environ", {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
             self.assertTrue(land_runs.last_results()[beta.commit]["landed"])
