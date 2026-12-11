@@ -201,11 +201,15 @@ def published_console_page(root: Path, path: str) -> str:
     return page if path == f"/{relative.as_posix()}" else ""
 
 
+POC_DOCUMENTS = {
+    placement_disk.PAGE_PATH: ("placement_disk", "Placement disk POC"),
+    placement_disk.JACK_PANEL_PATH: ("jack_panel", "Jack panel"),
+}
 CONSOLE_DOCUMENTS = {
     accounts_page.PAGE_PATH: "accounts", alerts_page.PAGE_PATH: "alerts", images.PAGE_PATH: "images", list_page.PAGE_PATH: "list",
     review_page.PAGE_PATH: "review", f"/console/{change_page.REBUILDS_NAME}": "rebuilds",
-    placement_disk.PAGE_PATH: "placement_disk", settings_page.PAGE_PATH: "settings", studio_page.PAGE_PATH: "list",
-    for_you_page.PAGE_PATH: "review",
+    settings_page.PAGE_PATH: "settings", studio_page.PAGE_PATH: "list", for_you_page.PAGE_PATH: "review",
+    **{path: page for path, (page, _) in POC_DOCUMENTS.items()},
 }
 
 # Keep the old action path for open tabs and held sends.
@@ -874,7 +878,7 @@ class AccountsPageCache:
     condition: threading.Condition = field(default_factory=threading.Condition)
     context_save_lock: threading.Lock = field(default_factory=threading.Lock)
     context_save_version: int = 0
-    context_saves: dict[models_registry.CompactRole, int] = field(default_factory=dict)
+    context_saves: dict[models_registry.CompactRole, models_registry.CompactWindow] = field(default_factory=dict)
 
     def save_context(self, role: str, tokens: str) -> accounts_page.ContextWindowSaved | accounts_page.Refused | accounts_page.SaveFailed:
         with self.context_save_lock:
@@ -2152,14 +2156,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 return None
             self.html_response(200, owned_document(content, "alerts"))
             return None
-        if route.path == placement_disk.PAGE_PATH:
+        if poc := POC_DOCUMENTS.get(route.path):
+            page, title = poc
             try:
-                content = placement_disk.render()
+                content = placement_disk.render(page)
             except (OSError, ValueError) as error:
-                print(f"review-links placement disk: {error}", file=sys.stderr)
-                self.html_response(503, change_page.document("<p>The Placement disk POC page is not available.</p>"))
+                print(f"review-links {page.replace('_', ' ')}: {error}", file=sys.stderr)
+                self.html_response(503, change_page.document(f"<p>The {title} page is not available.</p>"))
                 return None
-            self.html_response(200, owned_document(content, "placement_disk"))
+            self.html_response(200, owned_document(content, page))
             return None
         try:
             location = old_console_link(root, self.path)
@@ -4788,7 +4793,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 server.accounts_cache = AccountsPageCache()
             self.json_response(503, reply)
         elif isinstance(result, accounts_page.ContextWindowSaved):
-            self.json_response(200, {"state": "saved", "window": result.window, "notice": result.notice})
+            window = 0 if result.window is models_registry.AutomaticWindow.AUTO else result.window
+            self.json_response(200, {"state": "saved", "window": window, "notice": result.notice})
         elif isinstance(result, (accounts_page.Refused, accounts_page.SaveFailed)):
             status = 400 if isinstance(result, accounts_page.Refused) else 503
             if action == move_fields:
