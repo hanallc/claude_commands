@@ -131,9 +131,8 @@ def configuration_rows(text: str) -> tuple[RegistryRow, ...]:
     role_rows: dict[str, RegistryRow] = {}
     for row in records(text):
         if not row.key:
-            if (row.section.partition(".")[0] in ("production", "direct", "design_roles")
-                    and row.section != "production.options"
-                    or row.section in ("assignments", "director", "producer_defaults", "role_service_tiers")):
+            if (row.section.partition(".")[0] in ("production", "direct", "director", "design_roles", "producer_defaults")
+                    or row.section in ("assignments", "role_service_tiers")):
                 raise ObsoleteRoleSection(row.section)
             other.append(row)
             continue

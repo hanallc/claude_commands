@@ -158,13 +158,18 @@ def _snapshot(environment: Mapping[str, str], variable: str, path: Path, *,
         if isinstance(cli, UncapturedCliConfiguration):
             cli = _read_cli(_cli_path(environment))
         frozen_catalog = frozen_catalog or frozen
-    else:
-        cli_path = _cli_path(environment)
-        marker = _configuration_move_marker(path, cli_path)
-        if synchronize and (marker is None or not marker.exists()):
-            _sync_catalog(path, environment)
-        text, cli = _read_configuration_pair(path, cli_path, marker)
-    return ConfigurationSources(path, text, registry_rows.configuration_rows(text), cli, frozen_catalog)
+        return ConfigurationSources(path, text, registry_rows.configuration_rows(text), cli, frozen_catalog)
+    cli_path = _cli_path(environment)
+    marker = _configuration_move_marker(path, cli_path)
+    text, cli = _read_configuration_pair(path, cli_path, marker)
+    rows = registry_rows.configuration_rows(text)
+    if synchronize and (marker is None or not marker.exists()):
+        stamp = conf.file_stamp(path)
+        _sync_catalog(path, environment)
+        if stamp != conf.file_stamp(path):
+            text, cli = _read_configuration_pair(path, cli_path, marker)
+            rows = registry_rows.configuration_rows(text)
+    return ConfigurationSources(path, text, rows, cli, frozen_catalog)
 
 
 def _cli_path(environment: Mapping[str, str]) -> Path:
@@ -2451,7 +2456,8 @@ def main() -> int:
         if arguments.command == "cli-set-family":
             if arguments.family not in ("claude", "codex"):
                 raise ValueError(f"{conf.path('cli')}: invalid CLI family {arguments.family!r}")
-            _edit_cli_family(arguments.family, launch_snapshot())
+            configuration = LaunchModelConfiguration(*_snapshot(os.environ, "", arguments.registry, synchronize=True))
+            _edit_cli_family(arguments.family, configuration)
             return 0
         if arguments.command in ("cli-tier", "cli-value", "cli-family", "cli-rows"):
             configuration = launch_snapshot()

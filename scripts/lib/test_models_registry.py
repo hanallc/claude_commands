@@ -840,6 +840,26 @@ class LaunchSettingsTests(unittest.TestCase):
             result = subprocess.run(command, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_obsolete_role_option_sections_refuse_in_old_and_mixed_files(self) -> None:
+        for section in ("production.options", "director.options", "producer_defaults.options"):
+            for approved in ("", "[roles]\nunit=claude:opus:high\n"):
+                with self.subTest(section=section, mixed=bool(approved)):
+                    _ = self.path.write_text(f"{approved}[{section}]\nclaude_account=workers\n")
+                    message = re.escape(f"models.conf: obsolete section [{section}]. Use [roles]")
+                    with self.assertRaisesRegex(registry_rows.ObsoleteRoleSection, message):
+                        _ = models_registry.preview_snapshot()
+
+    def test_obsolete_registry_refuses_before_catalog_sync_creates_state(self) -> None:
+        _ = self.path.write_text("[assignments]\ndirect=codex\n")
+        before = self.path.read_bytes()
+        state = self.root / "sync-state" / "last_success"
+        environment = {**os.environ, "MODELS_CONFIG_TIER_ONLY": "0", "MODELS_LAUNCH_CONFIGURATION": "",
+                       "MODELS_CONFIG_FILE": str(self.path), "CODEX_CATALOG_SYNC_STATE_FILE": str(state)}
+        with self.assertRaisesRegex(registry_rows.ObsoleteRoleSection, r"obsolete section \[assignments\]"):
+            _ = models_registry.launch_configuration(environment)
+        self.assertFalse(state.parent.exists())
+        self.assertEqual(self.path.read_bytes(), before)
+
     def test_named_tier_applies_when_a_forced_family_uses_the_worker_kind_model(self) -> None:
         _ = write_registry(self.path, {
             'service_tiers': {'worker.staff-one': 'fast', 'worker.test': 'flex'},

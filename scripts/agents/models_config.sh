@@ -1064,10 +1064,9 @@ _agents_set_worker_default_family() {
 _agents_set_assignment() {
     local function="$1" family="$2" role_edits=""
     if [[ "$function" == cli ]]; then
-        MODELS_LAUNCH_CONFIGURATION="$MODELS_LAUNCH_CONFIGURATION" \
-            "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/models_registry.py" cli-set-family \
-            --family "$family" || return $?
-        _models_cli_refresh
+        "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/models_registry.py" cli-set-family \
+            --registry "$MODELS_REGISTRY_PATH" --family "$family" || return $?
+        _models_registry_parse --registry "$MODELS_REGISTRY_PATH"
         return $?
     fi
     if [[ "$function" == direct && "${4:-}" == --worker-default ]]; then

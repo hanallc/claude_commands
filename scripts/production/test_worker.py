@@ -9422,6 +9422,32 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(arguments[arguments.index("--model") + 1], "gpt-override")
         self.assertNotIn("Use /set_model", errors)
 
+    def test_assign_restarts_an_inheriting_worker_after_a_completed_pass(self) -> None:
+        _ = write_registry(self.fixture.root / "conf/models.conf", {
+            "roles": {"worker.implement": "codex:gpt-fixture:high"},
+            "codex.agents": {"gpt-fixture": "high", "gpt-override": "medium"},
+        }, update=True)
+        name = "i1716-fixture-completed-inherited"
+        self.assertEqual(self.dispatch(name), worker.ExitCode.OK)
+        pane, _ = self.agent.submitted[-1]
+        row = self.agent.row(pane)
+        previous = worker_panes.worker_pass(row, self.run_dir)
+        progress_history.complete_dispatch(self.run_dir, "impl", str(previous["instance_id"]))
+        self.assertEqual(worker_panes.worker_pass(row, self.run_dir)["status"], "completed")
+        self.assertIn(pane, self.fixture.world.locations)
+        launches = len(self.fixture.world.requests)
+        atomic_file.write_text_atomic(self.prompt, "Complete the next fixture pass.\n")
+        code, _, errors = self.command("assign", "impl", str(self.prompt), "--session-dir", str(self.run_dir),
+            "--slot", name, "--phase", "8", "--kind", "impl", "--launcher-command", '["assign.sh"]',
+            "--name", name, "--model", "gpt-override", "--effort", "medium")
+        self.assertEqual(code, worker.ExitCode.OK, errors)
+        self.assertEqual(len(self.fixture.world.requests), launches + 1)
+        _, arguments, _ = self.fixture.world.requests[-1]
+        self.assertEqual(arguments[:2], ["resume", str(row.current_session)])
+        self.assertEqual(arguments[arguments.index("--model") + 1], "gpt-override")
+        self.assertIn('model_reasoning_effort="medium"', arguments)
+        self.assertNotIn("Use /set_model", errors)
+
     def test_assign_binds_and_records_explicit_worker_model_and_effort(self) -> None:
         name = "i1716-00e4a339-6-explicit-model"
         row = self.fixture.worker(name, family="codex")

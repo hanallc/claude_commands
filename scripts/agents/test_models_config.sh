@@ -97,7 +97,7 @@ test_status_rejects_invalid_launch_options() (
             failed=1
         fi
     done <<'EOF'
-production|unit=claude:opus:high|production.options/claude_account.director=invalid|ERROR: [production.director] claude_account 'invalid' in [production.options] is not a launch account.
+production|unit=claude:opus:high|production.options/claude_account.director=invalid|models.conf: obsolete section [production.options]. Use [roles]
 direct|worker.test=codex:gpt-test:high|service_tiers/worker.test=invalid|ERROR: [direct.test] service tier 'invalid' is invalid.
 EOF
     return "$failed"
@@ -625,6 +625,45 @@ EOF
         || fail "the CLI family switch did not report the kept tool"
     admin cli codex >/dev/null || fail "the second CLI family switch failed"
 )
+
+test_cli_family_switch_uses_the_refreshed_catalog() (
+    local checkout="$TEST_DIR/cli-family-refresh" output
+    export CONF_DIR="$checkout/config" XDG_STATE_HOME="$checkout/state"
+    export CODEX_CONFIG_FILE="$checkout/codex.toml" CODEX_MODELS_CACHE_FILE="$checkout/models.json"
+    export CODEX_CATALOG_SYNC_STATE_FILE="$checkout/last_success"
+    unset MODELS_LAUNCH_CONFIGURATION MODELS_REGISTRY_EDIT_BASE
+    write_test_registry "$CONF_DIR/models.conf" --replace-section roles roles/unit=claude:opus:high
+    cat > "$CONF_DIR/cli.conf" <<'EOF'
+# one of: claude, codex
+interactive.family=claude
+
+# agent: claude
+interactive.claude.model=opus:high
+
+# agent: codex
+interactive.codex.model=gpt-refresh-fixture:medium
+EOF
+    git -C "$checkout" init -q --template=
+    git -C "$checkout" add config
+    git -C "$checkout" -c user.name=Fixture -c user.email=fixture@example.invalid \
+        -c core.hooksPath=/dev/null -c commit.gpgsign=false commit -qm 'Seed CLI settings for catalog refresh'
+    printf '%s\n' 'model = "gpt-refresh-fixture"' > "$CODEX_CONFIG_FILE"
+    printf '%s\n' '{"models":[{"slug":"gpt-refresh-fixture","visibility":"list","supported_reasoning_levels":[{"effort":"medium"}]}]}' \
+        > "$CODEX_MODELS_CACHE_FILE"
+    export MODELS_REGISTRY_EDIT_BASE
+    MODELS_REGISTRY_EDIT_BASE="$(MODELS_CONFIG_TIER_ONLY=1 "$SCRIPT_DIR/../lib/py" - "$SCRIPT_DIR/../.." <<'PYTHON'
+import os, sys
+with open(sys.argv[1] + "/scripts/lib/package_root.py") as package_root: exec(package_root.read(), {"__file__": package_root.name})
+from scripts.lib.models_registry import edit_base
+print(edit_base(os.environ).environment({})["MODELS_REGISTRY_EDIT_BASE"])
+PYTHON
+    )"
+    output="$(admin cli codex)" || fail "the CLI family switch rejected the model from refresh"
+    grep -Fxq 'interactive.family=codex' "$CONF_DIR/cli.conf" || fail "the CLI family switch did not save the family"
+    [[ "$output" == *'task=cli.interactive family=codex agent=gpt-refresh-fixture effort=medium active=yes'* ]] \
+        || fail "the CLI status did not show the model from refresh: $output"
+)
+test_cli_family_switch_uses_the_refreshed_catalog
 
 test_approved_role_writes() (
     local checkout="$TEST_DIR/approved-roles"

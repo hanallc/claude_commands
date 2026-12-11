@@ -96,12 +96,13 @@ write_test_registry "$CONF_DIR/models.conf" \
     roles/worker.fix=codex:gpt-bare: \
     roles/worker.test=codex:gpt-test:high \
     roles/unit=claude:opus:max \
-    production.options/claude_account.showrunner=caller \
+    cli.options/claude_account.interactive=caller \
     service_tiers/worker.test=fast \
     service_tiers/unit=fast \
     codex.agents/gpt-test=low,medium,high \
     codex.agents/gpt-bare= \
     claude.agents/opus=low,medium,high,max
+printf 'interactive.family=claude\n# agent: claude\ninteractive.claude.model=opus:max\n' > "$CONF_DIR/cli.conf"
 
 PROMPT_FILE="$TEST_DIR/prompt.txt"
 OUTPUT_FILE="$TEST_DIR/output.txt"
@@ -173,7 +174,7 @@ assert_equal "claude readonly command is wrong" \
     "$claude_readonly"
 
 # A caller account run can pass a session ID.
-caller_readonly="$(AGENT_EXEC_EXTRA_ARGS='--session-id abcdef12-0000-4000-8000-000000000001' run_dry production.showrunner readonly)"
+caller_readonly="$(AGENT_EXEC_EXTRA_ARGS='--session-id abcdef12-0000-4000-8000-000000000001' run_dry cli.interactive readonly)"
 "${BASH_SOURCE[0]%/*}/../lib/py" - "$caller_readonly" <<'PYTHON'
 import shlex
 import sys
@@ -336,7 +337,7 @@ CASES
 test_every_claude_print_launch_keeps_agents_and_reports_errors
 
 export CLAUDE_CONFIG_DIR="$HOME/.claude2"
-run_exec_fixture production.showrunner readonly "$WORKING_DIR" "$PROMPT_FILE" "$OUTPUT_FILE" "$LOG_FILE"
+run_exec_fixture cli.interactive readonly "$WORKING_DIR" "$PROMPT_FILE" "$OUTPUT_FILE" "$LOG_FILE"
 assert_equal "a claude_account=caller row did not keep the caller account" "$HOME/.claude2" "$(cat "$TEST_CLAUDE_HOME_FILE")"
 assert_equal "the caller account used the wrong catalog" "claude-opus-claude2-fixture" "$(recorded_claude_model)"
 
