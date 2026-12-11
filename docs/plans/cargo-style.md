@@ -43,36 +43,11 @@ The reader phases 1 to 5 ran verify.sh directly in scratch clones, so they built
 6. The `cargo style` API stays private: a binary, `publish = false`, no library target, until a real consumer shows what it needs.
 7. A change to a test, a gate or a config value keeps its normal owner and approval. A changed or deleted config key needs nate's go.
 
-## Decisions for nate
+## Test environment
 
-Working choices, taken by dwight on 2026-11-16: N1-A and N2-A. dwight reported both to nate, who can overrule them. The removal of the stand-in and of the parity tests in S8 needs nate's go, with the S8 switch.
+Production refill selection uses `cargo style next`. The Python adapter applies its effects and writes phases.
 
-### N1 — how the Python style tests get reader facts on the AWS gate machine
-
-The AWS gate machine has no `~/.claude` home, no cargo-liner and no `cargo-style`. Today, after the main-red fix (01a2815b0), the env `STYLE_TEST_READER_SOURCE=python` makes each Python style test use the Python reader. A test that selects Rust gets the Python stand-in (`scripts/style/style_reader_oracle.py`) through the env `STYLE_READER_BINARY`. Nothing builds.
-
-This is a temporary state. It ends at S8, when the Python selection goes. After S8 nothing uses the Python stand-in: the Python code that stays (the publication adapter and the ticket writers) gets selection results, not facts. Its tests then use a fake `cargo-style` on PATH that prints fixed replies, the same pattern as the fake `cargo-berth` in `test_refill_measure.py`. The stand-in, the Python fact code that only it uses, and the parity tests go with the Python selection in S8.
-
-| Choice until S8 | What it does on the AWS gate and to the tests | Cost |
-| --- | --- | --- |
-| A. Keep the Python stand-in for tests only (recommended) | Tests pass on any machine with Python. The Python reader code stays, but the refill never runs it. | A second copy of the fact rules until S8. It can drift from `cargo-style`. The N2 rule catches a drift. |
-| B. Install `cargo-style` on each gate machine | Tests read real Rust facts. | Each AWS gate box needs a Rust toolchain and a cargo-liner checkout, and a build or install time on each gate (about 10 min cold for this crate). That brings Rust back into the `~/.claude` gate, against fixed rule 1. |
-| C. Recorded facts | Tests read fact files saved from a `cargo-style` run. | The records go stale when the fact rules change. A refresh step is needed, and a stale record hides a real change. |
-
-Recommendation: A. It is the only choice with no Rust in the gate and no stale data. The drift risk is covered by the parity run in N2.
-
-### N2 — the parity tests (`differential.rs`, `refill_parity.rs`)
-
-They compare Rust facts with the Python reader. They need a `~/.claude` checkout. The cargo-liner gate must not reach outside its workspace.
-
-| Choice | Effect |
-| --- | --- |
-| A. Move them until S8; each skips unless an explicit path variable names a `~/.claude` checkout. No gate runs these tests: the cargo-liner gate never sets the variable, and the `~/.claude` gate has no Rust. A phase rule runs them (below). They go with the Python selection in S8 (recommended). | Drift between the stand-in and `cargo-style` stays visible until S8. |
-| B. Retire them now. | Less code. Until S8, nothing catches a drift between the stand-in and `cargo-style`. Removal of a test needs nate. |
-
-Phase rule for A: a phase that changes fact code runs the parity tests with the path variable set, as a gate of that phase, before its checkpoint. Fact code is the Rust fact modules (`tokenizer`, `facts`, `declarations`, `module_scan`, `module_sites`, `name_sites`, `word_syntax`, `blob_reader`) and the Python files the stand-in reads facts from (`style_reader_oracle.py`, `declarations.py`, `style_footprint.py`, `approved_renames.py`). The move phases M1 to M3 change no fact code except the `sha2` upgrade in M1, which runs the rule once. S3 to S7 add selection, not facts; a phase that touches fact code runs the rule. A change to those Python files by another unit is not covered; style-unit reads the `~/.claude` main log for them at each of its phase starts and runs the rule on a hit.
-
-Recommendation: A until S8. If nate picks N1-B or N1-C, B follows.
+Python reader tests use checked-in replies for blob facts, withdrawal and declaration follow. The Python gate runs without a Rust toolchain or an installed `cargo-style`. The cargo-liner gate tests `cargo-style` in its own workspace.
 
 ## Part 1: the move
 
@@ -84,7 +59,7 @@ Recommendation: A until S8. If nate picks N1-B or N1-C, B follows.
 2. Use the workspace pins. Changes: `sha2` 0.10.9 to the workspace 0.11.0 (digest API change), `rayon` 1.11.0 to 1.12.0, `libc` to the workspace pin. `gix =0.89.0` is the same.
 3. `cargo style` works: cargo passes `style` as the first argument; the binary accepts both forms.
 4. `cargo-style --version` prints the crate version and the request protocol version (an integer). The Python client checks both (M2).
-5. Parity tests: per N2. Git fixtures use `cargo-berth-test-support` where it fits.
+5. Git fixtures use `cargo-berth-test-support`.
 6. An install script in cargo-liner, the same shape as cargo-berth's `install.sh`: staging target, `~/.cargo/bin`, rollback. cargo-liner's merge script runs `cargo install --path crates/cargo-style --locked` on natedev, under the memory admission of the build queue, only when the merge changed `crates/cargo-style` or `Cargo.lock`. Other merges pay nothing. The Mac installs only through `mac_queue_run.py --kind install`, on the same condition.
 7. The crate joins the existing workspace CI job. No new job.
 
@@ -106,7 +81,7 @@ Recommendation: A until S8. If nate picks N1-B or N1-C, B follows.
    2. `~/.claude` changes `protocol` and the client together. sdlc merges.
    3. A later `cargo-style` release drops the old protocol.
 5. Remove the build on use: `VERIFY_SCRIPT` (`:31`), `_build` (`:425`), the build in `reader_binary` (`:451`), and the Git-tree stamp.
-6. `STYLE_READER_BINARY` stays. Python tests use it per N1.
+6. `STYLE_READER_BINARY` selects the reader executable. The installation test uses it to select a fixed reply.
 7. `reader=rust` stays. The refill now uses the installed binary. Rollback is `reader=python` (needs nate's go).
 
 **Proof:** the refill runs on natedev and the Mac with the installed binary and the same result digest as before. The full style module set passes with tripwire cargo on PATH.
@@ -278,11 +253,11 @@ S7 and S8 have seven phases, from the S7 and S8 sections of the S5 to S8 scope r
 4. `s7-inventory`: each Python file in `scripts/style` that stays after S8, with its line count, test count, imports and commands, plus the measured release and each target result. Each proposed removal traces to a Rust check, a Python test that stays, or nate's removal approval.
 5. `s8-shadow`: the shadow replay. `selection_compare.py run --repo <checkout> --unit <staff unit>` runs the Python and the Rust selection on private copies of the same state and logs `same` or each difference beside the live ledger. The first replay ran 2026-12-02 (unit `cargo-liner-style`, tip 8d155ad6b): same reply, Python 26.19 s, Rust 22.39 s. The formal two days of shadow start after S7, with zero unresolved differences and coverage of the planned outcomes, on both hosts.
 6. `s8-switch`: needs `s8-shadow` and nate's go. `next-phase` and `queue` default to the Rust selection, with a config route back to Python for the rollback window (one day unless nate sets another). Proof: normal writes and recovery on both hosts, and a rollback after a published assignment that resumes the same ticket with no duplicate.
-7. `s8-remove`: needs the rollback window and nate's removal approval. Removes the old Python selection and the approved parity tests; the adapter, ticket writers and live CLI entry points stay.
+7. `s8-remove`: needs the rollback window and nate's removal approval. Removes the old Python selection. The adapter, ticket writers and live CLI entry points stay.
 
 ### `syn` and reuse
 
-1. `syn`: the reader copies the Python tokenizer, because the cutover proof needed equal output. That reason ends when the Python selection is gone (S8) and N1 is settled. Then measure `syn` (already a workspace dependency, 3.0.6) against the tokenizer on the 25 MB cargo-liner corpus, with fact equality. An earlier probe parsed 25 MB with `syn` in 0.22 s on eight threads.
+1. `syn`: the reader copies the Python tokenizer, because the cutover proof needed equal output. After S8, measure `syn` (already a workspace dependency, 3.0.6) against the tokenizer on the 25 MB cargo-liner corpus, with fact equality. An earlier probe parsed 25 MB with `syn` in 0.22 s on eight threads.
 2. `cargo-mend/src/rust_syntax` (about 2,400 lines: parsed sources, module map, identifier rules): evaluate in S3 for the module map and declarations. cargo-mend is a binary crate; use needs a shared library, which comes only with a measured need.
 3. `cargo-berth/src/git` (about 12,800 lines): it reads refs, status, worktrees and history. The reader's Git code (197 lines) reads blobs by tree. Evaluate in S4 for history and revision comparison, where the profile shows Git cost (about 12%). Same library rule.
 4. A shared library follows the `tui_pane` pattern: a path dependency on main, and the release step pins the published version. A library that cargo-mend uses must be published.
@@ -314,7 +289,7 @@ Source: nate, 2026-12-02 18:49 EST (Studio page, item 113): split the item into 
 | 1684 | S7 timing proof on natedev and the Mac | 1682 | Dec 7 |
 | 1685 | The switch, with nate's go and one day of observation | 1683, 1684 | Dec 8 |
 | 1687 | R1: remove the Python selection | 1685 | Dec 11 |
-| 1688 | R2: remove the parity and oracle tools | 1687; nate's N1 and N2 | Dec 12 |
+| 1688 | R2: use fixed replies in the Python reader tests | 1687 | Dec 12 |
 | 1689 | R3 build: finding proofs in Rust, behind the `finding` setting | 1682 | built Dec 5 |
 | 1703 | R3 removal: the three Python proof files; nate's go | 1687, 1689 | Dec 12 |
 | 1690 | R4: remove the Python refill cache | 1687 | Dec 14 |

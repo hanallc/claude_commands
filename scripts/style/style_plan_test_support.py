@@ -34,7 +34,7 @@ from scripts.lib import berth_board
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.style import fake_fmt
 from scripts.style.style_child_test_support import style_cli_command, unqueued_style_children
-from scripts.style.style_reader_test_support import oracle_reader
+from scripts.style.style_reader_test_support import python_reader
 from scripts.style import mechanical_classes
 from scripts.style import rules
 from scripts.style import style_ledger
@@ -231,7 +231,7 @@ class StylePlanFixture(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(subprocess, "run", side_effect=self.run_command))
 
     def configure_fixture(self) -> None:
-        _ = self.enterContext(oracle_reader())
+        _ = self.enterContext(python_reader())
         _ = self.enterContext(unqueued_style_children())
         _ = self.enterContext(mock.patch.object(mechanical_classes, "classes", return_value=self.fixture_classes))
         self.root = self.fixture_root

@@ -12,8 +12,8 @@ import unittest
 from typing import cast, override
 from unittest.mock import patch
 
-from scripts.style import declarations, style_plan, style_reader, style_reader_oracle
-from scripts.style.style_reader_test_support import oracle_reader
+from scripts.style import declarations, style_plan, style_reader
+from scripts.style.style_reader_test_support import fixed_reader
 
 
 class ReaderClientTests(unittest.TestCase):
@@ -43,10 +43,8 @@ class ReaderClientTests(unittest.TestCase):
             _ = git("commit", "-qm", "Create reader fixture")
             blobs = {name: git("rev-parse", f"HEAD:{name}") for name in (*sources, "bytes.rs")}
             count = root / "calls"
-            binary = root / "oracle"
-            _ = binary.write_text("#!/bin/sh\nprintf 'call\\n' >> " + shlex.quote(str(count))
-                                  + "\nexec " + shlex.quote(sys.executable) + " -m scripts.style.style_reader_oracle\n")
-            binary.chmod(0o755)
+            version = "cargo-style 2.3.4 protocol 7"
+            binary = fixed_reader(root, "blob_reader", version=version, calls=count)
             client = style_reader.ReaderClient(binary)
             missing = "0" * 40
             with style_reader.use_client(client):
@@ -61,7 +59,9 @@ class ReaderClientTests(unittest.TestCase):
                         continue
                     file = reading.declared_file(text)
                     expected = declarations.read_declarations(text)
-                    self.assertEqual(style_reader_oracle.declaration_value(file), style_reader_oracle.declaration_value(expected))
+                    self.assertEqual(file.declared_items, expected.declared_items)
+                    self.assertEqual(file._spans, expected._spans)  # pyright: ignore[reportPrivateUsage]
+                    self.assertEqual(file._others, expected._others)  # pyright: ignore[reportPrivateUsage]
                     self.assertEqual(file.word_values, expected.word_values)
                     self.assertEqual(file.word_lines, expected.word_lines)
                     self.assertEqual(reading.name_sites(file), tuple(declarations.name_sites(body, item.declaration.name)
@@ -73,8 +73,10 @@ class ReaderClientTests(unittest.TestCase):
             replaced = facts[blobs["bytes.rs"]]
             self.assertIsInstance(replaced, style_reader.BlobFacts)
             if isinstance(replaced, style_reader.BlobFacts):
-                self.assertEqual(style_reader_oracle.declaration_value(replaced.declared_file("�")),
-                                 style_reader_oracle.declaration_value(declarations.read_declarations("�")))
+                file = replaced.declared_file("�")
+                self.assertEqual(file.declared_items, ())
+                self.assertEqual(file._spans, ())  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(file._others, ())  # pyright: ignore[reportPrivateUsage]
                 self.assertEqual(replaced.code, style_reader.UnreadableFact(style_reader.UnreadableReason.NOT_UTF8))
             one = facts[blobs["one.rs"]]
             self.assertIsInstance(one, style_reader.BlobFacts)
@@ -90,15 +92,15 @@ class ReaderClientTests(unittest.TestCase):
             self.assertEqual(sites[(query.blob, query.path)], (True,))
             self.assertEqual(sites[(missing, query.path)], style_reader.UnreadableFact(style_reader.UnreadableReason.MISSING_BLOB))
             self.assertEqual(count.read_text(), "call\ncall\n")
-            with self.subTest(binary="shared oracle"):
+            with self.subTest(binary="configured reader"):
                 configuration = root / "config"
                 configuration.mkdir()
                 _ = (configuration / "style_reader.conf").write_text(
                     "selection=python\nmembership=python\n# whole: 1..\nprotocol=7\n# text:\nminimum_version=2.3.4\n")
                 self.addCleanup(style_reader.reset_reader_cache)
-                with patch.dict(os.environ, {"CONF_DIR": str(configuration)}), oracle_reader() as oracle:
-                    self.assertEqual(style_reader.reader_binary(), oracle)
-                    self.assertEqual(style_reader.reader_version_line(), "cargo-style 2.3.4 protocol 7")
+                with patch.dict(os.environ, {"CONF_DIR": str(configuration), "STYLE_READER_BINARY": str(binary)}):
+                    self.assertEqual(style_reader.reader_binary(), binary)
+                    self.assertEqual(style_reader.reader_version_line(), version)
                     self.assertEqual(style_reader.read_blob_facts(repo, [blobs["one.rs"]]), {blobs["one.rs"]: one})
 
     def test_reader_failure_and_invalid_output_raise_named_errors(self) -> None:

@@ -26,7 +26,7 @@ from scripts.style.style_config import StyleUnitAssignment
 from scripts.style import style_ledger
 from scripts.style.approved_renames import AppliedCheck
 from scripts.style import style_rules
-from scripts.style.style_reader_test_support import oracle_reader
+from scripts.style.style_reader_test_support import python_reader
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
@@ -278,8 +278,8 @@ class LedgerTestCase(unittest.TestCase):
     @override
     def setUpClass(cls) -> None:
         super().setUpClass()
-        # One oracle serves the class: no test changes its binary or the selected reader.
-        _ = cls.enterClassContext(oracle_reader())
+        # Use the Python reader by default for the class.
+        _ = cls.enterClassContext(python_reader())
         cls.template_repo = Path(cls.enterClassContext(tempfile.TemporaryDirectory())) / "sample"
         config = cls.template_repo.parent / "config"
         _ = write_config_fixture(config / "style_ledger.conf", "# whole: 1..\nwrite.lock_attempts=3\n")
