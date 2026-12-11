@@ -3642,7 +3642,7 @@ def controller_service_command(module: str, arguments: Sequence[str], unit: str,
             cleanup_arguments = ['--paired-cleanup', folder]
         else:
             cleanup_arguments = ['--cleanup' if value == '--worker' else value for value in arguments]
-        command = shlex.join([sys.executable, '-m', module, *cleanup_arguments])
+        command = shlex.join(controller_argv(module, cleanup_arguments))
         cleanup = ['--property=ExecStopPost=' + command.replace('%', '%%').replace('$', '$$')]
     launch = ['--no-block'] if start_only else ['--wait', '--pipe']
     return ['systemd-run', '--user', *launch, '--collect', '--unit=' + unit,
@@ -3651,7 +3651,16 @@ def controller_service_command(module: str, arguments: Sequence[str], unit: str,
             '--property=KillMode=' + ('mixed' if paired else 'control-group'), '--property=UMask=0077',
             '--property=TimeoutStopSec=' + str(stop_timeout),
             '--property=UnsetEnvironment=AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_CONFIG_FILE AWS_PROFILE',
-            '--working-directory=' + str(Path.home() / '.claude'), sys.executable, '-m', module, *arguments]
+            '--working-directory=' + str(Path.home() / '.claude'), *controller_argv(module, arguments)]
+
+
+def controller_argv(module: str, arguments: Sequence[str]) -> list[str]:
+    """Run a gate worker or cleanup through the shared fork server, which holds the imported code once."""
+    if module != 'scripts.aws_target.cloud_gate' or not {'--worker', '--cleanup'} & set(arguments):
+        return [sys.executable, '-m', module, *arguments]
+    waiter = Path(__file__).with_name('gate_fork_waiter.py')
+    return [sys.executable, '-I', '-S', str(waiter), '--memory-max-mib',
+            str(settings().whole('fork_server_memory_max_mib')), module, *arguments]
 
 
 def run_gate_controller(command: Sequence[str], unit: str, folder: Path, stop_timeout: float,
