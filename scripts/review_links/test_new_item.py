@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -29,7 +29,7 @@ from uuid import uuid4
 
 from scripts.agents.remote import local_machine
 from scripts.console_text.test_support import accepting_console_text, real_review_question
-from scripts.lib import conf, file_lock, main_publish, prompt_ledger
+from scripts.lib import conf, file_lock, main_publish, prompt_ledger, transcripts
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.notify import review
@@ -73,6 +73,32 @@ MEMBERS = staff.StaffSnapshot((*ROWS, staff.StaffRow.from_json({
 })))
 ADDRESS = for_you.ConsoleAddress("192.0.2.1", 8765)
 EXCHANGE = new_item.exchange
+
+
+def typed_new_item_row(arguments: str, moment: datetime) -> dict[str, object]:
+    # Claude Code omits promptSource on this command row.
+    return {
+        "type": "user", "origin": {"kind": "human"}, "turnOrigin": "human",
+        "isSidechain": False, "turnPosition": {"promptIndex": 1, "turnIndex": 1},
+        "timestamp": moment.isoformat(), "message": {
+            "role": "user",
+            "content": "\n".join(("<command-message>new_item</command-message>",
+                                 "<command-name>/new_item</command-name>",
+                                 f"<command-args>{arguments}</command-args>")),
+        },
+    }
+
+
+class CountedTranscript(io.BytesIO):
+    def __init__(self, content: bytes) -> None:
+        super().__init__(content)
+        self.bytes_read: int = 0
+
+    @override
+    def read(self, size: int | None = -1, /) -> bytes:
+        data = super().read(size)
+        self.bytes_read += len(data)
+        return data
 
 
 class SilentConnection:
@@ -436,6 +462,31 @@ class NewItemTests(ServerFixture):
                         "kind": "bug", "from_command": True,
                         "filing": {"filer": {"staff_id": SPACETIME.id}, "words": author},
                     })
+
+    def test_typed_new_item_requires_the_full_command_and_reads_only_the_transcript_tail(self) -> None:
+        session = SPACETIME.current_session
+        transcript = self.folder / ".claude" / "projects" / "fixture" / f"{session}.jsonl"
+        transcript.parent.mkdir(parents=True)
+        _ = write_config_fixture(conf.path("prompt_ledger"), f"directory={self.folder / 'ledger'}\n")
+        now = datetime.now(UTC)
+        description = "Keep the chart labels."
+        pasted = "Hide the chart totals."
+        arguments = f"bug bob {description}\n<pasted_content>\n{pasted}\n</pasted_content>"
+        row = json.dumps(typed_new_item_row(arguments, now)).encode()
+        _ = transcript.write_bytes(row)
+        filing_words = cast(Callable[[str, str], new_item_dialog.FilingWords], getattr(new_item, "_filing_words"))
+        with mock.patch.object(pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(self.folder))):
+            prompt_ledger.append(session, arguments, now)
+            prompt_ledger.append(session, f"/new_item bug bob {description}", now)
+            self.assertEqual(filing_words(session, description), new_item_dialog.FilingWords.FILER)
+            prompt_ledger.append(session, f"/new_item {arguments}", now)
+            self.assertEqual(filing_words(session, pasted), new_item_dialog.FilingWords.FILER)
+
+            history = (json.dumps({"type": "assistant", "message": "x" * 1024}) + "\n").encode() * 8192
+            stream = CountedTranscript(history + row)
+            with mock.patch.object(transcripts, "open_transcript", return_value=stream):
+                self.assertEqual(filing_words(session, description), new_item_dialog.FilingWords.NATE)
+            self.assertEqual(stream.bytes_read, 64 * 1024)
 
     def test_new_item_presents_the_first_line_to_the_model_once(self) -> None:
         title = "the new item tool must not refuse you"
@@ -1513,15 +1564,15 @@ class NewItemServerTests(unittest.TestCase):
         _ = conf.path("prompt_ledger").write_text(
             f"# text: nonempty path\ndirectory={ledger}\n# whole: 1..120\nmatch_seconds=10\n", encoding="utf-8")
         now = datetime.now(UTC)
-        typed = f"<command-name>/new_item</command-name><command-args>bug {owner.name} Add a chart title.</command-args>"
+        arguments = f"bug {owner.name} Add a chart title."
         queued = "File a bug for morty. Keep the   axis visible."
         other = "Include the totals in the chart."
         without_transcript = "Keep the chart title visible."
         command_id = str(uuid4())
         _ = transcript.write_text("\n".join(json.dumps(row) for row in (
-            typed_row(typed, now), queued_row(queued, now, command_id), absorbed_row(command_id),
+            typed_new_item_row(arguments, now), queued_row(queued, now, command_id), absorbed_row(command_id),
             typed_row(other, now))) + "\n", encoding="utf-8")
-        for text in (typed, queued):
+        for text in (f"/new_item {arguments}", queued):
             prompt_ledger.append(filer.current_session, text, now)
         prompt_ledger.append(owner.current_session, other, now)
         prompt_ledger.append(owner.current_session, without_transcript, now)

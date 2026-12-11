@@ -24,25 +24,34 @@ import sys
 from collections.abc import Iterable, Iterator, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import BinaryIO, TypedDict, cast
+from typing import BinaryIO, NotRequired, TypedDict, cast
 
 from scripts.lib import atomic_file, prompt_ledger, transcripts
-from scripts.production.nate_turns import QueuedNateWords, TranscriptPrompt, transcript_prompts
+from scripts.production.nate_turns import (
+    QueuedNateWords, TranscriptPrompt, TypedCommandWords, absorbed_command, queued_turn, typed_turn,
+)
 
 STATE_NAME = ".queued.json"
 IMPORT_LOCK_NAME = ".import.lock"
 IMPORT_DAYS = 7
 
 
+class QueueCheckpoint(TypedDict):
+    oldest_attachment: NotRequired[int]
+    removes_without_attachment: list[str]
+
+
 class QueuedState(TypedDict):
     start: str
     offsets: dict[str, int]
+    queues: NotRequired[dict[str, QueueCheckpoint]]
 
 
 def _state(folder: Path) -> QueuedState | None:
     try:
         state = cast(QueuedState, json.loads((folder / STATE_NAME).read_text()))
         _ = datetime.fromisoformat(state["start"]), dict(state["offsets"])
+        _ = dict(state.get("queues", {}))
     except (OSError, ValueError, KeyError, TypeError):
         return None
     return state
@@ -57,14 +66,16 @@ TYPED_MARKER = b'"promptSource"'
 QUEUE_MARKERS = (b'"queued_command"', b'"absorbed_mid_turn"')
 
 
-def _rows(lines: Iterable[bytes], markers: tuple[bytes, ...]) -> Iterator[object]:
-    for raw in lines:
+def _rows(stream: BinaryIO, end: int, markers: tuple[bytes, ...]) -> Iterator[tuple[int, dict[str, object]]]:
+    for raw in _complete_lines(stream, end):
         if not any(marker in raw for marker in markers):
             continue
         try:
-            yield cast(object, json.loads(raw))
-        except (ValueError, UnicodeError):
+            row = transcripts.transcript_fields(raw)
+        except RecursionError:
             continue
+        if row is not None:
+            yield stream.tell() - len(raw), row
 
 
 def _complete_lines(stream: BinaryIO, end: int) -> Iterator[bytes]:
@@ -75,6 +86,43 @@ def _complete_lines(stream: BinaryIO, end: int) -> Iterator[bytes]:
             _ = stream.seek(stream.tell() - len(line))
             return
         yield line
+
+
+class QueuedDeliveryScan:
+    def __init__(self, removes_without_attachment: Iterable[str]) -> None:
+        self.unmatched_removes: set[str] = set(removes_without_attachment)
+        self.absorbed: set[str] = set(self.unmatched_removes)
+        self.attachments: set[str] = set()
+        self.pending: dict[str, list[tuple[int, QueuedNateWords]]] = {}
+
+    def delivered(self, row: dict[str, object], position: int) -> Iterator[QueuedNateWords]:
+        if command := absorbed_command(row):
+            self.absorbed.add(command)
+            if command not in self.attachments:
+                self.unmatched_removes.add(command)
+            for _, words in self.pending.pop(command, ()):
+                yield words
+            return
+        attachment = row.get("attachment")
+        if row.get("type") != "attachment" or not isinstance(attachment, dict):
+            return
+        fields = cast(dict[str, object], attachment)
+        command = fields.get("source_uuid")
+        if fields.get("type") != "queued_command" or not isinstance(command, str) or not command:
+            return
+        self.attachments.add(command)
+        self.unmatched_removes.discard(command)
+        for words in queued_turn(row):
+            if command in self.absorbed:
+                yield words
+            else:
+                self.pending.setdefault(command, []).append((position, words))
+
+    def checkpoint(self) -> QueueCheckpoint:
+        result = QueueCheckpoint(removes_without_attachment=sorted(self.unmatched_removes))
+        if self.pending:
+            result["oldest_attachment"] = min(attachments[0][0] for attachments in self.pending.values())
+        return result
 
 
 def record_queued(path: Path) -> None:
@@ -91,27 +139,29 @@ def record_queued(path: Path) -> None:
         if state is None:
             return
         start = datetime.fromisoformat(state["start"])
-        offset = state["offsets"].get(source.stem, -1)
+        session = source.stem
+        offset = state["offsets"].get(session, -1)
+        queues = state.setdefault("queues", {})
         with source.open("rb") as stream:
             size = stream.seek(0, os.SEEK_END)
             since = start if not 0 <= offset <= size else None
             if since is not None:
                 offset = 0
+                _ = queues.pop(session, None)
+            checkpoint = queues.get(session)
+            queue_start = 0 if checkpoint is None else checkpoint.get("oldest_attachment", offset)
             _ = stream.seek(offset)
-            queue_changed = False
-            for line in _complete_lines(stream, size):
-                if any(marker in line for marker in QUEUE_MARKERS):
-                    queue_changed = True
-            end = stream.tell()
-            if queue_changed:
-                # A queued attachment and its remove row can be on different sides of the offset.
-                _ = stream.seek(0)
-                rows = _rows(_complete_lines(stream, end), QUEUE_MARKERS)
-                for words in transcript_prompts(rows, all_ages=False):
-                    if (isinstance(words, QueuedNateWords) and stream.tell() > offset
-                            and (since is None or words.time >= since)):
-                        write(prompt_ledger.Entry(source.stem, words.full_text, words.time, "queued"))
-            state["offsets"][source.stem] = end
+            if queue_start == offset or any(marker in line for line in _complete_lines(stream, size)
+                                            for marker in QUEUE_MARKERS):
+                # Recover older state on the first queue change.
+                _ = stream.seek(queue_start)
+                scan = QueuedDeliveryScan(() if checkpoint is None else checkpoint["removes_without_attachment"])
+                for position, row in _rows(stream, size, QUEUE_MARKERS):
+                    for words in scan.delivered(row, position):
+                        if position >= offset and (since is None or words.time >= since):
+                            write(prompt_ledger.Entry(session, words.full_text, words.time, "queued"))
+                queues[session] = scan.checkpoint()
+            state["offsets"][session] = stream.tell()
         _save(folder, state)
 
 
@@ -127,14 +177,18 @@ def _session_files(home: Path) -> list[Path]:
     return sorted({path.resolve() for path in home.glob(".claude*/projects/*/*.jsonl")})
 
 
-def _recent_words(path: Path, since: datetime) -> tuple[list[TranscriptPrompt], int]:
-    """Read the typed and queued prompts since `since` from one file, and the offset of its last whole line."""
+def _recent_words(path: Path, since: datetime) -> tuple[list[TranscriptPrompt], int, QueueCheckpoint]:
+    """Read recent prompts and record the bounds for the next queue scan."""
     with path.open("rb") as stream:
         size = stream.seek(0, os.SEEK_END)
         _ = stream.seek(0)
-        rows = _rows(_complete_lines(stream, size), (TYPED_MARKER, *QUEUE_MARKERS))
-        found = [words for words in transcript_prompts(rows, all_ages=False) if words.time >= since]
-        return found, stream.tell()
+        scan = QueuedDeliveryScan(())
+        found: list[TranscriptPrompt] = []
+        for position, row in _rows(stream, size, (TYPED_MARKER, *QUEUE_MARKERS)):
+            found.extend(words for words in typed_turn(row)
+                         if words.time >= since and not isinstance(words, TypedCommandWords))
+            found.extend(words for words in scan.delivered(row, position) if words.time >= since)
+        return found, stream.tell(), scan.checkpoint()
 
 
 def import_recent(now: datetime, days: int = IMPORT_DAYS) -> int:
@@ -160,6 +214,7 @@ def _import(folder: Path, now: datetime, days: int) -> int:
     home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
     entries: list[prompt_ledger.Entry] = []
     offsets: dict[str, int] = {}
+    queues: dict[str, QueueCheckpoint] = {}
     for path in _session_files(home):
         if not transcripts.in_account_projects(path):
             continue
@@ -168,14 +223,14 @@ def _import(folder: Path, now: datetime, days: int) -> int:
             # A file unchanged since before the window ends with a whole line.
             offsets[path.stem] = status.st_size
             continue
-        found, offsets[path.stem] = _recent_words(path, since)
+        found, offsets[path.stem], queues[path.stem] = _recent_words(path, since)
         entries.extend(prompt_ledger.Entry(path.stem, words.full_text, words.time, "imported", now) for words in found)
     with prompt_ledger.writing(folder) as write:
         if _state(folder) is not None:
             return 0
         for entry in sorted(entries, key=lambda item: item.moment):
             write(entry)
-        _save(folder, QueuedState(start=now.isoformat(), offsets=offsets))
+        _save(folder, QueuedState(start=now.isoformat(), offsets=offsets, queues=queues))
     return len(entries)
 
 
