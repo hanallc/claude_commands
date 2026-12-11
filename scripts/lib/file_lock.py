@@ -122,6 +122,7 @@ class ExclusiveLock:
 
     def close(self) -> None:
         """Close this handle without releasing a child's inherited lock."""
+        _ = _held.pop(self.descriptor, None)
         os.close(self.descriptor)
 
     def release(self) -> None:
@@ -143,6 +144,7 @@ def take_exclusive(path: Path) -> ExclusiveLock | Literal[LockResult.BUSY]:
     except BaseException:
         os.close(descriptor)
         raise
+    _held[descriptor] = path
     return ExclusiveLock(descriptor)
 
 
