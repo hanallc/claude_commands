@@ -585,6 +585,9 @@ The gate defers stop signals from the start of settlement through the report.
 The original interrupt continues after the report.
 A completed AWS run with open settlement keeps its verdict and prints one warning on standard error.
 The stop cleanup looks up an unknown instance by client token.
+When a start falls back before it sends a launch, the worker closes its booking as `absent` at the current time.
+This close releases the spending reserve. The worker can close the booking if it prepared the token and sent no launch.
+The worker keeps the booking open when the launch record shows a request that may have reached AWS.
 Cleanup accepts a saved termination for the same booking, region, and set of instances.
 An empty lookup proves absence only if the lookup starts at or after the booking expiry.
 If the reconciler cannot read a launch journal, it prints the file path and keeps that booking open.
@@ -754,7 +757,8 @@ Before cleanup publishes, it also checks that the booking it closes still has th
 A retry keeps the first outcome for an unchanged booking.
 A history row can change only if the booking ID matches, the open booking changed, and the close revision is newer.
 A crash can leave a provisional absence in history while the booking stays open.
-The worker retries a conflicted close within the request or cleanup deadline.
+The worker tries to close an unsent booking even if the request deadline has passed.
+It retries a conflicted close within the request or cleanup deadline.
 After the deadline, the worker leaves settlement pending for reconciliation.
 The worker keeps the launch decline if settlement remains pending.
 Confirmed termination retries use the same termination evidence.
