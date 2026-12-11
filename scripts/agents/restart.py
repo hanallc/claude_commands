@@ -1304,6 +1304,9 @@ class AgentsCommand(Protocol):
 
 
 class MemberLifecycle(Protocol):
+    def observe_restart_stay(self, identity: str, pane: str, kind: Literal["claude", "codex"]) -> None: ...
+    def has_restart_failures(self) -> bool: ...
+    def restart_failure_recorded(self, identity: str, account: str) -> bool: ...
     def check_group_resume_owner(self) -> None: ...
     def pending_director_opening(self, row: staff.StaffRow
                                  ) -> code_mode.PendingDirectorOpening | code_mode.DirectorOpeningDelivery: ...
@@ -1417,6 +1420,11 @@ def stop_row(row: staff.StaffRow, client: herdr.Herdr, *, deadline: float = math
         return False
 
 
+def _claude_launch_environment(account: accounts.NamedAccount | staff.SessionHome) -> dict[str, str]:
+    """Render the Claude environment for a selected account or saved session home."""
+    return named_account_environment(account.dir if isinstance(account, accounts.NamedAccount) else account.path)
+
+
 def _saved_launch(entry: pane_record.PaneLaunch, identity: str, name: str, *,
                   record: staff.StaffSnapshot | pane_launch.StaffSnapshotRead = pane_launch.StaffSnapshotRead.CURRENT,
                   configuration: models_registry.LaunchModelConfiguration | None = None
@@ -1440,7 +1448,7 @@ def _saved_launch(entry: pane_record.PaneLaunch, identity: str, name: str, *,
     if kind == "codex":
         command = member_launch.codex_command(arguments, environment=environment, codex_home=home.path)
         return kind, command.environment, command.arguments
-    environment.update(named_account_environment(home.path))
+    environment.update(_claude_launch_environment(home))
     return kind, environment, arguments
 
 
@@ -1618,6 +1626,15 @@ def _restore_workers(row: staff.StaffRow, record: staff.StaffSnapshot, *,
             if member.id not in report.restored:
                 _ = report.failures.setdefault(member.id, (member.name, _error_reason(error)))
         result = worker.ExitCode.UNCERTAIN
+    if started_panes and stop_resume.has_restart_failures():
+        for member in members:
+            if pane := started_panes.get(member.id):
+                try:
+                    kind = pane_launch.native_kind(member)
+                    if kind == "claude" or kind == "codex":
+                        stop_resume.observe_restart_stay(member.current_session, pane, kind)
+                except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+                    _anomaly(member, f"could not confirm the restart stay: {error}")
     if reports is None:
         account = target_account if isinstance(target_account, str) else target_account.label
         WorkerRestoreReports({row.id: (parent, report)}, BulkCommand(account=account)).report()
@@ -1737,7 +1754,8 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                        if isinstance(resume_checks, DirectorResumeChecks) else _restore_workers)
 
     def finish_start(pane: str, check: DirectorResumeCheck | NoDirectorResumeChecks = NoDirectorResumeChecks.CURRENT,
-                     *, takeover_confirmed: bool = False) -> str:
+                     *, identity: str, kind: Literal["claude", "codex"], account: str,
+                     takeover_confirmed: bool = False) -> str:
         try:
             client.remember_row_tab(str(row.id), pane)
             if present:
@@ -1747,6 +1765,8 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             _anomaly(row, error)
         if isinstance(resume_checks, DirectorResumeChecks) and isinstance(check, DirectorResumeCheck):
             resume_checks.checks.append(check)
+        if stop_resume.restart_failure_recorded(identity, account):
+            stop_resume.observe_restart_stay(identity, pane, kind)
         if worker_scope is WorkerRestartScope.FOLLOW_OWNER:
             try:
                 _ = (restore_workers(row, record) if observed is None else
@@ -1762,7 +1782,8 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
     def finish_takeover(pane: str, pending: code_mode.PendingDirectorOpening,
                         check: DirectorResumeCheck | NoDirectorResumeChecks = NoDirectorResumeChecks.CURRENT) -> str:
         _finish_takeover_source(row, record, client, pending, pane, resume_checks)
-        result = finish_start(pane, check, takeover_confirmed=True)
+        result = finish_start(pane, check, identity=pending.session, kind="claude",
+                              account=accounts.claude_config_label(pending.home), takeover_confirmed=True)
         pending.confirm()
         return result
 
@@ -1862,7 +1883,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
         if isinstance(implicit, pane_launch.ImplicitClaudeHome):
             environment = configuration_environment
         elif isinstance(selected, accounts.NamedAccount):
-            environment = named_account_environment(selected.dir)
+            environment = _claude_launch_environment(selected)
             environment.update(configuration_environment)
         else:
             environment = member_launch.codex_command(codex_home=selected.home).environment
@@ -2114,7 +2135,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                                                source_pane=source_pane)
             except (OSError, ValueError, herdr_types.HerdrFailure) as error:
                 _anomaly(row, error)
-        return finish_start(result.pane, check)
+        return finish_start(result.pane, check, identity=str(row.current_session), kind=kind, account=selected.label)
 
 
 @dataclass(frozen=True)

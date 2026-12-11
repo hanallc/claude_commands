@@ -49,7 +49,7 @@ def _placement_startup_lock() -> int | None:
         os.execve(sys.executable, sys.orig_argv, environment)
 
 
-_PLACEMENT_STARTUP_LOCK = _placement_startup_lock()
+_startup_move_lock = _placement_startup_lock()
 
 try:
     with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
@@ -2109,7 +2109,7 @@ class WaitOutput:
             label = snapshot_codec.wait_line_name(blocker.get("unit", ""), blocker.get("session_name", ""),
                 blocker.get("folder", ""), what, fallback_name=cause.head_name)
             # The service omits the free-memory phrase for a blocker in place one.
-            phrase = snapshot.blocker_phrase or (records.FREE_MEMORY_WAIT if reply.text == "behind #1" else "")
+            phrase = snapshot.blocker_phrase or (records.LOCAL_MEMORY_WAIT if reply.text == "behind #1" else "")
             reasons = (records.blocking_waiter_text(label, phrase),)
         else:
             reasons = wait_reasons(snapshot)
@@ -2494,7 +2494,29 @@ def _print_placement_refusal(reason: str) -> int:
     return 2
 
 
+# The modules place-step loads after startup; the move lock covers their load, never a wait (List 617).
+PLACEMENT_MODULES = (
+    "scripts.aws_target.gate_pin", "scripts.build_hold.override_guard", "scripts.build_hold.owning_session",
+    "scripts.build_queue.admission_protocol", "scripts.build_queue.admission_records", "scripts.build_queue.placement",
+    "scripts.build_queue.step_estimator", "scripts.build_targets.build_targets", "scripts.buildlog.step_context",
+    "scripts.buildlog.store", "scripts.lib.build_steps", "scripts.lib.limit_stops", "scripts.lib.ssh_command",
+    "scripts.lint.tmp_sweep",
+)
+
+
+def _release_placement_startup_lock() -> None:
+    """Load the place-step modules, then free the checkout move lock before the first service call."""
+    global _startup_move_lock
+    if _startup_move_lock is None:
+        return
+    for module in PLACEMENT_MODULES:
+        _ = import_module(module)
+    os.close(_startup_move_lock)
+    _startup_move_lock = None
+
+
 def _place_step(args: ClientArguments, output: WaitOutput) -> int:
+    _release_placement_startup_lock()
     output.local_reason = args.local_reason or output.local_reason
     if args.command == "cancel-placement":
         from scripts.build_queue import placement, admission_records as records
@@ -2631,12 +2653,6 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
                 if args.parent_episode else placement.NormalStep(),
             route=(route := constrained_step_route(asked_route, constraints)),
             local_from_configuration=route != asked_route)
-        if _PLACEMENT_STARTUP_LOCK is not None:
-            # Load the dependencies of cancellation, socket lookup, and estimate refresh.
-            for module in ("scripts.build_queue.admission_protocol", "scripts.build_hold.override_guard",
-                           "scripts.lint.tmp_sweep"):
-                _ = import_module(module)
-            os.close(_PLACEMENT_STARTUP_LOCK)
         if args.request_file is not None:
             write_text_atomic(args.request_file, wire.encode_request(request), new_file_mode=0o600)
             return 0

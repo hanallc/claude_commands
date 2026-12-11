@@ -68,7 +68,7 @@ from scripts.build_queue.system_clock import SystemClock as SystemClock
 from scripts.lint import memory_admit as gate
 from scripts.message.owner_role import OWNER_NOT_RECORDED
 from scripts.build_hold import override_guard
-from scripts.production import staff
+from scripts.production import duty_alert, staff
 
 from scripts.buildlog import repository, store
 from scripts.lib import test_phase
@@ -553,6 +553,11 @@ def send_admission_alert(recipient: str, message: str, *, once_key: str = "") ->
     return False
 
 
+def reading_alert_recipient() -> duty_alert.Recipient:
+    """The staff row that holds the build reading alert duty (List 303, List 2578)."""
+    return duty_alert.recipient(staff.Duty.BUILD_READING_ALERTS)
+
+
 def deliver_reading_alert(sender: AdmissionAlertSend, claimed: outage_alerts.AlertClaim,
                           hold: UnreadableReadingHold, elapsed: float) -> None:
     """Send the claimed alert outside the admission pass. A switched-off alert counts as delivered."""
@@ -564,10 +569,11 @@ def deliver_reading_alert(sender: AdmissionAlertSend, claimed: outage_alerts.Ale
                "Restore the reading on natedev. Admission holds starts until the reading works.")
     delivered = False
     try:
-        if sender.send("natedev", message):
+        target = reading_alert_recipient()
+        if sender.send(target.address, target.message(message)):
             outage_alerts.delivered(claimed)
             delivered = True
-    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+    except (OSError, ValueError, subprocess.TimeoutExpired, conf.Unusable, staff.StaffUnreadable) as error:
         print(f"memory admission: reading alert failed: {error}", file=sys.stderr)
     finally:
         if not delivered:
@@ -4815,6 +4821,16 @@ class AdmissionServer:
             return self.system_reader.latest.lifetimes.get(record.episode, gate.LiveOwnerProcess())
         return self.proc.lifetime(reservation_row(record), self._live(record.owner))
 
+    def _keep_charge_use(self, episode: str, record: ReservationRecord, phase: records.TestPhaseStarted,
+                         now: float) -> None:
+        """Keep the test-phase charge this pass uses, so the history row shows it."""
+        charge = gate.test_phase_charge(phase)
+        if isinstance(record.charge_use, dict) and record.charge_use["bytes"] == charge:
+            return
+        self.reservations[episode] = replace(record, charge_use={"bytes": charge, "selected_at": now,
+            "reservation_id": record.reservation_id, "need": gate.test_phase_need_record(phase.need)})
+        self.persist()
+
     def _inputs(self, config: records.MemoryConfig, profile_rank: int, profile_share: int,
                 sweep_seconds: float) -> AdmissionPassInputs:
         now = self.clock.now()
@@ -4851,6 +4867,8 @@ class AdmissionServer:
                 with retry_cleanup(Path(record.path)):
                     self._end(episode, record.ending if not isinstance(record.ending, NotEnding) else OwnerExited())
                 continue
+            if isinstance(memory, records.MeasuredMemory) and isinstance(memory.peak_history, records.TestPhaseStarted):
+                self._keep_charge_use(episode, record, memory.peak_history, now)
             resolve_reservation_repository(row, record)
             lifetime = evidence.lifetimes.get(episode, gate.LiveOwnerProcess())
             unscoped_direct = (not record.sidecar and episode not in self.placement_requests
@@ -5420,7 +5438,7 @@ class AdmissionServer:
                         blocker_position = records.BLOCKER_EVIDENCE_UNAVAILABLE
                     blocker_phrase = records.blocking_wait_phrase(blocker.reason, waiting_steps,
                         follower_place=blocker_position, blocker_places=blocker_places)
-                    if text == "behind #1" and blocker_phrase == records.FREE_MEMORY_WAIT:
+                    if text == "behind #1" and blocker_phrase == records.LOCAL_MEMORY_WAIT:
                         blocker_phrase = ""
             reply = wire.Wait(reason, position, "" if floor_wait else label, text,
                 self._wait_snapshot(waiting, decision, inputs, config, reason, holder,
@@ -11303,6 +11321,7 @@ done
                             self._send(connection, reply)
                     if self.stopped:
                         return
+                    _notify("WATCHDOG=1")
         configuration_changed = (any(descriptor == self.config_events for descriptor, _events in ready)
                                  and self._configuration_changed())
         if self.clock.monotonic() >= self.next_config_watch_retry:
@@ -11378,11 +11397,17 @@ done
                 self.connections[descriptor] = connection
                 self.epoll.register(descriptor, select.EPOLLIN)
                 readable.append((descriptor, connection))
+        # A burst of slow requests must not hold the loop past the watchdog: the rest stay
+        # ready in the level-triggered epoll for the next turn (builds 20:11 outage).
+        turn_ends = self.clock.monotonic() + half_watchdog_seconds()
         for descriptor, connection in readable:
+            if self.clock.monotonic() >= turn_ends:
+                return
             if self.connections.get(descriptor) is connection and not connection.finished:
                 self._connection_event(connection, select.EPOLLIN)
                 if self.stopped:
                     return
+                _notify("WATCHDOG=1")
 
     def start_reader(self) -> None:
         """Start the reader when a usable configuration exists."""
@@ -11404,8 +11429,7 @@ done
     def serve_forever(self) -> None:
         self.start()
         self.start_reader()
-        watchdog = int(os.environ.get("WATCHDOG_USEC", "0"))
-        timeout = watchdog / 2_000_000 if watchdog > 0 else float("inf")
+        timeout = half_watchdog_seconds()
         while not self.stopped:
             self.run_once(timeout)
 
@@ -11459,10 +11483,15 @@ done
         self.epoll.close()
 
 
+def half_watchdog_seconds() -> float:
+    """Half the systemd watchdog interval, the longest the loop may go without a ping; no watchdog has no limit."""
+    watchdog = int(os.environ.get("WATCHDOG_USEC", "0"))
+    return watchdog / 2_000_000 if watchdog > 0 else math.inf
+
+
 def _join_within_watchdog(threads: Sequence[threading.Thread]) -> None:
     """Join each thread by one shared deadline of half the watchdog interval; without a watchdog, wait for each."""
-    watchdog = int(os.environ.get("WATCHDOG_USEC", "0"))
-    deadline = time.monotonic() + watchdog / 2_000_000 if watchdog > 0 else math.inf
+    deadline = time.monotonic() + half_watchdog_seconds()
     for thread in threads:
         thread.join(None if math.isinf(deadline) else max(0.0, deadline - time.monotonic()))
         if thread.is_alive():

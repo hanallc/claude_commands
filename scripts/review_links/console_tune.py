@@ -8,6 +8,7 @@ if __name__ == "__main__":
         pass
 
 import argparse
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -127,30 +128,43 @@ def _save_build_limit(key: str, value: str, shown_value: str) -> TuneOutcome:
     """Validate the form and report the result of the journal Save."""
     document = limits_view.LANE_SETTINGS_DOCUMENT
     read_at = time.time()
-    cells = limits_view.lane_settings(conf.read(document))
-    setting = next((item for rows in cells.values() for item in rows.values() if item.key == key), None)
-    if setting is None:
+    current_value = build_setting_value(conf.read(document), key)
+    if current_value is None:
         reason = "The live limit is unavailable or this page cannot change it."
         return TuneOutcome(Refused(reason), conf.UnavailableValue(reason))
-    live = conf.UsableLiveValue(setting.value)
+    live = conf.UsableLiveValue(current_value)
+    convert = build_value_reader(key)
     try:
-        _ = limits_view.editable_lane_count(shown_value)
+        _ = convert(shown_value)
     except ValueError:
         return TuneOutcome(Refused("Send the limit shown on the Builds page."), live, read_at)
     try:
-        number = limits_view.editable_lane_count(value)
-        _ = live_settings.editable_setting(document, key, number)
+        value = convert(value)
+        _ = live_settings.editable_setting(document, key, value)
         local_time = datetime.now(user_zone.user_zone()).strftime("%H:%M %Z")
     except (OSError, ValueError) as error:
         return TuneOutcome(Refused(str(error)), live, read_at)
-    result = publish_build_limit(key, number, shown_value, local_time)
+    result = publish_build_limit(key, value, shown_value, local_time)
     if isinstance(result, BuildLimitChanged):
         return TuneOutcome(SaveConflict(CHANGED_LIMIT), conf.UsableLiveValue(result.value), result.read_at)
     read_at = time.time()
-    current = conf.read(document).origin(key, limits_view.editable_lane_count)
+    current = conf.read(document).origin(key, convert)
     if isinstance(current, conf.RecoveredValue):
         current = conf.UnavailableValue(current.reason)
     return TuneOutcome(result, current, read_at)
+
+
+def build_setting_value(config: conf.ConfigRead, key: str) -> str | None:
+    """Return the live value of a setting the Builds page can save."""
+    if key.startswith("enabled."):
+        switch = limits_view.target_switches(config).get(key.removeprefix("enabled."))
+        return switch.value if switch is not None and switch.editable else None
+    cells = limits_view.lane_settings(config)
+    return next((setting.value for rows in cells.values() for setting in rows.values() if setting.key == key), None)
+
+
+def build_value_reader(key: str) -> Callable[[str], str]:
+    return limits_view.switch_value if key.startswith("enabled.") else limits_view.editable_lane_count
 
 
 class BuildLimitChanged(Exception):
@@ -165,9 +179,11 @@ class BuildLimitChanged(Exception):
 def stage_build_limit(key: str, value: str, shown_value: str, local_time: str) -> None:
     """Compare the displayed value at the journal and publish the accepted change."""
     document = limits_view.LANE_SETTINGS_DOCUMENT
+    convert = build_value_reader(key)
 
     def check_displayed(current: str) -> None:
-        if int(limits_view.editable_lane_count(current)) != int(shown_value):
+        observed, displayed = convert(current), convert(shown_value)
+        if (observed != displayed if key.startswith("enabled.") else int(observed) != int(displayed)):
             raise BuildLimitChanged(current, time.time())
 
     def describe(current: str) -> str:
@@ -197,7 +213,7 @@ def publish_build_limit(key: str, value: str, shown_value: str,
         observed = done.stdout.split()
         if len(observed) == 2:
             try:
-                value = limits_view.editable_lane_count(observed[0])
+                value = build_value_reader(key)(observed[0])
                 read_at = float(observed[1])
             except ValueError:
                 return SaveFailed("The journal did not report the current limit and read time.")
@@ -281,11 +297,11 @@ def build_limit_main(argv: list[str]) -> int:
     _ = parser.add_argument("local_time")
     try:
         args = parser.parse_args(argv, namespace=BuildLimitArguments())
-        cells = limits_view.lane_settings(conf.read(limits_view.LANE_SETTINGS_DOCUMENT))
-        if not any(setting.key == args.key for rows in cells.values() for setting in rows.values()):
+        if build_setting_value(conf.read(limits_view.LANE_SETTINGS_DOCUMENT), args.key) is None:
             raise conf.Unusable("The live limit is unavailable or this page cannot change it.")
+        convert = build_value_reader(args.key)
         for value in (args.value, args.shown_value):
-            _ = limits_view.editable_lane_count(value)
+            _ = convert(value)
         if not args.local_time.strip() or len(args.local_time.splitlines()) != 1:
             raise conf.Unusable("The local time must fit on one line.")
         if platform.system() == "Darwin":
