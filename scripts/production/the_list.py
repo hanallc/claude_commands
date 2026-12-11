@@ -125,6 +125,8 @@ class ListChip(StrEnum):
     DELIVERED = "delivered"
     CLOSED = "closed"
     PARKED = "parked"
+    # List 2519: a Scheduled item waits for its start time. It is rare, so its chip comes last.
+    SCHEDULED = "scheduled"
 
     @property
     def label(self) -> str:
