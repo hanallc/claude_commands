@@ -40,7 +40,7 @@ PROMPT = "user-prompt-submit-conversation-pause.py"
 # keeps no import. Import the hook work's modules once, so that each worker gets them at no cost.
 HOOK_WORK_MODULES = (
     "scripts.direct.progress_history", "scripts.hooks.compaction_marker", "scripts.hooks.conversation_pause",
-    "scripts.hooks.goal_card", "scripts.hooks.idle_update", "scripts.hooks.mac_files", "scripts.hooks.pause_record",
+    "scripts.hooks.goal_card", "scripts.hooks.mac_files", "scripts.hooks.pause_record",
     "scripts.hooks.review_hold_delivery", "scripts.message.review_hold",
 )
 

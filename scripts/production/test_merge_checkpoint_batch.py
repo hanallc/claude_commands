@@ -2589,21 +2589,10 @@ class MergeGroupBatchTests(GroupBatchFixture):
         self.assertEqual(results[beta.commit]["state"], "stopped")
         self.assertEqual(results[beta.commit].get("group_id"), group.group_id)
 
-    def test_direct_batch_requires_exact_queue_approval_before_claim(self) -> None:
+    def test_direct_batch_claims_rows_with_no_go(self) -> None:
+        # nate, Dec 11 (List 2467): no row waits for a producer go before its claim and test run.
         alpha, beta = self.row("alpha", 1), self.row("beta", 2)
         self.queue_rows(alpha, beta, approved_by=None)
-        with self.gate(lambda _: self.red()):
-            result = self.batch(alpha, beta, approve=False)
-        self.assertEqual(result.returncode, 1, self.last_batch_output)
-        refusal, = [line for line in result.stdout.splitlines() if "Unapproved checkpoints" in line]
-        for row in (alpha, beta):
-            self.assertIn(row.commit, refusal)
-        self.assertEqual(self.gates, [])
-        self.assertEqual(list((Path(self.env["GATE_STATE_DIR"]) / "groups").rglob("g-*.json")), [])
-
-        with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
-            for row in (alpha, beta):
-                land_queue.approve(f"{row.unit} 2", row.commit, "fixture-producer")
 
         def gate(_: GroupGateCall) -> tuple[int, str]:
             group = self.group()
@@ -2617,7 +2606,7 @@ class MergeGroupBatchTests(GroupBatchFixture):
             result = self.batch(alpha, beta, approve=False)
         self.assertEqual(result.returncode, 0, self.last_batch_output)
         self.assertEqual([(member.approved_by, member.approved_commit) for member in self.group().members],
-                         [("fixture-producer", row.commit) for row in (alpha, beta)])
+                         [("", "") for _ in (alpha, beta)])
 
     def test_missing_list_item_releases_an_unstarted_claim(self) -> None:
         alpha = self.row("alpha", 1)
