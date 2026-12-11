@@ -165,7 +165,7 @@ from scripts.production.gate_modules import GateRefused
 from scripts.production.investigation import ListDestination
 from scripts.production.land_queue import BlockingCause as BlockingCause, FiledBlockingItem
 from scripts.worktree import worktree_records, worktrees
-from scripts.lib import land_main, main_publish, main_push_lock, origin_deletion, process_group, scratch, waiting_rows
+from scripts.lib import land_main, main_publish, main_push_lock, origin_deletion, process_group, process_stop, scratch, waiting_rows
 from scripts.lib.main_push_lock import merge_lock
 from scripts.lib.main_sync import IN_PROGRESS
 from scripts.production.showrunners import owner_for
@@ -2509,6 +2509,15 @@ class GateScope:
     unit: str
     prefix: tuple[str, ...]
 
+    def environment(self, environment: Mapping[str, str]) -> dict[str, str]:
+        """The gate environment. A gate in its own scope is outside the caller's run slice, so it drops that slice.
+
+        The AWS gate controller refuses a caller whose run slice names a slice that does not hold it.
+        """
+        if not self.unit:
+            return dict(environment)
+        return {key: value for key, value in environment.items() if key != process_stop.DETACHED_SLICE_ENV}
+
 
 def gate_scope(merge_head: str) -> GateScope:
     """Start the gate in its own scope under builds.slice, so the end of the caller's run does not stop it.
@@ -2575,7 +2584,7 @@ def start_gate(request: MergeRequest, paths: tuple[str, ...], merge_head: str, t
                         [*scope.prefix,
                          PYTHON, str(Path(__file__).with_name("bump_gate.py").resolve()), "--record", str(path)],
                         cwd=request.production.checkout, stdin=subprocess.DEVNULL,
-                        stdout=output, stderr=subprocess.STDOUT, start_new_session=True, env=environment,
+                        stdout=output, stderr=subprocess.STDOUT, start_new_session=True, env=scope.environment(environment),
                     )
                     record["scope"] = scope.unit
                     record["pid"] = process.pid
@@ -5091,9 +5100,12 @@ def _resume_group_base(batch: _GroupBatch, group: merge_group_record.GroupRecord
     base = _integrate_group_main(batch.production, base, main)
     scope = _group_scope(batch, group, main, base)
     group = _reopen_provisional_ancestor_rows(group)
+    unmerged = _unmerged_rows(checkout, group, base)
     if restart:
         group = group.restart_gate(replace(inputs, start_tip=base), _saved_member_inputs(batch, group), scope,
-                                   upstream_commit=published, resolve=_message_changed_rows(batch, group))
+                                   upstream_commit=published, resolve=_message_changed_rows(batch, group),
+                                   unmerged=unmerged)
+        _write_unmerged_logs(group, base, unmerged)
         return _save_missing_member_items(batch, group, base)
     if keep_plan:
         group = group.update_member_inputs(_saved_member_inputs(batch, group, keep_items=True))
@@ -5104,7 +5116,42 @@ def _resume_group_base(batch: _GroupBatch, group: merge_group_record.GroupRecord
     if group.plan is None:
         return group.begin(merge_group_record.Step.PLANNING, main_commit=main, base_commit=base, scope=scope, hold=None,
                            upstream_commit=published)
-    return group.resume_plan(main, base, scope, upstream_commit=published)
+    group = group.resume_plan(main, base, scope, upstream_commit=published, unmerged=unmerged)
+    _write_unmerged_logs(group, base, unmerged)
+    return group
+
+
+def _unmerged_rows(checkout: Path, group: merge_group_record.GroupRecord, base: str) -> dict[str, str]:
+    """List 2467: each pending row commit that does not merge on the base by itself, with the merge-tree output.
+
+    A main check has no rows, so its preparation finds no conflict. This check runs at each main move instead.
+    """
+    unmerged: dict[str, str] = {}
+    for member in group.members:
+        if member.outcome is not merge_bisect.Outcome.PENDING or member.row.commit in unmerged:
+            continue
+        checked = git(checkout, "merge-tree", "--write-tree", "--name-only", base, member.row.commit)
+        if checked.returncode == 1:
+            unmerged[member.row.commit] = failure_detail(checked)
+        else:
+            _ = good(checked, "merge check")
+    return unmerged
+
+
+def _write_unmerged_logs(group: merge_group_record.GroupRecord, base: str, unmerged: Mapping[str, str]) -> None:
+    """Write the log of each conflict that the main move recorded, so its return names the merge-tree output."""
+    if group.plan is None:
+        return
+    for conflict in group.plan.conflicts:
+        if not conflict.alone or conflict.base_commit != base or len(conflict.row_commits) != 1:
+            continue
+        commit, = conflict.row_commits
+        log = _group_log(group, group.conflict_run_id(conflict))
+        if commit not in unmerged or log.exists():
+            continue
+        log.parent.mkdir(parents=True, exist_ok=True)
+        _ = log.write_text(f"Merge check on main move: {commit} on {base} alone exit=1\n{unmerged[commit]}\n",
+                           encoding="utf-8")
 
 
 def _remove_group_entries(batch: _GroupBatch, group: merge_group_record.GroupRecord) -> None:

@@ -11332,6 +11332,7 @@ done
                             self._send(connection, reply)
                     if self.stopped:
                         return
+                    _notify("WATCHDOG=1")
         configuration_changed = (any(descriptor == self.config_events for descriptor, _events in ready)
                                  and self._configuration_changed())
         if self.clock.monotonic() >= self.next_config_watch_retry:
@@ -11407,11 +11408,17 @@ done
                 self.connections[descriptor] = connection
                 self.epoll.register(descriptor, select.EPOLLIN)
                 readable.append((descriptor, connection))
+        # A burst of slow requests must not hold the loop past the watchdog: the rest stay
+        # ready in the level-triggered epoll for the next turn (builds 20:11 outage).
+        turn_ends = self.clock.monotonic() + half_watchdog_seconds()
         for descriptor, connection in readable:
+            if self.clock.monotonic() >= turn_ends:
+                return
             if self.connections.get(descriptor) is connection and not connection.finished:
                 self._connection_event(connection, select.EPOLLIN)
                 if self.stopped:
                     return
+                _notify("WATCHDOG=1")
 
     def start_reader(self) -> None:
         """Start the reader when a usable configuration exists."""
@@ -11433,8 +11440,7 @@ done
     def serve_forever(self) -> None:
         self.start()
         self.start_reader()
-        watchdog = int(os.environ.get("WATCHDOG_USEC", "0"))
-        timeout = watchdog / 2_000_000 if watchdog > 0 else float("inf")
+        timeout = half_watchdog_seconds()
         while not self.stopped:
             self.run_once(timeout)
 
@@ -11488,10 +11494,15 @@ done
         self.epoll.close()
 
 
+def half_watchdog_seconds() -> float:
+    """Half the systemd watchdog interval, the longest the loop may go without a ping; no watchdog has no limit."""
+    watchdog = int(os.environ.get("WATCHDOG_USEC", "0"))
+    return watchdog / 2_000_000 if watchdog > 0 else math.inf
+
+
 def _join_within_watchdog(threads: Sequence[threading.Thread]) -> None:
     """Join each thread by one shared deadline of half the watchdog interval; without a watchdog, wait for each."""
-    watchdog = int(os.environ.get("WATCHDOG_USEC", "0"))
-    deadline = time.monotonic() + watchdog / 2_000_000 if watchdog > 0 else math.inf
+    deadline = time.monotonic() + half_watchdog_seconds()
     for thread in threads:
         thread.join(None if math.isinf(deadline) else max(0.0, deadline - time.monotonic()))
         if thread.is_alive():

@@ -537,9 +537,16 @@ A closed journal prevents a late worker from reserving spend or starting a box.
 Queue recovery makes no AWS call.
 A booking without a saved launch request can close while the journal lock excludes workers.
 A request has one current AWS dispatch across worktrees.
-A repeat can start cleanup after the earlier caller ends if the queue grants a slot.
-An open booking can block the grant until the recovery fix lands.
-The repeat launches only after the ledger records the release and the journal confirms closure.
+A second caller waits in its own process and uses the current caller's verified result.
+The caller waits at `result_poll_s` intervals for up to the gate request lifetime.
+It releases the request lock and waits outside the checkout controller lock.
+`cloud_gate.py --check-request JOURNAL CLAIM_ID` checks the holder identity and result in the saved dispatch.
+The queue removes the journal after it forgets the ended episode.
+The waiter keeps the result path from its last journal read.
+A removed journal then gives the saved result, or `ended with no result`, and the second caller claims.
+`--result-file PATH` gives `--check-request` the saved result to read when the journal is gone.
+The second caller can start cleanup after the current caller exits.
+It launches only if the current caller has no result and the journal confirms closure.
 The queue syncs the ledger directory before it records closure.
 If AWS might have accepted a launch, the worker keeps its first token until it confirms the result.
 An open reservation or an unconfirmed launch keeps the assignment current until local records confirm its end.

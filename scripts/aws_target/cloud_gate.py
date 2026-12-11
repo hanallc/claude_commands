@@ -3225,6 +3225,8 @@ def run(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: fl
     try:
         outcome = run_cloud(repo, mode=mode, full=full, module_time_limit_s=module_time_limit_s,
                             selected=selected, service=service, attempt=attempt, type_dirs=type_dirs)
+    except gate.AwsGateLaunchPending:
+        raise
     except (OSError, ValueError, KeyError, TypeError, AwsUnavailable, subprocess.SubprocessError,
             GateRefused, affected_modules.GraphError) as error:
         if isinstance(dispatch, AssignedCloudGate) and isinstance(dispatch.outcome, CloudCompleted):
@@ -3260,21 +3262,11 @@ def cloud_attempt_slot(repo: Path, sidecar: Path, attempt: CloudAttempt,
     return cloud_reservation(repo, sidecar, attempt.mode, gate_job=gate_job)
 
 
-def reconcile_previous_dispatch(binding: gate_dispatch.GateDispatchBinding, service: Callable[[Sequence[str]], int]) -> bool:
+def reconcile_previous_dispatch(record: gate_dispatch.GateDispatchRecord, service: Callable[[Sequence[str]], int]) -> bool:
     """Use the saved journal to reconcile an ended caller's bookings."""
+    binding = record.binding
     journal = gate_dispatch.GateDispatchJournal(binding.journal)
-    try:
-        record = journal.read()
-    except FileNotFoundError:
-        # The queue removes a journal only after it forgets the closed episode.
-        return True
-    if record.binding != binding:
-        raise ledger.LedgerUnavailable('The saved AWS request names a different dispatch')
-    if journal.previous_dispatch_closed(binding):
-        return True
     holder = record.holder
-    if not _dispatch_holder_ended(holder):
-        return False
     for folder in record.folders:
         recover_attempt_controllers(folder)
     if not isinstance(journal.settle(binding.claim, holder), placement.DispatchPathPending):
@@ -3293,24 +3285,94 @@ def reconcile_previous_dispatch(binding: gate_dispatch.GateDispatchBinding, serv
     return not isinstance(journal.settle(binding.claim, holder), placement.DispatchPathPending)
 
 
+@dataclass(frozen=True)
+class AwsGateRequestWait:
+    claim_id: str
+    record_path: Path
+    # The queue removes the journal of a closed dispatch, so the waiter keeps the result path (List 2718).
+    result_path: Path | None = None
+
+
+def _saved_aws_gate_result(path: Path | None) -> CloudCompleted | None:
+    if path is None:
+        return None
+    with suppress(FileNotFoundError):
+        result = read(path).get('result')
+        if result is not None:
+            return CloudCompleted(gate_box.decode_run(result))
+    return None
+
+
+def check_aws_gate_request(state: AwsGateRequestWait) -> tuple[
+        AwsGateRequestWait, gate_dispatch.GateDispatchRecord | None,
+        CloudCompleted | Literal['still live', 'ended with no result']]:
+    """Check the saved holder and its result without taking a lock."""
+    journal = gate_dispatch.GateDispatchJournal(state.record_path)
+    try:
+        record = journal.read()
+        ended = record.state != 'prelaunch' or _dispatch_holder_ended(record.holder)
+        if ended and record.state == 'prelaunch':
+            # Read the final folder list after the caller exits.
+            record = journal.read()
+    except FileNotFoundError:
+        # A removed journal names a closed dispatch; only its saved result remains.
+        saved = _saved_aws_gate_result(state.result_path)
+        return state, None, 'ended with no result' if saved is None else saved
+    if record.binding.claim.claim_id != state.claim_id:
+        raise ledger.LedgerUnavailable('The saved AWS request names a different dispatch')
+    if record.folders:
+        state = replace(state, result_path=record.folders[0].parent / f'{state.claim_id}.json')
+    saved = _saved_aws_gate_result(state.result_path)
+    if saved is not None:
+        return state, record, saved
+    return state, record, 'ended with no result' if ended else 'still live'
+
+
+def wait_for_aws_gate_result(state: AwsGateRequestWait, service: Callable[[Sequence[str]], int],
+                             deadline: float, poll_s: float) -> CloudCompleted | None:
+    """Wait for a verdict or for the prior dispatch to close."""
+    while True:
+        state, record, outcome = check_aws_gate_request(state)
+        if isinstance(outcome, CloudCompleted):
+            return outcome
+        if outcome == 'ended with no result' and (
+                record is None or record.state != 'prelaunch' or reconcile_previous_dispatch(record, service)):
+            return None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise gate.AwsGateLaunchPending('The gate request expired while the earlier AWS dispatch was open')
+        time.sleep(min(poll_s, remaining))
+
+
 def claim_aws_gate_request(dispatch: AssignedCloudGate, identity: dict[str, object],
-                           service: Callable[[Sequence[str]], int]) -> bool:
-    """Keep one current dispatch for this request across checkouts."""
+                           service: Callable[[Sequence[str]], int]) -> CloudCompleted | None:
+    """Claim the request or receive the current holder's verdict."""
     key = sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     path = dispatch.journal.path.parent / f'aws-gate-request-{key}.json'
-    with exclusive(path.with_suffix('.lock'), wait=False) as access:
-        if access is LockResult.BUSY:
-            return False
-        try:
-            prior = gate_dispatch.GateDispatchBinding.read(path)
-        except FileNotFoundError:
-            pass
-        else:
-            if prior.claim != dispatch.binding.claim and not reconcile_previous_dispatch(prior, service):
-                return False
-        save(path, ledger.mapping(snapshot_codec.snapshot_value(dispatch.binding)))
-    dispatch.request = path
-    return True
+    values = settings()
+    deadline = time.monotonic() + values.whole('lifetime_minutes') * 60
+    poll_s = values.number('result_poll_s')
+    while True:
+        with exclusive(path.with_suffix('.lock')):
+            try:
+                prior = gate_dispatch.GateDispatchBinding.read(path)
+            except FileNotFoundError:
+                prior = None
+            if (prior is None or prior.claim == dispatch.binding.claim
+                    or gate_dispatch.GateDispatchJournal(prior.journal).previous_dispatch_closed(prior)):
+                save(path, ledger.mapping(snapshot_codec.snapshot_value(dispatch.binding)))
+                dispatch.request = path
+                return None
+        state = AwsGateRequestWait(prior.claim.claim_id, prior.journal)
+        outcome = wait_for_aws_gate_result(state, service, deadline, poll_s)
+        if outcome is not None:
+            return outcome
+
+
+def save_aws_gate_result(current: Path, dispatch: AssignedCloudGate) -> None:
+    # The caller may have a verified result even if the buildlog import fails.
+    if isinstance(dispatch.outcome, CloudCompleted):
+        save(current, {**read(current), 'result': gate_box.encode_run(dispatch.outcome.run)})
 
 
 def release_aws_gate_request(dispatch: AssignedCloudGate) -> None:
@@ -3417,7 +3479,9 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
         return CloudDeclined(key_refusal.REFUSED_REASON, 'aws_closed')
     dispatch = attempt.dispatch
     root = Path(gate.checked_git(repo, 'rev-parse', '--path-format=absolute', '--git-path', 'cloud-gates'))
-    with control_lock(root):
+    with ExitStack() as locks:
+        if not isinstance(dispatch, AssignedCloudGate):
+            _ = locks.enter_context(control_lock(root))
         current = root / 'current.json'
         if not (attempt.directory / 'gate-deployment.json').exists() and (
                 isinstance(dispatch, AssignedCloudGate) or not current.exists()):
@@ -3430,9 +3494,13 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                                       'modules': list(selected.paths) if isinstance(selected, gate.TreeSelection) else 'all',
                                       'selection_tree': selected.tree if isinstance(selected, gate.TreeSelection) else 'all'}
         if isinstance(dispatch, AssignedCloudGate):
-            if not claim_aws_gate_request(dispatch, identity, service):
-                return CloudDeclined('The previous AWS dispatch for this gate remains current')
+            shared = claim_aws_gate_request(dispatch, identity, service)
+            if shared is not None:
+                dispatch.outcome = shared
+                return shared
+            _ = locks.enter_context(control_lock(root))
             current = root / f'{dispatch.binding.claim.claim_id}.json'
+            _ = locks.callback(save_aws_gate_result, current, dispatch)
         submit = partial(run_cloud_request, repo, root, mode=mode, full=full,
                          module_time_limit_s=module_time_limit_s, service=service, attempt=attempt)
         outcome = submit(current, identity, selected=selected, type_dirs=type_dirs)
@@ -3906,14 +3974,30 @@ def main() -> int:
     _ = group.add_argument('--worker', type=Path)
     _ = group.add_argument('--cleanup', type=Path)
     _ = group.add_argument('--reconcile', action='store_true')
-    _ = parser.add_argument('--directory', required=True, type=Path)
+    _ = group.add_argument('--check-request', nargs=2, metavar=('JOURNAL', 'CLAIM_ID'),
+                           help='print the state of the saved request holder')
+    _ = parser.add_argument('--result-file', type=Path,
+                            help='with --check-request: the saved result to read when the journal is gone')
+    _ = parser.add_argument('--directory', type=Path)
     _ = parser.add_argument('--sidecar', type=Path, help='required with --worker and --cleanup')
-    _ = parser.add_argument('--settings', type=Path, default=account_settings_path())
+    _ = parser.add_argument('--settings', type=Path)
     _ = parser.add_argument('--placement-journal', type=Path)
     _ = parser.add_argument('--cleanup-submission', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
-    directory = cast(Path, args.directory)
-    settings_path = cast(Path, args.settings)
+    check = cast(list[str] | None, args.check_request)
+    if check is not None:
+        record_path, claim_id = check
+        try:
+            _, _, outcome = check_aws_gate_request(
+                AwsGateRequestWait(claim_id, Path(record_path), cast(Path | None, args.result_file)))
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            parser.error(str(error))
+        print('result ready' if isinstance(outcome, CloudCompleted) else outcome)
+        return 0
+    directory = cast(Path | None, args.directory)
+    if directory is None:
+        parser.error('the following arguments are required: --directory')
+    settings_path = cast(Path | None, args.settings) or account_settings_path()
     sidecar = cast(Path | None, args.sidecar)
     reconcile = cast(bool, args.reconcile)
     if sidecar is None and not reconcile:
