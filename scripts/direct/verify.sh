@@ -2862,6 +2862,8 @@ fi
 tree_key() {
     local words=("$CMD" "${ARGS[@]}") names=() name scope=() key_options=() scripts=()
     local option content=0 LINT_CODE_FILES
+    local metadata_input=/dev/null
+    if [[ -r "${GATE_METADATA_FILE:-}" ]]; then metadata_input=$GATE_METADATA_FILE; fi
     for option in "$@"; do
         if [[ "$option" == --tree-content ]]; then content=1; else key_options+=("$option"); fi
     done
@@ -2905,7 +2907,7 @@ tree_key() {
     VERIFY_TEST_BUILD_INPUTS_FILE="${HOLD_WAIT_DIR:+$HOLD_WAIT_DIR/test-build-inputs}" \
     verify_helper --stdin "$TREE_WATCH_SCRIPT" --key ${key_options[@]+"${key_options[@]}"} ${scope[@]+"${scope[@]}"} ${scripts[@]+"${scripts[@]}"} -- "${words[@]}" \
         3< <(printf '%s\0' ${VERIFY_USER_ENVIRONMENT[@]+"${VERIFY_USER_ENVIRONMENT[@]}"}) \
-        < "${GATE_METADATA_FILE:-/dev/null}" 2>/dev/null || true
+        < "$metadata_input" 2>/dev/null || true
 }
 
 set_verdict_keys() {
@@ -3013,7 +3015,8 @@ start_tree_watch() {
     TREE_WATCH_DIR="$(verify_helper "$BUILD_FOLDERS_SCRIPT" tool --tool verify-tree --owner-pid "$$")"
     set_verdict_keys --watch-start "$TREE_WATCH_DIR/start"
     [[ -s "$TREE_WATCH_DIR/start" ]] || { remove_tree_watch; return 0; }
-    local scope=()
+    local scope=() metadata_input=/dev/null
+    if [[ -r "${GATE_METADATA_FILE:-}" ]]; then metadata_input=$GATE_METADATA_FILE; fi
     if [[ "$CMD" == test ]]; then if [[ -n "${ARGS[0]}" ]]; then scope=(--package "${ARGS[0]}"); fi; fi
     trap 'cancel_tree_run' USR2
     (
@@ -3021,7 +3024,7 @@ start_tree_watch() {
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
         exec "$PY" "$TREE_WATCH_SCRIPT" "$TREE_WATCH_DIR/start" "$TREE_WATCH_DIR/fired" "$$" --signal-parent \
             ${scope[@]+"${scope[@]}"} --
-    ) < "${GATE_METADATA_FILE:-/dev/null}" >/dev/null 2>&1 &
+    ) < "$metadata_input" >/dev/null 2>&1 &
     TREE_WATCH_PID=$!
 }
 

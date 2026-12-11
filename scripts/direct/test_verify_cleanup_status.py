@@ -167,6 +167,7 @@ initialize_step_record() {{ :; }}
 note_event() {{ :; }}
 cache_lookup() {{ LOOKUP_STATUS=0; printf 'verify.sh: recorded pass\\n'; }}
 HOLD_WAIT_DIR=$1 HOLD_WAITER_PID="" MAC_ONLY=0 BUILD_FOLDERS_SCRIPT=build_folders.py
+CMD=lint ARGS=(sample)
 """
         script += hold_trap_and_lookup() + "printf 'no cached exit\\n'\n"
         return run_bash(script, str(temporary_folder(self)))

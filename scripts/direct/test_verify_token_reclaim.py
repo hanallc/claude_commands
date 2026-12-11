@@ -86,10 +86,10 @@ BOARD_HELPER=$1 BOARD_DIR=$2 BOARD_SLOT=holder
 TOKEN_HELD=1 TOKEN_HOLD_S=120 TOKEN_RENEW_S=60
 # The renewer must leave the caller's memory behind.
 printf -v caller_data '%*s' 8388608 ''
-bash "$BOARD_HELPER" acquire "$BOARD_DIR" "$BOARD_SLOT" cargo --pid $$ --hold 120
+bash "$BOARD_HELPER" acquire "$BOARD_DIR" "$BOARD_SLOT" cargo --pid $$ --hold 120 >/dev/null
 start_token_renewer
 wait "$TOKEN_RENEWER_PID"
-bash "$BOARD_HELPER" release "$BOARD_DIR" "$BOARD_SLOT" cargo --pid $$
+bash "$BOARD_HELPER" release "$BOARD_DIR" "$BOARD_SLOT" cargo --pid $$ >/dev/null
 ''')
         result = subprocess.run(["bash", "-e", str(harness), str(BOARD), str(self.root / "board")],
                                 cwd=self.root, env={**self.environment, "BASH_ENV": str(gate)},
