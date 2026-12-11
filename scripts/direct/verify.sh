@@ -4810,22 +4810,20 @@ wait_for_placement() {
     local -a request=("$PY" "$LOCAL_RELEASE_WAIT_SCRIPT" "${BUILD_TARGETS_POLL_S:-15}" "$BUILDLOG_CALL_ID"
                      "$PLACEMENT_EPISODE" "$wait_kind" "$wait_target")
     if [[ -n "$release_file" ]]; then
-        local monitor=0 out err ready
+        local monitor=0
         local placement_previous_job_pid=${!:-}
-        # The supervisor records the exit status after Verify execs into wait.sh.
-        exec {out}>&1 {err}>&2
+        # Start a job with its own group so Stop reaches the supervisor and its child.
         PLACEMENT_CLIENT_ACTIVE=1
         [[ $- != *m* ]] || monitor=1
         set -m
-        exec {ready}< <(
+        (
             [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-            exec "$BASH" "$VERIFY_START_DIR/verify_wait_child.sh" "$release_file" 0 "$out" "$err" "${request[@]}"
-        )
+            exec "$BASH" "$VERIFY_START_DIR/verify_wait_child.sh" "$release_file" 0 3 4 "${request[@]}" \
+                3>&1 4>&2 >/dev/null
+        ) <&0 &
         HOLD_WAITER_PID=$!
         if [[ "$monitor" == 0 ]]; then set +m; fi
-        IFS= read -r -u "$ready" _ || status=$?
-        exec {ready}<&- {out}>&- {err}>&-
-        if (( status == 0 )) && [[ ! -s "$release_file" ]]; then
+        if [[ ! -s "$release_file" ]]; then
             exec_verify_wait placement-release "$HOLD_WAITER_PID" "$release_file" || true
         fi
         wait "$HOLD_WAITER_PID" || status=$?
