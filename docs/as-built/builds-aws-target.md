@@ -567,6 +567,35 @@ The ledger can confirm termination after finding the instance by its launch toke
 Only a Spot log tied to the run's launch and source can supply passed modules to the next box.
 The route checks the attempt, commit, and tree again before it restores saved passes.
 The final fallback row includes the interruption count when retries or capacity choices end.
+
+### Short gate controller commands
+
+List 2710 part 1 adds commands that tests can run separately.
+The AWS user unit still starts `--worker`.
+The commands share the launch, observation, and termination logic of that worker.
+Use the worker's `--directory`, `--sidecar`, `--settings`, and placement journal arguments with the short commands.
+
+| Command | Effect | Exit status |
+| --- | --- | --- |
+| `cloud_gate.py --launch FOLDER` | Reserve spend, upload the inputs, launch the box, and save `poll-state.json`. | `0` to poll, `1` for a launch decline, or `11` if observation setup fails after launch. |
+| `cloud_gate.py --step FOLDER` | Read the saved state, observe the box and artifacts once, and save the updated state. | `0` to continue, `10` for a result, `11` for a lost box, or `12` at a deadline. |
+| `cloud_gate.py --finish FOLDER` | Publish `outcome.json` for the caller to import, terminate the box, and close its booking. | `0` when cleanup is confirmed, or `1` while cleanup is pending. |
+| `cloud_gate.py --cleanup FOLDER` | Clean up after a stop and write the receipt when cleanup is confirmed. | `0` when cleanup is confirmed, or `1` while cleanup is pending. |
+
+The launch records the parent process as the booking owner so the booking stays live between commands.
+The state file holds the deadlines, observation times, ETags, outage times, retry evidence, and outcome.
+The controller replaces the file atomically after each step.
+Finish writes the same invocation receipt as stop cleanup after it confirms the booking has closed.
+
+Run `busybox sh scripts/aws_target/gate_poll.sh FOLDER` with the same worker arguments after launch.
+The shell reads the intervals through `--poll-config` once.
+It uses `curl --aws-sigv4` to list the run's artifacts every `result_poll_s` seconds.
+It starts a step when an ETag changes or the next check is due.
+The next check follows `instance_check_s` and can move earlier for a saved deadline.
+The shell returns the terminal step status to its caller.
+Each curl call reads the `build-scaler` profile from `AWS_SHARED_CREDENTIALS_FILE` through a pipe.
+The shell sends the curl response only to the ETag comparison.
+
 An assigned gate exits 79 when the journal confirms no launch.
 It exits 75 when a known machine fault prevents a verdict and the AWS assignment cannot retry.
 A checkpoint without replacement placement stays blocked.

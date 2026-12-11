@@ -9,16 +9,17 @@ import argparse
 import ast
 from collections.abc import Callable, Generator, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
-from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext, suppress
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext, redirect_stdout, suppress
 from copy import copy
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
-from enum import StrEnum
+from enum import IntEnum, StrEnum
 from functools import cache, partial
 from hashlib import sha256
 from itertools import chain
 import json
+from math import ceil
 import os
 from pathlib import Path
 import re
@@ -552,18 +553,27 @@ def write_launch_row(directory: Path, row: dict[str, object], *, gate_job: StepJ
     return True
 
 
+@dataclass
+class _GateTimingState:
+    started_at: float
+    calls: list[ledger.GateAwsCliCall] = field(default_factory=list)
+    steps: list[ledger.GateLocalStep] = field(default_factory=list)
+    cost_locks: list[ledger.GateCostLedgerLock] = field(default_factory=list)
+
+
 class _GateAttemptCliTimings:
     """Keep an attempt's timings until its next launch record."""
 
-    def __init__(self, book: ledger.CostLedger, request: dict[str, object], clock: Callable[[], float]) -> None:
+    def __init__(self, book: ledger.CostLedger, request: dict[str, object], clock: Callable[[], float],
+                 saved: _GateTimingState | None = None) -> None:
         self.book: ledger.CostLedger = book
         self.attempt: str = ledger.text(request, 'attempt')
         self.gate_job: StepJob | GateJobNotRecorded = _saved_gate_job(request)
         self.clock: Callable[[], float] = clock
-        self.started_at: float = clock()
-        self._pending: list[ledger.GateAwsCliCall] = []
-        self._steps: list[ledger.GateLocalStep] = []
-        self._cost_locks: list[ledger.GateCostLedgerLock] = []
+        self.saved: _GateTimingState = saved if saved is not None else _GateTimingState(clock())
+        self._pending: list[ledger.GateAwsCliCall] = self.saved.calls
+        self._steps: list[ledger.GateLocalStep] = self.saved.steps
+        self._cost_locks: list[ledger.GateCostLedgerLock] = self.saved.cost_locks
 
     @contextmanager
     def step(self, name: str) -> Generator[None]:
@@ -606,7 +616,7 @@ class _GateAttemptCliTimings:
     def append(self, row: dict[str, object]) -> None:
         # Only the worker removes calls. Keep calls that complete during this append.
         calls = self._pending[:]
-        row[ledger.GATE_ATTEMPT_STARTED_FIELD] = self.started_at
+        row[ledger.GATE_ATTEMPT_STARTED_FIELD] = self.saved.started_at
         if calls:
             row[ledger.GATE_CLI_CALLS_FIELD] = [
                 {'service': call.service, 'operation': call.operation,
@@ -646,19 +656,19 @@ def aws_down(reason: str) -> bool:
                                            'InternalFailure', 'ServerInternal', '(Unavailable)'))
 
 
+@dataclass
 class _PollOutage:
-    def __init__(self) -> None:
-        self._started_at: float = float('inf')
+    started_at: float | None = None
 
     def reset(self) -> None:
-        self._started_at = float('inf')
+        self.started_at = None
 
     def retry_after_failure(self, error: AwsUnavailable, now: float) -> bool:
         if not aws_down(str(error)):
             return False
-        if self._started_at == float('inf'):
-            self._started_at = now
-        if now - self._started_at >= settings().number('observe_outage_s'):
+        if self.started_at is None:
+            self.started_at = now
+        if now - self.started_at >= settings().number('observe_outage_s'):
             return False
         print(f'Cloud gate poll skipped: {error}', flush=True)
         return True
@@ -1075,6 +1085,86 @@ SERVICE_CLEANUP: Final = ServiceCleanup()
 type LaunchCleanup = InlineCleanup | ServiceCleanup
 
 
+class GatePollExit(IntEnum):
+    CONTINUE = 0
+    FAILED = 1
+    RESULT_READY = 10
+    BOX_LOST = 11
+    EXPIRED = 12
+
+
+type GatePhase = Literal['launch', 'step', 'finish']
+POLL_STATE = 'poll-state.json'
+_GATE_ATTEMPT_ERRORS = (OSError, ValueError, KeyError, TypeError, AwsUnavailable, subprocess.SubprocessError)
+
+
+@dataclass
+class _GatePoll:
+    instance: str
+    region: str
+    zone: str
+    owner: ledger.GateWorkerOwner
+    bucket: str
+    unreachable_wait_s: float
+    next_instance_check: float
+    last_answer: float
+    test_deadline: float | None = None
+    result_deadline: float | None = None
+    ec2_outage: _PollOutage = field(default_factory=_PollOutage)
+    s3_outage: _PollOutage = field(default_factory=_PollOutage)
+    seen_log_etag: str = ''
+    downloaded_log_etag: str = ''
+    interruption_code: str = ''
+    result_seen_at: int | None = None
+    guest_error: bool = False
+    expired: bool = False
+    outcome: dict[str, object] | None = None
+    timings: _GateTimingState | None = None
+
+    @classmethod
+    def read(cls, path: Path) -> _GatePoll:
+        return cast(_GatePoll, snapshot_codec.parse_snapshot_value(read(path), cls))
+
+    def save(self, path: Path) -> None:
+        save(path, ledger.mapping(snapshot_codec.snapshot_value(self)))
+
+    def check_at(self, request: dict[str, object], now: float) -> int:
+        # Keep the existing deadlines even when the artifact ETags stay the same.
+        check = self.next_instance_check
+        if self.result_deadline is not None:
+            check = min(check, self.result_deadline)
+        silence_deadline = self.last_answer + self.unreachable_wait_s
+        if request.get('task') != 'paired' and (self.test_deadline is None or silence_deadline < self.test_deadline):
+            check = min(check, silence_deadline)
+        return min(ledger.instant(request, 'expires'), ceil(now + max(0.0, check - time.monotonic())))
+
+    def completed(self) -> dict[str, object]:
+        return {'status': 'complete', 'instance': self.instance, 'result_file': RESULT_FILE}
+
+    def failure(self, error: Exception, *, paired: bool) -> dict[str, object]:
+        if isinstance(error, ledger.GateCleanupInProgress):
+            if not paired and self.guest_error:
+                return self.completed()
+        else:
+            if not paired and self.result_seen_at is not None:
+                return self.completed()
+            if self.interruption_code:
+                return {'status': 'interrupted', 'reason': str(error), 'interruption_code': self.interruption_code}
+            if not paired and isinstance(error, (GateMachineLost, OSError, AwsUnavailable, subprocess.SubprocessError)):
+                return {'status': RetryableCloudFailure.LOST.value, 'reason': admin_secrets.redact(str(error))}
+        return {'status': 'fallback', 'reason': str(error)}
+
+    @property
+    def exit_code(self) -> GatePollExit:
+        if self.outcome is None:
+            return GatePollExit.CONTINUE
+        if self.outcome.get('status') == 'complete':
+            return GatePollExit.RESULT_READY
+        if self.expired:
+            return GatePollExit.EXPIRED
+        return GatePollExit.BOX_LOST
+
+
 @final
 class GateWorker:
     """Own one durable launch, result transfer, and confirmed termination."""
@@ -1154,12 +1244,12 @@ class GateWorker:
             raise
 
     def terminate(self, attempt: str, instance: str, owner: ledger.GateWorkerOwner, *,
-                  result_seen_at: int | ledger.GateResultNotReceived = ledger.GATE_RESULT_NOT_RECEIVED) -> None:
+                  result_seen_at: int | ledger.GateResultNotReceived = ledger.GATE_RESULT_NOT_RECEIVED) -> bool:
         targets = ledger.GateCleanupTargets(self.box_region, (instance,))
         with self.book.gate_cleanup_transaction() as transaction:
             cleanup = transaction.mark(attempt, owner, targets, result_seen_at=result_seen_at)
         if isinstance(cleanup, ledger.GateTerminated):
-            return
+            return True
         values = settings()
         deadline = self.clock() + values.number('termination_timeout_s')
         poll_seconds = values.number('result_poll_s')
@@ -1223,7 +1313,7 @@ class GateWorker:
                         failure = error
                         if saved_termination():
                             confirmed = True
-                            return
+                            return True
                         print(cleanup_error_message(operation, error), file=sys.stderr, flush=True)
                         if operation == 'terminate-instances':
                             # A timed-out call may have reached AWS. Check before the next request.
@@ -1247,15 +1337,15 @@ class GateWorker:
             if not confirmed:
                 confirmed = saved_termination()
                 if confirmed:
-                    return
+                    return True
                 if failure is not None:
                     raise GateTerminationUnconfirmed(cleanup_error_message(operation, failure)) from None
                 raise GateTerminationUnconfirmed('Termination is unconfirmed; the expiry function still owns cleanup') from None
         finally:
             if not confirmed:
                 self.report_unconfirmed_termination(self.box_region, {state})
-        _ = self.settle_gate(attempt, ledger.GateTerminated(int(self.clock()), instance), owner, deadline,
-                             cleanup=targets, observation=termination, instance_not_found=not_found)
+        return self.settle_gate(attempt, ledger.GateTerminated(int(self.clock()), instance), owner, deadline,
+                                cleanup=targets, observation=termination, instance_not_found=not_found)
 
     def can_close_unsent_booking(self, deadline: float) -> bool:
         """Allow the old ledger format to close an unsent booking after expiry."""
@@ -2222,34 +2312,56 @@ class GateWorker:
                 self.upload_all(bucket, uploads)
         return self.launch(folder, request, deployment)
 
-    def execute(self, folder: Path, request: dict[str, object], deployment: dict[str, object], *,
-                outcome_path: Path | None = None) -> dict[str, object]:
-        timing = _GateAttemptCliTimings(self.book, request, self.clock)
+    @contextmanager
+    def timed_attempt(self, request: dict[str, object], saved: _GateTimingState | None = None
+                      ) -> Generator[_GateAttemptCliTimings]:
+        timing = _GateAttemptCliTimings(self.book, request, self.clock, saved)
         self.spot = request_spot_retry(request)
+        self.kept_modules = len(kept_passes(request)) if request.get('task') != 'paired' else 0
         api, apis = self.api, self.apis
         self._cli_timing = timing
         self.api = timing.timed_api(api)
         self.apis = {region: timing.timed_api(regional) for region, regional in apis.items()}
         try:
             with ledger_writer(self.book.directory):
-                outcome = self._execute(folder, request, deployment)
-                if outcome_path is not None:
-                    # The caller reads these samples when it records a fallback.
-                    save(outcome_path, {**outcome, **timing.cost_ledger_fields()})
-                return outcome
+                yield timing
         finally:
             self.api, self.apis = api, apis
             self._cli_timing = _NoGateCliTiming()
 
+    def execute(self, folder: Path, request: dict[str, object], deployment: dict[str, object], *,
+                outcome_path: Path | None = None) -> dict[str, object]:
+        with self.timed_attempt(request) as timing:
+            outcome = self._execute(folder, request, deployment)
+            if outcome_path is not None:
+                save(outcome_path, {**outcome, **timing.cost_ledger_fields()})
+            return outcome
+
     def _execute(self, folder: Path, request: dict[str, object], deployment: dict[str, object]) -> dict[str, object]:
+        try:
+            poll = self.begin_poll(folder, request, deployment, os.getpid())
+            if isinstance(poll, dict):
+                return poll
+            try:
+                try:
+                    self.announce_poll(folder, request, poll)
+                    while poll.outcome is None:
+                        self.observe_poll(folder, request, poll)
+                        if poll.outcome is None:
+                            self.pause(settings().number('result_poll_s'))
+                except _GATE_ATTEMPT_ERRORS as error:
+                    poll.outcome = poll.failure(error, paired=request.get('task') == 'paired')
+            finally:
+                _ = self.finish_poll(folder, request, poll)
+            assert poll.outcome is not None
+            return poll.outcome
+        finally:
+            self.discard_poll_source(folder, request)
+
+    def begin_poll(self, folder: Path, request: dict[str, object], deployment: dict[str, object],
+                   owner_pid: int) -> _GatePoll | dict[str, object]:
         attempt = ledger.text(request, 'attempt')
-        if request.get('task') != 'paired':
-            self.kept_modules = len(kept_passes(request))
-        row: dict[str, object] = {}
-        interruption_code = ''
-        result_seen_at: int | ledger.GateResultNotReceived = ledger.GATE_RESULT_NOT_RECEIVED
         paired = request.get('task') == 'paired'
-        instance = ''
         owner = None
         try:
             expires = ledger.instant(request, 'expires')
@@ -2299,10 +2411,10 @@ class GateWorker:
                             with self._cli_timing.cost_ledger_step('deliver_limit_notices'):
                                 self.book.deliver_limit_notices(self.settings_path, offered.at)
                         return {'status': 'fallback', 'reason': reservation.reason}
-                identity = process_start(os.getpid())
+                identity = process_start(owner_pid)
                 if not isinstance(identity, Started):
                     raise ValueError('The worker has no readable process identity')
-                worker_owner = ledger.GateWorkerOwner(os.getpid(), identity.start, str(folder.resolve()))
+                worker_owner = ledger.GateWorkerOwner(owner_pid, identity.start, str(folder.resolve()))
                 with step('gate_owner'):
                     booking.gate_owner(attempt, worker_owner, self.clock())
                 owner = worker_owner
@@ -2318,220 +2430,231 @@ class GateWorker:
             launched = self._start(folder, request, deployment, new_launch=new_launch, owner=owner)
             if isinstance(launched, CloudDeclined):
                 return worker_declined(launched)
-            instance = launched
-            prefix = 'artifacts/' + attempt + '/'
-            log_key = prefix + 'gate.log'
-            boot_error_key = prefix + 'boot-error.json'
-            result_key = prefix + 'result.json'
-            try:
-                launch_path = folder / 'launch.json'
-                launch = read(launch_path)
-                arguments = ledger.mapping(launch['arguments'])
-                size = ledger.text(arguments, 'InstanceType')
-                self.size_vcpus = ledger.gate_vcpus(size) or CPU_TRIAL_VCPUS.get(size, 0)
-                cloud_progress.publish(self.sidecar, cloud_progress.CloudProgress('requesting', self.size_vcpus, 0, self.clock(),
-                    stage='launch', region=self.box_region, zone=self.box_zone))
-                self.publish_use()
-                limit = float(str(launch.get('gate_time_limit_s', 0)))
-                if not limit and request.get('task') != 'paired':
-                    print(f'Gate time limit disabled: no passing history for {self.size_vcpus} vCPUs', flush=True)
-                test_deadline = float('inf')
-                result_deadline = float('inf')
-                ec2_outage = _PollOutage()
-                s3_outage = _PollOutage()
-                bucket = ledger.text(deployment, 'bucket')
-                downloaded_log_etag = ''
-                values = settings()
-                instance_check_s = values.whole('instance_check_s')
-                result_margin_s = values.number('result_margin_s')
-                next_instance_check = time.monotonic()
-                # The box pushes gate.log every log_push_s; no new log for unreachable_wait_s means it is unreachable.
-                # A paired trial pauses the pushes while it measures, so only the EC2 state shows that it lives.
-                watch_silence = request.get('task') != 'paired'
-                seen_log_etag = ''
-                last_answer = time.monotonic()
-                expires = ledger.instant(request, 'expires')
-                while True:
-                    # Read the artifacts once at expiry in case the last poll missed the result.
-                    expired = self.clock() >= expires
-                    now = time.monotonic()
-                    result_deadline_reached = now >= result_deadline
-                    stop_reason = ''
-                    notice_code = ''
-                    silent_s = 0.0
-                    ec2_error: AwsUnavailable | None = None
-                    transfer_error: AwsUnavailable | subprocess.TimeoutExpired | None = None
-                    if not expired and (result_deadline_reached or now >= next_instance_check):
-                        next_instance_check = now + instance_check_s
-                        try:
-                            regional_api = self.regional_api(self.box_region)
-                            reply = regional_api.call('describe-instances', '--instance-ids', instance)
-                            observed, state = gate_instance(reply, instance)
-                            launch_time = observed.get('LaunchTime')
-                            if isinstance(launch_time, str):
-                                fill_launch_time(launch_path, launch, launch_time)
-                            if observation := runtime_observation(observed, int(self.clock())):
-                                record_gate_runtime(self.book, attempt, instance, observation)
-                                if observation.reason_code in SPOT_INTERRUPTION_CODES:
-                                    interruption_code = observation.reason_code
-                                    self.record_spot_pause(attempt, owner, interruption_code)
-                                    stop_reason = instance_stop_reason(observed)
-                            if state not in ('pending', 'running'):
-                                reply = regional_api.call('describe-instances', '--instance-ids', instance)
-                                stopped, _ = gate_instance(reply, instance)
-                                if observation := runtime_observation(stopped, int(self.clock())):
-                                    record_gate_runtime(self.book, attempt, instance, observation)
-                                if not stop_reason:
-                                    stop_code = instance_state_reason(stopped)
-                                    if stop_code in SPOT_INTERRUPTION_CODES:
-                                        interruption_code = stop_code
-                                        self.record_spot_pause(attempt, owner, stop_code)
-                                    stop_reason = instance_stop_reason(stopped)
-                            ec2_outage.reset()
-                        except subprocess.TimeoutExpired:
-                            pass
-                        except AwsUnavailable as error:
-                            if not ec2_outage.retry_after_failure(error, self.clock()):
-                                ec2_error = error
-                    try:
-                        etags = self.artifact_etags(bucket, prefix)
-                        log_etag = etags.get(log_key, '')
-                        log_changed = bool(log_etag and log_etag != downloaded_log_etag)
-                        if log_etag != seen_log_etag:
-                            seen_log_etag = log_etag
-                            last_answer = now
-                        elif watch_silence:
-                            silent_s = now - last_answer
-                        if (not expired and boot_error_key in etags
-                                and self.download(bucket, boot_error_key, folder / 'boot-error.json')):
-                            reason = ledger.text(read(folder / 'boot-error.json'), 'error')
-                            if log_changed:
-                                try:
-                                    if self.download(bucket, log_key, folder / 'gate.log'):
-                                        self.publish_log(folder)
-                                except subprocess.TimeoutExpired:
-                                    pass
-                            return {'status': RetryableCloudFailure.BOX.value, 'reason': reason}
-                        if result_key in etags and self.download(bucket, result_key, folder / RESULT_FILE):
-                            received_at = self.clock()
-                            try:
-                                result = read(folder / RESULT_FILE)
-                                validate_result(result, request, instance=instance)
-                            except LogUploadFailed as error:
-                                return {'status': RetryableCloudFailure.BOX.value, 'reason': str(error)}
-                            except (ValueError, KeyError, TypeError) as error:
-                                raise GateMachineLost(str(error)) from error
-                            guest_error = not paired and result.get('verdict') == 'error'
-                            if guest_error:
-                                with suppress(AwsUnavailable, OSError, subprocess.SubprocessError):
-                                    _ = self.download(bucket, log_key, folder / 'gate.log')
-                            elif not self.download(bucket, log_key, folder / 'gate.log'):
-                                raise GateMachineLost('The final log is absent')
-                            if paired:
-                                if any(sample['instance_type'] != arguments['InstanceType']
-                                       for sample in ledger.rows(result, 'runs')):
-                                    raise ValueError('The sample instance type differs from the launch')
-                                # Validation names the box in each sample; the outcome reads this file.
-                                save(folder / RESULT_FILE, result)
-                            row = result
-                            result_seen_at = int(received_at)
-                            if not paired and 'result_put_started_at' in result:
-                                try:
-                                    save(folder / RESULT_FILE, {**result, 'result_received_at': received_at})
-                                except OSError as error:
-                                    with suppress(OSError):
-                                        detail = ' '.join(str(error).split())
-                                        print(f'Cannot save the cloud gate result receipt. {detail}',
-                                              file=sys.stderr, flush=True)
-                            if not guest_error:
-                                self.record_launch(request, ledger.text(arguments, 'InstanceType'), '', 'finished',
-                                                   gate_s=float(str(result['gate_s'])))
-                                self.publish_log(folder)
-                            break
-                        if (not expired and result_key not in etags and log_changed
-                                and self.download(bucket, log_key, folder / 'gate.log')):
-                            downloaded_log_etag = log_etag
-                            self.publish_log(folder)
-                            if (not interruption_code and not paired
-                                    and (notice_code := spot_notice_code((folder / 'gate.log').read_text()))):
-                                # AWS ends the box in two minutes, so the next box starts now.
-                                stop_reason = f'The box received the AWS Spot interruption notice ({notice_code})'
-                            if limit and test_deadline == float('inf') and 'Runner: ' in (folder / 'gate.log').read_text():
-                                test_deadline = time.monotonic() + limit
-                                # The guest needs time to stop its tests and upload the final log and result.
-                                result_deadline = test_deadline + result_margin_s
-                                next_instance_check = min(next_instance_check, test_deadline)
-                        s3_outage.reset()
-                    except subprocess.TimeoutExpired as error:
-                        # Time when S3 cannot be read is not silence from the box.
-                        last_answer = now
-                        transfer_error = error
-                    except AwsUnavailable as error:
-                        last_answer = now
-                        if not expired and not s3_outage.retry_after_failure(error, self.clock()):
-                            raise
-                        transfer_error = error
-                    if expired:
-                        break
-                    if ec2_error is not None and not interruption_code:
-                        raise ec2_error
-                    if stop_reason:
-                        if notice_code:
-                            interruption_code = notice_code
-                        raise GateMachineLost(stop_reason)
-                    if now < test_deadline and silent_s >= unreachable_wait_s:
-                        raise GateMachineLost(f'unreachable: the box sent no log for {silent_s:.0f} seconds '
-                                         + f'({target_config.UNREACHABLE_WAIT_KEY}={unreachable_wait_s})')
-                    if result_deadline_reached:
-                        print(f'Cloud gate attempt {attempt} stopped at the history limit.', flush=True)
-                        if transfer_error is not None:
-                            raise GateMachineLost('Artifact transfer failed at the gate deadline') from transfer_error
-                        record_history_limit_stop(request, launch)
-                        raise GateMachineLost('The gate reached its time limit without a complete result')
-                    self.pause(settings().number('result_poll_s'))
-                if not row:
-                    print(f'Cloud gate attempt {attempt} stopped at the request lifetime.', flush=True)
-                    self.record_launch(request, ledger.text(arguments, 'InstanceType'), '', run_cost.EXPIRED_RESULT,
-                                       'The instance expired without a final result')
-                    record_lifetime_stop(request, 'box stopped without a final result')
-                    raise GateMachineLost('The instance expired without a final result')
-                if limit > 0 and row.get('history_limit_stopped') is True:
-                    record_history_limit_stop(request, launch)
-                elif not paired and ledger.mapping(row['gate']).get('time_limit_report'):
-                    record_lifetime_stop(request, 'box stopped with a final result')
-            finally:
-                with cancellation.defer_cleanup_signals():
-                    try:
-                        if row and not paired:
-                            save(folder / 'outcome.json', {'status': 'complete', 'instance': instance,
-                                                          'result_file': RESULT_FILE})
-                    finally:
-                        try:
-                            self.terminate(attempt, instance, owner, result_seen_at=result_seen_at)
-                        except GateTerminationUnconfirmed as error:
-                            if paired:
-                                raise
-                            print(str(error), file=sys.stderr, flush=True)
-                            alert_gate_fault(f'aws-gate-stop-{attempt}',
-                                f'AWS gate {attempt}: termination of {instance} in {self.box_region} is unconfirmed.')
-            return {'status': 'complete', 'instance': instance, 'result_file': RESULT_FILE}
+            now = time.monotonic()
+            return _GatePoll(launched, self.box_region, self.box_zone, owner, ledger.text(deployment, 'bucket'),
+                             unreachable_wait_s, now, now)
         except ledger.GateCleanupInProgress as error:
-            if not paired and row.get('verdict') == 'error':
-                return {'status': 'complete', 'instance': instance, 'result_file': RESULT_FILE}
             return {'status': 'fallback', 'reason': str(error)}
-        except (OSError, ValueError, KeyError, TypeError, AwsUnavailable, subprocess.SubprocessError) as error:
-            if row and not paired:
-                return {'status': 'complete', 'instance': instance, 'result_file': RESULT_FILE}
-            if interruption_code:
-                return {'status': 'interrupted', 'reason': str(error), 'interruption_code': interruption_code}
-            if instance and not paired and isinstance(error, (GateMachineLost, OSError, AwsUnavailable, subprocess.SubprocessError)):
-                return {'status': RetryableCloudFailure.LOST.value, 'reason': admin_secrets.redact(str(error))}
+        except _GATE_ATTEMPT_ERRORS as error:
             if owner is not None:
                 self.settle_unlaunched(folder, request, owner)
             return {'status': 'fallback', 'reason': str(error)}
-        finally:
-            if request.get('source_form') == gate_source.SOURCE_FORM and request.get('task') != 'paired':
-                discard_settled_source_archive(folder, self.book, attempt)
+
+    def poll_launch(self, folder: Path, poll: _GatePoll) -> dict[str, object]:
+        self.box_region, self.box_zone = poll.region, poll.zone
+        launch = read(folder / 'launch.json')
+        size = ledger.text(ledger.mapping(launch['arguments']), 'InstanceType')
+        self.size_vcpus = ledger.gate_vcpus(size) or CPU_TRIAL_VCPUS.get(size, 0)
+        return launch
+
+    def announce_poll(self, folder: Path, request: dict[str, object], poll: _GatePoll) -> None:
+        launch = self.poll_launch(folder, poll)
+        cloud_progress.publish(self.sidecar, cloud_progress.CloudProgress('requesting', self.size_vcpus, 0, self.clock(),
+            stage='launch', region=self.box_region, zone=self.box_zone))
+        self.publish_use()
+        if not float(str(launch.get('gate_time_limit_s', 0))) and request.get('task') != 'paired':
+            print(f'Gate time limit disabled: no passing history for {self.size_vcpus} vCPUs', flush=True)
+
+    def observe_poll(self, folder: Path, request: dict[str, object], poll: _GatePoll) -> None:
+        try:
+            poll.outcome = self.observe_box(folder, request, poll)
+        except _GATE_ATTEMPT_ERRORS as error:
+            poll.outcome = poll.failure(error, paired=request.get('task') == 'paired')
+
+    def observe_box(self, folder: Path, request: dict[str, object], poll: _GatePoll) -> dict[str, object] | None:
+        launch_path = folder / 'launch.json'
+        launch = self.poll_launch(folder, poll)
+        arguments = ledger.mapping(launch['arguments'])
+        limit = float(str(launch.get('gate_time_limit_s', 0)))
+        attempt = ledger.text(request, 'attempt')
+        prefix = 'artifacts/' + attempt + '/'
+        log_key = prefix + 'gate.log'
+        boot_error_key = prefix + 'boot-error.json'
+        result_key = prefix + 'result.json'
+        instance = poll.instance
+        bucket = poll.bucket
+        paired = request.get('task') == 'paired'
+        watch_silence = not paired
+        expires = ledger.instant(request, 'expires')
+        values = settings()
+        instance_check_s = values.whole('instance_check_s')
+        result_margin_s = values.number('result_margin_s')
+        unreachable_wait_s = poll.unreachable_wait_s
+        # Read the artifacts once at expiry in case the last poll missed the result.
+        expired = self.clock() >= expires
+        now = time.monotonic()
+        result_deadline_reached = poll.result_deadline is not None and now >= poll.result_deadline
+        stop_reason = ''
+        notice_code = ''
+        silent_s = 0.0
+        ec2_error: AwsUnavailable | None = None
+        transfer_error: AwsUnavailable | subprocess.TimeoutExpired | None = None
+        if not expired and (result_deadline_reached or now >= poll.next_instance_check):
+            poll.next_instance_check = now + instance_check_s
+            try:
+                regional_api = self.regional_api(self.box_region)
+                reply = regional_api.call('describe-instances', '--instance-ids', instance)
+                observed, state = gate_instance(reply, instance)
+                launch_time = observed.get('LaunchTime')
+                if isinstance(launch_time, str):
+                    fill_launch_time(launch_path, launch, launch_time)
+                if observation := runtime_observation(observed, int(self.clock())):
+                    record_gate_runtime(self.book, attempt, instance, observation)
+                    if observation.reason_code in SPOT_INTERRUPTION_CODES:
+                        poll.interruption_code = observation.reason_code
+                        self.record_spot_pause(attempt, poll.owner, poll.interruption_code)
+                        stop_reason = instance_stop_reason(observed)
+                if state not in ('pending', 'running'):
+                    reply = regional_api.call('describe-instances', '--instance-ids', instance)
+                    stopped, _ = gate_instance(reply, instance)
+                    if observation := runtime_observation(stopped, int(self.clock())):
+                        record_gate_runtime(self.book, attempt, instance, observation)
+                    if not stop_reason:
+                        stop_code = instance_state_reason(stopped)
+                        if stop_code in SPOT_INTERRUPTION_CODES:
+                            poll.interruption_code = stop_code
+                            self.record_spot_pause(attempt, poll.owner, stop_code)
+                        stop_reason = instance_stop_reason(stopped)
+                poll.ec2_outage.reset()
+            except subprocess.TimeoutExpired:
+                pass
+            except AwsUnavailable as error:
+                if not poll.ec2_outage.retry_after_failure(error, self.clock()):
+                    ec2_error = error
+        try:
+            etags = self.artifact_etags(bucket, prefix)
+            log_etag = etags.get(log_key, '')
+            log_changed = bool(log_etag and log_etag != poll.downloaded_log_etag)
+            if log_etag != poll.seen_log_etag:
+                poll.seen_log_etag = log_etag
+                poll.last_answer = now
+            elif watch_silence:
+                silent_s = now - poll.last_answer
+            if (not expired and boot_error_key in etags
+                    and self.download(bucket, boot_error_key, folder / 'boot-error.json')):
+                reason = ledger.text(read(folder / 'boot-error.json'), 'error')
+                if log_changed:
+                    try:
+                        if self.download(bucket, log_key, folder / 'gate.log'):
+                            self.publish_log(folder)
+                    except subprocess.TimeoutExpired:
+                        pass
+                return {'status': RetryableCloudFailure.BOX.value, 'reason': reason}
+            if result_key in etags and self.download(bucket, result_key, folder / RESULT_FILE):
+                received_at = self.clock()
+                try:
+                    result = read(folder / RESULT_FILE)
+                    validate_result(result, request, instance=instance)
+                except LogUploadFailed as error:
+                    return {'status': RetryableCloudFailure.BOX.value, 'reason': str(error)}
+                except (ValueError, KeyError, TypeError) as error:
+                    raise GateMachineLost(str(error)) from error
+                guest_error = not paired and result.get('verdict') == 'error'
+                if guest_error:
+                    with suppress(AwsUnavailable, OSError, subprocess.SubprocessError):
+                        _ = self.download(bucket, log_key, folder / 'gate.log')
+                elif not self.download(bucket, log_key, folder / 'gate.log'):
+                    raise GateMachineLost('The final log is absent')
+                if paired:
+                    if any(sample['instance_type'] != arguments['InstanceType']
+                           for sample in ledger.rows(result, 'runs')):
+                        raise ValueError('The sample instance type differs from the launch')
+                    # Validation names the box in each sample; the outcome reads this file.
+                    save(folder / RESULT_FILE, result)
+                poll.guest_error = guest_error
+                poll.result_seen_at = int(received_at)
+                if not paired and 'result_put_started_at' in result:
+                    try:
+                        save(folder / RESULT_FILE, {**result, 'result_received_at': received_at})
+                    except OSError as error:
+                        with suppress(OSError):
+                            detail = ' '.join(str(error).split())
+                            print(f'Cannot save the cloud gate result receipt. {detail}',
+                                  file=sys.stderr, flush=True)
+                if not guest_error:
+                    self.record_launch(request, ledger.text(arguments, 'InstanceType'), '', 'finished',
+                                       gate_s=float(str(result['gate_s'])))
+                    self.publish_log(folder)
+                if limit > 0 and result.get('history_limit_stopped') is True:
+                    record_history_limit_stop(request, launch)
+                elif not paired and ledger.mapping(result['gate']).get('time_limit_report'):
+                    record_lifetime_stop(request, 'box stopped with a final result')
+                return poll.completed()
+            if (not expired and result_key not in etags and log_changed
+                    and self.download(bucket, log_key, folder / 'gate.log')):
+                poll.downloaded_log_etag = log_etag
+                self.publish_log(folder)
+                if (not poll.interruption_code and not paired
+                        and (notice_code := spot_notice_code((folder / 'gate.log').read_text()))):
+                    # AWS ends the box in two minutes, so the next box starts now.
+                    stop_reason = f'The box received the AWS Spot interruption notice ({notice_code})'
+                if limit and poll.test_deadline is None and 'Runner: ' in (folder / 'gate.log').read_text():
+                    poll.test_deadline = time.monotonic() + limit
+                    # The guest needs time to stop its tests and upload the final log and result.
+                    poll.result_deadline = poll.test_deadline + result_margin_s
+                    poll.next_instance_check = min(poll.next_instance_check, poll.test_deadline)
+            poll.s3_outage.reset()
+        except subprocess.TimeoutExpired as error:
+            # Time when S3 cannot be read is not silence from the box.
+            poll.last_answer = now
+            transfer_error = error
+        except AwsUnavailable as error:
+            poll.last_answer = now
+            if not expired and not poll.s3_outage.retry_after_failure(error, self.clock()):
+                raise
+            transfer_error = error
+        if expired:
+            poll.expired = True
+            print(f'Cloud gate attempt {attempt} stopped at the request lifetime.', flush=True)
+            self.record_launch(request, ledger.text(arguments, 'InstanceType'), '', run_cost.EXPIRED_RESULT,
+                               'The instance expired without a final result')
+            record_lifetime_stop(request, 'box stopped without a final result')
+            raise GateMachineLost('The instance expired without a final result')
+        if ec2_error is not None and not poll.interruption_code:
+            raise ec2_error
+        if stop_reason:
+            if notice_code:
+                poll.interruption_code = notice_code
+            raise GateMachineLost(stop_reason)
+        if (poll.test_deadline is None or now < poll.test_deadline) and silent_s >= unreachable_wait_s:
+            raise GateMachineLost(f'unreachable: the box sent no log for {silent_s:.0f} seconds '
+                             + f'({target_config.UNREACHABLE_WAIT_KEY}={unreachable_wait_s})')
+        if result_deadline_reached:
+            poll.expired = True
+            print(f'Cloud gate attempt {attempt} stopped at the history limit.', flush=True)
+            if transfer_error is not None:
+                raise GateMachineLost('Artifact transfer failed at the gate deadline') from transfer_error
+            record_history_limit_stop(request, launch)
+            raise GateMachineLost('The gate reached its time limit without a complete result')
+        return None
+
+    def finish_poll(self, folder: Path, request: dict[str, object], poll: _GatePoll) -> bool:
+        attempt = ledger.text(request, 'attempt')
+        paired = request.get('task') == 'paired'
+        self.box_region = poll.region
+        seen_at = poll.result_seen_at if poll.result_seen_at is not None else ledger.GATE_RESULT_NOT_RECEIVED
+        cleaned = False
+        try:
+            with cancellation.defer_cleanup_signals():
+                try:
+                    if poll.result_seen_at is not None and not paired:
+                        save(folder / 'outcome.json', poll.completed())
+                finally:
+                    try:
+                        cleaned = self.terminate(attempt, poll.instance, poll.owner, result_seen_at=seen_at)
+                    except GateTerminationUnconfirmed as error:
+                        if paired:
+                            raise
+                        print(str(error), file=sys.stderr, flush=True)
+                        alert_gate_fault(f'aws-gate-stop-{attempt}',
+                            f'AWS gate {attempt}: termination of {poll.instance} in {self.box_region} is unconfirmed.')
+        except _GATE_ATTEMPT_ERRORS as error:
+            poll.outcome = poll.failure(error, paired=paired)
+        return cleaned
+
+    def discard_poll_source(self, folder: Path, request: dict[str, object]) -> None:
+        if request.get('source_form') == gate_source.SOURCE_FORM and request.get('task') != 'paired':
+            discard_settled_source_archive(folder, self.book, ledger.text(request, 'attempt'))
 
 
 def record_history_limit_stop(request: dict[str, object], launch: dict[str, object]) -> None:
@@ -3874,6 +3997,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group(required=True)
     _ = group.add_argument('--worker', type=Path)
+    _ = group.add_argument('--launch', type=Path)
+    _ = group.add_argument('--step', type=Path)
+    _ = group.add_argument('--finish', type=Path)
+    _ = group.add_argument('--poll-config', type=Path)
     _ = group.add_argument('--cleanup', type=Path)
     _ = group.add_argument('--reconcile', action='store_true')
     _ = parser.add_argument('--directory', required=True, type=Path)
@@ -3886,8 +4013,19 @@ def main() -> int:
     settings_path = cast(Path, args.settings)
     sidecar = cast(Path | None, args.sidecar)
     reconcile = cast(bool, args.reconcile)
+    poll_config = cast(Path | None, args.poll_config)
+    if poll_config is not None:
+        poll = _GatePoll.read(poll_config / POLL_STATE)
+        request = read(poll_config / 'request.json')
+        values = settings()
+        print(values.number('result_poll_s'), values.whole('instance_check_s'), values.number('api_timeout_s'),
+              poll.bucket, conf.read(settings_path).text('region'), 'artifacts/' + ledger.text(request, 'attempt') + '/',
+              poll.check_at(request, time.time()))
+        return 0
     if sidecar is None and not reconcile:
-        parser.error('--worker and --cleanup require --sidecar')
+        if cast(Path | None, args.worker) is not None or cast(Path | None, args.cleanup) is not None:
+            parser.error('--worker and --cleanup require --sidecar')
+        parser.error('--launch, --step, and --finish require --sidecar')
 
     def gate_worker(dispatch: gate_dispatch.GateDispatchRecord | UnassignedCloudGate = UNASSIGNED_CLOUD_GATE) -> GateWorker:
         configuration = conf.read(settings_path)
@@ -3902,7 +4040,18 @@ def main() -> int:
         return 0
     cleanup = cast(Path | None, args.cleanup)
     cleanup_submission = cast(bool, args.cleanup_submission)
-    folder = cleanup if cleanup is not None else cast(Path, args.worker)
+    launch = cast(Path | None, args.launch)
+    step = cast(Path | None, args.step)
+    finish = cast(Path | None, args.finish)
+    folder = cleanup or launch or step or finish or cast(Path, args.worker)
+    phase: GatePhase | None = 'launch' if launch is not None else 'step' if step is not None else (
+        'finish' if finish is not None else None)
+
+    def execute(worker: Callable[[], GateWorker]) -> int:
+        if phase is None:
+            return execute_gate_worker(folder, worker)
+        return execute_gate_phase(folder, worker, phase)
+
     with ledger_writer(directory), control_lock(folder):
         if (cleanup is None or cleanup_submission) and not process_stop.start_gate_controller():
             return 1
@@ -3914,20 +4063,20 @@ def main() -> int:
                 return 0
         journal_path = cast(Path | None, args.placement_journal)
         if journal_path is None:
-            return execute_gate_worker(folder, gate_worker)
+            return execute(gate_worker)
         journal = gate_dispatch.GateDispatchJournal(journal_path)
         with journal.lock():
             dispatch = journal.read()
             if (dispatch.state != "prelaunch" or folder not in dispatch.folders
                     or (directory, settings_path) != (dispatch.binding.directory, dispatch.binding.account_settings)):
-                return 0
-            return execute_gate_worker(folder, lambda: gate_worker(dispatch))
+                return 0 if phase is None else GatePollExit.FAILED
+            return execute(lambda: gate_worker(dispatch))
 
 
-def execute_gate_worker(folder: Path, worker: Callable[[], GateWorker]) -> int:
+def gate_worker_request(folder: Path) -> dict[str, object] | None:
     outcome_path = folder / 'outcome.json'
     if outcome_path.exists() and read(outcome_path).get('status') != 'pending':
-        return 0
+        return None
     request = read(folder / 'request.json')
     word = request.get('mode', '')
     try:
@@ -3936,13 +4085,69 @@ def execute_gate_worker(folder: Path, worker: Callable[[], GateWorker]) -> int:
         reason = f"The tested commit sends the run word '{word}', which main does not read. Merge main first."
         save(outcome_path, {'status': gate_dispatch.RUN_WORD_REFUSED, 'reason': reason})
         print(reason, file=sys.stderr, flush=True)
-        return 0
+        return None
     if (request.get('source_form') == gate_source.SOURCE_FORM and not (folder / 'launch.json').exists()
             and not (folder / gate_source.SOURCE_ARCHIVE).is_file()):
         save(outcome_path, {'status': 'fallback', 'reason': 'The gate source archive is absent'})
-    else:
-        _ = worker().execute(folder, request, read(folder / 'deployment.json'), outcome_path=outcome_path)
+        return None
+    return request
+
+
+def execute_gate_worker(folder: Path, worker: Callable[[], GateWorker]) -> int:
+    if (request := gate_worker_request(folder)) is not None:
+        _ = worker().execute(folder, request, read(folder / 'deployment.json'), outcome_path=folder / 'outcome.json')
     return 0
+
+
+def execute_gate_phase(folder: Path, make_worker: Callable[[], GateWorker], phase: GatePhase) -> int:
+    state_path = folder / POLL_STATE
+    outcome_path = folder / 'outcome.json'
+    if phase == 'launch':
+        if state_path.exists():
+            return _GatePoll.read(state_path).exit_code
+        request = gate_worker_request(folder)
+        if request is None:
+            return GatePollExit.FAILED
+        worker = make_worker()
+        with worker.timed_attempt(request) as timing:
+            poll = worker.begin_poll(folder, request, read(folder / 'deployment.json'), os.getppid())
+            if isinstance(poll, dict):
+                save(outcome_path, {**poll, **timing.cost_ledger_fields()})
+                worker.discard_poll_source(folder, request)
+                return GatePollExit.FAILED
+            try:
+                try:
+                    worker.announce_poll(folder, request, poll)
+                except _GATE_ATTEMPT_ERRORS as error:
+                    poll.outcome = poll.failure(error, paired=request.get('task') == 'paired')
+                poll.timings = timing.saved
+                poll.save(state_path)
+            except BaseException:
+                _ = worker.finish_poll(folder, request, poll)
+                worker.discard_poll_source(folder, request)
+                raise
+            return poll.exit_code
+
+    poll = _GatePoll.read(state_path)
+    request = read(folder / 'request.json')
+    worker = make_worker()
+    if phase == 'step':
+        if poll.outcome is None:
+            with redirect_stdout(sys.stderr), worker.timed_attempt(request, poll.timings):
+                worker.observe_poll(folder, request, poll)
+                poll.save(state_path)
+        if poll.outcome is None:
+            print(poll.check_at(request, worker.clock()))
+        return poll.exit_code
+
+    with worker.timed_attempt(request, poll.timings) as timing:
+        cleaned = worker.finish_poll(folder, request, poll)
+        outcome = poll.outcome if poll.outcome is not None else {'status': 'fallback', 'reason': NO_SCALER_RESULT}
+        save(outcome_path, {**outcome, **timing.cost_ledger_fields()})
+        worker.discard_poll_source(folder, request)
+        if cleaned:
+            process_stop.record_gate_controller_cleanup()
+        return 0 if cleaned else GatePollExit.FAILED
 
 
 def begin_assigned_gate(assignment: placement.PlacementAssignment) -> AssignedCloudGate:
