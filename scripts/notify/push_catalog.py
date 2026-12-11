@@ -345,7 +345,7 @@ ENTRIES = (
     PushText("nightly.unassigned", "nightly", "note", "Nightly check failed: no fix assigned", NoActionNeeded(),
         "No unit took the fix in {minutes} minutes.\nType check: {types}.\nTests: {tests}.",
         (PushExample("types_failed", {"minutes": "30", "types": "failed with 3 errors, 0 warnings, 0 notes",
-                                      "tests": "not part of this check"}),
+                                      "tests": "passed"}),
          PushExample("tests_failed", {"minutes": "30", "types": "passed", "tests": "failed in production/test_staff.py"})),
         purpose="A failed nightly check has no assigned fix after the window.", header=False),
     # Silence uses this template to deliver pushes saved before the upgrade.

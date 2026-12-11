@@ -740,7 +740,9 @@ class NightlyPushTests(unittest.TestCase):
             self.assertIsInstance(gate.read_nightly_red(path).delivery, gate.NightlyPushAccepted)
             phone.assert_called_once()
             message = cast(send.Message, phone.call_args.args[0])
-            self.assertEqual((message.summary, message.text), ("Nightly check failed", ""))
+            self.assertEqual(message.summary, "Nightly check failed: no fix assigned")
+            self.assertEqual(message.text, "No unit took the fix in 30 minutes.\nType check: failed.\n"
+                             + "Tests: not part of this check.")
 
     def red_daily(self, finished: datetime) -> Path:
         NightlyClock.current = finished

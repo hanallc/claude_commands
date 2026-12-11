@@ -2556,6 +2556,13 @@ class PlacementTests(unittest.TestCase):
             fixture.restart()
             _ = publish_candidate(fixture, request, placement.TemporaryExclusion("no quota"))
             _ = publish_candidate(fixture, guest_only)
+            waiting, = fixture.server.handle_request(request)
+            assert isinstance(waiting, wire.PlacementWait), waiting
+            self.assertEqual((waiting.episode, waiting.since), (original.episode, original.since))
+            self.assertIn(placement.CandidateEligibility(guest_only.constraints.candidates[0].destination,
+                placement.TemporaryExclusion(AWS_FIRST_REASON)), waiting.eligibility)
+            _ = write_config_fixture(fixture.root / "build_targets.conf", "enabled.claude-aws=off\n")
+            _ = publish_candidate(fixture, guest_only)
             replacement = assignment_for(fixture, request)
             self.assertEqual(replacement.destination.target, "mac-linux")
             self.assertEqual((replacement.episode, replacement.since), (original.episode, original.since))
