@@ -3712,6 +3712,53 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         assert booking is not None
         self.assertEqual(booking.state, ledger.GateTerminated(int(started), 'i-cleanup'))
 
+    def test_compact_cleanup_writes_receipt_during_another_gate_heartbeat(self) -> None:
+        attempt = ledger.text(self.request, 'attempt')
+        region = 'fixture-region'
+        self.record_running_gate(attempt, 'm7a.8xlarge', region)
+        self.record_running_gate('other', 'm7a.8xlarge', region)
+        cloud_gate.save(self.folder / 'request.json', self.request)
+        staging = self.root / 'compact-cleanup'
+        self.book.stage_gate_start(staging, self.settings, int(self.now))
+        book = ledger.CostLedger(staging)
+        api = AwsCli('fixture', region, 1, execute=self.fake)
+        sidecar = self.folder / 'sidecar'
+        worker = cloud_gate.GateWorker(api, book, self.settings, sidecar, clock=lambda: self.now, pause=self.advance)
+        invocation = 'a' * 32
+        controller = self.folder / 'controller.json'
+        cloud_gate.save(controller, {})
+        open_path = cast(Callable[..., object], Path.open)
+        heartbeat = ledger.GateGuestRuntime(int(self.now), int(self.now) + 1)
+        recorded = False
+
+        def open_with_heartbeat(path: Path, mode: str = 'r', **options: object) -> object:
+            nonlocal recorded
+            if path == book.path and mode == 'rb' and not recorded:
+                recorded = True
+                self.assertEqual(self.fake.terminated_instances, {'i-' + attempt})
+                book.record_gate_runtime('other', 'i-other', heartbeat)
+            return open_path(path, mode, **options)
+
+        def close_with_heartbeat(*args: object, **kwargs: object) -> None:
+            with mock.patch.object(Path, 'open', autospec=True, side_effect=open_with_heartbeat):
+                close(*args, **kwargs)
+
+        close = cast(Callable[..., None], book.resolve_gate)
+        arguments = ['cloud_gate', '--cleanup', str(self.folder), '--directory', str(staging),
+                     '--sidecar', str(sidecar), '--settings', str(self.settings)]
+        with (mock.patch.dict(os.environ, {process_stop.GATE_CONTROLLER_ENV: str(controller), 'INVOCATION_ID': invocation}),
+              mock.patch.object(sys, 'argv', arguments), mock.patch.object(cloud_gate, 'AwsCli', return_value=api),
+              mock.patch.object(cloud_gate, 'GateWorker', return_value=worker),
+              mock.patch.object(book, 'resolve_gate', side_effect=close_with_heartbeat) as resolve):
+            self.assertEqual(cloud_gate.main(), 0)
+
+        resolve.assert_called_once()
+        self.assertTrue(recorded)
+        self.assertEqual(controller.with_suffix('.clean').read_text(), invocation + '\n')
+        bookings = {row.attempt: row for row in book.read_snapshot().gate_reservations}
+        self.assertEqual(bookings[attempt].state, ledger.GateTerminated(int(self.now), 'i-' + attempt))
+        self.assertEqual(bookings['other'].instance_last_seen_at, heartbeat.last_seen_at)
+
     def test_cleanup_reports_last_states_without_instance_ids(self) -> None:
         region = 'fixture-region'
         instances = ('i-shutting-down', 'i-stopping')
