@@ -4026,6 +4026,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
         receipts: dict[int, str] = {}
         rewrites: list[tuple[Path, list[QueueRow]]] = []
         socket_outcomes: dict[str, SocketReplyOutcome] | None = None
+        sent_kept_receipts: list[str] = []
         candidates = list(dict.fromkeys([*paths, *(STATE / "queue").glob("*.jsonl")]))
         for path in candidates:
             selected: list[QueuedMessage] = []
@@ -4065,6 +4066,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
                 if matches and kept_receipt is not None and _once_accepted_locked(kept_receipt):
                     # deliver-kept sent it and stopped before it removed the entry: drop it, do not show it twice.
                     identified.append(row)
+                    sent_kept_receipts.append(kept_receipt)
                     continue
                 if matches and (entry["to"].startswith("uds:") or path.match("uds__*.sock.jsonl")):
                     if socket_outcomes is None:
@@ -4145,6 +4147,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
             print(rendered, flush=True)
         for path, kept in rewrites:
             _rewrite_queue(path, kept)
+        _forget_kept_receipts_locked(sent_kept_receipts)
         return text
 
 
@@ -8957,22 +8960,43 @@ def _deliver_kept_locked(identity: staff.StaffId) -> int:
     for path, entry in claimed:
         receipt = entry.get("kept_receipt", "")
         result = _send_kept(entry, receipt)
-        if result.outcome in ("sent", "queued", "kept") or result.outcome == "skipped" and is_once_accepted_skip(result.detail):
+        delivered = result.outcome == "sent" or result.outcome == "skipped" and is_once_accepted_skip(result.detail)
+        if delivered or result.outcome in ("queued", "kept"):
             with locked():
                 _rewrite_queue(path, [row for row in _read_queue_rows(path)
                                       if not (isinstance(row, ReadableQueueRow) and row.message.get("kept_receipt") == receipt)])
                 sync_folder(folder)
+                if delivered:
+                    # The entry is gone, so its once key protects nothing. A queued copy keeps its own key.
+                    _forget_kept_receipts_locked([receipt])
         else:
+            # No new run starts: a new mark would start a run at each unlock, also this run's own unlock.
+            # The message waits for the next kept message or send.py pending.
             failures += 1
             print(f"deliver-kept: {receipt}: {result.outcome}: {result.detail}", file=sys.stderr)
     return EXIT["failed"] if failures else 0
 
 
+def _forget_kept_receipts_locked(receipts: list[str]) -> None:
+    """Remove the once keys of kept messages that left the queue, so the key file does not grow."""
+    if not receipts:
+        return
+    states = read_key_states()
+    if any([states.pop(receipt, None) is not None for receipt in receipts]):
+        write_key_states(states)
+
+
 def _send_kept(entry: QueuedMessage, receipt: str) -> Result:
     """Send one kept message again with its claim as a once key, so a second try after a crash is skipped."""
     # The conversation lock is a local file, so the recipient is on this machine.
+    # The queue keeps the text without its sender header: the relay adds the header once.
+    # The first send recorded the original key and its once state, so only the receipt key goes here.
+    # A kept message has no review_batch (a group release fails instead) and no reference (a user push only).
     options = parse(["--here", "--to", entry["to"], "--from", entry["from"], "--summary", entry["summary"],
                      "--text", entry["text"], "--key", receipt, "--once-per-key"])
+    if entry.get("urgent"):
+        # The command line refuses --urgent with --once-per-key for a pause continuation; this is an ordinary send.
+        options = options._replace(urgent=True)
     try:
         stamp = read_sender_stamp(entry.get("sender_native_id", "unavailable"))
     except ValueError:

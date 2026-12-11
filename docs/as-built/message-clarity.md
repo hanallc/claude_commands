@@ -191,6 +191,8 @@ Each holder of the conversation lock reads the mark after it frees the lock, and
 The mark is written before the try for the lock, so one of the two starts finds the lock free. No polling timer runs.
 `deliver-kept` takes the lock without a wait. With the lock, it removes the mark first, then claims each kept message for that staff ID, in each queue, with a receipt.
 It sends each message again with the receipt as its once key, and removes the message from the queue after the send.
+The second send keeps the urgent mark and has one sender header. The once key is removed with the message.
+After a failed send, the message stays in the queue for the next kept message or `send.py pending`. The failure line goes only to the stderr of the `deliver-kept` process.
 A busy lock ends the run; the holder starts the next run when it frees the lock.
 An idle or busy Claude session gets the message as a normal message at once.
 A paused director gets it with the pause continuation, which takes the queue.

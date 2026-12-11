@@ -12325,7 +12325,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(result.outcome, "sent", result.detail)
         self.assertEqual([message.text for message in self.relayed], ["You have returned."])
 
-    def keep_while_busy(self, member: staff.StaffRow, text: str) -> tuple[send.Result, list[staff.StaffId]]:
+    def keep_while_busy(self, member: staff.StaffRow, text: str, *extra: str) -> tuple[send.Result, list[staff.StaffId]]:
         """Send while another holder keeps the conversation lock; return the result and the delivery starts."""
         held = Event()
         free = Event()
@@ -12341,7 +12341,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 holder = pool.submit(hold)
                 self.assertTrue(held.wait(TEST_HANG_GUARD_SECS))
                 busy = send.send(local_options(["--to", member.name, "--from", "fixture", "--text", text,
-                                                "--timeout", "0.2"]))
+                                                "--timeout", "0.2", *extra]))
                 self.assertEqual(starts, [member.id])
                 free.set()
                 holder.result()
@@ -12388,6 +12388,35 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         # A second run finds nothing, so the message arrives once.
         self.assertEqual(send.deliver_kept(member.id), 0)
         self.assertEqual(len(self.relayed), 1)
+        # The once key left with the message.
+        self.assertFalse([key for key in send.read_key_states() if key.startswith("kept:")])
+
+    def test_an_urgent_kept_message_arrives_as_urgent(self) -> None:
+        member = self.staff_rows["recipient"]
+        self.session(str(member.current_session), "recipient")
+        _ = self.keep_while_busy(member, "Kept and urgent.", "--urgent")
+        with mock.patch.object(review_hold, "start_kept_delivery"):
+            self.assertEqual(send.deliver_kept(member.id), 0)
+        [message] = self.relayed
+        self.assertEqual(message.text, "Kept and urgent.")
+        self.assertTrue(message.urgent)
+
+    def test_a_kept_message_arrives_as_a_direct_send_with_one_header(self) -> None:
+        member = self.staff_rows["recipient"]
+        self.session(str(member.current_session), "recipient")
+        for summary in ("", "Short summary"):
+            self.relayed.clear()
+            # One text for each pass: the repeat guard holds a fourth copy of one text.
+            text = f"Same text, summary {summary!r}."
+            _ = self.keep_while_busy(member, text, "--summary", summary)
+            with mock.patch.object(review_hold, "start_kept_delivery"):
+                self.assertEqual(send.deliver_kept(member.id), 0)
+            direct = send.send(local_options(["--to", member.name, "--from", "fixture", "--text", text,
+                                              "--summary", summary]))
+            self.assertEqual(direct.outcome, "sent", direct.detail)
+            kept, sent = self.relayed
+            self.assertEqual((kept.text, kept.summary, kept.shown_sender, kept.sender, kept.urgent),
+                             (sent.text, sent.summary, sent.shown_sender, sent.sender, sent.urgent))
 
     def test_a_message_kept_during_a_delivery_run_starts_the_next_run_at_the_unlock(self) -> None:
         member = self.staff_rows["recipient"]
@@ -12441,6 +12470,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": str(member.current_session)}):
             self.assertEqual(send.pending(None), "")
         self.assertEqual(len(self.relayed), 1)
+        self.assertFalse([key for key in send.read_key_states() if key.startswith("kept:")])
 
     def test_a_kept_message_for_a_paused_director_waits_for_the_pause_transfer(self) -> None:
         member = self.staff_rows["recipient"]
