@@ -1610,8 +1610,11 @@ addEventListener('DOMContentLoaded', async () => {
         owner = fixture_member("producer", name="console-owner")
         poc = self.root.parent / placement_disk.PAGE_NAME
         _ = poc.write_bytes(change_page.document("<h1>placement_disk</h1>"))
+        jack_panel = self.root.parent / "jack-panel-hide.html"
+        _ = jack_panel.write_bytes(change_page.document("<h1>Jack panel</h1>"))
         _ = write_config_fixture(conf.path("console"), "".join(
-            f"page.{page}.owner={owner.id}\n" for page in sorted(page_frame.OWNER_PAGES)) + f"placement_disk.file={poc}\n")
+            f"page.{page}.owner={owner.id}\n" for page in sorted(page_frame.OWNER_PAGES))
+            + f"placement_disk.file={poc}\njack_panel.file={jack_panel}\n")
         for name, leaf in (("aws_page", aws_page.PAGE_NAME), ("disks", disks_page.PAGE_NAME),
                            ("memory_feed", memory_files.PAGE_NAME)):
             folder = self.root / name
@@ -1629,6 +1632,7 @@ addEventListener('DOMContentLoaded', async () => {
             "builds": f"/memory_feed/{memory_files.PAGE_NAME}",
             "disks": f"/disks/{disks_page.PAGE_NAME}",
             "images": images.PAGE_PATH,
+            "jack_panel": placement_disk.JACK_PANEL_PATH,
             "list": list_page.PAGE_PATH,
             "placement_disk": placement_disk.PAGE_PATH,
             "rebuilds": f"/console/{change_page.REBUILDS_NAME}",
@@ -1770,6 +1774,26 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertIn(b'data-page-owner="placement_disk"', response.body)
                 self.assertTrue(response.body.endswith(page_frame.STUDIO_DETAIL_END.encode()))
 
+    def test_jack_panel_page_reads_its_file_on_each_request(self) -> None:
+        owner = fixture_member("producer", name="console-owner")
+        poc = self.root.parent / "jack-panel-hide.html"
+        _ = write_config_fixture(conf.path("console"), f"page.jack_panel.owner={owner.id}\njack_panel.file={poc}\n")
+        missing = self.request(placement_disk.JACK_PANEL_PATH)
+        self.assertEqual(missing.status, 503, missing.body)
+        self.assertIn(b"The Jack panel page is not available.", missing.body)
+        for heading in (b"Jack panel", b"Jack panel revised"):
+            with self.subTest(heading=heading):
+                _ = poc.write_bytes(b'<!doctype html><html><head><title>POC</title></head><body>'
+                                    + b'<aside aria-labelledby="title"><h1 id="title">' + heading + b'</h1></aside>'
+                                    + b'<main id="stage"></main></body></html>')
+                response = self.request(placement_disk.JACK_PANEL_PATH)
+                self.assertEqual(response.status, 200, response.body)
+                self.assertNotIn("content-security-policy", response.headers)
+                panel, _, scene = response.body.partition(b'</aside>')
+                self.assertIn(b'data-page-owner="jack_panel"', panel)
+                self.assertIn(b'<h1 id="title">' + heading + b'</h1>', panel)
+                self.assertIn(b'<main id="stage"></main>', scene)
+
     def test_placement_disk_file_expands_the_home_folder(self) -> None:
         home = self.root.parent / "home"
         _ = write_config_fixture(conf.path("console"), "placement_disk.file=~/poc/page.html\n")
@@ -1867,9 +1891,11 @@ addEventListener('DOMContentLoaded', async () => {
                           ownership=staff.RecordedOwnership(2, "codex", "mac"))
         placement_source = self.root / "placement-fixture.html"
         _ = placement_source.write_bytes(change_page.document("<h1>Placement disk</h1>"))
+        jack_source = self.root / "jack-fixture.html"
+        _ = jack_source.write_bytes(change_page.document("<h1>Jack panel</h1>"))
         _ = write_config_fixture(conf.path("console"),
                                  "".join(f"page.{page}.owner={member.id}\n" for page in sorted(shared))
-                                 + f"placement_disk.file={placement_source}\n")
+                                 + f"placement_disk.file={placement_source}\njack_panel.file={jack_source}\n")
         published = self.root / "published"
         published.mkdir()
         static_routes = {
@@ -2020,10 +2046,12 @@ addEventListener('DOMContentLoaded', async () => {
 })();
 """}, session)
             self.assertNotIn("exceptionDetails", result, result)
-            screenshot.assert_called_once()
-            capture = cast(new_item_dialog.LivePageCapture, screenshot.call_args.args[2])
-            self.assertEqual(capture.request.place, settings_page.PAGE_PATH)
-            self.assertIn("<title>Settings</title>", capture.document)
+            # The patch is shared by every server in the process; keep only the Settings page captures.
+            captures = [call.args[2] for call in screenshot.call_args_list
+                        if isinstance(call.args[2], new_item_dialog.LivePageCapture)
+                        and call.args[2].request.place == settings_page.PAGE_PATH]
+            self.assertEqual(len(captures), 1, screenshot.call_args_list)
+            self.assertIn("<title>Settings</title>", captures[0].document)
 
     def test_settings_saves_at_once_and_changes_the_send_hold_time(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
@@ -11940,8 +11968,9 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertTrue(response.body.endswith(list_page.STUDIO_DETAIL_END.encode()), response.body[-100:])
         for part in (b'Both layouts fit the list.', b'Use the compact layout.', b'Use the wide layout.',
                      b'so readers can see the controls.', b'Your words', b'>Answer</button>',
-                     b'>Ask question</button>', b'data-later-toggle>Later'):
+                     b'>Ask question</button>'):
             self.assertIn(part, response.body)
+        self.assertNotIn(b'data-later-toggle', response.body)
         self.assertNotIn(b'<dialog', response.body)
         self.assertEqual(self.request(fragment.replace(row.item.id, "L999")).status, 404)
         revision = re.search(rb'name="revision" value="([^"]+)"', response.body)
@@ -15592,8 +15621,9 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertEqual(headers["cache-control"], "no-store")
         self.assertEqual(json.loads(body), {"available": True, "count": 2, "other_count": 1,
                                            "rebuild_machines": ["mac"], "rebuild_reasons": reasons})
-        read.assert_called_once_with(conf.path("statusline"), rebuild=None, include_running_revision=False,
-                                     include_status_reasons=True, watch=None)
+        read.assert_called_once_with(conf.path("statusline"), rebuild=None, members=None,
+                                     include_running_revision=False, include_status_reasons=True, watch=None,
+                                     read_only=False)
         partial = replace(snapshot, unavailable=(for_you.UnavailableSource("rebuild needs", "Bad record.", partial=True),))
         with patch.object(for_you, "read", return_value=partial):
             status, _, body = self.head("/console/for-you.json?view=count")
@@ -21030,6 +21060,11 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             self.assertEqual(registry.read_text(encoding="utf-8"), saved_text)
             self.assertIs(self.server.accounts_cache, cache)
 
+            status, content = self.post(accounts_page.PAGE_PATH, "context_role=unit&context_tokens=auto", origin=origin)
+            self.assertEqual((status, json.loads(content)), (200, {"state": "saved", "window": 0, "notice": ""}))
+            self.assertIs(cache.context_saves["unit"], models_registry.AutomaticWindow.AUTO)
+            self.assertNotIsInstance(cache.context_saves["unit"], int)
+
     def test_accounts_post_rejects_an_invalid_context_section_before_writing(self) -> None:
         registry = self.root / "models.conf"
         original = "[compact_windows]\nunit=283800\nworker=broken\n"
@@ -21739,6 +21774,39 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             self.assertEqual(publish.call_count, 2)
             self.assertIn(f"{key}=3", config.read_text())
             self.assertIn(f"{cloud_key}=8", config.read_text())
+
+    def test_builds_tune_holds_writes_for_undo_and_replays_only_a_confirmed_hold(self) -> None:
+        path = console_tune.PAGE_PATH
+        origin = f"http://127.0.0.1:{self.port}"
+        result = console_tune.TuneOutcome(console_tune.Saved(), conf.UsableLiveValue("off"), 123.0)
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(settings_page, "undo_seconds", return_value=30),
+              patch.object(console_tune, "save", return_value=result) as save):
+            form = {"page": "builds", "key": "enabled.mac-linux", "shown_value": "on", "value": "off",
+                    "token": self.server.new_item_token}
+            headers = {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: send_hold.new_hold_id()}
+            status, _ = self.post(path, urlencode({**form, "token": "wrong"}), origin=origin, headers=headers)
+            self.assertEqual(status, 403)
+            status, _ = self.post(path, urlencode(form), origin=origin,
+                                  headers={send_hold.REPLAY_HEADER: "1", send_hold.REPLAY_PROOF_HEADER: "wrong"})
+            self.assertEqual(status, 409)
+            for undo in (True, False):
+                hold = send_hold.new_hold_id()
+                status, body = self.post(path, urlencode(form), origin=origin,
+                                         headers={**headers, send_hold.REQUEST_HEADER: hold})
+                self.assertEqual(status, 202, body)
+                save.assert_not_called()
+                endpoint = f"{send_hold.HOLD_PATH}/{hold}"
+                if undo:
+                    self.assertEqual(self.post(endpoint + "/undo", "", origin=origin)[0], 200)
+                    self.assertFalse(self.server.send_holds.send_now(hold))
+                else:
+                    self.assertTrue(self.server.send_holds.send_now(hold))
+                    response = self.request(endpoint)
+                    self.assertEqual(response.status, 200, response.body)
+                    self.assertEqual(json.loads(response.body),
+                                     {"state": "saved", "live_value": "off", "live_read_at": 123.0})
+                    save.assert_called_once_with("builds", "enabled.mac-linux", "off", shown_value="on")
 
     def test_console_tune_reports_live_value_after_publish_failure_and_refusal(self) -> None:
         key = "faster_box_max_cost_ratio"

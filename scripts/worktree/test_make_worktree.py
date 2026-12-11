@@ -17,6 +17,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from scripts.agents.remote import local_machine
+from scripts.lib import checkout_safety
 from scripts.lib import build_folders_test_support
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.worktree import finished_worktrees, worktree_records, worktrees
@@ -93,7 +94,7 @@ class MakeWorktreeTests(unittest.TestCase):
                         held = workspace / "claude/another" / unit
                     add_tree(held)
                     recorded = root / "legacy checkout"
-                    directories = finished_worktrees.ProcessDirectoriesRead((root,))
+                    directories = checkout_safety.ProcessDirectoriesRead((root,))
                     destination = unit_folder / "new"
                     expected: tuple[Path, ...] = ()
                     match unit:
@@ -110,9 +111,9 @@ class MakeWorktreeTests(unittest.TestCase):
                         case "untracked":
                             _ = (held / "untracked.txt").write_text("keep\n")
                         case "occupied":
-                            directories = finished_worktrees.ProcessDirectoriesRead((held / "subdirectory",))
+                            directories = checkout_safety.ProcessDirectoriesRead((held / "subdirectory",))
                         case "unreadable":
-                            directories = finished_worktrees.ProcessDirectoriesUnreadable()
+                            directories = checkout_safety.ProcessDirectoriesUnreadable()
                         case "linux-thread" | "linux-foreign-process" | "linux-permission-denied":
                             proc = root / f"{unit}-proc"
                             normal = proc / "10"
@@ -129,7 +130,7 @@ class MakeWorktreeTests(unittest.TestCase):
                                 thread = process / "task/21"
                                 thread.mkdir()
                                 (thread / "cwd").symlink_to(held)
-                                directories = finished_worktrees.linux_process_directories(proc)
+                                directories = checkout_safety.linux_process_directories(proc)
                             elif unit == "linux-foreign-process":
                                 foreign = proc / "30"
                                 foreign_thread = foreign / "task/30"
@@ -144,7 +145,7 @@ class MakeWorktreeTests(unittest.TestCase):
                                     return reading
 
                                 with patch.object(Path, "stat", new=process_owner):
-                                    directories = finished_worktrees.linux_process_directories(proc)
+                                    directories = checkout_safety.linux_process_directories(proc)
                                 expected = (held,)
                             else:
                                 process = proc / "40"
@@ -160,13 +161,13 @@ class MakeWorktreeTests(unittest.TestCase):
                                     return readlink(path)
 
                                 with patch.object(Path, "readlink", new=read_cwd):
-                                    directories = finished_worktrees.linux_process_directories(proc)
+                                    directories = checkout_safety.linux_process_directories(proc)
                                 expected = (held,)
                         case "mac-omitted-pid":
                             process_tools = self.mac_process_environment(
                                 root / "omitted-pid-tools", root, environment, omit_pid=True)
                             with patch.dict(os.environ, process_tools):
-                                directories = finished_worktrees.mac_process_directories()
+                                directories = checkout_safety.mac_process_directories()
                             expected = (held,)
                         case "other-unreadable-record":
                             worktree_records.record_file(held).mkdir(parents=True)
@@ -250,7 +251,7 @@ class ExitingThreadScanTests(unittest.TestCase):
                 return readlink(path)
 
             with patch.object(Path, "readlink", new=read_cwd):
-                return finished_worktrees.linux_process_directories(proc)
+                return checkout_safety.linux_process_directories(proc)
 
     @staticmethod
     def stat(state: str, flags: int) -> str:
@@ -258,16 +259,16 @@ class ExitingThreadScanTests(unittest.TestCase):
 
     def test_a_proved_exit_skips_the_thread(self) -> None:
         for name, stat in (("gone", None), ("zombie", self.stat("Z", 0)), ("dead", self.stat("X", 0)),
-                           ("exiting flag", self.stat("R", finished_worktrees.PF_EXITING | 0x400040))):
+                           ("exiting flag", self.stat("R", checkout_safety.PF_EXITING | 0x400040))):
             with self.subTest(name):
                 reading = self.scan(stat)
-                self.assertIsInstance(reading, finished_worktrees.ProcessDirectoriesRead)
-                assert isinstance(reading, finished_worktrees.ProcessDirectoriesRead)
+                self.assertIsInstance(reading, checkout_safety.ProcessDirectoriesRead)
+                assert isinstance(reading, checkout_safety.ProcessDirectoriesRead)
                 self.assertEqual(len(reading.paths), 1)
 
     def test_no_proof_keeps_the_scan_unreadable(self) -> None:
         for name, stat, error in (("live state", self.stat("R", 0x400040), errno.ENOENT),
                                   ("unreadable stat", "51 (exiting) R", errno.ENOENT),
-                                  ("other error", self.stat("R", finished_worktrees.PF_EXITING), errno.EIO)):
+                                  ("other error", self.stat("R", checkout_safety.PF_EXITING), errno.EIO)):
             with self.subTest(name):
-                self.assertIsInstance(self.scan(stat, error=error), finished_worktrees.ProcessDirectoriesUnreadable)
+                self.assertIsInstance(self.scan(stat, error=error), checkout_safety.ProcessDirectoriesUnreadable)

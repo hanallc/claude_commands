@@ -353,7 +353,9 @@ A push to main starts the sweep and `tips.py landed` by `systemd-run --user`. In
 The nightly sweep uses both hosts and all managed repositories. When the Mac is off by its switch (`enabled.mac=off`), the sweep prints one line and skips it. That is not a failure, so no alert goes out.
 With `removal.mode=report`, the sweep publishes the list and keeps every folder.
 The sweep sends bob one keyed notice per folder that needs a person. It sends notices in report mode too.
-A finished worktree with changes needs a person.
+A finished worktree with uncommitted work needs a person.
+An expired numbered copy needs a person when it has uncommitted work, commits outside `origin/main`, or ignored files that no tool makes again.
+bob gets one notice for each such copy; the sweep prints its "kept" line on each run.
 A guard refusal or an incomplete removal needs a person when the next sweep finds the same failure for the folder.
 Report mode runs the claim checks for expired numbered copies and records guard refusals such as protected mounts.
 In remove mode, the sweep also records guard refusals that occur during removal. A held lock is a normal wait.
@@ -386,7 +388,17 @@ Its numbered copy test in bubblewrap uses the real process check.
 `removal_guard.remove_list` checks the path template of a build row before it opens a folder. `scripts/lint/test_removal_bwrap.py` proves the refusal of a hash-valid row in `/build` and under `~/rust`.
 
 In `remove` mode, the sweep also removes expired numbered copies and resumes saved copy removals.
-It checks expiry again under the copy claim and records each removal with the cause `copy release`.
+Numbered copies use the same Git and process checks as finished worktrees before listing and under the removal claim.
+The sweep keeps a copy if HEAD is outside `origin/main`, the checkout has changes, or a process works in it.
+The sweep also keeps a copy if it cannot complete the Git or process check.
+Each kept copy gets a line `kept '<copy>': <reason>`. A copy that a process uses gets the reason and the process.
+A saved removal can come from the hand command or the unit release, which make no Git check.
+So a saved removal whose checkout is still at its own path gets every Git and process check.
+A started delete renamed the checkout to its staging path, and a delete that stopped leaves deleted files there.
+So the sweep checks a staged checkout for process use only, and then finishes the removal.
+The ignored `target/` folder and use stamp are generated files in a numbered copy.
+The sweep checks a saved checkout at its staging path if the checkout still exists there.
+The sweep checks expiry again under the claim and records each removal with the cause `copy release`.
 
 The same sweep lists finished worktrees. It applies the rule of `make_worktree.sh`,
 `finished_worktrees.finished_unit_worktrees`, to each staff unit folder `~/worktrees/<repo>/<unit>`.
@@ -405,8 +417,11 @@ A worktree is finished when all of these are true:
    This keeps a worktree that a unit made for its next work, also after a fast-forward to main.
 
 Report mode lists each finished worktree with the reason `finished worktree` and removes nothing.
+Both modes print `kept <worktree>: <reason>` for each worktree that stays, for example a merge checkpoint's gate checkout.
+On Linux, a sweep that a land starts runs as a transient user unit. Its lines go to the user journal with the identifier `python3`.
 In `remove` mode, the sweep checks the worktree again, then holds its `<worktree>.lock` file through `git worktree remove`.
 If a process takes that lock after the check, the sweep keeps the worktree.
+A checkout with no lock file gets one, so a process that opens the lock later waits for the removal.
 `worktrees.py finish` uses the same gate checkout and lock checks, and it holds the lock through its removal.
 Remove mode checks each one again and runs `git worktree remove`, which refuses a changed worktree. It keeps the branch.
 The build log records each removal with the cause `finished worktree`. The next sweep then finds the worktree's build output finished.

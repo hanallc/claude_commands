@@ -7826,6 +7826,52 @@ with patch.object(fcntl, "flock", admission):
         phase = recorder_state.open_phases(self.read_state(session_dir))[-1]
         self.assertEqual(phase["id"], "final")
 
+    def test_start_phase_accepts_a_plan_in_the_phase_worktree(self) -> None:
+        session_dir = self.start_run("phase-worktree-plan", 0)
+        home_plan = self.working_dir / "docs" / "phase-worktree-plan.md"
+        home_text = (home_plan.read_text(encoding="utf-8")
+                     + "\n## Phases\n\n### Phase 1 — First phase  · status: todo\n\n")
+        _ = home_plan.write_text(home_text, encoding="utf-8")
+        checkout = self.root / "phase-8"
+        git = ["git", "-C", str(self.working_dir)]
+        _ = subprocess.run([*git, "commit", "--allow-empty", "-qm", "Base"],
+                           capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
+        _ = subprocess.run([*git, "worktree", "add", "--detach", str(checkout), "HEAD"],
+                           capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
+        plan_argument = home_plan.relative_to(self.working_dir)
+        phase_plan = checkout / plan_argument
+        phase_plan.parent.mkdir()
+        _ = phase_plan.write_text(home_text + "### Phase 8 — New phase  · status: todo\n\n", encoding="utf-8")
+
+        start = ("start-phase", "--session-dir", str(session_dir), "--phase-id", "8", "--phase-title", "New phase")
+        before = self.read_state(session_dir)
+        with chdir(checkout):
+            result = self.run_failing_command(*start, at=70_000)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(f"Phase 8 has no heading in {home_plan}", result.stderr)
+            self.assertEqual(self.read_state(session_dir), before)
+            _ = self.run_command(*start, "--plan-doc", str(plan_argument), at=70_000)
+
+        state = self.read_state(session_dir)
+        self.assertEqual([phase["id"] for phase in recorder_state.open_phases(state)], ["8"])
+        self.assertEqual(state["plan_doc"], before["plan_doc"])
+
+    def test_start_phase_refuses_a_missing_explicit_plan(self) -> None:
+        session_dir = self.start_run("missing-phase-plan", 0)
+        home_plan = self.working_dir / "docs" / "missing-phase-plan.md"
+        _ = home_plan.write_text(home_plan.read_text(encoding="utf-8")
+                                 + "\n## Phases\n\n### Phase 8 — New phase  · status: todo\n\n", encoding="utf-8")
+        missing_plan = self.root / "missing.md"
+        before = self.read_state(session_dir)
+        result = self.run_failing_command(
+            "start-phase", "--session-dir", str(session_dir), "--phase-id", "8", "--phase-title", "New phase",
+            "--plan-doc", str(missing_plan), at=70_000,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len(result.stderr.splitlines()), 1)
+        self.assertIn(f"--plan-doc: cannot read plan file {missing_plan}", result.stderr)
+        self.assertEqual(self.read_state(session_dir), before)
+
     def test_start_phase_accepts_a_standing_ticket_id_outside_the_numbered_plan(self) -> None:
         session_dir = self.start_run("standing", 0)
         plan_path = self.working_dir / "docs" / "standing.md"
