@@ -5883,6 +5883,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.next_tailscale_check: float = time.monotonic() + settings.number("tailscale_check_seconds")
         self.next_sweep: float = time.monotonic() + settings.number("snapshot_sweep_seconds")
         self.question_recovery: threading.Thread | None = None
+        self.image_answer_recovery: threading.Thread | None = None
         self.alert_recovery: threading.Thread | None = None
         self.next_code_check: float = time.monotonic() + settings.number("code_check_seconds")
         self.module_stamps: dict[Path, tuple[int, int] | ModuleStampUnavailable] = loaded_module_stamps()
@@ -6453,6 +6454,10 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 self.question_recovery = threading.Thread(
                     target=recover_questions, daemon=True)
                 self.question_recovery.start()
+            if self.image_answer_recovery is None or not self.image_answer_recovery.is_alive():
+                self.image_answer_recovery = threading.Thread(
+                    target=images.recover_answers, args=(self.root,), daemon=True)
+                self.image_answer_recovery.start()
             if (self.delivery_status.has_deferred_alerts()
                     and (self.alert_recovery is None or not self.alert_recovery.is_alive())):
                 self.alert_recovery = threading.Thread(

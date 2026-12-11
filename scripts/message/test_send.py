@@ -11278,10 +11278,17 @@ with open(sys.argv[1], "a") as lock:
             self.assertNotIn(key, send.read_key_states())
             with redirect_stdout(io.StringIO()) as output:
                 code = send.main(args)
+            with mock.patch.object(send, "run", return_value=(None, "", "The peer did not answer.")):
+                no_peer = send.send(send.parse(args))
+            local_only = send.send(send.parse([*args, "--here"]))
         reply = send_result.send_outcome(code, output.getvalue())
         assert isinstance(reply, send_result.ConfirmedSendOutcome)
         self.assertEqual(reply.header.outcome, "skipped")
         self.assertIs(send_result.handoff_wait(reply.header), send_result.HandoffWait.BATCH)
+        self.assertEqual(no_peer.outcome, "skipped")
+        self.assertEqual(local_only.outcome, "skipped")
+        self.assertIsNone(send.result_wait(no_peer))
+        self.assertIsNone(send.result_wait(local_only))
         self.assertEqual(requests, ["--no-accounting", "review-handoff"])
         self.assertEqual(self.relayed, [])
 

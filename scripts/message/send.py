@@ -8072,12 +8072,13 @@ def review_handoff(key: str, address: str, staff_id: str, session: str) -> Hando
 
 
 def _staff_accepted_skip(options: Options, owner: staff.StaffOwner, delivery_id: str) -> Result:
+    # The shared receipt proves acceptance even if Send cannot read the wait.
+    accepted = Result("skipped", ONCE_ACCEPTED)
     if not options.review_delivery:
-        return Result("skipped", ONCE_ACCEPTED)
+        return accepted
     address = (options.recipient_identity.name if isinstance(options.recipient_identity, LogicalRecipientIdentity)
                else staff_queue_key(owner.staff_id))
     key = options.key or delivery_id
-    waiting = Result("pending", f"Could not read the saved handoff for delivery {delivery_id!r}.")
     try:
         host = staff.worktree_host(owner.host)
         if host == staff.worktree_host(machine()):
@@ -8085,20 +8086,20 @@ def _staff_accepted_skip(options: Options, owner: staff.StaffOwner, delivery_id:
         else:
             if isinstance(options.scope, LocalOnly) or (
                     isinstance(options.scope, NamedMachine) and staff.worktree_host(options.scope.host) != host):
-                return waiting
+                return accepted
             peer = machine_routes.machine_alias(host)
             if isinstance(peer, machine_routes.MachineNameRefused):
-                return waiting
+                return accepted
             command = f"{REMOTE} {shlex.join(['review-handoff', key, address, owner.staff_id, owner.native_session])}"
             code, out, _ = run(["ssh", "-o", "BatchMode=yes", peer.alias, command], "",
                                send_budget.remote_seconds(options.timeout))
             reply = send_outcome(code, out)
             if (isinstance(reply, UnconfirmedSendOutcome) or reply.header.outcome != "skipped"
                     or reply.header.detail != REVIEW_HANDOFF_READ):
-                return waiting
+                return accepted
             wait = reply.header.wait
     except (OSError, ValueError):
-        return waiting
+        return accepted
     return forwarded_handoff("skipped", ONCE_ACCEPTED, wait, NO_FAILED_PUSH, "")
 
 
