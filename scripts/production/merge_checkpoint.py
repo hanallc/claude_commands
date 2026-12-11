@@ -3078,7 +3078,8 @@ def checkpoint_stop_signal() -> Generator[None]:
 
 
 def batch_stopped() -> checkpoint_gate.Stop:
-    return checkpoint_gate.Stop("batch", "stopped", "the batch run was stopped", "send this checkpoint again")
+    return checkpoint_gate.Stop("batch", "stopped", "the batch run was stopped",
+                                "the row waits in the line; send nothing")
 
 
 def _blocking_run(module: str, output: str, tested_tip: str) -> tuple[str, str]:

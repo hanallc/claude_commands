@@ -1462,6 +1462,8 @@ raise SystemExit(1)
         self.assertTrue(origin_stalled)
         self.assertEqual(stopped.returncode, 1, stopped.stdout + stopped.stderr)
         self.assertIn("batch: stopped — the batch run was stopped", stopped.stdout)
+        self.assertIn("the batch run was stopped; the row waits in the line; send nothing", stopped.stdout)
+        self.assertNotIn("send this checkpoint again", stopped.stdout)
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), start)
         self.assertFalse(self.batch_record().exists())
 
