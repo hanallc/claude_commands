@@ -26,7 +26,7 @@ from typing import Literal, TextIO, cast, override
 from scripts.alerts import switch as alert_switch
 from scripts.build_queue import execution_identity
 from scripts.build_queue.placement import MAC_LINUX_NO_ANSWER
-from scripts.aws_target import cloud_gate, gate_dispatch, ledger as aws_ledger
+from scripts.aws_target import cloud_gate, cloud_gate_run, gate_dispatch, ledger as aws_ledger
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT_FLAG, DailyLimitScope
 from scripts.aws_target.gate_pin import NO_PIN, UNPINNED, Pinned, gate_pin
 from scripts.aws_target.ledger_test_support import account_fixture_path
@@ -994,7 +994,7 @@ class AwsGatePlacementTests(unittest.TestCase):
             with (self.subTest(kind=kind), PlacementFixture() as fixture,
                   mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")})):
                 _, assignment, binding = self.assigned_gate(fixture)
-                dispatch = cloud_gate.AssignedCloudGate(binding, coordinator_holder(assignment),
+                dispatch = cloud_gate_run.AssignedCloudGate(binding, coordinator_holder(assignment),
                                                         cloud_gate.CloudDeclined("fixture decline", kind))
                 sent: list[wire.ExecutionReport] = []
 
@@ -1003,7 +1003,7 @@ class AwsGatePlacementTests(unittest.TestCase):
 
                 with (mock.patch.object(gate_dispatch.GateDispatchJournal, "settle", return_value="no launch"),
                       mock.patch.object(client, "report_execution", side_effect=report_execution)):
-                    self.assertEqual(cloud_gate.report_assigned_gate(assignment, dispatch), "no launch")
+                    self.assertEqual(cloud_gate_run.report_assigned_gate(assignment, dispatch), "no launch")
                 report, = sent
                 if kind == "run_ends":
                     expected = (placement.AttemptCancelled("fixture decline"), True)
@@ -1089,9 +1089,9 @@ class AwsGatePlacementTests(unittest.TestCase):
             journal.begin(binding, holder)
             authorized, = fixture.server.handle_request(wire.ConsumePermission("consume", assignment, binding.claim, holder))
             self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim, item=records.MISSING_ITEM))
-            reason = cloud_gate.old_candidate_reason(SuiteMode.GATE)
+            reason = cloud_gate_run.old_candidate_reason(SuiteMode.GATE)
             path = placement.DispatchPathPending("launch settlement is pending")
-            dispatch = cloud_gate.AssignedCloudGate(binding, holder, cloud_gate.CloudDeclined(reason, "run_ends"))
+            dispatch = cloud_gate_run.AssignedCloudGate(binding, holder, cloud_gate.CloudDeclined(reason, "run_ends"))
 
             def report_execution(report: wire.ExecutionReport) -> wire.DispatchStatus:
                 decoded = wire.parse_request(wire.encode_request(report).encode())
@@ -1104,7 +1104,7 @@ class AwsGatePlacementTests(unittest.TestCase):
             with (mock.patch.object(gate_dispatch.GateDispatchJournal, "settle", return_value=path),
                   mock.patch.object(service.HostEvidenceWorker, "dispatch_pending", return_value=True),
                   mock.patch.object(client, "report_execution", side_effect=report_execution)):
-                self.assertEqual(cloud_gate.report_assigned_gate(assignment, dispatch), path)
+                self.assertEqual(cloud_gate_run.report_assigned_gate(assignment, dispatch), path)
                 pending, = fixture.server.handle_request(request)
                 assert isinstance(pending, wire.DispatchStatus), pending
                 self.assertEqual((pending.state, pending.reason, pending.retry),
@@ -1287,7 +1287,7 @@ class AwsGatePlacementTests(unittest.TestCase):
             journal.begin(binding, holder)
             authorized, = fixture.server.handle_request(wire.ConsumePermission("consume", assignment, binding.claim, holder))
             self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim, item=records.MISSING_ITEM))
-            reason = cloud_gate.old_candidate_reason(SuiteMode.GATE)
+            reason = cloud_gate_run.old_candidate_reason(SuiteMode.GATE)
             ended, = fixture.server.handle_request(wire.ExecutionReport("report", assignment, binding.claim,
                 execution_identity.ExecutionNotStarted(), placement.AttemptCancelled(reason), placement.DispatchPathSettled()))
             assert isinstance(ended, wire.DispatchStatus), ended
@@ -1369,7 +1369,7 @@ class AwsGatePlacementTests(unittest.TestCase):
                     self.assertNotIn(assignment.episode, fixture.server.current_assignments)
 
     def test_caller_uses_the_queue_journal_with_a_different_aws_state_root(self) -> None:
-        from scripts.aws_target import cloud_gate
+        from scripts.aws_target import cloud_gate_run
 
         with PlacementFixture() as fixture:
             with mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")}):
@@ -1379,7 +1379,7 @@ class AwsGatePlacementTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(caller_root),
                                              "HOME": str(caller_root),
                                              "BUILDLOG_PLACEMENT_SIDECAR": request.local.sidecar}):
-                dispatch = cloud_gate.begin_assigned_gate(assignment)
+                dispatch = cloud_gate_run.begin_assigned_gate(assignment)
             self.assertEqual(dispatch.binding, binding)
             self.assertEqual(dispatch.journal.read().binding.directory, binding.directory)
             self.assertEqual(dispatch.binding.account_settings, account_fixture_path(fixture.root))
@@ -1855,7 +1855,7 @@ class PlacementTests(unittest.TestCase):
 
                 def reconcile_scaler(binding: gate_dispatch.GateDispatchBinding) -> None:
                     record_reconcile(binding)
-                    cloud_gate.reconcile_dispatch(binding)
+                    cloud_gate_run.reconcile_dispatch(binding)
 
                 def read_settlement(_episode: str, _attempt: int, *,
                                     legacy_holder_ended: bool = False) -> placement.Pending | placement.Settled:
@@ -1892,6 +1892,7 @@ class PlacementTests(unittest.TestCase):
                 with (mock.patch.object(service, provider_name, return_value=provider),
                       mock.patch.object(gate_dispatch.GateDispatchJournal, "settle", settle_scaler),
                       mock.patch.object(cloud_gate, "time", mock.Mock(wraps=time, time=fixture.clock.now)),
+                      mock.patch.object(cloud_gate_run, "time", mock.Mock(wraps=time, time=fixture.clock.now)),
                       mock.patch.object(cloud_gate, "start_reconcile_service") as start_reconcile,
                       mock.patch.object(service, "HostEvidenceWorker", SingleReadWorker)):
                     self.assertIsInstance(fixture.server.handle_request(wire.SettlementRequest(assignment))[0], wire.Ok)
@@ -2719,13 +2720,13 @@ class PlacementTests(unittest.TestCase):
                 with (mock.patch.object(mac_linux, "new_run_settings", return_value=mac_linux.GuestSettings(
                           ("fixture-mac", "fixture-guest"), "fixture", 1, 60, 5, connect_attempt_limit=3)),
                       mock.patch.object(mac_linux, "candidate_source", return_value=source),
-                      mock.patch.object(cloud_gate, "accepts_suite_mode", return_value=True),
+                      mock.patch.object(cloud_gate_run, "accepts_suite_mode", return_value=True),
                       mock.patch.object(mac_linux, "read_guest_checkout", return_value=checkout),
                       mock.patch.object(mac_linux, "mac_linux_reservation", return_value=nullcontext(claim)),
                       mock.patch.object(mac_linux, "consume_launch_permission", return_value=granted.claim),
                       mock.patch.object(mac_linux, "transfer_source", side_effect=transfer),
                       mock.patch.object(production_gate, "checked_git", return_value=head),
-                      mock.patch.object(cloud_gate, "working_tree", return_value=(tree, set[str]())),
+                      mock.patch.object(cloud_gate_run, "working_tree", return_value=(tree, set[str]())),
                       mock.patch.object(mac_linux, "_guest_queue_query", side_effect=send) as sent,
                       redirect_stderr(io.StringIO()) as errors):
                     verdict = mac_linux.route(fixture.root, mode=SuiteMode.GATE, full=True, module_time_limit_s=3,
@@ -4715,7 +4716,7 @@ class PlacementTests(unittest.TestCase):
             with (mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(gate_state)}),
                   mock.patch.object(mac_linux, "new_run_settings", return_value=settings),
                   mock.patch.object(mac_linux, "candidate_source", return_value=source),
-                  mock.patch.object(cloud_gate, "accepts_suite_mode", return_value=True),
+                  mock.patch.object(cloud_gate_run, "accepts_suite_mode", return_value=True),
                   mock.patch.object(mac_linux, "read_guest_checkout", return_value=checkout),
                   mock.patch.object(mac_linux, "mac_linux_reservation", return_value=nullcontext(guest_claim)),
                   mock.patch.object(mac_linux, "transfer_source",

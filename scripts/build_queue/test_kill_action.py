@@ -27,7 +27,7 @@ from unittest.mock import ANY, call, patch
 from zoneinfo import ZoneInfo
 
 from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
-from scripts.aws_target import cloud_gate, gpu_size_trial, ledger
+from scripts.aws_target import cloud_gate, cloud_gate_run, gpu_size_trial, ledger
 from scripts.aws_target.ledger_test_support import install_aws_fixture_settings
 from scripts.build_hold.owning_session import OwningSession
 from scripts.build_queue import admission_client, admission_records as records, admission_wire
@@ -1869,7 +1869,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         _ = write_config_fixture(self.root / "user_zone.conf")
         _ = write_config_fixture(self.root / "shutdown.conf", "stop_grace_seconds=2\nkill_grace_seconds=5")
         folder = self.root / ("a" * 32)
-        unit = cloud_gate.gate_unit(folder)
+        unit = cloud_gate_run.gate_unit(folder)
         invocation = "b" * 32
 
         def abandoned_submission() -> int:
@@ -1886,7 +1886,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
 
             with (patch("scripts.lib.process_stop._cgroup_path", return_value=member_scope),
                   patch.object(process_stop, "read_user_unit", side_effect=AssertionError("The client died"))):
-                return int(not cloud_gate.submit_attempt_cleanup(folder, self.root, client))
+                return int(not cloud_gate_run.submit_attempt_cleanup(folder, self.root, client))
 
         environment = {**os.environ, "CONF_DIR": str(self.root), "XDG_RUNTIME_DIR": str(self.root),
                        process_stop.DETACHED_SLICE_ENV: run_slice["unit"],

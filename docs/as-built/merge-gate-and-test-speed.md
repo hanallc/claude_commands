@@ -579,8 +579,8 @@ Both modes accept `--full` because existing repository callers use it.
 AWS and Mac Linux requests send the mode value, `gate` or `test-affected`.
 The live AWS worker checks the mode before any AWS call, including for named modules.
 The worker refuses any value that `SuiteMode` does not accept and tells the caller to merge main first.
-Before a launch, `cloud_gate.accepts_suite_mode` reads the candidate's `SuiteMode` source.
-A candidate without the value gets a final refusal from `cloud_gate.old_candidate_reason`, which ends "Merge main first."
+Before a launch, `cloud_gate_run.accepts_suite_mode` reads the candidate's `SuiteMode` source.
+A candidate without the value gets a final refusal from `cloud_gate_run.old_candidate_reason`, which ends "Merge main first."
 The queue treats both AWS refusals as final and gives the caller no replacement assignment.
 The caller receives the refusal while the queue retains the AWS claim for any pending cleanup.
 The worker prints the refusal to the caller's log before the controller stops.
@@ -1766,7 +1766,7 @@ The migration keeps records whose profile hashes it cannot identify.
 
 ## Cloud gate resource names
 
-The feature uses `scripts/aws_target/cloud_gate.py` and `config/cloud_gate.conf`.
+The feature uses `scripts/aws_target/cloud_gate_run.py`, `scripts/aws_target/cloud_gate.py`, `scripts/aws_target/gate_availability.py` and `config/cloud_gate.conf`.
 The machines use the name `cloud-claude-gate`.
 The instance `Name` tag and the resource `Workload` tags use `cloud-claude-gate`.
 The instance profile has no CloudFormation tag property.

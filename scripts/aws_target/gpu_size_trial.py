@@ -46,7 +46,7 @@ from urllib.parse import quote
 from uuid import uuid4
 from xml.etree import ElementTree
 
-from scripts.aws_target import cloud_gate, ledger, machines, run_cost, s3_presign
+from scripts.aws_target import cloud_gate, cloud_gate_run, ledger, machines, run_cost, s3_presign
 from scripts.aws_target.aws_cli import AwsExecutor, aws_error_code, execute_command
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock, largest_gate_vcpus, spot_quota
 from scripts.aws_target.config import SpendingSettings, gate_deployment, money, read_settings, trial_spot_policy
@@ -2023,7 +2023,7 @@ def request_assigned_gpu_cleanup(trial: str) -> None:
         cloud_gate.start_reconcile_service(cloud_gate.reconcile_command(directory, start_only=True),
             cloud_gate.settings().number('api_timeout_s'), existing_unit='cloud-gate-reconcile')
     except (OSError, ValueError, RuntimeError, KeyError, TypeError, ArithmeticError, subprocess.SubprocessError) as error:
-        cloud_gate.warn_reconcile_start_once(trial, error)
+        cloud_gate_run.warn_reconcile_start_once(trial, error)
 
 
 def stop_assigned_gpu_service(trial: str) -> int:
@@ -2052,7 +2052,7 @@ def start_service(folder: Path, directory: Path, settings_path: Path,
         arguments = ['--worker', str(folder), '--directory', str(directory), '--settings', str(settings_path)]
         if assigned:
             arguments.append('--assigned')
-        command = cloud_gate.service_command('scripts.aws_target.gpu_size_trial', arguments, gpu_service_name(trial))
+        command = cloud_gate_run.service_command('scripts.aws_target.gpu_size_trial', arguments, gpu_service_name(trial))
         if assigned and 'BUILD_TARGETS_STATE_DIR' in os.environ:
             command.insert(1, f'--setenv=BUILD_TARGETS_STATE_DIR={target_config.build_targets_state_root()}')
         if isinstance(nextest_request(prepared.fields), HanaGpuRequest):

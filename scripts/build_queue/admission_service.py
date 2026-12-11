@@ -204,7 +204,7 @@ class CloudGateProvider(Protocol):
 
 def scaler_provider() -> CloudGateProvider:
     """Load the scaler adapter on the provider evidence worker."""
-    return cast(CloudGateProvider, cast(object, import_module("scripts.aws_target.cloud_gate")))
+    return cast(CloudGateProvider, cast(object, import_module("scripts.aws_target.cloud_gate_run")))
 
 
 # The scaler gives no answer yet when a cost file changes during its spending check.
