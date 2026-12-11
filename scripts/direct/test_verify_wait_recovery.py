@@ -9,7 +9,7 @@ from pathlib import Path
 import signal
 import unittest
 from unittest.mock import patch
-from typing import cast
+from typing import cast, override
 
 from scripts.direct.recorder_fixture import invoke_recorder
 from scripts.direct.verify_mac_offload_test_support import RUNNER_STUB
@@ -60,6 +60,13 @@ claim.write_text(json.dumps(dict(claim_id="fixture", episode="fixture", attempt=
 
 
 class VerifyWaitRecoveryTests(VerifyStepRoutesFixture):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        fixture = self.fixture
+        (Path(fixture.environment["BUILD_HOLD_DIR"]) / "other").unlink()
+        fixture.environment.update({"UNIT_RUN_DIR": str(fixture.board), "UNIT_TEAM_ROLE": "test"})
+
     def run_at_gap(self, arguments: tuple[str, ...], *, side: str = "wait", kind: str = "local-step",
                    phase: bool = False, extra: dict[str, str] | None = None) -> tuple[Path, dict[str, str]]:
         root = self.fixture.root
@@ -129,9 +136,9 @@ class VerifyWaitRecoveryTests(VerifyStepRoutesFixture):
         self.prepare_repository()
         fixture = self.fixture
         fixture.environment.update({"UNIT_HISTORY_DIR": str(fixture.root / "history"), "UNIT_SYNC_WRITES": "0",
-                                    "USER_ZONE": "UTC", "UNIT_PHASE_ID": "2"})
+                                    "USER_ZONE": "UTC", "UNIT_PHASE_ID": "", "CODEX_THREAD_ID": ""})
         for args in (["start-run", "--working-dir", str(fixture.root),
-                      "--main-family", "codex", "--main-model", "fixture-model"],
+                      "--main-family", "codex", "--main-model", "fixture-model", "--main-session-id", "fixture-director"],
                      ["start-phase", "--phase-id", "2", "--phase-title", "Verify"]):
             result = invoke_recorder([*args, "--session-dir", str(fixture.board)], fixture.environment, fixture.root)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -150,7 +157,7 @@ class VerifyWaitRecoveryTests(VerifyStepRoutesFixture):
 
         self.prepare_repository()
         fixture = self.fixture
-        fixture.write_executable(fixture.runner, RUNNER_STUB)
+        fixture.write_executable(Path(fixture.environment["VERIFY_MAC_RUNNER"]), RUNNER_STUB)
         seed = fixture.root / "seed-claim.py"
         _ = seed.write_text(SEED_CLAIM)
         with patch.dict(os.environ, fixture.environment, clear=True):

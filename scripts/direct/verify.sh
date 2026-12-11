@@ -6855,7 +6855,7 @@ run_lint_sequence() {
     finish_lint_mend() {
         local status=$1
         LINT_MEND_WAIT=0
-        if (( status == LINT_LEFT_QUEUE_STATUS )); then
+        if (( status != 0 && status == LINT_LEFT_QUEUE_STATUS )); then
             lint_copy_drop
             local force_mac=1
             if [[ "$LINT_MEMORY_JUDGMENT" == 1 ]]; then force_mac=0; fi
