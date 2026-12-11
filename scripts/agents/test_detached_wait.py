@@ -78,7 +78,7 @@ class DetachedWaitTests(unittest.TestCase):
                         descendants = fixture_descendant_programs(process)
                         self.assertIn(record.get("command_pid"), descendants)
                         self.assertFalse([name for name in descendants.values() if "python" in name.lower()], descendants)
-                        limit = conf.read(config_file).number("wait_memory_limit_kb")
+                        limit = conf.read(config_file).number("waiter.memory_limit_kb")
                         self.assertLessEqual(memory.pss_kb + memory.swap_kb, limit)
                         print(f"waiter memory: RSS {memory.rss_kb} KiB, Pss {memory.pss_kb} KiB, swap {memory.swap_kb} KiB")
                     finally:
