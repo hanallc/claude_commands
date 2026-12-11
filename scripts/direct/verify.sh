@@ -2787,7 +2787,7 @@ interrupt_hold_wait() {
 finish_hold_wait() {
     phase_wait_finish_all
     collect_hold_wait
-    if [[ -n "${TOKEN_WAIT_ENTRY:-}" ]]; then rm -f -- "$TOKEN_WAIT_ENTRY"; fi
+    if [[ -n "${TOKEN_WAIT_ENTRY:-}" ]]; then rm -f -- "$TOKEN_WAIT_ENTRY" "$TOKEN_WAIT_ENTRY.superseded"; fi
     if [[ -n "$HOLD_WAIT_DIR" ]]; then
         if (( ${1:-0} == 0 )); then
             remove_tool_folder "hold-wait folder removal" "$HOLD_WAIT_DIR"
@@ -2986,7 +2986,7 @@ cancel_tree_run() {
     # Reacquisition creates .again in the step's subshell. Both names belong
     # to this call, even when the parent never saw TOKEN_WAIT_ENTRY change.
     if [[ -n "${TOKEN_WAITER_FILE:-}" ]]; then
-        rm -f "$TOKEN_WAITER_FILE" "${TOKEN_WAITER_FILE}.again"
+        rm -f -- "$TOKEN_WAITER_FILE" "$TOKEN_WAITER_FILE.superseded" "${TOKEN_WAITER_FILE}.again"
     fi
     if [[ -n "${MAC_LOG_FD:-}" ]]; then eval "exec $MAC_LOG_FD>&-"; MAC_LOG_FD=""; fi
     [[ -z "${MAC_LOG_FILE:-}" ]] || rm -f "$MAC_LOG_FILE"
@@ -4929,7 +4929,7 @@ token_wait_clock() {
 # A hold check ended the wait before the token came; this call holds no token.
 token_wait_left() {
     phase_wait_finish token
-    [[ -z "$TOKEN_WAIT_ENTRY" ]] || rm -f "$TOKEN_WAIT_ENTRY"
+    [[ -z "$TOKEN_WAIT_ENTRY" ]] || rm -f -- "$TOKEN_WAIT_ENTRY" "$TOKEN_WAIT_ENTRY.superseded"
     TOKEN_WAIT_ENTRY=""
     trap - INT TERM HUP
     eval "$TOKEN_CALLER_TRAPS"
@@ -4942,7 +4942,7 @@ token_wait_interrupted() {
         collect_child "$TOKEN_WAITER_PID" TERM
     fi
     bash "${BOARD_HELPER}" release "${BOARD_DIR}" "${BOARD_SLOT}" cargo --pid $$ >/dev/null 2>&1 || true
-    [[ -z "$TOKEN_WAIT_ENTRY" ]] || rm -f "$TOKEN_WAIT_ENTRY"
+    [[ -z "$TOKEN_WAIT_ENTRY" ]] || rm -f -- "$TOKEN_WAIT_ENTRY" "$TOKEN_WAIT_ENTRY.superseded"
     TOKEN_WAIT_INTERRUPTED=1
     eval "$TOKEN_CALLER_TRAPS"
     kill -s "$signal_name" "${BASHPID:-$$}"
@@ -4953,9 +4953,9 @@ token_wait_interrupted() {
 # worker queued 27 such calls on 2026-10-21, and peers waited 20 h behind
 # them). A lint key leaves out its package, since every lint covers the
 # workspace. A waiting call keeps a file named <slot>.<key>.<start>.<pid> in
-# the board's token_waiters folder; a newer call sends SIGUSR1 to each older one that still
-# runs verify.sh. A call that holds the token runs to the end, and a signal
-# that lands after the wait does nothing.
+# the board's token_waiters folder. A newer call creates a .superseded file
+# next to each older wait record. The older call reads it during the wait.
+# A call that holds the token runs to the end.
 #
 # The same files make one queue: a call tries for the token only while no
 # older call that still runs verify.sh waits. Before, any poller took a freed
@@ -4972,10 +4972,8 @@ TOKEN_WAITER_OWN_STAMP=0
 TOKEN_WAIT_ENTRY=""
 TOKEN_FIRST_WAIT_DONE=0
 TOKEN_WAITERS_AHEAD=0
-TOKEN_SUPERSEDED=0
 # Minutes between the "still waiting for the cargo token" lines.
 TOKEN_WAIT_NOTE_MIN=5
-trap ':' USR1
 token_waiters_key() {
     local key_args=(${ARGS[@]+"${ARGS[@]}"})
     if [[ "$CMD" == lint && ${#key_args[@]} -gt 0 && "${key_args[0]}" != --* ]]; then
@@ -4996,9 +4994,11 @@ supersede_older_waiters() {
         stamp=${stamp##*.}
         [[ "$pid" =~ ^[0-9]+$ && "$stamp" =~ ^[0-9]+$ && "$pid" != "$$" ]] || continue
         if ! kill -0 "$pid" 2>/dev/null; then
-            rm -f "$file"
+            rm -f -- "$file" "$file.superseded"
         elif (( 10#$stamp < 10#$own )) && token_waiter_runs_verify "$pid"; then
-            kill -USR1 "$pid" 2>/dev/null || true
+            (set -C; : > "$file.superseded") 2>/dev/null || true
+            # The older call can remove its wait record during this write.
+            [[ -f "$file" ]] || rm -f -- "$file.superseded"
         fi
     done
 }
@@ -5020,6 +5020,10 @@ count_token_waiters_ahead() {
     [[ -n "$TOKEN_WAITERS_DIR" ]] || return 0
     for file in "$TOKEN_WAITERS_DIR"/*; do
         [[ -f "$file" ]] || continue
+        if [[ "$file" == *.superseded ]]; then
+            [[ -f "${file%.superseded}" ]] || rm -f -- "$file"
+            continue
+        fi
         name=${file##*/}
         name=${name%.again}
         pid=${name##*.}
@@ -5027,7 +5031,7 @@ count_token_waiters_ahead() {
         stamp=${stamp##*.}
         [[ "$pid" =~ ^[0-9]+$ && "$stamp" =~ ^[0-9]+$ && "$pid" != "$$" ]] || continue
         if ! token_waiter_runs_verify "$pid"; then
-            rm -f "$file"
+            rm -f -- "$file" "$file.superseded"
         elif (( 10#$stamp < 10#$TOKEN_WAITER_OWN_STAMP )); then
             TOKEN_WAITERS_AHEAD=$(( TOKEN_WAITERS_AHEAD + 1 ))
         fi
@@ -5067,16 +5071,19 @@ token_wait_note() {
 # never comes: board.sh answers a dead --pid with "gone" (exit 4). On
 # 2026-10-20 a step a test left behind tried again here for 45 h.
 token_wait_orphaned() {
-    [[ -z "$TOKEN_WAIT_ENTRY" ]] || rm -f "$TOKEN_WAIT_ENTRY"
+    [[ -z "$TOKEN_WAIT_ENTRY" ]] || rm -f -- "$TOKEN_WAIT_ENTRY" "$TOKEN_WAIT_ENTRY.superseded"
     trap - INT TERM HUP
     echo "verify.sh: the call that started this step is gone, so the step stops waiting for the cargo token." >&2
     exit 1
 }
-token_wait_superseded() {
+check_token_supersession() {
+    local started=$1
+    [[ -n "$TOKEN_WAIT_ENTRY" && -f "$TOKEN_WAIT_ENTRY.superseded" ]] || return 0
+    token_wait_clock
+    TOKEN_WAIT_S=$(( TOKEN_CLOCK_NOW - started ))
     bash "${BOARD_HELPER}" release "${BOARD_DIR}" "${BOARD_SLOT}" cargo --pid $$ >/dev/null 2>&1 || true
-    rm -f "$TOKEN_WAIT_ENTRY"
+    rm -f -- "$TOKEN_WAIT_ENTRY" "$TOKEN_WAIT_ENTRY.superseded"
     trap - INT TERM HUP
-    TOKEN_WAIT_S=$TOKEN_WAITED
     printf 'verify.sh: superseded by a newer %s call; this call ran nothing. Read the newer call'"'"'s result: nothing failed and nothing needs a repair.\n' "$CMD"
     note_event superseded "$SECONDS" 0 "" 0 "$VERIFY_SUPERSEDED_STATUS"
     exit "$VERIFY_SUPERSEDED_STATUS"
@@ -5131,11 +5138,7 @@ acquire_token() {
     fi
     local status
     while :; do
-        if (( TOKEN_SUPERSEDED )); then
-            token_wait_clock
-            TOKEN_WAITED=$(( TOKEN_CLOCK_NOW - started ))
-            token_wait_superseded
-        fi
+        check_token_supersession "$started"
         kill -0 "$$" 2>/dev/null || token_wait_orphaned
         if [[ -n "$TOKEN_WAIT_HOLD_CHECK" ]]; then
             local hold_status=0
@@ -5168,17 +5171,9 @@ acquire_token() {
             TOKEN_WAITER_PID=$!
             status=0
             wait "$TOKEN_WAITER_PID" || status=$?
-            # SIGUSR1 ends the wait builtin early; the acquire may have won first.
-            if (( status != 0 && TOKEN_SUPERSEDED )); then
-                kill "$TOKEN_WAITER_PID" 2>/dev/null || true
-                status=0
-                wait "$TOKEN_WAITER_PID" 2>/dev/null || status=$?
-            fi
-            if (( status == 0 )); then
-                TOKEN_SUPERSEDED=0
-                break
-            fi
             TOKEN_WAITER_PID=""
+            check_token_supersession "$started"
+            (( status != 0 )) || break
             (( status != 4 )) || token_wait_orphaned
         fi
         token_wait_clock
@@ -5191,22 +5186,18 @@ acquire_token() {
             token_wait_note still "$waited"
             noted=$waited
         fi
-        if (( ! TOKEN_SUPERSEDED )); then
-            sleep "$pause" || {
-                status=$?
-                if (( ! TOKEN_SUPERSEDED )); then
-                    token_wait_left
-                    return "$status"
-                fi
-            }
-        fi
+        sleep "$pause" || {
+            status=$?
+            check_token_supersession "$started"
+            token_wait_left
+            return "$status"
+        }
     done
     phase_wait_finish token
     TOKEN_WAITER_PID=""
     token_acquired
     TOKEN_FIRST_WAIT_DONE=1
-    trap ':' USR1
-    [[ -z "$TOKEN_WAIT_ENTRY" ]] || rm -f "$TOKEN_WAIT_ENTRY"
+    [[ -z "$TOKEN_WAIT_ENTRY" ]] || rm -f -- "$TOKEN_WAIT_ENTRY" "$TOKEN_WAIT_ENTRY.superseded"
     TOKEN_WAIT_ENTRY=""
     trap - INT TERM HUP
     eval "$TOKEN_CALLER_TRAPS"
@@ -5222,7 +5213,6 @@ if [[ -n "${BOARD_DIR}" && -n "${BOARD_SLOT}" && -f "${BOARD_HELPER}" ]]; then
     TOKEN_WAITER_STAMP=${EPOCHREALTIME:-$(date +%s).000000}
     TOKEN_WAITER_OWN_STAMP=${TOKEN_WAITER_STAMP/[.,]/}
     TOKEN_WAITER_FILE="${TOKEN_WAITERS_DIR}/${TOKEN_WAITER_PREFIX}.${TOKEN_WAITER_OWN_STAMP}.$$"
-    trap 'TOKEN_SUPERSEDED=1' USR1
     supersede_older_waiters
 fi
 

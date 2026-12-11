@@ -228,7 +228,7 @@ wait_fixture() {
     def test_token_wait_propagates_a_deleted_pause_fixture_failure(self) -> None:
         source = Path(__file__).with_name("verify.sh").read_text()
         script = "\n".join((
-            "TOKEN_USED=1 TOKEN_HELD=0 TOKEN_SUPERSEDED=0 TOKEN_WAIT_NOTE_MIN=5",
+            "TOKEN_USED=1 TOKEN_HELD=0 TOKEN_WAIT_NOTE_MIN=5",
             "TOKEN_FIRST_WAIT_DONE=0 TOKEN_WAIT_HOLD_CHECK='' TOKEN_WAITER_FILE=$FIXTURE.waiter",
             "buildlog_check_nested_step() { :; }",
             "sync_token_state() { :; }",
@@ -239,6 +239,7 @@ wait_fixture() {
             "token_wait_note() { :; }",
             "sleep() { wait_fixture; }",
             shell_function(source, "token_wait_left"),
+            shell_function(source, "check_token_supersession"),
             shell_function(source, "acquire_token"),
             "status=0; acquire_token || status=$?",
             '[[ ! -e "$TOKEN_WAITER_FILE" ]] || exit 75',
