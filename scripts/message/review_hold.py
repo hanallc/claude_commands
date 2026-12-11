@@ -566,14 +566,16 @@ def read_review_messages(value: object) -> tuple[ReviewMessage, ...]:
 def _write_state(path: Path, state: RecipientBatchState) -> None:
     release = state.releasing
     timer = state.timer
-    record = {"typed_at": None if isinstance(state.typed_at, NoTypedPrompt) else state.typed_at,
-              "messages": [asdict(item) for item in state.messages],
-              "releasing": asdict(release) if isinstance(release, ReservedMessageBatch) else None,
-              "ready": state.ready,
-              "timer": {"unit": timer.unit, "epoch": timer.release.epoch}
-              if isinstance(timer, ScheduledProducerTimer) else None,
-              "paused": [asdict(transfer) for transfer in state.paused],
-              "wait": state.wait.value}
+    record: dict[str, object] = {
+        "typed_at": None if isinstance(state.typed_at, NoTypedPrompt) else state.typed_at,
+        "messages": [asdict(item) for item in state.messages],
+        "releasing": asdict(release) if isinstance(release, ReservedMessageBatch) else None,
+        "ready": state.ready,
+        "timer": {"unit": timer.unit, "epoch": timer.release.epoch}
+        if isinstance(timer, ScheduledProducerTimer) else None,
+        "paused": [asdict(transfer) for transfer in state.paused],
+        "wait": state.wait.value,
+    }
     if isinstance(state.generation, DirectorBatchGeneration):
         record["generation"] = asdict(state.generation)
     if not isinstance(state.director_owner, NoDirectorBatchOwner):
