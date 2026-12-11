@@ -883,6 +883,10 @@ Each Merge tests entry must be gate.py; if one is not, the run stops before any 
 4. The worker books the run with the scope. The ledger saves `outside_daily_limit` on the reservation only for a marked run.
 5. The daily count of every check leaves out the charges of marked runs (source `gate:<attempt>`). The guard does the same for open runs.
 
+On a billed day, only matching Spot rows can supply the outside amount.
+The ledger matches the region and machine type, and caps that amount at the cost of the observed runtime.
+It sets aside billed hours for counted gates first. The monthly count uses the full bill.
+
 The Builds page reads the words from the run owner's command line.
 A marked cloud row adds "outside the daily limit" to its status, and its tooltip gives the words.
 Each AWS page spend card shows two amounts side by side, at the same size, also at zero.

@@ -26,7 +26,7 @@ from scripts.aws_target import aws_trial, config, ledger, spend
 from scripts.aws_target.controller_lock import control_lock
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit
 from scripts.aws_target.ledger_test_support import (
-    AwsSettingsFixture, CostFixture, charge_readings, git_only, instant,
+    AwsSettingsFixture, CostFixture, charge_readings, git_only, instant, write_settled_bill,
 )
 from scripts.buildlog import aws_costs, store
 from scripts.lib import conf, process_stop
@@ -1271,6 +1271,55 @@ class LedgerTests(CostFixture):
         self.assertEqual((day['2026-01-15'].runs, outside.runs, outside.words), (3, 2, (words,)))
         self.assertGreater(outside.usd, Decimal(0))
         self.assertLess(outside.usd, day['2026-01-15'].usd)
+
+    def billed_day_with_outside_run(self, estimated_seconds: int) -> int:
+        start = self.start
+        end = start + 86400
+        now = end + 10
+        self.inventory(start)
+        self.observe(start, 'terminated')
+        self.text_setting('accounting_zone', 'Etc/GMT+6')
+        self.costs({'cost_explorer_interval_seconds': '1', 'cost_explorer_read_usd': '0',
+                    'monthly_limit_usd': '400'})
+        outside = ledger.GateReservation(
+            'outside', start, start + estimated_seconds, Decimal(2), Decimal(0),
+            ledger.GateTerminated(start + estimated_seconds, 'i-outside'), 'm7a.8xlarge', region='us-east-2',
+            daily_limit=OutsideDailyLimit('run a fixture comparison'), running_started_at=start,
+            termination_observed_at=start + 3600)
+        counted = replace(outside, attempt='counted', expires=start + 10800,
+                          state=ledger.GateTerminated(start + 10800, 'i-counted'),
+                          daily_limit=COUNTED_IN_DAILY_LIMIT, termination_observed_at=start + 10800)
+        with self.book.transaction() as state:
+            state.gate_reservations.extend((outside, counted))
+        reading = ledger.ChargeRead('2026-01-15', now, start, end, Decimal(12), Decimal(0), Decimal(0), (
+            ledger.UsageTypeCost('USE2-SpotUsage:m7a.8xlarge', Decimal(8), Decimal(4), 'Hrs'),
+            ledger.UsageTypeCost('USW2-SpotUsage:m7a.8xlarge', Decimal(4), Decimal(1), 'Hrs')), False)
+        write_settled_bill(self.state, reading, self.settings)
+        return now
+
+    def test_billed_day_splits_counted_and_outside_spend(self) -> None:
+        now = self.billed_day_with_outside_run(3600)
+        settings = config.read_settings(self.settings)
+        day = next(row for row in self.book.spend_days(settings, now) if row.day == '2026-01-15')
+        self.assertEqual(day.source, 'AWS bill')
+        self.assertEqual(day.outside_daily_limit.usd, Decimal(2))
+        self.assertEqual(day.usd - day.outside_daily_limit.usd, Decimal(10))
+
+    def test_billed_day_caps_the_outside_estimate_to_its_billed_share(self) -> None:
+        now = self.billed_day_with_outside_run(14400)
+        settings = config.read_settings(self.settings)
+        day = next(row for row in self.book.spend_days(settings, now) if row.day == '2026-01-15')
+        self.assertEqual(day.outside_daily_limit.usd, Decimal(2))
+        self.assertEqual(day.usd - day.outside_daily_limit.usd, Decimal(10))
+
+        # The current accounting day includes 18 hours of the billed UTC day.
+        reader = ledger.GateSpendingReader(self.state)
+        offered = ledger.GateReservation('next', now, now + 60, Decimal(0), Decimal(0), region='us-east-2')
+        for limit, reason in (('7', 'daily_limit'), ('8', '')):
+            with self.subTest(limit=limit):
+                self.replace('daily_limit_usd', limit)
+                self.assertEqual(self.book.gate_booking_refusal(self.book.read_snapshot(), self.settings, offered), reason)
+                self.assertEqual(reader.gate_booking_refusal(reader.read_snapshot(), self.settings, offered), reason)
 
     def test_reservation_rejects_closed_attempt_ids(self) -> None:
         request = self.allowance_gate()

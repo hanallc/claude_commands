@@ -1038,6 +1038,7 @@ class CompleteDayAmount:
     start: int
     end: int
     usd: Decimal
+    usage_types: tuple[UsageTypeCost, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -2172,7 +2173,8 @@ def _bill_is_complete(history: _ChargeReadHistory, settings: SpendingSettings, n
 
 def _complete_day_amounts(readings: Iterable[tuple[str, _ChargeReadHistory]], settings: SpendingSettings,
                           now: int) -> tuple[CompleteDayAmount, ...]:
-    return tuple(CompleteDayAmount(history.latest.period_start, history.latest.period_end, history.latest.actual_usd)
+    return tuple(CompleteDayAmount(history.latest.period_start, history.latest.period_end,
+                                   history.latest.actual_usd, history.latest.usage_types)
                  for history in _bill_day_reads(readings, now) if _bill_is_complete(history, settings, now))
 
 
@@ -2702,6 +2704,7 @@ def spending_periods(intervals: Sequence[ChargedInterval], zone: ZoneInfo) -> tu
 
 NO_ESTIMATE_DAYS: frozenset[str] = frozenset()
 """No bill day shows as an estimate."""
+_BILLED_OUTSIDE_LIMIT = 'AWS bill outside the daily limit'
 
 
 def _shown_bills(readings: Sequence[ChargeRead], now: int) -> dict[str, ChargeRead]:
@@ -2746,6 +2749,50 @@ def _bill_machine(bill: ChargeRead) -> Decimal:
     return sum((row.usd for row in bill.usage_types if _machine_usage(row.usage_type)), Decimal(0))
 
 
+def _billed_outside_compute(bill: ChargeRead,
+                            charges: Sequence[tuple[GateReservation, ChargedInterval]]) -> Decimal:
+    """Cap the outside estimate at its observed share of matching billed Spot hours."""
+    zero = Decimal(0)
+    counted_seconds: dict[tuple[str, str], int] = {}
+    outside_seconds: dict[tuple[str, str], int] = {}
+    outside_estimates: dict[tuple[str, str], Decimal] = {}
+    for run, charge in charges:
+        machine = (run.instance_type, run.region)
+        start, end = max(charge.start, bill.period_start), min(charge.end, bill.period_end)
+        if isinstance(run.daily_limit, CountedInDailyLimit):
+            counted_seconds[machine] = counted_seconds.get(machine, 0) + max(0, end - start)
+            continue
+        observed_start = run.running_started_at if run.running_started_at is not None else run.guest_boot_at
+        observed_end = run.termination_observed_at
+        if not isinstance(run.state, GateTerminated) or observed_start is None or observed_end is None:
+            continue
+        seconds = min(end, observed_end) - max(start, observed_start)
+        if seconds > 0:
+            outside_seconds[machine] = outside_seconds.get(machine, 0) + seconds
+            outside_estimates[machine] = outside_estimates.get(machine, zero) + _overlap(charge, start, end)
+    if not outside_seconds:
+        return zero
+
+    billed: dict[tuple[str, str], tuple[Decimal, Decimal]] = {}
+    for usage in bill.usage_types:
+        region = usage_region(usage.usage_type, 'SpotUsage:')
+        if region is None or usage.usd <= 0 or usage.quantity <= 0:
+            continue
+        machine = (usage.usage_type.partition('SpotUsage:')[2], region)
+        if machine in outside_seconds:
+            amount, seconds = billed.get(machine, (zero, zero))
+            billed[machine] = (amount + usage.usd, seconds + usage.quantity * 3600)
+
+    excluded = zero
+    for machine, (usd, seconds) in billed.items():
+        available = max(zero, seconds - counted_seconds.get(machine, 0))
+        attributable = min(available, Decimal(outside_seconds[machine]))
+        excluded += min(outside_estimates[machine], usd * attributable / seconds)
+    # If the rows exceed the bill total, keep the other rows in the count first.
+    other = sum((max(zero, row.usd) for row in bill.usage_types), zero) - excluded
+    return max(zero, min(excluded, bill.actual_usd - other))
+
+
 def gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings: Sequence[ChargeRead], now: int, *,
                     reserve: bool = False, estimate_days: frozenset[str] = NO_ESTIMATE_DAYS) -> tuple[DailySpend, ...]:
     """Use account bills for completed days and bill rates for unbilled days.
@@ -2757,7 +2804,8 @@ def gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings:
 
 def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings: Sequence[ChargeRead], now: int, *,
                      reserve: bool, memory: _GatePricing | None = None,
-                     estimate_days: frozenset[str] = NO_ESTIMATE_DAYS) -> tuple[DailySpend, ...]:
+                     estimate_days: frozenset[str] = NO_ESTIMATE_DAYS,
+                     complete_days: Sequence[CompleteDayAmount] = ()) -> tuple[DailySpend, ...]:
     zone = ZoneInfo('UTC')
     today = datetime.fromtimestamp(now, zone).date()
     local = datetime.fromtimestamp(now, settings.accounting_zone)
@@ -2767,6 +2815,7 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
                    if gate_is_open(r)), default=now) if reserve else now
     last = datetime.fromtimestamp(max(now, last_at - 1), zone).date()
     bills = _shown_bills(readings, now)
+    complete_by_start = {day.start: day for day in complete_days}
     if bills:
         first = min(first, date.fromisoformat(min(bills)))
     latest = max(bills.values(), key=lambda row: row.day, default=None)
@@ -2854,8 +2903,9 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
         runs = sum(isinstance(row.state, (GateRunning, GateTerminated)) for row in reservations)
         outside = [row for row in reservations if isinstance(row.state, (GateRunning, GateTerminated))
                    and isinstance(row.daily_limit, OutsideDailyLimit)]
+        charges = compute_days.get(day_index, ())
         outside_daily_limit = OutsideDailyLimitSpend(len(outside), sum(
-            (_overlap(charge, start, end) for row, charge in compute_days.get(day_index, ())
+            (_overlap(charge, start, end) for row, charge in charges
              if isinstance(row.daily_limit, OutsideDailyLimit)), Decimal(0)),
             tuple(dict.fromkeys(row.daily_limit.words for row in outside if isinstance(row.daily_limit, OutsideDailyLimit))))
         if bill is not None:
@@ -2870,7 +2920,13 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
                     groups[spend_group(row.usage_type)] -= kept
                     groups['kept-machine compute'] += kept
             groups['other'] += bill.actual_usd - sum(groups.values(), Decimal(0))
-            include(ChargedInterval(start, end, bill.actual_usd, 'AWS bill', 'reconciliation'))
+            complete = complete_by_start.get(start)
+            basis = bill if complete is None else replace(bill, actual_usd=complete.usd, usage_types=complete.usage_types)
+            excluded = min(bill.actual_usd, _billed_outside_compute(basis, charges))
+            outside_daily_limit = replace(outside_daily_limit, usd=excluded)
+            include(ChargedInterval(start, end, bill.actual_usd - excluded, 'AWS bill', 'reconciliation'))
+            if excluded:
+                include(ChargedInterval(start, end, excluded, _BILLED_OUTSIDE_LIMIT, 'reconciliation'))
             source = 'AWS bill'
         else:
             source = 'estimated from the newest bill' if newest is not None else 'estimated from configured prices'
@@ -2892,7 +2948,7 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
             groups[spend_group('SpotUsage:' + settings.instance_type)] += period_cost(builder, start, end)
             for charge in builder:
                 include(charge)
-            for reservation, charge in compute_days.get(day_index, ()):
+            for reservation, charge in charges:
                 if reservation.at <= stop:
                     groups[spend_group('SpotUsage:' + reservation.instance_type)] += _overlap(charge, start, end)
                     include(charge)
@@ -3657,7 +3713,7 @@ class CostLedger:
             read = history.latest
             day = date.fromisoformat(read.day)
             if _bill_is_complete(history, settings, now):
-                complete_days.append(CompleteDayAmount(read.period_start, read.period_end, read.actual_usd))
+                complete_days.append(CompleteDayAmount(read.period_start, read.period_end, read.actual_usd, read.usage_types))
                 if read.day + '.json' in final_bill_names:
                     final_days.add(day)
             else:
@@ -4041,19 +4097,20 @@ class CostLedger:
         daily_limit is the scope of the booking under check: a booking outside the daily limit meets only the
         monthly limit. The daily count of every booking leaves out the runs outside the daily limit.
         """
-        days = _gate_spend_days(state, settings, readings, now, reserve=True, memory=memory)
+        days = _gate_spend_days(state, settings, readings, now, reserve=True, memory=memory, complete_days=complete_days)
         fixed_daily, fixed_monthly = fixed
         today = datetime.fromtimestamp(now, settings.accounting_zone).date().isoformat()
         intervals = tuple(charge for day in days for charge in day.intervals)
         zone = settings.accounting_zone
         daily, monthly = spending_periods(intervals, zone)
-        outside = outside_daily_limit_sources(state.gate_reservations)
+        outside = outside_daily_limit_sources(state.gate_reservations) | {_BILLED_OUTSIDE_LIMIT}
         outside |= frozenset(row.source for row in state.gpu_closure_copies if isinstance(row.daily_limit, OutsideDailyLimit))
         counted, _months = spending_periods(tuple(charge for charge in intervals if charge.source not in outside), zone)
         for day in daily if isinstance(daily_limit, CountedInDailyLimit) else ():
             amount = counted.get(day, Decimal(0))
             if day >= today:
                 bounds = period_bounds(date.fromisoformat(day), zone)
+                # Adjust the full bill here. The counted intervals already exclude the billed outside share.
                 adjustment = complete_day_adjustment(complete_days, intervals, state.gate_reservations, *bounds)
                 count = _limit_amount(amount, adjustment, fixed_daily).limit_count
                 if count >= settings.daily_limit_usd:
