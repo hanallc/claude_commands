@@ -1944,7 +1944,6 @@ def standing(owner: str, repo: str | Path, policy: SourcePolicy, *,
              merge: MergePolicy = NO_MERGE, step: str = "", hold_command: bool = False) -> Generator[Path]:
     """Hold a numbered copy through preparation and use."""
     from scripts.lib import build_copies, scratch
-    from scripts.production import staff
 
     owner = checked_owner(owner)
     source_path = Path(repo).expanduser().absolute()
@@ -1966,23 +1965,17 @@ def standing(owner: str, repo: str | Path, policy: SourcePolicy, *,
                     _ = git(canonical, "fetch", "-q", "--", str(source), base)
         work = step or "build"
         purpose = read_step_names().shown(work)
-        unit = owner
         caller = copy_owner(owner)
-        showrunner = owner
+        names = build_copies.CopyStaffNames(unit=owner, showrunner=owner)
         if isinstance(caller, StaffCopyOwner):
             try:
-                rows = staff.local_snapshot()
-                member = rows.owner_of(caller.row_id)
-                if member is not None:
-                    unit = member.name
-                    parent = rows.parent_of(member)
-                    showrunner = parent.name if parent is not None else member.name
-            except staff.StaffUnreadable:
+                names = build_copies.copy_staff_names(caller.row_id)
+            except build_copies.CopyStaffUnavailable:
                 pass
         with ExitStack() as held_copy:
             with _copy_preparation():
-                copy = held_copy.enter_context(build_copies.take_copy(canonical, base, showrunner=showrunner,
-                    unit=unit, work=work, purpose=purpose, hold_command=hold_command))
+                copy = held_copy.enter_context(build_copies.take_copy(canonical, base, showrunner=names.showrunner,
+                    unit=names.unit, work=work, purpose=purpose, hold_command=hold_command))
             tree = copy.path
             publication = (build_folders.held_publication_descriptors() if hold_command else ())
             token = COMMAND_LOCKS.set(tuple(dict.fromkeys((*COMMAND_LOCKS.get(), *copy.pass_fds, *publication))))
