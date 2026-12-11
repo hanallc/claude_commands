@@ -47,7 +47,7 @@ def load_tests(loader, tests, pattern):
 '''
 COPY_TARGETED_RUN = COPY_IMPORT_AUDIT + '''
 from unittest import mock
-from scripts.copies import copies
+from scripts.copies import caller_env
 from scripts.production import gate
 root = Path(os.environ['EXPECTED_CHECKOUT'])
 os.environ['BUILDLOG_PREPARED_COPY'] = str(root.resolve())
@@ -59,7 +59,7 @@ def selected_suite(repo, *args, **kwargs):
         selected=gate.SelectedModules(('scripts/build_targets/test_copy_imports.py',)),
         mode=kwargs['mode'])
 sys.argv = [str(root / 'scripts/production/gate.py'), '--affected', '--repo', str(root)]
-with (mock.patch.object(copies, 'take_prepared_gate_handoff', return_value=True),
+with (mock.patch.object(caller_env, 'take_prepared_gate_handoff', return_value=True),
       mock.patch.object(gate, 'run_gate_suites', side_effect=selected_suite)):
     try:
         raise SystemExit(gate.main())

@@ -87,3 +87,11 @@ class ItemRecord:
     def payload(self) -> ItemPayload:
         """Send the List item to a guest."""
         return {"item": self.item, "source": self.source}
+
+
+class FirstStepRefused(RuntimeError):
+    """The command did not receive permission to take a copy."""
+
+    def __init__(self, reason: str, exit_code: int = 2) -> None:
+        super().__init__(reason)
+        self.exit_code: int = exit_code

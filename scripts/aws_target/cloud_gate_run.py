@@ -25,7 +25,8 @@ from typing import BinaryIO, Literal, cast, override
 from uuid import uuid4
 
 from scripts.aws_target import gate_box, gate_dispatch, gate_source, key_refusal, ledger
-from scripts.aws_target.aws_target import AwsUnavailable, control_lock
+from scripts.aws_target.aws_cli import AwsUnavailable
+from scripts.aws_target.controller_lock import control_lock
 from scripts.aws_target.config import (AwsOn, CloudGateSwitch, account_settings_path, cloud_gate_launch_switch,
     cloud_gate_off_reason, gate_deployment, gate_regions)
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, DailyLimitScope,

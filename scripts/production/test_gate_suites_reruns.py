@@ -11,6 +11,7 @@ from typing import final
 from contextlib import redirect_stdout
 from unittest import mock
 from scripts.production import gate
+from scripts.build_queue.step_estimator import read_measures
 from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_test_support import FIXTURE_FOLDERS, gate_suites
 from scripts.production.gate_suites_test_support import GateSuitesFixture
@@ -69,7 +70,7 @@ class MergeGateRerunsTests(GateSuitesFixture):
         starts = [event for event in self.module_events() if event["event"] == "start"]
         self.assertEqual(len(starts), 1)
         self.assertNotIn("Rerun alone:", output.getvalue())
-        self.assertEqual(gate.read_measures(self.state / "runner/module_peak_mib.json"),
+        self.assertEqual(read_measures(self.state / "runner/module_peak_mib.json"),
                          {"hooks/test_first.py": 48.0})
         message, = [call for call in self.calls() if call["tool"] == "send.py"]
         self.assertEqual(message["args"][:4], ["--to", "sdlc", "--from", "gate"])
@@ -125,7 +126,7 @@ class MergeGateRerunsTests(GateSuitesFixture):
                 self.assertEqual(run.passed, passed, output.getvalue())
                 self.assertEqual(len(started), len(samples))
                 self.assertEqual(len(run.executions), len(samples))
-                peaks = gate.read_measures(self.state / "runner/module_peak_mib.json")
+                peaks = read_measures(self.state / "runner/module_peak_mib.json")
                 self.assertEqual(peaks, {"hooks/test_first.py": 64.0 if passed else 48.0})
                 stops = [job for job in started if job.killed_for]
                 messages = [call for call in self.calls() if call["tool"] == "send.py"]
@@ -227,7 +228,7 @@ class MergeGateRerunsTests(GateSuitesFixture):
         self.assertEqual(sum(row["event"] == "finish" for row in events[:first_rerun]), self.module_count - 2)
         self.assertEqual([row["event"] for row in events[first_rerun:]], ["start", "finish", "start", "finish"])
         runner = self.state / "runner"
-        timings = gate.read_measures(runner / "module_seconds.json")
+        timings = read_measures(runner / "module_seconds.json")
         history = gate.read_history(runner / "module_history.json")
         for first in first_results[:self.module_count + 1]:
             if first.suite != "types":
@@ -298,7 +299,7 @@ class MergeGateRerunsTests(GateSuitesFixture):
         self.assertEqual(timed_tests(rerun), ["FixtureTest.test_gate_fixture"])
         self.assertEqual((self.state / "second-test-runs").read_text(), "ran ")
         # A partial rerun does not measure the whole module.
-        cpu = gate.read_measures(self.state / "runner/module_cpu_seconds.json")
+        cpu = read_measures(self.state / "runner/module_cpu_seconds.json")
         self.assertEqual(cpu["lib/test_first.py"], first.cpu_seconds)
 
     @gate_suites("lib", "hooks")
@@ -311,7 +312,7 @@ class MergeGateRerunsTests(GateSuitesFixture):
         first, rerun = (job for job in run.executions if (job.suite, job.module) == ("lib", "test_first.py"))
         self.assertEqual(gate.rerun_scope(first), gate.WHOLE_MODULE)
         self.assertEqual(timed_tests(rerun), ["FixtureTest.test_gate_fixture", "SetupTest.test_after_setup"])
-        cpu = gate.read_measures(self.state / "runner/module_cpu_seconds.json")
+        cpu = read_measures(self.state / "runner/module_cpu_seconds.json")
         self.assertEqual(cpu["lib/test_first.py"], rerun.cpu_seconds)
 
     def test_scope_skips_disabled_failed_probe_and_existing_builds_slice(self) -> None:

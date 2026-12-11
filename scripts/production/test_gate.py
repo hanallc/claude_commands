@@ -42,7 +42,7 @@ from scripts.build_targets import mac_linux
 from scripts.buildlog import treekey
 from scripts.buildlog.store import host_name
 from scripts.direct.wait_for_test_state import wait_until
-from scripts.copies import copies
+from scripts.copies import caller_env, copies
 from scripts.lib import folder_publication
 from scripts.lib import (build_folders, conf, conf_fixture, output_sweep_request, process_group, removal_guard, scratch,
                          session_folder, testing_folders, waiting_rows)
@@ -58,6 +58,7 @@ from scripts.lib.socket_test_support import short_socket_address_examples
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import change_review, gate, promotion, staff
+from scripts.build_queue.step_estimator import read_measures
 from scripts.production.gate_modules import GateRefused, discover_test_modules
 from scripts.production.test_change_review import ProducerFixture
 from scripts.production.staff_test_support import (
@@ -2071,7 +2072,7 @@ gate.run_gate_suites = fail_suites
                                for folder in (nested.parent, nested.parent.parent)
                                for failed in ((), ("FixtureTest.test_gate_fixture",))])
         self.assertTrue(all(call["cwd"] == str(self.checkout) for call in launches))
-        timings = gate.read_measures(self.state / "runner" / "module_seconds.json")
+        timings = read_measures(self.state / "runner" / "module_seconds.json")
         self.assertEqual(set(timings), {"hooks/test_first.py", "hooks/tests/test_first.py"})
         self.assertEqual(self.pass_records()[0]["suites"], ["hooks"])
 
@@ -2118,7 +2119,7 @@ gate.run_gate_suites = fail_suites
                     environment = {"TMPDIR": str(inherited), "XDG_STATE_HOME": caller_state,
                                    "BUILDLOG_PREPARED_COPY": str(self.checkout)}
                     with (mock.patch.dict(self.environment, environment),
-                          mock.patch.object(copies, "take_prepared_gate_handoff", return_value=flag == "--affected"),
+                          mock.patch.object(caller_env, "take_prepared_gate_handoff", return_value=flag == "--affected"),
                           mock.patch.object(gate, "test_module_environment", side_effect=prepare_module)):
                         result = self.run_gate(flag, "--module", "hooks/test_first.py", "--module", "message/test_first.py")
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -2631,11 +2632,12 @@ class NightlyCheckoutTests(MergeGateFixture):
         _ = self.git(self.checkout, "push", "origin", "integration")
         preamble = dedent(f"""\
             from contextlib import contextmanager
+            from scripts.copies import copies
             from scripts.production import nightly_run, showrunners
 
             showrunners.NOTIFIER_STATE_DIR = Path(os.environ["NOTIFIER_STATE_DIR"])
             showrunners.SHOWRUNNER_STATE_DIR = Path(os.environ["SHOWRUNNER_STATE_DIR"])
-            standing = gate.copies.standing
+            standing = copies.standing
             tell = nightly_run.tell_not_run
 
             def observe_notice(branch, production, reason):
@@ -2648,7 +2650,7 @@ class NightlyCheckoutTests(MergeGateFixture):
                     gate.checked_git(clone, "reset", "--hard", {base!r})
                     yield clone
 
-            gate.copies.standing = change_head_after_copy
+            copies.standing = change_head_after_copy
             nightly_run.tell_not_run = observe_notice
             gate._sweep_nightly_build_folders = lambda: print("Fixture build folder sweep")
             """)

@@ -22,15 +22,16 @@ from collections.abc import Generator, Sequence
 from unittest import mock
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope
 from scripts.buildlog import index
-from scripts.build_queue import admission_client as client, admission_protocol as wire, admission_records, placement
+from scripts.build_queue import admission_client as client, admission_protocol as wire, admission_records, placement, queue_place
 from scripts.build_queue.admission_test_support import only_admitted
 from scripts.build_queue.admission_jobs import GateJobNotRecorded, StepJob
 from scripts.lib.release_waiter import LocalReleaseEvents
 from scripts.build_queue.admission_test_support import AdmissionFixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import affected_modules, checkpoint_gate, gate
+from scripts.build_queue.step_estimator import read_measures
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.copies import copies
+from scripts.copies import caller_env, copies
 from scripts.copies.copies_test_support import copy_fixture_snapshot
 from scripts.lib import build_folders, git_index, limit_stops, process_group, scratch
 from scripts.lib.git_test_support import fixture_git_environment
@@ -410,7 +411,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
 
                 arguments = ["--repo", str(self.checkout)]
                 with (mock.patch.dict(os.environ, {**self.environment, "BUILDLOG_PREPARED_COPY": str(self.checkout)}),
-                      mock.patch.object(copies, "take_prepared_gate_handoff", return_value=True),
+                      mock.patch.object(caller_env, "take_prepared_gate_handoff", return_value=True),
                       mock.patch.object(gate, "current_gate_placement", return_value=aws),
                       mock.patch.object(cloud_gate_run, "route", side_effect=route),
                       mock.patch.object(gate, "select_affected", wraps=affected_modules.select_affected) as select_affected,
@@ -940,7 +941,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
         path = self.state / "module_seconds.json"
         content = json.dumps({"hooks/test_first.py": 100.0, "direct/test_first.py": 1.0})
         self.write(path, content)
-        machine = gate.WholeMachine(gate.read_measures(path))
+        machine = gate.WholeMachine(read_measures(path))
         with (mock.patch.dict(os.environ, self.environment),
               mock.patch.object(os, "cpu_count", return_value=1),
               mock.patch.object(gate, "save_measures", side_effect=AssertionError("measure write")),
@@ -981,10 +982,12 @@ class MergeGateSuitesTests(GateSuitesFixture):
                       mock.patch.object(gate, "typecheck_python", return_value=Path(sys.executable)),
                       mock.patch.object(gate, "process_memory_mib", side_effect=sample),
                       contextlib.ExitStack() as blocked, contextlib.redirect_stdout(output)):
-                    for name in ("BuildHoldWait", "gate_reservation", "queue_place", "shared_cpu_pool",
-                                 "suite_scope_prefix", "gate_memory_limit_gib", "SampledRSSAdmission",
+                    for name in ("BuildHoldWait", "gate_reservation", "shared_cpu_pool",
+                                 "gate_memory_limit_gib", "SampledRSSAdmission",
                                  "PassedTreeLedger", "clean_test_tree"):
                         _ = blocked.enter_context(mock.patch.object(gate, name, side_effect=AssertionError(name)))
+                    for name in ("queue_place", "suite_scope_prefix"):
+                        _ = blocked.enter_context(mock.patch.object(queue_place, name, side_effect=AssertionError(name)))
                     run = gate.run_suites(self.checkout, type_dirs=("scripts",), max_running_jobs=1, machine=machine)
                 self.assertTrue(run.passed, output.getvalue())
                 self.assertEqual(len(run.jobs), 3)
@@ -1075,7 +1078,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
                 self.admission.allow_next_start()
                 os.environ["BUILDLOG_UNIT"] = "natemerge"
                 with (mock.patch.dict(os.environ, {"BUILDLOG_PREPARED_COPY": str(checkout)}),
-                      mock.patch.object(copies, "take_prepared_gate_handoff", return_value=True)):
+                      mock.patch.object(caller_env, "take_prepared_gate_handoff", return_value=True)):
                     code = gate.main(["--affected", "--repo", str(checkout),
                                       "--module", "lib/test_second.py"])
                 self.assertEqual(code, 0, output.getvalue())
@@ -1154,7 +1157,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
         output = io.StringIO()
         with (mock.patch.dict(os.environ, {**self.environment, "BUILDLOG_UNIT": "natemerge", "TMPDIR": str(self.root),
                                           "BUILDLOG_PREPARED_COPY": str(self.checkout)}),
-              mock.patch.object(copies, "take_prepared_gate_handoff", return_value=True),
+              mock.patch.object(caller_env, "take_prepared_gate_handoff", return_value=True),
               mock.patch.object(client, "admit", wraps=client.admit) as admit,
               mock.patch.object(gate, "start_gate_job", side_effect=start_module),
               mock.patch.object(gate, "finish_gate_job", side_effect=finish_module),
@@ -1175,8 +1178,8 @@ class MergeGateSuitesTests(GateSuitesFixture):
         preamble = """
 from unittest.mock import patch
 from scripts.build_queue import admission_client
-from scripts.copies import copies
-patch.object(copies, "take_prepared_gate_handoff", return_value=True).start()
+from scripts.copies import caller_env, copies
+patch.object(caller_env, "take_prepared_gate_handoff", return_value=True).start()
 patch.object(admission_client, "admit", side_effect=AssertionError("child requested admission")).start()
 patch.object(gate, "shared_cpu_pool", side_effect=AssertionError("child requested a CPU slot")).start()
 """
@@ -1358,7 +1361,7 @@ patch.object(gate, "shared_cpu_pool", side_effect=AssertionError("child requeste
         self.assertRegex(report, r"(?m)^types: OK \d+\.\d+s$")
         self.assertIn("basedpyright: OK", report)
         self.assertEqual(len([call for call in self.calls() if call["tool"] == "basedpyright"]), 1)
-        self.assertIn("types/test_x.py", gate.read_measures(self.state / "runner/module_seconds.json"))
+        self.assertIn("types/test_x.py", read_measures(self.state / "runner/module_seconds.json"))
 
     def test_a_test_file_directly_under_scripts_is_refused_before_jobs_start(self) -> None:
         self.write(self.checkout / "scripts/test_x.py", SUITE_MODULE)
