@@ -8241,17 +8241,40 @@ def release_producer_batch(key: review_hold.BatchRecipientKey, *,
     with review_hold.pause_lock(identity):
         membership = staff.authority_snapshot()
         row = membership.by_id(identity)
-        if (row is None or isinstance(review_hold.batch_wait(row.kind), review_hold.NoBatchWait)
-                or isinstance(row.exited, staff.Exited) or isinstance(row.retirement, staff.RetiredProducer)):
+        if row is not None:
+            if (isinstance(review_hold.batch_wait(row.kind), review_hold.NoBatchWait)
+                    or isinstance(row.exited, staff.Exited) or isinstance(row.retirement, staff.RetiredProducer)):
+                return Result("failed", f"staff ID {key.value} has no current producer or showrunner")
+            previous = membership.by_current_session(previous_session) if previous_session else None
+            if previous is not None and previous.id != row.id:
+                return Result("refused", "the previous session belongs to another staff member")
+            legacy = review_hold.staff_legacy_review_keys(identity, row.current_session, previous_session)
+            keys = (key, *review_keys_for_owner(legacy, identity, membership))
+            return release_review_files(keys, FixedStaffLookup.for_member(row, membership),
+                                        review_hold.director_pause(row, directory=STATE),
+                                        grouped=True, urgent_id=urgent_id, timer_unit=timer_unit)
+    if timer_unit and review_hold.matches_producer_timer(key, timer_unit):
+        return release_legacy_batch_timer(key, timer_unit, membership)
+    return Result("failed", f"staff ID {key.value} has no current producer or showrunner")
+
+
+def release_legacy_batch_timer(key: review_hold.BatchRecipientKey, unit: str,
+                               membership: staff.StaffSnapshot) -> Result:
+    owner = review_hold.migrated_batch_owner(key.value, unit)
+    if owner is None:
+        if key.state_path.exists():
             return Result("failed", f"staff ID {key.value} has no current producer or showrunner")
-        previous = membership.by_current_session(previous_session) if previous_session else None
-        if previous is not None and previous.id != row.id:
-            return Result("refused", "the previous session belongs to another staff member")
-        legacy = review_hold.staff_legacy_review_keys(identity, row.current_session, previous_session)
-        keys = (key, *review_keys_for_owner(legacy, identity, membership))
-        return release_review_files(keys, FixedStaffLookup.for_member(row, membership),
-                                    review_hold.director_pause(row, directory=STATE),
-                                    grouped=True, urgent_id=urgent_id, timer_unit=timer_unit)
+        review_hold.stop_producer_timer(unit)
+        row = membership.by_current_session(key.value)
+        if row is None:
+            return Result("skipped", "no old review messages are due")
+    else:
+        row = membership.by_id(staff.StaffId(owner))
+        if row is None:
+            return Result("failed", f"staff ID {owner} has no current review recipient")
+    if isinstance(review_hold.batch_wait(row.kind), review_hold.NoBatchWait):
+        return release_legacy_review(row.current_session, membership)
+    return release_producer_batch(review_hold.BatchRecipientKey(row.id))
 
 
 def release_batch_from_timer(key: review_hold.BatchRecipientKey, unit: str) -> Result:
@@ -8989,7 +9012,8 @@ def release_reserved_batch(key: review_hold.BatchRecipientKey, selection: Recipi
         with review_hold.read_and_format_review(key.state_path):
             waits_for_resume = confirmed and review_hold.producer_batch_waits_for_resume(key, batch)
         if confirmed and not waits_for_resume:
-            record_released_acceptances(batch.messages, staff_queue_key(staff.StaffId(key.value)), now().timestamp())
+            identity = staff.StaffId(review_hold.review_batch_recipient(key))
+            record_released_acceptances(batch.messages, staff_queue_key(identity), now().timestamp())
         if confirmed:
             settlement = review_hold.BatchSettlement.ACCEPTED
         elif isinstance(result, UncertainBatchDelivery) or (

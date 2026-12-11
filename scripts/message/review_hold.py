@@ -25,6 +25,7 @@ from pathlib import Path
 from threading import get_ident
 from time import time
 from typing import TYPE_CHECKING, NotRequired, TypedDict, cast, override
+from urllib.parse import quote, unquote
 from uuid import uuid4
 
 from scripts.lib import conf, file_lock, operation_deadline
@@ -77,6 +78,7 @@ def read_and_format_review(path: Path) -> Generator[None]:
 
 URGENT_PREFIX = "URGENT:"
 DIRECTOR_BATCH_PREFIX = "director:"
+MIGRATED_BATCH_PREFIX = "migrated-batch:"
 RELEASED_AT = "Released at "
 PAUSE_NOTICE = "Finish your current turn. Hold at the prompt. Do not start new work. Wait for agents resume."
 PAUSE_CONTINUATION = "Continue where you stopped."
@@ -213,6 +215,32 @@ def legacy_review_keys(*identities: str) -> tuple[LegacyReviewHoldKey, ...]:
     return tuple(LegacyReviewHoldKey(identity) for identity in dict.fromkeys(identities) if identity)
 
 
+def migrated_batch_key(owner: str, session: str) -> LegacyReviewHoldKey:
+    return LegacyReviewHoldKey(f"{MIGRATED_BATCH_PREFIX}{quote(owner, safe='')}:{quote(session, safe='')}")
+
+
+def review_batch_recipient(key: BatchRecipientKey) -> str:
+    if key.value.startswith(MIGRATED_BATCH_PREFIX):
+        owner, _, _ = key.value.removeprefix(MIGRATED_BATCH_PREFIX).partition(":")
+        return unquote(owner)
+    return key.value
+
+
+def migrated_batch_owner(session: str, unit: str) -> str | None:
+    """Find the staff ID for a timer that names the old batch."""
+    paths = _legacy_hold_directory().glob(f"{MIGRATED_BATCH_PREFIX}*:{quote(session, safe='')}.json")
+    for path in paths:
+        try:
+            with read_and_format_review(path):
+                timer = _read_state(path).timer
+        except ReviewFileError as error:
+            report_review_error(error)
+            continue
+        if isinstance(timer, ScheduledProducerTimer) and timer.unit == unit:
+            return review_batch_recipient(LegacyReviewHoldKey(path.stem))
+    return None
+
+
 def _legacy_hold_owner_directory(identity: str) -> Path:
     return _legacy_hold_directory() / ".staff" / BatchRecipientKey(identity).value
 
@@ -251,7 +279,9 @@ def staff_legacy_review_keys(identity: str, *sessions: str) -> tuple[LegacyRevie
     except OSError as error:
         print(f"saved review messages: {directory}: {error}", file=sys.stderr)
         retained = []
-    return legacy_review_keys(identity, *sessions, *retained)
+    pattern = f"{MIGRATED_BATCH_PREFIX}{quote(identity, safe='')}:*.json"
+    migrated = sorted(path.stem for path in _legacy_hold_directory().glob(pattern))
+    return legacy_review_keys(identity, *sessions, *retained, *migrated)
 
 
 def direct_review_keys(session: str, member: StaffRow | None, *, previous_session: str = ""
@@ -567,6 +597,10 @@ def validate_batch_file(path: Path) -> None:
     _ = _migration_batch_state(path)
 
 
+class SeparateBatchReservations(ValueError):
+    """The batches have different receipts for their active reservations."""
+
+
 def merge_legacy_hold(source: Path, target: Path, *, dry_run: bool) -> None:
     """Combine pending review messages under the migration command's locks."""
     incoming = _migration_batch_state(source)
@@ -575,7 +609,9 @@ def merge_legacy_hold(source: Path, target: Path, *, dry_run: bool) -> None:
     if isinstance(releasing, NoReservedMessageBatch):
         releasing = incoming.releasing
     elif isinstance(incoming.releasing, ReservedMessageBatch) and releasing != incoming.releasing:
-        raise ValueError("the batches have different release reservations")
+        if releasing.id == incoming.releasing.id:
+            raise ValueError("the same release receipt has different reservations")
+        raise SeparateBatchReservations("the batches have different release reservations")
     paused: dict[str, SavedBatchPauseTransfer] = {}
     for transfer in (*current.paused, *incoming.paused):
         if paused.setdefault(transfer.receipt, transfer) != transfer:
@@ -1306,8 +1342,7 @@ def deliver_at_session_start(key: BatchRecipientKey, *, session: str = "", previ
 
 def producer_timer_fired(key: BatchRecipientKey, unit: str) -> bool:
     """Check whether this timer still has a batch to release."""
-    prefix = _timer_prefix(key)
-    if re.fullmatch(re.escape(prefix) + r"[0-9a-f]{32}", unit) is None:
+    if not matches_producer_timer(key, unit):
         return False
     path = key.state_path
     with _locked(path):
@@ -1329,6 +1364,14 @@ def producer_timer_fired(key: BatchRecipientKey, unit: str) -> bool:
         if not isinstance(timer, ScheduledProducerTimer) or timer.unit != unit:
             _write_state(path, replace(state, timer=ScheduledProducerTimer(unit, ProducerReleaseTime(at))))
         return True
+
+
+def matches_producer_timer(key: BatchRecipientKey, unit: str) -> bool:
+    return re.fullmatch(re.escape(_timer_prefix(key)) + r"[0-9a-f]{32}", unit) is not None
+
+
+def stop_producer_timer(unit: str) -> None:
+    _ = _stop_timer(unit)
 
 
 def producer_key_is_saved(key: BatchRecipientKey, message_key: str) -> bool:
@@ -1741,7 +1784,7 @@ def record_resumed_producer_batches(key: BatchRecipientKey, at: float, directory
         keys = read_message_keys(directory, require_readable=True)
         pending: list[SavedBatchPauseTransfer] = []
         releasing = state.releasing
-        recipient = key.value if pause is None else pause.identity
+        recipient = review_batch_recipient(key) if pause is None else pause.identity
         for transfer in state.paused:
             if pause is not None and not pause.owns_transfer(transfer.resume_key):
                 pending.append(transfer)

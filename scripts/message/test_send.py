@@ -3038,6 +3038,52 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         for report in (*saved, *held):
             self.assertEqual(delivered.count(report), 1)
 
+    def test_migrated_reservations_release_with_both_receipts(self) -> None:
+        at = self.producer_batch()
+        for trigger in ("staff release", "old timer"):
+            with self.subTest(trigger=trigger):
+                session = f"reserved-{trigger.replace(' ', '-')}"
+                self.session(session, session)
+                identity = staff.StaffId(f"staff-{session}")
+                member = replace(self.staff_rows.pop(session), id=identity, kind="producer", unit_type=staff.NotUnit())
+                self.staff_rows[identity] = member
+                reservations: list[review_hold.ReservedMessageBatch] = []
+                for identity_key in (member.id, member.current_session):
+                    key = review_hold.BatchRecipientKey(identity_key)
+                    report = review_hold.ReviewMessage("fixture", at.timestamp(), f"Report for {identity_key}.")
+                    with review_hold.pause_lock(identity):
+                        _ = review_hold.keep_producer_message(key, report, urgent=False)
+                        reservation = review_hold.reserve_producer_batch(key, at.timestamp(), force=True)
+                    assert isinstance(reservation, review_hold.ReservedMessageBatch)
+                    reservations.append(reservation)
+                callback, = (timer for timer in FakeProducerTimers(self.root).active_callbacks()
+                             if timer.callback[1] == session)
+
+                with mock.patch.object(sys, "argv", ["migrate_legacy.py"]), redirect_stdout(io.StringIO()):
+                    migrate_legacy.main()
+
+                if trigger == "old timer":
+                    new_session = "reserved-after-clear"
+                    self.session(new_session, new_session)
+                    del self.staff_rows[new_session]
+                    self.staff_rows[identity] = replace(member, current_session=staff.StaffId(new_session))
+                command = ["release-producer-batch", member.id] if trigger == "staff release" else callback.callback
+                start = len(self.relayed)
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(send.main(command), send.EXIT["sent"], output.getvalue())
+                deliveries = self.relayed[start:]
+                self.assertCountEqual([message.key for message in deliveries], [item.receipt for item in reservations])
+                for message in deliveries:
+                    self.assertIsNotNone(message.key)
+                    assert message.key is not None
+                    self.assertTrue(send.once_accepted(message.key))
+                for item in reservations:
+                    report, = item.messages
+                    self.assertEqual(sum(self.batch_text(message).count(report.text) for message in deliveries), 1)
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(send.main(callback.callback), send.EXIT["skipped"], output.getvalue())
+                self.assertEqual(self.relayed[start:], deliveries)
+
     def test_clear_retries_the_previous_sessions_legacy_hold_by_staff_id(self) -> None:
         from scripts.hooks import staff_session_identity
 

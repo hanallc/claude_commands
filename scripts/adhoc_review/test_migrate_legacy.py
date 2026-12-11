@@ -100,7 +100,7 @@ class MigrateLegacyTests(StaffTestCase):
         assert isinstance(batch, review_hold.ReservedMessageBatch)
         self.assertCountEqual([message.text for message in batch.messages], (*staff_reports, *legacy_reports))
 
-    def test_merge_keeps_both_files_when_they_have_different_reservations(self) -> None:
+    def test_move_keeps_both_files_when_they_have_different_reservations(self) -> None:
         member = fixture_member("showrunner", name="reserved-review")
         session = staff.native_id(fixture_runtime_id("reserved-review"))
         _ = staff.update_current_session(member.id, session)
@@ -113,8 +113,14 @@ class MigrateLegacyTests(StaffTestCase):
             assert isinstance(batch, review_hold.ReservedMessageBatch)
 
         saved = target.state_path.read_bytes(), source.state_path.read_bytes()
-        self.assertIn("different release reservations", self.migrate())
+        separate = review_hold.migrated_batch_key(member.id, session).state_path
+        self.assertIn(f"Would move {source.state_path} -> {separate}", self.migrate("--dry-run"))
         self.assertEqual((target.state_path.read_bytes(), source.state_path.read_bytes()), saved)
+        self.assertFalse(separate.exists())
+        self.assertIn(f"Moved {source.state_path} -> {separate}", self.migrate())
+        self.assertFalse(source.state_path.exists())
+        self.assertEqual((target.state_path.read_bytes(), separate.read_bytes()), saved)
+        self.assertEqual(self.migrate(), "")
 
     def test_merge_retry_keeps_identical_messages_from_both_batches(self) -> None:
         member = fixture_member("showrunner", name="retry-review")
@@ -150,7 +156,8 @@ class MigrateLegacyTests(StaffTestCase):
         _ = staff.update_current_session(member.id, previous)
         source = review_hold.LegacyReviewHoldKey(previous).state_path
         reports = write_legacy_hold(source, 10.0)
-        self.assertTrue(review_hold.remember_legacy_hold_owner(member.id, previous))
+        _ = review_hold.remember_legacy_hold_owner(member.id, previous)
+        self.assertTrue((source.parent / ".staff" / member.id / previous).is_file())
         session = staff.native_id(fixture_runtime_id("current-review"))
         _ = staff.update_current_session(previous, session)
         target = review_hold.BatchRecipientKey(member.id)

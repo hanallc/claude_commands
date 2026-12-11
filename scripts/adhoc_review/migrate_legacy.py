@@ -86,10 +86,24 @@ def _move(source: Path, target: Path, locks: set[Path], kind: LegacyFileKind,
             print(f"Skipped {source}: {target} exists")
             return
         if kind is LegacyFileKind.BATCH and saved is not None:
-            review_hold.merge_legacy_hold(source, target, dry_run=preview is not None)
-            if preview is None:
-                source.unlink()
-            action = "Merged" if preview is None else "Would merge"
+            try:
+                review_hold.merge_legacy_hold(source, target, dry_run=preview is not None)
+            except review_hold.SeparateBatchReservations:
+                target = review_hold.migrated_batch_key(target.stem, source.stem).state_path
+                try:
+                    _ = _modified(target)
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise ValueError(f"the separate batch {target} already exists") from None
+                if preview is None:
+                    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    _ = source.replace(target)
+                action = "Moved" if preview is None else "Would move"
+            else:
+                if preview is None:
+                    source.unlink()
+                action = "Merged" if preview is None else "Would merge"
             print(f"{action} {source} -> {target}")
             return
 
@@ -135,6 +149,8 @@ def main() -> None:
                 continue
             identity = source.name.removesuffix(suffix)
             if directory == holds and identity in skipped_session_pairs:
+                continue
+            if directory == holds and identity.startswith(review_hold.MIGRATED_BATCH_PREFIX):
                 continue
             if directory == batches and identity.startswith(review_hold.DIRECTOR_BATCH_PREFIX):
                 continue
