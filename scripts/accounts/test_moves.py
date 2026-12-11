@@ -1167,6 +1167,32 @@ class MoveJournalTests(unittest.TestCase):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = cast(object, self.enterContext(scratch_account_home(self.home, {"XDG_STATE_HOME": str(self.home / "state")}, clear=True)))
 
+    def test_group_restore_finishes_with_invalid_previous_selection_metadata(self) -> None:
+        requested = datetime(2026, 11, 22, tzinfo=timezone.utc)
+        restored = requested + timedelta(seconds=5)
+        previous = moves.PreviousExplicitSelection("claude1", "claude1")
+        restore = moves.PendingGroupRestore("selection-1", previous, "before")
+        path = moves.store_file().parent / "move-progress" / "stops" / "units.json"
+        for kind in ("missing", "invalid"):
+            with self.subTest(kind=kind):
+                moves.request_group_stop("units", set(), {restore.selection}, restore=restore, now=requested)
+                document = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+                fields = cast(dict[str, object], document["restore"])
+                if kind == "missing":
+                    del fields["previous"]
+                else:
+                    fields["previous"] = "invalid account"
+                _ = path.write_text(json.dumps(document), encoding="utf-8")
+
+                with patch.object(moves, "datetime", Mock(wraps=datetime, now=Mock(return_value=restored))):
+                    moves.finish_group_restore("units", "after", "claude1")
+
+                saved = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+                self.assertEqual(cast(dict[str, object], saved["restore"])["state"], "restored")
+                self.assertEqual(saved["paused_revision"], "after")
+                self.assertEqual(moves.group_stop_request("units", "", restore.selection),
+                                 moves.GroupStopRequest("", "after", requested, "claude1", restored))
+
     def common(self, *, tool: str = "codex", subject: str = "workers") -> moves.MoveCommon:
         self.assertIn(tool, ("claude", "codex"))
         return moves.MoveCommon(at="2026-10-13T12:00:00+00:00",
@@ -1842,10 +1868,10 @@ class WorkerGroupPendingTests(StaffTestCase):
                 for row in record.find(kind="worker", parent=parent)]
 
     def stop_worker(self, move: pane_moves.WorkerMove,
-                    hold: worker_panes.WorkerLockHold, *, test_move: bool,
+                    hold: worker_panes.WorkerLockHold, claim_renewals: ExitStack, *, test_move: bool,
                     prepared: object = ...
                     ) -> accounts.SessionMoveOutcome | pane_moves.WorkerMoveNeedsAdmission:
-        del hold, prepared
+        del hold, claim_renewals, prepared
         if test_move and move.row.id == self.failed_worker:
             return pane_moves.WorkerMoveNeedsAdmission(move, "claude2")
         self.stop_requests.append(move.row.id)
@@ -2168,6 +2194,54 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
             with self.subTest(boundary=boundary), ExitStack() as scope:
                 fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests())
                 self.exercise_worker_restart(fixture, module, boundary)
+
+    def test_worker_move_renews_its_claim_and_stops_renewing_on_exit(self) -> None:
+        from scripts.accounts.test_accounts import PaneWorkerMoveTests
+
+        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
+        worker = fixture.worker("i1716-gomez-4-claim-lease")
+        fixture.dispatch(worker)
+        with (fixture.root / "conf" / "shutdown.conf").open("a", encoding="utf-8") as settings:
+            _ = settings.write("\n# range: 1..\nmoves.admitted_claim_lease_seconds=30\n")
+
+        renewal: list[Callable[[], None]] = []
+        intervals: list[float] = []
+        stamps: list[float] = []
+        end = threading.Event()
+        stamp = 1_700_000_000
+        now = float(stamp)
+
+        def start_thread(*, target: Callable[[], None], daemon: bool) -> Mock:
+            self.assertTrue(daemon)
+            return Mock(start=lambda: renewal.append(target))
+
+        def wait(interval: float) -> bool:
+            nonlocal now
+            if end.is_set() or intervals:
+                return True
+            intervals.append(interval)
+            now += interval
+            return False
+
+        def exit_during_stop(*_args: object, **_kwargs: object) -> None:
+            claim_file, = moves.member_move_claim_folder().glob("native-*")
+            os.utime(claim_file, (stamp, stamp))
+            with patch.object(time, "time", side_effect=lambda: now):
+                for renew in renewal:
+                    renew()
+            stamps.append(claim_file.stat().st_mtime)
+            raise SystemExit("Fixture exit during the stop.")
+
+        with (patch.object(moves, "Thread", side_effect=start_thread, create=True),
+              patch.object(moves, "Event", return_value=end, create=True),
+              patch.object(end, "wait", side_effect=wait),
+              patch.object(fixture.stop, "side_effect", exit_during_stop),
+              self.assertRaisesRegex(SystemExit, "Fixture exit during the stop")):
+            _ = fixture.move("claude2")
+
+        self.assertEqual(intervals, [10])
+        self.assertEqual(stamps, [stamp + 10])
+        self.assertTrue(end.is_set())
 
     def test_account_moves_race_a_new_workers_selection(self) -> None:
         from scripts.accounts.test_accounts import PaneWorkerMoveTests

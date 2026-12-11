@@ -49,7 +49,7 @@ from zoneinfo import ZoneInfo
 
 from scripts.accounts.home_test_support import clear_notes_directory_cache, scratch_account_home, set_config_credits, write_account_settings
 from scripts.accounts.move_test_support import write_claude_move_credentials
-from scripts.accounts import accounts, next_moves, refusal_watch, refusals, role_map, session_state
+from scripts.accounts import account_faults, accounts, next_moves, refusal_watch, refusals, role_map, session_state
 from scripts.accounts.nix_env_fake import FakeShellRefusal, fake_nix_loader, imports_with_nix_loader, installed_program
 from scripts.lib import atomic_file, conf, file_lock, process_start, session_folder, unit_runs
 from scripts.lib.process_stop import ProcessLifetime
@@ -68,7 +68,7 @@ from scripts.herdr import herdr, worker_panes
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.accounts import moves, worker_names
 from scripts.whoami import account, note_file
-from scripts.whoami import agent_accounts
+from scripts.whoami import agent_accounts, agent_notes
 from scripts.whoami import usage_store
 from scripts.whoami.account_test_support import FABLE_LIMIT, create_claude_account, stored_room
 from scripts.whoami import quota_alert
@@ -373,7 +373,8 @@ class LaunchWarningTests(unittest.TestCase):
         "anomaly: worker-1: pane evidence is incomplete; absence is unproved; correct the evidence and retry",
     )
     account_notes = ("claude1: fixture account problem", "mac unavailable: counts are natedev only")
-    start = datetime(2026, 11, 26, 7, 56, tzinfo=timezone.utc)
+    start = datetime(2026, 11, 26, 23, 56, tzinfo=timezone.utc)
+    zone = ZoneInfo("America/Los_Angeles")
 
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
@@ -388,6 +389,7 @@ class LaunchWarningTests(unittest.TestCase):
     def setUp(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.record = root / "launch_warnings.json"
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"USER_ZONE": self.zone.key})))
         _ = self.enterContext(patch.object(accounts, "_launch_warning_record", return_value=self.record))
         _ = self.enterContext(patch.object(accounts, "_start_launch_warning_report", new=self.deliver))
         _ = self.enterContext(patch.object(accounts, "_send_launch_warning", new=self.send))
@@ -418,7 +420,7 @@ class LaunchWarningTests(unittest.TestCase):
         self.assertEqual(self.read(self.start, *self.warnings), self.account_notes)
         self.assertEqual(self.read(self.start + timedelta(hours=23), *self.warnings), self.account_notes)
 
-    def test_each_read_counts_a_kind_once_and_the_next_pst_day_resets_counts(self) -> None:
+    def test_each_read_counts_a_kind_once_and_the_next_day_resets_counts(self) -> None:
         first, unrelated = self.warnings[:2]
         second = first.replace("p6BC", "p6BD")
         later = self.start + timedelta(minutes=2)
@@ -426,7 +428,7 @@ class LaunchWarningTests(unittest.TestCase):
         _ = self.read(self.start, first, first, second, unrelated)
         _ = self.read(later, second, first)
         _ = self.read(later + timedelta(seconds=1))
-        self.assertEqual(cast(object, json.loads(self.record.read_text())), {"day": "2026-11-25", "warnings": {
+        self.assertEqual(cast(object, json.loads(self.record.read_text())), {"schema": 3, "day": "2026-11-26", "warnings": {
             "ROW_PANE_STARTING": {"first_line": first, "first_seen": self.start.isoformat(),
                                   "last_seen": later.isoformat(), "read_count": 2, "reported": True},
             "ROW_PANE_EVIDENCE_UNKNOWN": {
@@ -435,7 +437,7 @@ class LaunchWarningTests(unittest.TestCase):
                                     "last_seen": self.start.isoformat(), "read_count": 1, "reported": True},
         }})
         _ = self.read(midnight, second)
-        self.assertEqual(cast(object, json.loads(self.record.read_text())), {"day": "2026-11-26", "warnings": {
+        self.assertEqual(cast(object, json.loads(self.record.read_text())), {"schema": 3, "day": "2026-11-27", "warnings": {
             "ROW_PANE_STARTING": {"first_line": second, "first_seen": midnight.isoformat(),
                                   "last_seen": midnight.isoformat(), "read_count": 1, "reported": True},
         }})
@@ -453,23 +455,121 @@ class LaunchWarningTests(unittest.TestCase):
             "ROW_PANE_STARTING": {**entry, "first_line": self.warnings[0]},
         }}))
         self.assertEqual(self.read(self.start), self.account_notes)
-        self.assertEqual([report.kind for report in self.reports], [accounts.LaunchWarningKind.ROW_PANE_STARTING])
+        report, = self.reports
+        self.assertEqual(report.key, accounts.LaunchWarningReportKey(
+            "2026-11-25", accounts.LaunchWarningKind.ROW_PANE_STARTING, legacy=True))
         self.assertNotIn("CODEX_PANE_STARTING", self.record.read_text())
 
-    def test_brain_gets_the_first_line_of_each_kind_per_pst_day(self) -> None:
+    def test_brain_gets_the_first_line_of_each_kind_per_utc_day(self) -> None:
         other = self.warnings[0].replace("p6BC", "p6BD")
         _ = self.read(self.start, *self.warnings, other)
-        self.assertEqual([report.kind for report in self.reports], list(accounts.LaunchWarningKind))
+        self.assertEqual([report.key.kind for report in self.reports], list(accounts.LaunchWarningKind))
         self.assertEqual(self.reports[0].text,
             "accounts to brain: bug to track (Accounts page launch warning, item 483): "
-            + f"row pane starting seen; example: {self.warnings[0]}; first seen 2026-11-25 23:56:00 PST. "
-            + "The page shows no launch warning; the record ~/.local/state/accounts/launch_warnings.json "
+            + f"row pane starting seen; example: {self.warnings[0]}; first seen 2026-11-26 15:56:00 PST. "
+            + "Observed in 1 status read. The page shows no launch warning. "
+            + "The record ~/.local/state/accounts/launch_warnings.json "
             + "has the first time and the count for each kind.")
         _ = self.read(self.start + timedelta(minutes=1), other, *self.warnings)
         self.assertEqual(len(self.reports), len(self.warnings))
         _ = self.read(self.start + timedelta(minutes=4), other, *self.warnings)
-        self.assertEqual([report.kind for report in self.reports], list(accounts.LaunchWarningKind) * 2)
+        self.assertEqual([report.key.kind for report in self.reports], list(accounts.LaunchWarningKind) * 2)
         self.assertIn(f"example: {other};", self.reports[len(self.warnings)].text)
+
+    def test_report_includes_the_saved_read_count_for_each_kind(self) -> None:
+        row, unknown = self.warnings[:2]
+        with patch.object(accounts, "_start_launch_warning_report"):
+            _ = self.read(self.start, row, row, unknown)
+            _ = self.read(self.start + timedelta(seconds=1), row)
+        _ = self.read(self.start + timedelta(seconds=2))
+        reports = {report.key.kind: report.text for report in self.reports}
+        self.assertIn("Observed in 2 status reads.", reports[accounts.LaunchWarningKind.ROW_PANE_STARTING])
+        self.assertIn("Observed in 1 status read.", reports[accounts.LaunchWarningKind.ROW_PANE_EVIDENCE_UNKNOWN])
+
+    def test_report_uses_the_zone_at_delivery(self) -> None:
+        with patch.object(accounts, "_start_launch_warning_report"):
+            _ = self.read(self.start, self.warnings[0])
+        with patch.dict(os.environ, {"USER_ZONE": "Asia/Hong_Kong"}):
+            _ = self.read(self.start + timedelta(minutes=1))
+
+        report, = self.reports
+        self.assertIn("first seen 2026-11-27 07:56:00 HKT.", report.text)
+        self.assertEqual(report.key.day, "2026-11-26")
+
+    def test_zone_change_keeps_one_utc_day_and_its_count(self) -> None:
+        now = datetime.fromisoformat("2026-12-09T17:00:00+00:00")
+        with patch.dict(os.environ, {"USER_ZONE": "Asia/Hong_Kong"}):
+            _ = self.read(now, self.warnings[0])
+        with patch.dict(os.environ, {"USER_ZONE": "Pacific/Honolulu"}):
+            _ = self.read(now + timedelta(minutes=1), self.warnings[0])
+            _ = self.read(now + timedelta(minutes=2), self.warnings[0])
+
+        self.assertEqual(len(self.reports), 1)
+        self.assertIn('"day": "2026-12-09"', self.record.read_text())
+        self.assertIn('"read_count": 3', self.record.read_text())
+
+    def test_legacy_reported_flag_does_not_suppress_the_first_utc_report(self) -> None:
+        stamp = "2026-12-09T08:30:00+00:00"
+        _ = self.record.write_text(json.dumps({"day": "2026-12-09", "warnings": {"ROW_PANE_STARTING": {
+            "first_line": self.warnings[0], "first_seen": stamp, "last_seen": stamp,
+            "read_count": 2, "reported": True,
+        }}}))
+        now = datetime.fromisoformat("2026-12-09T20:00:00+00:00")
+        sent = subprocess.CompletedProcess(["send.py"], 0, stdout="SENT: fixture", stderr="")
+        with (patch.dict(os.environ, {"USER_ZONE": "Pacific/Honolulu"}),
+              patch.object(accounts, "_send_launch_warning", new=self.send_report),
+              patch.object(subprocess, "run", return_value=sent) as send):
+            _ = self.read(now, self.warnings[0])
+
+        send.assert_called_once()
+        args = cast(list[str], send.call_args.args[0])
+        self.assertIn("accounts-launch-warning-utc:ROW_PANE_STARTING:2026-12-09", args)
+        self.assertIn("Observed in 1 status read.", args[args.index("--text") + 1])
+
+    def test_pending_legacy_report_retries_with_its_saved_key(self) -> None:
+        now = datetime.fromisoformat("2026-11-26T00:01:00+00:00")
+        stamp = now.isoformat()
+        _ = self.record.write_text(json.dumps({"day": "2026-11-26", "warnings": {"ROW_PANE_STARTING": {
+            "first_line": self.warnings[0], "first_seen": stamp, "last_seen": stamp,
+            "read_count": 2, "reported": False,
+        }}}))
+        failed = subprocess.CompletedProcess(["send.py"], 1, stdout="", stderr="fixture offline")
+        sent = subprocess.CompletedProcess(["send.py"], 0, stdout="SENT: fixture", stderr="")
+        with (patch.object(accounts, "_send_launch_warning", new=self.send_report),
+              patch.object(subprocess, "run", side_effect=(failed, sent, sent)) as send,
+              redirect_stderr(io.StringIO())):
+            _ = self.read(now)
+            _ = self.read(now + timedelta(minutes=1), self.warnings[0])
+
+        calls = [cast(list[str], call.args[0]) for call in send.call_args_list]
+        legacy = "accounts-launch-warning:ROW_PANE_STARTING:2026-11-26"
+        current = "accounts-launch-warning-utc:ROW_PANE_STARTING:2026-11-26"
+        self.assertEqual([args[args.index("--key") + 1] for args in calls], [legacy, legacy, current])
+        self.assertIn("Observed in 2 status reads.", calls[1][calls[1].index("--text") + 1])
+        self.assertIn("Observed in 1 status read.", calls[2][calls[2].index("--text") + 1])
+
+    def test_a_report_with_an_unformattable_time_does_not_block_other_reports(self) -> None:
+        damaged = "9999-12-31T23:59:00+00:00"
+        valid = "9999-12-31T08:00:00+00:00"
+        _ = self.record.write_text(json.dumps({"day": "9999-12-31", "warnings": {
+            "ROW_PANE_STARTING": {"first_line": self.warnings[0], "first_seen": damaged, "last_seen": damaged,
+                                  "read_count": 1, "reported": False},
+            "ROW_PANE_EVIDENCE_UNKNOWN": {"first_line": self.warnings[1], "first_seen": valid, "last_seen": valid,
+                                          "read_count": 1, "reported": False},
+        }}))
+
+        with patch.dict(os.environ, {"USER_ZONE": "Asia/Hong_Kong"}), redirect_stderr(io.StringIO()) as errors:
+            _ = self.read(self.start)
+
+        report, = self.reports
+        self.assertEqual(report.key.kind, accounts.LaunchWarningKind.ROW_PANE_EVIDENCE_UNKNOWN)
+        self.assertIn("first seen 9999-12-31 16:00:00 HKT.", report.text)
+        self.assertIn("could not report to brain", errors.getvalue())
+        record = cast(dict[str, object], json.loads(self.record.read_text()))
+        legacy = cast(dict[str, dict[str, dict[str, object]]], record["legacy"])
+        warnings = legacy["9999-12-31"]
+        self.assertIs(warnings["ROW_PANE_STARTING"]["reported"], False)
+        self.assertIs(warnings["ROW_PANE_EVIDENCE_UNKNOWN"]["reported"], True)
 
     def test_failed_brain_report_retries_on_the_next_read(self) -> None:
         line = self.warnings[1]
@@ -482,7 +582,8 @@ class LaunchWarningTests(unittest.TestCase):
         _ = self.read(self.start + timedelta(seconds=1), line.replace("p6BC", "p6BD"))
         _ = self.read(self.start + timedelta(seconds=2), line)
         self.assertEqual(len(self.reports), 2)
-        self.assertEqual(self.reports[0], self.reports[1])
+        expected = self.reports[0].text.replace("Observed in 1 status read.", "Observed in 2 status reads.")
+        self.assertEqual(replace(self.reports[0], text=expected), self.reports[1])
 
     def test_a_pending_report_does_not_hold_the_record_lock(self) -> None:
         line = self.warnings[0]
@@ -523,7 +624,7 @@ class LaunchWarningTests(unittest.TestCase):
         self.assertEqual(errors.getvalue(), "")
         self.assertEqual(log.read_text(), "fixture output\nfixture error\n")
 
-    def test_quiet_reads_retry_a_report_across_pst_midnight(self) -> None:
+    def test_quiet_reads_retry_a_report_across_midnight(self) -> None:
         self.fail_report = True
         midnight = self.start + timedelta(minutes=4)
         with redirect_stderr(io.StringIO()):
@@ -531,12 +632,12 @@ class LaunchWarningTests(unittest.TestCase):
             _ = self.read(self.start + timedelta(seconds=1))
             _ = self.read(midnight)
         self.assertEqual(len(self.reports), 3)
-        self.assertIn('"pending": {"2026-11-25":', self.record.read_text())
+        self.assertIn('"pending": {"2026-11-26":', self.record.read_text())
         self.fail_report = False
         _ = self.read(midnight + timedelta(seconds=1))
         _ = self.read(midnight + timedelta(seconds=2))
         self.assertEqual(self.reports, [self.reports[0]] * 4)
-        self.assertEqual(cast(object, json.loads(self.record.read_text())), {"day": "2026-11-26", "warnings": {}})
+        self.assertEqual(cast(object, json.loads(self.record.read_text())), {"schema": 3, "day": "2026-11-27", "warnings": {}})
 
     def test_example_drops_the_free_reason_and_unvalidated_location(self) -> None:
         email = "fixture@example.invalid"
@@ -582,7 +683,7 @@ class LaunchWarningTests(unittest.TestCase):
             (stamp, (self.start + timedelta(days=1)).isoformat()),
         ):
             with self.subTest(first=first, last=last):
-                contents = json.dumps({"day": "2026-11-25", "warnings": {"ROW_PANE_STARTING": {
+                contents = json.dumps({"schema": 3, "day": "2026-11-26", "warnings": {"ROW_PANE_STARTING": {
                     "first_line": self.warnings[0], "first_seen": first, "last_seen": last,
                     "read_count": 1, "reported": False,
                 }}})
@@ -592,7 +693,8 @@ class LaunchWarningTests(unittest.TestCase):
                 self.assertEqual(self.read(self.start, self.warnings[1]), self.account_notes)
                 saved, = set(self.record.parent.glob("launch_warnings.json.*.corrupt")) - previous
                 self.assertEqual(saved.read_text(), contents)
-                self.assertEqual([report.kind for report in self.reports], [accounts.LaunchWarningKind.ROW_PANE_EVIDENCE_UNKNOWN])
+                self.assertEqual([report.key.kind for report in self.reports],
+                                 [accounts.LaunchWarningKind.ROW_PANE_EVIDENCE_UNKNOWN])
 
     def test_capture_before_midnight_keeps_its_day_after_the_lock_wait(self) -> None:
         captured = self.start + timedelta(minutes=3, seconds=59)
@@ -611,20 +713,20 @@ class LaunchWarningTests(unittest.TestCase):
               patch.object(accounts, "_launch_warning_now", side_effect=lambda: now)):
             stream = accounts.LaunchWarningStream(io.StringIO())
             _ = stream.write(self.warnings[0] + "\n")
-            self.assertEqual(cast(object, json.loads(self.record.read_text())), {"day": "2026-11-25", "warnings": {
+            self.assertEqual(cast(object, json.loads(self.record.read_text())), {"schema": 3, "day": "2026-11-26", "warnings": {
                 "ROW_PANE_STARTING": {"first_line": self.warnings[0], "first_seen": captured.isoformat(),
                                       "last_seen": captured.isoformat(), "read_count": 1, "reported": False},
             }})
             stream.finish()
 
         self.assertEqual(len(self.reports), 1)
-        self.assertEqual(self.reports[0].day.isoformat(), "2026-11-25")
-        self.assertIn("first seen 2026-11-25 23:59:59 PST", self.reports[0].text)
+        self.assertEqual(self.reports[0].key.day, "2026-11-26")
+        self.assertIn("first seen 2026-11-26 15:59:59 PST", self.reports[0].text)
 
     def test_unknown_pane_warning_with_no_tab_is_hidden(self) -> None:
         line = self.warnings[1].replace("tab w16:t4:", "tab :")
         self.assertEqual(self.read(self.start, line), self.account_notes)
-        self.assertEqual(self.reports[0].kind, accounts.LaunchWarningKind.ROW_PANE_EVIDENCE_UNKNOWN)
+        self.assertEqual(self.reports[0].key.kind, accounts.LaunchWarningKind.ROW_PANE_EVIDENCE_UNKNOWN)
         self.assertIn("example: herdr agents:w16:p6BC: pane evidence is unknown; row placement retained;",
                       self.reports[0].text)
 
@@ -651,7 +753,7 @@ class LaunchWarningTests(unittest.TestCase):
                              self.account_notes)
         _ = self.read(later)
         self.assertEqual(len(self.reports), 1)
-        self.assertIn(f"example: {first}; first seen 2026-11-25 23:56:00 PST.", self.reports[0].text)
+        self.assertIn(f"example: {first}; first seen 2026-11-26 15:56:00 PST.", self.reports[0].text)
         self.assertIn(f'"last_seen": "{later.isoformat()}", "read_count": 2', self.record.read_text())
 
     def test_a_durably_queued_report_clears_the_pending_send(self) -> None:
@@ -676,7 +778,7 @@ class LaunchWarningTests(unittest.TestCase):
             self.assertEqual(self.reports, [])
             self.assertEqual(self.read(later, first.replace("p6BC", "p6BD")), self.account_notes)
             self.assertEqual(len(self.reports), 1)
-            self.assertIn(f"example: {first}; first seen 2026-11-25 23:56:00 PST.", self.reports[0].text)
+            self.assertIn(f"example: {first}; first seen 2026-11-26 15:56:00 PST.", self.reports[0].text)
             return reading
 
         with (patch.object(accounts, "_read_status", new=emit),
@@ -701,7 +803,7 @@ class LaunchWarningTests(unittest.TestCase):
     def test_unknown_pane_warning_with_no_pane_id_is_hidden(self) -> None:
         line = self.warnings[1].replace("agents:w16:p6BC tab", "agents: tab")
         self.assertEqual(self.read(self.start, line), self.account_notes)
-        self.assertEqual(self.reports[0].kind, accounts.LaunchWarningKind.ROW_PANE_EVIDENCE_UNKNOWN)
+        self.assertEqual(self.reports[0].key.kind, accounts.LaunchWarningKind.ROW_PANE_EVIDENCE_UNKNOWN)
         self.assertIn("example: pane evidence is unknown; row placement retained;", self.reports[0].text)
         self.assertIn('"first_line": "pane evidence is unknown; row placement retained"', self.record.read_text())
 
@@ -3622,6 +3724,86 @@ class AccountsTests(unittest.TestCase):
         _ = self.seed_claude_credit_check()
         usage_store.store_file().unlink()
         self.assertIsInstance(accounts.prepared_account("claude3", resume=False), accounts.PreparedAccount)
+
+    def test_launch_credit_check_uses_local_usage_when_the_shared_note_disagrees(self) -> None:
+        for local_left, shared_left in ((32, 0), (0, 32)):
+            with self.subTest(local_left=local_left, shared_left=shared_left):
+                now, reset = self.seed_claude_credit_check(weekly=local_left, age_minutes=2)
+                note = note_file.read_note(note_file.note_path("claude3"))
+                assert isinstance(note, note_file.Note)
+                report = agent_accounts.Report("Claude", email="credit-check@example.invalid",
+                    quotas=[agent_accounts.Quota("Weekly", 100 - shared_left, reset)])
+                observed = now - timedelta(minutes=1)
+                self.assertTrue(agent_notes.set_fields(note, agent_notes.apply([note], report, observed).updates["claude3"], {}))
+                directory = accounts.account_dir("claude3")
+                if local_left == 0:
+                    with self.assertRaisesRegex(accounts.AccountsError, "no weekly usage left"):
+                        accounts.check_claude_launch_credit(directory, now)
+                else:
+                    accounts.check_claude_launch_credit(directory, now)
+
+    def test_status_uses_the_newer_shared_weekly_reading(self) -> None:
+        login = "credit-check@example.invalid"
+        now, reset = self.seed_claude_credit_check(weekly=32, age_minutes=11)
+        path = note_file.note_path("claude3")
+        observed = now - timedelta(minutes=1)
+        original_store = usage_store.store_file().read_bytes()
+
+        def shared_note(address: str, recorded: datetime, ends: datetime, exact: bool) -> None:
+            exact_reset = f"weekly_usage_resets_at: {ends.isoformat()}\n" if exact else ""
+            _ = path.write_text(f"---\nlogin: {address}\nweekly_remaining_usage: 0\n"
+                + f"weekly_usage_checked_at: {recorded.isoformat()}\nresets: {ends.isoformat()}\n{exact_reset}---\n")
+
+        for address, recorded, ends, exact, shared in (
+            (login.upper(), observed, reset, True, True),
+            (login, now - timedelta(minutes=11), reset, True, False),
+            (login, now - timedelta(minutes=12), reset, True, False),
+            ("other@example.invalid", observed, reset, True, False),
+            (login, observed, now, True, False),
+            (login, observed, reset, False, False),
+        ):
+            with self.subTest(shared=shared, recorded=recorded, ends=ends, address=address, exact=exact):
+                shared_note(address, recorded, ends, exact)
+                reading = accounts.read_status(source=accounts.StoredUsageOnly())
+                row = next(row for row in reading.rows if row.label == "claude3")
+                self.assertEqual(row.weekly_left_percent, 0 if shared else 32)
+                self.assertEqual(row.read_at, observed if shared else now - timedelta(minutes=11))
+        self.assertEqual(usage_store.store_file().read_bytes(), original_store)
+
+    def test_shared_weekly_observation_applies_only_until_the_exact_reset(self) -> None:
+        login = "credit-check@example.invalid"
+        now, _ = self.seed_claude_credit_check(weekly=32, age_minutes=2)
+        reset = now.replace(second=35, microsecond=123456)
+        observed = reset - timedelta(seconds=20)
+        note = note_file.read_note(note_file.note_path("claude3"))
+        assert isinstance(note, note_file.Note)
+        report = agent_accounts.Report("Claude", email=login, quotas=[agent_accounts.Quota("Weekly", 100, reset)])
+        updates = agent_notes.apply([note], report, observed).updates["claude3"]
+        self.assertTrue(agent_notes.set_fields(note, updates, {}))
+        local = usage_store.load()[login].get("weekly")
+        assert local is not None
+        shared = refusals.newer_shared_claude_weekly("claude3", login, local, reset - timedelta(microseconds=1))
+        self.assertEqual(shared, refusals.SharedClaudeWeeklyReading(
+            usage_store.StoredWindow(left=0, at=observed.isoformat(), resets=reset.isoformat())))
+        self.assertIsInstance(refusals.newer_shared_claude_weekly("claude3", login, local, reset),
+                              refusals.NoSharedClaudeWeeklyReading)
+
+    def test_shared_weekly_reading_keeps_fractional_seconds_after_reset(self) -> None:
+        login = "credit-check@example.invalid"
+        now, _ = self.seed_claude_credit_check(weekly=32, age_minutes=2)
+        last_reset = now.replace(second=35, microsecond=123000)
+        observed = last_reset.replace(microsecond=500000)
+        note = note_file.read_note(note_file.note_path("claude3"))
+        assert isinstance(note, note_file.Note)
+        report = agent_accounts.Report("Claude", email=login,
+            quotas=[agent_accounts.Quota("Weekly", 100, last_reset + timedelta(days=7))])
+        updates = agent_notes.apply([note], report, observed).updates["claude3"]
+        self.assertTrue(agent_notes.set_fields(note, updates, {}))
+        local = usage_store.load()[login].get("weekly")
+        assert local is not None
+        self.assertIsInstance(refusals.newer_shared_claude_weekly("claude3", login, local, observed),
+                              refusals.SharedClaudeWeeklyReading)
+        self.assertEqual(note.get("weekly_usage_checked_at"), observed.isoformat())
 
     def test_launch_allows_fresh_weekly_zero_with_credit_use_on(self) -> None:
         _ = self.seed_claude_credit_check(setting="claude3")
@@ -9215,7 +9397,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         self.live_reads.assert_not_called()
 
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
-    def test_missing_login_token_has_an_actionable_cause_in_table_and_json_on_both_machines(self) -> None:
+    def test_missing_login_token_status_with_and_without_a_failed_probe_on_both_machines(self) -> None:
         self.login_directory("claude2", "idle@example.invalid")
         at = datetime(2026, 10, 22, 15, 11, tzinfo=timezone.utc)
         usage_store.save([agent_accounts.Report("Claude", email="idle@example.invalid",
@@ -9226,14 +9408,14 @@ with path.with_name(path.name + ".lock").open("a") as lock:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 _ = path.write_text(json.dumps({"claude2": {"at": at.isoformat(), "outcome": "failed",
                     "detail": "probe exited with status 7"}} if failed else {}))
-                cause = "no login token" + ("; a probe session at 08:11 failed" if failed else "")
-                step = "Run claude2 login in a terminal." if failed else "start a session on it"
-                expected = f"claude2: usage unavailable; {cause}; {step}"
+                detail = ("a probe session at 08:11 failed; login state unknown" if failed
+                          else "no login token; start a session on it")
                 for flags in ((), ("--json",)):
                     with self.subTest(platform=platform, failed=failed, flags=flags), patch.object(sys, "platform", platform):
                         code, output, error = self.run_cli("status", "--stored", *flags)
                         self.assertEqual((code, error), (0, ""))
-                        self.assertIn(expected, output)
+                        self.assertIn(f"claude2: usage unavailable; {detail}", output)
+                        self.assertNotIn("Run claude2 login in a terminal.", output)
                         self.assertNotIn("next try", output)
                         self.assertNotIn("next notes pass", output)
         self.live_reads.assert_not_called()
@@ -9262,11 +9444,12 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         self.login_directory("claude2", "idle@example.invalid")
         at = datetime(2026, 10, 22, 15, 11, tzinfo=timezone.utc)
         usage_store.save([agent_accounts.Report("Claude", email="idle@example.invalid",
-            usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)], at)
+            usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN,
+            login_ends_at=agent_accounts.LoginEndKnown(at - timedelta(minutes=11)))], at)
         path = accounts.login_renewals_file()
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text(json.dumps({"claude2": {"at": at.isoformat(), "outcome": "failed", "detail": "probe exited with status 7"}}))
-        note = ("claude2: usage unavailable; login token expired; a probe session at 08:11 failed; "
+        note = ("claude2: usage unavailable; login ended at 10-22 08:00; a probe session at 08:11 failed; "
                 "Run claude2 login in a terminal.")
         code, output, error = self.run_cli("status", "--stored")
         self.assertEqual((code, error), (0, ""))
@@ -9276,6 +9459,116 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         code, output, error = self.run_cli("status", "--stored", "--json")
         self.assertEqual((code, error), (0, ""))
         self.assertIn(note, cast(list[str], cast(dict[str, object], json.loads(output))["problems"]))
+        self.live_reads.assert_not_called()
+
+    @patch.object(accounts, "is_test_login", new=provider_fixture_login)
+    def test_failed_login_probe_keeps_unknown_and_future_ends_out_of_hand_steps(self) -> None:
+        login = "idle@example.invalid"
+        self.login_directory("claude2", login)
+        now = datetime.now(timezone.utc)
+        path = accounts.login_renewals_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        attempt = accounts.LoginRenewalAttempt(now, accounts.LoginRenewalFailed("timed out"))
+        _ = path.write_text(json.dumps({"claude2": accounts.login_renewal_record(attempt)}))
+        for outcome in (agent_accounts.UsageReadOutcome.STALE_TOKEN, agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN):
+            for end in (agent_accounts.LoginEndUnknown(), agent_accounts.LoginEndKnown(now + timedelta(days=1))):
+                with self.subTest(outcome=outcome, end=end):
+                    usage_store.save([agent_accounts.Report("Claude", email=login, login_ends_at=end,
+                        usage_read_outcome=outcome)], now)
+                    reading = accounts.read_status(source=accounts.StoredUsageOnly())
+                    note = next(note for note in reading.notes if "failed; login state unknown" in note)
+                    assert isinstance(note, account_faults.StatusNote)
+                    self.assertTrue(note.login_state_unknown)
+                    faults = account_faults.faults(reading.notes, reading.hand_steps, mac_off=False)
+                    self.assertNotIn(note.removeprefix("* "), [fault.note for fault in faults])
+                    self.assertFalse(any("claude2 login" in note for note in (*reading.notes, *reading.hand_steps)))
+        self.live_reads.assert_not_called()
+
+    @patch.object(accounts, "is_test_login", new=provider_fixture_login)
+    def test_explicit_probe_expiry_is_a_hand_step_without_a_stored_end(self) -> None:
+        login = "idle@example.invalid"
+        self.login_directory("claude2", login)
+        now = datetime.now(timezone.utc)
+        usage_store.save([agent_accounts.Report("Claude", email=login,
+            usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)], now)
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], 1, b"Login expired. Please run /login.\n", b"private detail")) as probe:
+            lines = refusal_watch.renew_expired_logins(now, False)
+        probe.assert_called_once()
+        self.assertEqual(lines, ["claude2 login renewal failed: login expired"])
+        self.assertEqual(accounts.login_renewal_attempts()["claude2"].result, accounts.LoginProbeExpired(login=login))
+        reading = accounts.read_status(source=accounts.StoredUsageOnly())
+        self.assertIn("* claude2: usage unavailable; the probe reports an expired login; "
+                      + "Run claude2 login in a terminal.", reading.hand_steps)
+        self.live_reads.assert_not_called()
+
+    def test_probe_and_relay_distinguish_expiry_from_authentication_failure(self) -> None:
+        from scripts.message import send
+        from scripts.whoami.mac_fallback_token import RelayLogin
+
+        login = "idle@example.invalid"
+        self.login_directory("claude2", login)
+        for message, expected_probe in (
+            ("Login reached its time limit. Please run /login.", accounts.LoginProbeExpired(login)),
+            ("API Error: 401 Unauthorized", accounts.LoginRenewalFailed("probe exited with status 1")),
+        ):
+            with self.subTest(message=message), patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                    [], 1, b"", message.encode())):
+                self.assertEqual(accounts.renew_login("claude2"), expected_probe)
+                events = (
+                    {"type": "assistant", "message": {"content": [{"type": "text", "text": "started"}]}},
+                    {"type": "result", "is_error": True, "result": message},
+                )
+                response = send.RelayTransportResponse(1, "\n".join(map(json.dumps, events)),
+                    "", "fixture", send.RelayRequestNotForwarded())
+                self.assertEqual(send._relay_token_login(response), RelayLogin.FAILED)  # pyright: ignore[reportPrivateUsage]
+        self.live_reads.assert_not_called()
+
+    @patch.object(accounts, "is_test_login", new=provider_fixture_login)
+    def test_newer_future_login_end_supersedes_probe_expiry(self) -> None:
+        login = "idle@example.invalid"
+        self.login_directory("claude2", login)
+        now = datetime.now(timezone.utc)
+        old_end = agent_accounts.LoginEndKnown(now + timedelta(days=1))
+        stale_report = agent_accounts.Report("Claude", email=login, login_ends_at=old_end,
+            usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)
+        usage_store.save([stale_report], now - timedelta(days=1))
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1, b"Login expired", b"")):
+            _ = refusal_watch.renew_expired_logins(now - timedelta(hours=1), False)
+        expired = accounts.read_status(source=accounts.StoredUsageOnly())
+        self.assertTrue(any("Run claude2 login" in step for step in expired.hand_steps))
+        new_end = agent_accounts.LoginEndKnown(now + timedelta(days=7))
+        usage_store.save([replace(stale_report, login_ends_at=new_end)], now)
+        renewed = accounts.read_status(source=accounts.StoredUsageOnly())
+        self.assertFalse(any("Run claude2 login" in step for step in renewed.hand_steps))
+        self.assertFalse(any("the probe reports an expired login" in note for note in renewed.notes))
+        usage_store.save([agent_accounts.Report("Claude", email=login,
+            usage_read_outcome=agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN)], now + timedelta(seconds=1))
+        self.assertNotIn("login_ends_at", usage_store.load()[usage_store.key("Claude", login)])
+        missing = accounts.read_status(source=accounts.StoredUsageOnly())
+        self.assertFalse(any("Run claude2 login" in step for step in missing.hand_steps))
+        self.live_reads.assert_not_called()
+
+    @patch.object(accounts, "is_test_login", new=provider_fixture_login)
+    def test_past_stored_login_end_is_a_hand_step_even_when_the_probe_is_refused(self) -> None:
+        login = "idle@example.invalid"
+        self.login_directory("claude2", login)
+        now = datetime.now(timezone.utc)
+        end = agent_accounts.LoginEndKnown(now - timedelta(hours=1))
+        usage_store.save([self.reading(login, None, agent_accounts.Quota("Weekly", 100, now + timedelta(days=1)))], now)
+        usage_store.save([agent_accounts.Report("Claude", email=login, login_ends_at=end,
+            usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)], now)
+        path = accounts.login_renewals_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        attempt = accounts.LoginRenewalAttempt(now, accounts.LoginProbeRefused("quota refused"))
+        _ = path.write_text(json.dumps({"claude2": accounts.login_renewal_record(attempt)}))
+        reading = accounts.read_status(source=accounts.StoredUsageOnly())
+        self.assertTrue(any("login ended at" in step and "Run claude2 login" in step for step in reading.hand_steps))
+        code, output, error = self.run_cli("status", "--stored", "--json")
+        self.assertEqual((code, error), (0, ""))
+        document = cast(accounts.StatusDocument, json.loads(output))
+        row, = (row for row in document["accounts"] if row["label"] == "claude2")
+        self.assertFalse(row["read_ok"])
         self.live_reads.assert_not_called()
 
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
@@ -13009,22 +13302,30 @@ class StatusProblemCauseTests(unittest.TestCase):
             return accounts.read_status(source=accounts.StoredUsageOnly())
 
     def status_with(self, statuses: list[accounts.AccountStatus], codex: list[accounts.CodexStatus],
-                    usage: usage_store.StoredUsage, *, role_error: str = "", detail: bool = False) -> accounts.StatusReading:
+                    usage: usage_store.StoredUsage, *, role_error: str = "", detail: bool = False,
+                    selections: role_map.StoredGroupSelections | None = None) -> accounts.StatusReading:
         workers = accounts.CodexWorkersAccount("codex1", self.home / ".codex1")
         with (patch.object(accounts, "account_statuses", return_value=statuses),
               patch.object(accounts, "codex_statuses", return_value=codex),
               patch.object(accounts, "role_account", side_effect=accounts.AccountsError(role_error) if role_error else None,
                            return_value=workers),
-              patch.object(accounts, "read_role_map", return_value=role_map.RoleMap({}, "codex1")),
+              patch.object(accounts, "read_role_map", return_value=role_map.RoleMap(selections or {}, "codex1")),
               patch.object(agent_accounts, "codex_account_home", return_value=agent_accounts.CodexHomeHoldingLogin(
                   workers.label, workers.home, "fixture@notexample.com")),
-              patch.object(accounts, "group_accounts", return_value=accounts.GroupAccounts()),
               patch.object(accounts, "_stored_usage", return_value={
                   usage_store.key("Claude", status.login): usage for status in statuses} | {
                   usage_store.key("Codex", status.login): usage for status in codex}),
               patch.object(accounts, "_codex_home_login", return_value=""),
               patch.object(account, "claude_account", return_value=None)):
             return accounts.read_status(source=accounts.StoredUsageOnly(), detail=detail)
+
+    def test_status_retains_the_role_selection_of_an_unavailable_account(self) -> None:
+        selected = role_map.StoredGroupSelections(showrunners="claude2", producers="claude3")
+        with patch.object(accounts, "_claude_role_selection", side_effect=accounts.AccountsError("Account unavailable")):
+            reading = self.status_with([], [], usage_store.StoredUsage(), selections=selected)
+        self.assertEqual(reading.rows, ())
+        self.assertEqual(reading.explicit_role_assignments,
+                         {"showrunners": "claude2", "producers": "claude3", "workers": "codex1"})
 
     def codex_inventory(self, *, linked: tuple[str, ...] = (), duplicate: bool = False) -> list[accounts.CodexStatus]:
         notes = self.home / "notes"
