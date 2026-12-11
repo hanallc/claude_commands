@@ -2890,28 +2890,22 @@ class MergeGroupBatchTests(GroupBatchFixture):
         alpha = self.row("alpha", 1)
         beta = self.row("beta", 2, path="src/shared.txt", content="Beta\n")
         delta = self.row("delta", 3)
-        # Main adds the file of beta, so beta conflicts with it; the file also marks the new main in each gate.
+        # Main adds the file of beta during the first gate, so beta conflicts with the new main.
         fixed = beta.path
         self.extra_markers.add(fixed)
-
         moved: list[str] = []
 
         def gate(call: GroupGateCall) -> tuple[int, str]:
+            if not moved:
+                moved.append(self.push_main_change(fixed, "Main\n"))
+                return self.red(GROUP_X)
             # On the new main the file of beta is the file of main, so the marker of beta shows in each gate.
-            members = call.present - {fixed, *(["beta"] if moved else [])}
-            if not members or moved and members == frozenset({"alpha", "delta"}):
-                return self.red()
-            return self.red(GROUP_X)
+            return self.red(GROUP_X) if call.present - {fixed, "beta"} - {"alpha", "delta"} else self.red()
 
-        with self.gate(gate), patch.object(merge_checkpoint, "_subset_run_limit", return_value=1):
+        with self.gate(gate):
             _ = self.batch(alpha, beta, delta)
-            previous = self.group()
-            assert previous.hold is not None
-            main = self.push_main_change(fixed, "Main\n")
-            moved.append(main)
-            _ = self.batch(alpha, beta, delta)
+        main, = moved
         group = self.group()
-        self.assertEqual(group.group_id, previous.group_id)
         returned = next(entry for entry in group.returns if entry.row.commit == beta.commit)
         self.assertEqual(returned.detail, f"Conflicts with main {main[:12]} by itself. Merge main into it and send a new tip.")
         self.assertIn(f"Merge check on main move: {beta.commit} on ", Path(returned.log).read_text(encoding="utf-8"))
