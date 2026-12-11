@@ -174,8 +174,8 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Read the gate journal in 1 MiB blocks to bound the memory of one read.",
     ),
     InternalLiteral(
-        "scripts/aws_target/ledger.py", "_GATE_INDEX_SEGMENT_BYTES",
-        "Start a new gate index segment at 4 MiB to bound the bytes that one append rewrites.",
+        "scripts/aws_target/ledger.py", "_SPAN_ROWS_PER_QUERY",
+        "Read 4096 launch index rows in one query to bound the memory of one full read.",
     ),
     ExternalLiteral(
         "scripts/aws_target/plan_run.py", "INLINE_TEMPLATE_LIMIT",

@@ -1330,7 +1330,7 @@ class LedgerTests(CostFixture):
         counts = cast(MutableMapping[str, int], launches.value.index.counts)
         with self.assertRaises(TypeError):
             counts[day] = 10
-        rows = cast(MutableMapping[str, object], launches.value.index.rows)
+        rows = cast(MutableMapping[str, object], cast(object, launches.value.index.rows))
         with self.assertRaises(TypeError):
             del rows[request.attempt]
 
@@ -3461,7 +3461,7 @@ class SpotPriceEvidenceTests(CostFixture):
               closing(sqlite3.connect(index_path.resolve())) as connection):
             fcntl.flock(lock, fcntl.LOCK_EX)
             self.assertEqual(connection.execute('PRAGMA journal_mode').fetchone(), ('wal',))
-            connection.execute('UPDATE segments SET rows = ?', (b'{"time": 15}\n',)).close()
+            connection.execute('UPDATE rows SET slim = ?', ('{"time": 15}',)).close()
             pending = pool.submit(ledger.GateSpendingReader(self.state).read_launch_history)
             snapshot = pending.result(timeout=2)
 
@@ -3488,7 +3488,7 @@ class SpotPriceEvidenceTests(CostFixture):
         store.append_line(path, {**launched, 'time': 202})
         with mock.patch.object(json, 'loads', wraps=json.loads) as decode:
             current = reader.read_ranking_launch_history(300, lambda: 202)
-            self.assertEqual(decode.call_count, 6)
+            self.assertEqual(decode.call_count, 3)
 
         expected = ((pair, 201, 3),)
         self.assertEqual(tuple(current.capacity_refusal_streaks(190, 202, 18)), expected)
@@ -3559,10 +3559,11 @@ class SpotPriceEvidenceTests(CostFixture):
         error.sqlite_errorcode = sqlite3.SQLITE_CORRUPT_INDEX
         connect = sqlite3.connect
 
-        def open_index(database: str | Path, *, timeout: float, uri: bool = False) -> sqlite3.Connection:
-            if uri:
+        def open_index(database: str | Path, *, timeout: float = 5, uri: bool = False,
+                       check_same_thread: bool = True) -> sqlite3.Connection:
+            if uri and database != ':memory:':
                 raise error
-            return connect(database, timeout=timeout)
+            return connect(database, timeout=timeout, uri=uri, check_same_thread=check_same_thread)
 
         with (mock.patch.object(sqlite3, 'connect', side_effect=open_index),
               ThreadPoolExecutor(max_workers=1) as pool):
@@ -3591,7 +3592,7 @@ class SpotPriceEvidenceTests(CostFixture):
                         _ = index.write_bytes(b'damaged launch index')
                     else:
                         with closing(sqlite3.connect(index)) as connection, connection:
-                            connection.execute('UPDATE segments SET rows = ?', (b'{"time": 15}\n',)).close()
+                            connection.execute('UPDATE rows SET slim = ?', ('{"time": 15}',)).close()
                     expected = tuple(reversed(ledger.all_gate_launches(self.state)))
                     snapshot = pool.submit(reader.read_ranking_launch_history, 60, lambda: 30).result()
                     self.assertEqual(tuple(snapshot.records), expected)
