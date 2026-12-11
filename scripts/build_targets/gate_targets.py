@@ -1,5 +1,4 @@
 """Select the default build targets for an unassigned gate."""
-from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 

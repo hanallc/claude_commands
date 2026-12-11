@@ -1511,7 +1511,7 @@ class PushoverTests(unittest.TestCase):
                  "Action: Run github-warmup in a terminal on natedev"),
                 ("nightly.unassigned", "types_failed", "nightly", "0", "Nightly check failed: no fix assigned",
                  "No unit took the fix in 30 minutes.\nType check: failed with 3 errors, 0 warnings, 0 notes.\n"
-                 "Tests: not part of this check."),
+                 + "Tests: not part of this check."),
                 ("nightly.not_run", "fetch_failed", "nightly", "0", "Nightly check did not run",
                  "Why: git fetch of main failed: ssh connection timed out.\nNext run: Tue 11-24 00:53 PST."),
                 ("nightly.not_run", "cold_credentials", "nightly", "0", "Nightly check did not run",

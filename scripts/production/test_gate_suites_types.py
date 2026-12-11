@@ -572,7 +572,7 @@ class NightlyPushTests(unittest.TestCase):
                 rendered = push_texts.render("nightly.unassigned", **values)
                 self.assertEqual(rendered.posted_title, "Nightly check failed: no fix assigned")
                 self.assertEqual(rendered.message, f"No unit took the fix in 30 minutes.\nType check: {types}.\n"
-                                 "Tests: not part of this check.")
+                                 + "Tests: not part of this check.")
                 self.assertNotIn("--priority", command)
 
     def test_assignment_suppresses_each_daily_red_result(self) -> None:

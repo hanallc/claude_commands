@@ -138,7 +138,7 @@ raise SystemExit(pushover.send(sys.argv[1:], keys, post))
             footer = "Sent by: nightly · Template: nightly.unassigned"
             self.assertEqual([delivery["message"] for delivery in deliveries], [
                 [f"No unit took the fix in 30 minutes.\nType check: {types}.\n"
-                 f"Tests: not part of this check.\n\n{footer}"]
+                 + f"Tests: not part of this check.\n\n{footer}"]
                 for types in ("failed", "did not run")] + [["Sent by: nightly · Template: nightly.result"]])
             self.assertEqual(silence.read_kept(), [])
             self.assertIsNone(silence.read_state())
