@@ -857,9 +857,7 @@ def _question_filing_retry(saved: review_submissions.SavedSubmission, fields: di
         if recipient is None:
             raise OSError(f"The recipient for {saved.id} is unavailable.")
         assignee_row = review_submissions.assigned_member(details.assignment, recipient, members)
-        notice = details.notice
-        source = ("nate via /new_item" if isinstance(notice, new_item_dialog.SubmissionNotice) and notice.from_command
-                  else "nate via New item")
+        source = new_item_dialog.filing_source(details.notice)
         unit = assignee_row.name if assignee_row.kind == "unit" else ""
         return review_submissions.ListFilingUnavailable(reason, review_submissions.PendingProducerFiling(
             assignee_row.id, recipient.id, unit, source, author))

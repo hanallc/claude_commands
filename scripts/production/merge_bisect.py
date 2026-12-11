@@ -138,11 +138,13 @@ class RowResult:
     with_rows: tuple[str, ...] = ()
     conflict: MergeConflict | None = None
     evidence: frozenset[Failure] = frozenset()
+    input_refusal: bool = False
 
     def __post_init__(self) -> None:
         match self.outcome:
             case Outcome.SENT_BACK:
-                valid = (bool(self.evidence) and self.failures == frozenset(name for _, name in self.evidence)
+                valid = (self.input_refusal != bool(self.evidence)
+                         and self.failures == frozenset(name for _, name in self.evidence)
                          and not self.with_rows and self.conflict is None)
             case Outcome.NEEDS_REBASE:
                 valid = not self.evidence and bool(self.failures) != (self.conflict is not None)
@@ -150,7 +152,7 @@ class RowResult:
                 valid = len(self.with_rows) == 1 and not (self.evidence or self.failures or self.conflict)
             case Outcome.MERGED | Outcome.PENDING:
                 valid = not (self.evidence or self.failures or self.with_rows or self.conflict)
-        if not valid:
+        if not valid or self.input_refusal and self.outcome is not Outcome.SENT_BACK:
             raise ValueError("The evidence must match the row outcome.")
 
 
@@ -629,6 +631,33 @@ def _record_decision(plan: Plan, decision: RowResult) -> Plan:
     return replace(plan, decided=(*plan.decided, decision, *descendants))
 
 
+def continue_after_input_refusal(plan: Plan, row: str | None, scope: frozenset[str]) -> Plan:
+    """Test the remaining rows together after the group returns a refused input."""
+    if row is not None:
+        plan = _record_decision(plan, RowResult(row, Outcome.SENT_BACK, input_refusal=True))
+    return _continue_with_pending(plan, scope)
+
+
+def continue_after_main_merges(plan: Plan, commits: frozenset[str]) -> Plan:
+    """Complete rows whose commits are already on published main."""
+    rows = frozenset(row for row in plan.rows if plan.row_commits[row] in commits)
+    decided = tuple(decision for decision in plan.decided if decision.row not in rows)
+    decided += tuple(RowResult(row, Outcome.MERGED) for row in plan.rows if row in rows)
+    plan = replace(plan, decided=decided, pinned_rows=plan.pinned_rows | rows)
+    if not _pending(plan):
+        return replace(plan, action=None, hold=None)
+    return _continue_with_pending(plan, plan.scope)
+
+
+def _continue_with_pending(plan: Plan, scope: frozenset[str]) -> Plan:
+    waiting = _pending(plan)
+    pending = tuple(row for row in plan.rows if row in waiting)
+    plan = replace(plan, scope=scope, hold=None, stage=_Stage.BISECT, parts=(pending,) if pending else (),
+                   candidates=(), remaining=(), search=Search(runs_used=plan.search.runs_used),
+                   action=None, recheck_tree=None)
+    return replace(plan, action=_run(plan, Purpose.BISECT, pending)) if pending else _advance(plan)
+
+
 def _advance(plan: Plan) -> Plan:
     if plan.hold is not None:
         return plan
@@ -770,7 +799,8 @@ def _events(plan: Plan, history: _History) -> tuple[EventResult, ...]:
 def _recheck(plan: Plan, history: _History) -> Plan:
     checked = {(observation.run.base_commit, observation.run.rows) for observation in plan.gates
                if observation.run.purpose is Purpose.RECHECK}
-    held = frozenset(decision.row for decision in plan.decided if decision.outcome is Outcome.HELD_WITH_ANCESTOR)
+    skipped = frozenset(decision.row for decision in plan.decided
+                        if decision.input_refusal or decision.outcome is Outcome.HELD_WITH_ANCESTOR)
     for event in _events(plan, history):
         entry = event.entry
         if (event.state is not EventState.UNEXPLAINED or history.stable(entry.tree, entry.command, event.name)
@@ -778,7 +808,7 @@ def _recheck(plan: Plan, history: _History) -> Plan:
             continue
         run = Run(Purpose.RECHECK, entry.base, entry.rows)
         observation = history.gates.get((entry.base, entry.rows, plan.scope))
-        if (held.intersection(run.rows) or observation is None or observation.gate.tree != entry.tree
+        if (skipped.intersection(run.rows) or observation is None or observation.gate.tree != entry.tree
                 or not history.can_retry(observation.gate) or _key(plan, run) in history.conflicts):
             continue
         return replace(plan, action=run, recheck_tree=entry.tree)
@@ -862,6 +892,7 @@ class _RowJSON(TypedDict):
     with_rows: list[str]
     conflict: _ConflictJSON | None
     evidence: list[_FailureJSON]
+    input_refusal: NotRequired[bool]
 
 
 class _SearchJSON(TypedDict):
@@ -977,15 +1008,19 @@ def _observation(data: _GateJSON) -> _Observation:
 
 
 def _row_json(row: RowResult) -> _RowJSON:
-    return {"row": row.row, "outcome": row.outcome.value, "failures": sorted(row.failures),
-            "with_rows": list(row.with_rows), "conflict": _conflict_json(row.conflict) if row.conflict else None,
-            "evidence": _failure_json(row.evidence)}
+    result: _RowJSON = {"row": row.row, "outcome": row.outcome.value, "failures": sorted(row.failures),
+                        "with_rows": list(row.with_rows), "conflict": _conflict_json(row.conflict) if row.conflict else None,
+                        "evidence": _failure_json(row.evidence)}
+    if row.input_refusal:
+        result["input_refusal"] = True
+    return result
 
 
 def _row(data: _RowJSON) -> RowResult:
     conflict = data["conflict"]
     return RowResult(data["row"], Outcome(data["outcome"]), frozenset(data["failures"]), tuple(data["with_rows"]),
-                     _conflict(conflict) if conflict is not None else None, _failures(data["evidence"]))
+                     _conflict(conflict) if conflict is not None else None, _failures(data["evidence"]),
+                     input_refusal=data.get("input_refusal", False))
 
 
 def to_json(plan: Plan) -> PlanJSON:

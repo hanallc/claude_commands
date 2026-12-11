@@ -1,134 +1,22 @@
 """Make a worktree after checking for finished worktrees."""
 
-from collections.abc import Callable, Generator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
-import errno
 from enum import Enum
 import fcntl
+from functools import cache
 import os
 from pathlib import Path
-import platform
 import shlex
 import subprocess
 import sys
 
 from scripts.agents.remote import local_machine
-from scripts.lib import build_folder_lock, build_folders, finished_output, git_files, merged_branch, process_start, removal_guard
+from scripts.lib import build_folder_lock, build_folders, checkout_safety, finished_output, git_files, merged_branch, removal_guard
+from scripts.lib.checkout_safety import WorktreeKeepReason as WorktreeKeepReason
 from scripts.production import staff
 from scripts.worktree import worktree_records, worktrees
-
-
-MAC_SCAN_SECONDS = 1
-
-
-@dataclass(frozen=True)
-class ProcessDirectoriesRead:
-    paths: tuple[Path, ...]
-
-
-@dataclass(frozen=True)
-class ProcessDirectoriesUnreadable:
-    """The scan cannot prove that a worktree has no process inside it."""
-
-
-# The kernel sets PF_EXITING in the task flags at the start of exit, before it frees the cwd.
-PF_EXITING = 0x4
-
-
-def thread_in_exit(stat: Path) -> bool:
-    """Read the thread stat again: a missing entry, state Z or X, or the PF_EXITING flag proves exit."""
-    try:
-        _, separator, rest = stat.read_bytes().rpartition(b")")
-    except (FileNotFoundError, ProcessLookupError):
-        return True
-    except OSError:
-        return False
-    fields = rest.split()
-    if not separator or len(fields) <= 6 or not fields[6].isdigit():
-        return False
-    return fields[0] in (b"Z", b"X", b"x") or bool(int(fields[6]) & PF_EXITING)
-
-
-def linux_process_directories(proc: Path) -> ProcessDirectoriesRead | ProcessDirectoriesUnreadable:
-    paths: list[Path] = []
-    uid = os.getuid()
-    try:
-        for process in proc.iterdir():
-            if not process.name.isdecimal():
-                continue
-            try:
-                if process.stat().st_uid != uid:
-                    continue
-            except (FileNotFoundError, ProcessLookupError):
-                continue
-            tasks = process / "task"
-            try:
-                threads = [thread for thread in tasks.iterdir() if thread.name.isdecimal()]
-            except (FileNotFoundError, ProcessLookupError):
-                threads = []
-            if not threads:
-                # The task directory can be unavailable after the leader exits.
-                if isinstance(process_start.proc_table_start(int(process.name), proc), process_start.Gone):
-                    continue
-                return ProcessDirectoriesUnreadable()
-
-            before = len(paths)
-            permission_denied = False
-            for thread in threads:
-                try:
-                    cwd = (thread / "cwd").readlink()
-                except PermissionError:
-                    permission_denied = True
-                    continue
-                except OSError as error:
-                    # A thread in exit has no cwd; skip it only when a second read proves the exit.
-                    if error.errno == errno.ENOENT and thread_in_exit(thread / "stat"):
-                        continue
-                    state = process_start.proc_table_start(int(thread.name), tasks)
-                    if isinstance(state, (process_start.Gone, process_start.Zombie)):
-                        continue
-                    return ProcessDirectoriesUnreadable()
-                if not cwd.is_absolute():
-                    return ProcessDirectoriesUnreadable()
-                paths.append(cwd)
-            if len(paths) == before and not permission_denied:
-                state = process_start.proc_table_start(int(process.name), proc)
-                if not isinstance(state, (process_start.Gone, process_start.Zombie)):
-                    return ProcessDirectoriesUnreadable()
-    except OSError:
-        return ProcessDirectoriesUnreadable()
-    return ProcessDirectoriesRead(tuple(paths)) if paths else ProcessDirectoriesUnreadable()
-
-
-def mac_process_directories() -> ProcessDirectoriesRead | ProcessDirectoriesUnreadable:
-    try:
-        result = subprocess.run(["lsof", "-a", "-d", "cwd", "-Fn", "-u", str(os.getuid())], capture_output=True,
-                                text=True, errors="surrogateescape", timeout=MAC_SCAN_SECONDS, check=False)
-        if result.returncode not in (0, 1) or result.stderr or not result.stdout.startswith("p"):
-            return ProcessDirectoriesUnreadable()
-        paths: list[Path] = []
-        for process in result.stdout[1:].rstrip("\n").split("\np"):
-            pid, *fields = process.split("\n")
-            if not pid.isdecimal() or not fields or len(fields) % 2:
-                return ProcessDirectoriesUnreadable()
-            for descriptor, name in zip(fields[::2], fields[1::2], strict=True):
-                if descriptor != "fcwd" or not name.startswith("n/") or "\\" in name:
-                    return ProcessDirectoriesUnreadable()
-                paths.append(Path(name[1:]))
-        return ProcessDirectoriesRead(tuple(paths))
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    return ProcessDirectoriesUnreadable()
-
-
-def process_directories() -> ProcessDirectoriesRead | ProcessDirectoriesUnreadable:
-    system = platform.system()
-    if system == "Linux":
-        return linux_process_directories(Path("/proc"))
-    if system == "Darwin":
-        return mac_process_directories()
-    return ProcessDirectoriesUnreadable()
 
 
 def belongs_to_unit(path: Path, unit_folder: Path, unit: str, snapshot: staff.StaffSnapshot) -> bool:
@@ -174,8 +62,8 @@ def unstarted(path: Path) -> bool:
 
 
 def finished_worktrees(source: Path, destination: Path, unit: str, snapshot: staff.StaffSnapshot, *,
-                       read_directories: Callable[[], ProcessDirectoriesRead | ProcessDirectoriesUnreadable]
-                       = process_directories) -> tuple[Path, ...]:
+                       read_directories: checkout_safety.ProcessDirectoryScan
+                       = checkout_safety.process_directories) -> tuple[Path, ...]:
     """Return each finished worktree that prevents creation at the destination."""
     paths = tuple(tree.path for tree in worktrees.linked_trees(source))
     if not paths:
@@ -189,27 +77,13 @@ def finished_worktrees(source: Path, destination: Path, unit: str, snapshot: sta
 
 
 def finished_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: staff.StaffSnapshot, *,
-                            read_directories: Callable[[], ProcessDirectoriesRead | ProcessDirectoriesUnreadable]
-                            = process_directories, paths: tuple[Path, ...] | None = None,
+                            read_directories: checkout_safety.ProcessDirectoryScan
+                            = checkout_safety.process_directories, paths: tuple[Path, ...] | None = None,
                             keep_unstarted: bool = False) -> tuple[Path, ...]:
     """Return each finished worktree of the unit."""
     return tuple(row.path for row in assess_unit_worktrees(
         source, unit_folder, unit, snapshot, read_directories=read_directories, paths=paths,
         keep_unstarted=keep_unstarted) if isinstance(row, FinishedWorktree))
-
-
-class WorktreeKeepReason(Enum):
-    UNIT_HOME = "the worktree is a unit home"
-    MERGE_GATE = "the worktree is the gate checkout of a merge checkpoint"
-    LOCK_HELD = "a process holds the checkout lock"
-    UNSTARTED = "the worktree has no recorded commit of its own"
-    AWAITING_MAIN = "the worktree has commits outside origin/main"
-    ANCESTRY_UNAVAILABLE = "Git could not check whether the worktree is on origin/main"
-    DIRTY = "the worktree has tracked or untracked changes"
-    IGNORED_FILES = "the worktree has ignored files that no build or tool makes again"
-    STATUS_UNAVAILABLE = "Git could not check the worktree status"
-    PROCESS_SCAN_UNAVAILABLE = "the process scan is unavailable"
-    IN_USE = "a process works in the checkout"
 
 
 @dataclass(frozen=True)
@@ -224,8 +98,8 @@ class FinishedWorktree:
 
 
 def assess_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: staff.StaffSnapshot, *,
-                          read_directories: Callable[[], ProcessDirectoriesRead | ProcessDirectoriesUnreadable]
-                          = process_directories, paths: tuple[Path, ...] | None = None,
+                          read_directories: checkout_safety.ProcessDirectoryScan
+                          = checkout_safety.process_directories, paths: tuple[Path, ...] | None = None,
                           keep_unstarted: bool = False,
                           ) -> tuple[FinishedWorktree | KeptWorktree, ...]:
     """Run the finished-worktree checks and retain each reason a worktree stays."""
@@ -237,7 +111,7 @@ def assess_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: 
     common_dir = git_files.at(source).common_dir
     homes = {path.resolve() for path in snapshot.published_folders(local_machine())}
     rows: list[FinishedWorktree | KeptWorktree] = []
-    clean_landed: list[Path] = []
+    read_once = cache(read_directories)
     for path in paths:
         path = path.resolve()
         if not matches_repository(path, common_dir):
@@ -253,30 +127,10 @@ def assess_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: 
         if keep_unstarted and unstarted(path):
             rows.append(KeptWorktree(path, WorktreeKeepReason.UNSTARTED))
             continue
-        ancestor = worktree_records.git(path, "merge-base", "--is-ancestor", "HEAD", "refs/remotes/origin/main",
-                                 check=False)
-        if ancestor.returncode:
-            reason = (WorktreeKeepReason.AWAITING_MAIN if ancestor.returncode == 1
-                      else WorktreeKeepReason.ANCESTRY_UNAVAILABLE)
+        if (reason := checkout_safety.checkout_keep_reason(path, read_directories=read_once)) is not None:
             rows.append(KeptWorktree(path, reason))
-            continue
-        status = worktree_records.git(path, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all",
-                               check=False)
-        if status.returncode or status.stderr:
-            rows.append(KeptWorktree(path, WorktreeKeepReason.STATUS_UNAVAILABLE))
-        elif status.stdout:
-            rows.append(KeptWorktree(path, WorktreeKeepReason.DIRTY))
-        elif isinstance(worktrees.ignored_files_check(path), worktrees.Kept):
-            rows.append(KeptWorktree(path, WorktreeKeepReason.IGNORED_FILES))
         else:
-            clean_landed.append(path)
-    if not clean_landed:
-        return tuple(rows)
-    directories = read_directories()
-    if isinstance(directories, ProcessDirectoriesUnreadable):
-        return (*rows, *(KeptWorktree(path, WorktreeKeepReason.PROCESS_SCAN_UNAVAILABLE) for path in clean_landed))
-    rows.extend(KeptWorktree(path, WorktreeKeepReason.IN_USE) if occupied(path, directories) else FinishedWorktree(path)
-                for path in clean_landed)
+            rows.append(FinishedWorktree(path))
     return tuple(rows)
 
 
@@ -304,13 +158,6 @@ def checkout_lock_held(path: Path) -> bool:
         return build_folder_lock.probe(path, path.parent, lambda: build_folder_lock.NO_WAIT) == "held"
     except (OSError, ValueError):
         return True
-
-
-def occupied(path: Path, directories: ProcessDirectoriesRead) -> bool:
-    """Tell if a process works in the checkout; a removed working folder reads "<path> (deleted)"."""
-    deleted_paths = tuple(Path(str(cwd).removesuffix(" (deleted)"))
-                          for cwd in directories.paths if cwd.name.endswith(" (deleted)"))
-    return any(cwd.is_relative_to(path) for cwd in (*directories.paths, *deleted_paths))
 
 
 @dataclass(frozen=True)
@@ -371,10 +218,10 @@ def check_finish(path: Path, record: worktree_records.WorktreeRecord, *, discard
     if reason := (worktrees.origin_retention(f"refs/heads/{record.branch}")
                   or worktrees.branch_keep_reason(repo, record.branch, snapshot, removing=path)):
         return worktrees.Kept(path, reason)
-    directories = process_directories()
-    if isinstance(directories, ProcessDirectoriesUnreadable):
+    directories = checkout_safety.process_directories()
+    if isinstance(directories, checkout_safety.ProcessDirectoriesUnreadable):
         return worktrees.Kept(path, WorktreeKeepReason.PROCESS_SCAN_UNAVAILABLE.value)
-    if occupied(path, directories):
+    if checkout_safety.occupied(path, directories):
         return worktrees.Kept(path, WorktreeKeepReason.IN_USE.value)
     if (output := output_folder(record)) is not None and (reason := output_lease_use(output)):
         return worktrees.Kept(path, f"the build output {output} is in use: {reason}")
@@ -504,7 +351,7 @@ def make_refusal(repo: str, unit: str, short_name: str, snapshot: staff.StaffSna
     if source is None:
         return ""
     finished = finished_worktrees(source, build_folders.worktree_path(repo, unit, short_name).resolve(), unit, snapshot,
-                                  read_directories=process_directories)
+                                  read_directories=checkout_safety.process_directories)
     return idle_refusal(unit, finished) if finished else ""
 
 

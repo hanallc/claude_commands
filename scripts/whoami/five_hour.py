@@ -178,7 +178,8 @@ def cancel_outgoing_notices(key: str, names: list[str]) -> None:
         retired = True
         for recipient in names:
             result = subprocess.run(session_send.send_argv("retire", "--to", recipient,
-                                "--from", "quota_alert", "--key", f"5-hour {name}", send_script=escalate.SEND),
+                                "--from", "quota_alert", "--key", f"5-hour {name}", send_script=escalate.SEND,
+                                urgent=False),
                                capture_output=True, text=True, check=False)
             if result.returncode != 0:
                 retired = False
