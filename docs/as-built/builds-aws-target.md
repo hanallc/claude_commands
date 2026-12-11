@@ -29,11 +29,11 @@ The notice shows the estimate and limit to two decimal places.
 The ledger keeps the exact amounts.
 One notice is saved for each limit and period, so a second refusal on the same day sends nothing.
 The guard retries a failed notice after its saved retry deadline if the accounting period is still open.
-An attempt interrupted before confirmation can retry with the same key after the period ends.
 The account refresh attempts pending spending notices before it starts a Cost Explorer read.
 The tick uses one deadline for delivery and the paid read.
 The guard rounds the saved retry deadline up to a whole second for older readers.
-When a notice's period ends in `accounting_zone`, the guard marks the pending notice as expired on its next check.
+When the period ends in `accounting_zone`, the guard expires all pending notices for that period.
+The guard checks expiry before and after it saves the delivery attempt.
 The ledger records an expired notice as `"delivery": "delivered"` with `"expired": true`.
 Older readers treat the record as delivered.
 A retry after a recipient change can send the same notice to both recipients. A duplicate notice is safer than a lost notice.
@@ -911,9 +911,11 @@ Each page and retry counts separately.
 The request count resets at 00:00 UTC.
 The request that reaches the cap starts one notice for that UTC day.
 Alert 73 reports a failed read once per streak.
-A successful read ends the streak.
+A successful read ends the streak and clears its pending notice.
 Alert 74 reports an overdue read after the read interval plus two refresh intervals.
-The next recorded read result ends the overdue streak.
+Both notices stay eligible across day and month boundaries.
+Before it calls the sender, the watch checks that the overdue notice still applies to the current read status.
+A new read result ends the old overdue streak. The watch marks a pending notice for that streak as done.
 Both alerts go to the holder of the duty in `notification_recipient`, which is `aws-notices`.
 The minute machine watch reads `cost-read-status.json` for the last attempt, last success, failure streak, and current UTC day count.
 The `cost-refresh.lock` modification time marks a status that needs replacement.

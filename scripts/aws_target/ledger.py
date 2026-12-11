@@ -2590,8 +2590,9 @@ CostNoticeReceipt = Literal['sent', 'skipped']
 def send_read_failure_notice(settings: SpendingSettings, failed_at: int, error: str,
                              last_good: ChargeRead | MeasurementUnavailable, *,
                              settings_path: Path | None = None,
-                             on_sent: Callable[[str, CostNoticeReceipt], None] | None = None) -> bool:
-    """Send the notice of the failed read that starts a failure streak; a good read ends the streak (List 947).
+                             on_sent: Callable[[str, CostNoticeReceipt], None] | None = None,
+                             still_due: Callable[[], bool] | None = None) -> bool:
+    """Send one notice for the failure streak (List 947).
 
     A switched-off alert counts as sent."""
     from scripts.aws_target.admin_secrets import redact
@@ -2611,19 +2612,22 @@ def send_read_failure_notice(settings: SpendingSettings, failed_at: int, error: 
         return duty_alert.configured(conf.read(settings_path), 'notification_recipient')
 
     return _send_cost_notice(settings, f'aws-cost-read-failed:{failed_at}', message,
-                             resolve_recipient=resolve_recipient, on_sent=on_sent)
+                             resolve_recipient=resolve_recipient, on_sent=on_sent, still_due=still_due)
 
 
 def _send_cost_notice(settings: SpendingSettings, key: str, message: str, *,
                       resolve_recipient: Callable[[], duty_alert.Recipient],
-                      on_sent: Callable[[str, CostNoticeReceipt], None] | None = None) -> bool:
-    """Send one Cost Explorer notice for this key."""
+                      on_sent: Callable[[str, CostNoticeReceipt], None] | None = None,
+                      still_due: Callable[[], bool] | None = None) -> bool:
+    """Send the notice if it is due. Count a canceled notice as handled."""
     try:
         recipient = resolve_recipient()
-        result = subprocess.run(session_send.send_argv(
+        argv = session_send.send_argv(
             '--to', recipient.address, '--from', 'aws-paid-calls',
-            '--key', key, '--once-per-key', '--text', recipient.message(message), urgent=False),
-            capture_output=True, text=True, timeout=settings.notification_timeout_s, check=False)
+            '--key', key, '--once-per-key', '--text', recipient.message(message), urgent=False)
+        if still_due is not None and not still_due():
+            return True
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=settings.notification_timeout_s, check=False)
     except conf.Unusable as error:
         print(f"ledger: {error}", file=sys.stderr)
         return False
@@ -4858,7 +4862,7 @@ class CostLedger:
         if not switch.allowed(COST_READ_OVERDUE_ALERT):
             return True
 
-        from scripts.message.send import once_accepted
+        from scripts.message.send import once_accepted, record_once
 
         if once_accepted(key):
             return True
@@ -4876,12 +4880,24 @@ class CostLedger:
         else:
             message = 'AWS cost read status is missing or stale.'
         message += ' Check that aws-target.service runs.'
-        if self._read_cost_read_status() != status:
+        overdue = True
+
+        def still_due() -> bool:
+            nonlocal overdue
+            current = self._read_cost_read_status()
+            overdue = current == status
+            if isinstance(current, _CostReadStatus) and (
+                    isinstance(status, _CostReadStatusUnavailable) or current.last_attempt_at > status.last_attempt_at):
+                record_once(key)
+            return overdue
+
+        if not still_due():
             return False
         if not _send_cost_notice(settings, key, message,
-                                 resolve_recipient=lambda: duty_alert.configured(configuration, 'notification_recipient')):
+                                 resolve_recipient=lambda: duty_alert.configured(configuration, 'notification_recipient'),
+                                 still_due=still_due):
             print('aws_target: the overdue Cost Explorer read notice is not sent', file=sys.stderr)
-        return True
+        return overdue
 
     def gate_claim_reservations(self, claim_id: str) -> tuple[GateReservation, ...]:
         """Read the reservations for a placement claim without the account lock."""
@@ -6355,14 +6371,17 @@ class CostLedger:
         try:
             first = next(failure for failure in state.charge_read_failures if failure.at == notice.at)
             try:
-                accepted = send_read_failure_notice(replace(settings, notification_timeout_s=timeout), notice.at,
-                                                    first.reason, last_good, settings_path=settings_path, on_sent=mark_sent)
+                accepted = send_read_failure_notice(
+                    replace(settings, notification_timeout_s=timeout), notice.at, first.reason, last_good,
+                    settings_path=settings_path, on_sent=mark_sent,
+                    still_due=lambda: self._read().charge_read_notice == notice)
             except Exception:
                 accepted = False
             if accepted:
                 with self._locked() as state:
-                    state.charge_read_notice = ChargeReadNoticeDelivered(notice.at, sent_to)
-                    self._save(state)
+                    if state.charge_read_notice == notice:
+                        state.charge_read_notice = ChargeReadNoticeDelivered(notice.at, sent_to)
+                        self._save(state)
             else:
                 print('aws_target: the Cost Explorer read failure notice remains pending', file=sys.stderr)
         finally:
@@ -6638,9 +6657,7 @@ class CostLedger:
                     if configuration.stamp != conf.file_stamp(configuration.source):
                         continue
                     attempt_at = clock()
-                    # An interrupted attempt can have stopped before the send.
-                    needs_send = event.retry_after == 0 or isinstance(event.owner, DeliveryOwner)
-                    if not needs_send and event.period_has_ended(attempt_at, settings.accounting_zone):
+                    if event.period_has_ended(attempt_at, settings.accounting_zone):
                         state.events[index] = replace(event, delivery=DeliveryState.EXPIRED, owner=DeliveryUnowned())
                         self._save(state)
                         return
@@ -6653,9 +6670,6 @@ class CostLedger:
                     self._save(state)
                     if configuration.stamp != conf.file_stamp(configuration.source):
                         continue
-                    if not needs_send and event.period_has_ended(clock(), settings.accounting_zone):
-                        restore = replace(attempt, owner=DeliveryUnowned(), delivery=DeliveryState.EXPIRED)
-                        return
                     restore = None
             finally:
                 if restore is not None:
@@ -6664,16 +6678,16 @@ class CostLedger:
 
             notice = replace(attempt, recipient=settings.notification_recipient,
                              timeout_s=settings.notification_timeout_s)
+            if attempt.period_has_ended(clock(), settings.accounting_zone):
+                with self._locked() as state:
+                    save_if_owned(state, replace(attempt, owner=DeliveryUnowned(), delivery=DeliveryState.EXPIRED))
+                return
             sent = notify(notice)
             with self._locked() as state:
                 if sent is None:
                     save_if_owned(state, event)
                     return
                 delivery = DeliveryState.DELIVERED if sent else DeliveryState.PENDING
-                if (delivery is DeliveryState.PENDING
-                        and configuration.stamp == conf.file_stamp(configuration.source)
-                        and attempt.period_has_ended(clock(), settings.accounting_zone)):
-                    delivery = DeliveryState.EXPIRED
                 save_if_owned(state, replace(attempt, owner=DeliveryUnowned(), delivery=delivery))
             return
 
