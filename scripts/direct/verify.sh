@@ -4795,7 +4795,7 @@ start_routing_wait() {
 }
 
 wait_for_placement() {
-    local wait_kind=resource wait_target=hold
+    local wait_kind=resource wait_target=hold release_file=${1:-} status=0
     # Only the first empty reply of an episode wakes at the next pass. Later empty
     # replies wait the interval, so waiters cannot wake each other through state.json.
     if [[ -z "$PHASE_RESOURCE_WAIT" && "${PLACEMENT_WAIT_MEMORY:-0}" == 0
@@ -4809,6 +4809,29 @@ wait_for_placement() {
     fi
     local -a request=("$PY" "$LOCAL_RELEASE_WAIT_SCRIPT" "${BUILD_TARGETS_POLL_S:-15}" "$BUILDLOG_CALL_ID"
                      "$PLACEMENT_EPISODE" "$wait_kind" "$wait_target")
+    if [[ -n "$release_file" ]]; then
+        local monitor=0 out err ready
+        local placement_previous_job_pid=${!:-}
+        # The supervisor records the exit status after Verify execs into wait.sh.
+        exec {out}>&1 {err}>&2
+        PLACEMENT_CLIENT_ACTIVE=1
+        [[ $- != *m* ]] || monitor=1
+        set -m
+        exec {ready}< <(
+            [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
+            exec "$BASH" "$VERIFY_START_DIR/verify_wait_child.sh" "$release_file" 0 "$out" "$err" "${request[@]}"
+        )
+        HOLD_WAITER_PID=$!
+        if [[ "$monitor" == 0 ]]; then set +m; fi
+        IFS= read -r -u "$ready" _ || status=$?
+        exec {ready}<&- {out}>&- {err}>&-
+        if (( status == 0 )) && [[ ! -s "$release_file" ]]; then
+            exec_verify_wait placement-release "$HOLD_WAITER_PID" "$release_file" || true
+        fi
+        wait "$HOLD_WAITER_PID" || status=$?
+        collect_placement_release_status "$release_file" "$status"
+        return $?
+    fi
     if [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]]; then
         "${request[@]}" &
     else
@@ -4818,7 +4841,6 @@ wait_for_placement() {
         ) &
     fi
     HOLD_WAITER_PID=$!
-    local status=0
     wait "$HOLD_WAITER_PID" || status=$?
     HOLD_WAITER_PID=""
     return "$status"
@@ -4887,9 +4909,7 @@ route_test() {
         local release_status=$2
         HOLD_WAITER_PID=""
         PLACEMENT_CLIENT_ACTIVE=0
-        if [[ -r "$1" ]] && {
-            read -r release_status && read -r ROUTING_WAIT_STARTED && read -r PLACEMENT_EVIDENCE_EPISODE
-        } < "$1" && [[ "$release_status" =~ ^[0-9]+$ ]]; then
+        if [[ -r "$1" ]] && read -r release_status < "$1" && [[ "$release_status" =~ ^[0-9]+$ ]]; then
             rm -f -- "$1" || true
             return "$release_status"
         fi
@@ -4901,26 +4921,7 @@ route_test() {
             wait_for_placement
             return $?
         fi
-        local release_file="$HOLD_WAIT_DIR/placement-release-$PLACEMENT_CALL_NUMBER" status=0 monitor=0
-        local placement_previous_job_pid=${!:-}
-        PLACEMENT_CLIENT_ACTIVE=1
-        [[ $- != *m* ]] || monitor=1
-        set -m
-        (
-            local release_status=0
-            wait_for_placement || release_status=$?
-            if printf '%d\n%s\n%s\n' "$release_status" "$ROUTING_WAIT_STARTED" "${PLACEMENT_EVIDENCE_EPISODE:-}" > "$release_file.new"; then
-                mv -f -- "$release_file.new" "$release_file" || true
-            fi
-            exit "$release_status"
-        ) &
-        HOLD_WAITER_PID=$!
-        if [[ "$monitor" == 0 ]]; then set +m; fi
-        if [[ ! -s "$release_file" ]]; then
-            exec_verify_wait placement-release "$HOLD_WAITER_PID" "$release_file" || true
-        fi
-        wait "$HOLD_WAITER_PID" || status=$?
-        collect_placement_release_status "$release_file" "$status"
+        wait_for_placement "$HOLD_WAIT_DIR/placement-release-$PLACEMENT_CALL_NUMBER"
     }
 
     local last_decline="" wait_reason="" wait_holder="" name eligibility reason settings platform refresh_source=0
