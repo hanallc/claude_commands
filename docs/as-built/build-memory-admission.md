@@ -234,6 +234,14 @@ An unavailable key permits placement and sends no source key with the copy.
 `PlacementWait` carries the original queue time, position and candidate eligibility.
 `wait_for_placement` polls after each configured waiting interval, which is one second by default.
 The timer controls polling even when the queue, view, hold, or release files change.
+`placement_wait_command` gives the same wait with no Python process alive between checks (List 2710).
+The caller saves its request and replaces itself with `scripts/lib/wait.sh` (exec).
+At each interval, wait.sh runs `queue_place.py place-once`, which sends the request once.
+Exit 0 means the request waits. Exit 10 means the grant is in the assignment file.
+Exit 2 means the queue ended the placement with no machine; the `.refused` file holds the reason.
+A stop cancels the placement and writes the `.stopped` file, so no later check asks for a place.
+An outage leaves its start and last line time in the `.outage` file, and the next check continues it.
+`read_placement_end` reads the result from `WAIT_END` and these files.
 The service caches placement waits after each pass.
 It hashes poll bytes with SHA-256 before it fills in the caller identity or resolves the Cargo folder.
 A poll can reuse a wait when the request digest and input event count match and no configuration change is pending.

@@ -574,6 +574,181 @@ def wait_for_placement(request: wire.PlacementRequest, cancel_reason: str, *,
     return answer
 
 
+# List 2710: a caller waits for its placement with no Python process alive between checks.
+# wait.sh runs "queue_place.py place-once" at each check, and a status other than 0 ends its wait.
+WAIT_SCRIPT = Path(__file__).resolve().parents[1] / "lib/wait.sh"
+PLACE_ONCE_PLACED = 10
+PLACE_ONCE_LEFT = 75
+PLACE_ONCE_REFUSED = 2
+
+
+@dataclass(frozen=True)
+class PlaceOnceFiles:
+    """The files of one placement wait: the saved request, and the grant that ends the wait."""
+
+    request: Path
+    assignment: Path
+
+    def _beside(self, suffix: str) -> Path:
+        return self.assignment.with_name(self.assignment.name + suffix)
+
+    @property
+    def notice(self) -> Path:
+        """The wait lines of the earlier checks."""
+        return self._beside(".wait")
+
+    @property
+    def outage(self) -> Path:
+        """The start and the last line time of an outage that an earlier check handed off."""
+        return self._beside(".outage")
+
+    @property
+    def stopped(self) -> Path:
+        """Present after a stop: no later check asks for a place."""
+        return self._beside(".stopped")
+
+    @property
+    def refusal(self) -> Path:
+        """The reason when the queue ends the placement with no machine."""
+        return self._beside(".refused")
+
+    def words(self) -> list[str]:
+        return ["--request-file", str(self.request), "--assignment-file", str(self.assignment)]
+
+
+def placement_wait_command(files: PlaceOnceFiles, request: wire.PlacementRequest, cancel_reason: str, finish: str, *,
+                           team_hint: bool = False) -> list[str]:
+    """Save the request and give the wait.sh command that places it. The caller replaces itself with it (exec).
+
+    finish is the command that wait.sh runs at the end, with WAIT_END set: "step 10" after a grant. read_placement_end
+    reads the result. A stop cancels the placement, and the wait ends with the stop.
+    """
+    atomic_file.write_text_atomic(files.request, wire.encode_request(request), new_file_mode=0o600)
+    for path in (files.notice, files.outage, files.stopped, files.refusal):
+        path.unlink(missing_ok=True)
+    place = [sys.executable, str(Path(__file__).resolve()), "place-once", *files.words(), "--cancel-reason", cancel_reason]
+    return ["bash", str(WAIT_SCRIPT), "--interval", f"{admission_records.read_memory_config().waiting_pass_seconds:g}",
+            "--step", shlex.join([*place, *(["--team-hint"] if team_hint else [])]),
+            "--on-stop", shlex.join([*place, "--stop"]), "--finish", finish]
+
+
+def read_placement_end(files: PlaceOnceFiles, wait_end: str) -> PlacementEnd:
+    """The end of a placement wait from its WAIT_END and its files."""
+    if wait_end == f"step {PLACE_ONCE_PLACED}":
+        return admission_client.read_assignment(files.assignment)
+    if wait_end == f"step {PLACE_ONCE_REFUSED}" and files.refusal.exists():
+        raise wire.AdmissionUnavailable(files.refusal.read_text().strip() or "the placement ended with no machine")
+    return admission_client.LeftQueue()
+
+
+def _placement_expired(answer: wire.PlacementWait) -> bool:
+    if not isinstance(answer.wait, wire.Wait):
+        return False
+    cause = answer.wait.reason
+    if isinstance(cause, admission_records.HeadAdmissionStatus):
+        cause = cause.cause
+    return isinstance(cause, admission_records.EstimateExpired)
+
+
+def _cancel_once(request: wire.PlacementRequest, reason: str) -> None:
+    try:
+        _ = admission_client.cancel_placement(wire.CancelPlacement(uuid.uuid4().hex, request.episode, request.owner, reason))
+    except wire.AdmissionUnavailable as error:
+        print(f"placement cancel failed: {error.reason}", file=sys.stderr, flush=True)
+
+
+def place_once(files: PlaceOnceFiles, cancel_reason: str, *, team_hint: bool = False, stop: bool = False) -> int:
+    """Send the saved request once. 0: the request waits. PLACE_ONCE_PLACED: the grant is in the assignment file.
+
+    A refusal or the end of the placement cancels the episode with cancel_reason. stop cancels it at once,
+    and every later check ends the wait with PLACE_ONCE_LEFT.
+    """
+    if files.stopped.exists():
+        return PLACE_ONCE_LEFT
+    request = wire.parse_request(files.request.read_text())
+    if not isinstance(request, wire.PlacementRequest):
+        raise ValueError("the request file holds no placement request")
+    if stop:
+        files.stopped.touch()
+        _cancel_once(request, cancel_reason)
+        return PLACE_ONCE_LEFT
+    hint = (admission_client.TeamRunsHint(request.run) if team_hint and isinstance(request.run, wire.RunIdentity)
+            else admission_client.NO_TEAM_RUNS_HINT)
+    output = admission_client.WaitOutput(team_hint=hint)
+    if (saved := admission_client.read_wait_notice(files.notice)) is not None:
+        admission_client.resume_wait_output(output, saved)
+    outage = files.outage.read_text().split() if files.outage.exists() else []
+    since, noticed = (float(outage[0]), float(outage[1])) if len(outage) == 2 else (None, None)
+    try:
+        with admission_client.outage_hand_off(since, noticed), output.placement_wait():
+            answer = admission_client.acquire_placement(request)
+            while (isinstance(answer, wire.PlacementWait) and _placement_expired(answer)
+                   and isinstance(request.local, wire.LocalAdmissionContext)):
+                request = refreshed_placement(request, request.local)
+                atomic_file.write_text_atomic(files.request, wire.encode_request(request), new_file_mode=0o600)
+                answer = admission_client.acquire_placement(request)
+            files.outage.unlink(missing_ok=True)
+            if isinstance(answer, wire.PlacementWait):
+                output.placement_notices(answer, placement_events=False)
+                if isinstance(answer.wait, wire.Wait):
+                    output(answer.wait, since=answer.since)
+                elif isinstance(answer.wait, wire.PlacementResourceWait):
+                    output.resource_wait(answer.wait)
+                if isinstance(answer.wait, (wire.Wait, wire.PlacementResourceWait)):
+                    admission_client.save_wait_notice(files.notice, output, answer.wait,
+                                                      admission_client.CLOCK.monotonic(), request.episode)
+                return 0
+            if isinstance(answer, (wire.Assignment, wire.LocalPlacementGranted)):
+                output.placement_notices(answer, placement_events=False)
+                output.finished(left=isinstance(answer, wire.Assignment))
+                admission_client.write_assignment(files.assignment, answer)
+                files.notice.unlink(missing_ok=True)
+                return PLACE_ONCE_PLACED
+    except admission_client.OutageHandOff as handed:
+        atomic_file.write_text_atomic(files.outage, f"{handed.since:.6f} {handed.noticed:.6f}\n", new_file_mode=0o600)
+        return 0
+    except admission_client.RunReplaced as replaced:
+        # The newer run holds this place now, so this run has no placement left to cancel.
+        _ = files.refusal.write_text(f"{replaced}\n")
+        return PLACE_ONCE_REFUSED
+    except (wire.AdmissionUnavailable, OSError, ValueError) as error:
+        _cancel_once(request, cancel_reason)
+        _ = files.refusal.write_text(f"{error}\n")
+        return PLACE_ONCE_REFUSED
+    _cancel_once(request, cancel_reason)
+    files.notice.unlink(missing_ok=True)
+    if isinstance(answer, admission_client.LeftQueue):
+        return PLACE_ONCE_LEFT
+    _ = files.refusal.write_text(f"{answer.reason or 'the placement ended with no machine'}\n")
+    return PLACE_ONCE_REFUSED
+
+
+class PlaceOnceArguments(argparse.Namespace):
+    request_file: Path = Path()
+    assignment_file: Path = Path()
+    cancel_reason: str = ""
+    team_hint: bool = False
+    stop: bool = False
+
+
+def place_once_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="queue_place.py place-once",
+                                     description="Send a saved placement request once; wait.sh waits between checks.")
+    _ = parser.add_argument("--request-file", type=Path, required=True)
+    _ = parser.add_argument("--assignment-file", type=Path, required=True)
+    _ = parser.add_argument("--cancel-reason", required=True)
+    _ = parser.add_argument("--team-hint", action="store_true")
+    _ = parser.add_argument("--stop", action="store_true")
+    args = parser.parse_args(argv, namespace=PlaceOnceArguments())
+    files = PlaceOnceFiles(args.request_file, args.assignment_file)
+    try:
+        return place_once(files, args.cancel_reason, team_hint=args.team_hint, stop=args.stop)
+    except (OSError, ValueError) as error:
+        print(f"placement check failed: {error}", file=sys.stderr, flush=True)
+        _ = files.refusal.write_text(f"{error}\n")
+        return PLACE_ONCE_REFUSED
+
+
 def release_place(reservation: str, status: int, timing: wire.CleanupTiming,
                   ending: wire.ReleaseEnding = "result") -> wire.Ok | wire.Refused:
     """End a reservation with its holder's status. This is the one place that releases."""
@@ -865,6 +1040,8 @@ def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["withdraw"]:
         return withdraw(argv[1:])
+    if argv[:1] == ["place-once"]:
+        return place_once_main(argv[1:])
     # A run that loaded queue_place.py before this change still calls these actions.
     if argv[:1] in (["--program-start"], ["--scope-start"]):
         return startup.main(argv)

@@ -125,7 +125,7 @@ class _QueueUnreachable(Exception):
 PLACEMENT_OUTAGE_STATUS = 69
 
 
-class _OutageHandOff(Exception):
+class OutageHandOff(Exception):
     """The service is unreachable and the caller's shell waits out the outage, so no Python process stays open in it."""
 
     def __init__(self, since: float, reconnect_seconds: float, noticed: float) -> None:
@@ -154,6 +154,21 @@ def _outage_last_line() -> float | None:
     if _no_retry is None or _no_retry.since is None:
         return None
     return _no_retry.noticed if _no_retry.noticed is not None else _no_retry.since
+
+
+@contextmanager
+def outage_hand_off(since: float | None, noticed: float | None) -> Generator[None]:
+    """A placement call in this scope raises OutageHandOff in an outage, so no Python process waits it out (List 2710).
+
+    since and noticed continue an outage that an earlier call handed off; None starts a new one.
+    """
+    global _no_retry
+    previous = _no_retry
+    _no_retry = _NoRetry(since, noticed)
+    try:
+        yield
+    finally:
+        _no_retry = previous
 
 
 def _end_outage() -> None:
@@ -1276,7 +1291,7 @@ def _control_reply(request: wire.Request, retry: AcquisitionRetry,
                     return deadline_reply(AcquisitionDeadline.UNREACHABLE)
                 noticed = _no_retry.noticed if _no_retry.noticed is not None else since
                 # The first line of an outage prints before since is read; the outage starts at that line.
-                raise _OutageHandOff(min(since, noticed), configuration.reconnect_seconds, noticed)
+                raise OutageHandOff(min(since, noticed), configuration.reconnect_seconds, noticed)
             CLOCK.sleep(retry.bound(configuration.reconnect_seconds))
 
 
@@ -2246,6 +2261,38 @@ class WaitOutput:
             print(text, file=sys.stderr, flush=True)
 
 
+def read_wait_notice(path: Path) -> PlacementWaitNotice | None:
+    """The wait lines of the earlier checks of this placement; None when there are none."""
+    if not path.exists():
+        return None
+    try:
+        return wire.parse_record(path.read_text(), PlacementWaitNotice)
+    except (ValueError, TypeError):
+        path.unlink(missing_ok=True)
+        return None
+
+
+def resume_wait_output(output: WaitOutput, saved: PlacementWaitNotice) -> None:
+    """Continue the wait lines of an earlier check, so a new check prints no second first line."""
+    output.started, output.last_reasons = saved.started, saved.last_reasons
+    output.last_position = saved.last_position
+    output.elapsed_memory_seconds = saved.elapsed_memory_seconds
+    output.last_provider_diagnostics = saved.provider_diagnostics
+    if isinstance(saved.last_reply, wire.Wait):
+        output.last_holder = saved.last_reply.snapshot.holder
+    else:
+        output.last_resource = saved.last_reply
+    output.held = True
+
+
+def save_wait_notice(path: Path, output: WaitOutput, last_wait: wire.Wait | wire.PlacementResourceWait,
+                     sampled_at: float, episode: str) -> None:
+    notice = PlacementWaitNotice(output.started, output.last_reasons, output.last_position, last_wait,
+                                 output.elapsed_memory_seconds, output.last_provider_diagnostics,
+                                 sampled_at=sampled_at, episode=episode)
+    write_text_atomic(path, wire.encode_record(notice), new_file_mode=0o600)
+
+
 def parse_run_identity(value: str) -> wire.RunIdentity | wire.NoRun:
     """Parse the run identity at the client boundary."""
     if sys.platform == "darwin":
@@ -2620,27 +2667,14 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
         ):
             step_argv = step_argv[2:]
         episode = args.episode or f"{args.pid}-{start}-{args.source_key}"
-        if placement_wait_state.exists():
-            try:
-                saved = wire.parse_record(placement_wait_state.read_text(), PlacementWaitNotice)
-            except (ValueError, TypeError):
-                placement_wait_state.unlink(missing_ok=True)
-            else:
-                last_wait = saved.last_reply
-                output.started, output.last_reasons = saved.started, saved.last_reasons
-                output.last_position = saved.last_position
-                output.elapsed_memory_seconds = saved.elapsed_memory_seconds
-                output.last_provider_diagnostics = saved.provider_diagnostics
-                if isinstance(saved.last_reply, wire.Wait):
-                    output.last_holder = saved.last_reply.snapshot.holder
-                else:
-                    output.last_resource = saved.last_reply
-                output.held = True
-                if saved.sampled_at is not None:
-                    reported_elapsed = output.elapsed_seconds(at=saved.sampled_at)
-                    if saved.episode != episode:
-                        # The lint judgment starts a new episode after formatting.
-                        output.started += CLOCK.monotonic() - saved.sampled_at
+        if (saved := read_wait_notice(placement_wait_state)) is not None:
+            last_wait = saved.last_reply
+            resume_wait_output(output, saved)
+            if saved.sampled_at is not None:
+                reported_elapsed = output.elapsed_seconds(at=saved.sampled_at)
+                if saved.episode != episode:
+                    # The lint judgment starts a new episode after formatting.
+                    output.started += CLOCK.monotonic() - saved.sampled_at
         if queued_episode_state.exists():
             try:
                 queued = wire.parse_record(queued_episode_state.read_text(), QueuedPlacementEpisode)
@@ -2752,10 +2786,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
                     last_wait = answer.wait
                 sampled_at = CLOCK.monotonic()
                 if last_wait is not None:
-                    notice = PlacementWaitNotice(output.started, output.last_reasons,
-                        output.last_position, last_wait, output.elapsed_memory_seconds, output.last_provider_diagnostics,
-                        sampled_at=sampled_at, episode=episode)
-                    write_text_atomic(placement_wait_state, wire.encode_record(notice), new_file_mode=0o600)
+                    save_wait_notice(placement_wait_state, output, last_wait, sampled_at, episode)
                 if isinstance(answer.wait, wire.Wait):
                     cause = answer.wait.reason
                     if isinstance(cause, records.HeadAdmissionStatus):
@@ -2804,7 +2835,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
         print("\t".join((destination.provider, destination.target, destination.host, str(destination.slot),
                          answer.assignment.episode, answer.assignment.attempt)))
         return 0
-    except _OutageHandOff as outage:
+    except OutageHandOff as outage:
         # The episode stays queued; the shell calls again after the reconnect interval.
         keep_wait = True
         print(f"outage\t{outage.since:.6f}\t{outage.reconnect_seconds:g}\t{outage.noticed:.6f}")
