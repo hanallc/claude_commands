@@ -2376,6 +2376,41 @@ class TestPassedTests(unittest.TestCase):
         self.assertTrue(checkpoint_gate.test_passed(subprocess.CompletedProcess(["python3"], 0, "", "")))
 
 
+_GATE_SCOPE_CALLER = """import subprocess, sys
+sys.path.insert(0, sys.argv[1])
+from scripts.production import merge_checkpoint
+sleep = [sys.executable, "-c", "import time; time.sleep(600)"]
+scope = merge_checkpoint.gate_scope("a" * 40)
+quiet = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+gate = subprocess.Popen([*scope.prefix, *sleep], start_new_session=True, **quiet)
+held = subprocess.Popen(sleep, start_new_session=True, **quiet)
+print(gate.pid, held.pid, scope.unit, flush=True)
+"""
+
+
+@final
+@unittest.skipUnless(sys.platform == "linux", "gate scopes use the systemd user manager")
+class GateScopeTests(unittest.TestCase):
+    def test_a_stop_of_the_caller_scope_leaves_the_bump_gate_running(self) -> None:
+        caller = f"bump-gate-caller-{os.getpid()}-{id(self):x}.scope"
+        environment = {key: value for key, value in os.environ.items() if key != "BUILDLOG_SCOPE"}
+        started = subprocess.run(
+            ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--slice=builds.slice", f"--unit={caller}",
+             "--", sys.executable, "-c", _GATE_SCOPE_CALLER, str(Path(__file__).resolve().parents[2])],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=True, env=environment)
+        gate_text, held_text, unit = started.stdout.split()
+        gate_pid, held_pid = int(gate_text), int(held_text)
+        self.addCleanup(subprocess.run, ["systemctl", "--user", "stop", unit], capture_output=True, check=False)
+        self.addCleanup(subprocess.run, ["systemctl", "--user", "stop", caller], capture_output=True, check=False)
+
+        _ = subprocess.run(["systemctl", "--user", "stop", caller], capture_output=True, timeout=60, check=True)
+
+        with self.assertRaises(ProcessLookupError):
+            os.kill(held_pid, 0)
+        os.kill(gate_pid, 0)
+        self.assertIn(f"/builds.slice/{unit}", Path(f"/proc/{gate_pid}/cgroup").read_text())
+
+
 @final
 class MacPromotionPathTests(unittest.TestCase):
     def remote_command(self, promote_line: str) -> str:

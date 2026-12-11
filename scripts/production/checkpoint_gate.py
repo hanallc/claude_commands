@@ -19,7 +19,7 @@ from glob import escape as glob_escape
 from itertools import takewhile
 from pathlib import Path
 from threading import Thread
-from typing import Literal, NamedTuple, TypedDict, cast, overload
+from typing import Literal, NamedTuple, NotRequired, TypedDict, cast, overload
 
 from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG
 from scripts.buildlog.parse import PASSED as NEXTEST_PASSED, TEST_LINE as NEXTEST_RESULT, TIMED_OUT as NEXTEST_TIMED_OUT
@@ -969,6 +969,8 @@ class BumpGateRecord(TypedDict):
     started: str
     pid: int
     proc_start: str
+    # The transient unit under builds.slice that holds the gate; older records have none.
+    scope: NotRequired[str]
     result: Literal["pending", "green", "red", "blocked"]
     detail: str
     log: str

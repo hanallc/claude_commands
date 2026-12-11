@@ -22,6 +22,7 @@ import json
 import os
 import re
 import shlex
+import secrets
 import shutil
 import signal
 import stat
@@ -2580,6 +2581,34 @@ def record_pushed_merges(production: ProductionDocument, merge_head: str, source
         )
 
 
+@dataclass(frozen=True)
+class GateScope:
+    """The transient unit that holds a bump gate, and the command prefix that starts it there."""
+
+    unit: str
+    prefix: tuple[str, ...]
+
+
+def gate_scope(merge_head: str) -> GateScope:
+    """Start the gate in its own scope under builds.slice, so the end of the caller's run does not stop it.
+
+    The gate keeps its PID: systemd-run moves itself into the scope and then runs the gate.
+    """
+    if sys.platform != "linux" or os.environ.get("BUILDLOG_SCOPE") == "0":
+        return GateScope("", ())
+    unit = f"bump-gate-{merge_head[:12]}-{secrets.token_hex(4)}.scope"
+    prefix = ("systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no",
+              "--slice=builds.slice", f"--unit={unit}", "--")
+    try:
+        probe = subprocess.run([*prefix[:-2], f"--unit={unit.removesuffix('.scope')}-probe.scope", "--", "true"],
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10, check=False)
+    except subprocess.TimeoutExpired as error:
+        raise OSError(f"the gate scope probe did not end: {error}") from error
+    if probe.returncode:
+        raise OSError(f"the gate scope did not start: {probe.stderr.strip() or f'exit {probe.returncode}'}")
+    return GateScope(unit, prefix)
+
+
 def start_gate(request: MergeRequest, paths: tuple[str, ...], merge_head: str, tip: str) -> None:
     """Record and launch at most one gate for this tip, without delivering notices."""
     path = production_checkpoint_step_record(request.production, merge_head, "bump-gate")
@@ -2620,11 +2649,14 @@ def start_gate(request: MergeRequest, paths: tuple[str, ...], merge_head: str, t
             checkpoint_gate.save_record(path, record)
             with log.open("a", encoding="utf-8") as output:
                 try:
+                    scope = gate_scope(merge_head)
                     process = subprocess.Popen(
-                        [PYTHON, str(Path(__file__).with_name("bump_gate.py").resolve()), "--record", str(path)],
+                        [*scope.prefix,
+                         PYTHON, str(Path(__file__).with_name("bump_gate.py").resolve()), "--record", str(path)],
                         cwd=request.production.checkout, stdin=subprocess.DEVNULL,
                         stdout=output, stderr=subprocess.STDOUT, start_new_session=True, env=environment,
                     )
+                    record["scope"] = scope.unit
                     record["pid"] = process.pid
                     record["proc_start"] = sessions.process_start(process.pid) or ""
                     checkpoint_gate.save_record(path, record)
