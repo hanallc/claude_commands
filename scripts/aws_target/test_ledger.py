@@ -195,9 +195,13 @@ class LedgerTests(CostFixture):
         }) + '\n'
         _ = launches.write_text(unrelated)
 
+        decode = ledger._read_gate_spending_document  # pyright: ignore[reportPrivateUsage]
+
         def check(expected: str) -> None:
             self.assertEqual(self.book.gate_booking_refusal(self.book.read_snapshot(), self.settings, offered), expected)
-            self.assertEqual(memory.gate_booking_refusal(memory.read_snapshot(), self.settings, offered), expected)
+            with mock.patch.object(ledger, '_read_gate_spending_document', wraps=decode) as read:
+                self.assertEqual(memory.gate_booking_refusal(memory.read_snapshot(), self.settings, offered), expected)
+                self.assertEqual(sum(call.kwargs.get('pricing') is True for call in read.call_args_list), 1)
 
         check('')
         self.write_complete_bill_fixture(replace(bill, actual_usd=Decimal('2.1'), usage_types=(
@@ -273,17 +277,17 @@ class LedgerTests(CostFixture):
             self.assertEqual(reader.read_snapshot().evidence.gate_reservations, [replace(booking, attempt='other')])
             self.assertEqual(read.call_count, 2)
 
-    def test_repeated_spending_checks_decode_the_ledger_once(self) -> None:
+    def test_repeated_spending_checks_reuse_totals_as_the_clock_advances(self) -> None:
         self.inventory(self.start)
         self.observe(self.start, 'stopped')
         offered = ledger.GateReservation('preview', self.start, self.start + 600, Decimal(1), Decimal(0))
         reader = ledger.GateSpendingReader(self.state)
         decode = ledger._read_gate_spending_document  # pyright: ignore[reportPrivateUsage]
         with mock.patch.object(ledger, '_read_gate_spending_document', wraps=decode) as read:
-            for now in (self.start, self.start + 1):
+            for now in (self.start + 60, self.start + 61):
                 proposal = replace(offered, at=now, expires=now + 600)
                 self.assertEqual(reader.gate_booking_refusal(reader.read_snapshot(), self.settings, proposal), '')
-            read.assert_called_once()
+            self.assertEqual([call.kwargs.get('pricing', False) for call in read.call_args_list], [False, True])
 
     def test_spending_checks_decode_a_replaced_ledger_again(self) -> None:
         self.inventory(self.start)
@@ -306,7 +310,8 @@ class LedgerTests(CostFixture):
             self.assertEqual((after.st_size, after.st_mtime_ns), (before.st_size, before.st_mtime_ns))
             self.assertNotEqual(after.st_ino, before.st_ino)
             self.assertEqual(reader.gate_booking_refusal(reader.read_snapshot(), self.settings, offered), 'daily_limit')
-            self.assertEqual(read.call_count, 2)
+            self.assertEqual([call.kwargs.get('pricing', False) for call in read.call_args_list],
+                             [False, True, False, True])
 
     def test_version_two_spending_view_matches_the_full_ledger(self) -> None:
         now = self.start + 86400 + 3600
@@ -4036,13 +4041,12 @@ class SpotPriceEvidenceTests(CostFixture):
         reader = ledger.GateSpendingReader(self.state)
         read = ledger._read_gate_spending_document  # pyright: ignore[reportPrivateUsage]
 
-        def rewrite_before_read(path: Path, version: ledger._SpendingFileVersion, *,  # pyright: ignore[reportPrivateUsage]
-                                pricing: bool,
-                                ) -> tuple[dict[str, object], list[ledger.GateReservation]]:
+        def rewrite_before_read(path: Path, version: ledger._SpendingFileVersion,  # pyright: ignore[reportPrivateUsage]
+                                ) -> ledger._GateSpendingDocument:  # pyright: ignore[reportPrivateUsage]
             # A writer replaces the ledger between the version read and the content read.
             with book.transaction() as state:
                 state.charge_refresh_at += 1
-            return read(path, version, pricing=pricing)
+            return read(path, version)
 
         with mock.patch.object(ledger, '_read_gate_spending_document', rewrite_before_read):
             with self.assertRaises(ledger.SpendingInputsChanged) as raised:

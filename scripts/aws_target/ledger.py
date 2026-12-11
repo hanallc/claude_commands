@@ -1465,15 +1465,18 @@ def rows(row: dict[str, object], key: str) -> tuple[dict[str, object], ...]:
     return tuple(mapping(item) for item in cast(list[object], value))
 
 
-def _decode(row: dict[str, object]) -> LedgerEvidence:
+def _decode_observation(record: dict[str, object]) -> InstanceObservation:
+    state = text(record, 'state')
+    if state not in ('pending', 'running', 'stopping', 'stopped', 'shutting-down', 'terminated', 'unknown'):
+        raise LedgerUnavailable('unknown instance state')
+    return InstanceObservation(instant(record, 'at'), state, text(record, 'source'))
+
+
+def _decode(row: dict[str, object], *, observations: list[InstanceObservation] | None = None) -> LedgerEvidence:
     if row.get("version") not in (1, LEDGER_VERSION):
         raise LedgerUnavailable("unsupported ledger version")
-    observations: list[InstanceObservation] = []
-    for record in rows(row, "observations"):
-        state = text(record, "state")
-        if state not in ("pending", "running", "stopping", "stopped", "shutting-down", "terminated", "unknown"):
-            raise LedgerUnavailable("unknown instance state")
-        observations.append(InstanceObservation(instant(record, "at"), state, text(record, "source")))
+    if observations is None:
+        observations = [_decode_observation(record) for record in rows(row, 'observations')]
     evidence = LedgerEvidence(
         observations,
         [PriceSample(instant(r, "at"), money(text(r, "usd_per_hour")), text(r, "source")) for r in rows(row, "prices")],
@@ -3041,11 +3044,14 @@ def _limit_amount(old_usage: Decimal, adjustment: Decimal, reserves: Decimal) ->
     return _LimitAmount(old_usage + adjustment, adjustment, reserves)
 
 
+type _ReservationTotal = tuple[Literal['daily', 'monthly'], str, _LimitAmount]
+
+
 def _reservation_period_totals(state: LedgerEvidence, settings: SpendingSettings, now: int,
                                fixed: tuple[Decimal, Decimal], readings: Sequence[ChargeRead],
                                complete_days: Sequence[CompleteDayAmount], memory: _GatePricing | None = None, *,
                                daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
-                               ) -> Iterator[tuple[Literal['daily', 'monthly'], str, _LimitAmount]]:
+                               ) -> Iterator[_ReservationTotal]:
     """Calculate the spend and reserves for each period a gate can affect."""
     days = _gate_spend_days(state, settings, readings, now, reserve=True, memory=memory)
     intervals = tuple(charge for day in days for charge in day.intervals)
@@ -3065,6 +3071,14 @@ def _reservation_period_totals(state: LedgerEvidence, settings: SpendingSettings
             bounds = _month_bounds(date.fromisoformat(month + '-01'), zone)
             adjustment = complete_day_adjustment(complete_days, intervals, state.gate_reservations, *bounds)
             yield 'monthly', month, _limit_amount(amount, adjustment, fixed[1])
+
+
+def _reservation_breach(totals: Iterable[_ReservationTotal], settings: SpendingSettings) -> LimitBreach | WithinLimits:
+    for period, key, amount in totals:
+        limit = settings.daily_limit_usd if period == 'daily' else settings.monthly_limit_usd
+        if amount.limit_count >= limit:
+            return LimitBreach(period, key, amount.limit_count, limit)
+    return WithinLimits()
 
 
 def _gate_spending_start(now: int, zone: ZoneInfo) -> int:
@@ -3836,20 +3850,19 @@ class CostLedger:
     def read_open_gate_evidence(self) -> LedgerEvidence:
         """Read the bookings and quota refusals used for placement and cleanup."""
         try:
-            return self._read_gate_spending_evidence(_SpendingFileVersion.from_stat(self.path.stat()), pricing=False)
+            return self._read_open_spending_evidence(_SpendingFileVersion.from_stat(self.path.stat()))
         except SpendingInputsChanged:
             raise
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
             raise LedgerUnavailable(f'ledger evidence is unavailable: {error}') from error
 
-    def _read_gate_spending_evidence(self, version: _SpendingFileVersion, *, pricing: bool) -> LedgerEvidence:
-        document, bookings = _read_gate_spending_document(self.path, version, pricing=pricing)
+    def _read_open_spending_evidence(self, version: _SpendingFileVersion) -> LedgerEvidence:
+        selected = _read_gate_spending_document(self.path, version)
+        document = selected.account
         if document.get('version') == _GATE_START_VERSION:
             return _GateStartRecord.decode(document).open_evidence()
-        if pricing:
-            return replace(_decode(document), gate_reservations=bookings)
         refusals = _decode_gate_quota_refusals(document) if 'gate_quota_refusals' in document else ()
-        return LedgerEvidence(gate_reservations=bookings, gate_quota_refusals=list(refusals))
+        return LedgerEvidence(gate_reservations=selected.bookings, gate_quota_refusals=list(refusals))
 
     def _has_gate_start(self) -> bool:
         return (_GateBookingHistory(self.directory).path.is_file()
@@ -4869,11 +4882,7 @@ class CostLedger:
         """
         totals = _reservation_period_totals(state, settings, now, fixed, readings, complete_days, memory,
                                            daily_limit=daily_limit)
-        for period, key, amount in totals:
-            limit = settings.daily_limit_usd if period == 'daily' else settings.monthly_limit_usd
-            if amount.limit_count >= limit:
-                return LimitBreach(period, key, amount.limit_count, limit)
-        return WithinLimits()
+        return _reservation_breach(totals, settings)
 
 
     def require_gate_launchable(self, attempt: str) -> GateReservation:
@@ -5565,23 +5574,33 @@ class _SpendingDocument:
         self.take(end)
 
 
-def _read_gate_spending_document(path: Path, version: _SpendingFileVersion, *, pricing: bool,
-                                 ) -> tuple[dict[str, object], list[GateReservation]]:
-    """Read open bookings and include historical evidence for pricing."""
+@dataclass(frozen=True)
+class _GateSpendingDocument:
+    account: dict[str, object]
+    bookings: list[GateReservation]
+    observations: list[InstanceObservation] | None
+
+
+def _read_gate_spending_document(path: Path, version: _SpendingFileVersion, *, pricing: bool = False,
+                                 keep_ended: Callable[[GateReservation], bool] | None = None,
+                                 ) -> _GateSpendingDocument:
+    """Read open bookings and, for a check, the ledger rows that affect its limits."""
     with path.open(encoding='utf-8') as stream:
         if _SpendingFileVersion.from_stat(os.fstat(stream.fileno())) != version:
             raise SpendingInputsChanged(f'{path.name} changed during the spending check')
-        result = _select_gate_spending_rows(_SpendingDocument(stream), pricing)
+        result = _select_gate_spending_rows(_SpendingDocument(stream), pricing, keep_ended)
         if _SpendingFileVersion.from_stat(os.fstat(stream.fileno())) != version or _spending_file_version(path) != version:
             raise SpendingInputsChanged(f'{path.name} changed during the spending check')
     return result
 
 
 def _select_gate_spending_rows(reader: _SpendingDocument, pricing: bool,
-                               ) -> tuple[dict[str, object], list[GateReservation]]:
+                               keep_ended: Callable[[GateReservation], bool] | None,
+                               ) -> _GateSpendingDocument:
     document: dict[str, object] = {}
     raw_open: list[dict[str, object]] = []
     bookings: list[GateReservation] = []
+    observations: list[InstanceObservation] | None = None
     has_ended = False
     reader.take('{')
     for _ in reader.items('}'):
@@ -5607,10 +5626,15 @@ def _select_gate_spending_rows(reader: _SpendingDocument, pricing: bool,
                     bookings.append(_decode_gate_reservation(row, attempt))
                 elif kind in ('terminated', 'absent'):
                     has_ended = True
-                    if pricing:
-                        bookings.append(_decode_gate_reservation(row, attempt))
+                    if keep_ended is not None:
+                        booking = _decode_gate_reservation(row, attempt)
+                        if keep_ended(booking):
+                            bookings.append(booking)
                 else:
                     raise LedgerUnavailable('unknown gate reservation state')
+        elif pricing and field_name == 'observations' and reader.peek() == '[':
+            reader.take('[')
+            observations = [_decode_observation(mapping(reader.value())) for _ in reader.items(']')]
         elif reader.peek() == '[':
             reader.take('[')
             if pricing or field_name in _GATE_START_FIELDS:
@@ -5622,6 +5646,8 @@ def _select_gate_spending_rows(reader: _SpendingDocument, pricing: bool,
             value = reader.value()
             if pricing or field_name in _GATE_START_FIELDS:
                 document[field_name] = value
+                if field_name == 'observations':
+                    observations = None
     if reader.peek():
         raise LedgerUnavailable('Unexpected data after the cost ledger')
     if document.get('version') == _GATE_START_VERSION:
@@ -5630,7 +5656,7 @@ def _select_gate_spending_rows(reader: _SpendingDocument, pricing: bool,
         document['gate_reservations'] = raw_open
     elif document.get('version') not in (1, LEDGER_VERSION):
         raise LedgerUnavailable('unsupported ledger version')
-    return document, bookings
+    return _GateSpendingDocument(document, bookings, observations)
 
 
 @dataclass(frozen=True)
@@ -6065,33 +6091,103 @@ class GateSpendingSnapshot:
         return (row for _, row in reversed(self.launch_history.window(since, through)))
 
 
+@dataclass(frozen=True)
+class _LegacyLimitInputs:
+    files: _GateStartInputs
+    settings: SpendingSettings
+    open_bookings: tuple[GateReservation, ...]
+    request: GateReservation
+    moving_request: bool
+
+
+@dataclass(frozen=True)
+class _LegacyLimitTotals:
+    inputs: _LegacyLimitInputs
+    since: int
+    through: int
+    totals: tuple[_ReservationTotal, ...]
+
+
+def _legacy_request_key(request: GateReservation, now: int, zone: ZoneInfo,
+                        launches: _LaunchIndex) -> tuple[GateReservation, bool]:
+    """Keep the same key when a new booking moves within both accounting days."""
+    if gate_is_open(request) and request.at == now < request.expires and request.attempt not in launches.rows:
+        local_day = datetime.fromtimestamp(now, zone).date()
+        end = min((now // 86400 + 1) * 86400, period_bounds(local_day, zone)[1])
+        if request.expires <= end:
+            return replace(request, at=0, expires=request.expires - now), True
+    return request, False
+
+
+def _legacy_totals_through(state: LedgerEvidence, settings: SpendingSettings, readings: Sequence[ChargeRead],
+                           now: int, *, moving_request: bool) -> int:
+    """Find the last second for which the prepared charges remain equal."""
+    local_day = datetime.fromtimestamp(now, settings.accounting_zone).date()
+    end = min((now // 86400 + 1) * 86400, period_bounds(local_day, settings.accounting_zone)[1]) - 1
+    inventory = max(state.inventories, key=lambda row: row.at)
+    if not _shown_bills(readings, now) and (any(row.usd_per_month for row in inventory.resources)
+                                          or not inventory.builder_removed and settings.fixed_usd_per_month):
+        return now
+    if any(isinstance(row.resolution, ComputeUnconfirmed) or row.resolution.at > now for row in state.compute_requests):
+        return now
+    if any(isinstance(row.state, HanaExposureOpen) or row.state.at > now for row in state.hana_compute):
+        return now
+    if any(isinstance(row.state, HanaExposureClosed) and row.state.at > now for row in state.hana_storage):
+        return now
+    if any((isinstance(row.state, GpuClosureCopyCompleted) and row.state.at > now)
+           or any(part.at > now for part in row.part_transfers) for row in state.gpu_closure_copies):
+        return now
+    observation = max((row for row in state.observations if row.state != 'unknown'), key=lambda row: row.at, default=None)
+    if observation is not None and observation.state != 'terminated':
+        if observation.state in ('pending', 'running', 'stopping'):
+            return now
+        end = min(end, observation.at + settings.observation_max_age_seconds)
+    bookings = state.gate_reservations[:-1] if moving_request else state.gate_reservations
+    for row in bookings:
+        if isinstance(row.state, GateTerminated) and row.state.at > now:
+            return now
+        if gate_is_open(row):
+            end = min(end, row.expires)
+    for row in readings:
+        if row.at > now:
+            end = min(end, row.at - 1)
+        if is_billed_day(row) and row.period_end > now:
+            end = min(end, row.period_end - 1)
+    for row in state.reconciliations:
+        if row.period_start >= now:
+            end = min(end, row.period_start)
+    last_read = max(state.charge_refresh_at, max((row.at for row in state.charge_read_failures), default=0))
+    interval = settings.cost_explorer_interval_seconds
+    origin = last_read + interval if last_read else min(row.at for row in state.inventories)
+    next_read = origin + max(0, (now - origin + interval - 1) // interval) * interval
+    return max(now, min(end, next_read))
+
+
 class GateSpendingReader:
     """Read spending evidence without publishing changes to the ledger."""
 
     def __init__(self, directory: Path) -> None:
         self._book: CostLedger = CostLedger(directory)
-        self._saved_ledger: _SpendingFileRead[LedgerEvidence] | None = None
+        self._snapshot: _SpendingFileRead[LedgerEvidence] | None = None
         self._charge_files: dict[Path, _SpendingFileRead[_ChargeFileRead]] = {}
-        self._pricing: _GatePricing = _GatePricing()
+        self._legacy_totals: _LegacyLimitTotals | None = None
 
     def read_snapshot(self) -> GateSpendingSnapshot:
         try:
-            version = _SpendingFileVersion.from_stat(self._book.path.stat())
-            source = self._ledger_evidence(version)
-            state = LedgerEvidence(gate_reservations=[row for row in source.gate_reservations if gate_is_open(row)],
-                                   gate_quota_refusals=source.gate_quota_refusals.copy())
-            return GateSpendingSnapshot(state, version, self._read_launch_history(), source.gate_start_record)
+            path = self._book.path
+            version = _SpendingFileVersion.from_stat(path.stat())
+            saved = self._snapshot
+            if saved is None or saved.version != version:
+                state = self._book._read_open_spending_evidence(version)  # pyright: ignore[reportPrivateUsage]
+                saved = self._snapshot = _SpendingFileRead(version, state)
+            source = saved.value
+            state = replace(source, gate_reservations=source.gate_reservations.copy(),
+                            gate_quota_refusals=source.gate_quota_refusals.copy(), gate_start_record=None)
+            return GateSpendingSnapshot(state, saved.version, self._read_launch_history(), source.gate_start_record)
         except SpendingInputsChanged:
             raise
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
             raise LedgerUnavailable(f"ledger evidence is unavailable: {error}") from error
-
-    def _ledger_evidence(self, version: _SpendingFileVersion) -> LedgerEvidence:
-        saved = self._saved_ledger
-        if saved is None or saved.version != version:
-            state = self._book._read_gate_spending_evidence(version, pricing=True)  # pyright: ignore[reportPrivateUsage]
-            saved = self._saved_ledger = _SpendingFileRead(version, state)
-        return saved.value
 
     def _legacy_spending_evidence(self, snapshot: GateSpendingSnapshot, settings: SpendingSettings,
                                   now: int, readings: Sequence[ChargeRead], request: GateReservation) -> LedgerEvidence:
@@ -6117,17 +6213,15 @@ class GateSpendingReader:
             at = launch.at if launch is not None else row.at
             return max(at, row.state.at) >= start
 
-        source = self._ledger_evidence(snapshot.version)
-        bookings: list[GateReservation] = []
+        selected = _read_gate_spending_document(self._book.path, snapshot.version, pricing=True, keep_ended=keep_ended)
+        state = _decode(selected.account, observations=selected.observations)
         pending = {row.attempt: row for row in snapshot.evidence.gate_reservations}
-        for row in source.gate_reservations:
-            if gate_is_open(row):
-                if (current := pending.pop(row.attempt, None)) is not None:
-                    bookings.append(current)
-            elif keep_ended(row):
-                bookings.append(row)
-        bookings.extend(pending.values())
-        state = replace(source, gate_reservations=bookings, gpu_closure_copies=source.gpu_closure_copies.copy())
+        for row in selected.bookings:
+            if not gate_is_open(row):
+                state.gate_reservations.append(row)
+            elif (current := pending.pop(row.attempt, None)) is not None:
+                state.gate_reservations.append(current)
+        state.gate_reservations.extend(pending.values())
         _read_hana_exclusions(state, self._book.directory)
         return state
 
@@ -6320,6 +6414,50 @@ class GateSpendingReader:
         self._book.publish_gate_start(projection.record, projection.inputs, settings_path)
         return GateReserved(projection.record.bookings[-1].reservation)
 
+    def _legacy_booking_totals(self, snapshot: GateSpendingSnapshot, settings_path: Path, files: _GateStartInputs,
+                               settings: SpendingSettings, now: int, request: GateReservation, *,
+                               recheck: bool) -> tuple[_ReservationTotal, ...]:
+        request_key, moving = _legacy_request_key(request, now, settings.accounting_zone, snapshot.launch_history.index)
+        inputs = _LegacyLimitInputs(files, settings, tuple(snapshot.evidence.gate_reservations), request_key, moving)
+        saved = self._legacy_totals
+        if recheck or saved is None or saved.inputs != inputs or not saved.since <= now <= saved.through:
+            try:
+                readings, histories = self._read_bills()
+                complete = tuple(CompleteDayAmount(row.latest.period_start, row.latest.period_end, row.latest.actual_usd)
+                                 for row in _bill_day_reads(histories, now) if _bill_is_complete(row, settings, now))
+                saved = self._prepare_legacy_totals(snapshot, inputs, now, request, readings, complete, recheck=recheck)
+                self._require_current_inputs(snapshot)
+            finally:
+                self._charge_files.clear()
+        else:
+            self._require_current_inputs(snapshot, check_bills=False)
+        if self._book.gate_start_inputs(settings_path) != files:
+            raise SpendingInputsChanged('Cost files changed during the spending check')
+        self._legacy_totals = saved
+        return saved.totals
+
+    def _prepare_legacy_totals(self, snapshot: GateSpendingSnapshot, inputs: _LegacyLimitInputs,
+                               now: int, request: GateReservation, readings: Sequence[ChargeRead],
+                               complete: Sequence[CompleteDayAmount], *,
+                               recheck: bool) -> _LegacyLimitTotals:
+        settings = inputs.settings
+        state = self._legacy_spending_evidence(snapshot, settings, now, readings, request)
+        pending_copies = any(isinstance(row.state, GpuClosureCopyPending) for row in state.gpu_closure_copies)
+        _ = self._book.reconcile_gpu_closure_copies(state, now)
+        prior = replace(state, gate_reservations=[row for row in state.gate_reservations if row.attempt != request.attempt]
+                        ) if recheck else state
+        fixed = ((Decimal(0), Decimal(0)) if _shown_bills(readings, now) else
+                 _reserved_fixed_costs(state, settings, _charges(prior, settings, now, current_window=True,
+                                                               require_fresh=False)))
+        if not recheck:
+            state.gate_reservations.append(request)
+        self._book.price_gates(state, readings, now, launch_index=snapshot.launch_history.index)
+        totals = tuple(_reservation_period_totals(state, settings, now, fixed, readings, complete,
+                                                  daily_limit=request.daily_limit))
+        through = now - 1 if recheck or pending_copies else _legacy_totals_through(
+            state, settings, readings, now, moving_request=inputs.moving_request)
+        return _LegacyLimitTotals(inputs, now, through, totals)
+
     def _project_booking(self, snapshot: GateSpendingSnapshot, settings_path: Path, request: GateReservation, *,
                          save: bool, checked_at: int | None = None) -> _GateBookingProjection:
         state = snapshot.evidence
@@ -6327,36 +6465,32 @@ class GateSpendingReader:
         record = snapshot.start_record
         if record is not None:
             now = max(now, record.as_of)
-        inputs = self._book.gate_start_inputs(settings_path) if record is not None else None
+        inputs = self._book.gate_start_inputs(settings_path)
         settings = read_settings(settings_path)
+        if record is None:
+            totals = self._legacy_booking_totals(snapshot, settings_path, inputs, settings, now, request,
+                                                  recheck=checked_at is not None)
+            return _GateBookingProjection(breach_reason(_reservation_breach(totals, settings)))
+
         readings, histories = self._read_bills()
-        if record is not None and inputs is not None:
-            pending = state.gate_reservations
-            history = _GateBookingHistory(self._book.directory)
-            shared = record.shared if record.totals_current(inputs.spending_revision, now, settings.accounting_zone) else None
-            state = _decode(shared) if shared is not None else history.account(record.epoch)
-            numbers = {row.reservation.attempt: row.number for row in record.bookings}
-            active = set(_gate_trials(pending))
-            if isinstance(request.trial, GateTrialBudget):
-                active.add(request.trial.trial_id)
-            ended = history.for_spending(record, settings, now, readings, active)
-            numbers.update((row.reservation.attempt, row.number) for row in ended)
-            state.gate_reservations = sorted((*pending, *(row.reservation for row in ended)),
-                                             key=lambda row: numbers.get(row.attempt, record.last_booking_number + 1))
-            now = _gate_start_time(now, state.gate_reservations)
-            state.gate_quota_refusals = list(record.quota_refusals)
-            _read_hana_exclusions(state, self._book.directory)
-        else:
-            state = self._legacy_spending_evidence(snapshot, settings, now, readings, request)
-            for attempt in self._pricing.closed.keys() - {row.attempt for row in state.gate_reservations}:
-                del self._pricing.closed[attempt]
+        pending = state.gate_reservations
+        history = _GateBookingHistory(self._book.directory)
+        shared = record.shared if record.totals_current(inputs.spending_revision, now, settings.accounting_zone) else None
+        state = _decode(shared) if shared is not None else history.account(record.epoch)
+        numbers = {row.reservation.attempt: row.number for row in record.bookings}
+        active = set(_gate_trials(pending))
+        if isinstance(request.trial, GateTrialBudget):
+            active.add(request.trial.trial_id)
+        ended = history.for_spending(record, settings, now, readings, active)
+        numbers.update((row.reservation.attempt, row.number) for row in ended)
+        state.gate_reservations = sorted((*pending, *(row.reservation for row in ended)),
+                                         key=lambda row: numbers.get(row.attempt, record.last_booking_number + 1))
+        now = _gate_start_time(now, state.gate_reservations)
+        state.gate_quota_refusals = list(record.quota_refusals)
+        _read_hana_exclusions(state, self._book.directory)
         _ = self._book.reconcile_gpu_closure_copies(state, now)
-        pricing = self._pricing
-        if pricing.minimum_seconds != settings.box_minimum_seconds:
-            pricing.closed.clear()
-            pricing.minimum_seconds = settings.box_minimum_seconds
         index = snapshot.launch_history.index
-        if record is not None and checked_at is None and isinstance(request.trial, GateTrialBudget):
+        if checked_at is None and isinstance(request.trial, GateTrialBudget):
             trial = request.trial
             if request.mode != 'gpu-size-trial' or not trial.trial_id or trial.limit_usd <= 0:
                 raise LedgerUnavailable('The GPU trial budget is invalid')
@@ -6383,16 +6517,15 @@ class GateSpendingReader:
         else:
             proposed_index = next(index for index, row in enumerate(state.gate_reservations) if row.attempt == request.attempt)
 
-        self._book.price_gates(state, readings, now, launch_index=index, memory=pricing if record is None else None)
+        self._book.price_gates(state, readings, now, launch_index=index)
         complete = tuple(CompleteDayAmount(row.latest.period_start, row.latest.period_end, row.latest.actual_usd)
                          for row in _bill_day_reads(histories, now) if _bill_is_complete(row, settings, now))
         reason = self._book.priced_reservation_cap(state, settings, now, fixed, readings, complete,
-                                                   pricing if record is None else None,
                                                    daily_limit=request.daily_limit)
         self._require_current_inputs(snapshot)
-        if inputs is not None and self._book.gate_start_inputs(settings_path) != inputs:
+        if self._book.gate_start_inputs(settings_path) != inputs:
             raise SpendingInputsChanged('Cost files changed during the spending check')
-        if not save or record is None or inputs is None or reason:
+        if not save or reason:
             return _GateBookingProjection(reason)
         daily, monthly = _gate_start_totals(state, settings, now, fixed, readings, complete)
         trials = _active_gate_trials(state, settings.box_minimum_seconds)
@@ -6403,13 +6536,13 @@ class GateSpendingReader:
                           daily=daily, monthly=monthly, trials=trials)
         return _GateBookingProjection('', updated.with_shared_evidence(state), inputs)
 
-    def _require_current_inputs(self, snapshot: GateSpendingSnapshot) -> None:
+    def _require_current_inputs(self, snapshot: GateSpendingSnapshot, *, check_bills: bool = True) -> None:
         launches = snapshot.launches
         if (_spending_file_version(self._book.path) != snapshot.version
                 or _spending_file_version(self._book.launch_history_path) != (
                     launches.version if isinstance(launches, _SpendingFileRead) else launches)
-                or self._book.bill_paths() != tuple(self._charge_files)
-                or any(_spending_file_version(path) != saved.version for path, saved in self._charge_files.items())):
+                or (check_bills and (self._book.bill_paths() != tuple(self._charge_files)
+                    or any(_spending_file_version(path) != saved.version for path, saved in self._charge_files.items())))):
             raise SpendingInputsChanged('Cost files changed during the spending check')
 
 
