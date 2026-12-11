@@ -2170,7 +2170,7 @@ def notify_scratch_cleaners(listing: Path, count: int, lint_settings: conf.Confi
             "Folders of a running session stay.")
     for name in holders:
         try:
-            _ = subprocess.run(session_send.session_send_argv(name, sender=CLEANER_SENDER, lint_settings=lint_settings),
+            _ = subprocess.run(session_send.session_send_argv(name, sender=CLEANER_SENDER, lint_settings=lint_settings, urgent=False),
                                input=text, check=True, capture_output=True, text=True, timeout=send_budget.seconds())
         except (OSError, subprocess.SubprocessError) as error:
             failed.append(FailedEntry(path=f"{SCRATCH_CLEANER} notice to {name}", error=" ".join(str(error).splitlines())))
