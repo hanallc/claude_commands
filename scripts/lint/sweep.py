@@ -1808,10 +1808,11 @@ def load_trim_for_recovery(path: Path) -> TrimTake | DamagedTrimIntentSetAside:
         return DamagedTrimIntentSetAside(destination)
 
 
-def build_log_rows(paths: Iterable[Path], start: int = 0) -> Iterator[dict[str, object]]:
+def build_log_rows(paths: Iterable[Path], start: int = 0,
+                   may_match: Callable[[bytes], bool] = lambda _line: True) -> Iterator[dict[str, object]]:
     """Read rows of each build-log file through store.locked_rows for rebuild evidence."""
     for path in paths:
-        yield from store.locked_rows(path, start)
+        yield from store.locked_rows(path, start, may_match)
         # A month that disappears after enumeration must fail the rebuild report.
         if not path.exists():
             raise FileNotFoundError(path)
@@ -5352,6 +5353,10 @@ def read_sweep_journal(since: float, *,
     return parse_sweep_journal(result.stdout.splitlines())
 
 
+def _step_or_trim_row(line: bytes) -> bool:
+    return any(kind in line for kind in (b'"kind":"step"', b'"kind": "step"', b'"kind":"sweep_trim"', b'"kind": "sweep_trim"'))
+
+
 def read_rebuild_evidence(root: Path) -> RebuildEvidence:
     """Read steps and trims together, without creating or refreshing the build-log index."""
     paths = sorted((root / "natedev").glob("????-??.jsonl"))
@@ -5360,7 +5365,8 @@ def read_rebuild_evidence(root: Path) -> RebuildEvidence:
     steps: list[RebuildStep] = []
     trims: list[SweepRemoval] = []
     seen: set[str] = set()
-    for row in build_log_rows(paths):
+    # A gate_run row can hold MB of module reads, so rows of other kinds are skipped before the decode.
+    for row in build_log_rows(paths, may_match=_step_or_trim_row):
         kind = row.get("kind")
         if (row.get("host") != "natedev" or kind not in ("step", "sweep_trim")
                 or (kind == "step" and row.get("step") == "sweep")):

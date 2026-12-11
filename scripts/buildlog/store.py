@@ -179,8 +179,11 @@ def whole_rows(handle: BinaryIO, start: int) -> Iterator[dict[str, object]]:
     yield from _rows_until(handle, start, last_whole_row_end(handle))
 
 
-def locked_rows(path: Path, start: int = 0) -> Iterator[dict[str, object]]:
+def locked_rows(path: Path, start: int = 0,
+                may_match: Callable[[bytes], bool] = _every_row) -> Iterator[dict[str, object]]:
     """Read rows one line at a time; an absent file has no rows.
+
+    A row whose bytes fail `may_match` is skipped before it is decoded.
 
     The shared flock covers only the capture of the last whole row end, so a long read never holds back an
     append. Only bytes after that end can be cut, and the open handle keeps the same file.
@@ -193,7 +196,7 @@ def locked_rows(path: Path, start: int = 0) -> Iterator[dict[str, object]]:
         fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
         end = last_whole_row_end(handle)
         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        yield from _rows_until(handle, start, end)
+        yield from _rows_until(handle, start, end, may_match)
 
 
 def _first_reached_row(contents: mmap.mmap, end: int, reached: Callable[[dict[str, object]], bool]) -> int:
