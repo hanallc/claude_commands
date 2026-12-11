@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from typing import cast
 import unittest
 
+from scripts.lib.process_group import signal_descendant
 from scripts.lib.process_start import Started, process_start
 from scripts.lib.process_supervisor import launch
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -53,7 +54,7 @@ class VerifyWaitChildTests(unittest.TestCase):
             owner.send_group_signal(stop)
             expected = 128 + signal.SIGTERM
         else:
-            os.kill(command, stop)
+            signal_descendant(command, stop)
             expected = 128 + stop
         self.assertEqual(runner.wait(TEST_HANG_GUARD_SECS), expected)
         self.assertEqual(status_file.read_text(), f"{expected}\n")

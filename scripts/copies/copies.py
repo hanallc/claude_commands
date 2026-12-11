@@ -4632,12 +4632,14 @@ def finish_copy_run(args: CopyArguments, descriptor: int) -> int:
                 else:
                     admission.close()
 
-        for release in state.releases:
-            _ = scope.callback(build_folders.finish_folder_release, release)
-            if state.admission is not None and state.admission.path.parent == release.path:
-                _ = scope.callback(close_admission)
-        if state.admission is not None:
-            admission = load_copy_admission(state.admission)
+        with cancellation.defer_cleanup_signals(), cancellation.deferred_stops():
+            for release in state.releases:
+                cancellation.check()
+                _ = scope.callback(build_folders.finish_folder_release, release)
+                if state.admission is not None and state.admission.path.parent == release.path:
+                    _ = scope.callback(close_admission)
+            if state.admission is not None:
+                admission = load_copy_admission(state.admission)
         if end == "stopped TERM":
             raise RunTerminated
         if end in ("stopped INT", "stopped HUP"):

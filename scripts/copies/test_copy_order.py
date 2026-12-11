@@ -925,8 +925,8 @@ placement_once
                 children = (owner / "task" / str(process.pid) / "children").read_text().split()
                 self.assertEqual(len(children), 1, children)
                 for pid in (str(process.pid), *children):
-                    pss = next(line for line in Path(f"/proc/{pid}/smaps_rollup").read_text().splitlines()
-                               if line.startswith("Pss:"))
+                    rollup = Path(f"/proc/{pid}/smaps_rollup").read_text()
+                    pss = next(line for line in rollup.splitlines() if line.startswith("Pss:"))
                     kib = int(pss.split()[1])
                     print(f"copy wait PID {pid} Pss {kib} kB", flush=True)
                     self.assertLessEqual(kib, 2048, pss)

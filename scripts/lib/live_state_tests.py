@@ -208,6 +208,11 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
          'arguments = (Path("/proc") / launcher / "cmdline").read_text().split("\\0")'),
     )),
     *kept_sites("scripts/copies/test_copy_order.py", Access.PROCESS, Effect.READ,
+                "Measure Pss for the launcher and its child while the fixture keeps the command active.", (
+        ("test_copy_wait_preserves_failure_and_stop_statuses",
+         'rollup = Path(f"/proc/{pid}/smaps_rollup").read_text()'),
+    )),
+    *kept_sites("scripts/copies/test_copy_order.py", Access.PROCESS, Effect.READ,
                 "Read a file from the checkout created by the copy fixture.", (
         ("test_older_commit_admits_a_package_absent_from_the_current_checkout",
          'self.assertIn(\'name = "sample"\', (checkout / "Cargo.toml").read_text())'),
