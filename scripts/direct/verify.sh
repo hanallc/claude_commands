@@ -3481,7 +3481,7 @@ try_mac_test() {
                 printf 'set -euo pipefail\n'
                 declare -p runner_stdout_fd runner_stderr_fd runner_root runner runner_args VERIFY_MAC_ENVIRONMENT \
                     VERIFY_LIVE_SCRIPTS STEP_OWNER_PY BOARD_DIR TOKEN_OWNER_PID MAC_SOURCE_ROOT VERIFY_SESSION_TEMP_FD \
-                    VERIFY_EXIT_STDERR_FD HANA_GPU_LOCAL_LINT TOKEN_HELD VERIFY_MAC_ENV_PY VERIFY_LIVE_PY \
+                    VERIFY_EXIT_STDERR_FD MAC_LOG_FILE HANA_GPU_LOCAL_LINT TOKEN_HELD VERIFY_MAC_ENV_PY VERIFY_LIVE_PY \
                     VERIFY_LIVE_REAL_PY PY VERIFY_PY_TRACE VERIFY_TRACE_REAL_PY 2>/dev/null || true
                 declare -f exec_mac_runner exec_verify_live_python close_verify_exit_stderr
                 printf 'exec_mac_runner\n'
