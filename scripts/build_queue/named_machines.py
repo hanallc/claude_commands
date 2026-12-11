@@ -203,7 +203,6 @@ def unproved_fields(request: wire.PlacementRequest, peer: int, *, proc: Path) ->
     The repository must be a configured repository. The command kind must be the kind of the command words, or a
     kind that the code on the caller's process chain sets: the verify call's own verbs, or a hand made run.
     """
-    from scripts.build_targets import build_targets
     from scripts.lib import build_folders
 
     constraints = request.constraints
@@ -219,7 +218,7 @@ def unproved_fields(request: wire.PlacementRequest, peer: int, *, proc: Path) ->
     if words and _CARGO_KINDS.get(words[0]) == kind:
         return ""
     for command in _chain_commands(peer, proc):
-        if kind in verify_verbs(command) or kind == build_targets.HAND_MADE_KIND and _runs(command, HAND_MADE_SCRIPT):
+        if kind in verify_verbs(command) or kind == placement.HAND_MADE_KIND and _runs(command, HAND_MADE_SCRIPT):
             return ""
     return f"its command kind {kind} is not the kind of its command words or of the code on its process chain"
 

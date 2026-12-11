@@ -709,7 +709,7 @@ class RealReadingTests(unittest.TestCase):
     def test_a_kind_that_no_command_words_make_holds_only_under_its_code(self) -> None:
         # bob 00:54, point 1: verify final sends --kind final (phase 41h); /build:hand_made sends its own kind.
         _ = write_config_fixture(self.fixture.root / "mac_test.conf",
-                                 f"offload_exclude.hana=final,{build_targets.HAND_MADE_KIND}\n", template="mac_test")
+                                 f"offload_exclude.hana=final,{placement.HAND_MADE_KIND}\n", template="mac_test")
         request = self.step(local=True)
         caller = 4_200_001
         verify = str(Path.home() / ".claude" / "scripts" / "direct" / "verify.sh")
@@ -726,7 +726,7 @@ class RealReadingTests(unittest.TestCase):
             return [REFUSAL_HEAD + "The queue cannot read this step's configuration: its command kind " + kind
                     + " is not the kind of its command words or of the code on its process chain, and the caller is the unit verify."]
 
-        final, run = "final", build_targets.HAND_MADE_KIND
+        final, run = "final", placement.HAND_MADE_KIND
         cases: dict[str, tuple[str, tuple[str, ...], list[str]]] = {
             "verify final": (final, ("bash", verify, "final"), []),
             "verify final after its session folder": (final, ("bash", verify, "--session-dir", "/tmp/s", "final"), []),
