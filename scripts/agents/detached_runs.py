@@ -3113,20 +3113,13 @@ def _success_only_delivery(result: CommandResult) -> str:
     return f"nothing delivered: {_exit_words(result)} with a done message"
 
 
-# The last line of a log is within this many bytes of its end.
-LAST_LINE_BYTES = 4096
-
-
 def _last_log_line(log: str) -> str:
     """Read the last line with text in the run log, or '' when the log is unreadable."""
     try:
-        with open(log, "rb") as stream:
-            size = stream.seek(0, os.SEEK_END)
-            _ = stream.seek(max(0, size - LAST_LINE_BYTES))
-            tail = stream.read().decode("utf-8", "replace")
+        text = Path(log).read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ""
-    lines = [line for line in tail.splitlines() if line.strip()]
+    lines = [line for line in text.splitlines() if line.strip()]
     return lines[-1] if lines else ""
 
 
