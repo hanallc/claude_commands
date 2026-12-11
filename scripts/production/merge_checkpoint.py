@@ -95,10 +95,11 @@ def _write_publication_changes(repo: Path, production: Path, branch: str, doc: P
     if warning:
         step_report.report("change review", "warning", warning)
     if limit is not None and limit.left:
-        # A stopped scan is not a failure: the next merge run reads the merges this scan did not reach.
+        # A stopped scan is not a failure: it read the merges of this run, and the next merge run reads the older
+        # merges this scan did not reach.
         step_report.report("change review", "ok",
                            (f"the scan stopped at its time limit: {limit.read} merge(s) read, {limit.recorded} recorded, "
-                            + f"{limit.left} left for the next merge run"))
+                            + f"{limit.left} older merge(s) left for the next merge run"))
     if failure:
         step_report.report("change review", "failed", failure)
 
@@ -116,6 +117,7 @@ def _publish_review_command(arguments: list[str]) -> int:
     _ = parser.add_argument("--production-staff", action="store_true")
     _ = parser.add_argument("--review-doc", action="append", type=Path, default=[])
     _ = parser.add_argument("--scan-seconds", type=float)
+    _ = parser.add_argument("--require-merge", action="append", default=[])
     args = parser.parse_args(arguments)
     from scripts.production import staff
 
@@ -130,7 +132,8 @@ def _publish_review_command(arguments: list[str]) -> int:
         known = (change_review.KnownMergeProducer(producer[0], staff.StaffId(producer[1])) if producer
                  else change_review.UNKNOWN_PRODUCER)
         seconds = cast(float | None, args.scan_seconds)
-        limit = change_review.ScanLimit(started + seconds) if seconds is not None else None
+        required = frozenset(cast(list[str], args.require_merge))
+        limit = change_review.ScanLimit(started + seconds, required) if seconds is not None else None
         _write_publication_changes(cast(Path, args.repo), production, cast(str, args.branch), review_list.path,
                                    report_unchanged, record, known, limit)
     return 0
@@ -713,15 +716,22 @@ def check_queued_checkpoint(unit: str, destination: str, branch: str, line: str)
     return request
 
 
-def validate_queued_checkpoint(unit: str, destination: str, branch: str, line: str) -> tuple[str, ...]:
+def validate_queued_checkpoint(unit: str, destination: str, branch: str, line: str, *,
+                               list_item: str = "") -> tuple[str, ...]:
     """Check a queued row and resolve its List items once, for the row to save (List 2467 one source).
 
-    The items come from the phase ID, the trailers, the merge message, the subjects and --list-item, with the
-    conflict check. The claim, the group record and the publication read only the saved items.
+    The items come from the phase ID, the trailers, the merge message, the subjects, --list-item and the queue
+    --item (list_item), with the conflict check. The claim, the group record and the publication read only the
+    saved items.
     """
     from scripts.production import merge_records
 
     request = check_queued_checkpoint(unit, destination, branch, line)
+    if list_item:
+        if request.list_item and request.list_item != list_item:
+            raise Refusal(f"The queue item {list_item} differs from --list-item {request.list_item}; "
+                          + "send it again with one item.")
+        request = request._replace(list_item=list_item)
     if isinstance(request.kind, (ShrinkCommit, AsBuiltCommit)):
         # A closing checkpoint outside its scope stays out of every group (List 2467 rule B).
         try:
@@ -1043,6 +1053,14 @@ def delete_landed_branch(request: MergeRequest, branch: str, published: Checkpoi
         keep(str(error))
 
 
+class _MergeInputRefused(checkpoint_gate.Stop):
+    """The checkpoint input is refused: no List item, an item conflict, no review line or a closing scope fault.
+
+    In a merge group the row returns alone and the other rows continue (List 2467 rule B). A machine or tool
+    failure stays a plain checkpoint_gate.Stop and holds the group.
+    """
+
+
 def change_review_commits(request: MergeRequest) -> list[change_review.Commit]:
     """Check review lines and count selected commits with valid lines."""
     previous = merge_tip_ref(request.production)
@@ -1052,8 +1070,8 @@ def change_review_commits(request: MergeRequest) -> list[change_review.Commit]:
     except change_review.ChangeReviewError as error:
         raise checkpoint_gate.Stop("change review", "failed", str(error), "the showrunner will inspect the failed command") from error
     if refused := change_review.missing(commits):
-        raise checkpoint_gate.Stop("change review", "held", change_review.refusal_summary(refused),
-                                   change_review.HELD_NEXT_STEP)
+        raise _MergeInputRefused("change review", "held", change_review.refusal_summary(refused),
+                                 change_review.HELD_NEXT_STEP)
     selected = [commit for commit in change_review.review_commits(commits)
                 if (lines := change_review.entries(commit.message))
                 and not any(isinstance(line, change_review.Malformed) for line in lines)]
@@ -1146,8 +1164,13 @@ SCAN_SHARE = 0.5
 
 def publish_review_after_promotion(production: ProductionDocument, *, report_unchanged: bool = True,
                                    record: staff.StaffSnapshot | None = None, review_docs: tuple[Path, ...] = (),
-                                   known_producer: change_review.KnownMergeProducer | change_review.UnknownProducer = change_review.UNKNOWN_PRODUCER) -> None:
-    """Run the writer from one installed revision after promotion."""
+                                   known_producer: change_review.KnownMergeProducer | change_review.UnknownProducer = change_review.UNKNOWN_PRODUCER,
+                                   published: Iterable[str] = ()) -> None:
+    """Run the writer from one installed revision after promotion.
+
+    published names the merges of this run. The scan reads them even after its time limit, so each change of
+    this run gets its entry in this run (astra P1-2).
+    """
     args = [str(production.checkout), str(production.doc), production.merge_branch]
     if not report_unchanged:
         args.append("--quiet")
@@ -1157,6 +1180,9 @@ def publish_review_after_promotion(production: ProductionDocument, *, report_unc
         args.append("--production-staff")
     for source in review_docs:
         args.extend(("--review-doc", str(source)))
+    required = (*published, known_producer.merge) if isinstance(known_producer, change_review.KnownMergeProducer) else published
+    for merge in dict.fromkeys(required):
+        args.extend(("--require-merge", merge))
     script = code_pin.CODE_ROOT / "scripts/production/merge_checkpoint.py"
     failure = ""
     try:
@@ -1336,7 +1362,7 @@ def check_closing_scope(request: MergeRequest, paths: tuple[str, ...]) -> None:
         next_items = str(Path(plan).with_name(Path(plan).stem + "-next.md"))
         unexpected = [path for path in paths if path not in (plan, next_items)]
         if unexpected or (plan not in paths and (paths or not _shrink_leaves_main_unchanged(request))):
-            raise checkpoint_gate.Stop("scope", "held", f"shrink paths must be {plan} and optional {next_items}; got {', '.join(paths)}",
+            raise _MergeInputRefused("scope", "held", f"shrink paths must be {plan} and optional {next_items}; got {', '.join(paths)}",
                        "commit only the plan doc and its next-items file, then resend the shrink")
     elif isinstance(request.kind, AsBuiltCommit):
         plan = checkpoint_plan(request).as_posix()
@@ -1348,7 +1374,7 @@ def check_closing_scope(request: MergeRequest, paths: tuple[str, ...]) -> None:
                                                 for path in paths):
                 rule = (f"an as-built commit carries only docs and must change or delete {plan}; " if plan_exists
                         else f"an as-built commit without {plan} on the merge branch allows only docs/as-built/*.md; ")
-                raise checkpoint_gate.Stop("scope", "held", rule
+                raise _MergeInputRefused("scope", "held", rule
                            + f"got {', '.join(paths)}",
                            "commit only the as-built docs" + (" and the plan's deletion" if plan_exists else "")
                            + ", then resend the as-built")
@@ -1463,10 +1489,6 @@ class NoBatchGateRun(NamedTuple):
 
 
 NO_BATCH_GATE_RUN = NoBatchGateRun()
-
-
-class _MergeInputRefused(checkpoint_gate.Stop):
-    """The merge record refused the checkpoint input."""
 
 
 def merge(request: MergeRequest, *, batch_checkout: BatchGateRun | NoBatchGateRun = NO_BATCH_GATE_RUN,
@@ -3761,7 +3783,8 @@ def run_batch_attempt(requests: tuple[MergeRequest, ...], log: Path,
                                          phase_id=item.request.phase, issue=str(checkpoint_plan(item.request)))
                 notify_published_style(shared.production, first.merge_head, tip)
         review_docs = tuple(dict.fromkeys(item.request.parent_production.doc for item in items))
-        publish_review_after_promotion(shared.production, record=shared.staff_record, review_docs=review_docs)
+        publish_review_after_promotion(shared.production, record=shared.staff_record, review_docs=review_docs,
+                                       published=(item.merge_head for item in items))
         for item in items:
             result = tests_green if docs_paths or isinstance(item.request.kind, CodeCheckpoint) else "no tests"
             finish_checkpoint(item.request, item.merge_head, result)
@@ -3801,7 +3824,8 @@ def finish_deferred_publication(production: ProductionDocument, deferred: Deferr
     try:
         finish_promotion(last, rows[-1].published)
         review_docs = tuple(dict.fromkeys(row.request.parent_production.doc for row in rows))
-        publish_review_after_promotion(production, record=last.staff_record, review_docs=review_docs)
+        publish_review_after_promotion(production, record=last.staff_record, review_docs=review_docs,
+                                       published=(row.merge_head for row in rows))
         for row in rows:
             finish_checkpoint(row.request, row.merge_head, row.tests_green)
         return 0
@@ -4900,7 +4924,8 @@ def _complete_group_part(batch: _GroupBatch, group: merge_group_record.GroupReco
                                       entry_receipts=receipts, completion_receipt=head)
     notify_published_style(batch.production, rows[0][2], tip)
     review_docs = tuple(dict.fromkeys(request.parent_production.doc for _, request, _ in rows))
-    publish_review_after_promotion(batch.production, record=shared.staff_record, review_docs=review_docs)
+    publish_review_after_promotion(batch.production, record=shared.staff_record, review_docs=review_docs,
+                                   published=(head for _, _, head in rows))
     plan = group.plan
     assert plan is not None
     group = group.begin(merge_group_record.Step.PLANNING, plan=merge_bisect.published(plan, action, tip),
@@ -5489,6 +5514,8 @@ def run_batch(requests: tuple[MergeRequest, ...], *, group_id: str | None = None
         except land_queue.Refusal as error:
             raise Refusal(str(error)) from error
         assert claim is not None
+        for reason in claim.refused:
+            checkpoint_gate.report("batch", "held", f"{reason}. This row stays in the line. The other rows continue.")
         group = merge_group_record.load(claim.group_id)
     elif group_id is None:
         group = land_queue.reconcile_group(group.group_id)
@@ -5789,7 +5816,7 @@ def run_handoff(request: ChildHandoffRequest) -> int:
                 advance_showrunner_checkout(production, tip)
         finally:
             record_handoff_publication(request, delivery.merge_head, tip)
-        publish_review_after_promotion(request.production, report_unchanged=False)
+        publish_review_after_promotion(request.production, report_unchanged=False, published=(delivery.merge_head,))
         record_handoff_completion(request, delivery.merge_head, tip)
         finish_handoff(request, delivery.merge_head)
         return 0
@@ -5852,7 +5879,7 @@ def run_handoff(request: ChildHandoffRequest) -> int:
     finally:
         if tip:
             record_handoff_publication(request, merge_head, tip)
-    publish_review_after_promotion(request.production, report_unchanged=False)
+    publish_review_after_promotion(request.production, report_unchanged=False, published=(merge_head,))
     record_handoff_completion(request, merge_head, tip)
     finish_handoff(request, merge_head)
     print(f"hand-off {checkpoint[:7]} merged as {merge_head[:7]}", flush=True)

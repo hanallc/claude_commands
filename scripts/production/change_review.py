@@ -605,19 +605,35 @@ def missing(commits: list[Commit]) -> list[str]:
 
 
 def review_commits(commits: list[Commit]) -> list[Commit]:
-    """Keep all checkpoints and commits without a descendant checkpoint in this set."""
-    replaced: set[str] = set()
+    """Keep all checkpoints and commits without a descendant checkpoint in this set.
+
+    A checkpoint replaces only the work of its own List items. An ancestor whose item trailer names other items
+    is carried work, so it stays (List 2467, astra P1-1).
+    """
+    replaced_by: dict[str, set[str]] = {}
     for commit in commits:
         if not commit.subject.startswith("checkpoint("):
             continue
+        items = named_work_items((commit.message,), ())
+        seen: set[str] = set()
         pending = list(commit.ancestry.get(commit.sha, ()))
         while pending:
             ancestor = pending.pop()
-            if ancestor in replaced:
+            if ancestor in seen:
                 continue
-            replaced.add(ancestor)
+            seen.add(ancestor)
+            replaced_by.setdefault(ancestor, set()).update(items)
             pending.extend(commit.ancestry.get(ancestor, ()))
-    return [commit for commit in commits if commit.subject.startswith("checkpoint(") or commit.sha not in replaced]
+
+    def kept(commit: Commit) -> bool:
+        if commit.subject.startswith("checkpoint(") or commit.sha not in replaced_by:
+            return True
+        # Only a Change-Review-Item trailer marks carried work. A line with an item cell can be a line that the
+        # checkpoint restates with a corrected item.
+        own = {match[1].strip() for match in _WORK_ITEM_LINE.finditer(commit.message)}
+        return bool(own) and not own <= replaced_by[commit.sha]
+
+    return [commit for commit in commits if kept(commit)]
 
 
 def _checkpoint_entries(commits: list[Commit]) -> Iterable[tuple[Commit, Visible]]:
@@ -2287,14 +2303,16 @@ def _enrich_entry(path: Path, lines: list[str], item: Visible, merged: str) -> s
     """List 2607: the unit's own line goes on the entry that the merge added before the push, never a second row.
 
     The entry is the row of this merge with the record's check words, on the line's item; with no item cell,
-    the one such row of this merge. move-item refuses an entry, because its item is not a separate change item,
+    on the first item that the line falls back to, else the one such row of this merge. move-item refuses an entry, because its item is not a separate change item,
     so the entry stays on its item. In To review the line's words and picture replace the entry's text.
     In Reviewed the row keeps its text and verdict. Return the filled To review row, an empty text for a
     Reviewed entry, or None when no entry takes the line.
     """
     if not merged:
         return None
-    named = item.work_item.identity if isinstance(item.work_item, WorkListItem) else ""
+    # A line with no item cell goes on the entry of the item that it takes later: its trailer, then its checkpoint.
+    named = (item.work_item.identity if isinstance(item.work_item, WorkListItem)
+             else next((fallback.identity for fallback in item.fallback_items if isinstance(fallback, WorkListItem)), ""))
     for section in (SECTION, REVIEWED):
         if not any(line.strip() == section for line in lines):
             continue
@@ -6067,6 +6085,8 @@ class ScanLimit:
     """
 
     stop_at: float
+    # The merges that this merge run published. The scan reads them after the time limit too (astra P1-2).
+    required: frozenset[str] = frozenset()
     read: int = 0
     recorded: int = 0
     left: int = 0
@@ -6300,11 +6320,13 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
                         merge_branch if isinstance(selection, ReadinessScan) else None)
     checkpoints = _recorded_checkpoints(record)
     recorded = {sha: (checkpoint.producer, checkpoint.unit) for sha, checkpoint in checkpoints.items()}
-    for index, entry in enumerate(merges):
-        if limit is not None and limit.over():
-            limit.read, limit.left = index, len(merges) - index
-            break
+    for entry in merges:
         merge, subject = entry.split("\t", 1)
+        if limit is not None:
+            if limit.over() and merge not in limit.required:
+                limit.left += 1
+                continue
+            limit.read += 1
         if any(subject.endswith(f" into {ref.removeprefix('origin/')}") for ref in outside_refs) or merge in foreign:
             # Another production reviews this merge, so this scan has nothing to write for it.
             if scanned is not None:
@@ -6415,9 +6437,6 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
                 close_confirmed_hidden(target, written, merge, production, stamp.date())
         if scanned is not None and merge not in waiting:
             scanned.finished.append((merge, short, tuple(dict.fromkeys(path for path, _ in routed))))
-    else:
-        if limit is not None:
-            limit.read = len(merges)
     if isinstance(selection, CompletedStep) and not matched_step:
         raise ChangeReviewError(f"{selection.merged}: no change waits for step {selection.step!r}; no row added")
     return rows

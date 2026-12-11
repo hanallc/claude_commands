@@ -99,15 +99,17 @@ class PublisherListTests(unittest.TestCase):
               patch.object(change_review, "list_ready_rows", side_effect=stopped_scan),
               patch.object(signal, "signal"), patch.object(signal, "pthread_sigmask"),
               patch.object(sys, "stdin", StringIO()),
-              patch.object(sys, "argv", [script, "--publish-review", str(root), str(doc), "main", "--scan-seconds", "60"]),
+              patch.object(sys, "argv", [script, "--publish-review", str(root), str(doc), "main", "--scan-seconds", "60",
+                                         "--require-merge", "a" * 40]),
               redirect_stdout(output), self.assertRaises(SystemExit) as exit_status):
             _ = runpy.run_path(script, run_name="__main__")
 
         self.assertEqual(exit_status.exception.code, 0)
         self.assertIn("change review: ok — the scan stopped at its time limit: 40 merge(s) read, 38 recorded, "
-                      + "2500 left for the next merge run", output.getvalue())
+                      + "2500 older merge(s) left for the next merge run", output.getvalue())
         self.assertNotIn("failed", output.getvalue())
         self.assertGreater(limits[0].stop_at, time.monotonic() + 50)
+        self.assertEqual(limits[0].required, frozenset({"a" * 40}))
 
 
 @final

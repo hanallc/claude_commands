@@ -170,11 +170,20 @@ class ItemConflict(ValueError):
 
 
 def resolve_items(phase: str, messages: Sequence[str], subjects: Sequence[str], *,
-                  list_item: str | None = None, commit: str = "", merge_message: str = "") -> tuple[str, ...]:
-    """Read the phase ID, then trailers, the saved merge message and subjects; use the request item only last."""
+                  list_item: str | None = None, commit: str = "", merge_message: str = "",
+                  own_message: str = "") -> tuple[str, ...]:
+    """Read the phase ID, then trailers, the saved merge message and subjects; use the request item only last.
+
+    own_message is the message of the delivered commit itself. The phase ID wins over the trailers of carried
+    ancestors, but not over a different item that the delivered commit names.
+    """
     phase_name = phase_item(phase)
     saved = tuple(sorted(named_work_items((merge_message,), ()))) if merge_message else ()
     if phase_name:
+        own = tuple(sorted(named_work_items((own_message,), ()))) if own_message else ()
+        if own and phase_name not in own:
+            raise ItemConflict(f"{commit[:10]} names {', '.join(own)}, but its phase {phase} names {phase_name}; "
+                               + "send it again with one item")
         inferred: tuple[str, ...] = (phase_name,)
     else:
         inferred = (tuple(sorted(named_work_items(messages, ()))) or saved

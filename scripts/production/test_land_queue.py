@@ -456,7 +456,7 @@ class LandQueueTests(unittest.TestCase):
         _ = the_list.add(OTHER.id, "A queued change", owner=RUNNER.id, source="test", changes={})
         reason = "2222222222 names no List item; nothing was pushed."
 
-        def check(unit: str, _destination: str, _branch: str, _line: str) -> tuple[str, ...]:
+        def check(unit: str, _destination: str, _branch: str, _line: str, **_: str) -> tuple[str, ...]:
             if unit == "noitem":
                 raise production_doc.Refusal(reason)
             return ("L1",)
@@ -474,7 +474,7 @@ class LandQueueTests(unittest.TestCase):
         _ = the_list.add(OTHER.id, "A queued change", owner=RUNNER.id, source="test", changes={})
         resolved: list[str] = []
 
-        def check(unit: str, _destination: str, _branch: str, _line: str) -> tuple[str, ...]:
+        def check(unit: str, _destination: str, _branch: str, _line: str, **_: str) -> tuple[str, ...]:
             resolved.append(unit)
             return ("L1", "L7") if unit == "unit-2" else ("L1",)
 
@@ -498,7 +498,7 @@ class LandQueueTests(unittest.TestCase):
                 _ = row.pop("items", None)
         reason = "2222222222 names no List item; nothing was pushed."
 
-        def check(unit: str, _destination: str, _branch: str, _line: str) -> tuple[str, ...]:
+        def check(unit: str, _destination: str, _branch: str, _line: str, **_: str) -> tuple[str, ...]:
             if unit == "noitem":
                 raise production_doc.Refusal(reason)
             return ("L1",)
@@ -510,6 +510,59 @@ class LandQueueTests(unittest.TestCase):
         self.assertEqual(self._rows()["unit-1 l1"].get("items"), ["L1"])
         self.assertEqual(status, 0)
         self.assertIn(f"noitem 2: {'2' * 9} (noitem: {reason})", listing)
+
+    def test_the_add_resolves_the_items_with_the_queue_item(self) -> None:
+        self._private_list()
+        _ = the_list.add(OTHER.id, "A queued change", owner=RUNNER.id, source="test", changes={})
+        seen: list[str] = []
+
+        def check(_unit: str, _destination: str, _branch: str, _line: str, *, list_item: str = "") -> tuple[str, ...]:
+            seen.append(list_item)
+            return (list_item,)
+
+        with patch.object(merge_checkpoint, "validate_queued_checkpoint", side_effect=check):
+            self.assertEqual(self.run_line("add", *self._row_args("unit-1 l1", "1" * 40)), (0, "", ""))
+        self.assertEqual(seen, ["L1"])
+        self.assertEqual(self._rows()["unit-1 l1"].get("items"), ["L1"])
+
+    def test_a_direct_batch_claims_its_clear_rows_when_one_legacy_row_is_refused(self) -> None:
+        self._private_list()
+        _ = the_list.add(OTHER.id, "A queued change", owner=RUNNER.id, source="test", changes={})
+        self._add_approved("unit-1 l1", "1" * 40)
+        self._add_approved("noitem l1", "2" * 40)
+        with land_queue.edited() as rows:
+            for row in rows:
+                _ = row.pop("items", None)
+        reason = "2222222222 names no List item; nothing was pushed."
+
+        def check(unit: str, _destination: str, _branch: str, _line: str, **_: str) -> tuple[str, ...]:
+            if unit == "noitem":
+                raise production_doc.Refusal(reason)
+            return ("L1",)
+
+        requested = (land_queue.BatchCommit("unit-1", "l1", "1" * 40), land_queue.BatchCommit("noitem", "l1", "2" * 40))
+        with patch.object(merge_checkpoint, "validate_queued_checkpoint", side_effect=check):
+            claim = land_queue.claim_group(destination=("example", "production"), requested=requested)
+        assert claim is not None
+        group = merge_group_record.load(claim.group_id)
+        self.assertEqual([member.row.unit for member in group.members], ["unit-1"])
+        self.assertEqual(claim.refused, (f"noitem: {reason}",))
+        self.assertFalse(self._rows()["noitem l1"].get("claimed_by"))
+
+    def test_the_claim_fetches_the_commit_of_a_row_with_no_producer_go(self) -> None:
+        self._private_list()
+        _ = the_list.add(OTHER.id, "A queued change", owner=RUNNER.id, source="test", changes={})
+        self.assertEqual(self.run_line("add", *self._row_args("unit-1 l1", "1" * 40)), (0, "", ""))
+        fetched: list[str] = []
+
+        def fetch(_destination: str, line: str) -> str:
+            fetched.append(line)
+            return ""
+
+        with patch.object(merge_checkpoint, "fetch_queued_commit", side_effect=fetch):
+            group = self._claim()
+        self.assertEqual(fetched, [self._invocation("unit-1 l1", "1" * 40, "L1")])
+        self.assertEqual([member.row.unit for member in group.members], ["unit-1"])
 
     def test_the_claim_fetches_before_it_takes_the_queue_lock(self) -> None:
         self._private_list()

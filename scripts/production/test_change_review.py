@@ -2798,9 +2798,9 @@ class ReadyListTests(ProducerFixture):
             return [row["Change"] for row in change_review.pending(self.listing)]
 
         limits: list[change_review.ScanLimit] = []
-        for added in (["Oldest"], ["Oldest", "Middle"]):
+        for added, over in ((["Oldest"], [False, True, True]), (["Oldest", "Middle"], [False, True])):
             limit = change_review.ScanLimit(0.0)
-            with mock.patch.object(change_review.ScanLimit, "over", side_effect=[False, True]):
+            with mock.patch.object(change_review.ScanLimit, "over", side_effect=over):
                 _ = change_review.list_ready_rows(self.repo, self.doc, "integration", limit=limit)
             self.assertEqual(changes(), added)
             limits.append(limit)
@@ -2809,6 +2809,19 @@ class ReadyListTests(ProducerFixture):
         _ = change_review.list_ready_rows(self.repo, self.doc, "integration", limit=last)
         self.assertEqual(changes(), list(names))
         self.assertEqual((last.read, last.left), (1, 0))
+
+    def test_a_stopped_scan_still_reads_the_merges_of_its_run(self) -> None:
+        """astra P1-2 (List 2467): older merges use up the limit; the merge of this run gets its row in this run."""
+        shot = self.root / "shot.png"
+        _ = shot.write_bytes(b"fixture image")
+        identity = image_store.register_change(shot)
+        merges = [self.merge_change(f"Change-Review: {name} | Read | {name} result | image {identity}",
+                                    branch=f"{name.lower()}-branch") for name in ("Oldest", "Middle", "Newest")]
+        self.promote()
+        limit = change_review.ScanLimit(0.0, frozenset({merges[-1]}))
+        _ = change_review.list_ready_rows(self.repo, self.doc, "integration", limit=limit)
+        self.assertEqual([row["Change"] for row in change_review.pending(self.listing)], ["Newest"])
+        self.assertEqual((limit.read, limit.left), (1, 2))
 
     def test_list_ready_and_live_copy_images_page_ids_without_removing_the_sources(self) -> None:
         images = self.root / "links" / image_store.IMAGES_FOLDER

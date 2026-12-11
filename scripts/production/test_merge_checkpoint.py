@@ -315,6 +315,33 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                 _ = merge_checkpoint.validate_queued_checkpoint("alpha", "example", "production",
                                                             line.replace(plain, "f" * 40))
 
+    def test_the_queue_item_takes_part_in_the_item_resolution(self) -> None:
+        fixture_list_items(self.env, 2467)
+        self.write(self.unit, "src/plain.txt", "plain work\n")
+        _ = self.git("add", "src/plain.txt", cwd=self.unit)
+        _ = self.git("commit", "-m", "plain work", cwd=self.unit, fixture_trailer=False)
+        plain = self.git("rev-parse", "HEAD", cwd=self.unit)
+        self.write(self.unit, "src/named.txt", "named work\n")
+        _ = self.git("add", "src/named.txt", cwd=self.unit)
+        _ = self.git("commit", "-m", "named work", "-m", "Change-Review-Item: L9", cwd=self.unit, fixture_trailer=False)
+        named = self.git("rev-parse", "HEAD", cwd=self.unit)
+        _ = self.git("push", "origin", "alpha-branch", cwd=self.unit)
+
+        def line(commit: str, *options: str) -> str:
+            return shlex.join(("alpha", "2", commit, "--started", STARTED, "--review-trial", TRIAL,
+                               "--delivers", "Delivers work.", *options))
+
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            self.assertEqual(merge_checkpoint.fetch_queued_commit("example", line(named)), "")
+            self.assertEqual(merge_checkpoint.validate_queued_checkpoint(
+                "alpha", "example", "production", line(plain), list_item="L2467"), ("L2467",))
+            with self.assertRaisesRegex(production_doc.Refusal, "names L9, but --list-item is L6"):
+                _ = merge_checkpoint.validate_queued_checkpoint("alpha", "example", "production", line(named),
+                                                                list_item="L6")
+            with self.assertRaisesRegex(production_doc.Refusal, "The queue item L6 differs from --list-item L2467"):
+                _ = merge_checkpoint.validate_queued_checkpoint(
+                    "alpha", "example", "production", line(plain, "--list-item", "L2467"), list_item="L6")
+
     def test_unnumbered_checkpoint_merge_keeps_the_item_for_ci(self) -> None:
         fixture_list_items(self.env, 2467)
         checkpoint = self.checkpoint(

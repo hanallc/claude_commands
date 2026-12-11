@@ -2320,7 +2320,8 @@ class GroupBatchFixture(MergeCheckpointFixture):
         self.production_doc(merge_tests_line=f"- **Merge tests:** `{GROUP_GATE}`", change_review=self.review)
 
     def row(self, unit: str, number: int, *, path: str = "", content: str = "Change\n",
-            ancestor: GroupRow | None = None, additional_item: int | None = None, names_item: bool = True) -> GroupRow:
+            ancestor: GroupRow | None = None, additional_item: int | None = None, names_item: bool = True,
+            review_line: bool = True, subject: str = "") -> GroupRow:
         path = path or f"src/{unit}-part.txt"
         fixture_list_items(self.env, number)
         image = registered_fixture_image(Path(self.env["REVIEW_LINKS_ROOT"]), "012345abcdef")
@@ -2340,8 +2341,8 @@ class GroupBatchFixture(MergeCheckpointFixture):
         _ = self.git("add", "--", path, cwd=folder)
         item = f"L{number}"
         trailer = f"Change-Review-Item: {item}\n" if names_item else ""
-        message = (f"Change {unit}\n\n{trailer}"
-                   f"Change-Review: Change {unit} | Open the change | The change appears | image {image}")
+        review = f"Change-Review: Change {unit} | Open the change | The change appears | image {image}"
+        message = f"{subject or f'Change {unit}'}\n\n{trailer}{review if review_line else ''}".rstrip()
         _ = self.git("commit", "-m", message, cwd=folder, fixture_trailer=False)
         if additional_item is not None:
             fixture_list_items(self.env, additional_item)
@@ -2356,11 +2357,11 @@ class GroupBatchFixture(MergeCheckpointFixture):
         return row
 
     def batch(self, *rows: GroupRow, scratch: Path | None = None,
-              approve: bool = True) -> subprocess.CompletedProcess[str]:
+              approve: bool = True, phase: str = "2") -> subprocess.CompletedProcess[str]:
         if approve:
-            self.queue_rows(*(row for row in rows if row.commit not in self.queued_commits))
+            self.queue_rows(*(row for row in rows if row.commit not in self.queued_commits), phase=phase)
         path = self.root / "group-batch.txt"
-        lines = [shlex.join((row.unit, "2", row.commit, "--started", STARTED, "--review-trial", TRIAL,
+        lines = [shlex.join((row.unit, phase, row.commit, "--started", STARTED, "--review-trial", TRIAL,
                              "--list-item", row.item, "--delivers", f"Delivers List {row.item[1:]}." if row.names_item else "Change code.",
                              "--scratch", str(scratch or self.state))) for row in rows]
         _ = path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -2369,15 +2370,15 @@ class GroupBatchFixture(MergeCheckpointFixture):
         return result
 
     def queue_rows(self, *rows: GroupRow, approved_by: str | None = "fixture-producer",
-                   delivers: str | None = None) -> None:
+                   delivers: str | None = None, phase: str = "2") -> None:
         # The queued line matches the line that batch() sends, so a resend changes no input (List 2467 rule D).
         with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
             for row in rows:
                 words = delivers or f"Delivers List {row.item[1:]}."
-                invocation = shlex.join((row.unit, "2", row.commit, "--started", STARTED, "--review-trial", TRIAL,
+                invocation = shlex.join((row.unit, phase, row.commit, "--started", STARTED, "--review-trial", TRIAL,
                                          "--list-item", row.item, "--delivers", words if row.names_item else "Change code.",
                                          "--scratch", str(self.state)))
-                land_queue.add(f"{row.unit} 2", invocation=invocation, destination="example", branch="production",
+                land_queue.add(f"{row.unit} {phase}", invocation=invocation, destination="example", branch="production",
                                policy="all", approved_by=approved_by)
                 self.queued_commits.add(row.commit)
 
@@ -2637,6 +2638,17 @@ class MergeGroupBatchTests(GroupBatchFixture):
         self.assertIn("names no List item", returned.detail)
         self.assertTrue(self.gates)
         self.assertTrue(all("beta" not in call.present for call in self.gates))
+
+    def test_a_row_with_no_review_line_returns_alone_and_the_rest_merge(self) -> None:
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2, review_line=False)
+        with self.gate(lambda _: self.red()):
+            _ = self.batch(alpha, beta)
+        # Rule B: a refused row input returns the row alone. It does not hold the group.
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK)
+        returned, = self.group().returns
+        self.assertEqual(returned.row.commit, beta.commit)
+        self.assertIn(f"{beta.commit[:8]} Change beta: no Change-Review line", returned.detail)
 
     def test_a_row_whose_list_item_and_trailer_differ_is_refused_at_add(self) -> None:
         alpha = self.row("alpha", 1)
@@ -3453,6 +3465,17 @@ if not changed.exists():
         alpha = self.row("alpha", 1, ancestor=gamma)
         with self.gate(lambda _: self.red()):
             result = self.batch(alpha)
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        self.assertEqual(sorted(item for item, _ in self.entries()), ["L1", "L3"], self.last_batch_output)
+
+    def test_a_checkpoint_tip_of_an_item_phase_keeps_the_change_of_a_carried_item(self) -> None:
+        # astra P1-1 (List 2467): the phase l1 resolves only L1, and the checkpoint tip replaces its own ancestors.
+        # The carried L3 ancestor is not work of the checkpoint, so its change still goes on L3 in the same run.
+        fixture_list_items(self.env, 1)
+        gamma = self.row("gamma", 3)
+        alpha = self.row("alpha", 1, ancestor=gamma, subject="checkpoint(alpha): phase l1")
+        with self.gate(lambda _: self.red()):
+            result = self.batch(alpha, phase="l1")
         self.assertEqual(result.returncode, 0, self.last_batch_output)
         self.assertEqual(sorted(item for item, _ in self.entries()), ["L1", "L3"], self.last_batch_output)
 

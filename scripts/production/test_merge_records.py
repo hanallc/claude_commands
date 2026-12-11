@@ -76,11 +76,8 @@ class MergeRecordTests(unittest.TestCase):
     def test_the_request_item_is_a_checked_fallback(self) -> None:
         source, merge = self.unit_merge("work for List 9\n\nChange-Review-Item: L5")
         base = f"{merge}^1"
-        for phase, item in (("l2607", "L2607"), ("2", "L5")):
-            with self.subTest(phase=phase):
-                items = merge_records.delivery_items(self.repo, DeliveryKind.MERGE, source, base, phase=phase,
-                                                     list_item=item)
-                self.assertEqual(items, (item,))
+        self.assertEqual(merge_records.delivery_items(self.repo, DeliveryKind.MERGE, source, base, phase="2",
+                                                      list_item="L5"), ("L5",))
         saved = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, base, merge, "main",
                                               phase="2", list_item="L5")
         self.assertEqual(tuple(record.item for record in saved), ("L5",))
@@ -104,6 +101,18 @@ class MergeRecordTests(unittest.TestCase):
 
     def test_the_phase_record_names_the_item_first(self) -> None:
         self.assertEqual(merge_records.resolve_items("l2607", ["Change-Review-Item: L5"], ["List 9"]), ("L2607",))
+
+    def test_an_item_named_phase_does_not_hide_a_different_trailer_on_the_delivered_commit(self) -> None:
+        source, merge = self.unit_merge("work\n\nChange-Review-Item: L9", phase="l6")
+        with self.assertRaisesRegex(MergeRecordRefused, "names L9, but its phase l6 names L6"):
+            _ = merge_records.delivery_items(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", phase="l6",
+                                             list_item="L6")
+        # A carried ancestor that names another item keeps the phase item.
+        _ = self.git("checkout", "-q", "unit-l6")
+        tip = self.commit("l6-tip.txt", "more work\n\nChange-Review-Item: L6")
+        _ = self.git("checkout", "-q", "main")
+        self.assertEqual(merge_records.delivery_items(self.repo, DeliveryKind.MERGE, tip, f"{merge}^1", phase="l6"),
+                         ("L6",))
 
     def test_the_delivery_record_uses_the_checked_items_and_does_not_resolve_again(self) -> None:
         # A group checks the items of a row once. A later merge can carry an ancestor that names another item.
