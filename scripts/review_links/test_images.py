@@ -4630,10 +4630,6 @@ function refreshImages() {
         first_key, = image_store.read_answers(directory, first["id"])["attempts"]
         address = (first["id"], first_key)
         retries: dict[tuple[str, str], images.FeedbackRetry] = {}
-        _ = write_config_fixture(conf.path("review_links"),
-                                  "# whole: 1..86400\nmockups_recovery_initial_seconds=3\n"
-                                 + "# whole: 1..86400\nmockups_recovery_max_seconds=8\n")
-        settings = conf.read("review_links")
         original = images.send_answer
 
         def deliver(root: Path, identity: str, answer: str, feedback: str, *,
@@ -4644,9 +4640,11 @@ function refreshImages() {
 
         with (patch.object(images, "send_answer", side_effect=deliver) as send,
               patch.object(images, "monotonic") as clock):
-            for now, calls, due in ((0, 2, 3), (2, 2, 3), (3, 3, 9), (9, 4, 17), (17, 5, 25)):
+            for now, calls, due in ((0, 2, 5), (4, 2, 5), (5, 3, 15), (15, 4, 35),
+                                    (35, 5, 75), (75, 6, 155), (155, 7, 315),
+                                    (315, 8, 615), (614, 8, 615), (615, 9, 915)):
                 clock.return_value = now
-                images.recover_answers(self.root, retries, settings)
+                images.recover_answers(self.root, retries)
                 self.assertEqual(send.call_count, calls)
                 self.assertEqual(retries[address].due, due)
         self.assertEqual(len(self.sent), 1)

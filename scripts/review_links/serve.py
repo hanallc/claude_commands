@@ -6437,7 +6437,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             self.next_code_check = now + settings.number("code_check_seconds")
             if self.image_answer_recovery is None or not self.image_answer_recovery.is_alive():
                 self.image_answer_recovery = threading.Thread(
-                    target=images.recover_answers, args=(self.root, self.image_answer_retries, settings), daemon=True)
+                    target=images.recover_answers, args=(self.root, self.image_answer_retries), daemon=True)
                 self.image_answer_recovery.start()
             stamps = loaded_module_stamps()
             for path, stamp in stamps.items():

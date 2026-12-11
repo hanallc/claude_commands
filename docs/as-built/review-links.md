@@ -3882,8 +3882,6 @@ The server checks saved feedback during its maintenance pass.
 It uses the saved delivery key to send the words again.
 The server doubles the delay after each recovery attempt that still needs delivery.
 The recovery delay starts at 5 seconds and stops increasing at 300 seconds.
-To change the delays, set `mockups_recovery_initial_seconds` and `mockups_recovery_max_seconds` in `config/review_links.conf`.
-Put `# whole: 1..86400` above each setting.
 If the picture owner is unavailable, the server sends the feedback and the reason to the item's producer or the Mockups unit.
 If delivery fails after the save, Mockups returns HTTP 503 with a receipt for the saved words.
 The page clears the submitted draft and shows the saved words with their delivery status.
