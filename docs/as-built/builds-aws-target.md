@@ -472,17 +472,18 @@ The registry supplies each target's provider (`local`, `ssh`, or `scaler`).
 The SSH gate uses the Mac Linux guest protocol.
 `--promote-only` uses the configured local provider to write the live checkout.
 The registry order decides between targets that can start in the same pass.
-An unanswered AWS reading does not hold a free target.
+While AWS is on, natedev and Mac Linux wait even if AWS cannot start the gate.
 If no target can start, the run keeps its place while the queue checks the switches and lanes again.
 The Builds page names the targets and their wait reasons.
-An AWS capacity or launch refusal can set a retry time. The queue can still give the run to a free backup.
+An AWS capacity or launch refusal can set a retry time. A backup can start the gate when AWS is off.
 The assignment record keeps the other candidates and their exclusion reasons.
 
 Caller target lists (`copies.py run --targets` and `BUILDLOG_GATE_TARGETS`) and the AWS box pin serve only explicit hand measurement runs.
 Normal runs and the nightly job use the queue's target choice.
 
 Alert 66 includes the AWS wait reason.
-It sends at once for the daily limit, a closed AWS switch, or a retry limit when no backup can take the run.
+It sends at once for the daily limit or a retry limit when no backup can take the run.
+The machine watch clears its notice when the AWS switch is off.
 A capacity refusal uses `excluded_notice_seconds`.
 
 The queue checks slot availability and daily spending room before it grants AWS.

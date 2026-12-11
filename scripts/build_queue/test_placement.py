@@ -668,7 +668,7 @@ class AwsGatePlacementTests(unittest.TestCase):
                 assert isinstance(held.eligibility, placement.TemporaryExclusion), held
                 self.assertIn("daily_limit", held.eligibility.reason)
 
-    def test_free_natedev_starts_while_aws_has_no_answer(self) -> None:
+    def test_gate_without_target_metadata_waits_for_aws_to_answer(self) -> None:
         for pending in ("reading", "spending"):
             with (self.subTest(pending=pending), PlacementFixture() as fixture, mock.patch.dict(
                     os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")})):
@@ -681,8 +681,28 @@ class AwsGatePlacementTests(unittest.TestCase):
                 if pending == "spending":
                     _ = read_aws_gate_evidence(fixture, request)
                 reply, = fixture.server.handle_request(request)
-                assert isinstance(reply, wire.LocalPlacementGranted), reply
-                self.assertEqual(reply.assignment.destination, local.destination)
+                assert isinstance(reply, wire.PlacementWait), reply
+                self.assertIn(placement.CandidateEligibility(local.destination,
+                    placement.TemporaryExclusion(AWS_FIRST_REASON)), reply.eligibility)
+
+    def test_local_target_waits_for_aws_with_or_without_a_caller_target_list(self) -> None:
+        for selection in (None, placement.GateTargets(("natedev",), (), caller_supplied=True)):
+            with (self.subTest(selection=selection), PlacementFixture() as fixture,
+                  mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")})):
+                request = aws_gate_request(fixture)
+                local = local_candidate(fixture)
+                request = replace(request, route=PinnedTarget(local.destination.target),
+                    profile=replace(request.profile, repo="claude_commands"),
+                    identity=replace(request.identity, gate_targets=selection),
+                    constraints=replace(request.constraints, candidates=(local,)))
+                reply, = fixture.server.handle_request(request)
+                assert isinstance(reply, wire.PlacementWait), reply
+                self.assertEqual(reply.eligibility, (placement.CandidateEligibility(local.destination,
+                    placement.TemporaryExclusion(AWS_FIRST_REASON)),))
+                _ = write_config_fixture(fixture.root / "build_targets.conf", "enabled.claude-aws=off\n")
+                granted, = fixture.server.handle_request(request)
+                assert isinstance(granted, wire.LocalPlacementGranted), granted
+                self.assertEqual(granted.assignment.destination, local.destination)
 
     def test_an_aws_grant_records_aws_first_when_natedev_is_low_on_memory(self) -> None:
         with (PlacementFixture() as fixture,
@@ -1024,7 +1044,7 @@ class AwsGatePlacementTests(unittest.TestCase):
             assert isinstance(reply, wire.DispatchStatus), reply
             self.assertIsInstance(reply.retry, placement.DoNotRetry)
 
-    def test_an_aws_decline_sends_the_run_to_natedev_unless_the_run_ends(self) -> None:
+    def test_an_aws_decline_holds_natedev_until_aws_is_off_or_the_run_ends(self) -> None:
         kinds: tuple[placement.DeclineKind, ...] = ("temporary", "aws_closed", "run_ends")
         for kind in kinds:
             with (self.subTest(kind=kind), PlacementFixture() as fixture,
@@ -1047,8 +1067,14 @@ class AwsGatePlacementTests(unittest.TestCase):
                     assert isinstance(reply, wire.DispatchStatus), reply
                     self.assertEqual((reply.reason, reply.retry), (reason, placement.DoNotRetry(reason)))
                     continue
-                assert isinstance(reply, wire.LocalPlacementGranted), reply
-                self.assertEqual(reply.assignment.destination, local_candidate(fixture).destination)
+                assert isinstance(reply, wire.PlacementWait), reply
+                local = local_candidate(fixture).destination
+                self.assertIn(placement.CandidateEligibility(local,
+                    placement.TemporaryExclusion(AWS_FIRST_REASON)), reply.eligibility)
+                _ = write_config_fixture(fixture.root / "build_targets.conf", "enabled.claude-aws=off\n")
+                granted, = fixture.server.handle_request(request)
+                assert isinstance(granted, wire.LocalPlacementGranted), granted
+                self.assertEqual(granted.assignment.destination, local)
 
     def test_switch_off_at_launch_keeps_the_run_waiting(self) -> None:
         for saved_worker_status in (False, True):
@@ -2405,7 +2431,7 @@ class PlacementTests(unittest.TestCase):
                         persist.assert_called_once()
                 self.assertEqual(assignment.episode in server.current_assignments, guest)
 
-    def test_gate_uses_guest_when_local_waits_and_aws_has_no_quota(self) -> None:
+    def test_gate_keeps_backups_waiting_when_aws_has_no_quota(self) -> None:
         for mode in ("allowed", "fixed exclusion", "Mac block"):
             with self.subTest(mode=mode), PlacementFixture() as fixture:
                 request = scaler_gate_request(fixture)
@@ -2444,14 +2470,10 @@ class PlacementTests(unittest.TestCase):
                 assert isinstance(other_host, placement.FreshHostEvidence)
                 self.assertEqual(other_host.eligibility, placement.AllowedHost())
                 reply, = fixture.server.handle_request(request)
-                if mode == "allowed":
-                    assert isinstance(reply, wire.Assignment), reply
-                    self.assertEqual(reply.assignment.destination, guest.destination)
-                else:
-                    assert isinstance(reply, wire.PlacementWait), reply
-                    self.assertEqual(tuple(item.eligibility for item in reply.eligibility),
-                        (no_quota, guest.eligibility if mode == "fixed exclusion" else guest_state,
-                         placement.TemporaryExclusion("blocked")))
+                assert isinstance(reply, wire.PlacementWait), reply
+                aws_first = placement.TemporaryExclusion(AWS_FIRST_REASON)
+                self.assertEqual(tuple(item.eligibility for item in reply.eligibility),
+                    (no_quota, guest.eligibility if mode == "fixed exclusion" else aws_first, aws_first))
 
     def test_aws_skip_for_slots_taken_in_the_same_pass_names_the_full_slots(self) -> None:
         with PlacementFixture() as fixture:

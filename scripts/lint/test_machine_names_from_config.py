@@ -272,7 +272,7 @@ def repository_places() -> tuple[Place, ...]:
     return tuple(places(REPOSITORY, tracked_files(REPOSITORY), refused_names()))
 
 
-GATE_MACHINE_NAMES = {"natedev", "mac-linux", "aws"}
+GATE_MACHINE_NAMES = {"natedev", "mac-linux", "aws", "claude-aws"}
 GATE_MACHINE_CONSTANTS = {"NATEDEV", "NATEDEV_TARGET", "MAC_LINUX_TARGET", "AWS_TARGET", "CLOUD_GATE_TARGET",
                           "GUEST_GATE_REASON_LABEL"}
 
@@ -378,12 +378,14 @@ class MachineNamesFromConfigTests(unittest.TestCase):
                   "from scripts.mac_test import eligibility\n"
                   "target = eligibility.MAC_LINUX_TARGET\n"
                   "from scripts.build_queue.placement import GUEST_GATE_REASON_LABEL as recorded_guest\n"
-                  "if request.target == placement.GUEST_GATE_REASON_LABEL: pass\n")
+                  "if request.target == placement.GUEST_GATE_REASON_LABEL: pass\n"
+                  'target = "claude-aws"\n')
         self.assertEqual(gate_machine_name_places(path, source, set()), [
             f"{path}:1: from scripts.mac_test.eligibility import MAC_LINUX_TARGET as guest",
             f"{path}:3: target = eligibility.MAC_LINUX_TARGET",
             f"{path}:4: from scripts.build_queue.placement import GUEST_GATE_REASON_LABEL as recorded_guest",
             f"{path}:5: if request.target == placement.GUEST_GATE_REASON_LABEL: pass",
+            f'{path}:6: target = "claude-aws"',
         ])
 
     def test_no_new_file_holds_a_literal_machine_name(self) -> None:
@@ -492,7 +494,7 @@ class GateRegistryContractTests(unittest.TestCase):
         with self.assertRaisesRegex(gate.GateAssignmentRefused, "does not support the assigned provider ssh"):
             _ = gate.placement_target(wire.Assignment(assignment))
 
-    def test_gate_omits_a_scaler_the_aws_provider_cannot_launch(self) -> None:
+    def test_gate_uses_a_renamed_scaler_with_a_claude_lane(self) -> None:
         with PlacementFixture() as fixture:
             _ = write_config_fixture(fixture.root / "build_targets.conf",
                 "targets=fixture-scaler,natedev\nkind.fixture-scaler=scaler\nenabled.fixture-scaler=on\n"
@@ -502,7 +504,7 @@ class GateRegistryContractTests(unittest.TestCase):
             with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}),
                   mock.patch.object(build_folders, "repo_word", return_value="claude")):
                 selected = first_step.gate_targets(("gate.py", "--tests-only"), fixture.root)
-            self.assertEqual(selected.names, ("natedev",))
+            self.assertEqual(selected.names, ("fixture-scaler", "natedev"))
 
     def test_named_gate_uses_its_parent_when_the_registry_has_no_local_target(self) -> None:
         with PlacementFixture() as fixture:

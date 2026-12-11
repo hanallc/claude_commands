@@ -46,11 +46,10 @@ A held target admits only work that its hold rules permit.
 
 ### Gate placement
 
-A gate from the claude repository reads the targets in registry order.
-It omits targets with `enabled.<target>=off` and applies the fixed placement rules to the rest.
-Standalone named module tests use the same default targets as full gates.
-Direct gates can use natedev or `mac-linux`.
-The prepared gate wrappers can also use AWS when the queue grants an AWS assignment.
+A gate from the Claude repository keeps its configured targets in registry order.
+The queue reads each target's switch and lane on each pass.
+While AWS is on, natedev and Mac Linux wait. This rule also applies to caller target lists and requests without a target list.
+Standalone named module tests and direct gates can use AWS when the queue grants an AWS assignment.
 Named module tests on `mac-linux` use `run.time_limit_seconds` for each module and the full run.
 The controller writes a gate record for a full or `--affected` guest run in the `mac-linux` folder of Buildlog.
 The record selection is `full` or `affected`, as on natedev. A named run writes no record.

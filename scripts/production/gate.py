@@ -3725,35 +3725,24 @@ def _read_main_nightly_red(path: Path) -> NightlyRedResult | None:
     return result
 
 
-def nightly_time(at: str) -> str:
-    return datetime.fromisoformat(at).astimezone(user_zone()).strftime("%H:%M %Z")
+def push_nightly_result(result: NightlyRedResult, minutes: int) -> bool:
+    from scripts.production import nightly_run
 
-
-def push_nightly_result(result: NightlyRedResult) -> str:
-    from scripts.message import send_budget
-    from scripts.notify import push_texts, review
-
-    rendered = push_texts.render("nightly.result", branch=result.branch, time=nightly_time(result.finished),
-                                 types=result.types, tests=result.tests, outcome="failed")
-    command = push_texts.user_send_argv(rendered, key=f"nightly-result:{result.id}")
-    # This window exceeds the complete datetime range. Accepted results never expire.
-    command.extend(["--repeat-minutes", str(timedelta.max.days * 1440)])
-    sent = subprocess.run(command, capture_output=True, text=True, check=False,
-                          timeout=send_budget.user_seconds(review.user_send_seconds()))
-    if sent.returncode:
-        raise GateRefused("Nightly result push could not be sent: " + failure_detail(sent))
-    return next(iter(sent.stdout.splitlines()), "")
+    return nightly_run.send_push(result.branch, "nightly.unassigned",
+        lambda: nightly_run.unassigned_values(result.types, result.tests, minutes), result_id=result.id)
 
 
 def send_nightly_red(directory: Path, result: NightlyRedResult) -> bool:
     if (not isinstance(result.delivery, NightlyPushWaitingForAssignment)
-            or not isinstance(result.assignment, NightlyFixUnassigned)
-            or datetime.now(UTC) < datetime.fromisoformat(result.delivery.after)
-            or conf.read("gate").text("nightly_result_push") == "off"):
+            or not isinstance(result.assignment, NightlyFixUnassigned)):
         return False
-    sent = push_nightly_result(result)
+    after = datetime.fromisoformat(result.delivery.after)
+    if datetime.now(UTC) < after:
+        return False
+    minutes = (after - datetime.fromisoformat(result.finished)) // timedelta(minutes=1)
+    if not push_nightly_result(result, minutes):
+        return False
     save_nightly_red(directory, replace(result, delivery=NightlyPushAccepted(datetime.now(UTC).isoformat())))
-    print("Nightly result push: " + sent, flush=True)
     return True
 
 

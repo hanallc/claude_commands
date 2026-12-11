@@ -7937,17 +7937,30 @@ done
     @staticmethod
     def _aws_first(request: wire.PlacementRequest, candidates: tuple[placement.CandidateEligibility, ...]
                    ) -> tuple[placement.CandidateEligibility, ...]:
-        """Read the live AWS switch for each pass of a default Claude gate."""
-        from scripts.build_targets.gate_targets import AWS_FIRST_REASON, aws_first_holds, aws_gate_target_name
+        """Hold backup targets while the registry permits new AWS gates."""
+        from scripts.build_targets.gate_targets import AWS_FIRST_REASON, gate_scalers, local_only_flag, scaler_gate_exclusion
 
+        command = request.constraints.command
         targets = request.identity.gate_targets
-        scalers = [candidate.destination.target for candidate in candidates if candidate.destination.provider == "scaler"]
-        if targets is None or not scalers or not aws_first_holds(conf.read("build_targets"), targets, scalers):
+        automatic = targets is not None and not targets.caller_supplied
+        if (not automatic and command_program(command) not in GATE_SCRIPTS) or local_only_flag(command) is not None:
+            return candidates
+        registry = _provider_configuration().read("build_targets")
+        try:
+            scalers = gate_scalers(registry)
+        except conf.Unusable:
+            return candidates
+        names = {target.name for target in scalers}
+        if (targets is None and profile_repository_name(request.profile) != records.CLOUD_GATE_REPOSITORY
+                and not any(candidate.destination.provider == "scaler" and candidate.destination.target in names
+                            for candidate in candidates)):
+            return candidates
+        open_scalers = {target.name for target in scalers if not scaler_gate_exclusion(registry, target)}
+        if not open_scalers:
             return candidates
         waits = placement.TemporaryExclusion(AWS_FIRST_REASON)
-        aws_target = aws_gate_target_name()
         return tuple(candidate if (candidate.destination.provider == "scaler"
-                                   and candidate.destination.target == aws_target)
+                                   and candidate.destination.target in open_scalers)
                      or isinstance(candidate.eligibility, placement.FixedExclusion)
                      else replace(candidate, eligibility=waits) for candidate in candidates)
 

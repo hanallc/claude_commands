@@ -564,14 +564,15 @@ class NightlyPushTests(unittest.TestCase):
                 self.assertEqual(gate.main(["nightly-check"]), 0)
                 sent.assert_called_once()
                 command = cast(list[str], sent.call_args.args[0])
-                for flag, value in (("--text-id", "nightly.result"), ("--need", "note"),
+                for flag, value in (("--text-id", "nightly.unassigned"), ("--need", "note"),
                                     ("--key", f"nightly-result:{path.stem}")):
                     self.assertEqual(command[command.index(flag) + 1], value)
                 values = dict(command[i + 1].split("=", 1) for i, word in enumerate(command) if word == "--value")
-                self.assertEqual(values, {"branch": "main", "time": "03:00 EST", "types": types,
-                                          "tests": "not part of this check", "outcome": "failed"})
-                rendered = push_texts.render("nightly.result", **values)
-                self.assertEqual((rendered.posted_title, rendered.message), ("Nightly check failed", ""))
+                self.assertEqual(values, {"minutes": "30", "types": types, "tests": "not part of this check"})
+                rendered = push_texts.render("nightly.unassigned", **values)
+                self.assertEqual(rendered.posted_title, "Nightly check failed: no fix assigned")
+                self.assertEqual(rendered.message, f"No unit took the fix in 30 minutes.\nType check: {types}.\n"
+                                 "Tests: not part of this check.")
                 self.assertNotIn("--priority", command)
 
     def test_assignment_suppresses_each_daily_red_result(self) -> None:
@@ -695,7 +696,7 @@ class NightlyPushTests(unittest.TestCase):
         command = cast(list[str], retry.args[0])
         self.assertEqual(first.args[0], command)
         self.assertEqual(command[command.index("--key") + 1], f"nightly-result:{path.stem}")
-        self.assertEqual(command[command.index("--text-id") + 1], "nightly.result")
+        self.assertEqual(command[command.index("--text-id") + 1], "nightly.unassigned")
         self.assertFalse(any(word.startswith(("received=", "unit=")) for word in command))
         updated = gate.read_nightly_red(path)
         self.assertEqual(updated.received, saved.received)

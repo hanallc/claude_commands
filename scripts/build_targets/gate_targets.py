@@ -1,10 +1,7 @@
 """Select the default build targets for an unassigned gate."""
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from functools import cache
-from inspect import signature
 from pathlib import Path
-from typing import cast
 
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.build_queue import admission_protocol as wire, execution_identity, placement
@@ -44,19 +41,10 @@ def uses_parent_reservation(command: tuple[str, ...]) -> bool:
             and isinstance(outer_reservation(match_cpu_pool=True), OuterReservation))
 
 
-@cache
-def aws_gate_target_name() -> str:
-    """Read the target used by the AWS gate worker's launch switch."""
-    from scripts.aws_target.config import cloud_gate_launch_switch
-
-    name = cast(object, signature(cloud_gate_launch_switch).parameters["target"].default)
-    if not isinstance(name, str):
-        raise RuntimeError("The AWS gate launch switch has no default target")
-    return name
-
-
-def is_gate_scaler(target: target_config.RegisteredTarget) -> bool:
-    return isinstance(target, target_config.ScalerTarget) and target.name == aws_gate_target_name()
+def is_gate_scaler(registry: conf.ConfigRead, target: target_config.RegisteredTarget) -> bool:
+    """A scaler can take Claude gates when its registry entry has a Claude lane."""
+    return (isinstance(target, target_config.ScalerTarget)
+            and not target_config.lane_key_is_missing(registry, target_config.lane_key(target.name, "claude_commands")))
 
 
 def scaler_gate_exclusion(registry: conf.ConfigRead, target: target_config.ScalerTarget) -> str:
@@ -74,7 +62,7 @@ def scaler_gate_exclusion(registry: conf.ConfigRead, target: target_config.Scale
 
 def scaler_candidate(registry: conf.ConfigRead, target: target_config.ScalerTarget) -> placement.PlacementCandidate:
     """Check whether the AWS provider can take a new request for this target."""
-    reason = (scaler_gate_exclusion(registry, target) if is_gate_scaler(target)
+    reason = (scaler_gate_exclusion(registry, target) if is_gate_scaler(registry, target)
               else f"The AWS gate provider does not own the {target.name} target")
     return _scaler_candidate(target, reason)
 
@@ -104,15 +92,11 @@ def configured_scaler_gate(registry: conf.ConfigRead, name: str) -> placement.Pl
     raise conf.Unusable(f"The scaler {name} is absent from the target registry")
 
 
-def aws_first_holds(registry: conf.ConfigRead, targets: placement.GateTargets, scalers: Sequence[str]) -> bool:
-    """Keep a default Claude gate on AWS while the AWS gate switch is on."""
-    name = aws_gate_target_name()
-    if targets.caller_supplied or name not in scalers:
-        return False
-    try:
-        return isinstance(configured_scaler_gate(registry, name).eligibility, placement.AllowedHost)
-    except conf.Unusable:
-        return False
+def gate_scalers(registry: conf.ConfigRead) -> tuple[target_config.ScalerTarget, ...]:
+    """Find the configured scalers that have a Claude gate lane."""
+    return tuple(target for target in target_config.read_registered_targets(
+        purpose=target_config.RegistryRead.PLACEMENT, configuration=registry)
+        if isinstance(target, target_config.ScalerTarget) and is_gate_scaler(registry, target))
 
 
 def with_current_gate_targets(request: wire.PlacementRequest) -> wire.PlacementRequest:
@@ -143,7 +127,7 @@ def with_current_gate_targets(request: wire.PlacementRequest) -> wire.PlacementR
         configured = target_config.read_registered_targets(purpose=target_config.RegistryRead.PLACEMENT,
                                                            configuration=registry)
         for target in configured:
-            label = gate_reason_label(target)
+            label = gate_reason_label(registry, target)
             if label is None or label not in omitted:
                 continue
             name = target.name
@@ -186,21 +170,20 @@ def local_only_reason(flag: str, local_name: str) -> str:
     return f"gate.py {flag} runs only on {local_name}"
 
 
-def gate_reason_label(target: target_config.RegisteredTarget) -> str | None:
+def gate_reason_label(registry: conf.ConfigRead, target: target_config.RegisteredTarget) -> str | None:
     """Label each provider that can run a gate in saved records."""
     match target:
         case target_config.LocalTarget():
             return placement.LOCAL_GATE_REASON_LABEL
         case target_config.ScalerTarget():
-            return placement.SCALER_GATE_REASON_LABEL if is_gate_scaler(target) else None
+            return placement.SCALER_GATE_REASON_LABEL if is_gate_scaler(registry, target) else None
         # Other SSH targets do not implement the guest launch and settlement protocol.
         case target_config.SshTarget():
             return placement.GUEST_GATE_REASON_LABEL if target_config.is_gate_guest(target) else None
 
 
-def caller_gate_registry() -> tuple[target_config.RegisteredTarget, ...]:
+def caller_gate_registry(registry: conf.ConfigRead) -> tuple[target_config.RegisteredTarget, ...]:
     """Read the provider types for a caller's target names."""
-    registry = target_config.read_registry(repository_if_fixture_missing=True)
     try:
         return target_config.read_registered_targets(purpose=target_config.RegistryRead.PLACEMENT,
                                                      configuration=registry)
@@ -210,8 +193,9 @@ def caller_gate_registry() -> tuple[target_config.RegisteredTarget, ...]:
 
 def gate_reason_labels(names: tuple[str, ...]) -> frozenset[str]:
     """Return the reason labels for the named targets in the registry."""
-    return frozenset(label for target in caller_gate_registry() if target.name in names
-                     if (label := gate_reason_label(target)) is not None)
+    registry = target_config.read_registry(repository_if_fixture_missing=True)
+    return frozenset(label for target in caller_gate_registry(registry) if target.name in names
+                     if (label := gate_reason_label(registry, target)) is not None)
 
 
 def caller_gate_targets(names: tuple[str, ...]) -> placement.GateTargets:
@@ -240,11 +224,11 @@ def eligible_gate_targets(repo_root: Path, command: tuple[str, ...]) -> placemen
     available = False
     configured = target_config.read_registered_targets(purpose=target_config.RegistryRead.STRICT_PLACEMENT,
                                                        configuration=registry)
-    labels = {label for target in configured if (label := gate_reason_label(target)) is not None}
+    labels = {label for target in configured if (label := gate_reason_label(registry, target)) is not None}
     reasons = {label: placement.TARGET_READING_UNAVAILABLE if label in labels else TARGET_NOT_CONFIGURED
                for label in placement.GATE_REASON_LABELS}
     for target in configured:
-        label = gate_reason_label(target)
+        label = gate_reason_label(registry, target)
         if label is None:
             continue
         if isinstance(target, target_config.ScalerTarget):

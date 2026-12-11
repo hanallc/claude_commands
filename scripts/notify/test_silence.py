@@ -113,10 +113,13 @@ raise SystemExit(pushover.send(sys.argv[1:], keys, post))
                      "send.USER_CHANNEL = Path(sys.argv[1]); raise SystemExit(send.main(sys.argv[2:]))")
         with mock.patch.dict(os.environ, environment, clear=True):
             _ = self.main("on")
-            daily = {"branch": "main", "time": "03:00 EST", "outcome": "failed", "tests": "not part of this check"}
-            first = push_texts.render("nightly.result", types="failed", **daily)
-            second = push_texts.render("nightly.result", types="did not run", **daily)
-            results = ((first, "nightly-result:first"), (second, "nightly-result:second"))
+            daily = {"minutes": "30", "tests": "not part of this check"}
+            first = push_texts.render("nightly.unassigned", types="failed", **daily)
+            second = push_texts.render("nightly.unassigned", types="did not run", **daily)
+            legacy = push_texts.render("nightly.result", branch="main", time="03:00 EST", outcome="failed",
+                                       types="failed", tests="not part of this check")
+            results = ((first, "nightly-result:first"), (second, "nightly-result:second"),
+                       (legacy, "nightly-result:legacy"))
             for index, (rendered, key) in enumerate(results, 1):
                 command = push_texts.user_send_argv(rendered, key=key)
                 result = subprocess.run([command[0], "-c", bootstrap, str(channel), *command[2:]],
@@ -131,9 +134,12 @@ raise SystemExit(pushover.send(sys.argv[1:], keys, post))
             self.assertEqual(released.returncode, 0, released.stdout + released.stderr)
             deliveries = [cast(dict[str, list[str]], json.loads(line)) for line in posted.read_text().splitlines()]
             self.assertEqual([delivery["title"] for delivery in deliveries],
-                             [["Nightly check failed"], ["Nightly check failed"]])
-            footer = "Sent by: nightly · Template: nightly.result"
-            self.assertEqual([delivery["message"] for delivery in deliveries], [[footer], [footer]])
+                             [["Nightly check failed: no fix assigned"]] * 2 + [["Nightly check failed"]])
+            footer = "Sent by: nightly · Template: nightly.unassigned"
+            self.assertEqual([delivery["message"] for delivery in deliveries], [
+                [f"No unit took the fix in 30 minutes.\nType check: {types}.\n"
+                 f"Tests: not part of this check.\n\n{footer}"]
+                for types in ("failed", "did not run")] + [["Sent by: nightly · Template: nightly.result"]])
             self.assertEqual(silence.read_kept(), [])
             self.assertIsNone(silence.read_state())
 

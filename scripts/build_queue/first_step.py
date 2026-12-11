@@ -442,7 +442,8 @@ def pinned_gate_targets(selected: placement.GateTargets, pin: RunPin) -> placeme
     if (refusal := _gate_pin_module().read_pin_refusal(pin)) is not None:
         raise FirstStepRefused(refusal)
     reason = f'gate.py {pin.words()} runs only on AWS'
-    scaler_names = {target.name for target in caller_gate_registry() if is_gate_scaler(target)}
+    registry = target_config.read_registry(repository_if_fixture_missing=True)
+    scaler_names = {target.name for target in caller_gate_registry(registry) if is_gate_scaler(registry, target)}
     names = tuple(name for name in selected.names if name in scaler_names)
     if not names:
         detail = dict(selected.exclusions).get(placement.SCALER_GATE_REASON_LABEL, 'AWS is not a target of this run')
@@ -536,7 +537,7 @@ def _gate_request(command: Sequence[str], source: Path, targets: placement.GateT
         candidates.extend(named)
     constraints = placement.PlacementConstraints(source_key, arguments, str(source), '', session,
         tuple(candidates), command_kind='final')
-    has_scaler = any(is_gate_scaler(scalers[name]) for name in ordered_names if name in scalers)
+    has_scaler = any(is_gate_scaler(registry, scalers[name]) for name in ordered_names if name in scalers)
     exclusions = tuple((label, reason) for label, reason in targets.exclusions
                        if label != placement.SCALER_GATE_REASON_LABEL or not has_scaler)
     identity = replace(local.identity, gate_targets=replace(targets, names=tuple(ordered_names), exclusions=exclusions))
