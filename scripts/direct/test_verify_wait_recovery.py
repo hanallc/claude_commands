@@ -1,0 +1,170 @@
+"""Check recovery after Verify dies at either exec boundary."""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+from pathlib import Path
+import signal
+import unittest
+from unittest.mock import patch
+from typing import cast
+
+from scripts.direct.recorder_fixture import invoke_recorder
+from scripts.direct.verify_mac_offload_test_support import RUNNER_STUB
+from scripts.direct.verify_step_routes_test_support import VerifyStepRoutesFixture
+from scripts.lib import build_folders
+
+
+STOP_AT_HANDOFF = r'''
+set -T
+stop_at_handoff() {
+    if [[ "$0" == */wait.sh && "$TEST_GAP_SIDE" == resume && -s "$TEST_GAP_RECORD" &&
+            "$BASH_COMMAND" == 'eval "exec $finish"' ]]; then
+        kill -KILL "$$"
+    fi
+    [[ "${VERIFY_WAIT_KIND:-}" == "$TEST_GAP_KIND" ]] || return 0
+    case "$BASH_COMMAND" in
+        'if ! VERIFY_WAIT_RECOVERY_FILE='*) ;;
+        'VERIFY_WAIT_RECOVERY_FILE='*)
+            if [[ "$TEST_GAP_PHASE" == 1 ]]; then phase_wait_start memory "memory admission"; fi
+            ;;
+        'exec "$BASH" "$waiter"'*)
+            printf '%s\n' "$VERIFY_WAIT_RECOVERY_FILE" > "$TEST_GAP_RECORD"
+            if [[ -n "${TEST_GAP_SEED_CLAIM:-}" ]]; then
+                "$TEST_REAL_PYTHON" "$TEST_GAP_SEED_CLAIM" "$VERIFY_WAIT_RECOVERY_FILE"
+            fi
+            if [[ "$TEST_GAP_SIDE" == wait ]]; then kill -KILL "$$"; fi
+            ;;
+    esac
+    return 0
+}
+trap stop_at_handoff DEBUG
+'''
+
+SEED_CLAIM = """from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import sys
+
+wait = json.loads(Path(sys.argv[1]).read_text())
+claim = Path(os.environ["TEST_GAP_CLAIM"])
+claim.parent.mkdir(parents=True, exist_ok=True)
+assert wait["runner_start"]
+claim.write_text(json.dumps(dict(claim_id="fixture", episode="fixture", attempt="1",
+    pid=int(wait["runner"]), proc_start=wait["runner_start"], submitting_session="fixture",
+    what="fixture check", worktree=wait["repository"], since=datetime.now(timezone.utc).isoformat())))
+"""
+
+
+class VerifyWaitRecoveryTests(VerifyStepRoutesFixture):
+    def run_at_gap(self, arguments: tuple[str, ...], *, side: str = "wait", kind: str = "local-step",
+                   phase: bool = False, extra: dict[str, str] | None = None) -> tuple[Path, dict[str, str]]:
+        root = self.fixture.root
+        hook = root / "stop-at-handoff.sh"
+        _ = hook.write_text(STOP_AT_HANDOFF)
+        observed = root / "stopped-wait"
+        result = self.fixture.verify(*arguments, extra={
+            "BASH_ENV": str(hook), "TEST_GAP_KIND": kind, "TEST_GAP_SIDE": side,
+            "TEST_GAP_RECORD": str(observed), "TEST_GAP_PHASE": str(int(phase)), **(extra or {}),
+        })
+        self.assertEqual(result.returncode, -signal.SIGKILL, result.stdout + result.stderr)
+        record = Path(observed.read_text().strip())
+        wait = cast(dict[str, str], json.loads(record.read_text()))
+        self.assertEqual(wait["kind"], kind)
+        self.assertTrue(wait["start"])
+        return record, wait
+
+    def check_next_call(self, record: Path) -> None:
+        result = self.run_verify("check", "sample", "--target", "natedev")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(record.exists(), result.stdout + result.stderr)
+
+    def test_a_dead_wait_releases_the_temporary_folder_lock(self) -> None:
+        self.prepare_repository()
+        fixture = self.fixture
+        with patch.dict(os.environ, fixture.environment, clear=True):
+            output = build_folders.output_path("fixture", "test", "worktree")
+        output.parent.mkdir(parents=True)
+        target = fixture.root / "target"
+        _ = target.rename(output)
+        target.symlink_to(output)
+        (fixture.board / "test-prompt.txt").touch()
+        record, wait = self.run_at_gap(("--session-dir", str(fixture.board), "check", "sample", "--target", "natedev"),
+                                       extra={"CODEX_THREAD_ID": ""})
+        self.assertTrue(wait["temp"])
+        temporary = Path(wait["temp"])
+        with temporary.with_name(temporary.name + ".lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.check_next_call(record)
+        self.assertFalse(temporary.exists())
+
+    def test_a_dead_wait_releases_the_cargo_token(self) -> None:
+        self.prepare_repository()
+        record, wait = self.run_at_gap(("check", "sample", "--target", "natedev"))
+        self.assertTrue(wait["board"])
+        holder = Path(wait["board"]) / "locks/cargo.d/holder_pid"
+        self.assertEqual(holder.read_text().strip(), wait["owner"])
+        self.check_next_call(record)
+        self.assertFalse(holder.exists())
+
+    def test_a_dead_wait_removes_the_step_record(self) -> None:
+        self.prepare_repository()
+        record, wait = self.run_at_gap(("check", "sample", "--target", "natedev"), side="resume")
+        step = Path(wait["step_record"])
+        self.assertTrue(step.is_file())
+        self.check_next_call(record)
+        self.assertFalse(step.exists())
+        self.assertFalse(Path(wait["step_state"]).exists())
+
+    def test_a_dead_wait_closes_progress_history(self) -> None:
+        self.prepare_repository()
+        fixture = self.fixture
+        fixture.environment.update({"UNIT_HISTORY_DIR": str(fixture.root / "history"), "UNIT_SYNC_WRITES": "0",
+                                    "USER_ZONE": "UTC", "UNIT_PHASE_ID": "2"})
+        for args in (["start-run", "--working-dir", str(fixture.root),
+                      "--main-family", "codex", "--main-model", "fixture-model"],
+                     ["start-phase", "--phase-id", "2", "--phase-title", "Verify"]):
+            result = invoke_recorder([*args, "--session-dir", str(fixture.board)], fixture.environment, fixture.root)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        record, wait = self.run_at_gap(("check", "sample", "--target", "natedev"), phase=True)
+        wait_id = wait["wait_ids"].strip()
+        self.assertTrue(wait_id)
+        self.check_next_call(record)
+        state = cast(dict[str, str], json.loads((fixture.board / "progress_history_state.json").read_text()))
+        events = [cast(dict[str, object], json.loads(line))
+                  for line in Path(state["history_file"]).read_text().splitlines()]
+        self.assertTrue(any(event.get("event_type") == "wait_finished" and event.get("wait_id") == wait_id
+                            for event in events), events)
+
+    def test_a_dead_wait_releases_the_mac_runner_claim(self) -> None:
+        from scripts.mac_test import claim_state
+
+        self.prepare_repository()
+        fixture = self.fixture
+        fixture.write_executable(fixture.runner, RUNNER_STUB)
+        seed = fixture.root / "seed-claim.py"
+        _ = seed.write_text(SEED_CLAIM)
+        with patch.dict(os.environ, fixture.environment, clear=True):
+            claim = claim_state.state_paths("mac").run
+        record, _ = self.run_at_gap(("check", "sample", "--target", "mac"), kind="mac-runner",
+                                    extra={"TEST_RUNNER_HOLD": "1", "TEST_GAP_SEED_CLAIM": str(seed),
+                                           "TEST_GAP_CLAIM": str(claim)})
+        self.assertTrue(claim.is_file())
+        self.check_next_call(record)
+        self.assertFalse(claim.exists())
+
+    def test_a_dead_wait_removes_the_tree_watch(self) -> None:
+        self.prepare_repository()
+        record, wait = self.run_at_gap(("test", "sample", "--target", "natedev", "--no-cache"), side="resume")
+        self.assertTrue(wait["tree"])
+        tree = Path(wait["tree"])
+        self.assertTrue(tree.is_dir())
+        self.check_next_call(record)
+        self.assertFalse(tree.exists())
+
+
+if __name__ == "__main__":
+    _ = unittest.main()
