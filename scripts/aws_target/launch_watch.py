@@ -28,15 +28,16 @@ from scripts.lib.display_text import display_field
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.message import send_budget, send_result
 from scripts.message.session_send import session_send_argv
+from scripts.production import duty_alert
 
 ALERT = 70
-CONFIG = "launch_watch"
-RECEIVER = "receiver"
 CAPACITY_CODES = frozenset(("daily_limit", "Spot capacity unavailable"))
 JOURNAL = "cloud-gate-launches.jsonl"
 PROBLEMS = "aws-launch-problems.json"
 PROBLEMS_LOCK = "aws-launch-problems.lock"
 SEND_LOCK = "aws-launch-notices.lock"
+# The journal anchor uses a fixed hash window in the saved format.
+ANCHOR_WINDOW_BYTES = 4096
 EMPTY_ANCHOR = hashlib.sha256().hexdigest()
 QUOTED_VALUE = re.compile(r"""(?<!\w)'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*" """, re.VERBOSE)
 INTERRUPTIONS = re.compile(r"^Spot interruption on \d+ attempts;\s*")
@@ -111,7 +112,7 @@ def _redact(value: object) -> object:
 
 def _anchor(descriptor: int, end: int) -> str:
     """Hash a fixed sample before the journal position."""
-    size = min(4096, end)
+    size = min(ANCHOR_WINDOW_BYTES, end)
     return hashlib.sha256(os.pread(descriptor, size, end - size)).hexdigest()
 
 
@@ -241,7 +242,6 @@ def watch_once(directory: Path, *, send: Callable[[str, str, str], bool] | None 
     """Record new rows, then send pending notices outside the state lock."""
     if not _has_state(directory):
         return
-    settings = conf.read(CONFIG)
     with exclusive(directory / PROBLEMS_LOCK, wait=False) as lock:
         if lock is LockResult.BUSY:
             return
@@ -259,10 +259,10 @@ def watch_once(directory: Path, *, send: Callable[[str, str, str], bool] | None 
             state["journal"] = position
             save_state(directory, state)
     if notify and pending:
-        _send_pending(directory, settings, send)
+        _send_pending(directory, send)
 
 
-def _send_pending(directory: Path, settings: conf.ConfigRead, send: Callable[[str, str, str], bool] | None) -> None:
+def _send_pending(directory: Path, send: Callable[[str, str, str], bool] | None) -> None:
     with exclusive(directory / SEND_LOCK, wait=False) as lock:
         if lock is LockResult.BUSY:
             return
@@ -271,21 +271,28 @@ def _send_pending(directory: Path, settings: conf.ConfigRead, send: Callable[[st
                        if (token := cause.get("pending_notice"))]
         if not pending:
             return
-        receiver = settings.text(RECEIVER)
-        if send is None:
-            send = partial(send_notice, timeout=send_budget.seconds())
+        try:
+            duty_name = conf.read("aws_target").text("notification_recipient")
+            recipient = duty_alert.recipient(duty_alert.parse("notification_recipient", duty_name))
+            if send is None:
+                send = partial(send_notice, timeout=send_budget.seconds())
+        except conf.Unusable as error:
+            detail = " ".join(str(error).splitlines())
+            print(f"AWS launch watch: notice remains pending: {detail}", file=sys.stderr)
+            return
         for key, token in pending:
-            if _send_if_pending(directory, send, receiver, key, token):
+            if _send_if_pending(directory, send, recipient, key, token):
                 _confirm_notice(directory, key, token)
 
 
-def _send_if_pending(directory: Path, send: Callable[[str, str, str], bool], receiver: str, key: str, token: str) -> bool:
+def _send_if_pending(directory: Path, send: Callable[[str, str, str], bool], recipient: duty_alert.Recipient,
+                     key: str, token: str) -> bool:
     with exclusive(directory / PROBLEMS_LOCK):
         cause = read_state(directory)["causes"].get(key)
         if cause is None or cause.get("pending_notice") != token:
             return False
         text = _notice(key, cause)
-    return send(receiver, text, token)
+    return send(recipient.address, recipient.message(text), token)
 
 
 def _confirm_notice(directory: Path, key: str, token: str) -> None:

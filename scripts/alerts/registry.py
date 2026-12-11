@@ -372,7 +372,8 @@ SECTIONS: tuple[Section, ...] = (
               (_seconds("aws_target", "cpu_gate_image_alert_repeat_s", "Every "),),
               "All gate regions have current images", "scripts/aws_target/aws_target.py"),
         Alert(70, "AWS launch problem", "AWS refuses a test run for a cause other than no capacity",
-              NONE, ConfigText("launch_watch", "receiver"), _fixed("Once per open cause"), "bob clears the line",
+              NONE, DutyRoute("aws_target", "notification_recipient"), _fixed("Once per open cause"),
+              "bob clears the line",
               "scripts/aws_target/launch_watch.py"),
     )),
     Section("Accounts and keys", (

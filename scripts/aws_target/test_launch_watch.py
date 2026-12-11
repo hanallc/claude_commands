@@ -6,9 +6,11 @@ import os
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from dataclasses import dataclass
 from functools import cached_property
 from hashlib import sha256
+from io import StringIO
 from pathlib import Path
 from typing import cast, final
 from unittest.mock import patch
@@ -17,6 +19,11 @@ from scripts.aws_target import cloud_gate, launch_watch
 from scripts.buildlog import store
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.production import staff
+from scripts.production.staff_test_support import duty_holder_fixture
+
+NOTICE_HOLDER = duty_holder_fixture(staff.Duty.AWS_NOTICES, "launch-holder")
+COST_HOLDER = duty_holder_fixture(staff.Duty.AWS_COST_CHANGES, "cost-holder")
 
 
 @dataclass(frozen=True)
@@ -32,8 +39,7 @@ class LaunchJournal:
         self.directory = root / "build-targets" / "aws"
         self.directory.mkdir(parents=True)
         self.config = root / "config"
-        checked_in = Path(__file__).resolve().parents[2] / "config" / "launch_watch.conf"
-        _ = write_config_fixture(self.config / checked_in.name, checked_in.read_text(encoding="utf-8"))
+        _ = write_config_fixture(self.config / "aws_target.conf", "notification_recipient=aws-notices\n")
         _ = write_config_fixture(self.config / "alerts.conf")
         self.environment = {
             "HOME": str(root),
@@ -70,6 +76,7 @@ class LaunchWatchTests(unittest.TestCase):
     def journal(self) -> LaunchJournal:
         journal = LaunchJournal(Path(self.enterContext(tempfile.TemporaryDirectory())))
         _ = cast(object, self.enterContext(patch.dict(os.environ, journal.environment)))
+        _ = self.enterContext(staff.supplied_snapshot(staff.StaffSnapshot((NOTICE_HOLDER, COST_HOLDER))))
         return journal
 
     def test_replay_groups_suite_refusals_and_skips_capacity_and_success(self) -> None:
@@ -97,7 +104,7 @@ class LaunchWatchTests(unittest.TestCase):
         self.assertEqual(cause["sample"], sample)
         self.assertEqual(cause.get("unit"), "aws")
         notice, = self.journal.notices
-        self.assertEqual(notice.receiver, "bob")
+        self.assertEqual(notice.receiver, f"staff:{NOTICE_HOLDER.id}")
         for text in (key, "<word> is not a valid SuiteMode", "Count: 2", "First: 1970-01-01T00:01:40.000Z",
                      "Steps: merge_gate, test_named", "Unit: aws"):
             self.assertIn(text, notice.text)
@@ -261,6 +268,52 @@ class LaunchWatchTests(unittest.TestCase):
         self.assertEqual(cast(object, run.call_args.kwargs["timeout"]), 9)
         cause, = self.journal.causes().values()
         self.assertIn("pending_notice", cause)
+
+    def test_notice_uses_the_duty_in_aws_target_config(self) -> None:
+        _ = write_config_fixture(self.journal.config / "aws_target.conf", "notification_recipient=aws-cost-changes\n")
+        self.journal.append(suite_refusal("merge-gate", 100))
+        self.journal.watch()
+        notice, = self.journal.notices
+        self.assertEqual(notice.receiver, f"staff:{COST_HOLDER.id}")
+
+    def test_missing_duty_sends_the_notice_to_the_console_owner(self) -> None:
+        _ = write_config_fixture(self.journal.config / "console.conf", f"owner.default={COST_HOLDER.name}\n")
+        self.journal.append(suite_refusal("merge-gate", 100))
+        with staff.supplied_snapshot(staff.StaffSnapshot((COST_HOLDER,))):
+            self.journal.watch()
+        notice, = self.journal.notices
+        self.assertEqual(notice.receiver, f"staff:{COST_HOLDER.id}")
+        self.assertTrue(notice.text.startswith("No staff row holds aws-notices;"))
+        self.assertIn("AWS launch problem:", notice.text)
+
+    def test_unavailable_route_keeps_the_same_notice_pending(self) -> None:
+        settings = self.journal.config / "aws_target.conf"
+        _ = write_config_fixture(self.journal.config / "console.conf", "owner.default=absent-owner\n")
+        self.journal.append(suite_refusal("merge-gate", 100))
+        with staff.supplied_snapshot(staff.StaffSnapshot(())), redirect_stderr(StringIO()) as errors:
+            self.journal.watch()
+        line, = errors.getvalue().splitlines()
+        self.assertIn("no unique staff row", line)
+        cause, = self.journal.causes().values()
+        assert "pending_notice" in cause
+        token = cause["pending_notice"]
+        self.assertEqual(self.journal.notices, [])
+
+        _ = write_config_fixture(settings, "notification_recipient=invalid-duty\n")
+        with redirect_stderr(StringIO()) as errors:
+            self.journal.watch()
+        line, = errors.getvalue().splitlines()
+        self.assertIn("unknown staff duty", line)
+        cause, = self.journal.causes().values()
+        self.assertEqual(cause.get("pending_notice"), token)
+        self.assertEqual(self.journal.notices, [])
+
+        _ = write_config_fixture(settings, "notification_recipient=aws-notices\n")
+        self.journal.watch()
+        notice, = self.journal.notices
+        self.assertEqual(notice.key, token)
+        cause, = self.journal.causes().values()
+        self.assertNotIn("pending_notice", cause)
 
     def test_switch_off_keeps_the_cause_and_silences_its_notice(self) -> None:
         _ = write_config_fixture(self.journal.config / "alerts.conf", "off=70\n")

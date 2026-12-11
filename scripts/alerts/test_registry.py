@@ -68,27 +68,20 @@ class RegistryTests(unittest.TestCase):
             with self.subTest(unit=unit, value=value):
                 self.assertEqual(registry.shown_value(unit, value), shown)
 
-    def test_aws_launch_problem_shows_the_configured_receiver(self) -> None:
+    def test_aws_launch_problem_uses_the_configured_duty_route(self) -> None:
         aws = next(section for section in registry.SECTIONS if section.title == "AWS")
         launch_problem = next(alert for alert in aws.alerts if alert.number == 70)
-        source = REPOSITORY / "config/launch_watch.conf"
-        fixture = Path(os.environ["CONF_DIR"]) / source.name
-        _ = write_config_fixture(fixture, source.read_text(encoding="utf-8"))
         configs = registry.Configs()
         self.assertEqual(launch_problem.name, "AWS launch problem")
         self.assertEqual(registry.row_text(launch_problem.starts, configs),
                          "AWS refuses a test run for a cause other than no capacity")
         self.assertEqual(registry.parts_text(launch_problem.threshold, configs), "—")
-        receiver = launch_problem.goes_to
-        assert isinstance(receiver, registry.ConfigText)
-        self.assertEqual(registry.row_text(receiver, configs), "bob")
+        self.assertEqual(launch_problem.goes_to, registry.DutyRoute("aws_target", "notification_recipient"))
         self.assertEqual(registry.parts_text(launch_problem.repeats, configs), "Once per open cause")
         self.assertEqual(launch_problem.clears, "bob clears the line")
         self.assertEqual(launch_problem.program, "scripts/aws_target/launch_watch.py")
         self.assertIsInstance(launch_problem.sender, registry.Built)
         self.assertIs(launch_problem.switch, registry.Switch.ON)
-        _ = write_config_fixture(fixture, "receiver=fixture-receiver\n")
-        self.assertEqual(registry.row_text(receiver, registry.Configs()), "fixture-receiver")
 
     def test_the_memory_stop_repeats_each_stop(self) -> None:
         # memory_stop.py keys each message by its journal entry, so every stop sends one.

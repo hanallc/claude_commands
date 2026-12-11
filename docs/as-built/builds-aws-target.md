@@ -737,7 +737,9 @@ If the inode changes, the size decreases, or the bytes differ, the watch reads f
 The journal is append-only. The watch assumes that older rows stay fixed.
 Each open cause holds the count, first and last time, steps, a sample row, its unit when available and any mark.
 The watch removes AWS identifiers before it saves the cause and its sample.
-The first row sends one notice to `launch_watch.receiver` when Alert 70 is on.
+When Alert 70 is on, the first row queues one notice for the duty in `aws_target.notification_recipient`.
+The default duty is `aws-notices`.
+If the duty has no holder, the watch sends the notice to the console owner when available.
 The notice omits the sample row.
 The service sends pending notices in order and uses the default delivery budget from `send.delivery_timeout`.
 The service checks that the cause is open and the notice token still matches before each send.
