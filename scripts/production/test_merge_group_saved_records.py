@@ -68,22 +68,23 @@ class SavedGroupRecordTests(unittest.TestCase):
                                 for row in run.rows}
                 plan = bisect.main_moved(plan, f"{moves:040d}", plan.scope)
                 pending = {row for row in plan.rows if _outcome(plan, row) is bisect.Outcome.PENDING}
-                self.assertLessEqual(failed_alone & pending, set(plan.candidates))
+                # A move keeps the split parts, so a row that failed alone stays in a part (group 7, Dec 11).
+                self.assertLessEqual(failed_alone & pending, {row for part in plan.parts for row in part})
                 continue
             runs.append(action)
             plan = bisect.observe(plan, action, _result(plan, action, red))
         return plan, runs
 
-    def test_group_7_returns_its_red_row_after_two_runs_on_the_new_main(self) -> None:
-        plan = self._resume(_GROUP_7, "f" * 40)
+    def test_group_7_returns_its_red_row_after_its_second_run_alone(self) -> None:
+        plan, runs = self._drive(self._resume(_GROUP_7, "f" * 40), frozenset({_RED}))
 
-        self.assertEqual(plan.candidates, (_RED,))
-        plan, runs = self._drive(plan, frozenset({_RED}))
-
-        self.assertEqual([run.purpose for run in runs[:3]],
-                         [bisect.Purpose.MAIN, bisect.Purpose.CONFIRM_MAIN, bisect.Purpose.CONFIRM_MAIN])
+        self.assertIs(runs[0].purpose, bisect.Purpose.MAIN)
+        alone = [index for index, run in enumerate(runs) if run.rows == (_RED,)]
+        self.assertEqual(len(alone), 2)
         self.assertEqual(_outcome(plan, _RED), bisect.Outcome.SENT_BACK)
-        self.assertNotIn(_RED, {row for run in runs[3:] for row in run.rows})
+        self.assertNotIn(_RED, {row for run in runs[alone[-1] + 1:] for row in run.rows})
+        # One main run, two conflict runs, five halvings, two runs alone and one run of the rest.
+        self.assertLessEqual(len(runs), 11)
         self.assertIsNone(plan.hold)
 
     def test_group_7_returns_each_conflict_row_at_its_first_prepare(self) -> None:
@@ -100,7 +101,7 @@ class SavedGroupRecordTests(unittest.TestCase):
                 self.assertIs(_outcome(plan, result.row), bisect.Outcome.NEEDS_REBASE)
 
         self.assertEqual({_outcome(plan, row) for row in _CONFLICTS}, {bisect.Outcome.NEEDS_REBASE})
-        self.assertLessEqual(runs, 6)
+        self.assertLessEqual(runs, 11)
 
     def test_group_7_ends_while_main_moves(self) -> None:
         for move_every in (3, 5, 8):

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import io
 import json
 import os
@@ -1478,18 +1479,9 @@ class LandQueueTests(unittest.TestCase):
         group = group.begin(merge_group_record.Step.PLANNING, main_commit=base, base_commit=base)
         command = merge_bisect.CommandId(".", ("checkpoint-test",))
         red = {command: merge_bisect.Failed(frozenset({"A test failed"}))}
-        green = {command: merge_bisect.PASSED}
         result = merge_bisect.GateResult("2" * 40, "2" * 40, (command,), red)
-        plan = group.start_plan(result, subset_run_limit=1)
-        for _ in range(16):
-            run = merge_bisect.next_action(plan)
-            if run is None:
-                break
-            assert isinstance(run, merge_bisect.Run)
-            tip = "-".join(run.rows) or base
-            result = merge_bisect.GateResult(tip, tip, (command,), red if run.rows else green)
-            plan = merge_bisect.observe(plan, run, result)
-        self.assertIs(plan.hold, merge_bisect.Hold.SEARCH_LIMIT)
+        # The halving search sets no search limit now. A record saved before it can still hold one.
+        plan = dataclasses.replace(group.start_plan(result), hold=merge_bisect.Hold.SEARCH_LIMIT)
         hold = merge_group_record.Hold(merge_group_record.HoldReason.SEARCH_LIMIT, (),
                                        merge_group_record.Release.RESUME_GROUP, plan.search)
         group = group.update(plan=plan, hold=hold)

@@ -533,7 +533,7 @@ class MergeGroupRecordTests(unittest.TestCase):
         main = bisect.Run(bisect.Purpose.MAIN, _NEW_MAIN, ())
         self.assertEqual(self._action(resumed), main)
         resumed = self._gate(resumed, main, bisect.GateResult(_NEW_MAIN, "9" * 40, (_X,), {_X: bisect.PASSED}))
-        self.assertEqual(self._action(resumed), bisect.Run(bisect.Purpose.CONFIRM_TIP, _NEW_TIP, (_B.commit,)))
+        self.assertEqual(self._action(resumed), bisect.Run(bisect.Purpose.BISECT, _NEW_TIP, (_B.commit,)))
 
     def test_main_move_replaces_the_failed_entry_step_in_one_write(self) -> None:
         green = bisect.GateResult(_TIP, _TREE, (_X,), {_X: bisect.PASSED})
@@ -554,74 +554,6 @@ class MergeGroupRecordTests(unittest.TestCase):
         self.assertIsNone(saved.hold)
         self.assertEqual(saved.resume_action(), ResumeAction.RUN_GATE)
 
-    def test_unchanged_base_resumes_the_saved_subset_search(self) -> None:
-        row_c = Row("gamma", "gamma-phase", "c" * 40)
-        row_d = Row("delta", "delta-phase", "d" * 40)
-        red = {_X: bisect.Failed(frozenset({"X"}))}
-        record = self._start_plan(self._create(_A, _B, row_c, row_d),
-                                  bisect.GateResult(_TIP, _TREE, (_X,), red), subset_run_limit=1)
-        for _ in range(16):
-            run = self._action(record)
-            if run is None:
-                break
-            assert isinstance(run, bisect.Run)
-            tip = "-".join(run.rows) or _MAIN
-            result = bisect.GateResult(tip, tip, (_X,), red if run.rows else {_X: bisect.PASSED})
-            record = self._gate(record, run, result)
-        plan = record.plan
-        assert plan is not None
-        self.assertIs(plan.hold, bisect.Hold.SEARCH_LIMIT)
-        self.assertEqual(plan.search.runs_used, 1)
-        hold = Hold(HoldReason.SEARCH_LIMIT, (), Release.RESUME_GROUP, plan.search)
-        saved = load(record.update(hold=hold).group_id)
-        expected = bisect.resume_search(plan, _MAIN, _MAIN)
-        next_run = bisect.next_action(expected)
-        assert isinstance(next_run, bisect.Run)
-        self.assertIs(next_run.purpose, bisect.Purpose.SUBSET)
-        resumed = load(saved.resume_plan(_MAIN, _MAIN, _SCOPE).group_id)
-        self.assertEqual(resumed.plan, expected)
-        self.assertEqual(resumed.progress, Gating(bisect.next_run_id(plan), next_run))
-        self.assertEqual(resumed.ledger, saved.ledger)
-        self.assertIsNone(resumed.hold)
-
-    def test_saved_partial_subset_uses_the_only_search_run(self) -> None:
-        row_c = Row("gamma", "gamma-phase", "c" * 40)
-        row_d = Row("delta", "delta-phase", "d" * 40)
-        failed = bisect.Failed(frozenset({"X"}))
-        red = bisect.GateResult(_TIP, _TREE, (_X,), {_X: failed})
-        record = self._start_plan(self._create(_A, _B, row_c, row_d), red, subset_run_limit=1)
-        for _ in range(16):
-            run = self._action(record)
-            assert isinstance(run, bisect.Run)
-            if run.purpose is bisect.Purpose.SUBSET:
-                break
-            tip = "-".join(run.rows) or _MAIN
-            result = bisect.GateResult(tip, tip, (_X,), {_X: failed if run.rows else bisect.PASSED})
-            record = self._gate(record, run, result)
-        else:
-            self.fail("The plan did not request a subset gate.")
-
-        record = record.begin(Step.GATING)
-        tip = "-".join(run.rows)
-        partial = bisect.GateResult(tip, tip, (_X, _Y), {_X: failed, _Y: bisect.NoVerdict("Runner unavailable.")})
-        evidence = Evidence(record.subset_id, run.base_commit, run.purpose, partial)
-        saved = load(record.update(evidence=(*record.evidence, evidence)).group_id)
-        assert saved.plan is not None
-        self.assertEqual(saved.plan.search.runs_used, 1)
-        self.assertIs(saved.plan.stop, bisect.Hold.SEARCH_LIMIT)
-        self.assertIsNone(self._action(saved))
-        self.assertEqual(saved.resume_action(), ResumeAction.CONTINUE_PLAN)
-        self.assertEqual(saved.evidence[-1], evidence)
-        with self.assertRaisesRegex(ValueError, "Resume the subset search"):
-            _ = saved.begin(Step.GATING)
-
-        resumed = load(saved.resume_plan(_MAIN, _MAIN, _SCOPE).group_id)
-        assert resumed.plan is not None
-        self.assertEqual(resumed.plan.search.runs_used, 1)
-        self.assertEqual(self._action(resumed), run)
-        self.assertNotEqual(resumed.subset_id, evidence.subset_id)
-        self.assertEqual(resumed.resume_action(), ResumeAction.RUN_GATE)
-
     def test_same_tree_resume_needs_the_intermittent_receipt_before_publication(self) -> None:
         partial = bisect.GateResult(_TIP, _TREE, (_X, _Y),
                                     {_X: bisect.Failed(frozenset({"X"})), _Y: bisect.NoVerdict("Runner unavailable.")})
@@ -638,7 +570,7 @@ class MergeGroupRecordTests(unittest.TestCase):
         resumed = saved.resume_plan(_MAIN, _MAIN, _SCOPE)
         resumed = self._gate(resumed, bisect.Run(bisect.Purpose.MAIN, _MAIN, ()),
                              bisect.GateResult(_MAIN, "6" * 40, (_X, _Y), {_X: bisect.PASSED, _Y: bisect.PASSED}))
-        run = bisect.Run(bisect.Purpose.CONFIRM_TIP, _MAIN, (_A.commit,))
+        run = bisect.Run(bisect.Purpose.BISECT, _MAIN, (_A.commit,))
         self.assertEqual(self._action(resumed), run)
         _ = self._gate(resumed, run, bisect.GateResult(_TIP, _TREE, (_X, _Y), {_X: bisect.PASSED, _Y: bisect.PASSED}))
 

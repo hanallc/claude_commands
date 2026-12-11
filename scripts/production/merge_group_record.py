@@ -822,10 +822,10 @@ class GroupRecord:
             else:
                 rows = tuple(row for row in plan.rows if plan.row_commits[row] in pending)
                 midpoint = (len(rows) + 1) // 2
-                parts = (rows[:midpoint], rows[midpoint:]) if len(rows) > 1 else ()
+                parts = (rows[:midpoint], rows[midpoint:]) if len(rows) > 1 else (rows,)
                 decided = tuple(decision for decision in plan.decided if decision.row not in rows)
                 renewed = replace(plan, gates=(), ledger=(), conflicts=(), decided=decided, parts=parts,
-                                  candidates=rows if len(rows) == 1 else (), search=bisect.Search(),
+                                  candidates=(), implied=(), search=bisect.Search(),
                                   search_stop=plan.subset_run_limit, recheck_tree=None)
                 renewed = replace(renewed, main_commit=inputs.main_commit, base_commit=inputs.start_tip,
                                   ledger=restarted._planner_ledger(renewed, current.ledger))
