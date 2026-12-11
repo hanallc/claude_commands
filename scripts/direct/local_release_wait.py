@@ -31,9 +31,9 @@ MODULES: Final = frozenset({
     "scripts.mac_test.mirror_root", "scripts.message.send_result", "scripts.message.session_send",
     "scripts.production.hold_words",
     "argparse", "array", "ast", "base64", "binascii", "bisect", "bz2", "contextlib", "contextvars", "copy",
-    "ctypes", "dataclasses", "datetime", "dis", "fcntl", "fnmatch", "gettext", "glob", "grp", "hashlib", "hmac",
-    "inspect", "ipaddress", "locale", "lzma", "math", "mmap", "ntpath", "opcode", "pathlib", "pkgutil", "pwd",
-    "random", "secrets", "select", "selectors", "shlex", "shutil", "signal", "socket", "string", "struct",
+    "ctypes", "dataclasses", "datetime", "dis", "enum", "fcntl", "fnmatch", "gettext", "glob", "grp", "hashlib", "hmac",
+    "inspect", "ipaddress", "json", "locale", "lzma", "math", "mmap", "ntpath", "opcode", "pathlib", "pwd",
+    "random", "re", "secrets", "select", "selectors", "shlex", "shutil", "signal", "socket", "string", "struct",
     "subprocess", "tempfile", "textwrap", "threading", "token", "tokenize", "tomllib", "traceback", "typing",
     "urllib", "uuid", "warnings", "weakref", "zlib", "zoneinfo",
 })
