@@ -1027,7 +1027,7 @@ window.fetch=async(url,options={})=>{
   // A wide page uses the pane width; a text page keeps the 1124 px column.
   check(mainBox.width===(main.classList.contains('page-wide')?width:Math.min(width,1124)) &&
    Math.abs(mainBox.left-(width-mainBox.right))<1,'the page uses the shared centered column');
-  check(main.classList.contains('page-wide')===(document.title==='Builds'),'only the Builds page is wide');
+  check(main.classList.contains('page-wide')===['Builds','Alerts'].includes(document.title),'Builds and Alerts use the pane width');
   check(titleBox.x===mainBox.x+32 && headingBox.y===32,'the title starts at the shared column edge');
   const searchField=main.querySelector('[data-review] #list-search');
   const search=searchField?.getBoundingClientRect();

@@ -257,12 +257,13 @@ class MemoryHoverTests(unittest.TestCase):
             "tooltipRows('row:merge-step', data).map(field => field.value)", {"read_at": 200, "walk": [row]}))
 
     def test_step_tooltip_shows_the_merge_group_size(self) -> None:
-        fields = self.merge_step_tooltip(subset="g-fixture/s1", round=1, active=5, merged=0, sent_back=0)
-        self.assertIn("Merge group of 5 changes", fields)
+        fields = self.merge_step_tooltip(subset="g-fixture/s1", round=1, active=5, merged=0, sent_back=0, part="all")
+        self.assertIn("Merge group of 5 changes. This run tests all 5 together.", fields)
 
     def test_step_tooltip_shows_the_bisect_size_and_outcomes(self) -> None:
-        fields = self.merge_step_tooltip(subset="g-fixture/s4", round=3, active=2, merged=1, sent_back=1)
-        self.assertIn("Bisecting 2 of 5 changes: 1 merged, 1 sent back", fields)
+        fields = self.merge_step_tooltip(subset="g-fixture/s4", round=3, active=2, merged=1, sent_back=1, part="search")
+        self.assertIn("Merge group of 5 changes: 1 merged, 1 sent back. "
+                      + "This run tests 2 of the other 3 to find the change that fails.", fields)
 
     def test_build_limits_move_names_and_wait_reasons_to_hover(self) -> None:
         wait = limits_view.WaitGroup(limits_view.WaitWords("1 run waits for space.", "{count} runs wait for space."),
@@ -1307,6 +1308,26 @@ document.querySelector('#result').textContent = JSON.stringify({
         self.assertEqual(building["duration"].get("style"), "--dur-h:127.5;--dur-s:60.0%;--dur-l:55.0%")
         self.assertEqual(testing["duration"].get("style"), "--dur-h:4.0;--dur-s:92.0%;--dur-l:56.0%")
         self.assertIsNone(other["duration"].get("data-dur"))
+
+    def test_running_duration_turns_yellow_at_20_minutes_and_red_after_40_minutes(self) -> None:
+        cases = (
+            (20 * 60 - 1, "--dur-h:105.0;--dur-s:60.0%;--dur-l:55.0%"),
+            (20 * 60, "--dur-h:58.0;--dur-s:88.0%;--dur-l:57.0%"),
+            (40 * 60, "--dur-h:46.0;--dur-s:88.0%;--dur-l:57.0%"),
+            (40 * 60 + 1, "--dur-h:4.0;--dur-s:55.0%;--dur-l:64.0%"),
+        )
+        read_at = 3700
+        data = {"total": 64, "cap": 48, "taken": 4, "read_at": read_at, "waiters": [],
+                "walk": [{"name": f"run at {seconds} seconds", "queued": True, "started_at": read_at - seconds,
+                          "used": 1, "reserved": 0, "counted": 1} for seconds, _ in cases]}
+        rendered = self.page_expression("(renderWalk(data), $('walk').innerHTML)", data, walk=True)
+        root = ElementTree.fromstring(f"<root>{rendered}</root>")
+        for index, (seconds, style) in enumerate(cases):
+            with self.subTest(seconds=seconds):
+                cell = root.find(f".//tr[@data-tip='row:fixture-run-{index}']/td[@class='duration']")
+                assert cell is not None
+                self.assertEqual(cell.get("data-dur"), "")
+                self.assertEqual(cell.get("style"), style)
 
     def test_a_waiting_row_note_shows_only_its_reason_and_the_hover_shows_the_job_start(self) -> None:
         started = "10:14 PST · 1h 10m ago"

@@ -605,7 +605,6 @@ class ConversationPauseTests(ConversationPauseFixture):
         key = review_hold.ProducerBatchKey(str(producer.id))
         config = self.root / "batch-config"
         _ = write_config_fixture(config / "send.conf", "producer_batch_minutes=1")
-        _ = write_config_fixture(config / "idle_update.conf")
         binaries = self.root / "bin"
         binaries.mkdir(exist_ok=True)
         for command in ("systemd-run", "systemctl"):
