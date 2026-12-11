@@ -33,7 +33,6 @@ ALERT = 70
 CONFIG = "launch_watch"
 RECEIVER = "receiver"
 CAPACITY_CODES = frozenset(("daily_limit", "Spot capacity unavailable"))
-ANCHOR_BYTES = 4096
 JOURNAL = "cloud-gate-launches.jsonl"
 PROBLEMS = "aws-launch-problems.json"
 PROBLEMS_LOCK = "aws-launch-problems.lock"
@@ -111,7 +110,8 @@ def _redact(value: object) -> object:
 
 
 def _anchor(descriptor: int, end: int) -> str:
-    size = min(ANCHOR_BYTES, end)
+    """Hash a fixed sample before the journal position."""
+    size = min(4096, end)
     return hashlib.sha256(os.pread(descriptor, size, end - size)).hexdigest()
 
 
