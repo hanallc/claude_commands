@@ -177,7 +177,7 @@ observe_attempt_status() {
         bash "$TEST_BOARD" release "$UNIT_RUN_DIR" impl cargo --pid $$ >/dev/null 2>&1
     fi
     if [[ "${FUNCNAME[1]:-}" == run_step_attempt && "$BASH_COMMAND" == 'buildlog_retry_unstarted_step "$@"' ]]; then
-        printf '%s\\n' "$status" >> "$TEST_ATTEMPT_STATUSES"
+        printf '%s\\n' "$attempt_status" >> "$TEST_ATTEMPT_STATUSES"
     fi
 }
 trap observe_attempt_status DEBUG

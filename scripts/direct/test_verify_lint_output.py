@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from shlex import quote
 import subprocess
 import tempfile
 from typing import final
@@ -40,6 +41,12 @@ buildlog_end() { :; }
 sweep_after_step() { :; }
 '''
 
+    def attempt_functions(self) -> str:
+        return "\n".join(self.function_body(name) for name in (
+            "buildlog_retry_unstarted_step", "without_progress_frames", "buildlog_exec_with_progress",
+            "buildlog_prepare_step_attempt", "buildlog_admit_step_attempt", "buildlog_execute_step_attempt",
+            "buildlog_save_step_attempt", "run_step_attempt", "run_once", "buildlog_resume_step_attempt"))
+
     def test_shell_libraries_use_no_named_descriptor_redirections(self) -> None:
         for path in (SCRIPTS / "lint" / "invoke.sh", VERIFY):
             with self.subTest(path=path):
@@ -55,12 +62,84 @@ sweep_after_step() { :; }
             tee.chmod(0o755)
             for status in (0, 47):
                 with self.subTest(status=status):
-                    script = self.command_stubs() + "\n".join(self.function_body(name) for name in (
-                        "buildlog_retry_unstarted_step", "without_progress_frames", "buildlog_exec_with_progress",
-                        "run_step_attempt", "run_once"))
+                    script = self.command_stubs() + self.attempt_functions()
                     script += f'\nexport PATH="$PWD/bin:$PATH"\nif run_once bash -c "exit {status}"; then result=0; else result=$?; fi\nexit "$result"\n'
                     result = self.shell(script, root)
                     self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+
+    def test_attempt_resumes_after_each_wait_callback(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner = root / "attempt.sh"
+            _ = runner.write_text(self.command_stubs() + self.attempt_functions() + r'''
+LINT_LEFT_QUEUE_STATUS=75
+BUILDLOG_MEM_OUTCOME=Granted BUILDLOG_MEM_WAIT_S=7
+buildlog_step_compiles() { return 0; }
+buildlog_begin() { echo begin; }
+buildlog_release_memory() { echo "release $1"; }
+buildlog_exec() { printf 'run %s\n' "$*"; return 47; }
+buildlog_end() { echo "end $1, waited $BUILDLOG_MEM_WAIT_S"; }
+build_hold_check_local() {
+    if [[ "$TARGET" == admission_hold && ! -f checked ]]; then
+        touch checked
+        return 10
+    fi
+}
+resume_here() {
+    [[ "$attempt_resume" == "$TARGET" && ! -f state ]] || return 0
+    (umask 077; buildlog_save_step_attempt >state)
+    export WAIT_RESUME=$PWD/state CALLBACK_PID=$$
+    printf -v finish '%q %q' "$BASH" "$0"
+    exec "$BASH" "$TEST_WAIT_SCRIPT" --interval "$TEST_INTERVAL" --step 'false' --finish "$finish"
+}
+build_hold_wait_local() { echo "hold $attempt_resume"; resume_here; }
+buildlog_wait_for_memory() { echo memory; resume_here; }
+buildlog_retry_unstarted_step() { echo "retry $attempt_status"; resume_here; }
+if [[ -n "${CALLBACK_PID:-}" ]]; then
+    [[ "$CALLBACK_PID" == "$$" && "$WAIT_END" == "step 1" ]] || exit 99
+    buildlog_resume_step_attempt "$WAIT_RESUME" "${CALLBACK_STATUS:-0}" fake 'two words' ''
+else
+    run_once fake 'two words' ''
+fi
+''', encoding="utf-8")
+            cases: tuple[tuple[str, int, list[str]], ...] = (
+                ("initial_hold", 0, ["begin", "memory"]),
+                ("initial_hold", 75, []),
+                ("memory", 0, []),
+                ("memory", 2, ["release 2"]),
+                ("admission_hold", 0, ["memory"]),
+                ("admission_hold", 75, []),
+                ("retry", 0, ["end 47, waited 7"]),
+                ("retry", 76, []),
+            )
+            for stage, callback_status, after_resume in cases:
+                with self.subTest(stage=stage, callback_status=callback_status):
+                    if (root / "state").exists():
+                        (root / "state").unlink()
+                    if (root / "checked").exists():
+                        (root / "checked").unlink()
+                    wait_script = SCRIPTS / "lib" / "wait.sh"
+                    script = "\n".join((
+                        f"export TARGET={stage} TEST_WAIT_SCRIPT={quote(str(wait_script))}",
+                        f"export TEST_INTERVAL={TEST_HANG_GUARD_SECS} CALLBACK_STATUS={callback_status}",
+                        "exec bash attempt.sh",
+                    ))
+                    result = self.shell(script, root)
+                    self.assertEqual(result.returncode, callback_status or 47, result.stdout + result.stderr)
+                    expected = ["+ fake two words ", "hold initial_hold"]
+                    if stage != "initial_hold":
+                        expected += ["begin", "memory"]
+                    if stage == "admission_hold":
+                        expected += ["release 0", "hold admission_hold"]
+                    if stage == "retry":
+                        expected += ["run fake two words ", "retry 47"]
+                    expected += after_resume
+                    if not callback_status and stage != "retry":
+                        expected += ["run fake two words ", "retry 47",
+                                     f"end 47, waited {14 if stage == 'admission_hold' else 7}"]
+                    self.assertEqual(result.stdout.splitlines(), expected)
+                    self.assertTrue((root / "state").is_file())
+                    self.assertEqual(list(root.glob("lint_invoke.*.log")), [])
 
     def test_clippy_fix_preserves_extra_lints_and_run_status(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
