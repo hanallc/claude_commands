@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 # Report the child PID and keep its exit status after Verify execs.
+verify_wait_interval=0.05
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return; fi
 set -u
+
+owner_pid="" owner_start=""
+if [[ "${1:-}" == --watch-owner ]]; then
+    owner_pid=$2 owner_start=$3
+    shift 3
+fi
 
 status_file=$1
 separate_group=$2
@@ -11,6 +19,7 @@ shift 4
 if [[ "$separate_group" == 1 ]]; then set -m; else set +m; fi
 (
     eval "exec $output_fd>&- $error_fd>&-"
+    if [[ -n "$owner_pid" ]]; then trap - INT QUIT; fi
     exec "$@"
 ) <&0 >&"$output_fd" 2>&"$error_fd" &
 child_pid=$!
@@ -18,6 +27,26 @@ set +m
 printf '%s\n' "$child_pid"
 exec 1>&-
 eval "exec $output_fd>&- $error_fd>&-"
+
+if [[ -n "$owner_pid" ]]; then
+    owner_alive() {
+        local owner_stat
+        local -a owner_fields
+        kill -0 "$owner_pid" &&
+            IFS= read -r owner_stat < "/proc/$owner_pid/stat" || return 1
+        read -r -a owner_fields <<< "${owner_stat##*) }"
+        [[ "${owner_fields[19]:-}" == "$owner_start" && "${owner_fields[0]:-}" != [ZX] ]]
+    }
+    exec {pause_fd}<> <(:)
+    while kill -0 "$child_pid" 2>/dev/null; do
+        if ! owner_alive 2>/dev/null; then
+            kill -TERM %1 2>/dev/null || true
+            break
+        fi
+        read -r -t "$verify_wait_interval" -u "$pause_fd" _ 2>/dev/null || true
+    done
+    exec {pause_fd}<&-
+fi
 
 status=0
 wait "$child_pid" 2>/dev/null || status=$?

@@ -4469,6 +4469,8 @@ exec_verify_wait() {
     local state_file finish stop wait_pid=$2
     local waiter="$VERIFY_START_DIR/../lib/wait.sh"
     [[ -r "$waiter" ]] || return 1
+    local verify_wait_interval
+    source "$VERIFY_START_DIR/verify_wait_child.sh"
     if [[ -z "${VERIFY_WAIT_OWNER_START:-}" ]]; then
         VERIFY_WAIT_OWNER_START=$(verify_wait_owner_start "$$") || return $?
     fi
@@ -4544,7 +4546,7 @@ exec_verify_wait() {
         stop="exec $fd>&-; verify_gate_opened=1; $stop"
     fi
     # A timed read in wait.sh returns nonzero while the child is still active.
-    exec env -u SHELLOPTS "$BASH" "$waiter" --interval 0.05 --pid "$wait_pid" "${start_gate[@]}" \
+    exec env -u SHELLOPTS "$BASH" "$waiter" --interval "$verify_wait_interval" --pid "$wait_pid" "${start_gate[@]}" \
         --on-stop "{ $stop; } 2>/dev/null || true" --finish "$finish"
 }
 
