@@ -816,7 +816,7 @@ Rsync replaces complete files and preserves this host's append files.
 | `interval_seconds` | `3` | Set the interval between readings and the page refresh interval. |
 | `history_days` | `7` | Show this many days of build history and top costs; at least `top_cost_recent_days`. |
 | `swap_rows` | `6` | Show this many of the largest swap users; one line sums the rest. |
-| `report_refresh_seconds` | `300` | Read the history charts and top costs again after this many seconds. |
+| `report_refresh_seconds` | `300` | Refresh the history charts, top costs, and Scheduled runs after this many seconds. Also bound each Scheduled runs systemctl and journalctl call. |
 | `remote_memory_light` / `remote_memory_dark` | `#626a78` / `#a0a8b6` | Color memory bars that do not count against natedev. |
 | `machine_natedev_light` / `machine_natedev_dark` | `#6243a6` / `#bba0ef` | Color the natedev name. |
 | `machine_mac_light` / `machine_mac_dark` | `#526b13` / `#b5ca72` | Color the mac and mac-linux names. |
