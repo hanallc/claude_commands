@@ -104,6 +104,7 @@ class VerifyWaitRecoveryTests(VerifyStepRoutesFixture):
         target = fixture.root / "target"
         _ = target.rename(output)
         target.symlink_to(output)
+        fixture.board.mkdir(exist_ok=True)
         (fixture.board / "test-prompt.txt").touch()
         record, wait = self.run_at_gap(("--session-dir", str(fixture.board), "check", "sample", "--target", "natedev"),
                                        extra={"CODEX_THREAD_ID": ""})
@@ -168,6 +169,34 @@ class VerifyWaitRecoveryTests(VerifyStepRoutesFixture):
         self.assertTrue(claim.is_file())
         self.check_next_call(record)
         self.assertFalse(claim.exists())
+
+    def test_a_dead_placement_wait_removes_the_queue_row(self) -> None:
+        from scripts.build_queue import admission_protocol as wire, admission_service as service
+        from scripts.build_queue.admission_test_support import caller_admission
+
+        self.prepare_repository()
+        fixture = self.fixture
+        admission = caller_admission(fixture, fixture.root, fixture.environment)
+        previous = admission.server.handle_request
+        owners: set[tuple[int, str]] = set()
+
+        def observe(request: wire.Request, connection: service.Connection | service.NoConnection = service.NO_CONNECTION
+                    ) -> list[wire.Reply]:
+            replies = previous(request, connection)
+            if isinstance(request, wire.PlacementRequest):
+                owners.update((row.owner.pid, row.owner.start_time) for row in admission.server.places.values())
+            return replies
+
+        with patch.object(admission.server, "handle_request", side_effect=observe):
+            record, wait = self.run_at_gap(("check", "sample", "--target", "mac"), kind="placement-release",
+                                           extra={"TEST_RUNNER_BUSY_UNTIL": str(fixture.runner_state / "not-free")})
+        owner = int(wait["owner"]), wait["start"]
+        self.assertIn(owner, owners)
+        with admission.loop_turn():
+            _ = admission.server.run_pass()
+            live = {(row.owner.pid, row.owner.start_time) for row in admission.server.places.values()}
+        self.assertNotIn(owner, live)
+        self.check_next_call(record)
 
     def test_a_dead_wait_removes_the_tree_watch(self) -> None:
         self.prepare_repository()

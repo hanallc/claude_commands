@@ -217,7 +217,7 @@ def remove_step(data: dict[str, str]) -> None:
     state.unlink(missing_ok=True)
 
 
-def recorded_path(data: dict[str, str], key: str) -> Path | None:
+def recorded_path(data: dict[str, str], key: str) -> tuple[Path, os.stat_result] | None:
     if not data[key]:
         return None
     path = Path(data[key])
@@ -226,7 +226,7 @@ def recorded_path(data: dict[str, str], key: str) -> Path | None:
     except FileNotFoundError:
         return None
     identity = str(entry.st_dev), str(entry.st_ino)
-    return path if identity == (data.get(f"{key}_device"), data.get(f"{key}_inode")) else None
+    return (path, entry) if identity == (data.get(f"{key}_device"), data.get(f"{key}_inode")) else None
 
 
 def release_board_token(data: dict[str, str]) -> None:
@@ -261,7 +261,8 @@ def prune(data: dict[str, str], boot: str) -> bool:
             key, group = "job", True
         if not stop_process(data, key, group=group):
             raise ValueError(f"Verify child {data[key]} is still stopping")
-    folder = recorded_path(data, "folder")
+    wait_folder = recorded_path(data, "folder")
+    folder = wait_folder[0] if wait_folder is not None else None
     release_mac_claims(data, folder)
     finish_phase_waits(folder, data)
     remove_step(data)
@@ -272,16 +273,19 @@ def prune(data: dict[str, str], boot: str) -> bool:
             Path(waiter + suffix).unlink(missing_ok=True)
     mac_result = recorded_path(data, "mac_result")
     if mac_result is not None:
-        if mac_result.is_dir():
-            mac_result.rmdir()
+        path, entry = mac_result
+        if stat.S_ISDIR(entry.st_mode):
+            path.rmdir()
         else:
-            mac_result.unlink()
+            path.unlink()
     from scripts.lib.build_folders import remove_build_folder
 
     for name in ("tree", "temp", "folder"):
-        path = recorded_path(data, name)
-        if path is not None and not remove_build_folder(path, wait=False):
-            raise ValueError(f"cannot remove the Verify {name} folder")
+        saved = recorded_path(data, name)
+        if saved is not None:
+            path, entry = saved
+            if not remove_build_folder(path, wait=False, expected=entry):
+                raise ValueError(f"cannot remove the Verify {name} folder")
     return True
 
 

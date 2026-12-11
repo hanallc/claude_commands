@@ -1834,9 +1834,17 @@ finish_step_token() {
 
 run() {
     if [[ "${TOKEN_USED:-0}" == 1 ]]; then sync_token_state; fi
-    local held_before=${TOKEN_HELD:-0} status=0
-    if [[ "${VERIFY_WAIT_RESTORING:-0}" == 1 ]]; then held_before=$VERIFY_WAIT_HELD_BEFORE; fi
+    local held_before=${TOKEN_HELD:-0} status=0 resume_coverage=0
+    if [[ "${VERIFY_WAIT_RESTORING:-0}" == 1 ]]; then
+        held_before=$VERIFY_WAIT_HELD_BEFORE
+        if [[ -n "${VERIFY_COVERAGE_TARGET:-}" ]]; then resume_coverage=1; fi
+    fi
     run_step "$@" || status=$?
+    if (( resume_coverage )); then
+        finish_coverage_watch
+        record_coverage_result "$status"
+        VERIFY_COVERAGE_TARGET="" VERIFY_COVERAGE_SOURCE_KEY="" VERIFY_COVERAGE_OWNS_WATCH=0
+    fi
     finish_step_token "$held_before" "$status" || status=$?
     if [[ "${STEP_RECORD_ACTIVE:-0}" == 1 ]] && step_writes_tree "$@"; then
         step_state local_noncompiling
@@ -1855,7 +1863,7 @@ run_step() {
             cancel_tree_run
             : > "$TREE_WATCH_DIR/state.tree_changed.workload"
         fi
-        wait_for_verify_step_group "$RUN_STEP_PID"
+        if [[ -z "${RUN_STEP_SUPERVISOR_PID:-}" ]]; then wait_for_verify_step_group "$RUN_STEP_PID"; fi
         RUN_STEP_PID=""
         if [[ -n "$1" && "${CMD:-}" != doc ]]; then
             VERIFY_COPY_EXECUTED_TREE=$2
@@ -1892,18 +1900,21 @@ run_step() {
     }
     save_verify_step_context() {
         VERIFY_WAIT_STEP=$(declare -p command cargo_index BUILDLOG_VERIFY_POSITION linux_coverage coverage_candidate \
-            VERIFY_WAIT_DIR PINNED_TARGET HANA_GPU_COST_ACTIVE HANA_GPU_LOCAL_LINT HANA_GPU_COST_ARGS \
-            BUILDLOG_VERIFY_VERB BUILDLOG_VERIFY_CALL BUILDLOG_VERIFY_TOTAL BUILDLOG_STEP_PLAN verify_step_numbered \
+            VERIFY_WAIT_DIR PINNED_TARGET HANA_GPU_LOCAL_LINT \
+            BUILDLOG_VERIFY_VERB BUILDLOG_VERIFY_CALL BUILDLOG_VERIFY_TOTAL \
             attempt started step_log monitor LINT_REPAIR_REUSED_GRANT RUN_MEMORY_KILL_RETRY STEP_WRITES_TREE)
     }
     local verify_can_handoff=0
     if [[ -n "${VERIFY_STEP_CONTINUATION:-}" && -n "${VERIFY_ENTRY_SCRIPT:-}" &&
-        "${FUNCNAME[1]:-}" == run && "$BASH_SUBSHELL" == 0 ]]; then
+        ( "${FUNCNAME[1]:-}" == run || -n "${VERIFY_COVERAGE_TARGET:-}" ) && "$BASH_SUBSHELL" == 0 ]]; then
         verify_can_handoff=1
     fi
     local resumed_local_step=0
     if [[ "${VERIFY_WAIT_RESTORING:-0}" == 1 ]]; then
         local VERIFY_COPY_SOURCE=$VERIFY_COPY_SOURCE VERIFY_COPY_TREE=$VERIFY_COPY_TREE VERIFY_COPY_HEAD=$VERIFY_COPY_HEAD
+        local -x BUILDLOG_STEP_PLAN=$BUILDLOG_STEP_PLAN
+        local VERIFY_STEP_NUMBERED=$VERIFY_STEP_NUMBERED HANA_GPU_COST_ACTIVE=$HANA_GPU_COST_ACTIVE
+        local -a HANA_GPU_COST_ARGS=("${HANA_GPU_COST_ARGS[@]}")
         eval "$VERIFY_WAIT_STEP"
         if [[ "$VERIFY_WAIT_KIND" == local-step ]]; then
             VERIFY_WAIT_RESTORING=0
@@ -1934,7 +1945,7 @@ run_step() {
             case "${CMD:-}:${command[cargo_index]:-}" in
                 check:check|lint:clippy|lint:mend)
                     coverage_candidate=1
-                    if [[ "${natedev_followup:-0}" == 1 || -s "${NATEDEV_FOLLOWUP_FILE:-}" ]]; then linux_coverage=1; fi ;;
+                    if [[ "${VERIFY_NATEDEV_FOLLOWUP:-0}" == 1 || -s "${NATEDEV_FOLLOWUP_FILE:-}" ]]; then linux_coverage=1; fi ;;
             esac
             case "${CMD:-}:${command[cargo_index]:-}" in
                 final:nextest) BUILDLOG_VERIFY_POSITION=2 ;;
@@ -1958,7 +1969,7 @@ run_step() {
         local -x BUILDLOG_VERIFY_TOTAL="${VERIFY_STEP_COUNT:-1}"
         export BUILDLOG_VERIFY_POSITION
         local -x BUILDLOG_STEP_PLAN="${BUILDLOG_STEP_PLAN:-}"
-        local verify_step_numbered=0
+        local VERIFY_STEP_NUMBERED=0
         if [[ -n "${BUILDLOG_FIRST_STEP_REQUEST:-}" ]]; then
             if buildlog_step_compiles "$@"; then
                 local STEP_WRITES_TREE=0
@@ -2042,16 +2053,12 @@ run_step() {
                 if [[ "$STEP_RAN_ON_MAC" == 1 ]]; then
                     rm -f "$step_log"
                     if (( coverage_candidate )) && [[ "${LINT_MAC_FIX:-0}" == 0 ]] && needs_natedev_followup; then
-                        local mac_target=$BUILDLOG_TARGET
+                        local VERIFY_COVERAGE_TARGET=$BUILDLOG_TARGET
                         step_state local_noncompiling
                         PLACEMENT_EPISODE="" PLACEMENT_OUTCOME=""
                         status=0
                         judge_coverage_tree "$MAC_COVERAGE_SOURCE_KEY" run_natedev_followup run_step "$@" || status=$?
-                        if (( status == 0 )); then
-                            STEP_PASSED_MAC_TARGET=$mac_target
-                        else
-                            LINT_NATEDEV_FOLLOWUP_STATUS=$status
-                        fi
+                        record_coverage_result "$status"
                         return "$status"
                     fi
                     return 0
@@ -2059,7 +2066,7 @@ run_step() {
                 if [[ "${LINT_MAC_FIX:-0}" == 1 ]]; then rm -f "$step_log"; return "$LINT_LEFT_QUEUE_STATUS"; fi
             fi
             if buildlog_step_compiles "$@"; then
-                if [[ -n "${coverage_source_key:-}" ]]; then require_coverage_source; fi
+                if [[ -n "${VERIFY_COVERAGE_SOURCE_KEY:-}" ]]; then require_coverage_source; fi
                 if [[ "$CMD" == doc ]]; then
                     BUILDLOG_TREE="${DOC_SOURCE_KEY:-$BUILDLOG_TREE}"
                 fi
@@ -2097,7 +2104,9 @@ run_step() {
                 exec {step_ready_fd}< <(
                     if [[ -n "${VERIFY_SESSION_TEMP_FD:-}" ]]; then eval "exec $VERIFY_SESSION_TEMP_FD<&-"; fi
                     [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-                    exec "$BASH" "$VERIFY_START_DIR/verify_wait_child.sh" "$step_result" 1 \
+                    VERIFY_GROUP_WAIT_PY="${VERIFY_SESSION_TEMP_FD:+$PY}" \
+                        VERIFY_GROUP_WAIT_SCRIPT="$BUILD_HELPER_ROOT/direct/verify_temp.py" \
+                        exec "$BASH" "$VERIFY_START_DIR/verify_wait_child.sh" "$step_result" 1 \
                         "$step_stdout_fd" "$step_stderr_fd" "$BASH" "$step_worker"
                 )
                 RUN_STEP_SUPERVISOR_PID=$!
@@ -3150,7 +3159,7 @@ cancel_tree_run() {
         changed_path=$(< "$TREE_WATCH_DIR/state.tree_changed.path")
         if [[ -n "$changed_path" ]]; then changed_path=" ($changed_path)"; fi
     fi
-    if [[ -n "${coverage_source_key:-}" ]]; then
+    if [[ -n "${VERIFY_COVERAGE_SOURCE_KEY:-}" ]]; then
         printf 'verify.sh: the tree changed between the Mac and natedev runs%s.\n' "$changed_path" >&2
     else
         printf 'verify.sh: cancelled — the tree changed while %s ran%s, so this result would be stale. Resubmit the %s when your edits are done.\n' "$CMD" "$changed_path" "$CMD" >&2
@@ -3949,28 +3958,51 @@ require_coverage_source() {
     local current
     current=$(current_coverage_source) || coverage_source_unavailable
     [[ -n "$current" ]] || coverage_source_unavailable
-    [[ "$current" == "$coverage_source_key" ]] || coverage_tree_changed
+    [[ "$current" == "$VERIFY_COVERAGE_SOURCE_KEY" ]] || coverage_tree_changed
 }
 
-judge_coverage_tree() {
-    local coverage_source_key=$1 watch_started=0 status=0
-    shift
-    [[ -n "$coverage_source_key" ]] || coverage_source_unavailable
+start_coverage_watch() {
+    VERIFY_COVERAGE_SOURCE_KEY=$1
+    VERIFY_COVERAGE_OWNS_WATCH=0
+    [[ -n "$VERIFY_COVERAGE_SOURCE_KEY" ]] || coverage_source_unavailable
     if [[ -z "$TREE_WATCH_PID" ]]; then
         start_tree_watch
-        watch_started=1
+        VERIFY_COVERAGE_OWNS_WATCH=1
         [[ -n "$TREE_WATCH_PID" ]] || coverage_source_unavailable
     fi
     require_coverage_source
-    "$@" || status=$?
+}
+
+finish_coverage_watch() {
     require_coverage_source
-    if (( watch_started )); then finish_tree_watch; fi
+    if (( VERIFY_COVERAGE_OWNS_WATCH )); then finish_tree_watch; fi
+}
+
+judge_coverage_tree() {
+    local VERIFY_COVERAGE_SOURCE_KEY VERIFY_COVERAGE_OWNS_WATCH status=0
+    start_coverage_watch "$1"
+    shift
+    "$@" || status=$?
+    finish_coverage_watch
     return "$status"
 }
 
+record_coverage_result() {
+    if (( $1 == 0 )); then
+        STEP_PASSED_MAC_TARGET=$VERIFY_COVERAGE_TARGET
+    else
+        LINT_NATEDEV_FOLLOWUP_STATUS=$1
+    fi
+}
+
 run_natedev_followup() {
+    local restore="" name
+    for name in LOCAL_ONLY LOCAL_REASON STEP_FORCE_MAC LINT_MEMORY_JUDGMENT BUILDLOG_LOCAL_REASON VERIFY_NATEDEV_FOLLOWUP; do
+        restore+=$(declare -p "$name" 2>/dev/null || printf 'unset %s' "$name")$'\n'
+    done
+    local VERIFY_STEP_RESTORE=$restore${VERIFY_STEP_RESTORE:-}
     local LOCAL_ONLY=1 LOCAL_REASON='the package has Linux-only code'
-    local STEP_FORCE_MAC=0 LINT_MEMORY_JUDGMENT=0 natedev_followup=1
+    local STEP_FORCE_MAC=0 LINT_MEMORY_JUDGMENT=0 VERIFY_NATEDEV_FOLLOWUP=1
     local -x BUILDLOG_LOCAL_REASON="$LOCAL_REASON"
     "$@"
 }
@@ -3985,7 +4017,7 @@ route_compiling_step() {
             start_copy_watch
         fi
     }
-    if [[ "${VERIFY_WAIT_RESTORING:-0}" == 1 ]]; then
+    if [[ "${VERIFY_WAIT_RESTORING:-0}" == 1 && "${VERIFY_WAIT_REPAIR_GRANT:-0}" != 1 ]]; then
         route_test || return $?
         finish_route_compiling_step
         return $?
@@ -3994,7 +4026,9 @@ route_compiling_step() {
     STEP_RAN_ON_MAC=0 MAC_PASSED=0
     if [[ "${LINT_REPAIR_PENDING_GRANT:-0}" == 1 ]]; then
         local token_status=0 reason
+        local VERIFY_WAIT_REPAIR_GRANT=1 verify_resume_token=${verify_can_handoff:-0}
         take_local_placement || token_status=$?
+        VERIFY_WAIT_REPAIR_GRANT=0
         LINT_REPAIR_PENDING_GRANT=0
         if (( token_status == 0 )); then
             if reason=$(verify_helper "$VERIFY_START_DIR/../lint/lint_repair_grant.py" \
@@ -4261,7 +4295,7 @@ record_verify_step_plan() {
     if [[ -n "${VERIFY_PLAN_PROGRESS:-}" ]]; then
         printf '%s %s\n' "$VERIFY_PLAN_NUMBER" "$VERIFY_PLAN_TOTAL" > "$VERIFY_PLAN_PROGRESS" || return $?
     fi
-    verify_step_numbered=1
+    VERIFY_STEP_NUMBERED=1
 }
 
 save_verify_wait_state() (
@@ -4361,7 +4395,8 @@ exec_verify_wait() {
             "$BUILDLOG_CALL_ID" "$$" "$VERIFY_WAIT_OWNER_START" "$VERIFY_WAIT_KIND" "$wait_pid" \
             "$child_group" "$child_runner" "${STEP_ASSIGNED_TARGET:-}" "${STEP_ASSIGNED_SETTINGS:-}" \
             "${VERIFY_REPO_ROOT:-$PWD}" "$HOLD_WAIT_DIR" "${PHASE_WAIT_SESSION:-}" "${TREE_WATCH_DIR:-}" \
-            "${STEP_RECORD_PATH:-}" "${STEP_STATE_PATH:-}" "${TOKEN_WAITER_FILE:-}" "${VERIFY_SESSION_STEP_TEMP:-}" \
+            "${STEP_RECORD_PATH:-}" "${STEP_STATE_PATH:-}" "${TOKEN_WAITER_FILE:-}" \
+            "${VERIFY_SESSION_TEMP_FD:+$VERIFY_SESSION_STEP_TEMP}" \
             "${BOARD_DIR:-}" "${BOARD_SLOT:-}" "${MAC_RESULT_FILE:-}") ||
         ! save_verify_wait_state "$state_file"; then
         if [[ -n "$VERIFY_WAIT_HELPER_INPUT" ]]; then
@@ -4378,6 +4413,17 @@ exec_verify_wait() {
     elif [[ "$VERIFY_WAIT_KIND" == local-step ]]; then
         printf -v stop '%q ' "${STEP_RECORD_SCRIPT%/*}/../lib/py" "${STEP_RECORD_SCRIPT%/*}/../lib/process_group.py" "$RUN_STEP_PID"
         stop+=' "${WAIT_END#stopped }"'
+        if [[ "${TOKEN_HELD:-0}" == 1 ]]; then
+            local give_back
+            printf -v give_back '%q ' "$BASH" "$BOARD_HELPER" release "$BOARD_DIR" "$BOARD_SLOT" cargo \
+                --pid "${TOKEN_OWNER_PID:-$$}"
+            stop+="; $give_back >/dev/null"
+            if [[ -n "${TOKEN_WAIT_FILE:-}" ]]; then
+                local returned
+                printf -v returned '%q' "$TOKEN_WAIT_FILE.given_back"
+                stop+=" && : > $returned"
+            fi
+        fi
     else
         printf -v stop '%q ' "${STEP_RECORD_SCRIPT%/*}/../lib/py" "${STEP_RECORD_SCRIPT%/*}/../lib/process_group.py" \
             "$wait_pid" TERM
@@ -4505,9 +4551,9 @@ placement_once() {
         else
             key=$(verify_helper "$BUILD_TARGETS_SCRIPT" source-key --repo-root "$repository") || return $?
         fi
-        if [[ -n "${coverage_source_key:-}" ]]; then
+        if [[ -n "${VERIFY_COVERAGE_SOURCE_KEY:-}" ]]; then
             [[ -n "$key" ]] || coverage_source_unavailable
-            [[ "$key" == "$coverage_source_key" ]] || coverage_tree_changed
+            [[ "$key" == "$VERIFY_COVERAGE_SOURCE_KEY" ]] || coverage_tree_changed
         fi
         VERIFY_COPY_TREE=$tree PLACEMENT_SOURCE_KEY=$key VERIFY_COPY_HEAD=$head
         # A step can still clean up after a new call reuses the wait directory.
@@ -4551,7 +4597,7 @@ placement_once() {
     [[ "${RUN_MEMORY_KILL_RETRY:-0}" == 0 ]] || placement_args+=(--memory-kill-retry)
     [[ "${MAC_ONLY:-0}" == 0 ]] || placement_args+=(--mac-only)
     if [[ -n "${BUILDLOG_FIRST_STEP_REQUEST:-}" ]]; then
-        if (( ${verify_step_numbered:-1} == 0 )); then record_verify_step_plan || return $?; fi
+        if (( ${VERIFY_STEP_NUMBERED:-1} == 0 )); then record_verify_step_plan || return $?; fi
         verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" "${placement_args[@]}" \
             --token none --request-file "$BUILDLOG_FIRST_STEP_REQUEST" -- "${PLACEMENT_COMMAND[@]}"
         return $?
@@ -4568,7 +4614,7 @@ placement_once() {
         local metadata
         metadata=$(verify_helper "$BUILD_TARGETS_SCRIPT" assigned-info --assignment-file "$PLACEMENT_ASSIGNMENT_FILE") || return $?
         IFS=$'\t' read -r STEP_ASSIGNED_SETTINGS STEP_ASSIGNED_PLATFORM PLACEMENT_SESSION <<< "$metadata"
-        if (( ${verify_step_numbered:-1} == 0 )); then record_verify_step_plan || return $?; fi
+        if (( ${VERIFY_STEP_NUMBERED:-1} == 0 )); then record_verify_step_plan || return $?; fi
         return 0
     fi
     [[ -z "${PINNED_TARGET:-}" ]] || placement_args+=(--pinned-refusals)
@@ -4579,7 +4625,7 @@ placement_once() {
     [[ -d "$pending_wait" ]] || mkdir -- "$pending_wait" || return $?
     # An empty file means the client did not return a measurement.
     : > "$wait_result" || return $?
-    if (( ${verify_step_numbered:-1} == 0 )); then record_verify_step_plan || return $?; fi
+    if (( ${VERIFY_STEP_NUMBERED:-1} == 0 )); then record_verify_step_plan || return $?; fi
     # A builtin wait lets the parent handle signals during a service outage.
     local placement_previous_job_pid=${!:-}
     PLACEMENT_CLIENT_ACTIVE=1
@@ -4759,7 +4805,7 @@ route_test() {
         fi
     else
         while IFS=$'\t' read -r name eligibility reason settings platform; do
-            if [[ "$eligibility" == excluded && "$settings" != - && "$platform" == macos && "${natedev_followup:-0}" == 0 ]]; then
+            if [[ "$eligibility" == excluded && "$settings" != - && "$platform" == macos && "${VERIFY_NATEDEV_FOLLOWUP:-0}" == 0 ]]; then
                 BUILDLOG_MAC=declined
                 if [[ "$LOCAL_ONLY" == 0 && "$MAC_ONLY" == 0 ]]; then
                     BUILDLOG_MAC_REASON=$reason
@@ -4876,8 +4922,8 @@ route_test() {
             fi
             return "$token_status"
         fi
-        local runner_status=0 TOKEN_RENEWER_PID=""
-        if (( ! resuming_mac )); then
+        local runner_status=0 TOKEN_RENEWER_PID=${TOKEN_RENEWER_PID:-}
+        if (( ! resuming_mac && ! resuming_token )); then
             if [[ "${TOKEN_USED:-0}" == 1 ]]; then
                 verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" report-prerequisite --assignment-file "$PLACEMENT_ASSIGNMENT_FILE" \
                     --token after-grant >/dev/null || return $?
@@ -4932,11 +4978,16 @@ route_test() {
                     continue
                 fi
             fi
-            if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 1 ]]; then
-                acquire_token local || return $?
-                record_token_wait
-                start_token_renewer || pinned_target_refuse 'the cargo token expired before local lint'
+        fi
+        if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 1 && "$resuming_mac" == 0 ]]; then
+            local verify_resume_token=${verify_can_handoff:-0}
+            if [[ "$verify_resume_token" == 1 ]]; then
+                VERIFY_WAIT_ROUTE=$(declare -p last_decline wait_reason wait_holder refresh_source)
+                VERIFY_WAIT_ADMISSION=$admission
             fi
+            acquire_token local || return $?
+            record_token_wait
+            start_token_renewer || pinned_target_refuse 'the cargo token expired before local lint'
         fi
         if [[ "${verify_can_handoff:-0}" == 1 ]]; then
             VERIFY_WAIT_ROUTE=$(declare -p last_decline wait_reason wait_holder refresh_source)
@@ -6593,7 +6644,7 @@ run_lint_judgment() {
         start_tree_watch
         local status=0
         VERIFY_STEP_CONTINUATION=finish_clippy_repair_judgment \
-            invoke_judging_clippy --workspace --all-targets --all-features || status=$?
+            invoke_judging_clippy --workspace --all-targets --all-features --keep-going || status=$?
         finish_clippy_repair_judgment "$status"
     }
 
@@ -6624,18 +6675,50 @@ run_lint_judgment() {
 
 
 judge_formatted_mac_fix() {
-    # The fix pass judged the Mac copy before natedev formatted the returned files.
-    local PINNED_TARGET=$1 LINT_MAC_FIX=0
-    lint_compile_judgment || return $?
-    PINNED_TARGET="" run_natedev_followup lint_compile_judgment
+    local VERIFY_COVERAGE_SOURCE_KEY VERIFY_COVERAGE_OWNS_WATCH
+    local LINT_FORMATTED_COVERAGE_SIDE=mac LINT_FORMATTED_COVERAGE_TARGET=$2
+    local LINT_FORMATTED_SAVED_TARGET=$PINNED_TARGET
+    start_coverage_watch "$1"
+    lint_compile_judgment
+}
+
+run_formatted_coverage_step() {
+    local PINNED_TARGET="" LINT_MAC_FIX=0
+    if [[ "$LINT_FORMATTED_COVERAGE_SIDE" == mac ]]; then
+        PINNED_TARGET=$LINT_FORMATTED_COVERAGE_TARGET
+        "$@"
+    else
+        run_natedev_followup "$@"
+    fi
 }
 
 lint_compile_judgment() {
-    local mend_status=0 clippy_status=0
-    invoke_mend --workspace --fail-on-warn "${FEATURE_FLAGS[@]}" || mend_status=$?
-    invoke_clippy --workspace --all-targets --all-features || clippy_status=$?
-    if (( mend_status != 0 )); then return "$mend_status"; fi
-    return "$clippy_status"
+    local status=0
+    VERIFY_STEP_CONTINUATION=finish_formatted_coverage_mend \
+        run_formatted_coverage_step invoke_mend --workspace --fail-on-warn "${FEATURE_FLAGS[@]}" || status=$?
+    finish_formatted_coverage_mend "$status"
+}
+
+finish_formatted_coverage_mend() {
+    local LINT_FORMATTED_MEND_STATUS=$1 status=0
+    VERIFY_STEP_CONTINUATION=finish_formatted_coverage_clippy \
+        run_formatted_coverage_step invoke_clippy --workspace --all-targets --all-features || status=$?
+    finish_formatted_coverage_clippy "$status"
+}
+
+finish_formatted_coverage_clippy() {
+    local status=$1
+    if (( LINT_FORMATTED_MEND_STATUS != 0 )); then status=$LINT_FORMATTED_MEND_STATUS; fi
+    if (( status == 0 )) && [[ "$LINT_FORMATTED_COVERAGE_SIDE" == mac ]]; then
+        LINT_FORMATTED_COVERAGE_SIDE=natedev
+        lint_compile_judgment
+        return
+    fi
+    finish_coverage_watch
+    (( status == 0 )) || exit "$status"
+    PINNED_TARGET=$LINT_FORMATTED_SAVED_TARGET
+    VERIFY_COVERAGE_SOURCE_KEY="" VERIFY_COVERAGE_OWNS_WATCH=0
+    record_formatted_mac_fix
 }
 
 # The Mac runs mend --fix and then clippy on its copy in one run. offload.py
@@ -6670,8 +6753,13 @@ run_mac_lint_fix() {
         if (( LINT_MAC_FIX_FOLLOWUP )); then
             local source
             source=$(current_coverage_source) || coverage_source_unavailable
-            judge_coverage_tree "$source" judge_formatted_mac_fix "$LINT_MAC_FIX_TARGET" || exit "$?"
+            judge_formatted_mac_fix "$source" "$LINT_MAC_FIX_TARGET"
+            return
         fi
+        record_formatted_mac_fix
+    }
+
+    record_formatted_mac_fix() {
         if [[ -n "${RUN_LOG}" ]]; then set_verdict_keys; fi
         echo 'verify.sh: the Mac fix pass passed; the worktree has its files.'
         finish_held_lint
