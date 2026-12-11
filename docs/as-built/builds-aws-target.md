@@ -483,9 +483,10 @@ It validates changed rows and checks all rules that use more than one row.
 It reuses the launch index when the journal version matches.
 The reader compares up to 4 KiB from the end of the cached journal with the same bytes in the file.
 It reads only new journal rows when that check passes.
-It checks the ledger stamp from the snapshot used for the decision.
+It checks the file stamps for the ledger, launch journal, bills, and saved Spot prices.
 It refuses a booking if the cost files change during the check.
-It reuses closed gate prices and compute intervals for the retired builder when their inputs match.
+It reuses closed gate prices while their pricing inputs match.
+It reuses compute intervals for the retired builder while its inputs match.
 It recalculates the current booking, open charges, and bill eligibility for each request.
 The worker reads launch history again before it checks a start or saves costs.
 The worker keeps AWS CLI call times in memory, including times for failed calls.

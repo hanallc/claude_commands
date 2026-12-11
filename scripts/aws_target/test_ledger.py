@@ -169,6 +169,29 @@ class LedgerTests(CostFixture):
                                              expected)
         self.assertGreater(len(decisions), 1)
 
+    def test_spending_memory_uses_the_new_saved_spot_price_for_a_closed_gate(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        self.costs({'daily_limit_usd': '1.5'})
+        today = self.start + 86400
+        self.write_complete_bill_fixture(ledger.ChargeRead('2026-01-15', today, self.start, today,
+            Decimal('.1'), Decimal(0), Decimal(0)))
+        closed = ledger.GateReservation('closed', today, today + 3600, Decimal('3'), Decimal(0),
+            ledger.GateTerminated(today + 3600, 'fixture'), 'm7a.8xlarge', region='us-east-2')
+        with self.book.transaction() as state:
+            state.gate_reservations.append(closed)
+        now = today + 7200
+        offered = ledger.GateReservation('preview', now, now + 3600, Decimal('.25'), Decimal(0),
+                                         instance_type='m7a.8xlarge', region='us-east-2')
+        price = ledger.RegionalSpotPrice('us-east-2', 'us-east-2a', 'm7a.8xlarge', Decimal('.25'), now)
+        reader = ledger.GateSpendingReader(self.state)
+        ledger.write_spot_prices(self.state, (price,))
+        self.assertEqual(reader.gate_booking_refusal(reader.read_snapshot(), self.settings, offered), '')
+
+        ledger.write_spot_prices(self.state, (replace(price, usd_per_hour=Decimal('2')),))
+        self.assertEqual(self.book.gate_booking_refusal(self.book.read_snapshot(), self.settings, offered), 'daily_limit')
+        self.assertEqual(reader.gate_booking_refusal(reader.read_snapshot(), self.settings, offered), 'daily_limit')
+
     def test_spending_memory_follows_bill_changes_launch_appends_and_shorter_replacements(self) -> None:
         start = self.start
         today = start + 86400
