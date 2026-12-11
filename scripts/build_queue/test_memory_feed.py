@@ -7351,11 +7351,15 @@ const refresh = createPageRefresh(tick);
                     + f"; room {room:.1f} GiB{shortfall}")
 
     def lane_limits_page(self, *, gpu_slots: str = "3", mac_rules_unavailable: bool = False,
-                         aws_gpu_running: bool = False) -> memory_feed.MemoryPage:
+                         aws_gpu_running: bool = False, target_switches: bool = False) -> memory_feed.MemoryPage:
         names = ("claude_commands", "hana", "cargo-liner", "bevy_brp", "nateroids", "obsidian_knife")
         settings = conf.path("build_targets")
         original = settings.read_bytes() if settings.exists() else None
-        _ = settings.write_text("lanes.natedev.cargo-liner=0\nlanes.natedev.claude_commands=1\n"
+        switches = ("enabled.hana-gpu=on\nenabled.natedev=on\nenabled.mac=on\nenabled.mac-linux=off\n"
+                    + "enabled.claude-aws=on\nlanes.mac-linux.claude_commands=1\nlanes.hana-gpu.hana=4\n"
+                    + "# whole: 0..1\nlanes.mac.hana=1\n"
+                    if target_switches else "")
+        _ = settings.write_text(switches + "lanes.natedev.cargo-liner=0\nlanes.natedev.claude_commands=1\n"
             + "lanes.natedev.hana=1\nlanes.natedev.bevy_brp=99\n"
             + f"lanes.natedev.hana.gpu_tests={gpu_slots}\nlanes.claude-aws.claude_commands=8\n"
             + "lanes.hana-gpu.hana.gpu_tests=4\nlanes.natedev.nateroids.mac=5\n")
@@ -7429,6 +7433,8 @@ const refresh = createPageRefresh(tick);
                         "bevy_brp": ("lanes.natedev.bevy_brp", "99", "0", None),
                         "hana": ("lanes.natedev.hana", "1", "0", None),
                         "hana GPU tests": ("lanes.natedev.hana.gpu_tests", "3", "0", None)},
+            "mac": {},
+            "mac_linux": {},
             "aws": {"claude_commands": ("lanes.claude-aws.claude_commands", "8", "0", None),
                     "hana GPU tests": ("lanes.hana-gpu.hana.gpu_tests", "4", "0", None)},
         })
@@ -7452,19 +7458,22 @@ const refresh = createPageRefresh(tick);
             self.addCleanup(path.write_bytes, path.read_bytes())
         else:
             self.addCleanup(path.unlink, missing_ok=True)
-        _ = write_config_fixture(path, "lanes.natedev.hana.gpu_tests=4\n")
-        with (mock.patch.object(limits_view, "lane_settings", wraps=limits_view.lane_settings) as make_map,
+        _ = write_config_fixture(path, "enabled.natedev=off\nlanes.natedev.hana.gpu_tests=4\n")
+        with (mock.patch.object(limits_view, "lane_table_settings", wraps=limits_view.lane_table_settings) as make_map,
               mock.patch.object(conf, "read", wraps=conf.read) as read):
-            first = memory_feed.read_lane_settings()
-            self.assertIs(memory_feed.read_lane_settings(), first)
+            first = memory_feed.read_lane_table_settings()
+            self.assertIs(memory_feed.read_lane_table_settings(), first)
+            self.assertEqual(first.switches["natedev"].value, "off")
+            self.assertEqual(first.quotas["natedev"][limits_view.HANA_GPU_TESTS], "4")
             make_map.assert_called_once()
             read.assert_called_once()
-            _ = write_config_fixture(path, "lanes.natedev.hana.gpu_tests=3\n")
-            second = memory_feed.read_lane_settings()
-            self.assertEqual(second["natedev"][limits_view.HANA_GPU_TESTS].value, "3")
+            _ = write_config_fixture(path, "enabled.natedev=on\nlanes.natedev.hana.gpu_tests=3\n")
+            second = memory_feed.read_lane_table_settings()
+            self.assertEqual(second.switches["natedev"].value, "on")
+            self.assertEqual(second.edits["natedev"][limits_view.HANA_GPU_TESTS].value, "3")
             self.assertEqual(make_map.call_count, 2)
             path.unlink()
-            self.assertEqual(memory_feed.read_lane_settings(), {})
+            self.assertEqual(memory_feed.read_lane_table_settings(), limits_view.LaneTableSettings())
 
     def test_build_limits_disables_an_invalid_live_value(self) -> None:
         limits = self.lane_limits_page(gpu_slots="-1").get("build_limits")
@@ -10513,6 +10522,7 @@ def write_browser_fixture(folder: Path) -> None:
             base, explanation=replace(base.explanation, room=missing_room))
         pages: dict[str, object] = {}
         pages["lane_limits"] = json.loads(memory_feed.page_json(fixture.lane_limits_page()))
+        pages["lane_target_switches"] = json.loads(memory_feed.page_json(fixture.lane_limits_page(target_switches=True)))
         pages["lane_limits_gpu_active"] = json.loads(memory_feed.page_json(
             fixture.lane_limits_page(gpu_slots="0", aws_gpu_running=True)))
         pages["lane_limits_mac_unavailable"] = json.loads(memory_feed.page_json(

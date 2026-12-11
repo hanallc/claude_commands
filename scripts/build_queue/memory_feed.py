@@ -4045,25 +4045,25 @@ def tool_group_children(path: Path) -> list[Path]:
         return []
 
 
-def read_lane_settings() -> dict[str, dict[str, limits_view.LaneSetting]]:
-    """Reuse the cell map until the live file changes."""
+def read_lane_table_settings() -> limits_view.LaneTableSettings:
+    """Reuse the switches and quotas until the live file changes."""
     path = conf.path(limits_view.LANE_SETTINGS_DOCUMENT)
     stamp = conf.file_stamp(path)
     if isinstance(stamp, conf.ConfigurationStamp):
         try:
-            return configured_lane_settings(path, stamp)
+            return configured_lane_table_settings(path, stamp)
         except conf.Unusable:
             pass
-    return {}
+    return limits_view.LaneTableSettings()
 
 
 @lru_cache(maxsize=1)
-def configured_lane_settings(path: Path, stamp: conf.ConfigurationStamp) -> dict[str, dict[str, limits_view.LaneSetting]]:
+def configured_lane_table_settings(path: Path, stamp: conf.ConfigurationStamp) -> limits_view.LaneTableSettings:
     """Build the map from the stamped version of the live file."""
     config = conf.read(path, load=conf.read_bytes)
     if config.stamp != stamp or not isinstance(config.settings, dict):
         raise conf.Unusable("The lane settings file is unavailable or changed during the read.")
-    return limits_view.lane_settings(config)
+    return limits_view.lane_table_settings(config)
 
 
 def direct_test_time_limit_seconds() -> float | None:
@@ -5994,12 +5994,12 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     }
     if limit_source is not None:
         lane_read_at = time.time()
-        settings = read_lane_settings()
+        settings = read_lane_table_settings()
         page["build_limits"] = limits_view.build_limits(parsed, snapshots, visible_waits, limit_cloud_names,
             {session: identity.owner_text for session, identity in labels.items()}, limit_source(parsed), zone, mac=mac,
             facts=machine_facts.read_facts(machine_facts.state_path()), cap_bytes=None if missing else ram["cap_bytes"],
             hana_gpu_running=any(row.get("assignment_target") == "hana-gpu" for row in work_rows),
-            settings=settings, lane_read_at=lane_read_at)
+            settings=settings.edits, lane_read_at=lane_read_at, table_settings=settings)
     shown_move_ids = {row["move"].row_id for row in waiting_rows if "move" in row}
     if (any(move_members[row_id].movable for row_id in shown_move_ids)
             and matched_move_ids == move_members.keys()
