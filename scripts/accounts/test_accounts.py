@@ -18,6 +18,7 @@ from scripts.whoami.note_file import note_name
 
 import ast
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import io
 from importlib import import_module
 import base64
@@ -36,11 +37,11 @@ import tempfile
 import time
 import unittest
 import urllib.request
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
 from dataclasses import FrozenInstanceError, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from collections.abc import Callable, Generator, Iterator
-from threading import Barrier, Event
+from threading import Barrier, Event, get_ident
 from types import SimpleNamespace
 from typing import BinaryIO, Literal, NotRequired, Protocol, Self, TextIO, TypedDict, cast, final, override
 from uuid import UUID
@@ -76,6 +77,46 @@ from scripts.whoami import run_out
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 MODELS_RESOLVER_PATH = os.environ.get("PATH", os.defpath)
+
+
+@contextmanager
+def observe_claim_lock_attempt() -> Generator[Event]:
+    """Signal when the worker reaches the claim lock."""
+    attempted = Event()
+    holder = get_ident()
+    flock = fcntl.flock
+    claim_lock = moves.latest_request_path("").parent.with_name("latest-requests.lock").stat()
+
+    def record(descriptor: int | BinaryIO | TextIO, mode: int) -> None:
+        fileno = descriptor if isinstance(descriptor, int) else descriptor.fileno()
+        if get_ident() == holder or not mode & fcntl.LOCK_EX or not os.path.samestat(os.fstat(fileno), claim_lock):
+            flock(descriptor, mode)
+        elif mode & fcntl.LOCK_NB:
+            try:
+                flock(descriptor, mode)
+            finally:
+                attempted.set()
+        else:
+            attempted.set()
+            flock(descriptor, mode)
+
+    with patch.object(fcntl, "flock", new=record):
+        yield attempted
+
+
+def run_with_claim_lock_contention[Result](operation: Callable[[], Result]) -> Result:
+    with ThreadPoolExecutor(1) as pool:
+        with moves.claim_lock(), observe_claim_lock_attempt() as attempted:
+            work = pool.submit(operation)
+            reached_lock = attempted.wait(5)
+            if reached_lock:
+                with suppress(TimeoutError):
+                    _ = work.exception(timeout=2)
+        result = work.result(timeout=5)
+        if not reached_lock:
+            raise AssertionError(f"The worker did not attempt the claim lock. Result is {result!r}.")
+        return result
+
 
 send_role_map_command = role_map.ssh_role_map
 start_session_counts_fetch = cast(Callable[[], bool], getattr(accounts, "_start_session_counts_fetch"))
@@ -4506,6 +4547,20 @@ class AccountsTests(unittest.TestCase):
                             self.assertEqual(result, (0, f"{member.name}: already on claude1\n", ""))
                             checked.assert_not_called()
                             moved.assert_not_called()
+
+        with self.subTest(contended_claim_cleanup=True):
+            _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "waits.conf", "lock.seconds=1\n")
+            _ = (self.root / "staff.json").write_text(staff.StaffSnapshot((runner, unit)).encode(), encoding="utf-8")
+            listed_unit = replace(owner, session_id=str(unit.current_session), name=unit.name, kind="unit")
+            moves.write_latest_request(listed_unit.session_id,
+                moves.LatestMoveRequest("older-move", "claude2", owner=moves.own_claim_owner()))
+            with (patch.object(inventory, "listing", return_value=[listed_unit]),
+                  patch.object(role_map, "is_role_map_host", return_value=True)):
+                result = run_with_claim_lock_contention(lambda: self.run_cli("move", unit.name, "claude1"))
+                pin = moves.member_pin(unit.id, "units", test_pin=False)
+            self.assertEqual(result, (0, f"{unit.name}: already on claude1\n", ""))
+            self.assertEqual(pin, note_file.NumberedAccountLabel("claude", 1))
+            self.assertIsInstance(moves.read_latest_request(listed_unit.session_id), moves.NoLatestMoveRequest)
 
     def swap_accounts(self) -> Path:
         self.login_directory("claude1", "swap-one@example.invalid")

@@ -4605,6 +4605,7 @@ def _begin_move_progress(batch: MoveBatch, record: StaffSnapshot, entries: Mappi
             isinstance(batch.intent, moves.SelectedGroupMove) and batch.intent.initial_batch):
         try:
             saved = moves.read_tracked_move(batch.request_id).progress
+            moves.record_saved_move_state()
             progress = saved if isinstance(batch.origin, DetachedMoveRequest) else replace(
                 progress, started=saved.started, previous_selection=saved.previous_selection or previous,
                 staged_revision=saved.staged_revision)
@@ -4865,8 +4866,11 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
         with ExitStack() as scope:
             if isinstance(intent, moves.SelectedGroupMove):
                 _ = scope.enter_context(accounts.keep_group_batch_registered(intent.group, batch.request_id))
+            _ = scope.enter_context(moves.track_move_saves())
+            if (isinstance(intent, moves.SelectedGroupMove) or isinstance(request, DetachedMoveRequest)
+                    or batch.preserves_saved_request()):
+                moves.record_saved_move_state()
             _begin_move_progress(batch, record, entries, cause, why)
-            _ = scope.enter_context(moves.saved_move_state())
             for session, refusal in batch.results.items():
                 _write_move_progress(batch, session, refusal)
             eligible = [session for session in selected if session not in batch.results]

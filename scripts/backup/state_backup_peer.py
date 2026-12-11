@@ -499,7 +499,7 @@ def _admitted_export_claim(operation: str, members: tuple[staff.StaffId, ...]) -
     """Read the admitted claim generation for each export member."""
     _check_recovery_members(members)
     claims: dict[staff.StaffId, int] = {}
-    with moves.claim_lock():
+    with moves.saved_move_state(), moves.claim_lock():
         for member in members:
             admitted = moves.read_member_move_claims(member).admitted
             if (not isinstance(admitted, moves.MemberMoveClaim) or admitted.request.operation != operation
@@ -1005,7 +1005,7 @@ def _restore_run_artifacts(recovery: VerifiedRecovery, run: Path, paths: Mapping
 def _check_recovery_claims(operation: str, generations: Mapping[staff.StaffId, int]) -> frozenset[staff.StaffId]:
     """Check the generations and return the members without admitted claims."""
     no_claim: set[staff.StaffId] = set()
-    with moves.claim_lock():
+    with moves.saved_move_state(), moves.claim_lock():
         for member, generation in generations.items():
             claims = moves.read_member_move_claims(member)
             if claims.generation != generation:
@@ -1198,7 +1198,7 @@ def _matches_switch_rollback(row: staff.StaffRow, operation: str, source: staff.
 
 def _switch_recovery_claim(row: staff.StaffRow, destination: staff.StaffId, proof: staff.NativeOwnerStart
                            ) -> moves.MemberMoveClaim:
-    with moves.claim_lock():
+    with moves.saved_move_state(), moves.claim_lock():
         claim = moves.read_member_move_claims(row.id).admitted
     if (isinstance(claim, moves.MemberMoveClaim) and claim.request.driver is moves.ProfileFamilyMove.SWITCH
             and _matches_switch_destination(row, claim.request.operation, destination, proof=proof)):

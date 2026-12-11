@@ -724,7 +724,7 @@ def admit_authority_member_move(member: staff.StaffId, admission: AccountSelecti
         result = role_map.ssh_role_map(("member-pin-write", member, admission.group, request.account, "test-role", "admit",
                                        request.operation, request.revision, source, identity)).strip()
         return int(result)
-    with _member_selection_lock() as path, claim_lock():
+    with _member_selection_lock() as path, saved_move_state(), claim_lock():
         claims = read_member_move_claims(member)
         prior = claims.admitted
         if isinstance(prior, MemberMoveClaim) and prior.request.operation == request.operation:
@@ -2599,6 +2599,7 @@ def write_move_progress(record: TrackedMove) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with file_lock.exclusive(path.parent / ".lock"):
         _write_move_progress(record, path)
+        record_saved_move_state()
 
 
 def finish_move_progress(record: TrackedMove) -> None:
@@ -3055,24 +3056,46 @@ def _claim_lock_descriptor() -> Generator[int]:
         os.close(descriptor)
 
 
-_move_state_saved = ContextVar("move_state_saved", default=False)
+class MoveSaveState(Enum):
+    UNTRACKED = "no tracked move"
+    UNSAVED = "the move has saved no state"
+    SAVED = "the move has saved state"
+
+
+_move_save_state = ContextVar("move_save_state", default=MoveSaveState.UNTRACKED)
+
+
+@contextmanager
+def track_move_saves() -> Generator[None]:
+    """Track the first saved state of a move."""
+    state = _move_save_state.get()
+    token = _move_save_state.set(MoveSaveState.UNSAVED if state is MoveSaveState.UNTRACKED else state)
+    try:
+        yield
+    finally:
+        _move_save_state.reset(token)
+
+
+def record_saved_move_state() -> None:
+    if _move_save_state.get() is MoveSaveState.UNSAVED:
+        _ = _move_save_state.set(MoveSaveState.SAVED)
 
 
 @contextmanager
 def saved_move_state() -> Generator[None]:
     """Wait through claim lock contention for an operation with saved state."""
-    token = _move_state_saved.set(True)
+    token = _move_save_state.set(MoveSaveState.SAVED)
     try:
         yield
     finally:
-        _move_state_saved.reset(token)
+        _move_save_state.reset(token)
 
 
 @contextmanager
 def claim_lock() -> Generator[None]:
     """Make each read, check and write of the latest-request files one atomic step."""
     with _claim_lock_descriptor() as descriptor:
-        if _move_state_saved.get():
+        if _move_save_state.get() is MoveSaveState.SAVED:
             fcntl.flock(descriptor, fcntl.LOCK_EX)
         else:
             limit = waits.read(waits.WaitKind.LOCK)
@@ -3303,6 +3326,7 @@ def _save_hand_queue(identity: str, queued: dict[str, ClaimOwner]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         write_text_atomic(path, json.dumps({request: (owner.pid, owner.start) for request, owner in queued.items()}),
                           new_file_mode=0o600)
+        record_saved_move_state()
     else:
         path.unlink(missing_ok=True)
 
@@ -3340,6 +3364,7 @@ def _save_hand_retries(identity: str, retries: dict[str, SavedMoveRequestKey]) -
         fields = {batch_id: (retry.request_id, retry.target, retry.explicit_group_scope)
                   for batch_id, retry in retries.items()}
         write_text_atomic(path, json.dumps(fields), new_file_mode=0o600)
+        record_saved_move_state()
     else:
         path.unlink(missing_ok=True)
 
@@ -3352,6 +3377,7 @@ def queue_hand_move(identity: str, request_id: str, owner: ClaimOwner, *,
         queued = _hand_queue(identity)
         retries = _hand_retries(identity)
         if request_id in queued:
+            record_saved_move_state()
             return retries.get(request_id, _NO_SAVED_MOVE_RETRY)
         current = {batch_id: key for batch_id, key in retries.items() if batch_id in queued}
         if isinstance(retry, SavedMoveRequestKey):
@@ -3527,6 +3553,7 @@ def write_latest_request(native_session: str, request: LatestMoveRequest, *, nam
         fields["generation"] = (previous if same_owner and previous and isinstance(previous, str)
                                 and saved.get("request_id") == request.request_id else uuid4().hex)
     write_text_atomic(path, json.dumps(fields), new_file_mode=0o600)
+    record_saved_move_state()
 
 
 def _read_move_request(path: Path) -> PendingMoveRequest | NoLatestMoveRequest:

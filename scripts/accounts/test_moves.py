@@ -18,7 +18,7 @@ import time
 import unittest
 from collections.abc import Callable, Generator, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, redirect_stdout, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -31,7 +31,8 @@ from uuid import uuid4
 
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.accounts.move_test_support import write_claude_move_credentials
-from scripts.accounts import accounts, moves, pane_moves, role_map, worker_names
+from scripts.accounts import accounts, moves, next_moves, pane_moves, role_map, worker_names
+from scripts.accounts.test_accounts import observe_claim_lock_attempt, run_with_claim_lock_contention
 from scripts.herdr import herdr, herdr_types, pane_launch, worker_panes
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib import file_lock, machines, models_registry, operation_deadline, process_start as process_probe, unit_runs
@@ -51,29 +52,6 @@ from scripts.whoami.account_test_support import create_claude_account, write_cod
 if TYPE_CHECKING:
     from scripts.accounts.test_accounts import PaneWorkerMoveTests
     from scripts.accounts.test_stop_move import StopMoveTests
-
-
-@contextmanager
-def observe_claim_lock_attempt() -> Generator[threading.Event]:
-    """Signal when the worker reaches the claim lock."""
-    attempted = threading.Event()
-    holder = threading.get_ident()
-    flock = fcntl.flock
-
-    def record(descriptor: int, mode: int) -> None:
-        if threading.get_ident() == holder or not mode & fcntl.LOCK_EX:
-            flock(descriptor, mode)
-        elif mode & fcntl.LOCK_NB:
-            try:
-                flock(descriptor, mode)
-            finally:
-                attempted.set()
-        else:
-            attempted.set()
-            flock(descriptor, mode)
-
-    with patch.object(fcntl, "flock", new=record):
-        yield attempted
 
 
 def hold_past_claim_limit(attempted: threading.Event, work: Future[None]) -> None:
@@ -205,6 +183,78 @@ class GroupMoveLockTests(unittest.TestCase):
                     _ = queued.result(timeout=5)
         self.assertIs(moves.read_member_move_claims(member).pending, moves.NoPendingMemberMove.NONE)
         self.assertEqual(moves.queue_member_move(member, request).pending, request)
+
+    def test_authority_admission_waits_after_the_worker_saves_its_request(self) -> None:
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "waits.conf", "lock.seconds=1\n")
+        member = self.add_director("i1716-gomez-4-authority-admission")
+        with patch.object(role_map, "is_role_map_host", return_value=True):
+            revision = moves.member_move_revision("units")
+            request = moves.MemberMoveRequest(uuid4().hex, revision, "claude2")
+            _ = moves.queue_member_move(member, request)
+            admission = moves.AccountSelectionAdmission("units")
+            generation = run_with_claim_lock_contention(
+                lambda: moves.admit_authority_member_move(member, admission, request, "claude1"))
+        claim = moves.read_member_move_claims(member).admitted
+        assert isinstance(claim, moves.MemberMoveClaim), claim
+        self.assertEqual((claim.request, claim.generation), (request, generation))
+
+    def test_hand_move_keeps_the_claim_limit_when_progress_cannot_save(self) -> None:
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "waits.conf", "lock.seconds=1\n")
+        identity = self.add_director("director")
+        with (patch.object(herdr, "shared_session", return_value="fixture"),
+              patch.object(pane_record, "read_strict", return_value={}),
+              patch.object(moves, "write_move_progress", side_effect=PermissionError("Fixture progress write failed.")),
+              patch.object(stop_resume, "_prepare_move", return_value=stop_results.SessionNotFound(identity)),
+              patch.object(stop_resume, "_alert_pending_moves"),
+              ThreadPoolExecutor(1) as pool):
+            with moves.claim_lock(), observe_claim_lock_attempt() as attempted:
+                work = pool.submit(stop_resume.move_sessions, [identity], "claude2", why="fixture", user_command=True)
+                self.assertTrue(attempted.wait(5))
+                outcome, = work.result(timeout=2)
+        assert isinstance(outcome, stop_results.StopFailed), outcome
+        self.assertIn("Waited 1 seconds for the move claim lock", outcome.reason)
+        self.assertFalse(moves.move_holds_session(identity))
+
+    def test_remote_queue_admission_waits_for_the_profile_claim(self) -> None:
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "waits.conf", "lock.seconds=1\n")
+        registry = self.staff_file.parent / "pilot.conf"
+        registry.touch()
+        now = datetime.now(timezone.utc)
+        entry = next_moves.ProfileNextMove("remote-retry", registry, moves.ProfileMoveScope("unit"),
+            moves.ProfileMoveTarget("sol", "high", "codex2"), "codex", next_moves.TargetReset(now), now,
+            registry_host="mac")
+        request = entry.controller_request
+        inputs = moves.profile_submission_inputs(entry.scope, entry.target)
+        with moves.claim_profile_submission(request, inputs, "preview", "{}"):
+            pass
+        with patch.object(role_map, "is_role_map_host", return_value=True):
+            next_moves.add_profile_next_move(entry)
+
+        def authority(arguments: tuple[str, ...]) -> str:
+            with patch.object(role_map, "is_role_map_host", return_value=True):
+                if arguments == ("next-read",):
+                    return next_moves.read_next_move_log_text()
+                self.assertEqual(accounts.main(list(arguments)), 0)
+                return ""
+
+        def apply(preview: str, request_id: str, *, admission: AbstractContextManager[None],
+                  **_options: object) -> None:
+            with moves.claim_profile_submission(request_id, inputs, preview, "{}", admission=admission) as saved:
+                moves.finish_profile_submission(saved, '{"status":"confirmed"}')
+
+        with (patch.dict(os.environ, {moves.PROFILE_PILOT_REGISTRY_ENV: str(registry),
+                                      "MODELS_CONFIG_FILE": str(registry)}),
+              patch.object(next_moves, "profile_registry_host", return_value="mac"),
+              patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(role_map, "ssh_role_map", side_effect=authority),
+              patch.object(accounts, "apply_move", side_effect=apply)):
+            result = run_with_claim_lock_contention(lambda: accounts.main(["run-queued-profile", entry.id]))
+        self.assertEqual(result, 0)
+        with patch.object(role_map, "is_role_map_host", return_value=True):
+            self.assertEqual(next_moves.read_profile_next_moves(), (replace(entry, started=True),))
+        saved = moves.profile_submission_for_request(request)
+        assert saved is not None
+        self.assertEqual(json.loads(saved.result), {"status": "confirmed"})
 
     def test_profile_retry_claims_the_request_after_contended_cleanup(self) -> None:
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "waits.conf", "lock.seconds=1\n")
