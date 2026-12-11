@@ -2444,7 +2444,9 @@ function stepTooltip(key, data, {machineWaits = [], displayedAws} = {}) {
     : stepTitle(row, row.kind === 'mac-unavailable' ? row.status : [state, duration].filter(Boolean).join(' '));
   const rows = [title];
   if (row.merge_group && row.key?.startsWith('land-group:')) {
-    return [title, field('', mergeGroupTip(row.merge_group), 'caption'), field('State', row.reason)];
+    // builds 18:26 (List 2696): the hover shows only what the row does not show.
+    const round = row.merge_group.round;
+    return [stepTitle(row, `${duration} since start`), ...(round ? [field('Last run', `test run ${round}`)] : [])];
   }
   if (row.merge_group) rows.push(field('', mergeGroupTip(row.merge_group), 'caption'));
   if (waiting && recorded(row.failed_run_since)) {
@@ -4992,8 +4994,8 @@ function renderWalk(d) {
       const target = waitingTargetCell(w.targets, "", {"hana-gpu": "unresolved", ...w.target_machine_kinds});
       const deadline = w.kept_until.split(" ", 1)[0];
       cells(String(w.position), {step:w.step}, `until ${deadline}`, null, target, null, tip, rowClass);
-      const labels = {unit, name: "", nameSuffix: ": kept place",
-        failureNote: w.failed_step ? `last run failed in ${w.failed_step}` : ""};
+      // nate named this row (List 2696): the Step cell names the failed job once; the label says what happened.
+      const labels = {unit, name: "", nameSuffix: ": place kept", failureNote: !w.failed_step ? "" : w.failed_step === w.step ? "its last run failed" : `its last run failed in ${w.failed_step}`};
       rows.push(`<div class="wrow ${rowClass}" data-tip="${esc(tip)}">${grip({...w, name:`${w.unit} kept place`})}${rowLabel(labels)}</div>`);
       return;
     }

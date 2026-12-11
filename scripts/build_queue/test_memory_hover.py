@@ -2270,12 +2270,12 @@ document.querySelector('#result').textContent = JSON.stringify(
         self.assertNotIn("wait", kept.get("class", "").split())
         self.assertIsNone(kept.find(".//button"))
         self.assertIsNone(kept.find(".//div[@class='track']"))
-        self.assertEqual(step_text(kept, ".//span[@class='name']"), "queue: kept place")
+        self.assertEqual(step_text(kept, ".//span[@class='name']"), "queue: place kept")
         colored = kept.find(".//span[@class='name']/span[@data-color-text='role.unit-director']")
         assert colored is not None
         self.assertEqual(colored.text, "queue")
-        self.assertEqual(colored.tail, ": kept place")
-        self.assertEqual(kept.findtext(".//span[@class='owner']"), "last run failed in lint")
+        self.assertEqual(colored.tail, ": place kept")
+        self.assertEqual(kept.findtext(".//span[@class='owner']"), "its last run failed in lint")
         self.assertEqual(grid.findall(".//*[@class='unit']"), [])
         table = grid.find(".//tr[@data-tip='held:4242-99']")
         assert table is not None
@@ -2302,7 +2302,11 @@ document.querySelector('#result').textContent = JSON.stringify(
         self.assertEqual(grid.findtext(".//tr[@data-tip='wait:fixture-wait-1']/td[@class='place']"), "3")
         reading["held_places"] = [{**held, "failed_step": ""}]
         html = self.page_expression(render, reading, walk=True)
-        self.assertNotIn("last run failed in", str(html))
+        self.assertNotIn("its last run failed", str(html))
+        reading["held_places"] = [{**held, "failed_step": held["step"]}]
+        html = self.page_expression(render, reading, walk=True)
+        grid = ElementTree.fromstring(f"<root>{html}</root>")
+        self.assertEqual(grid.findtext(".//div[@data-tip='held:4242-99']//span[@class='owner']"), "its last run failed")
 
     def test_queue_drag_updates_the_kept_place_before_the_next_view(self) -> None:
         first = {"row_id": "first", "kept_before": 0}

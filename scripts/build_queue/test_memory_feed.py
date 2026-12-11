@@ -8083,7 +8083,7 @@ const refresh = createPageRefresh(tick);
             state(group, running=False, line=line({}, "linus x", 63)),
             state(group, running=False, line=line({}, "", 63)),
             state(group, running=False, line=line({}, "", 0))], [
-            f"Test run {group.run_count} runs now",
+            f"Test run {group.run_count} is running",
             "Held: a test run gave no result. Waits for the merge unit to send it again",
             "Stopped: the copy to the Mac failed at the last step",
             "Stopped: the copy to the live folders failed at the last step",
@@ -10091,6 +10091,7 @@ class BuildsMergeGroupTests(unittest.TestCase):
           const state = "Stopped: the copy to the Mac failed at the last step";
           const row = {...fixtureReading.waiters[0], key: "land-group:g-waiting", place: 0,
             name: "Merge batch of 63 changes: 34 merged, 29 wait", unit: "", showrunner: "", pid: 0, need: 0,
+            title: {unit: "", step: "Merge batch of 63 changes: 34 merged, 29 wait"},
             since: fixtureReading.read_at - 90000, reason: state, why: state, merge_group: group};
           fixtureReading.waiters = [row];
           fixtureReading.read_at += 1;
@@ -10098,11 +10099,10 @@ class BuildsMergeGroupTests(unittest.TestCase):
           const label = document.querySelector('.wrow[data-tip="wait:land-group:g-waiting"]');
           const cell = document.querySelector('tr[data-tip="wait:land-group:g-waiting"] td.duration');
           return [label.querySelector('.name').textContent, label.querySelector('[data-inline-wait-reason]').textContent,
-            cell.textContent, tooltipRows("wait:land-group:g-waiting", fixtureReading).slice(1).map(line => [line.label, line.value])];
+            cell.textContent, tooltipRows("wait:land-group:g-waiting", fixtureReading).map(line => [line.label, line.value])];
         })()"""), ["Merge batch of 63 changes: 34 merged, 29 wait", "Stopped: the copy to the Mac failed at the last step",
                    "1d 1h since start",
-                   [["", "Merge group of 63 changes: 34 merged, 0 sent back. Its last run was test run 52."],
-                    ["State", "Stopped: the copy to the Mac failed at the last step"]]])
+                   [["Merge batch of 63 changes: 34 merged, 29 wait", "1d 1h since start"], ["Last run", "test run 52"]]])
 
     def test_a_waiting_merge_group_tooltip_names_its_state(self) -> None:
         browser = self.merge_group_browser()
@@ -10117,11 +10117,8 @@ class BuildsMergeGroupTests(unittest.TestCase):
               waiters: [{...row, reason: state, why: state, merge_group: {...group, round: 0, waiting}}]};
             return tooltipRows("wait:land-group:g-waiting", data).slice(1).map(line => [line.label, line.value]);
           };
-          return [lines("Waits for the batch of 63 changes"), lines("Test run 1 runs now", false)];
-        })()"""), [
-            [["", "14 changes wait to merge as one group"], ["State", "Waits for the batch of 63 changes"]],
-            [["", "Merge group of 14 changes: 0 merged, 0 sent back. The next part is in preparation."],
-             ["State", "Test run 1 runs now"]]])
+          return [lines("Waits for its first test run"), lines("Test run 1 is running", false)];
+        })()"""), [[], []])
 
     def test_refresh_keeps_focus_on_the_member_when_two_changes_share_a_commit(self) -> None:
         browser = self.merge_group_browser(shared_commit=True)

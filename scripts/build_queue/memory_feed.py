@@ -2123,7 +2123,7 @@ class _MergeLine:
 def _merge_group_state(group: merge_group_record.GroupRecord, *, running: bool, line: _MergeLine) -> str:
     """The second row line: the real state of the group and its cause (nate via dwight, Dec 11, List 2696)."""
     if running:
-        return f"Test run {group.run_count} runs now"
+        return f"Test run {group.run_count} is running"
     if group.hold is not None:
         return f"Held: {_MERGE_HOLD_WORDS[group.hold.reason]}. Waits for {_MERGE_RELEASE_WORDS[group.hold.release]}"
     if (stop := line.stops.get(group.group_id)) is not None:
