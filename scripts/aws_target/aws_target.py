@@ -747,7 +747,8 @@ def snapshot(settings_path: Path, directory: Path, *, execute: AwsExecutor = exe
         def save_snapshot() -> None:
             if isinstance(streak, SnapshotFailureStreak):
                 output['failure_streak'] = streak.record()
-            write_text_atomic(directory / 'spot-prices.json', json.dumps(output, sort_keys=True) + '\n')
+            content = json.dumps(output, sort_keys=True) + '\n'
+            ledger.publish_spot_snapshot(directory, content)
 
         save_snapshot()
         try:
@@ -1049,12 +1050,17 @@ def report_gate_locks(directory: Path, hours: float, now: float) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    _ = parser.add_argument('command', choices=('tick', 'snapshot', 'serve', 'open-gates',
+    _ = parser.add_argument('command', choices=('tick', 'snapshot', 'serve', 'open-gates', 'migrate-ledger',
                                                 'cpu-gate-image-check', 'cpu-gate-image-preview', 'gate-lock-timings'))
     _ = parser.add_argument('--settings', type=Path)
     _ = parser.add_argument('--directory', type=Path)
     _ = parser.add_argument('--hours', type=float, help='Look back this many hours for gate-lock-timings (default: 24).')
+    _ = parser.add_argument('--apply', action='store_true', help='Apply the ledger migration (available in part 2b).')
     args = parser.parse_args(namespace=RefreshArguments())
+    if args.apply:
+        parser.error('Ledger migration with --apply requires part 2b')
+    if args.command == 'migrate-ledger':
+        return report_ledger_migration(args.directory, args.settings, int(time.time()))
     if args.command == 'gate-lock-timings':
         if args.hours <= 0 or not isfinite(args.hours * 3600):
             parser.error('--hours must be a finite positive number of hours')
@@ -1085,6 +1091,34 @@ class RefreshArguments(argparse.Namespace):
         self.settings: Path = conf.path('aws_target')
         self.directory: Path = ssh_target_state_directory('aws')
         self.hours: float = 24
+        self.apply: bool = False
+
+
+def report_ledger_migration(directory: Path, settings_path: Path, now: int) -> int:
+    """Check a local ledger copy and report the installed writers that block migration."""
+    installed = Path.home() / '.claude' / 'scripts' / 'aws_target'
+    # These entry points share the installed ledger. Part 2b must enable their writes.
+    writers = {
+        'aws_target.py': 'builder state, prices, inventories, bills, and limit notices',
+        'aws_trial.py': 'CPU and paired trial bookings',
+        'cloud_gate.py': 'gate bookings, launch evidence, and cleanup',
+        'deploy.py': 'deployment inventory and spending decisions',
+        'gate_dispatch.py': 'gate dispatch settlement',
+        'gpu_size_trial.py': 'GPU trial bookings, Hana records, and copy charges',
+        'measurement.py': 'account bill refresh',
+        'teardown.py': 'resource removal and inventory',
+    }
+    try:
+        report, matches = ledger.CostLedger(directory.resolve()).gate_start_migration_report(
+            settings_path, conf.read_or_repository('cloud_gate'), now)
+    except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
+        print(f'Ledger migration dry run failed. {error}', file=sys.stderr)
+        return 1
+    report['installed_writers_without_version_3'] = {
+        str(installed / script): purpose for script, purpose in writers.items() if (installed / script).is_file()
+    }
+    print(json.dumps(report, indent=2))
+    return 0 if matches else 1
 
 
 if __name__ == '__main__':

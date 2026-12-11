@@ -6,6 +6,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
+import fcntl
 from functools import partial
 from io import StringIO
 import json
@@ -22,11 +23,13 @@ from unittest import mock
 from scripts.alerts import active, switch
 from scripts.aws_target import aws_target, aws_trial, deploy, key_refusal, ledger, plan_identity, price_days, run_cost, spot_table
 from scripts.aws_target.aws_cli import AwsUnavailable, aws_error_code
+from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT
 from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.ledger_test_support import AwsSettingsFixture, CostFixture, account_fixture_path, instant, write_settled_bill
 from scripts.build_targets import target_config
 from scripts.buildlog import cli
-from scripts.lib import conf
+from scripts.lib import atomic_file, conf
+from scripts.lib.file_lock import exclusive
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production.fixture_conf_keys import python_key_reads
 
@@ -67,6 +70,98 @@ class GateLockReportTests(CostFixture):
         with mock.patch.object(sys, 'argv', args), redirect_stdout(StringIO()) as output:
             self.assertEqual(aws_target.main(), 0)
         self.assertEqual(output.getvalue(), 'No cost-ledger lock samples in the last 24 hours.\n')
+
+
+class LedgerMigrationTests(CostFixture):
+    def test_migration_dry_run_compares_the_copy_and_reports_installed_writers(self) -> None:
+        now = instant('2026-01-31T23:59:30+00:00')
+        self.text_setting('accounting_zone', 'UTC')
+        book = ledger.CostLedger(self.state)
+        book.observe(ledger.InstanceObservation(now - 1, 'terminated', 'fixture'))
+        book.record_inventory(ledger.ResourceInventory(
+            now - 1, (ledger.PricedResource('fixture-fixed', Decimal(0)),), 'fixture'))
+        pending = ledger.GateReservation('pending', now, now + 120, Decimal('0.1'), Decimal('0.01'),
+            region='us-east-2', instance_type='m7a.4xlarge', mode='gpu-size-trial',
+            trial=ledger.GateTrialBudget('fixture-trial', Decimal(10)))
+        with book.transaction() as state:
+            state.gate_reservations.extend((pending, replace(pending, attempt='ended', at=now - 120,
+                                                           trial=ledger.GateTrialBudget('ended-trial', Decimal(5)),
+                                                           state=ledger.GateTerminated(now - 60, 'i-ended'))))
+        installed = self.root / '.claude/scripts/aws_target/aws_target.py'
+        installed.parent.mkdir(parents=True)
+        installed.touch()
+        previous = {path.name: path.read_bytes() for path in self.state.iterdir()}
+        args = ['aws_target.py', 'migrate-ledger', '--directory', str(self.state), '--settings', str(self.settings)]
+        with (mock.patch.object(sys, 'argv', args), mock.patch('scripts.aws_target.aws_target.time.time', return_value=now),
+              mock.patch.object(subprocess, 'run', side_effect=AssertionError('No external command')),
+              redirect_stdout(StringIO()) as output):
+            self.assertEqual(aws_target.main(), 0)
+
+        report = ledger.mapping(cast(object, json.loads(output.getvalue())))
+        self.assertEqual(report['bookings'], 2)
+        self.assertEqual(report['open_bookings'], 1)
+        self.assertTrue(all(ledger.mapping(report['matches']).values()))
+        self.assertIn('fixture-trial', ledger.mapping(ledger.mapping(report['version_3_totals'])['trials']))
+        self.assertEqual(report['version_2_totals'], report['version_3_totals'])
+        self.assertEqual(set(ledger.mapping(report['version_3_all_trial_totals'])), {'fixture-trial', 'ended-trial'})
+        self.assertEqual(set(ledger.mapping(report['admission'])), {'ordinary', 'exempt', 'day_boundary', 'month_boundary'})
+        self.assertEqual(set(ledger.mapping(report['installed_writers_without_version_3'])), {str(installed)})
+        self.assertEqual({path.name: path.read_bytes() for path in self.state.iterdir()}, previous)
+
+    def test_dry_run_refuses_scratch_inside_the_source_or_live_folder_before_writing(self) -> None:
+        live = self.root / 'targets' / 'aws'
+        live.mkdir(parents=True)
+        alias = self.root / 'scratch-alias'
+        alias.symlink_to(live, target_is_directory=True)
+        book = ledger.CostLedger(self.state)
+        gate_settings = conf.read_or_repository('cloud_gate')
+        now = instant('2026-01-31T23:59:30+00:00')
+        for parent in (self.state, live, alias):
+            with (self.subTest(parent=parent),
+                  mock.patch.dict(os.environ, {'TMPDIR': str(parent), 'BUILD_TARGETS_STATE_DIR': str(live.parent)}),
+                  mock.patch.object(Path, 'mkdir') as mkdir,
+                  self.assertRaisesRegex(ledger.LedgerUnavailable, 'overlaps the source or live ledger')):
+                _ = book.gate_start_migration_report(self.settings, gate_settings, now)
+            mkdir.assert_not_called()
+
+    def test_dry_run_releases_an_unused_copy_reserve_after_its_worker_exits(self) -> None:
+        now = instant('2026-01-15T12:00:00+00:00')
+        self.text_setting('accounting_zone', 'UTC')
+        book = ledger.CostLedger(self.state)
+        book.observe(ledger.InstanceObservation(now - 1, 'terminated', 'fixture'))
+        book.record_inventory(ledger.ResourceInventory(
+            now - 1, (ledger.PricedResource('fixture-fixed', Decimal(0)),), 'fixture'))
+        trial = ledger.GateTrialBudget('copy-trial', Decimal(50))
+        transfer = ledger.GpuClosureCopy('copy', trial, 'bucket', 'key',
+            ledger.GpuBundleTransfer(100, Decimal(21)), now - 1, COUNTED_IN_DAILY_LIMIT)
+        with book.transaction() as state:
+            state.gpu_closure_copies.append(transfer)
+        previous = book.path.read_bytes()
+        controller = self.state / 'gpu-size-trial' / 'uploads' / 'controller.lock'
+        controller.parent.mkdir(parents=True)
+        gate_settings = conf.read_or_repository('cloud_gate')
+
+        with exclusive(controller):
+            active, active_matches = book.gate_start_migration_report(self.settings, gate_settings, now)
+        abandoned, abandoned_matches = book.gate_start_migration_report(self.settings, gate_settings, now)
+
+        self.assertTrue(active_matches)
+        self.assertTrue(abandoned_matches)
+        for version in ('version_2', 'version_3'):
+            self.assertIn(trial.trial_id, ledger.mapping(active[version + '_all_trial_totals']))
+            self.assertEqual(ledger.mapping(abandoned[version + '_all_trial_totals']), {})
+            self.assertEqual(ledger.mapping(ledger.mapping(active['admission'])['ordinary'])[version], 'daily_limit')
+            self.assertEqual(ledger.mapping(ledger.mapping(abandoned['admission'])['ordinary'])[version], 'allowed')
+        self.assertEqual(book.path.read_bytes(), previous)
+
+    def test_apply_refuses_before_it_reads_the_ledger(self) -> None:
+        with (mock.patch.object(sys, 'argv', ['aws_target.py', 'migrate-ledger', '--apply']),
+              mock.patch.object(ledger.CostLedger, 'gate_start_migration_report') as report,
+              redirect_stderr(StringIO()) as errors, self.assertRaises(SystemExit) as refusal):
+            _ = aws_target.main()
+        self.assertEqual(refusal.exception.code, 2)
+        self.assertIn('part 2b', errors.getvalue())
+        report.assert_not_called()
 
 
 class ConfigNumberReaderTests(unittest.TestCase):
@@ -188,10 +283,36 @@ class HanaGpuSnapshotTests(CostFixture):
                                   + 'test_machines=g4dn.2xlarge gpu 8, g6.2xlarge gpu 8')
         now = 1768478400
         reads: list[str] = []
+        published: list[Path] = []
+        synced: list[int] = []
+        lock_path = self.state / ledger.LAUNCH_JOURNAL_LOCK
+        replace_at = os.replace
+        fsync = os.fsync
+
+        def check_sync(descriptor: int) -> None:
+            status = os.fstat(descriptor)
+            staged = any(os.path.samestat(path.stat(), status) for path in self.state.glob('.spot-prices.json.*.tmp'))
+            if staged or os.path.samestat(self.state.stat(), status):
+                with lock_path.open('a') as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fsync(descriptor)
+            if staged:
+                synced.append(status.st_ino)
+
+        def check_replace(source: Path, target: Path) -> None:
+            if target == self.state / 'spot-prices.json':
+                self.assertIn(source.stat().st_ino, synced)
+                with lock_path.open('a') as lock:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                published.append(target)
+            replace_at(source, target)
 
         def execute(arguments: Sequence[str], *, capture_output: bool, text: bool, timeout: float,
                     check: bool, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
             del capture_output, text, timeout, check, env
+            with lock_path.open('a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if 'describe-spot-price-history' in arguments:
                 sizes = arguments[arguments.index('--instance-types') + 1:arguments.index('--product-descriptions')]
                 reads.extend(sizes)
@@ -201,10 +322,13 @@ class HanaGpuSnapshotTests(CostFixture):
             self.assertIn('get-service-quota', arguments)
             return subprocess.CompletedProcess(arguments, 0, '{"Quota":{"Value":8}}', '')
 
-        with mock.patch.object(plan_identity, 'plan_credentials',
-                               side_effect=plan_identity.PlanIdentityRefused('The AWS plan key is missing.')):
+        with (mock.patch.object(plan_identity, 'plan_credentials',
+                                side_effect=plan_identity.PlanIdentityRefused('The AWS plan key is missing.')),
+              mock.patch.object(os, 'fsync', side_effect=check_sync),
+              mock.patch.object(os, 'replace', side_effect=check_replace)):
             status = aws_target.snapshot(self.settings, self.state, execute=execute, clock=lambda: now)
         self.assertEqual(status, 0)
+        self.assertEqual(published, [self.state / 'spot-prices.json'])
         self.assertEqual(reads.count('g6.2xlarge'), 1)
         self.assertEqual(reads.count('g4dn.2xlarge'), 1)
         prices = ledger.read_spot_prices(self.state)
@@ -281,22 +405,22 @@ class HoursGapPolicyTests(CostFixture):
             self.assertEqual(aws_target.hours_gap_notices(self.settings, self.state, clock=lambda: self.now), 0)
             notice.assert_called_once()
 
-    def test_rebuilt_running_hours_alert_only_for_the_zero_bill_and_the_over_limit_case(self) -> None:
+    def test_rebuilt_spot_hours_alert_only_for_the_over_limit_case(self) -> None:
         # Rebuild one interval per case from the saved bill hours and known stops.
         self.replace('run_cost_days', '9')
         self.configure_gate('machines=c7a.8xlarge cpu 32\ntest_machines=g4dn.2xlarge gpu 8, g6.2xlarge gpu 8\n')
         cases = (
-            ('2026-11-30', 'c7a.8xlarge', 'ap-southeast-1', 1796075814, 1945, '0.337501', 1215, False),
-            ('2026-12-02', 'g4dn.2xlarge', 'eu-west-3', 1796252489, 994, '0.164167', 591, False),
-            # The guest reported boot at 04:50:48 UTC. The zero-hour bill still gives an alert.
-            ('2026-12-03', 'g4dn.2xlarge', 'eu-north-1', 1796274937, 1510, '0', 1489, True),
-            ('2026-12-03', 'g4dn.2xlarge', 'eu-south-1', 1796332431, 16876, '1.807222', 6506, False),
-            ('2026-12-03', 'g4dn.2xlarge', 'eu-west-3', 1796334171, 17132, '2.225555', 8012, False),
-            ('2026-12-03', 'g6.2xlarge', 'eu-west-3', 1796342400, 15336, '2.573055', 9263, False),
-            ('2026-12-04', 'g6.2xlarge', 'eu-west-3', 1796429670, 59224, '13.826389', 49775, False),
-            ('2026-12-05', 'c7a.8xlarge', 'us-east-2', 1796461200, 7200, '1.16', 3600, True),
+            ('2026-11-30', 'c7a.8xlarge', 'ap-southeast-1', 1796075814, 1945, '0.337501', 1215, '', False),
+            ('2026-12-02', 'g4dn.2xlarge', 'eu-west-3', 1796252489, 994, '0.164167', 591, '', False),
+            # The guest reported boot at 04:50:48 UTC. The first-hour interruption accounts for the zero-hour bill.
+            ('2026-12-03', 'g4dn.2xlarge', 'eu-north-1', 1796274937, 1510, '0', 1489, 'Server.SpotInstanceTermination', False),
+            ('2026-12-03', 'g4dn.2xlarge', 'eu-south-1', 1796332431, 16876, '1.807222', 6506, '', False),
+            ('2026-12-03', 'g4dn.2xlarge', 'eu-west-3', 1796334171, 17132, '2.225555', 8012, '', False),
+            ('2026-12-03', 'g6.2xlarge', 'eu-west-3', 1796342400, 15336, '2.573055', 9263, '', False),
+            ('2026-12-04', 'g6.2xlarge', 'eu-west-3', 1796429670, 59224, '13.826389', 49775, '', False),
+            ('2026-12-05', 'c7a.8xlarge', 'us-east-2', 1796461200, 7200, '1.16', 3600, '', True),
         )
-        for day, size, region, stopped, elapsed, billed, running, alert in cases:
+        for day, size, region, stopped, elapsed, billed, running, reason, alert in cases:
             with self.subTest(day=day, size=size, region=region):
                 directory = self.state / f'{day}-{size}-{region}'
                 book = ledger.CostLedger(directory)
@@ -304,7 +428,8 @@ class HoursGapPolicyTests(CostFixture):
                     evidence.gate_reservations.append(ledger.GateReservation(
                         'fixture', stopped - elapsed, stopped, Decimal(1), Decimal(0),
                         ledger.GateTerminated(stopped, 'i-fixture'), instance_type=size, region=region,
-                        running_started_at=stopped - running, termination_observed_at=stopped))
+                        running_started_at=stopped - running).with_runtime_observation(
+                            ledger.GateRuntimeObservation(stopped, 'terminated', reason)))
                 start = instant(day + 'T00:00:00Z')
                 end = start + 86400
                 code = ledger.REGION_USAGE_PREFIXES[region][-1]
@@ -800,7 +925,7 @@ class TurnOnPriceReadTests(CostFixture):
         self.assertEqual(self.starts, [(self.settings, self.state)])
 
     def test_a_read_that_stops_before_its_end_does_not_repeat_within_the_hour(self) -> None:
-        with mock.patch.object(aws_target, 'write_text_atomic', side_effect=OSError('disk fixture')), \
+        with mock.patch.object(atomic_file, 'prepared_replacement', side_effect=OSError('disk fixture')), \
              self.assertRaises(OSError):
             _ = self.read()
         first = len(self.reads)
