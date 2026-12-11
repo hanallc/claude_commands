@@ -165,7 +165,7 @@ from scripts.production.gate_modules import GateRefused
 from scripts.production.investigation import ListDestination
 from scripts.production.land_queue import BlockingCause as BlockingCause, FiledBlockingItem
 from scripts.worktree import worktree_records, worktrees
-from scripts.lib import land_main, mac_wake, main_publish, main_push_lock, origin_deletion, process_group, scratch, waiting_rows
+from scripts.lib import land_main, main_publish, main_push_lock, origin_deletion, process_group, scratch, waiting_rows
 from scripts.lib.main_push_lock import merge_lock
 from scripts.lib.main_sync import IN_PROGRESS
 from scripts.production.showrunners import owner_for
@@ -180,8 +180,6 @@ from scripts.lib.process_failure import failure_detail  # noqa: E402
 from scripts.lib import conf  # noqa: E402
 from scripts.message import session_send  # noqa: E402
 
-# /zone queues a change for the Mac while it is offline; a promotion's Mac pull sends it.
-ZONE_SCRIPT = Path(__file__).resolve().parents[1] / "lib/zone.py"
 PYTHON = str(Path(__file__).resolve().parents[1] / "lib/py")
 CHECKPOINT_PUSH_STARTED = ContextVar("checkpoint_push_started", default=False)
 CHECKPOINT_PUBLISHED = ContextVar("checkpoint_published", default=False)
@@ -2244,82 +2242,6 @@ def promote_local_checkout(checkout: Path, merge_branch: str, approved: promotio
         return PromotionAdvanced(tip)
 
 
-class SyncPublishedMain(NamedTuple):
-    """Update the Mac to the advertised main tip."""
-
-
-SYNC_PUBLISHED_MAIN = SyncPublishedMain()
-
-
-_GIT_FAILED = 128
-_HOST_NOT_RESOLVED = "could not resolve hostname"
-
-
-class MacPullStopped(checkpoint_gate.Stop):
-    """The Mac pull failed after main was pushed."""
-
-
-def pull_mac_checkout(mac: PurePosixPath, source: Path,
-                      published: promotion.PublishedMain | SyncPublishedMain = SYNC_PUBLISHED_MAIN) -> (
-        main_publish.MacPulled | main_publish.MacPullPending):
-    from scripts.mac_test import mac_transport
-
-    settings_read = conf.read("merge_checkpoint")
-    try:
-        tries = settings_read.whole("mac_pull_tries")
-        retry_seconds = settings_read.number("mac_pull_retry_seconds")
-    except ValueError as error:
-        raise MacPullStopped("promote", "failed", str(error), "repair the Mac pull configuration and rerun this checkpoint") from error
-    pull: main_publish.MacCheckoutPull | main_publish.ProductionMacPull
-    if isinstance(published, SyncPublishedMain):
-        pull = main_publish.MacCheckoutPull(mac, source)
-        remote = main_publish.mac_pull_command(mac, source)
-    else:
-        pull = main_publish.ProductionMacPull(mac, source, published.sha)
-        remote = main_publish.production_pull_command(pull)
-    attempt = 0
-    while True:
-        result = mac_transport.run_mac_command(["ssh", "mac"], remote,
-            lambda argv: subprocess.run(argv, capture_output=True, check=False),
-            marker=mac_transport.MacStatusMarker.RC, final_marker=True)
-        if isinstance(result, mac_transport.MacCommandExited) and result.status == 0:
-            if isinstance(pull, main_publish.ProductionMacPull):
-                main_publish.clear_mac_pull(pull)
-            else:
-                main_publish.clear_pull_only(mac)
-            return main_publish.MacPulled()
-        attempt += 1
-        if attempt == tries:
-            if isinstance(result, mac_transport.MacCommandUnconfirmed):
-                unreachable = (result.ssh_status == 255
-                               and result.receipt is not mac_transport.MacReceiptEvidence.TRANSPORT_FAILED_AFTER_SUCCESS)
-                status = result.ssh_status
-            else:
-                # The Mac ran the pull, but its git could not resolve natedev (Dec 11): the pull waits like an offline Mac.
-                unreachable = (result.status == _GIT_FAILED
-                               and _HOST_NOT_RESOLVED in f"{result.stderr}\n{result.stdout}".lower())
-                status = result.status
-            if unreachable:
-                try:
-                    transport = subprocess.CompletedProcess(["ssh"], status, result.stdout, result.stderr)
-                    main_publish.queue_pull_only(f"mac {mac}", main_publish.first_line(transport), pulls=(pull,))
-                except main_publish.Refusal as error:
-                    raise MacPullStopped("promote", "held", str(error), "repair the Mac queue and retry") from error
-                _ = mac_wake.start()
-                return main_publish.MacPullPending()
-            raise MacPullStopped("promote", "failed", f"mac {mac}: {result.stdout.strip()} {result.stderr.strip()}",
-                       "the showrunner will repair the Mac pull and rerun this checkpoint")
-        time.sleep(retry_seconds)
-
-
-def send_queued_zone() -> None:
-    """Deliver queued changes after the Mac reconnects."""
-    done = subprocess.run([PYTHON, str(ZONE_SCRIPT), "drain"],
-                          capture_output=True, text=True, check=False)
-    for line in done.stdout.splitlines():
-        checkpoint_gate.report("promote", "ok", line)
-
-
 def promotion_label(request: MergeRequest | ChildHandoffRequest) -> str:
     return (f"{request.unit.name} phase {request.phase}" if isinstance(request, MergeRequest)
             else f"{request.child.name} style hand-off")
@@ -2353,8 +2275,7 @@ def checkpoint_destinations(request: MergeRequest | ChildHandoffRequest) -> prod
 
 def finish_promotion(request: MergeRequest | ChildHandoffRequest, result: CheckpointPublication) -> None:
     report_pushed_worktrees(request.production, present=False)
-    finish_promotion_targets(checkpoint_destinations(request), source=showrunner_checkout(request.production),
-                             label=promotion_label(request), result=result)
+    finish_promotion_targets(checkpoint_destinations(request), label=promotion_label(request), result=result)
 
 
 def promote_targets(destinations: production_doc.NoPromotion | production_doc.PromoteTo,
@@ -2396,28 +2317,20 @@ def promote_targets(destinations: production_doc.NoPromotion | production_doc.Pr
     # The merge gate run of this exact commit counts for main red results only now that the push succeeded.
     gate.record_pushed_main(source, published.sha)
     if not local_only:
-        finish_promotion_targets(destinations, source=source, label=label, result=published)
+        finish_promotion_targets(destinations, label=label, result=published)
     return published
 
 
 def finish_promotion_targets(destinations: production_doc.NoPromotion | production_doc.PromoteTo,
-                             *, source: Path, label: str, result: CheckpointPublication) -> None:
-    """Announce local installs and pull the Mac after the main push lock is released."""
+                             *, label: str, result: CheckpointPublication) -> None:
+    """Announce local installs after the main push lock is released.
+
+    nate, Dec 11: a merge does nothing for the Mac. The Mac's own 15 minute claude-sync job pulls main.
+    """
     if isinstance(result, NoPromotionRequired) or isinstance(destinations, production_doc.NoPromotion):
         return
     for checkout in destinations.checkouts:
         into(checkout, "main", f"sessions on {os.uname().nodename} run the installed commands from it",
-             f"the live gate of {label}")
-    if isinstance(destinations.mac, production_doc.MacCheckout):
-        mac = destinations.mac.path
-        source = destinations.checkouts[0] if destinations.checkouts else source
-        outcome = pull_mac_checkout(mac, source, result)
-        if isinstance(outcome, main_publish.MacPullPending):
-            checkpoint_gate.report("promote", "ok", f"mac unreachable, pull pending: {mac}")
-            return
-        checkpoint_gate.report("promote", "ok", f"mac {mac} main pulled")
-        send_queued_zone()
-        into(mac, "main", "sessions on mac run the installed commands from it",
              f"the live gate of {label}")
 
 
@@ -2873,8 +2786,7 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
         batch_rows: tuple[MergeRequest, ...] = (),
         batch_checkout: BatchGateRun | NoBatchGateRun = NO_BATCH_GATE_RUN,
         shared: PublishNow | DeferredPublication = PUBLISH_NOW,
-        gate_start: FreshGate | RetainedGreenTip = FRESH_GATE,
-        bump_claim: land_queue.BumpExecution | None = None) -> int:
+        gate_start: FreshGate | RetainedGreenTip = FRESH_GATE) -> int:
     own_paths: tuple[str, ...] = ()
     try:
         production = request.production
@@ -3056,9 +2968,6 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
     except checkpoint_gate.Stop as error:
         if isinstance(batch_checkout, BatchGateRun):
             raise
-        if bump_claim is not None and isinstance(error, MacPullStopped):
-            # Main is pushed, so take-bump moves to the next row; the Mac pull is repaired apart from the line.
-            bump_claim.finish()
         return report_checkpoint_stop(request, error)
     except (OSError, ValueError) as error:
         if isinstance(batch_checkout, BatchGateRun):
@@ -3118,7 +3027,7 @@ def run_single(request: MergeRequest, *, bump: land_queue.BumpExecution | None =
         single_green_path(production).unlink(missing_ok=True)
         start_gate_checkout(production, published)
         require_merge_test_programs(request.merge_tests, production.checkout)
-        return run(request, bump_claim=bump)
+        return run(request)
     except BatchStopped:
         return report_checkpoint_stop(request, checkpoint_gate.Stop(
             "merge", "stopped", "the checkpoint run was stopped", "send this checkpoint again"))

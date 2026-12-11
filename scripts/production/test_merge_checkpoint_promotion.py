@@ -19,7 +19,7 @@ import threading
 import time
 import unittest
 from unittest import mock
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import final, override
 from scripts.production.cli_fixture import production_paths
 from scripts.agents import pane_record
@@ -418,13 +418,9 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.assertEqual(completed["tip"], run.head)
         self.assertEqual(completed["result"], "green")
 
-    def assert_publication_records_survive_promotion_failure(self, *, mac_failure: bool, handoff: bool) -> None:
+    def assert_publication_records_survive_promotion_failure(self, *, handoff: bool) -> None:
         self.promotions = str(self.promote)
-        if mac_failure:
-            self.promotions += ", mac " + str(self.root / "mac-installed")
-            _ = (self.state / "mac-rc").write_text("1\n")
-        else:
-            self.write(self.promote, "src/alpha.txt", "local edit\n")
+        self.write(self.promote, "src/alpha.txt", "local edit\n")
         review = Path(self.env["HOME"]) / "rust/hanadocs/change-review/change-review - example.md"
         self.production_doc(change_review=review)
         if handoff:
@@ -441,10 +437,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         for attempt in range(2):
             failed = invoke()
             self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
-            if mac_failure:
-                self.assertIn("promote", failed.stdout)
-            else:
-                self.assertIn('promotion refused: tracked edits overlap promotion: "src/alpha.txt"', failed.stdout)
+            self.assertIn('promotion refused: tracked edits overlap promotion: "src/alpha.txt"', failed.stdout)
             merge_head = self.git("rev-parse", "HEAD")
             self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), merge_head)
             receipt, = self.receipts()
@@ -469,10 +462,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
             else:
                 self.assertEqual(self.receipts(), receipts)
                 self.assertEqual(change_review.read(review).encode(), rows)
-        if mac_failure:
-            _ = (self.state / "mac-rc").write_text("0\n")
-        else:
-            _ = self.git("restore", "src/alpha.txt", cwd=self.promote)
+        _ = self.git("restore", "src/alpha.txt", cwd=self.promote)
         for attempt in range(2):
             retried = invoke()
             self.assertEqual(retried.returncode, 0, f"retry {attempt}: {retried.stdout}{retried.stderr}")
@@ -486,16 +476,10 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.assertTrue(self.log.exists())
 
     def test_local_promotion_failure_keeps_publication_records_without_duplicates(self) -> None:
-        self.assert_publication_records_survive_promotion_failure(mac_failure=False, handoff=False)
-
-    def test_mac_pull_failure_keeps_publication_records_without_duplicates(self) -> None:
-        self.assert_publication_records_survive_promotion_failure(mac_failure=True, handoff=False)
+        self.assert_publication_records_survive_promotion_failure(handoff=False)
 
     def test_handoff_local_promotion_failure_keeps_publication_records_without_duplicates(self) -> None:
-        self.assert_publication_records_survive_promotion_failure(mac_failure=False, handoff=True)
-
-    def test_handoff_mac_pull_failure_keeps_publication_records_without_duplicates(self) -> None:
-        self.assert_publication_records_survive_promotion_failure(mac_failure=True, handoff=True)
+        self.assert_publication_records_survive_promotion_failure(handoff=True)
 
     def test_bump_gate_is_launched_before_local_promotion_and_reused_on_retry(self) -> None:
         class InterruptedPromotion(BaseException):
@@ -606,14 +590,10 @@ class MergeCheckpointTests(MergeCheckpointFixture):
     def test_completed_gate_retry_notices_wait_for_promotion_and_push_lock_release(self) -> None:
         self.assert_gate_notices_follow_local_promotion(launch_failure=False)
 
-    def assert_bump_gate_survives_promotion_failure(self, *, mac_failure: bool) -> None:
+    def test_local_promotion_failure_still_runs_and_reports_the_bump_gate(self) -> None:
         self.prepare_bump_gate(red=True, blocked=False)
         self.promotions = str(self.promote)
-        if mac_failure:
-            self.promotions += ", mac " + str(self.root / "mac-installed")
-            _ = (self.state / "mac-rc").write_text("1\n")
-        else:
-            self.write(self.promote, "src/alpha.txt", "local edit\n")
+        self.write(self.promote, "src/alpha.txt", "local edit\n")
         self.production_doc()
         result = self.run_checkpoint(self.checkpoint(), "--bump")
         self.assertEqual(result.process.returncode, 1, result.process.stdout)
@@ -624,16 +604,11 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.assertEqual(self.wait_bump_result(tip)["result"], "red")
         self.assertEqual(len(self.bump_notices()), 2)
 
-    def test_local_promotion_failure_still_runs_and_reports_the_bump_gate(self) -> None:
-        self.assert_bump_gate_survives_promotion_failure(mac_failure=False)
-
-    def test_mac_promotion_failure_still_runs_and_reports_the_bump_gate(self) -> None:
-        self.assert_bump_gate_survives_promotion_failure(mac_failure=True)
-
-    def test_mac_promotion_failure_completes_the_bump_claim(self) -> None:
+    def test_a_mac_promote_line_lets_the_bump_finish(self) -> None:
+        # nate, Dec 11: a merge does nothing for the Mac. The row and the bump claim complete without it.
         self.prepare_bump_gate(red=False, blocked=False)
         self.promotions = str(self.promote) + ", mac " + str(self.root / "mac-installed")
-        _ = (self.state / "mac-rc").write_text("1\n")
+        _ = (self.state / "mac-rc").write_text("255\n")
         self.production_doc()
         finished: list[bool] = []
 
@@ -649,8 +624,9 @@ class MergeCheckpointTests(MergeCheckpointFixture):
 
         with mock.patch.object(land_queue, "run_bump_claim", side_effect=held):
             result = self.run_checkpoint(self.checkpoint(), "--bump", "--bump-claim", "c" * 64)
-        self.assertEqual(result.process.returncode, 1, result.process.stdout)
-        self.assertIn("promote: failed", result.process.stdout)
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        self.assertNotIn("mac-installed", result.process.stdout)
+        self.assertEqual(self.events("ssh"), [])
         tip = self.git("rev-parse", "production", cwd=self.origin)
         _ = self.wait_bump_gate_runs(1)
         _ = self.wait_bump_result(tip)
@@ -673,23 +649,10 @@ class MergeCheckpointTests(MergeCheckpointFixture):
             check_lock("into")
             original_into(path, branch, reason, gates)
 
-        def pull(mac: PurePosixPath, source: Path, published: promotion.PublishedMain) -> None:
-            self.assertEqual(mac, self.root / "mac-installed")
-            self.assertEqual(source, self.promote)
-            self.assertEqual(published.sha, self.git("rev-parse", "HEAD", cwd=self.promote))
-            check_lock("mac")
-
-        def zone() -> None:
-            check_lock("zone")
-
-        with mock.patch.object(merge_checkpoint, "into", side_effect=announce), \
-                mock.patch.object(merge_checkpoint, "pull_mac_checkout", side_effect=pull), \
-                mock.patch.object(merge_checkpoint, "send_queued_zone", side_effect=zone):
+        with mock.patch.object(merge_checkpoint, "into", side_effect=announce):
             result = self.run_handoff(checkpoint) if handoff else self.run_checkpoint(checkpoint).process
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("into", calls)
-        self.assertEqual(calls.count("mac"), 1)
-        self.assertEqual(calls.count("zone"), 1)
         self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), self.git("rev-parse", "HEAD"))
 
     def test_checkpoint_releases_main_push_lock_before_notices_and_mac(self) -> None:
@@ -1224,8 +1187,6 @@ with lock.open("a") as held:
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.promote), tip)
         self.assertEqual(self.git("rev-parse", "refs/heads/main", cwd=self.origin), tip)
         self.assertIn(f"promote: ok — {self.promote} main at {tip}\n", result.process.stdout)
-        self.assertIn(f"promote: ok — mac {self.root / 'mac-installed'} main pulled\n",
-                      result.process.stdout)
         self.assertEqual(self.git("merge-base", "--is-ancestor", sha, tip), "")
         self.assertIn("main-only.txt", self.git("ls-tree", "-r", "--name-only", tip))
         receipts = self.receipts()
@@ -1237,8 +1198,7 @@ with lock.open("a") as held:
         self.assertRegex(result.process.stdout, re.escape(f"into: {self.promote} (main) — ") + ".*unblocks: the live gate of alpha phase 2")
         self.assertIn("the merge branch collects every unit's checkpoints", result.process.stdout)
         self.assertIn("sessions on", result.process.stdout)
-        self.assertIn("into: " + str(self.root / "mac-installed"), result.process.stdout)
-        self.assertEqual(len(self.events("ssh")), 1)
+        self.assertEqual(self.events("ssh"), [])
         review = self.events("review_regime.py")
         self.assertEqual(len(review), 1)
         merged_at = review[0][review[0].index("--merged") + 1]
@@ -1277,84 +1237,19 @@ with lock.open("a") as held:
         self.assertIn(f"into: {self.promote} (main)", resumed.process.stdout)
         self.assertEqual((self.promote / "src/beta.txt").read_text(), "local edit\n")
         self.assertEqual(self.git("show", ":src/beta.txt", cwd=self.promote), "staged local edit")
-    def test_mac_rc_failure_is_reported_after_local_promotion(self) -> None:
+    def test_a_merge_does_nothing_for_the_mac(self) -> None:
+        # nate, Dec 11: the Mac's own 15 minute claude-sync job pulls main, so a merge runs no Mac step.
         self.promotions = str(self.promote) + ", mac " + str(self.root / "mac-installed")
         self.production_doc()
-        _ = (self.state / "mac-rc").write_text("1\n")
-        sha = self.checkpoint()
-        result = self.run_checkpoint(sha)
-        self.assertIn("failed", result.process.stdout)
-        self.assertIn(f"into: {self.checkout} (production)", result.process.stdout)
-        self.assertIn(f"into: {self.promote} (main)", result.process.stdout)
-        self.assertNotIn("into: " + str(self.root / "mac-installed"), result.process.stdout)
-        with self.subTest(mac="unreachable"):
-            self.env["ZONE_STATE"] = str(self.root / "zone")
-            self.executable(self.bin / "ssh", STUB.replace('if name == "ssh":\n',
-                'if name == "ssh":\n'
-                + '    print("connection timed out", file=sys.stderr)\n'
-                + '    raise SystemExit(255)\n'))
-            with mock.patch.object(merge_checkpoint, "send_queued_zone") as send_zone:
-                completed = self.run_checkpoint(sha)
-            self.assertEqual(completed.process.returncode, 0, completed.process.stdout + completed.process.stderr)
-            self.assertIn("promote: ok — mac unreachable, pull pending", completed.process.stdout)
-            self.assertNotIn("into: " + str(self.root / "mac-installed"), completed.process.stdout)
-            self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.promote), self.git("rev-parse", "HEAD"))
-            self.assertIn("merged as", self.log.read_text())
-            send_zone.assert_not_called()
-            with mock.patch.dict(os.environ, self.env):
-                pending = main_publish.read_queue()
-            self.assertIsInstance(pending, main_publish.PendingMacPull)
-            assert isinstance(pending, main_publish.PendingMacPull)
-            self.assertEqual(pending.text, "")
-            self.assertIn("connection timed out", pending.reason)
-            published = self.git("rev-parse", "refs/heads/main", cwd=self.origin)
-            self.assertEqual(pending.pulls, (main_publish.ProductionMacPull(
-                PurePosixPath(self.root / "mac-installed"), self.promote, published),))
-
-    def test_mac_pull_retries_once_then_succeeds(self) -> None:
-        config = self.root / "merge_checkpoint.conf"
-        _ = config.write_text("# whole: 1..\nmac_pull_tries=3\n# range: 0..\nmac_pull_retry_seconds=0\n")
-        self.env["CONF_DIR"] = str(Path(config).parent)
-        self.promotions = str(self.promote) + ", mac " + str(self.root / "mac-installed")
-        review = Path(self.env["HOME"]) / "rust/hanadocs/change-review/change-review - example.md"
-        self.production_doc(change_review=review)
-        self.executable(self.bin / "ssh", STUB.replace('if name == "ssh":\n',
-            'if name == "ssh":\n'
-            + '    calls = [json.loads(line) for line in (state / "events.jsonl").read_text().splitlines()]\n'
-            + '    rc = "128" if sum(row["command"] == "ssh" for row in calls) == 1 else "0"\n'
-            + '    (state / "mac-rc").write_text(rc)\n'))
-        checkpoint = self.dated_checkpoint("checkpoint(alpha): retry Mac pull\n\n"
-                                           + "Change-Review: Mac pull retries | Promote a checkpoint | "
-                                           + "The Mac checkout has the checkpoint | image 012345abcdef")
-        result = self.run_checkpoint(checkpoint)
-        self.assertEqual([row["Change"] for row in change_review.pending(review)], ["Mac pull retries"],
-                         result.process.stdout + result.process.stderr)
-        self.assertEqual(result.process.returncode, 0, result.process.stderr + result.process.stdout)
-        calls = self.events("ssh")
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[0], calls[1])
-        self.assertIn(f"promote: ok — mac {self.root / 'mac-installed'} main pulled", result.process.stdout)
-
-    def test_mac_pull_stops_after_configured_tries_with_the_last_failure(self) -> None:
-        config = self.root / "merge_checkpoint.conf"
-        _ = config.write_text("# whole: 1..\nmac_pull_tries=2\n# range: 0..\nmac_pull_retry_seconds=0\n")
-        self.env["CONF_DIR"] = str(Path(config).parent)
-        self.promotions = str(self.promote) + ", mac " + str(self.root / "mac-installed")
-        self.production_doc()
-        _ = (self.state / "mac-rc").write_text("128\n")
-        self.executable(self.bin / "ssh", STUB.replace('if name == "ssh":\n',
-            'if name == "ssh":\n'
-            + '    calls = [json.loads(line) for line in (state / "events.jsonl").read_text().splitlines()]\n'
-            + '    count = sum(row["command"] == "ssh" for row in calls)\n'
-            + '    print("fatal: diverged checkout, attempt " + str(count), file=sys.stderr)\n'))
+        _ = (self.state / "mac-rc").write_text("255\n")
         result = self.run_checkpoint(self.checkpoint())
-        self.assertEqual(result.process.returncode, 1)
-        calls = self.events("ssh")
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[0], calls[1])
-        self.assertIn("promote: failed", result.process.stdout)
-        self.assertIn("fatal: diverged checkout, attempt 2", result.process.stdout)
-        self.assertNotIn("fatal: diverged checkout, attempt 1", result.process.stdout)
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        self.assertIn(f"into: {self.promote} (main)", result.process.stdout)
+        self.assertNotIn("mac-installed", result.process.stdout)
+        self.assertEqual(self.events("ssh"), [])
+        self.assertIn("merged as", self.log.read_text())
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            self.assertIsInstance(main_publish.read_queue(), main_publish.NoPendingMacPull)
 
     def test_record_failure_resumes_after_push_without_second_merge(self) -> None:
         sha = self.checkpoint()
