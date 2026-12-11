@@ -27,7 +27,7 @@ from scripts.lib.showrunner_state import state_root
 from scripts.buildlog import record as buildlog_record
 from scripts.notify import review as notify_review
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
-from scripts.lib.fork_test_support import forked_main
+from scripts.lib import process_supervisor
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production.staff_test_support import (
@@ -39,12 +39,18 @@ from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli, process
 from scripts.copies import copies
 from scripts.copies.workspace_test_support import registered_workspace
 from scripts.lib import build_folders
-from scripts.copies.copies_test_support import copies_environment, fake_remote_removal, publish_mirror
+from scripts.copies.copies_test_support import copies_environment, fake_remote_removal
 from scripts.copies.remote_test_support import local_mirror_removal_transport
 from scripts.review_links import change_browser, change_page, new_item_dialog, reply_proofs, reply_tokens, review_actions, review_items, review_later, review_submissions
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 SCRIPT = Path(__file__).with_name("tidy_wrapped.py")
+PUBLISH_MIRROR = """import json, sys
+from scripts.copies import copies
+from scripts.copies.copies_test_support import publish_mirror
+owner, repository, host, path, session = json.loads(sys.argv[1])
+sys.exit(publish_mirror(copies.RemoteMirror(owner, copies.SelectedRepository(repository), host, path, session)))
+"""
 
 
 @contextmanager
@@ -77,10 +83,6 @@ def process_paths(environment: Mapping[str, str]) -> Generator[None]:
 
 def production(status: str) -> str:
     return f"# Example\n\n> **Status: PRODUCTION — {status}.** One line.\n"
-
-
-def new_session() -> None:
-    _ = os.setsid()
 
 
 class TidyWrappedTests(unittest.TestCase):
@@ -850,9 +852,10 @@ class TidyWrappedTests(unittest.TestCase):
                                      str(self.root / "mirrors/done"), "done-session")
         with local_mirror_removal_transport(self.root):
             # A test runner such as bwrap shares this process group, and the mirror record keeps the
-            # group of its publisher. A publisher in its own session leaves no runner in the lease group.
-            published = forked_main(lambda: publish_mirror(mirror), ["publish"], dict(os.environ), Path.cwd(),
-                                    timeout=TEST_HANG_GUARD_SECS, prepare=new_session)
+            # group of its publisher. A managed publisher has its own session, so no runner is in the lease group.
+            published = process_supervisor.run([sys.executable, "-c", PUBLISH_MIRROR, json.dumps(
+                [mirror.owner, mirror.repository.name, mirror.host, mirror.path, mirror.session])],
+                timeout=TEST_HANG_GUARD_SECS, cwd=Path(__file__).resolve().parents[2])
             self.assertEqual(published.returncode, 0, published.stdout + published.stderr)
             _ = tidy_wrapped.tidy("done", doc)
         self.assertFalse(Path(mirror.path).exists())
