@@ -1610,8 +1610,11 @@ addEventListener('DOMContentLoaded', async () => {
         owner = fixture_member("producer", name="console-owner")
         poc = self.root.parent / placement_disk.PAGE_NAME
         _ = poc.write_bytes(change_page.document("<h1>placement_disk</h1>"))
+        jack_panel = self.root.parent / "jack-panel-hide.html"
+        _ = jack_panel.write_bytes(change_page.document("<h1>Jack panel</h1>"))
         _ = write_config_fixture(conf.path("console"), "".join(
-            f"page.{page}.owner={owner.id}\n" for page in sorted(page_frame.OWNER_PAGES)) + f"placement_disk.file={poc}\n")
+            f"page.{page}.owner={owner.id}\n" for page in sorted(page_frame.OWNER_PAGES))
+            + f"placement_disk.file={poc}\njack_panel.file={jack_panel}\n")
         for name, leaf in (("aws_page", aws_page.PAGE_NAME), ("disks", disks_page.PAGE_NAME),
                            ("memory_feed", memory_files.PAGE_NAME)):
             folder = self.root / name
@@ -1629,6 +1632,7 @@ addEventListener('DOMContentLoaded', async () => {
             "builds": f"/memory_feed/{memory_files.PAGE_NAME}",
             "disks": f"/disks/{disks_page.PAGE_NAME}",
             "images": images.PAGE_PATH,
+            "jack_panel": placement_disk.JACK_PANEL_PATH,
             "list": list_page.PAGE_PATH,
             "placement_disk": placement_disk.PAGE_PATH,
             "rebuilds": f"/console/{change_page.REBUILDS_NAME}",
@@ -1770,6 +1774,26 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertIn(b'data-page-owner="placement_disk"', response.body)
                 self.assertTrue(response.body.endswith(page_frame.STUDIO_DETAIL_END.encode()))
 
+    def test_jack_panel_page_reads_its_file_on_each_request(self) -> None:
+        owner = fixture_member("producer", name="console-owner")
+        poc = self.root.parent / "jack-panel-hide.html"
+        _ = write_config_fixture(conf.path("console"), f"page.jack_panel.owner={owner.id}\njack_panel.file={poc}\n")
+        missing = self.request(placement_disk.JACK_PANEL_PATH)
+        self.assertEqual(missing.status, 503, missing.body)
+        self.assertIn(b"The Jack panel page is not available.", missing.body)
+        for heading in (b"Jack panel", b"Jack panel revised"):
+            with self.subTest(heading=heading):
+                _ = poc.write_bytes(b'<!doctype html><html><head><title>POC</title></head><body>'
+                                    + b'<aside aria-labelledby="title"><h1 id="title">' + heading + b'</h1></aside>'
+                                    + b'<main id="stage"></main></body></html>')
+                response = self.request(placement_disk.JACK_PANEL_PATH)
+                self.assertEqual(response.status, 200, response.body)
+                self.assertNotIn("content-security-policy", response.headers)
+                panel, _, scene = response.body.partition(b'</aside>')
+                self.assertIn(b'data-page-owner="jack_panel"', panel)
+                self.assertIn(b'<h1 id="title">' + heading + b'</h1>', panel)
+                self.assertIn(b'<main id="stage"></main>', scene)
+
     def test_placement_disk_file_expands_the_home_folder(self) -> None:
         home = self.root.parent / "home"
         _ = write_config_fixture(conf.path("console"), "placement_disk.file=~/poc/page.html\n")
@@ -1867,9 +1891,11 @@ addEventListener('DOMContentLoaded', async () => {
                           ownership=staff.RecordedOwnership(2, "codex", "mac"))
         placement_source = self.root / "placement-fixture.html"
         _ = placement_source.write_bytes(change_page.document("<h1>Placement disk</h1>"))
+        jack_source = self.root / "jack-fixture.html"
+        _ = jack_source.write_bytes(change_page.document("<h1>Jack panel</h1>"))
         _ = write_config_fixture(conf.path("console"),
                                  "".join(f"page.{page}.owner={member.id}\n" for page in sorted(shared))
-                                 + f"placement_disk.file={placement_source}\n")
+                                 + f"placement_disk.file={placement_source}\njack_panel.file={jack_source}\n")
         published = self.root / "published"
         published.mkdir()
         static_routes = {
@@ -15592,8 +15618,9 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertEqual(headers["cache-control"], "no-store")
         self.assertEqual(json.loads(body), {"available": True, "count": 2, "other_count": 1,
                                            "rebuild_machines": ["mac"], "rebuild_reasons": reasons})
-        read.assert_called_once_with(conf.path("statusline"), rebuild=None, include_running_revision=False,
-                                     include_status_reasons=True, watch=None)
+        read.assert_called_once_with(conf.path("statusline"), rebuild=None, members=None,
+                                     include_running_revision=False, include_status_reasons=True, watch=None,
+                                     read_only=False)
         partial = replace(snapshot, unavailable=(for_you.UnavailableSource("rebuild needs", "Bad record.", partial=True),))
         with patch.object(for_you, "read", return_value=partial):
             status, _, body = self.head("/console/for-you.json?view=count")
@@ -21029,6 +21056,11 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             self.assertEqual((status, json.loads(content)), (503, {"reason": "Max context could not be saved. Fixture disk error."}))
             self.assertEqual(registry.read_text(encoding="utf-8"), saved_text)
             self.assertIs(self.server.accounts_cache, cache)
+
+            status, content = self.post(accounts_page.PAGE_PATH, "context_role=unit&context_tokens=auto", origin=origin)
+            self.assertEqual((status, json.loads(content)), (200, {"state": "saved", "window": 0, "notice": ""}))
+            self.assertIs(cache.context_saves["unit"], models_registry.AutomaticWindow.AUTO)
+            self.assertNotIsInstance(cache.context_saves["unit"], int)
 
     def test_accounts_post_rejects_an_invalid_context_section_before_writing(self) -> None:
         registry = self.root / "models.conf"

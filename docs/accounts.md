@@ -512,6 +512,7 @@ In this terminal:
 ```sh
 agents move <session-id-or-exact-name> <claudeN> [--dry-run] [--why "<text>"]
 agents move units|showrunners|producers <claudeN> [--dry-run] [--why "<text>"]
+agents move <Claude-role> <Claude-role> [--dry-run] [--why "<text>"]
 agents stop-move <units|showrunners|producers>
 ```
 
@@ -532,6 +533,23 @@ A group move selects its account for future launches, then moves each live membe
 The `producers` move also resumes eligible stopped Claude producers.
 An empty group still selects its account.
 Missing showrunner registrations are named with their repair command.
+
+Use `agents move units showrunners` to swap the accounts of two Claude roles.
+The same command also accepts `producers` as either role.
+Both accounts must pass the normal group move checks.
+The command saves both selections before it moves any member.
+The roles move in parallel.
+The swap releases any role locks it holds before it waits for a quota check.
+Each role releases its lock when its part of the swap ends.
+Use `agents stop-move ROLE` to stop either role as soon as the host saves the swap.
+The other role can continue if its own selection and move batch remain current.
+It prints the source and target account for each completed role.
+If the command hands a member move to a background process, it reports the move as active.
+If a member move fails or the member list is incomplete, both selections stay in place.
+Repeat the command on the same machine while both selections are current to retry unfinished members.
+Wait for any active move to finish before you retry.
+After both roles finish, the next swap starts a new move.
+If the host reply is lost, the command checks both selections before it reports the result.
 
 The Accounts page shows a Moves card while a move runs.
 Use **Close** on the card to hide it. The move continues.
@@ -858,7 +876,30 @@ An empty list does not read watch state. If that state cannot be read or parsed,
 
 `next hold GROUP N half-point|MINUTES [--expect PERCENT TARGET]` changes only that entry’s hold mode, preserving its identity and position. A different mode clears its started hold under the watch and log locks before writing the list; the same mode keeps it, so retrying after a lost Mac reply preserves elapsed time. Other entries keep their holds. With `--expect`, a shifted entry refuses without changing either the log or holds. Always run `next list` immediately before a guarded update and copy its percent and target: listed percentages read back exactly to their stored values on both machines. On refusal re-list, and never recreate an already-consumed entry. Do not undo a mode change with another `next hold`: its cleared elapsed hold cannot be restored. Install natedev and the Mac together before writing any half-point entry. Workers refuse both hold modes.
 
-Each refusal-watch pass starts a quiet probe session for each local noted Claude account with an expired or missing login token. The Mac usage refresher calls the same renewal function after it saves usage. The probe has a 120 s limit. A successful probe reads usage again. Refusal-watch then checks due moves. Renewal tries each account at most once per hour and never starts a probe in a dry run. Both callers store attempts in `~/.local/state/accounts/login_renewals.json`. Refusal-watch probes run before the move log lock. If a probe fails, the blocked line says: "claude4's login expired, and a probe session on it failed (<detail>). Run claude4 login in a terminal." Showrunners receive that line through the usual relay. An expired or missing login token makes status ask you to start a session on that account. natedev renews in its notes job's refusal-watch pass; the Mac renews in its usage refresher. After a failed probe, status shows the probe time and a step such as `Run claude3 login in a terminal.` The Accounts page shows it as a step for you, not as a fault. The launch check refuses a probe on an account with credit use off and no weekly usage left. That refusal is not a failed renewal: `login_renewals.json` records it as `refused`, the log line says "login probe refused", and status and the Accounts page show no problem and no step for it. The row keeps its stored reading, and its dot shows a current reading, because the reading cannot change before the reset. The first probe after the weekly reset renews the login.
+The natedev refusal watcher and the Mac usage refresher check local Claude accounts after saving usage.
+They start a quiet probe for a missing or expired login token at most once an hour per account.
+The probe has a 120 s limit.
+A successful probe reads usage again.
+The refusal watcher probes before it locks the move log and checks due moves.
+Dry runs skip probes.
+Both callers store attempts in `~/.local/state/accounts/login_renewals.json`.
+If a probe fails and blocks a move, the usual relay sends the blocked line to the showrunners.
+
+Status asks you to start a session when the login token is missing or expired and no probe result is available.
+A generic probe failure shows the probe time and leaves the login state unknown.
+The unknown login state is excluded from the fault count.
+Status and the Accounts page show `Run <label> login in a terminal.` for a past login end or an explicit probe expiry.
+Status retires an earlier probe expiry when it sees a later login end that is still in the future.
+A queued move refreshes the target after its usage reset under the usual rules.
+If a missing or expired token already blocks the move, the notice shows a login step only when expiry is confirmed.
+The move check uses the login end from the live sign-in check as evidence and leaves the probe record unchanged.
+The launch check refuses a probe when credit use is off and no weekly usage is left.
+It records the attempt as `refused` and logs “login probe refused”.
+Status keeps the stored reading current unless the stored login end has passed.
+
+The Accounts page and launch check can use a newer weekly reading from the shared account note.
+They require an exact reset time in `weekly_usage_resets_at` to tell if the weekly window is still open.
+The shared note keeps fractional seconds in the observation time.
 
 Account launches and renewal probes find Claude on PATH, then in `~/.local/bin`, and start its full path, including terminal relaunches; Codex account launches use the same search.
 
