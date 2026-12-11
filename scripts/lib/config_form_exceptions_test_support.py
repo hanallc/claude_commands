@@ -173,10 +173,6 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "scripts/aws_target/ledger.py", "_JOURNAL_BLOCK_BYTES",
         "Read the gate journal in 1 MiB blocks to bound the memory of one read.",
     ),
-    InternalLiteral(
-        "scripts/aws_target/ledger.py", "_SPAN_ROWS_PER_QUERY",
-        "Read 4096 launch index rows in one query to bound the memory of one full read.",
-    ),
     ExternalLiteral(
         "scripts/aws_target/plan_run.py", "INLINE_TEMPLATE_LIMIT",
         "AWS CloudFormation sets the inline template body size limit.",
