@@ -3667,7 +3667,6 @@ class WorkerCommandTests(unittest.TestCase):
         status = self.run_dir / f"{row.name}_status"
         retry_status = self.run_dir / "retry_status"
         atomic_file.write_text_atomic(retry_status, "running\n")
-        proposed = str(uuid4())
         first = str(uuid4())
         spawn = cast(Callable[[list[str], file_lock.ExclusiveLock, Path], None], getattr(worker, "_spawn_compaction"))
 
@@ -3688,7 +3687,7 @@ class WorkerCommandTests(unittest.TestCase):
 
             retrying = True
             with patch.dict(os.environ, {progress_history.ASSIGN_STATUS_FILE_ENV: str(retry_status)}):
-                code, output, errors = self.command(*command, "--new-pass-instance-id", proposed)
+                code, output, errors = self.command(*command, "--new-pass-instance-id", first)
             self.assertEqual(code, worker.ExitCode.REFUSED, errors)
             self.assertNotIn("submitted", output)
             self.assertIn(f"exit 1 before startup. Log {self.run_dir / f'compact-{first}.log'}", errors)
@@ -4120,6 +4119,39 @@ class WorkerCommandTests(unittest.TestCase):
 
     def test_reassignment_after_a_failed_notice_starts_one_new_turn(self) -> None:
         self.assert_reassignment_after_launcher_error(fail_notice=True)
+
+    def test_the_same_prompt_can_start_a_new_dispatch(self) -> None:
+        command = ("assign", "impl", str(self.prompt), "--name", "impl", "--slot", "impl", "--phase", "8",
+                   "--kind", "assign", "--session-dir", str(self.run_dir), "--reply", str(self.reply),
+                   "--launcher-command", json.dumps(["assign.sh", "--to", "impl"]))
+        first, second = uuid4(), uuid4()
+        for count, instance in enumerate((first, second), start=1):
+            with self.subTest(dispatch=instance):
+                arguments = (*command, "--new-pass-instance-id", str(instance))
+                code, output, errors = self.command(*arguments)
+                self.assertEqual(code, worker.ExitCode.OK, output + errors)
+                self.assertEqual(len(self.agent.submitted), count)
+                self.assertIn(f"DONE {instance}\n", self.agent.submitted[-1][1])
+                code, output, errors = self.command(*arguments)
+                self.assertEqual(code, worker.ExitCode.OK, output + errors)
+                self.assertEqual(len(self.agent.submitted), count)
+                self.assertIs(self.finish(), turn_end.TurnOutcome.DONE)
+                code, output, errors = self.command(*command, "--dispatch-id", str(instance))
+                self.assertEqual(code, worker.ExitCode.OK, output + errors)
+                self.assertEqual(len(self.agent.submitted), count)
+
+        state = self.run_dir / "progress_history_state.json"
+        before = state.read_bytes()
+        code, output, errors = self.command(*command, "--new-pass-instance-id", str(first))
+        self.assertEqual(code, worker.ExitCode.BUSY)
+        self.assertNotIn("submitted", output)
+        self.assertEqual(errors.splitlines(), [f"Dispatch {first} already has a recorded pass; no prompt sent"])
+        code, output, errors = self.command(*command, "--dispatch-id", f"{second}-2")
+        self.assertEqual(code, worker.ExitCode.REFUSED)
+        self.assertNotIn("submitted", output)
+        self.assertEqual(errors, "dispatch id differs from the recorded delivery\n")
+        self.assertEqual(state.read_bytes(), before)
+        self.assertEqual(len(self.agent.submitted), 2)
 
     def test_completed_dispatch_rerun_leaves_the_settled_notice_and_pane_alone(self) -> None:
         self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
@@ -6797,13 +6829,15 @@ class WorkerCommandTests(unittest.TestCase):
                         if failure == "compact":
                             case.assertIn("TEST compact failed; no prompt sent", errors.getvalue())
                             case.assertNotIn("dispatch target is unproved", errors.getvalue())
+                        if failure == "dispatch id":
+                            case.assertEqual(errors.getvalue(), "dispatch id differs from the recorder pass\n")
+                        closed_after_refusal = failure != "dispatch id" and (not existing or existing == "closed")
                         if existing:
                             case.assertEqual(staff.snapshot().rows, before[0])
                             case.assertEqual(set(case.fixture.world.locations), before[1])
-                            case.assertEqual(len(case.fixture.world.closed), closed + (existing == "closed"))
                         else:
                             case.assertEqual(staff.find(kind="worker", parent=case.fixture.parent.id), [])
-                            case.assertEqual(len(case.fixture.world.closed), 1)
+                        case.assertEqual(len(case.fixture.world.closed), closed + closed_after_refusal)
                         case.assertNotIn("cleanup failed", errors.getvalue())
 
     def test_failed_dispatch_closes_its_new_pane_with_a_named_target(self) -> None:
@@ -9026,6 +9060,134 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertIsNone(staff.by_id(opened.row.id))
         self.assertNotIn(opened.pane, self.fixture.world.locations)
         self.assertIn("w1:p0", self.fixture.world.locations)
+
+    def reused_canceled_pass(self, canceled_run: Path, *, fail_notice: bool = False
+                             ) -> tuple[staff.StaffRow, str, str, worker_panes.OpenWorker]:
+        opened = self.opened()
+        row = opened.row
+        old_pass = progress_history.begin_dispatch(self.run_dir, slot="earlier", phase="8", role="impl",
+            worker_name=row.name, worker_id=row.id, launcher_command=["assign.sh"], prompt=self.prompt, kind="impl", lens="")
+        recorder = invoke_recorder(["finish-pass", "--session-dir", str(self.run_dir), "--status", "interrupted"],
+                                   {**os.environ, pass_recorder.TEAM_SLOT_ENV: "earlier"}, self.fixture.root)
+        self.assertEqual(recorder.returncode, 0, recorder.stdout + recorder.stderr)
+        self.assertEqual(progress_history.pass_for_finalization(self.run_dir, old_pass)["status"], "interrupted")
+
+        self.agent.finish_after = 1
+        with (patch.object(self, "run_dir", canceled_run), patch.object(self, "reply", canceled_run / self.reply.name),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED, errors.getvalue())
+        pane, _ = self.agent.submitted[-1]
+        row = self.agent.row(pane)
+        self.assertEqual(row.id, opened.row.id)
+        old_line = f"End your final reply with DONE {old_pass}."
+        progress_history.save_dispatch_delivery(self.run_dir, old_pass,
+            pass_recorder.DispatchDelivery(old_line, old_pass, str(self.run_dir / "earlier-reply.md")))
+        instance = str(worker_panes.worker_pass(row, canceled_run)["instance_id"])
+        self.assertEqual(self.command("end", row.name)[0], worker.ExitCode.KEPT)
+        self.assertIn(pane, self.fixture.world.locations)
+        self.assertEqual(staff.by_id(row.id), row)
+        self.assertTrue(self.fixture.world.stop(row, self.fixture.world))
+        self.assertEqual(progress_history.cancel_worker_passes(canceled_run, row.id), 1)
+        if fail_notice:
+            self.agent.notice_failures = 1
+            with self.assertRaisesRegex(ValueError, "director message failed"):
+                _ = turn_end.recover_stopped_in_run(canceled_run, row.id)
+        replacement = self.opened("replacement")
+        _ = progress_history.begin_dispatch(canceled_run, slot="impl", phase="8", role="impl",
+            worker_name=replacement.row.name, worker_id=replacement.row.id, launcher_command=["assign.sh"],
+            prompt=self.prompt, kind="impl", lens="")
+        self.assertEqual(progress_history.pass_for_finalization(canceled_run, instance)["status"], "canceled")
+        self.assertIn(pane, self.fixture.world.locations)
+        return row, pane, instance, replacement
+
+    def assert_retained_cancellation_finished(self, run: Path, instance: str) -> None:
+        self.assertTrue(pass_notices.is_settled(run, instance, "stopped"))
+        completion = progress_history.hook_completion(progress_history.pass_for_finalization(run, instance))
+        assert isinstance(completion, progress_history.HookCompletion)
+        self.assertTrue(completion.finished)
+        self.assertTrue(completion.pane_closed)
+
+    def test_end_uses_the_canceled_pass_after_its_slot_is_reused(self) -> None:
+        row, pane, instance, replacement = self.reused_canceled_pass(self.run_dir)
+        with pane_fixtures.live_detached_run(self.run_dir, row):
+            self.assertEqual(self.command("end", row.name)[0], worker.ExitCode.KEPT)
+            self.assertIn(pane, self.fixture.world.locations)
+            self.assertEqual(staff.by_id(row.id), row)
+            self.assertFalse(pass_notices.is_settled(self.run_dir, instance, "stopped"))
+        (self.run_dir / detached_runs.DETACHED_RUNS_DIR / f"{row.name}.json").unlink()
+
+        self.agent.complete(pane)
+        with (patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
+              patch("scripts.production.staff_sources.require_worker_stopped")):
+            self.assertEqual(self.command("end", row.name), (worker.ExitCode.OK, "done\n", ""))
+        self.assert_retained_cancellation_finished(self.run_dir, instance)
+        reply = self.reply.with_name(f"{self.reply.stem}_late_{instance}{self.reply.suffix}")
+        self.assertTrue(reply.read_text().rstrip().endswith(f"DONE {instance}"))
+        self.assertNotIn(pane, self.fixture.world.locations)
+        self.assertIsNone(staff.by_id(row.id))
+        self.assertIn(replacement.pane, self.fixture.world.locations)
+        self.assertEqual(staff.by_id(replacement.row.id), replacement.row)
+
+    def test_end_uses_the_retained_cancellation_in_another_run(self) -> None:
+        canceled_run = self.run_dir.with_name("canceled-run")
+        canceled_run.mkdir()
+        state = unit_runs.STATE_FILE
+        _ = (canceled_run / state).write_bytes((self.run_dir / state).read_bytes())
+        row, pane, instance, replacement = self.reused_canceled_pass(canceled_run)
+        self.assertEqual(worker_panes.worker_run(row), self.run_dir)
+        self.assertEqual(worker_panes.worker_pass(row, canceled_run), {})
+        with (patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
+              patch("scripts.production.staff_sources.require_worker_stopped")):
+            self.assertEqual(self.command("end", row.name), (worker.ExitCode.OK, "done\n", ""))
+        self.assert_retained_cancellation_finished(canceled_run, instance)
+        self.assertIsNone(staff.by_id(row.id))
+        self.assertNotIn(pane, self.fixture.world.locations)
+        self.assertEqual(staff.by_id(replacement.row.id), replacement.row)
+
+    def test_end_retries_the_retained_cancellation_notice(self) -> None:
+        row, pane, instance, _ = self.reused_canceled_pass(self.run_dir, fail_notice=True)
+        self.agent.notice_failures = 1
+        with (patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
+              patch("scripts.production.staff_sources.require_worker_stopped")):
+            code, _, errors = self.command("end", row.name)
+            self.assertEqual(code, worker.ExitCode.KEPT, errors)
+            self.assertIn("STOPPED notice", errors)
+            notice = pass_notices.read(self.run_dir, instance)
+            assert notice is not None
+            self.assertFalse(notice.notices["stopped"].settled)
+            self.assertEqual(staff.by_id(row.id), row)
+            self.assertIn(pane, self.fixture.world.locations)
+            pass_notices.retry_result(self.run_dir, instance, "stopped")
+            self.assertTrue(pass_notices.is_settled(self.run_dir, instance, "stopped"))
+            self.assertEqual(self.command("end", row.name), (worker.ExitCode.OK, "done\n", ""))
+        self.assert_retained_cancellation_finished(self.run_dir, instance)
+        self.assertIsNone(staff.by_id(row.id))
+        self.assertNotIn(pane, self.fixture.world.locations)
+
+    def test_end_ignores_a_retained_cancellation_without_a_notice(self) -> None:
+        opened = self.opened()
+        row = opened.row
+        instance = progress_history.begin_dispatch(self.run_dir, slot="impl", phase="8", role="impl",
+            worker_name=row.name, worker_id=row.id, launcher_command=["assign.sh"], prompt=self.prompt, kind="impl", lens="")
+        progress_history.save_dispatch_delivery(self.run_dir, instance,
+            pass_recorder.DispatchDelivery(f"End your final reply with DONE {instance}.", instance, str(self.reply)))
+        self.fixture.world.locations[opened.pane]["agent_status"] = "working"
+        recorder = invoke_recorder(["finish-pass", "--session-dir", str(self.run_dir), "--status", "canceled"],
+                                   {**os.environ, pass_recorder.TEAM_SLOT_ENV: "impl"}, self.fixture.root)
+        self.assertEqual(recorder.returncode, 0, recorder.stdout + recorder.stderr)
+        self.fixture.world.locations[opened.pane]["agent_status"] = "idle"
+        self.agent.finish_after = 1
+        self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane, _ = self.agent.submitted[-1]
+        self.assertEqual(self.agent.row(pane).id, row.id)
+        self.assertEqual(progress_history.pass_for_finalization(self.run_dir, instance)["status"], "canceled")
+        self.assertIsNone(pass_notices.read(self.run_dir, instance))
+        self.agent.complete(pane)
+        with (patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
+              patch("scripts.production.staff_sources.require_worker_stopped")):
+            self.assertEqual(self.command("end", row.name), (worker.ExitCode.OK, "done\n", ""))
+        self.assertIsNone(staff.by_id(row.id))
+        self.assertNotIn(pane, self.fixture.world.locations)
 
     def test_end_removes_only_the_confirmed_closed_worker(self) -> None:
         opened = self.opened()
