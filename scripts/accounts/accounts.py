@@ -7012,6 +7012,12 @@ class NoRunningSessionStart:
 
 
 @dataclass(frozen=True)
+class WeeklyObservation:
+    reading: run_out.Reading
+    reset: datetime | note_file.NoResetKnown
+
+
+@dataclass(frozen=True)
 class StatusRow:
     """One account's values, shared by the table and JSON renderers."""
     label: str
@@ -7053,6 +7059,7 @@ class StatusRow:
     fable_observation_time: FableObservationTime | StatusUnavailable = field(default_factory=StatusUnavailable)
     running_since: datetime | NoRunningSessionStart = field(default_factory=NoRunningSessionStart)
     codex_homes_with_same_login: tuple[Path, ...] = ()
+    weekly_observation: WeeklyObservation | None = None
 
 
 def weekly_quotas(rows: Iterable[StatusRow]) -> dict[str, WeeklyQuota]:
@@ -7099,27 +7106,29 @@ class StatusReading:
     live_claude_accounts: frozenset[tuple[str, str]] = frozenset()
     # These notes tell nate what to do by hand.
     hand_steps: tuple[str, ...] = ()
+    explicit_role_assignments: dict[str, str] | None = None
     local_sessions: LocalRoleSessions | LocalSessionsNotObserved = field(default_factory=LocalSessionsNotObserved)
 
 
 @dataclass(frozen=True)
-class _RecordedRoleSelection:
+class RecordedRoleSelection:
     role: role_map.Role
     account: note_file.NumberedAccountLabel
     at: datetime
     source: note_file.NumberedAccountLabel | run_out.UnknownMoveSource
+    source_recorded: bool
+    move_id: str
+    stopped: bool
 
 
-def _role_selections(lines: Sequence[str]) -> tuple[_RecordedRoleSelection, ...]:
-    selections: list[_RecordedRoleSelection] = []
+def _role_selections(lines: Sequence[str]) -> tuple[RecordedRoleSelection, ...]:
+    selections: list[RecordedRoleSelection] = []
     for line in lines:
         try:
             decoded = worker_names.journal_entry(cast(object, json.loads(line)))
             if not isinstance(decoded, dict):
                 continue
             fields = cast(dict[str, object], decoded)
-            if fields.get("stopped") is True:
-                continue
             role = fields.get("group", fields.get("role"))
             if role == "unit":
                 role = "units"
@@ -7136,20 +7145,25 @@ def _role_selections(lines: Sequence[str]) -> tuple[_RecordedRoleSelection, ...]
         if isinstance(account, note_file.NumberedAccountLabel) and at.tzinfo is not None:
             source_field = fields.get("source_account")
             source = note_file.parse_account_label(source_field) if isinstance(source_field, str) else run_out.UnknownMoveSource()
-            if not isinstance(source, note_file.NumberedAccountLabel) or source.tool != account.tool:
+            source_recorded = isinstance(source, note_file.NumberedAccountLabel) and source.tool == account.tool
+            if not source_recorded:
                 source = run_out.UnknownMoveSource()
                 cause, reason = fields.get("cause"), fields.get("why")
                 if isinstance(cause, str) and isinstance(reason, str):
                     named = role_map.named_move_source(role, cause, reason)
                     if isinstance(named, note_file.NumberedAccountLabel) and named.tool == account.tool and named != account:
                         source = named
-            selections.append(_RecordedRoleSelection(role, account, at, source))
+            move_id = fields.get("move_id")
+            if not isinstance(source, note_file.NumberedAccountLabel):
+                source = run_out.UnknownMoveSource()
+            selections.append(RecordedRoleSelection(role, account, at, source, source_recorded,
+                move_id if isinstance(move_id, str) else "", fields.get("stopped") is True))
     # Stable sorting keeps journal order when selections have the same time.
     return tuple(sorted(selections, key=lambda selection: selection.at))
 
 
 def _recorded_move_source(
-    selection: _RecordedRoleSelection, history: Sequence[moves.MoveProgress],
+    selection: RecordedRoleSelection, history: Sequence[moves.MoveProgress],
 ) -> note_file.NumberedAccountLabel | run_out.UnknownMoveSource:
     """Use the first valid source from a matching batch in the selection window."""
     for move in history:
@@ -7161,7 +7175,7 @@ def _recorded_move_source(
 
 
 def _inherited_move_source(
-    arrival: _RecordedRoleSelection, selections: Sequence[_RecordedRoleSelection],
+    arrival: RecordedRoleSelection, selections: Sequence[RecordedRoleSelection],
 ) -> note_file.NumberedAccountLabel | run_out.UnknownMoveSource:
     if arrival.role not in CLAUDE_GROUPS:
         return run_out.UnknownMoveSource()
@@ -7179,10 +7193,10 @@ def _inherited_move_source(
     return run_out.UnknownMoveSource()
 
 
-def _role_arrivals(history: Sequence[moves.MoveProgress], selections: Sequence[_RecordedRoleSelection],
+def _role_arrivals(history: Sequence[moves.MoveProgress], selections: Sequence[RecordedRoleSelection],
                    now: datetime) -> tuple[run_out.RoleArrival, ...]:
     """Use account changes in the role history as arrivals."""
-    by_role: dict[str, list[_RecordedRoleSelection]] = {}
+    by_role: dict[str, list[RecordedRoleSelection]] = {}
     for selection in selections:
         if selection.at <= now:
             by_role.setdefault(selection.role, []).append(selection)
@@ -7209,8 +7223,8 @@ def _role_arrivals(history: Sequence[moves.MoveProgress], selections: Sequence[_
     return tuple(arrivals)
 
 
-def read_role_arrivals(history: Sequence[moves.MoveProgress], now: datetime) -> tuple[run_out.RoleArrival, ...]:
-    """Read the role selections that explain the current assignments."""
+def read_role_selections() -> tuple[RecordedRoleSelection, ...]:
+    """Read the role journal without migrating it."""
     path = roles_history_file()
     try:
         with path.open(encoding="utf-8") as source:
@@ -7220,9 +7234,18 @@ def read_role_arrivals(history: Sequence[moves.MoveProgress], now: datetime) -> 
                 lines = recovery.read_text(encoding="utf-8").splitlines()
             except FileNotFoundError:
                 lines = source.readlines()
+    except FileNotFoundError:
+        return ()
+    return _role_selections(lines)
+
+
+def read_role_arrivals(history: Sequence[moves.MoveProgress], now: datetime) -> tuple[run_out.RoleArrival, ...]:
+    """Read the role selections that explain the current assignments."""
+    try:
+        selections = read_role_selections()
     except (OSError, UnicodeError):
         return ()
-    return _role_arrivals(history, _role_selections(lines), now)
+    return _role_arrivals(history, [selection for selection in selections if not selection.stopped], now)
 
 
 def weekly_rate_reading(row: StatusRow) -> tuple[run_out.Reading | run_out.WeeklyReadingUnavailable, datetime | note_file.NoResetKnown]:
@@ -7471,6 +7494,7 @@ def _status_row(
     weekly: float | StatusUnavailable | WeeklyNotReadSince = StatusUnavailable()
     resets: datetime | StatusUnavailable = StatusUnavailable()
     stored_weekly_reset: datetime | NoResetKnown = NoResetKnown()
+    weekly_observation = None
     credits = StoredCreditStatus(NO_VALUE, StatusUnavailable())
     claude_reading: ObservedClaudeCreditUsage | agent_accounts.NoClaudeCreditReading = agent_accounts.NoClaudeCreditReading()
     read_at: datetime | StatusUnavailable = StatusUnavailable()
@@ -7494,6 +7518,9 @@ def _status_row(
                 read_at = _stored_time(window["at"]) or StatusUnavailable()
         if window is not None:
             stored_weekly_reset = _stored_time(window["resets"]) or NoResetKnown()
+            if (at := _stored_time(window["at"])) is not None and 0 <= window["left"] <= 100:
+                reset = stored_weekly_reset if isinstance(stored_weekly_reset, datetime) else note_file.NoResetKnown()
+                weekly_observation = WeeklyObservation(run_out.Reading(at, 100 - window["left"]), reset)
         if isinstance(status, CodexStatus) and isinstance(status.startup, agent_accounts.CodexStartupFailure):
             weekly = StatusUnavailable(status.startup.setup_command)
         else:
@@ -7533,7 +7560,8 @@ def _status_row(
         claude_credits=claude_reading.usage if isinstance(claude_reading, ObservedClaudeCreditUsage) else claude_reading,
         claude_credit_read_at=claude_reading.at if isinstance(claude_reading, ObservedClaudeCreditUsage) else StatusUnavailable(),
         fable_observation_time=fable_time,
-        codex_homes_with_same_login=status.homes_with_same_login if isinstance(status, CodexStatus) else ())
+        codex_homes_with_same_login=status.homes_with_same_login if isinstance(status, CodexStatus) else (),
+        weekly_observation=weekly_observation)
 
 
 def _codex_limit_reset_count(label: str) -> int | StatusUnavailable:
@@ -8677,9 +8705,15 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
         for problem in _read_failure_problem(row, zone, status.startup if isinstance(status, CodexStatus) else NO_STARTUP_FAILURE, now=now, account_config=account_config):
             _observe_status_problem(_usage_problem_identity(problem, row, status))
     workers_claude_label = ""
+    explicit_role_assignments: dict[str, str] | None = None
     try:
         groups = group_accounts()
-        workers_claude = read_role_map().workers_claude
+        routes = read_role_map()
+        explicit_role_assignments = {role: selected for role in CLAUDE_GROUPS
+                                     if isinstance(selected := groups.get(role), str)}
+        if routes.workers:
+            explicit_role_assignments["workers"] = routes.workers
+        workers_claude = routes.workers_claude
         if (isinstance(workers_claude, role_map.NamedWorkersClaudeAccount) and now < workers_claude.until
                 and any(status.label == workers_claude.label for status in statuses)):
             workers_claude_label = workers_claude.label
@@ -8765,7 +8799,7 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
     return StatusReading(rows, tuple(notes), detail_lines, zone, now, tuple(represented_stderr), session_inputs,
                          claude_registry_unreadable=counts.claude_registry_unreadable,
                          live_claude_accounts=local_sessions.live_claude_accounts, hand_steps=hand_steps,
-                         local_sessions=local_sessions)
+                         explicit_role_assignments=explicit_role_assignments, local_sessions=local_sessions)
 
 
 @dataclass

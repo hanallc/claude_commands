@@ -165,6 +165,13 @@ class IntentInputs:
 
 
 @dataclass(frozen=True)
+class InputRefusal:
+    row: Row
+    detail: str
+    subset_id: str
+
+
+@dataclass(frozen=True)
 class ReturnEntry:
     row: Row
     item: str
@@ -174,6 +181,7 @@ class ReturnEntry:
     detail: str = ""
     receipt: str = ""
     inputs: IntentInputs | None = None
+    input_refusal: bool = False
 
 
 @dataclass(frozen=True)
@@ -395,12 +403,69 @@ class GroupRecord:
     def members_for_run_rows(self, rows: Sequence[str]) -> tuple[Member, ...]:
         """Find every member that a planner action covers, in planner order."""
         commits = rows if self.plan is None else tuple(self.plan.row_commits[row] for row in rows)
-        return tuple(member for commit in commits for member in self.members if member.row.commit == commit)
+        refused = self.refused_inputs
+        return tuple(member for commit in commits for member in self.members
+                     if member.row.commit == commit and member.row not in refused)
+
+    @property
+    def refused_inputs(self) -> frozenset[Row]:
+        return frozenset(entry.row for entry in self.returns if entry.input_refusal and entry.receipt)
+
+    def held_input_refusal(self) -> InputRefusal | None:
+        """Find the refused row in a saved hold from merge preparation."""
+        from scripts.production.merge_records import saved_merge_input_refusal
+
+        if (self.hold is None or self.hold.reason is not HoldReason.NO_VERDICT
+                or self.hold.release is not Release.RESEND or not self.evidence
+                or self.plan is None or not self.plan.gates):
+            return None
+        last = self.evidence[-1]
+        gate = self.plan.gates[-1]
+        refusal = last.result.no_verdict
+        if (refusal is None or last.commit or last.tree or last.result.selected
+                or self.evidence_id(gate.run_id) != last.subset_id or gate.gate.no_verdict != refusal):
+            return None
+        prefix = saved_merge_input_refusal(refusal.reason)
+        if not prefix:
+            return None
+        commits = {self.plan.row_commits[row] for row in gate.run.rows}
+        rows = [member for member in self.members if member.row.commit in commits and member.row.commit.startswith(prefix)]
+        if len(rows) == 1 and rows[0].outcome is bisect.Outcome.PENDING:
+            return InputRefusal(rows[0].row, refusal.reason, last.subset_id)
+        return None
+
+    def begin_input_return(self, refusal: InputRefusal, log: Path, **changes: Unpack[_Update]) -> GroupRecord:
+        """Save the refused input before reporting its return."""
+        member = next(member for member in self.members if member.row == refusal.row)
+        entry = ReturnEntry(member.row, member.item, (), str(log),
+                            datetime.now(timezone.utc).isoformat(timespec="seconds"), refusal.detail,
+                            inputs=self.intent_inputs(), input_refusal=True)
+        changes.update(returns=(*self.returns, entry), hold=None)
+        return self.begin(Step.RETURNING, row=member.row, **changes)
+
+    def finish_input_return(self, entry: ReturnEntry, scope: frozenset[str]) -> GroupRecord:
+        """Save the return outcome and continue with the remaining rows."""
+        def finish(current: GroupRecord) -> GroupRecord:
+            plan = current.plan
+            if (current.row != entry.row or plan is None or entry not in current.returns
+                    or not entry.input_refusal or not entry.receipt):
+                raise ValueError("The group has no receipt for this input refusal.")
+            updated = current._with_outcome(entry.row, bisect.Outcome.SENT_BACK,
+                                            {"log": entry.log, "completion_receipt": entry.receipt})
+            commit = entry.row.commit
+            alias_pending = any(member.row.commit == commit and member.outcome is bisect.Outcome.PENDING
+                                for member in updated.members)
+            next_plan = bisect.continue_after_input_refusal(plan, None if alias_pending else commit, scope)
+            return updated._with_changes({"plan": next_plan})._begin(Step.PLANNING)
+
+        return self._save(finish)
 
     def start_plan(self, result: bisect.GateResult | bisect.MergeConflict, *, subset_run_limit: int = 30) -> bisect.Plan:
         """Start the planner with one row per commit."""
-        run = _initial_run(self.members, self.base_commit, self.contains or {})
-        return bisect.start(run.rows, self.contains or {}, self.pinned.main_commit, self.scope, result,
+        run = self._first_run()
+        rows = frozenset(run.rows)
+        contains = {row: parents & rows for row, parents in (self.contains or {}).items() if row in rows}
+        return bisect.start(run.rows, contains, self.pinned.main_commit, self.scope, result,
                             base_commit=self.base_commit, subset_run_limit=subset_run_limit, group_id=self.group_id)
 
     @property
@@ -470,7 +535,9 @@ class GroupRecord:
         return self._save(lambda current: current._with_changes(changes))
 
     def _first_run(self) -> bisect.Run:
-        return _initial_run(self.members, self.base_commit, self.contains or {})
+        run = _initial_run(self.members, self.base_commit, self.contains or {})
+        pending = {member.row.commit for member in self.members if member.outcome is bisect.Outcome.PENDING}
+        return replace(run, rows=tuple(row for row in run.rows if row in pending))
 
     def _with_changes(self, changes: _Update) -> GroupRecord:
         plan = changes.get("plan")
@@ -661,23 +728,25 @@ class GroupRecord:
             return replace(current, members=members)
         return self._save(reopen)
 
-    def cancel_landed_return(self, row: Row) -> GroupRecord:
-        """Cancel the pending return after main contains its checkpoint."""
-        def cancel(current: GroupRecord) -> GroupRecord:
-            plan = current.plan
-            entry = next((entry for entry in current.returns if entry.row == row), None)
-            if current.row != row or plan is None or entry is None or entry.receipt:
-                raise ValueError("The group has no pending return for this row.")
-            updated = current._with_outcome(row, bisect.Outcome.MERGED, {})
-            decided = tuple(bisect.RowResult(decision.row, bisect.Outcome.MERGED)
-                            if plan.row_commits[decision.row] == row.commit else decision for decision in plan.decided)
-            plan = replace(plan, decided=decided)
-            if not updated.counts.pending:
-                plan = replace(plan, action=None, hold=None)
-            return replace(updated, plan=plan, progress=Step.PLANNING,
-                           returns=tuple(saved for saved in current.returns if saved.row != row))
+    def complete_on_main(self, rows: frozenset[Row], main: str) -> GroupRecord:
+        """Save the merged outcomes for rows that another request published."""
+        def complete(current: GroupRecord) -> GroupRecord:
+            members = tuple(replace(member, outcome=bisect.Outcome.MERGED, published_tip=main)
+                            if member.row in rows else member for member in current.members)
+            updated = replace(current, members=members,
+                              active=tuple(row for row in current.active if row not in rows),
+                              returns=tuple(entry for entry in current.returns if entry.row not in rows))
+            if current.plan is None:
+                updated = replace(updated, plan_offset=current.run_count)
+            else:
+                plan = bisect.continue_after_main_merges(current._keep_pending_gate(current.plan),
+                                                         frozenset(row.commit for row in rows))
+                updated = updated._with_changes({"plan": plan})
+            if current.row is None or current.row in rows:
+                updated = updated._begin(Step.PLANNING)
+            return updated
 
-        return self._save(cancel)
+        return self._save(complete)
 
     def resume_plan(self, main_commit: str, base_commit: str, scope: frozenset[str], *,
                     upstream_commit: str = "") -> GroupRecord:
@@ -685,7 +754,10 @@ class GroupRecord:
         if self.plan is None:
             raise ValueError("The group has no planner state.")
         pending = self._keep_pending_gate(self.plan)
-        if self.hold is not None and self.hold.reason == HoldReason.SEARCH_LIMIT:
+        if not self.counts.pending and pending.stop is bisect.Hold.DONE:
+            plan = replace(pending, main_commit=main_commit, base_commit=base_commit, scope=scope)
+        elif (pending.hold is bisect.Hold.SEARCH_LIMIT and self.hold is not None
+              and self.hold.reason is HoldReason.SEARCH_LIMIT):
             plan = bisect.resume_search(replace(pending, scope=scope), base_commit, main_commit)
         else:
             durable = {member.row.commit for member in self.members if member.outcome is not bisect.Outcome.PENDING}
@@ -1004,6 +1076,7 @@ class _ReturnJSON(TypedDict):
     detail: str
     receipt: str
     inputs: NotRequired[_IntentInputsJSON | None]
+    input_refusal: NotRequired[bool]
 
 
 class _IntentInputsJSON(TypedDict):
@@ -1122,7 +1195,7 @@ def _return_entry(data: _ReturnJSON) -> ReturnEntry:
     inputs = data.get("inputs")
     saved = IntentInputs(inputs["main"], tuple(Row(*row) for row in inputs["rows"])) if inputs is not None else None
     return ReturnEntry(Row(*data["row"]), data["item"], tuple(data["failures"]), data["log"], data["time"],
-                       data["detail"], data["receipt"], saved)
+                       data["detail"], data["receipt"], saved, data.get("input_refusal", False))
 
 
 def _read(path: Path) -> GroupRecord:

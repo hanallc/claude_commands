@@ -1260,6 +1260,9 @@ A group skips checkpoints with live bump claims.
 Under the queue lock, it writes the batch file and group record before it marks each row as claimed.
 The group record saves the request ID for each member.
 `recover-group` finds interrupted work, failed filings, and requested search resumes before the next claim.
+`recover-group` also finds groups held by a merge record refusal that identifies one checkpoint.
+The runner returns that checkpoint with the refusal and plans the remaining rows again.
+If published main contains a checkpoint, the group records it as merged and continues with the remaining checkpoints.
 Recovery restores each claim by request ID.
 `recover-group` and `run-group` rebuild a missing batch from the saved members, including for Phase 5 groups.
 `run-group` uses the saved batch and releases the rows when the group ends.
