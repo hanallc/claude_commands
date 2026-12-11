@@ -179,6 +179,8 @@ def main(environment: Mapping[str, str] = os.environ) -> int:
     _ = marker.write_text(f'{os.getpid()}\n')
     # The kernel reaps the children; each child reports its status to its waiter.
     _ = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    # A stop of the unit is a clean exit: it removes the marker, so the next server sends no alert.
+    _ = signal.signal(signal.SIGTERM, lambda _number, _frame: sys.exit(0))
     listener = socket.socket(fileno=LISTEN_FD)
     identity = code_identity()
     _ = gc.collect()
