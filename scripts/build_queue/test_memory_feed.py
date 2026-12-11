@@ -8074,16 +8074,17 @@ const refresh = createPageRefresh(tick);
         held = group.update(hold=merge_group_record.Hold(merge_group_record.HoldReason.NO_VERDICT, (),
                                                           merge_group_record.Release.RESEND))
         self.assertEqual(list(stops), [group.group_id])
+        view = memory_feed._merge_group_view(group, {}, waiting=True)  # pyright: ignore[reportPrivateUsage]
         self.assertEqual([
-            state(group, running=True, line=line({}, "", 0)),
-            state(held, running=False, line=line(stops, "", 0)),
-            state(group, running=False, line=line(stops, "linus x", 63)),
-            state(group, running=False, line=line({group.group_id: {**result, "detail": "copy refused"}}, "", 0)),
-            state(group, running=False, line=line({group.group_id: {**result, "step": "run"}}, "", 0)),
-            state(group, running=False, line=line({}, "linus x", 63)),
-            state(group, running=False, line=line({}, "", 63)),
-            state(group, running=False, line=line({}, "", 0))], [
-            f"Test run {group.run_count} is running",
+            state(group, view, running=True, line=line({}, "", 0)),
+            state(held, view, running=False, line=line(stops, "", 0)),
+            state(group, view, running=False, line=line(stops, "linus x", 63)),
+            state(group, view, running=False, line=line({group.group_id: {**result, "detail": "copy refused"}}, "", 0)),
+            state(group, view, running=False, line=line({group.group_id: {**result, "step": "run"}}, "", 0)),
+            state(group, view, running=False, line=line({}, "linus x", 63)),
+            state(group, view, running=False, line=line({}, "", 63)),
+            state(group, view, running=False, line=line({}, "", 0))], [
+            f"Test run {group.run_count} is running: it prepares its next part",
             "Held: a test run gave no result. Waits for the merge unit to send it again",
             "Stopped: the copy to the Mac failed at the last step",
             "Stopped: the copy to the live folders failed at the last step",
@@ -8091,7 +8092,13 @@ const refresh = createPageRefresh(tick);
             "Waits for the bump of linus x to merge first",
             "Waits for the batch of 63 changes",
             "Waits for its first test run"])
-        view = memory_feed._merge_group_view(group, {}, waiting=True)  # pyright: ignore[reportPrivateUsage]
+        words = memory_feed._merge_run_words  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual([words({**view, "part": "all", "changes": 63}), words({**view, "part": "main"}),
+                          words({**view, "part": "search", "changes": 27, "merged": 0, "sent_back": 0, "active": 27}),
+                          words({**view, "part": "search", "changes": 30, "merged": 2, "sent_back": 1, "active": 13}),
+                          words({**view, "part": "preparing"})],
+                         ["it tests all 63 together", "it tests main without them", "it tests the other 27 together",
+                          "it tests 13 of the 27 to find the change that fails", "it prepares its next part"])
         row = memory_feed._merge_group_wait_row(group.group_id, view, "Waits for its first test run")  # pyright: ignore[reportPrivateUsage]
         self.assertEqual((row["name"], row["reason"]),
                          (f"Merge batch of {view['changes']} changes: 0 merged, {view['pending']} wait", "Waits for its first test run"))

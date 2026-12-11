@@ -2120,10 +2120,27 @@ class _MergeLine:
     running_changes: int
 
 
-def _merge_group_state(group: merge_group_record.GroupRecord, *, running: bool, line: _MergeLine) -> str:
+def _merge_run_words(view: MergeGroup) -> str:
+    """What the running test run tests, as the hover says it (dwight, Dec 11 18:37, List 2696)."""
+    others = view["changes"] - view["merged"] - view["sent_back"]
+    match view["part"]:
+        case "all":
+            return f"it tests all {view['changes']} together"
+        case "main":
+            return "it tests main without them"
+        case "search" if view["active"] == others:
+            return f"it tests the other {others} together"
+        case "search":
+            return f"it tests {view['active']} of the {others} to find the change that fails"
+        case "preparing":
+            return "it prepares its next part"
+
+
+def _merge_group_state(group: merge_group_record.GroupRecord, view: MergeGroup, *, running: bool,
+                       line: _MergeLine) -> str:
     """The second row line: the real state of the group and its cause (nate via dwight, Dec 11, List 2696)."""
     if running:
-        return f"Test run {group.run_count} is running"
+        return f"Test run {group.run_count} is running: {_merge_run_words(view)}"
     if group.hold is not None:
         return f"Held: {_MERGE_HOLD_WORDS[group.hold.reason]}. Waits for {_MERGE_RELEASE_WORDS[group.hold.release]}"
     if (stop := line.stops.get(group.group_id)) is not None:
@@ -2247,7 +2264,7 @@ def _land_queue_views(merge_archive: MergeArchive) -> tuple[_LandGroups, list[Wa
     line = _MergeLine(_merge_group_stops() if claimed - running else {}, bump["label"] if bump is not None else "",
                       sum(views[key]["changes"] for key in running if key in views))
     rows: list[WaitRow] = [_merge_group_wait_row(key, views[key], _merge_group_state(
-        visible[key], running=key in running, line=line)) for key in visible if key in claimed]
+        visible[key], views[key], running=key in running, line=line)) for key in visible if key in claimed]
     land_groups: _LandGroups = {identity: views.get(group_id, _LandMatch.GROUP_UNAVAILABLE)
                                 if group_id else _LandMatch.STANDALONE for identity, group_id in lands.items()}
     return land_groups, rows, finished

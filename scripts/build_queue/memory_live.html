@@ -2445,7 +2445,8 @@ function stepTooltip(key, data, {machineWaits = [], displayedAws} = {}) {
   const rows = [title];
   if (row.merge_group && row.key?.startsWith('land-group:')) {
     // builds 18:26 (List 2696): the hover shows only what the row does not show.
-    const round = row.merge_group.round;
+    // A running group names its test run in the row, so only a waiting group adds its last run.
+    const round = row.merge_group.waiting ? row.merge_group.round : 0;
     return [stepTitle(row, `${duration} since start`), ...(round ? [field('Last run', `test run ${round}`)] : [])];
   }
   if (row.merge_group) rows.push(field('', mergeGroupTip(row.merge_group), 'caption'));
