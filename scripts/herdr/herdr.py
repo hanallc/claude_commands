@@ -20,6 +20,7 @@ except FileNotFoundError:
     pass
 
 import base64
+import errno
 import fcntl
 import secrets
 import struct
@@ -3317,11 +3318,18 @@ class Herdr:
         processes = _foreground_processes(info)
         if foreground == shell:
             activity = PaneAtShell()
-        elif any(is_agent_process(_foreground_arguments(process), kind) for process in processes):
-            activity = AgentProcessPresent()
         else:
-            activity = PaneRunning(tuple(json_text(process.get("name"), "startup process name")
-                                         for process in processes if _foreground_arguments(process)))
+            names: list[object] = []
+            for process in processes:
+                arguments = _foreground_arguments(process)
+                if isinstance(arguments, _MissingForegroundArguments):
+                    continue
+                if is_agent_process(arguments, kind):
+                    activity = AgentProcessPresent()
+                    break
+                names.append(process.get("name"))
+            else:
+                activity = PaneRunning(tuple(json_text(name, "startup process name") for name in names))
         return PaneStartupObservation(PaneShell(shell), activity)
 
     def native_session(self, pane: str, kind: str, timeout: float, *,
@@ -4103,7 +4111,8 @@ def _linux_codex_fork_children(codex: Sequence[tuple[dict[str, object], list[str
 
 
 def _codex_foreground(foreground: list[dict[str, object]], process: dict[str, object],
-                      arguments: list[str], *, for_input: bool) -> ProvedCodexForeground | ForegroundWithoutArgv:
+                      arguments: list[str], missing_argv: list[_MissingForegroundArguments], *,
+                      for_input: bool) -> ProvedCodexForeground | ForegroundWithoutArgv:
     pid = _foreground_pid(process)
     darwin = _platform() == "darwin"
     proved = {pid}
@@ -4142,10 +4151,14 @@ def _codex_foreground(foreground: list[dict[str, object]], process: dict[str, ob
             raise HerdrFailure("foreground process is outside the Codex process tree")
         proved.update(path)
         exited = states[child_pid].exited
-        if not exited and program in ("node", "nodejs") and not _foreground_arguments(child):
-            if unreadable_node is not None or sum(row.get("pid") == child_pid for row in foreground) != 1:
-                raise HerdrFailure(unreadable_reason)
-            unreadable_node = child_pid
+        if not exited and program in ("node", "nodejs"):
+            for missing in missing_argv:
+                if missing.process is not child:
+                    continue
+                reason = missing.reason("a foreground Node process has no arguments")
+                if unreadable_node is not None or sum(row.get("pid") == child_pid for row in foreground) != 1:
+                    raise HerdrFailure(reason)
+                unreadable_node, unreadable_reason = child_pid, reason
         descendants.append(CodexForegroundDescendant(child_pid, program, exited))
     if unreadable_node is not None:
         programs = ", ".join(_foreground_program(row) for row in foreground)
@@ -4184,24 +4197,25 @@ def _prove_foreground_owner(info: dict[str, object], *, for_input: bool, message
     foreground = _foreground_processes(info)
     claude: list[tuple[dict[str, object], list[str]]] = []
     codex: list[tuple[dict[str, object], list[str]]] = []
-    claude_without_argv: list[dict[str, object]] = []
-    codex_without_argv: list[dict[str, object]] = []
+    claude_without_argv: list[_MissingForegroundArguments] = []
+    codex_without_argv: list[_MissingForegroundArguments] = []
     for process in foreground:
         arguments = _foreground_arguments(process)
-        if is_codex_process(arguments):
+        if isinstance(arguments, _MissingForegroundArguments):
+            program = _foreground_program(process)
+            if program == "claude":
+                claude_without_argv.append(arguments)
+            elif program in {"codex", "node", "nodejs"}:
+                codex_without_argv.append(arguments)
+        elif is_codex_process(arguments):
             codex.append((process, arguments))
         elif is_claude_process(arguments):
             claude.append((process, arguments))
-        elif not arguments:
-            program = _foreground_program(process)
-            if program == "claude":
-                claude_without_argv.append(process)
-            elif program in {"codex", "node", "nodejs"}:
-                codex_without_argv.append(process)
     if codex_without_argv and not codex:
         programs = ", ".join(_foreground_program(process) for process in foreground)
-        reason = f"agent argv is unavailable. Foreground programs are {programs}"
-        process = codex_without_argv[0]
+        missing = codex_without_argv[0]
+        reason = f"{missing.reason()}. Foreground programs are {programs}"
+        process = missing.process
         pid = process.get("pid")
         if (len(codex_without_argv) == 1 and isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
                 and sum(item.get("pid") == pid for item in foreground) == 1):
@@ -4220,16 +4234,16 @@ def _prove_foreground_owner(info: dict[str, object], *, for_input: bool, message
             if len(codex) != 1:
                 raise HerdrFailure(f"expected one foreground codex process, found {len(codex)}")
             process, arguments = codex[0]
-            unreadable = [row for row in codex_without_argv if _foreground_program(row) == "codex"]
+            unreadable = [missing for missing in codex_without_argv if _foreground_program(missing.process) == "codex"]
             if unreadable:
-                reason = "another foreground Codex process has no arguments"
-                missing_pid = _foreground_pid(unreadable[0])
+                reason = unreadable[0].reason("another foreground Codex process has no arguments")
+                missing_pid = _foreground_pid(unreadable[0].process)
                 if len(unreadable) == 1 and sum(row.get("pid") == missing_pid for row in foreground) == 1:
                     programs = ", ".join(_foreground_program(row) for row in foreground)
                     return ForegroundWithoutArgv("codex", f"{reason}. Foreground programs are {programs}",
                                                  missing_pid, agent_named=False, owner_pid=_foreground_pid(process))
                 raise HerdrFailure(reason)
-            owner = _codex_foreground(foreground, process, arguments, for_input=for_input)
+            owner = _codex_foreground(foreground, process, arguments, codex_without_argv, for_input=for_input)
         except _CodexForegroundProcessGone:
             raise
         except HerdrFailure as error:
@@ -4277,10 +4291,11 @@ def _prove_foreground_owner(info: dict[str, object], *, for_input: bool, message
             return UnprovedForegroundOwner("claude", str(error))
         return UnprovedForegroundOwner("claude", f"expected one foreground claude process, found {len(claude)}")
     if claude_without_argv:
-        reason = "agent argv is unavailable"
+        missing = claude_without_argv[0]
+        reason = missing.reason()
         if len(claude_without_argv) == 1:
             try:
-                pid = _foreground_pid(claude_without_argv[0])
+                pid = _foreground_pid(missing.process)
             except HerdrFailure:
                 return UnprovedForegroundOwner("claude", reason)
             if sum(process.get("pid") == pid for process in foreground) == 1:
@@ -4381,7 +4396,7 @@ def _foreground_program(process: dict[str, object]) -> str:
     name = process.get("name")
     if isinstance(name, str) and name:
         return Path(name).name or "unknown"
-    arguments = _foreground_arguments(process)
+    arguments = _reported_foreground_arguments(process)
     return Path(arguments[0]).name if arguments else "unknown"
 
 
@@ -6025,12 +6040,48 @@ def _process_arguments(process: Path) -> list[str]:
     return [value for value in process.joinpath("cmdline").read_bytes().decode(errors="replace").split("\0") if value]
 
 
-def _foreground_arguments(process: dict[str, object]) -> list[str]:
-    """Read the supplied arguments. An empty list leaves the arguments unknown."""
+def _reported_foreground_arguments(process: dict[str, object]) -> list[str]:
     arguments = process.get("argv")
     if not isinstance(arguments, list):
         return []
     return [json_text(value, "foreground process argument") for value in cast(list[object], arguments)]
+
+
+@dataclass(frozen=True)
+class _MissingForegroundArguments:
+    process: dict[str, object]
+    proc_detail: str = ""
+
+    def reason(self, message: str = "agent argv is unavailable") -> str:
+        return f"{message}: herdr omitted it; {self.proc_detail}" if self.proc_detail else message
+
+
+def _foreground_arguments(process: dict[str, object]) -> list[str] | _MissingForegroundArguments:
+    """Read omitted Linux arguments only while the process start stays the same."""
+    arguments = _reported_foreground_arguments(process)
+    if arguments:
+        return arguments
+    if _platform() != "linux":
+        return _MissingForegroundArguments(process)
+    try:
+        pid = _foreground_pid(process)
+    except HerdrFailure:
+        return _MissingForegroundArguments(process)
+    try:
+        start = int(_linux_process_stat(pid)[19])
+        raw = (proc_root() / str(pid) / "cmdline").read_bytes()
+        end = int(_linux_process_stat(pid)[19])
+    except OSError as error:
+        name = errno.errorcode.get(error.errno or 0, "failed")
+        return _MissingForegroundArguments(process, f"/proc read {name}")
+    except (ValueError, IndexError):
+        return _MissingForegroundArguments(process, "/proc start time is unavailable")
+    if start != end:
+        return _MissingForegroundArguments(process, "/proc start time changed")
+    fields = raw.removesuffix(b"\0").split(b"\0")
+    if not fields[0]:
+        return _MissingForegroundArguments(process, "/proc cmdline is empty")
+    return [os.fsdecode(field) for field in fields]
 
 
 class _StartupProcessGone(Exception):

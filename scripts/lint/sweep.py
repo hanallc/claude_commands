@@ -5531,7 +5531,7 @@ class FinishedWorktree:
 class SweepNotices:
     observed: set[Path] = field(default_factory=set)
     failures: dict[Path, finished_output.SweepFailure] = field(default_factory=dict)
-    dirty_checkouts: set[Path] = field(default_factory=set)
+    kept_checkouts: dict[Path, finished_worktrees.WorktreeKeepReason] = field(default_factory=dict)
 
     def record_failure(self, path: Path, failure: finished_output.SweepFailure) -> None:
         self.observed.add(path)
@@ -5543,10 +5543,10 @@ class SweepNotices:
             marker = folder / hashlib.sha256(os.fsencode(path)).hexdigest()
             try:
                 failure = self.failures.get(path)
-                dirty = path in self.dirty_checkouts
+                kept = self.kept_checkouts.get(path)
                 if failure is None:
                     marker.unlink(missing_ok=True)
-                    if not dirty:
+                    if kept is None:
                         continue
                 try:
                     info = path.lstat()
@@ -5562,8 +5562,8 @@ class SweepNotices:
                         continue
                     identity = build_folders.CopyDirectoryIdentity.from_stat(info)
                 key = f"sweep-folder:{identity.device}:{identity.inode}:{marker.name}"
-                if dirty:
-                    send_sweep_keep(path, key, finished_worktrees.WorktreeKeepReason.DIRTY.value)
+                if kept is not None:
+                    send_sweep_keep(path, key, kept.value)
                 elif failure is not None:
                     stamp = f"{key}:{failure.kind.name}\n"
                     try:
@@ -5642,7 +5642,7 @@ def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListM
                     notices.observed.add(path)
                     if (isinstance(assessment, finished_worktrees.KeptWorktree)
                             and assessment.reason is finished_worktrees.WorktreeKeepReason.DIRTY):
-                        notices.dirty_checkouts.add(path)
+                        notices.kept_checkouts[path] = assessment.reason
                 if isinstance(assessment, finished_worktrees.KeptWorktree):
                     print(f"kept {path}: {assessment.reason.value}")
                     continue
@@ -5753,7 +5753,7 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
     remove_copies = not dry_run and settings.text("removal.mode") == "remove"
     finished = (finished_output.finished_build_folders(
         root, plan, cutoff, scope=scope, on_assess=notices.observed.add, on_failure=notices.record_failure,
-        on_dirty=notices.dirty_checkouts.add,
+        on_kept=notices.kept_checkouts.__setitem__,
         remove_copies=remove_copies)
                 if removal_guard.is_real_directory(root)
                 else finished_output.FinishedBuildFolders())
@@ -5777,7 +5777,7 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
         status |= remove_finished_worktree(row)
     for copy in finished.numbered_copies:
         status |= finished_output.remove_finished_numbered_copy(
-            copy, cutoff=cutoff, on_failure=notices.record_failure, on_dirty=notices.dirty_checkouts.add)
+            copy, cutoff=cutoff, on_failure=notices.record_failure, on_kept=notices.kept_checkouts.__setitem__)
     return status
 
 
