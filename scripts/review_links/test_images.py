@@ -4935,6 +4935,45 @@ function refreshImages() {
                          [f"Image {identity}: {images.ANSWERS['feedback']}\nKeep the border.", "Sent to shot-owner."])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_refresh_keeps_the_wait_for_the_picture_that_was_sent(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\npage_refresh_seconds=60\n")
+        linked = self.register("Studio filter layout")
+        other = self.register("Studio action layout")
+        queued = send_result.send_outcome(1, "QUEUED: The owner is offline.")
+        with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
+              patch.object(unrouted_alert, "message_outcome", return_value=(queued, ""))):
+            status, _, payload = self.http("POST", images.PAGE_PATH, self.feedback_body(linked, "Keep the filters."))
+        self.assertEqual(status, 200, payload)
+        identity = linked["id"]
+        browser = Chrome(self.temporary)
+        self.addCleanup(browser.close)
+        url = f"http://127.0.0.1:{self.port}{images.PAGE_PATH}?image={identity}#image={identity}"
+        browser.navigate(url)
+        result = browser.command("Runtime.evaluate", {"expression": r"""(async () => {
+ const notice = document.getElementById('image-action-failure');
+ const before = notice.textContent;
+ const list = document.querySelector('[data-images]');
+ const card = list.querySelector('[data-image="OTHER"]');
+ const field = card.querySelector('textarea[name=feedback]');
+ field.value = 'Keep the action layout.';
+ field.dispatchEvent(new Event('input', {bubbles: true}));
+ const refreshed = new Promise((resolve, reject) => {
+   const timer = setTimeout(() => { observer.disconnect(); reject(Error('No refresh.')); }, 5000);
+   const observer = new MutationObserver(() => {
+     if (!list.isConnected) { clearTimeout(timer); observer.disconnect(); resolve(); }
+   });
+   observer.observe(list.parentElement, {childList: true});
+ });
+ card.querySelector('button[value=feedback]').click();
+ await refreshed;
+ return [before, notice.textContent];
+})()""".replace("OTHER", other["id"]), "awaitPromise": True, "returnByValue": True}, browser.session)
+        self.assertNotIn("exceptionDetails", result, result)
+        self.assertEqual(cast(dict[str, object], result["result"])["value"],
+                         ["shot-owner · Waits for the recipient to come online.", ""])
+        self.assertIn("Keep the action layout.", self.sent[-1][2])
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_refresh_checks_saved_pending_words_and_restores_the_wait(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
         identity = self.register()["id"]
