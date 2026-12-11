@@ -96,7 +96,7 @@ models_registry_store() {
 }
 
 _models_cli_edit() {
-    local command="$1" action="$2" reason="$3" catalog="" assignments
+    local command="$1" action="$2" reason="$3" catalog=""
     shift 3
     if [[ "$command" == cli-check ]]; then
         catalog="${MODELS_LAUNCH_CONFIGURATION:-}"
@@ -105,10 +105,15 @@ _models_cli_edit() {
         "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/live_settings.py" "$command" "$action" "$reason" "$@" \
         || return $?
     if [[ "$command" == cli-save ]]; then
-        assignments="$(MODELS_LAUNCH_CONFIGURATION="$MODELS_LAUNCH_CONFIGURATION" \
-            "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/models_registry.py" cli-refresh)" || return 1
-        eval "$assignments"
+        _models_cli_refresh
     fi
+}
+
+_models_cli_refresh() {
+    local assignments
+    assignments="$(MODELS_LAUNCH_CONFIGURATION="$MODELS_LAUNCH_CONFIGURATION" \
+        "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/models_registry.py" cli-refresh)" || return 1
+    eval "$assignments"
 }
 
 _models_registry_store_with_cli() {
@@ -1058,6 +1063,13 @@ _agents_set_worker_default_family() {
 
 _agents_set_assignment() {
     local function="$1" family="$2" role_edits=""
+    if [[ "$function" == cli ]]; then
+        MODELS_LAUNCH_CONFIGURATION="$MODELS_LAUNCH_CONFIGURATION" \
+            "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/models_registry.py" cli-set-family \
+            --family "$family" || return $?
+        _models_cli_refresh
+        return $?
+    fi
     if [[ "$function" == direct && "${4:-}" == --worker-default ]]; then
         _agents_set_worker_default_family "$family"
         return $?

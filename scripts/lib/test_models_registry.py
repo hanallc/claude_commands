@@ -804,6 +804,42 @@ class LaunchSettingsTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return tuple(result.stdout.splitlines())
 
+    def test_obsolete_role_sections_and_keys_refuse_without_writes(self) -> None:
+        valid = "[roles]\nworker=claude:opus:high\n\n[claude.agents]\nopus=high\n"
+        agents = Path(__file__).resolve().parents[1] / "agents"
+        commands = (
+            ["bash", "-c", 'source "$1"; agents_resolve direct.impl', "resolver", str(agents / "models_config.sh")],
+            ["bash", str(agents / "default_models.sh"), "direct"],
+        )
+        _ = (self.root / "cli.conf").write_text("interactive.family=claude\n")
+        cases = [(section, f"[{section}]\n") for section in (
+            "assignments", "production", "production.claude", "direct", "direct.codex", "direct.options",
+            "director", "design_roles", "design_roles.codex", "producer_defaults", "role_service_tiers",
+        )]
+        cases.extend(("roles", f"[roles]\n{row}\n") for row in (
+            "producer.model=claude:opus:high", "worker.service_tier=flex", "unit.east.compact_window=300000",
+        ))
+        for approved in ("", valid):
+            for section, obsolete in cases:
+                with self.subTest(section=section, mixed=bool(approved)):
+                    _ = self.path.write_text(approved + obsolete)
+                    before = {path: path.read_bytes() for path in self.root.iterdir() if path.is_file()}
+                    message = f"models.conf: obsolete section [{section}]. Use [roles]"
+                    with self.subTest(reader="Python"), self.assertRaisesRegex(ValueError, re.escape(message)):
+                        _ = models_registry.preview_snapshot()
+                    for command in commands:
+                        with self.subTest(reader=command[1]):
+                            result = subprocess.run(command, capture_output=True, text=True,
+                                                    timeout=TEST_HANG_GUARD_SECS)
+                            self.assertNotEqual(result.returncode, 0, result.stdout)
+                            self.assertIn(message, result.stderr)
+                    self.assertEqual({path: path.read_bytes() for path in self.root.iterdir() if path.is_file()}, before)
+        _ = self.path.write_text(valid)
+        self.assertEqual(self.settings("direct", "impl").model, "opus")
+        for command in commands:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_named_tier_applies_when_a_forced_family_uses_the_worker_kind_model(self) -> None:
         _ = write_registry(self.path, {
             'service_tiers': {'worker.staff-one': 'fast', 'worker.test': 'flex'},

@@ -1562,8 +1562,8 @@ type WorkersMoveTarget = next_moves.CodexWorkersTarget | next_moves.ClaudeWorker
 
 def _worker_default_profiles() -> tuple[models_registry.RoleProfile, ...]:
     text = models_registry.registry_text()
-    row = registry_rows.rows(text).get(("roles", "worker"))
-    return models_registry.parse_role_profiles(row.value) if row is not None else ()
+    profiles = registry_rows.role_values(text).get(("roles", "worker.model"))
+    return models_registry.parse_role_profiles(profiles) if profiles is not None else ()
 
 
 def _worker_family() -> str:

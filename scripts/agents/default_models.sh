@@ -30,7 +30,7 @@ Use FUNCTION.TASK to change one role or CLI model entry.
 
 Use fast, flex, default, pace, or inherit to set a Codex tier.
 Use inherit to remove the tier at the selected level.
-Set each CLI tool's family in cli.conf.
+Use cli FAMILY to switch CLI tools with an entry for that family.
 EOF
 }
 
@@ -120,7 +120,7 @@ elif [[ "$#" -eq 2 ]]; then
         echo "# switched $fn to $2 ($AGENT_SWEEP_FAMILY), efforts kept"
     else
         agents_set_assignment "$1" "$2" --include-roles
-        printf '%s' "$AGENT_KEPT_ROLE_NOTICES"
+        printf '%s' "${AGENT_KEPT_ROLE_NOTICES:-}"
         fn="$1"
     fi
     agents_list_function "$fn"

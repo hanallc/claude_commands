@@ -1228,6 +1228,53 @@ def cli_family(key: str, configuration: LaunchModelConfiguration | RegistryEditB
     return family
 
 
+def _edit_cli_family(family: Literal["claude", "codex"], configuration: LaunchModelConfiguration) -> None:
+    """Switch CLI tools with a valid model for the selected family."""
+    from scripts.lib import main_publish, waiting_rows
+
+    path = conf.path("cli")
+    try:
+        checkout = main_publish.checkout_of(path)
+    except main_publish.Refusal as error:
+        raise ValueError(str(error)) from error
+    with waiting_rows.locked_journal(waiting_rows.journal_path()) as pending:
+        pending.restore(checkout, "HEAD")
+        settings = conf.settings(waiting_rows.live_text(path) or "")
+        changes: list[waiting_rows.WaitingChange] = []
+        notices: list[str] = []
+        token = _cli_launch_catalog.set(configuration)
+        try:
+            for key, setting in settings.items():
+                if setting.value == family or not re.fullmatch(r"[a-z][a-z0-9_]*\.family", key):
+                    continue
+                tool = key.removesuffix(".family")
+                model_key = f"{tool}.{family}.model"
+                if model_key not in settings or tool == "hand_made":
+                    detail = (f"no {family} pair for cli.{tool}" if model_key not in settings
+                              else f"cli.{tool} runs on Claude")
+                    notices.append(f"# kept cli.{tool} on {setting.value}: {detail}")
+                    continue
+                for saved_key, model in settings.items():
+                    host = saved_key.removeprefix(f"{model_key}.")
+                    if saved_key == model_key or (host != saved_key and host and "." not in host):
+                        check_agent_value(configuration.path, f"cli.{tool}", family, model.value)
+                message = f"tune(cli): {key} {setting.value} -> {family}\n\n/default_models cli {family}"
+                changes.append(waiting_rows.WaitingChange("cli", key, family, message))
+        finally:
+            _cli_launch_catalog.reset(token)
+        for change in changes:
+            order = pending.last_order + 1
+            _ = pending.accept(change.stem, change.key, waiting_rows.AcceptedSave(order, change.value))
+            pending.changes.append(replace(change, save_order=order))
+        if changes:
+            pending.save()
+            pending.restore_rows(checkout, "HEAD")
+    for notice in notices:
+        print(notice)
+    if changes:
+        print("main: waiting; the next merge or the notes timer adds this row")
+
+
 def worker_registry_tier(text: str) -> str:
     """Return the worker default without a pass override."""
     configuration = ConfigurationSources(registry_path(), text, registry_rows.configuration_rows(text))
@@ -2356,6 +2403,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("command", choices=(
         "store", "catalog", "shell", "worker-window", "cli-rows", "cli-tier", "cli-value", "cli-family", "cli-refresh",
+        "cli-set-family",
         "role-store", "role-tier", "role-profile", "changed-rows", "codex-pins",
         "migration-reconcile", "migration-reader-revision"))
     _ = parser.add_argument("--launch", action="store_true")
@@ -2399,6 +2447,11 @@ def main() -> int:
             updated = RegistryEditBase(
                 snapshot.path, snapshot.text, (), _read_cli(_cli_path(os.environ)), snapshot.frozen_catalog)
             print(f"{OPERATION_ENVIRONMENT[0]}={shlex.quote(_encoded(updated))}")
+            return 0
+        if arguments.command == "cli-set-family":
+            if arguments.family not in ("claude", "codex"):
+                raise ValueError(f"{conf.path('cli')}: invalid CLI family {arguments.family!r}")
+            _edit_cli_family(arguments.family, launch_snapshot())
             return 0
         if arguments.command in ("cli-tier", "cli-value", "cli-family", "cli-rows"):
             configuration = launch_snapshot()

@@ -3829,6 +3829,8 @@ def group_model_families(group: ClaudeGroup) -> frozenset[refusals.ModelFamily |
         text = models_registry.registry_text(models_registry.registry_path(os.environ))
         sections = registry_rows.parse_registry(text)
         roles = registry_rows.role_values(text)
+    except registry_rows.ObsoleteRoleSection:
+        raise
     except (OSError, ValueError):
         return frozenset()
     known = refusals.registry_families(sections)

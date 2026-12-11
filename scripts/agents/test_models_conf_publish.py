@@ -404,7 +404,7 @@ conf_reads.read_text = read_then_edit
                       "agents_set_model gpt-b direct", "agents_set_service_tier fast direct")
         for operation in operations:
             with self.subTest(operation=operation):
-                _ = write_registry(self.registry, {'direct.options': {'note': 'original'}}, base_text=DEFAULTS)
+                _ = write_registry(self.registry, {'fixture': {'note': 'original'}}, base_text=DEFAULTS)
                 result = self.bash('''
 advance_note() {
     sed 's/note=intermediate/note=latest/' "$CONF_DIR/models.conf" > "$CONF_DIR/models.conf.peer"
@@ -422,7 +422,7 @@ agents_set_role_profile() {
 }
 ''' + operation)
                 self.assert_ok(result)
-                self.assertEqual(self.value("direct.options", "note"), "latest")
+                self.assertEqual(self.value("fixture", "note"), "latest")
 
     def test_a_stray_local_registry_changes_neither_shell_nor_python_readers(self) -> None:
         stray = self.registry.with_name("agents.local.conf")

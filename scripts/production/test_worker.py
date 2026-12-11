@@ -9406,6 +9406,22 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(arguments[:2], ["resume", str(current.current_session)])
         self.assertEqual(arguments[arguments.index("--model") + 1], "gpt-override")
 
+    def test_assign_restarts_an_open_inheriting_worker_with_the_explicit_model(self) -> None:
+        _ = write_registry(self.fixture.root / "conf/models.conf", {
+            "roles": {"worker.implement": "codex:gpt-fixture:high"},
+            "codex.agents": {"gpt-fixture": "high", "gpt-override": "high"},
+        }, update=True)
+        name = "i1716-fixture-open-inherited"
+        opened = self.opened(name)
+        code, _, errors = self.command("assign", "impl", str(self.prompt), "--session-dir", str(self.run_dir),
+            "--slot", name, "--phase", "8", "--kind", "impl", "--launcher-command", '["assign.sh"]',
+            "--name", name, "--model", "gpt-override")
+        self.assertEqual(code, worker.ExitCode.OK, errors)
+        _, arguments, _ = self.fixture.world.requests[-1]
+        self.assertEqual(arguments[:2], ["resume", str(opened.row.current_session)])
+        self.assertEqual(arguments[arguments.index("--model") + 1], "gpt-override")
+        self.assertNotIn("Use /set_model", errors)
+
     def test_assign_binds_and_records_explicit_worker_model_and_effort(self) -> None:
         name = "i1716-00e4a339-6-explicit-model"
         row = self.fixture.worker(name, family="codex")

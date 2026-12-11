@@ -120,14 +120,27 @@ def role_row_key(row: RegistryRow) -> RoleKey | None:
     return None
 
 
+class ObsoleteRoleSection(ValueError):
+    def __init__(self, section: str) -> None:
+        super().__init__(f"models.conf: obsolete section [{section}]. Use [roles]")
+
+
 def configuration_rows(text: str) -> tuple[RegistryRow, ...]:
     """Index each setting by its role and setting name."""
     other: list[RegistryRow] = []
     role_rows: dict[str, RegistryRow] = {}
     for row in records(text):
         if not row.key:
+            if (row.section.partition(".")[0] in ("production", "direct", "design_roles")
+                    and row.section != "production.options"
+                    or row.section in ("assignments", "director", "producer_defaults", "role_service_tiers")):
+                raise ObsoleteRoleSection(row.section)
             other.append(row)
             continue
+        address, dot, suffix = row.key.rpartition(".")
+        if (row.section == "roles" and dot and suffix in ROLE_SETTINGS
+                and (suffix == "model" or "." in address or not row.value.startswith(("claude:", "codex:")))):
+            raise ObsoleteRoleSection(row.section)
         if row.section == "compact_windows":
             try:
                 key = role_row_key(row)

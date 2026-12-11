@@ -2601,13 +2601,16 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
                     return _uncertain(row, "retained launch proof is incomplete")
     from scripts.accounts import accounts
 
+    passed = worker_pass(current.row, allowed.run) if isinstance(current, OpenWorker) else {}
     try:
         configuration = (models_registry.current_launch_snapshot()
                          if isinstance(account, DestinationWorkerAccount) and not keep_model
                          else models_registry.FRESH_LAUNCH_CONFIGURATION)
         if isinstance(binding, WorkerLaunchBinding):
             configured = binding.configured
-            if row is None or switching or isinstance(current, StoppedWorker):
+            # An open worker with a recorded pass keeps its configured model on reuse.
+            if (row is None or switching or isinstance(current, StoppedWorker)
+                    or (isinstance(current, OpenWorker) and not passed)):
                 configured = replace(configured, model=member_launch.ModelId(policy.settings.model),
                                      effort=member_launch.Effort(policy.settings.effort))
         elif row is not None and row.role == staff.KnownWorkerRole(role):
@@ -2649,7 +2652,6 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
             return AdmissionRefused(f"{name.value}: native role policy is unproved. {error}")
         policy = replace(policy, tools=ToolAccess.BOUND_DESIGN if claim.role == "designer" else ToolAccess.DOCUMENT_REVIEW)
     if isinstance(current, OpenWorker):
-        passed = worker_pass(current.row, allowed.run)
         dispatch = worker_dispatch_state(current.row, worker_run(current.row, record=record), lock)
         if passed.get("kind") != role and isinstance(dispatch, DispatchHoldsWorker):
             return StartRefused(StartRefusal.BUSY_ROLE_CHANGE, dispatch.blocker)

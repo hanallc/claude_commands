@@ -249,18 +249,18 @@ Sourcing the file defines functions without reading or synchronizing the registr
 | `agents_resolve_print <task>` | Prints task, family, agent, effort, and tier. |
 | `agents_list_assignments [filter]` | Lists each active task once and reports invalid rows. |
 | `agents_list_function <function>` | Lists both family sets and marks active rows. |
-| `agents_set_assignment <function> <family>` | Validates the target set and changes its assignment. |
-| `agents_set_all_assignments <family>` | Changes supported assignments and keeps pinned functions. |
-| `agents_set_model <agent> [function]` | Changes supported sets to the model while preserving valid efforts. |
-| `agents_set_row <task> <agent>[:<effort>]` | Changes the row in the model's family, without changing its assignment. |
-| `agents_set_service_tier <tier> [function or task]` | Changes tier options; `inherit` removes the selected override. |
+| `agents_set_assignment <function> <family>` | Selects an existing family entry for each role in the function. For `cli`, saves eligible tool families in `cli.conf`. |
+| `agents_set_all_assignments <family>` | Selects existing family entries across roles and leaves CLI choices in effect. |
+| `agents_set_model <agent> [function]` | Changes role models and preserves valid efforts. |
+| `agents_set_row <task> <agent>[:<effort>]` | Selects a role model or edits the CLI model for its family. |
+| `agents_set_service_tier <tier> [function or task]` | Saves a role or CLI tier. `inherit` removes the selected override. |
 | `agents_codex_args` | Emits model, optional effort, and optional service-tier flags. |
 | `agents_claude_args` | Emits model and optional effort flags. |
 
 The editor validates the complete requested change before publication.
 Ambiguous model names and missing task sets produce errors.
-A function-wide tier change removes narrower task-tier overrides.
-`AGENT_KEPT_FUNCTIONS` reports pinned functions that a global edit preserved.
+`AGENT_KEPT_ROLE_NOTICES` reports roles that lack an entry for the selected family.
+The CLI family command reports tools that it keeps on their current family.
 
 The argument emitters produce one space-separated line for `read -r -a`.
 Callers do not evaluate that line as shell code.

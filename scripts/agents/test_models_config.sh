@@ -597,6 +597,35 @@ EOF
 )
 test_canonical_profiles
 
+test_cli_family_switch() (
+    local checkout="$1" output
+    cp "$CONF_DIR/models.conf" "$checkout/models-before-cli.conf"
+    cat >> "$CONF_DIR/cli.conf" <<'EOF'
+merge_branch.claude.model=opus:high
+merge_branch.claude.model.west=opus:bad
+EOF
+    cp "$CONF_DIR/cli.conf" "$checkout/cli-invalid.conf"
+    if output="$(admin cli claude 2>&1)"; then
+        fail "the CLI family switch accepted an invalid host model"
+    fi
+    [[ "$output" == *"effort 'bad' is not allowed for agent 'opus'"* ]] \
+        || fail "the CLI family switch gave the wrong model error: $output"
+    cmp "$checkout/cli-invalid.conf" "$CONF_DIR/cli.conf" || fail "the refused switch changed CLI choices"
+    cp "$checkout/cli-before.conf" "$CONF_DIR/cli.conf"
+    sed 's/^interactive.family=codex$/interactive.family=claude/' "$CONF_DIR/cli.conf" > "$checkout/cli-input.conf"
+    cp "$checkout/cli-input.conf" "$CONF_DIR/cli.conf"
+    output="$(admin cli codex)" || fail "the CLI family switch failed"
+    cmp "$checkout/cli-before.conf" "$CONF_DIR/cli.conf" || fail "the CLI family switch changed unrelated settings"
+    cmp "$checkout/models-before-cli.conf" "$CONF_DIR/models.conf" || fail "the CLI family switch changed models.conf"
+    [[ "$output" == *'task=cli.interactive family=codex agent=gpt-test effort=high'* ]] \
+        || fail "the CLI family switch did not report the saved family"
+    output="$(admin cli claude)" || fail "the reverse CLI family switch failed"
+    cmp "$checkout/cli-input.conf" "$CONF_DIR/cli.conf" || fail "the switch changed a tool without a target model"
+    [[ "$output" == *'# kept cli.merge_branch on codex: no claude pair for cli.merge_branch'* ]] \
+        || fail "the CLI family switch did not report the kept tool"
+    admin cli codex >/dev/null || fail "the second CLI family switch failed"
+)
+
 test_approved_role_writes() (
     local checkout="$TEST_DIR/approved-roles"
     export CONF_DIR="$checkout/config" XDG_STATE_HOME="$checkout/state"
@@ -663,12 +692,12 @@ EOF
     git -C "$checkout" add config
     git -C "$checkout" -c user.name=Fixture -c user.email=fixture@example.invalid \
         -c core.hooksPath=/dev/null -c commit.gpgsign=false commit -qm 'Seed approved CLI settings'
-    cp "$CONF_DIR/models.conf" "$checkout/models-before-cli.conf"
     cp "$CONF_DIR/cli.conf" "$checkout/cli-before.conf"
     admin claude > "$checkout/status"
     cmp "$checkout/cli-before.conf" "$CONF_DIR/cli.conf" || fail "a role family change changed CLI choices"
     admin cli.interactive opus:high > "$checkout/status"
     cmp "$checkout/cli-before.conf" "$CONF_DIR/cli.conf" || fail "an unchanged model changed CLI choices"
+    test_cli_family_switch "$checkout"
     admin cli.merge_branch fast > "$checkout/status"
     grep -Fxq 'merge_branch.codex.service_tier=fast' "$CONF_DIR/cli.conf" || fail "the CLI tier was not saved"
 )
