@@ -139,33 +139,27 @@ def last_whole_row_end(handle: BinaryIO) -> int:
         return contents.rfind(b"\n") + 1
 
 
-def _whole_row_bytes(handle: BinaryIO, start: int) -> bytearray:
-    """Copy complete row bytes while the caller holds the file lock."""
-    end = last_whole_row_end(handle)
-    if start >= end:
-        return bytearray()
-    _ = handle.seek(max(0, start - 1))
-    contents = bytearray()
-    while handle.tell() < end:
-        block = handle.read(end - handle.tell())
-        if not block:
-            break
-        contents.extend(block)
-    if start > 0:
-        contents = contents.partition(b"\n")[2]
-    return contents
-
-
-def _every_row(_line: bytearray) -> bool:
+def _every_row(_line: bytes) -> bool:
     return True
 
 
-def _object_rows(contents: bytearray, may_match: Callable[[bytearray], bool] = _every_row) -> Iterator[dict[str, object]]:
-    """Decode complete object rows and skip invalid rows and rows that cannot match."""
-    position = 0
-    while (end := contents.find(b"\n", position)) != -1:
-        line = contents[position:end]
-        position = end + 1
+def _rows_until(handle: BinaryIO, start: int, end: int,
+                may_match: Callable[[bytes], bool] = _every_row) -> Iterator[dict[str, object]]:
+    """Decode complete object rows before `end` one line at a time; skip invalid rows and rows that cannot match.
+
+    A month file can hold many GB, so only one line is in memory at a time. A start inside a row skips that row.
+    """
+    if start >= end:
+        return
+    _ = handle.seek(max(0, start - 1))
+    position = handle.tell()
+    if start > 0:
+        position += len(handle.readline())
+    while position < end:
+        line = handle.readline()
+        position += len(line)
+        if not line or position > end:
+            return
         if not may_match(line):
             continue
         try:
@@ -182,18 +176,24 @@ def whole_rows(handle: BinaryIO, start: int) -> Iterator[dict[str, object]]:
     A start inside a row skips that row. Invalid rows and the unfinished tail
     do not count as records. The caller keeps its shared or exclusive flock.
     """
-    yield from _object_rows(_whole_row_bytes(handle, start))
+    yield from _rows_until(handle, start, last_whole_row_end(handle))
 
 
 def locked_rows(path: Path, start: int = 0) -> Iterator[dict[str, object]]:
-    """Copy bytes under a shared lock, then decode rows; an absent file has no rows."""
+    """Read rows one line at a time; an absent file has no rows.
+
+    The shared flock covers only the capture of the last whole row end, so a long read never holds back an
+    append. Only bytes after that end can be cut, and the open handle keeps the same file.
+    """
     try:
-        with path.open("rb") as handle:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
-            contents = _whole_row_bytes(handle, start)
+        handle = path.open("rb")
     except FileNotFoundError:
         return
-    yield from _object_rows(contents)
+    with handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
+        end = last_whole_row_end(handle)
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        yield from _rows_until(handle, start, end)
 
 
 def _first_reached_row(contents: mmap.mmap, end: int, reached: Callable[[dict[str, object]], bool]) -> int:
@@ -215,23 +215,24 @@ def _first_reached_row(contents: mmap.mmap, end: int, reached: Callable[[dict[st
 
 
 def locked_rows_in_order(path: Path, reached: Callable[[dict[str, object]], bool],
-                         may_match: Callable[[bytearray], bool]) -> Iterator[dict[str, object]]:
+                         may_match: Callable[[bytes], bool]) -> Iterator[dict[str, object]]:
     """Decode rows from the first reached row of a file appended in that order.
 
     A row whose bytes fail `may_match` is skipped before it is decoded.
     """
     try:
-        with path.open("rb") as handle:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
-            end = last_whole_row_end(handle)
-            if not end:
-                return
-            with mmap.mmap(handle.fileno(), end, access=mmap.ACCESS_READ) as mapped:
-                start = _first_reached_row(mapped, end, reached)
-            contents = _whole_row_bytes(handle, start)
+        handle = path.open("rb")
     except FileNotFoundError:
         return
-    yield from _object_rows(contents, may_match)
+    with handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
+        end = last_whole_row_end(handle)
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        if not end:
+            return
+        with mmap.mmap(handle.fileno(), end, access=mmap.ACCESS_READ) as mapped:
+            start = _first_reached_row(mapped, end, reached)
+        yield from _rows_until(handle, start, end, may_match)
 
 
 def read_last_whole_row_end(path: Path, *, blocking: bool = True) -> int:
