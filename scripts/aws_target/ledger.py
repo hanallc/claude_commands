@@ -6138,7 +6138,7 @@ _JOURNAL_BLOCK_BYTES = 1 << 20
 _GATE_INDEX_SEGMENT_BYTES = 4 << 20
 _RUN_FIELDS = ('time', 'result', 'attempt', 'error_code', 'region', 'instance_type', 'availability_zone',
                'launched_at', 'mode', 'gate_s')
-_RUN_FIELD_INDEX = {key: index for index, key in enumerate(_RUN_FIELDS)}
+_RUN_FIELD_INDEX = {key: index for index, key in enumerate(_RUN_FIELDS, start=1)}
 
 
 def _journal_lines(stream: BinaryIO, start: int, end: int) -> Iterator[tuple[int, bytes]]:
@@ -6172,20 +6172,21 @@ def _line_digest(line: bytes) -> int:
 _ABSENT = object()
 
 
-def _slim_row(row: Mapping[str, object]) -> tuple[object, ...]:
-    """Keep the fields that capacity pauses and run history read, in _RUN_FIELDS order."""
-    return tuple(sys.intern(value) if isinstance(value, str) and key != 'attempt' else value
-                 for key in _RUN_FIELDS for value in (row.get(key, _ABSENT),))
+type _SlimValues = tuple[float, *tuple[object, ...]]
+type _SlimEntry = _SlimValues | None
 
 
-type _SlimEntry = tuple[float, tuple[object, ...]] | None
+def _slim_row(at: float, row: Mapping[str, object]) -> _SlimValues:
+    """Keep the parsed time and the original fields in one tuple."""
+    return (at, *(sys.intern(value) if isinstance(value, str) and key != 'attempt' else value
+                  for key in _RUN_FIELDS for value in (row.get(key, _ABSENT),)))
 
 
 class _SlimRow(Mapping[str, object]):
     """Read one slim row as a mapping. A tuple costs less memory than a dict for each kept row."""
 
-    def __init__(self, values: tuple[object, ...]) -> None:
-        self._values: tuple[object, ...] = values
+    def __init__(self, values: _SlimValues) -> None:
+        self._values: _SlimValues = values
 
     @override
     def __getitem__(self, key: str) -> object:
@@ -6196,11 +6197,11 @@ class _SlimRow(Mapping[str, object]):
 
     @override
     def __iter__(self) -> Iterator[str]:
-        return (key for key, value in zip(_RUN_FIELDS, self._values, strict=True) if value is not _ABSENT)
+        return (key for key, index in _RUN_FIELD_INDEX.items() if self._values[index] is not _ABSENT)
 
     @override
     def __len__(self) -> int:
-        return sum(value is not _ABSENT for value in self._values)
+        return sum(self._values[index] is not _ABSENT for index in _RUN_FIELD_INDEX.values())
 
 
 class _JournalRows(Sequence[Mapping[str, object]]):
@@ -6337,7 +6338,7 @@ class _SlimLaunches(Mapping[str, Mapping[str, object]]):
         entry = self._slim[self._positions[key]]
         if entry is None:
             raise KeyError(key)
-        return _SlimRow(entry[1])
+        return _SlimRow(entry)
 
     @override
     def __iter__(self) -> Iterator[str]:
@@ -6382,57 +6383,63 @@ class GateLaunchHistory:
     index: _LaunchIndex
     records: _JournalRows
     launches: _JournalLaunches
-    _by_time: tuple[tuple[float, int], ...]
+    _by_time: tuple[int, ...]
     # One slim row for each journal position with a readable time, so run history decodes no journal line.
     _slim: tuple[_SlimEntry, ...] = field(compare=False, repr=False)
     _capacity: _GateCapacityHistory | None = field(default=None, compare=False, repr=False)
 
     def window(self, since: float, through: float) -> list[tuple[float, Mapping[str, object]]]:
         """Return the closed time window in journal order."""
-        first = bisect_left(self._by_time, (since, 0))
-        end = bisect_right(self._by_time, (through, len(self.records)))
-        ordered = sorted(self._by_time[first:end], key=lambda entry: entry[1])
-        return list(zip((at for at, _ in ordered), self.records.rows_at(position for _, position in ordered),
-                        strict=True))
+        first = bisect_left(self._by_time, since, key=self._time_at)
+        end = bisect_right(self._by_time, through, key=self._time_at)
+        ordered = sorted(self._by_time[first:end])
+        return list(zip(map(self._time_at, ordered), self.records.rows_at(ordered), strict=True))
 
     def time_window(self, since: float, through: float) -> Iterator[tuple[float, Mapping[str, object]]]:
         """Read the closed window in time order. Keep journal order for equal times."""
-        first = bisect_left(self._by_time, (since, 0))
-        end = bisect_right(self._by_time, (through, len(self.records)))
+        first = bisect_left(self._by_time, since, key=self._time_at)
+        end = bisect_right(self._by_time, through, key=self._time_at)
         entries = self._by_time[first:end]
-        yield from zip((at for at, _ in entries), self.records.rows_at(position for _, position in entries),
-                       strict=True)
+        yield from zip(map(self._time_at, entries), self.records.rows_at(entries), strict=True)
 
     def run_window(self, since: float, through: float) -> list[tuple[float, Mapping[str, object]]]:
         """Return the closed time window in journal order as slim rows. Read a fallback row in full."""
-        first = bisect_left(self._by_time, (since, 0))
-        end = bisect_right(self._by_time, (through, len(self.records)))
+        first = bisect_left(self._by_time, since, key=self._time_at)
+        end = bisect_right(self._by_time, through, key=self._time_at)
         rows: list[tuple[float, Mapping[str, object]]] = []
-        for position in sorted(position for _, position in self._by_time[first:end]):
+        for position in sorted(self._by_time[first:end]):
             at, row = self._slim_at(position)
             rows.append((at, self.records[position] if row.get('result') == 'fallback' else row))
         return rows
 
     def run_time_window(self, since: float, through: float) -> Iterator[tuple[float, Mapping[str, object]]]:
         """Return the closed time window in time order as slim rows."""
-        first = bisect_left(self._by_time, (since, 0))
-        end = bisect_right(self._by_time, (through, len(self.records)))
-        return (self._slim_at(position) for _, position in self._by_time[first:end])
+        first = bisect_left(self._by_time, since, key=self._time_at)
+        end = bisect_right(self._by_time, through, key=self._time_at)
+        return (self._slim_at(position) for position in self._by_time[first:end])
 
     @property
     def run_launches(self) -> Mapping[str, Mapping[str, object]]:
         """Map each attempt to the slim row of its last launch."""
         return _SlimLaunches(self.launches.positions, self._slim)
 
-    def _slim_at(self, position: int) -> tuple[float, Mapping[str, object]]:
+    def _values_at(self, position: int) -> _SlimValues:
         entry = self._slim[position]
         if entry is None:
             raise ValueError(f'Launch row {position} has no time')
-        return entry[0], _SlimRow(entry[1])
+        return entry
+
+    def _time_at(self, position: int) -> float:
+        return self._values_at(position)[0]
+
+    def _slim_at(self, position: int) -> tuple[float, Mapping[str, object]]:
+        entry = self._values_at(position)
+        return entry[0], _SlimRow(entry)
 
     def span(self, since: float, before: float) -> tuple[int, int]:
         """Return the time index bounds of the rows timed in [since, before). Equal bounds mean the same rows."""
-        return bisect_left(self._by_time, (since, -1)), bisect_left(self._by_time, (before, -1))
+        return (bisect_left(self._by_time, since, key=self._time_at),
+                bisect_left(self._by_time, before, key=self._time_at))
 
     def capacity_refusal_streaks(self, since: float, through: float, limit: int
                                 ) -> Iterator[tuple[GateCapacityPair, float, int]]:
@@ -6453,9 +6460,9 @@ class GateLaunchHistory:
         attempts: set[str] = set()
         result_index = _RUN_FIELD_INDEX['result']
         for position, entry in enumerate(self._slim):
-            if entry is None or entry[1][result_index] not in ('launched', 'refused'):
+            if entry is None or entry[result_index] not in ('launched', 'refused'):
                 continue
-            at, row = entry[0], _SlimRow(entry[1])
+            at, row = entry[0], _SlimRow(entry)
             attempt = str(row.get('attempt', ''))
             _apply_capacity_row(streaks, row, (at, position), attempt in attempts, limit, through)
             if attempt and row.get('result') == 'launched':
@@ -6469,7 +6476,7 @@ class GateLaunchHistory:
         launch_rows, counts = dict(self.index.rows), dict(self.index.counts)
         launches = dict(self.launches.positions)
         offsets, digests = array('q'), array('q')
-        by_time: list[tuple[float, int]] = []
+        by_time = list(self._by_time)
         slim: list[_SlimEntry] = []
         capacity = self._capacity
         if capacity is not None:
@@ -6481,26 +6488,29 @@ class GateLaunchHistory:
             last = row
             _add_launch(launch_rows, counts, row)
             try:
-                at = float(str(row['time']))
+                value = row['time']
+                at = value if type(value) is float else float(str(value))
             except (ValueError, KeyError):
                 slim.append(None)
                 continue
             result = row.get('result')
             attempt = str(row.get('attempt', ''))
-            slim.append((at, _slim_row(row)))
+            slim.append(_slim_row(at, row))
             if capacity is not None:
                 _apply_capacity_row(capacity.streaks, row, (at, position), bool(attempt) and attempt in launches,
                                     capacity.limit)
             if result == 'launched':
                 launches[attempt] = position
             if not isnan(at):
-                by_time.append((at, position))
+                by_time.append(position)
         records = self.records.appended(path, file, end, offsets, digests,
                                         _LaunchRowView.from_row(last) if tail and last is not None else None)
-        return GateLaunchHistory(_LaunchIndex(MappingProxyType(launch_rows), MappingProxyType(counts)), records,
-                                 _JournalLaunches(records, MappingProxyType(launches)),
-                                 tuple(sorted((*self._by_time, *by_time))), (*self._slim, *slim),
-                                 capacity)
+        history = GateLaunchHistory(_LaunchIndex(MappingProxyType(launch_rows), MappingProxyType(counts)), records,
+                                    _JournalLaunches(records, MappingProxyType(launches)), (), (*self._slim, *slim),
+                                    capacity)
+        # Stable sorting keeps journal order when rows have the same time.
+        by_time.sort(key=history._time_at)
+        return replace(history, _by_time=tuple(by_time))
 
 
 _EMPTY_GATE_HISTORY = GateLaunchHistory(_EMPTY_LAUNCH_INDEX, _EMPTY_JOURNAL_ROWS,
