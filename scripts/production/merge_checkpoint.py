@@ -66,13 +66,15 @@ def _publication_list(sources: Iterable[Path], record: staff.StaffSnapshot | Non
 
 def _write_publication_changes(repo: Path, production: Path, branch: str, doc: Path, report_unchanged: bool,
                                record: staff.StaffSnapshot | None,
-                               known_producer: change_review.KnownMergeProducer | change_review.UnknownProducer) -> None:
+                               known_producer: change_review.KnownMergeProducer | change_review.UnknownProducer,
+                               limit: change_review.ScanLimit | None = None) -> None:
     from scripts.production import change_review
 
     failure = ""
     warning = ""
     try:
-        rows = change_review.list_ready_rows(repo, production, branch, record=record, known_producer=known_producer)
+        rows = change_review.list_ready_rows(repo, production, branch, record=record, known_producer=known_producer,
+                                             limit=limit)
     except change_review.ReviewListDurabilityUnconfirmed as error:
         rows = list(error.written_rows)
         warning = f"{error.list_path}: durability unconfirmed after replacement ({error})"
@@ -92,6 +94,11 @@ def _write_publication_changes(repo: Path, production: Path, branch: str, doc: P
                            f"{len(written)} row(s) added to {path}" + "".join(f"; {row}" for row in written))
     if warning:
         step_report.report("change review", "warning", warning)
+    if limit is not None and limit.left:
+        # A stopped scan is not a failure: the next merge run reads the merges this scan did not reach.
+        step_report.report("change review", "ok",
+                           (f"the scan stopped at its time limit: {limit.read} merge(s) read, {limit.recorded} recorded, "
+                            + f"{limit.left} left for the next merge run"))
     if failure:
         step_report.report("change review", "failed", failure)
 
@@ -99,6 +106,7 @@ def _write_publication_changes(repo: Path, production: Path, branch: str, doc: P
 def _publish_review_command(arguments: list[str]) -> int:
     _ = signal.signal(signal.SIGTERM, signal.SIG_IGN)
     _ = signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+    started = time.monotonic()
     parser = argparse.ArgumentParser(prog="merge_checkpoint.py --publish-review")
     _ = parser.add_argument("repo", type=Path)
     _ = parser.add_argument("production", type=Path)
@@ -107,6 +115,7 @@ def _publish_review_command(arguments: list[str]) -> int:
     _ = parser.add_argument("--producer", nargs=2)
     _ = parser.add_argument("--production-staff", action="store_true")
     _ = parser.add_argument("--review-doc", action="append", type=Path, default=[])
+    _ = parser.add_argument("--scan-seconds", type=float)
     args = parser.parse_args(arguments)
     from scripts.production import staff
 
@@ -120,8 +129,10 @@ def _publish_review_command(arguments: list[str]) -> int:
         producer = cast(list[str] | None, args.producer)
         known = (change_review.KnownMergeProducer(producer[0], staff.StaffId(producer[1])) if producer
                  else change_review.UNKNOWN_PRODUCER)
+        seconds = cast(float | None, args.scan_seconds)
+        limit = change_review.ScanLimit(started + seconds) if seconds is not None else None
         _write_publication_changes(cast(Path, args.repo), production, cast(str, args.branch), review_list.path,
-                                   report_unchanged, record, known)
+                                   report_unchanged, record, known, limit)
     return 0
 
 
@@ -1076,6 +1087,11 @@ def _run_review_publisher(command: list[str], snapshot: str, descriptors: tuple[
         return failure or (f"publication exited {child.returncode}" if child.returncode else "")
 
 
+# List 2607: the scan starts no new merge after this share of the publication deadline. The rest of the
+# deadline commits the lists and saves the scan record, so a stopped scan keeps its progress.
+SCAN_SHARE = 0.5
+
+
 def publish_review_after_promotion(production: ProductionDocument, *, report_unchanged: bool = True,
                                    record: staff.StaffSnapshot | None = None, review_docs: tuple[Path, ...] = (),
                                    known_producer: change_review.KnownMergeProducer | change_review.UnknownProducer = change_review.UNKNOWN_PRODUCER) -> None:
@@ -1094,6 +1110,7 @@ def publish_review_after_promotion(production: ProductionDocument, *, report_unc
     try:
         settings = conf.read_or_repository("merge_checkpoint", missing_keys_from_repository=True)
         timeout = settings.whole("review_publication_timeout_seconds")
+        args.extend(("--scan-seconds", str(timeout * SCAN_SHARE)))
         with gate.hold_checkout_code(fcntl.LOCK_SH) as code_lock, cancellation.deferred_stops():
             descriptors = (*main_push_lock.held_merge_lock_fds(), code_lock)
             # Keep SIGTERM blocked until the publisher has its snapshot and reports its result.

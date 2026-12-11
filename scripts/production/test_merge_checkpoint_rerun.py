@@ -19,6 +19,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from tempfile import TemporaryDirectory
 from types import ModuleType
 from typing import TextIO, Unpack, cast, final
@@ -75,6 +76,38 @@ class PublisherListTests(unittest.TestCase):
         self.assertIn(f"0 row(s) added to {review_list}", output.getvalue())
         self.assertFalse(doc.exists())
         read.assert_called_once_with(doc, encoding="utf-8")
+
+
+    def test_a_stopped_scan_reports_its_counts_and_no_failure(self) -> None:
+        """List 2607: the publisher scan stops at its limit; the row says ok and names the merges left."""
+        root = Path(self.enterContext(TemporaryDirectory()))
+        doc = root / "production.md"
+        review_list = root / "review list.md"
+        _ = doc.write_text(f"- **Change review:** `{review_list}` — review list\n", encoding="utf-8")
+        limits: list[change_review.ScanLimit] = []
+
+        def stopped_scan(*_args: object, limit: change_review.ScanLimit | None = None,
+                         **_options: object) -> list[change_review.WrittenReviewRow]:
+            assert limit is not None
+            limits.append(limit)
+            limit.read, limit.recorded, limit.left = 40, 38, 2500
+            return []
+
+        output = StringIO()
+        script = str(Path(__file__).with_name("merge_checkpoint.py"))
+        with (patch.object(change_review, "showrunner_of", side_effect=FileNotFoundError(doc)),
+              patch.object(change_review, "list_ready_rows", side_effect=stopped_scan),
+              patch.object(signal, "signal"), patch.object(signal, "pthread_sigmask"),
+              patch.object(sys, "stdin", StringIO()),
+              patch.object(sys, "argv", [script, "--publish-review", str(root), str(doc), "main", "--scan-seconds", "60"]),
+              redirect_stdout(output), self.assertRaises(SystemExit) as exit_status):
+            _ = runpy.run_path(script, run_name="__main__")
+
+        self.assertEqual(exit_status.exception.code, 0)
+        self.assertIn("change review: ok — the scan stopped at its time limit: 40 merge(s) read, 38 recorded, "
+                      + "2500 left for the next merge run", output.getvalue())
+        self.assertNotIn("failed", output.getvalue())
+        self.assertGreater(limits[0].stop_at, time.monotonic() + 50)
 
 
 @final
