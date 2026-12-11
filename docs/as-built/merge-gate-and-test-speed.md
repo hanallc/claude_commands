@@ -1352,7 +1352,6 @@ When main moves, the planner checks the new main first.
 A row that failed alone on any tree in the group is a candidate after the move.
 The planner confirms each such candidate on the new main before it tests the other rows.
 The split parts of the other pending rows stay, so the bisect does not start again.
-A one-row red part becomes a candidate before its confirm run.
 The planner uses the saved ledger when it already has the necessary test evidence.
 The subset search limit is `merge_groups.subset_run_limit`. Its default is 30.
 

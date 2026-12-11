@@ -470,6 +470,8 @@ def main_moved(plan: Plan, main_commit: str, scope: frozenset[str], *, base_comm
         parts = tuple(part for part in (tuple(row for row in part if row in rest) for part in plan.parts) if part)
         unsplit = tuple(row for row in rest if not any(row in part for part in parts))
         parts = (*parts, unsplit) if unsplit else parts
+        if len(parts) == 1 and len(parts[0]) == 1:
+            candidates, parts = (*candidates, *parts[0]), ()
     else:
         parts, candidates = plan.parts, plan.candidates
     return _advance(replace(plan, main_commit=main_commit, base_commit=base, scope=scope, hold=None,
@@ -729,13 +731,8 @@ def _advance(plan: Plan) -> Plan:
                     plan = replace(plan, parts=tuple(rest))
                     continue
                 run = _run(plan, Purpose.BISECT, rows)
-                # A one-row red part runs its confirm run at once, on the same tree, before main can move (group 7).
-                gate = _gate(plan, history, run, confirm=len(rows) == 1)
+                gate = _gate(plan, history, run)
                 if isinstance(gate, Run):
-                    seen = history.complete.get((run.base_commit, run.rows, plan.scope))
-                    if len(rows) == 1 and seen is not None and not seen.gate.green:
-                        # A red row is a candidate before its confirm run, so a main move keeps it.
-                        plan = replace(plan, candidates=_with(plan.candidates, rows))
                     return replace(plan, action=gate)
                 if isinstance(gate, _Observation) and gate.gate.green and history.executed(gate):
                     return _offer(plan, run, gate)
