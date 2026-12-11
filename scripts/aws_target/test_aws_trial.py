@@ -36,7 +36,7 @@ from scripts.aws_target import admin_secrets, aws_trial as trial, cloud_gate, cl
 from scripts.aws_target.ledger_test_support import CostFixture, install_aws_fixture_settings, override_fixture_settings, text_setting
 from scripts.aws_target.aws_target import AwsCli
 from scripts.build_queue.admission_jobs import StepJob
-from scripts.build_queue import admission_records, cloud_progress
+from scripts.build_queue import admission_records, cloud_progress, queue_place
 from scripts.build_queue.admission_wire import CloudGroup, Owner
 from scripts.agents import remote
 from scripts.lib import conf, file_lock, origin_deletion, process_stop
@@ -340,7 +340,7 @@ class GuestTests(unittest.TestCase):
                   mock.patch.object(gate, 'BuildHoldWait', side_effect=AssertionError('hold read')),
                   mock.patch.object(gate, 'gate_reservation', side_effect=AssertionError('admission')),
                   mock.patch.object(gate, 'shared_cpu_pool', side_effect=AssertionError('CPU pool')),
-                  mock.patch.object(gate, 'suite_scope_prefix', side_effect=AssertionError('scope')),
+                  mock.patch.object(queue_place, 'suite_scope_prefix', side_effect=AssertionError('scope')),
                   mock.patch.object(gate, 'gate_memory_limit_gib', side_effect=AssertionError('memory limit')),
                   mock.patch.object(gate, 'gate_state_dir', side_effect=AssertionError('test ledger')),
                   mock.patch.object(gate, 'typecheck_python', side_effect=AssertionError('type preparation during tests-only trial'))):

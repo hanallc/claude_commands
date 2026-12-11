@@ -42,7 +42,7 @@ from scripts.build_targets import mac_linux
 from scripts.buildlog import treekey
 from scripts.buildlog.store import host_name
 from scripts.direct.wait_for_test_state import wait_until
-from scripts.copies import copies
+from scripts.copies import caller_env, copies
 from scripts.lib import folder_publication
 from scripts.lib import (build_folders, conf, conf_fixture, output_sweep_request, process_group, removal_guard, scratch,
                          session_folder, testing_folders, waiting_rows)
@@ -2119,7 +2119,7 @@ gate.run_gate_suites = fail_suites
                     environment = {"TMPDIR": str(inherited), "XDG_STATE_HOME": caller_state,
                                    "BUILDLOG_PREPARED_COPY": str(self.checkout)}
                     with (mock.patch.dict(self.environment, environment),
-                          mock.patch.object(copies, "take_prepared_gate_handoff", return_value=flag == "--affected"),
+                          mock.patch.object(caller_env, "take_prepared_gate_handoff", return_value=flag == "--affected"),
                           mock.patch.object(gate, "test_module_environment", side_effect=prepare_module)):
                         result = self.run_gate(flag, "--module", "hooks/test_first.py", "--module", "message/test_first.py")
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -2632,6 +2632,7 @@ class NightlyCheckoutTests(MergeGateFixture):
         _ = self.git(self.checkout, "push", "origin", "integration")
         preamble = dedent(f"""\
             from contextlib import contextmanager
+            from scripts.copies import copies
             from scripts.production import nightly_run, showrunners
 
             showrunners.NOTIFIER_STATE_DIR = Path(os.environ["NOTIFIER_STATE_DIR"])

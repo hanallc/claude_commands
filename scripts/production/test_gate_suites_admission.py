@@ -224,7 +224,7 @@ class SharedGateAdmissionTests(ServiceGateFixture):
             return connect(sockets, request, deadline)
 
         with (mock.patch.dict(os.environ, self.environment),
-              mock.patch.object(gate, "queue_place", wraps=queue.queue_place) as acquire,
+              mock.patch.object(queue, "queue_place", wraps=queue.queue_place) as acquire,
               mock.patch.object(hold, "wait_until_free", wraps=hold.wait_until_free) as before_check,
               mock.patch.object(hold, "admits", check_hold),
               mock.patch.object(client.AcquisitionSockets, "open", open_connection)):

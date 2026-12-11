@@ -90,6 +90,7 @@ from scripts.herdr import pane_env
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.lib import build_folders, cancellation, conf, git_files, session_folder
 from scripts.lib.command_locks import COMMAND_LOCKS
+from scripts.lib.waiting_rows import matching_worktree_entries
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.lib.build_steps import (
     CLAIM_FAILURE_SUFFIX, TYPE_CHECK_BRANCH, gate_job_for_command, gate_job_from_process, gate_natedev_only_flag,
@@ -2814,7 +2815,6 @@ def promotion_edit_conflict(repo: Path, target: str, waiting: str = "") -> str:
 
     Files that the pathspec `waiting` names hold waiting rows; the move keeps them.
     """
-    from scripts.lib.waiting_rows import matching_worktree_entries
     environment = dict(os.environ)
     _ = environment.pop("GIT_INDEX_FILE", None)
     environment["GIT_OPTIONAL_LOCKS"] = "0"
@@ -2917,7 +2917,6 @@ def check_promotion(repo: Path, target: str) -> None:
 
 def promotion_tracked_check() -> str:
     """Send the same function to a Mac without repository Python modules."""
-    from scripts.lib.waiting_rows import matching_worktree_entries
     return ("import json, os, stat, subprocess, sys, tempfile\nfrom pathlib import Path\n"
             + inspect.getsource(matching_worktree_entries)
             + inspect.getsource(promotion_edit_conflict)

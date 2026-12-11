@@ -737,6 +737,7 @@ gate.run_gate_suites = terminate_nightly
                 _ = self.git(self.checkout, "push", "origin", "integration")
                 preamble = dedent(f"""\
                     from contextlib import contextmanager, suppress
+                    from scripts.copies import copies
 
                     standing = copies.standing
                     send_process_group = gate.process_group.send_process_group
