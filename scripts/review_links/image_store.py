@@ -81,6 +81,7 @@ class ImageAnswer(TypedDict):
     owner_feedback: NotRequired[bool]
     pending: NotRequired[bool]
     waits: NotRequired[dict[str, HandoffWait]]
+    redirected: NotRequired[dict[str, str]]
 
 
 class ImageAnswers(ImageReference):
@@ -209,6 +210,13 @@ def read_answers(directory: Path, identity: str) -> ImageAnswers:
             saved["owner_feedback"] = True
         if fields.get("pending") is True:
             saved["pending"] = True
+        if "redirected" in fields:
+            redirected = fields["redirected"]
+            if not isinstance(redirected, dict) or not all(
+                    isinstance(recipient, str) and isinstance(reason, str)
+                    for recipient, reason in cast(dict[object, object], redirected).items()):
+                raise ValueError(f"{identity}: invalid image answer routes")
+            saved["redirected"] = cast(dict[str, str], redirected)
         if "waits" in fields:
             waits = fields["waits"]
             if not isinstance(waits, dict):
