@@ -289,6 +289,32 @@ class LedgerTests(CostFixture):
                 self.assertEqual(reader.gate_booking_refusal(reader.read_snapshot(), self.settings, proposal), '')
             self.assertEqual([call.kwargs.get('pricing', False) for call in read.call_args_list], [False, True])
 
+    def test_version_three_reuses_totals_until_the_account_revision_changes(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        self.costs({'daily_limit_usd': '2', 'cost_explorer_read_usd': '0'})
+        folder = self.root / 'compact'
+        self.book.stage_gate_start(folder, self.settings, self.start)
+        book = ledger.CostLedger(folder)
+        reader = ledger.GateSpendingReader(folder)
+        at = self.start + 60
+        request = ledger.GateReservation('preview', at, at + 600, Decimal(1), Decimal(0))
+        with mock.patch.object(ledger.CostLedger, 'price_gates', wraps=book.price_gates) as price:
+            original = reader.read_snapshot()
+            self.assertEqual(reader.gate_booking_refusal(original, self.settings, request), '')
+            later = replace(request, at=at + 1, expires=at + 601)
+            self.assertEqual(reader.gate_booking_refusal(reader.read_snapshot(), self.settings, later), '')
+            price.assert_called_once()
+
+            book.record_inventory(ledger.ResourceInventory(at, (ledger.PricedResource('disk', Decimal(744)),), 'fixture'))
+            with self.assertRaises(ledger.SpendingInputsChanged):
+                _ = reader.gate_booking_refusal(original, self.settings, later)
+            current = reader.read_snapshot()
+            record = current.start_record
+            assert record is not None
+            self.assertTrue(record.account_revision)
+            self.assertEqual(reader.gate_booking_refusal(current, self.settings, later), 'daily_limit')
+
     def test_spending_checks_decode_a_replaced_ledger_again(self) -> None:
         self.inventory(self.start)
         self.observe(self.start, 'stopped')
