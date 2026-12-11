@@ -396,10 +396,15 @@ class ForYouStudioTests(ListPageFixture):
         self.assertIn("<p>The permission check blocked the request to release the hold.</p>", markup)
         self.assertIn(">Release the hold</button><p>The queued merges can continue.</p>", markup)
         self.assertIn(">Keep the hold</button><p>The queued merges stay paused.</p>", markup)
-        detail = markup.index('<details class="refusal-command"><summary>Refused command</summary>')
+        start = markup.index('<details class="refusal-command"><summary>Refused command</summary>')
+        end = markup.index("</details>", start) + len("</details>")
+        detail, outside = markup[start:end], markup[:start] + markup[end:]
         self.assertNotIn('<details class="refusal-command" open', markup)
-        self.assertGreater(markup.index("python3 -"), detail)
-        self.assertGreater(markup.index('<div class="refusal-tool">Bash</div>'), detail)
+        self.assertIn("python3 -", detail)
+        self.assertIn("Why the unit ran the command", detail)
+        self.assertIn('<div class="refusal-tool">Bash</div>', detail)
+        self.assertNotIn("python3 -", outside)
+        self.assertNotIn("Why the unit ran the command", outside)
 
     def test_clear_accepts_the_card_with_an_unknown_creation_time(self) -> None:
         store = ActionStore(self.root / "actions")
