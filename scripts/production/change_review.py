@@ -74,6 +74,7 @@ from scripts.production.production_doc import (
     EnrolledPaths, LegacyProduction, ProductionDocument, ProductionPathsError, Refusal, production_field,
     resolve_production_paths,
 )
+from scripts.production import list_exchange
 from scripts.review_links import image_store, question_path, review_events, review_keys, review_later
 from scripts.review_links.review_keys import CHANGE_ROW as _NUMBER
 from scripts.review_links.review_keys import split_row_key as split_row_key
@@ -1732,6 +1733,11 @@ class _PendingItemBinding(TypedDict):
 class _PublicationJournal(TypedDict):
     bindings: list[_PendingItemBinding]
     reported_warnings: list[str]
+    requester: NotRequired[staff.StaffId | list_exchange.Nate]
+
+
+class RoutedChangeRequester(Enum):
+    OWNER = "the owner of the routed change"
 
 
 @dataclass(frozen=True)
@@ -1843,7 +1849,8 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
                 merge_changes: Sequence[PublicationChange] = (), added_at: datetime | None = None,
                 on_image_problem: Callable[[PublicationChange, str], None] = _refuse_image_problem,
                 readiness: _ReadinessCommits | None = None, bind_items: bool = False, request_id: str = "",
-                automatic_image: str = "", requested_item: WorkListItem | NoWorkListItem = NoWorkListItem.UNNAMED
+                automatic_image: str = "", requested_item: WorkListItem | NoWorkListItem = NoWorkListItem.UNNAMED,
+                requester: staff.StaffId | list_exchange.Nate | RoutedChangeRequester = RoutedChangeRequester.OWNER,
                 ) -> list[str]:
     """Add changes to To review with fixed staff IDs from record.
 
@@ -1880,6 +1887,8 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
     work_items: dict[str, Visible] = {}
     publication: _ItemPublicationIntent | None = None
     journal: _PublicationJournal = {"bindings": [], "reported_warnings": []}
+    if requester is not RoutedChangeRequester.OWNER:
+        journal["requester"] = requester
 
     filled: list[str] = []
 
@@ -1989,7 +1998,10 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
 
     def bind(text: str, rows: list[str], bindings: Mapping[str, Visible],
              saved: _PublicationJournal, intent: Path) -> _PublishedItemBindings:
-        result = _bind_written_items(path, text, rows, production, record, bindings)
+        author = saved.get("requester", requester)
+        if author == list_exchange.Nate.USER.value:
+            author = list_exchange.Nate.USER
+        result = _bind_written_items(path, text, rows, production, record, bindings, author)
         if readiness is None:
             for warning in result.warnings:
                 _print_warning(warning)
@@ -2066,7 +2078,8 @@ class _PublishedItemBindings:
 
 
 def _bind_written_items(path: Path, text: str, rows: list[str], production: Path,
-                        record: staff.StaffSnapshot, work_items: Mapping[str, Visible]) -> _PublishedItemBindings:
+                        record: staff.StaffSnapshot, work_items: Mapping[str, Visible],
+                        requester: staff.StaffId | list_exchange.Nate | RoutedChangeRequester) -> _PublishedItemBindings:
     """Save the Item cells after publication. Collect warnings by row."""
     numbers = {row_id(row) for row in rows}
     linked: dict[str, str] = {}
@@ -2141,7 +2154,8 @@ def _bind_written_items(path: Path, text: str, rows: list[str], production: Path
                             owner = unit_lookup.doc_owner(production, record).id
                         with items_api.rollback_published_changes():
                             cells[ITEM] = items_api.add_change_item(
-                                _change_item_title(row), owner=owner, review_key=key, source="change review")
+                                _change_item_title(row), owner=owner, review_key=key, source="change review",
+                                requester=owner if requester is RoutedChangeRequester.OWNER else requester)
                         if binding.reason_items:
                             reason = binding.reason_items
                             detail = (f"has invalid range {reason.text}" if isinstance(reason, InvalidFastTrackRange)
@@ -2296,7 +2310,7 @@ def record_entry(check: str, *, hidden: bool = True) -> bool:
     """Whether a CHECK cell is the text of a record entry; the cell goes on with the You see words."""
     from scripts.production import delivery_store
 
-    words = (delivery_store.ENTRY_CHECK, delivery_store.HIDDEN_CHECK) if hidden else (delivery_store.ENTRY_CHECK,)
+    words = (*delivery_store.ENTRY_CHECKS, delivery_store.HIDDEN_CHECK) if hidden else delivery_store.ENTRY_CHECKS
     return _plain(check).startswith(words)
 
 
@@ -3180,7 +3194,7 @@ def record_commits(merge: str, commits: Sequence[Commit], covered: Collection[st
         if carrier is None:
             continue
         hidden = saved.no_visible_change
-        change = (f"{delivery_store.NO_VISIBLE_CHANGE}: {hidden.reason}" if hidden is not None else saved.words())
+        change = (f"{delivery_store.NO_VISIBLE_CHANGE}: {hidden.reason}" if hidden is not None else saved.summary())
         check, see = delivery_store.entry_words(saved)
         # The entry is text only: no code path of the merge or the publisher makes a picture for it.
         line = SEPARATOR.join((_record_cell(change), check, see, f"item {saved.item}", RECORD_CELL))
@@ -3287,6 +3301,54 @@ def add_changes(repo: Path, production: Path, merge_branch: str, tip: str,
     if missing:
         raise ChangeReviewError("the change is not added to its item: " + ", ".join(missing) + "; main did not move")
     return [row.markdown for row in written]
+
+
+# List 2649: the Review log names this closer, so a row that the backfill closed never reads as nate's verdict.
+BACKFILL_CLOSER = "List 2649 backfill"
+
+
+def close_backfilled_entries(keys: Collection[tuple[str, str]], verdict: str, production: Path, day: date, *,
+                             write: bool = True) -> list[str]:
+    """Move matching open entries to Reviewed as the backfill tool.
+
+    The keys contain item and short merge pairs.
+    A row must have the check words of a record entry and have no saved verdict.
+    Return the row IDs that close. In preview mode, return the IDs that would close.
+    """
+    folder = lists_directory()
+    closed: list[str] = []
+    for path in sorted(folder.glob(PREFIX + "*.md")) if folder.is_dir() else []:
+        for row in review_snapshot(path).pending:
+            if not _backfill_candidate(row, keys):
+                continue
+            if not write or _edit(path, production, day, _backfill_close(path, row["#"], keys, verdict, day),
+                                  lambda _: f"backfill close {row['#']}"):
+                closed.append(f"{_owner(path)}/{row['#']}")
+    return closed
+
+
+def _backfill_candidate(row: Mapping[str, str], keys: Collection[tuple[str, str]]) -> bool:
+    found = _HASH.search(row.get("Merged", ""))
+    return (found is not None and (row.get(ITEM, ""), found[0][:SHORT]) in keys
+            and record_entry(row.get(CHECK, "")) and current_verdict(row).kind is ChangeVerdictKind.NONE)
+
+
+def _backfill_close(path: Path, row: str, keys: Collection[tuple[str, str]], verdict: str,
+                    day: date) -> Callable[[list[str]], bool]:
+    def write(lines: list[str]) -> bool:
+        columns, first, end = _table(path, lines, SECTION)
+        index = next((index for index in range(first, end) if lines[index].startswith(f"| {row} |")), None)
+        if index is None:
+            return False
+        cells = dict(zip(columns, _table_cells(lines[index], columns)))
+        if not _backfill_candidate({column: _plain(value) for column, value in cells.items()}, keys):
+            return False
+        _ = lines.pop(index)
+        append_row_review_log(cells, review_events.ReviewLog(datetime.now(user_zone()), BACKFILL_CLOSER, f"closed: {verdict}"))
+        _move_to_reviewed(path, lines, cells, verdict, day)
+        return True
+
+    return write
 
 
 def remove_changes(merge: str, production: Path) -> list[str]:
@@ -3418,7 +3480,7 @@ class _ListItemsAPI(Protocol):
     def reported_change_keys(self, keys: Collection[str]) -> frozenset[str]: ...
 
     def add_change_item(self, title: str, *, owner: staff.StaffId, review_key: str, source: str,
-                        kind: str = ...) -> str: ...
+                        requester: staff.StaffId | list_exchange.Nate, kind: str = ...) -> str: ...
 
     def likely_type(self, title: str, commit_subjects: Iterable[str] = ()) -> StrEnum: ...
 
@@ -4603,18 +4665,74 @@ def row_merge(cells: dict[str, str]) -> RecordedMerge | MergeNotRecorded:
 
 
 LIST_VERDICT_MARK = 'list-verdict:'
+VALIDATION_FAULT_PREFIX = 'Check found a problem: '
 
 
-def linked_verdict(row: Mapping[str, str], *, attempt: str = '') -> str:
-    """Read the verdict of a linked change, including an open fault."""
+class ChangeVerdictKind(Enum):
+    NONE = 'none'
+    WORKS = 'works'
+    NOT_WORKS = 'not works'
+    BACKFILL_CLOSED = 'backfill closed'
+
+
+@dataclass(frozen=True)
+class CurrentChangeVerdict:
+    kind: ChangeVerdictKind
+    words: str
+
+
+NO_CHANGE_VERDICT = CurrentChangeVerdict(ChangeVerdictKind.NONE, '')
+
+
+def _is_linked_verdict(event: review_events.ReviewLog) -> bool:
+    return event.feedback_request_id.startswith(LIST_VERDICT_MARK)
+
+
+def _checked_verdict(words: str) -> CurrentChangeVerdict:
+    return CurrentChangeVerdict(ChangeVerdictKind.WORKS if lands(words) else ChangeVerdictKind.NOT_WORKS, words)
+
+
+def current_verdict(row: Mapping[str, str]) -> CurrentChangeVerdict:
+    """Read saved verdicts in log order and use the cell for a later standalone verdict."""
+    cell = row.get('Verdict', '')
+    if cell == WITHDRAWN:
+        return CurrentChangeVerdict(ChangeVerdictKind.NONE, cell)
+    verdict = NO_CHANGE_VERDICT
+    cell_is_logged = False
+    for event in review_events.decode(row.get('Review log', '')):
+        if _is_linked_verdict(event):
+            verdict = _checked_verdict(event.words)
+            cell_is_logged |= cell == event.words
+        elif event.words.startswith(WITHDRAWAL_PREFIX):
+            verdict = NO_CHANGE_VERDICT
+            cell_is_logged = False
+        elif event.who == BACKFILL_CLOSER:
+            words = event.words.removeprefix('closed: ')
+            cell_is_logged |= cell == words
+            # A backfill can close only a change with no verdict.
+            if verdict.kind is ChangeVerdictKind.NONE:
+                verdict = CurrentChangeVerdict(ChangeVerdictKind.BACKFILL_CLOSED, words)
+        elif event.words.startswith(VALIDATION_FAULT_PREFIX):
+            verdict = CurrentChangeVerdict(ChangeVerdictKind.NOT_WORKS, event.words.removeprefix(VALIDATION_FAULT_PREFIX))
+    if cell and not cell_is_logged:
+        return _checked_verdict(cell)
+    return verdict
+
+
+def linked_verdict_for_attempt(row: Mapping[str, str], attempt: str) -> str:
+    """Read the latest linked verdict for delivery recovery."""
     for event in reversed(review_events.decode(row.get('Review log', ''))):
-        if event.feedback_request_id.startswith(LIST_VERDICT_MARK):
-            if attempt:
-                return event.words if event.feedback_request_id == LIST_VERDICT_MARK + attempt else ''
-            if row.get('Verdict'):
-                break
-            return event.words
-    return '' if attempt else row.get('Verdict', '')
+        if _is_linked_verdict(event):
+            return event.words if event.feedback_request_id == LIST_VERDICT_MARK + attempt else ''
+    return ''
+
+
+def linked_verdict_words(row: Mapping[str, str]) -> str:
+    """Read the saved verdict for the linked change controls."""
+    if cell := row.get('Verdict'):
+        return cell
+    return next((event.words for event in reversed(review_events.decode(row.get('Review log', '')))
+                 if _is_linked_verdict(event)), '')
 
 
 def linked_reviewed_fault(row: Mapping[str, str]) -> bool:
@@ -4628,7 +4746,9 @@ def _retain_reviewed_fault(cells: dict[str, str], verdict: str, stamp: datetime)
     marker = LIST_VERDICT_MARK + 'standalone-' + uuid4().hex
     for index in range(len(events) - 1, -1, -1):
         event = events[index]
-        if event.feedback_request_id.startswith(LIST_VERDICT_MARK):
+        if _is_linked_verdict(event):
+            if event.words == verdict:
+                return
             break
         if event.words == verdict and event.who == 'nate' and not event.feedback_request_id:
             events[index] = replace(event, feedback_request_id=marker)
@@ -4683,7 +4803,7 @@ def reopen_linked_fault(path: Path, row: Mapping[str, str], production: Path) ->
     day = today()
     local_row = row['#']
     _ = _edit(path, production, day,
-              lambda lines: _write_linked_verdict(path, lines, local_row, row['Verdict'], day, None),
+              lambda lines: _write_linked_verdict(path, lines, local_row, linked_verdict_words(row), day, None),
               lambda _: f'reopen {local_row}')
 
 
@@ -4747,6 +4867,11 @@ def _verdict_write(
             cells[IMAGE] = ""
         if superseded:
             append_row_review_log(cells, review_events.ReviewLog(datetime.now(user_zone()), "nate", superseded))
+        if cells.get(ITEM) and cells.get("Review log"):
+            previous = current_verdict({"Review log": _plain(cells["Review log"])})
+            if previous.kind is not ChangeVerdictKind.NONE:
+                marker = LIST_VERDICT_MARK + "standalone-" + uuid4().hex
+                append_row_review_log(cells, review_events.ReviewLog(datetime.now(user_zone()), _caller_name(), verdict, marker))
         _move_to_reviewed(path, lines, cells, verdict, day)
         outcome, _, words = verdict.partition(":")
         if file_linked_report and outcome.strip().casefold() == "not works":
@@ -5662,7 +5787,7 @@ def _require_verdict_exchange(slots: delivery_state.DeliverySlots, verdict: str,
 
 def _validation_fault_event(production: Path, verdict: str) -> review_events.ReviewLog:
     owner = unit_lookup.doc_owner(production, staff.snapshot()).name
-    return review_events.ReviewLog(datetime.now(user_zone()), owner, "Check found a problem: "+verdict)
+    return review_events.ReviewLog(datetime.now(user_zone()), owner, VALIDATION_FAULT_PREFIX + verdict)
 
 
 @contextmanager
@@ -6707,15 +6832,19 @@ def _run(options: CommandLine) -> int:
             request_id = options.request_id or uuid4().hex
             if re.fullmatch(r"[0-9a-f]{32}", request_id) is None:
                 raise ChangeReviewError("--request-id must contain 32 lowercase hexadecimal digits")
+            session = staff.caller_identity()
+            record = staff.snapshot()
+            caller = record.by_current_session(session) if session else None
+            if session and caller is None:
+                raise ChangeReviewError("The Change-Review session has no staff row.")
             repo = Path(options.repo).expanduser().resolve()
             merged = options.merged.strip()
             if merged:
                 _require_main(repo, merged)
             path = _list(options)
-            refusal_scope = options.request_id or f"caller:{staff.caller_identity()}"
+            refusal_scope = options.request_id or f"caller:{session}"
             key = replace(console_text.key_for_identity("change", f"{path.resolve()}/add"), refusal_scope=refusal_scope)
             item, rank = _visible(options, key), _rank_option(options, path)
-            record = staff.snapshot()
             production = production_doc(options.production, record=record)
             requested_item = _work_item(options.item.strip(), "--item") if options.item else NoWorkListItem.UNNAMED
             item = replace(item, work_item=requested_item)
@@ -6732,7 +6861,7 @@ def _run(options: CommandLine) -> int:
             rows = append_rows(path, [item], stamp.date(), merged, production, rank,
                                producers=[producer_at(repo, record)], record=record, repo=repo, added_at=stamp,
                                bind_items=True, request_id=request_id, automatic_image=automatic_image,
-                               requested_item=requested_item)
+                               requested_item=requested_item, requester=caller.id if caller else list_exchange.Nate.USER)
             console_text.clear_refusal(key)
             row = row_id(rows[0])
             print(row)
@@ -6868,7 +6997,6 @@ def _run(options: CommandLine) -> int:
             if rows:
                 print("\n".join(rows))
         case "add-changes":
-            # List 2607 (Opus read point 9): the pre-push hook names this command for a push with no showrunner.
             if not options.merged:
                 raise ChangeReviewError("add-changes needs --merged <the tip that goes to main>")
             for row in add_changes(Path(options.repo), production_doc(options.production), "main", options.merged):

@@ -102,7 +102,15 @@ The sender moves queued reports and due producer batches into the hold under the
 It seals the batch before delivery and names the sealed file in the continuation.
 The director stays held until the continuation has an acceptance receipt, including after a crash before transport.
 After acceptance, the sender uses a second key to send one notice for reports that arrived after the seal.
-A retry checks each receipt and sends only the notice that still needs delivery.
+The sender also seals the follow-up before delivery.
+Each snapshot carries the IDs of the groups it contains.
+A retry checks each receipt against its own snapshot and settles the groups in that snapshot.
+A read error keeps the transfer for a retry.
+Resume matches a saved transfer by staff ID and continuation key before it seals the file.
+A required transfer write failure keeps the continuation pending.
+Before resume removes the open hold, it saves any group outside both accepted snapshots for retry under its original receipt.
+Resume verifies the retry timer before it removes the open hold.
+An older snapshot can prove a group with the saved markers for all its messages.
 A retry recovers the pending continuation even when the director is active.
 When the required messages have acceptance receipts, resume clears its pending record.
 A remote send saves its destination before delivery.
@@ -121,6 +129,7 @@ Codex checks pending messages with `send.py pending "codex:$CODEX_THREAD_ID"`.
 Messages held for the pause stay held.
 Resume creates no pending continuation. You can start the director from its own pane.
 An account move also keeps a director's pause and sends the pause notice.
+An account move keeps the pending groups and both sealed snapshots.
 Resume the live director to clear the pause and send the continuation.
 For a pause with `--keep-workers`, the continuation requires a live staff recipient.
 If the socket is unavailable, the send fails.
@@ -143,6 +152,15 @@ If Claude Code cannot confirm a keyed input write, the sender keeps the continua
 2. A director can move after the sender saves a remote destination and before it runs SSH. The resume stays pending at the saved destination.
 
 A pending resume exits non-zero and keeps its record.
+
+### Saved groups during retirement
+
+Retirement recovers saved groups after the staff authority confirms removal.
+It tries the original conversation for a group with no receipt.
+It tries supervisors in reporting order after a confirmed miss.
+For an unread group in the staff mailbox, it tries the supervisors directly.
+An uncertain delivery leaves the group at its attempted destination and keeps the cleanup journal.
+The director's timer uses the local retirement journal to retry group delivery.
 Resume starts an exited director through the shared role-account path and removes its exit record after success.
 The Claude prompt hook adds the hold instruction to prompts that reach a paused director, including the pause notice.
 An own-pane resume resolves the agent executable before it removes the exit record.
@@ -476,13 +494,21 @@ If the names and the phone footer exceed the push limit, the message gives a com
 The group and target identify the phone push for repeat suppression.
 `move_alert_repeat_minutes` sets the repeat window to 1,440 minutes by default.
 A standalone resume failure uses a keyed `shutdown.restart_failed` push.
-For a unit under watchdog recovery, the watchdog keeps the pending push with the outage.
-A failed detached start sends the push with its original key.
-A confirmed start clears the pending push.
+Standalone failures, watchdog recovery, and manual retries share one active failure ID per session and account.
+The alert key uses that ID. Once the sender accepts the alert, retries skip delivery even after the repeat window ends.
+The watchdog keeps the ID when it removes the outage.
+The watchdog keeps one notice per failure ID while the outage stays open.
+If recovery finishes and the unit stays down, the watchdog attempts each pending notice and keeps any failed delivery pending.
+The launch observer checks the same process at its `shutdown.stay_seconds` deadline and closes only the ID it captured.
+The move check observes the process for `stay_seconds` from the start of the move check.
+If the process exits early, the ID stays active. If the process start time is unavailable, the check measures the stay from observation.
+A failure after a confirmed stay gets a new ID and can send within the previous alert's repeat window.
+An upgrade starts with an empty failure store if the store does not exist.
+The first retry of a failure that started before the upgrade can send one extra alert.
 Each completed member records its outcome without waiting for other resumes.
 An early exit or failed resume uses the existing showrunner failure report.
 Each detached `stay` command holds a session lock from the start of its check until it closes the log.
-A second `stay` command for the same session writes one line and exits with status zero without checking the session.
+A second `stay` command for the same session can confirm its own failure ID without reporting an early exit.
 
 Retirement, checkout moves, running-session attach, and nix-shell healing use this API.
 Each staff member can hold a set of duties. See `staff-accessors.md` for the duty names.
@@ -668,10 +694,13 @@ The reader skips blocks with empty text.
 If the transcript has no compaction, the reader prints from the start.
 The message and tool line limits come from `config/catch_up.conf`.
 
-`scripts/agents/catch_up.py NATIVE_ID --user-prompts --near ISO_TIME [--minutes N]` reads typed prompts from the saved transcript.
+`scripts/agents/catch_up.py NATIVE_ID --user-prompts --near ISO_TIME [--minutes N]` reads prompts from the saved transcript.
+`nate_turns.transcript_prompts` reads Claude prompts typed between turns and during a turn.
+It includes old human queue attachments without a command ID.
 `near_minutes` in `config/catch_up.conf` sets the default window on each side of `ISO_TIME` to 10 minutes.
 If `ISO_TIME` has no offset, the reader uses the user's time zone.
 The reader prints each prompt in full with its time in the user's zone, in `%m-%d %H:%M:%S` format.
+It prints Claude prompts in time order and uses the time on the queued attachment when available.
 It skips tool results, hook text, system reminders and messages from other sessions.
 
 ### Create a producer
