@@ -1248,7 +1248,8 @@ def publish_review_after_promotion(production: ProductionDocument, *, report_unc
     except BatchStopped:
         if failure:
             error = _publication_failure(production, review_docs, record, failure)
-            checkpoint_gate.report(error.step, error.state, error.detail.replace("\n", "; "))
+            # The merge is on main, so the report keeps the retry words of the failure.
+            checkpoint_gate.report(error.step, error.state, f"{error.detail}; {error.message}".replace("\n", "; "))
         raise
     except (OSError, conf.Unusable) as error:
         raise _publication_failure(production, review_docs, record, f"could not run publication: {error}") from error
