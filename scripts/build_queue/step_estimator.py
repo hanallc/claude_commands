@@ -303,7 +303,7 @@ def anonymous_history_rows(path: Path, window: HistoryWindow | AllHistoryRows = 
     names = tuple(json.dumps(name).encode() for name in window.names)
     exact = window.host.isascii() and all(name.isascii() for name in window.names)
 
-    def may_match(line: bytearray) -> bool:
+    def may_match(line: bytes) -> bool:
         return not exact or (host in line and any(name in line for name in names))
 
     return store.locked_rows_in_order(path, reached, may_match)

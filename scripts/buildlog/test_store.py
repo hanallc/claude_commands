@@ -104,6 +104,9 @@ class StoreTests(unittest.TestCase):
             _ = appender.write(b'{"id":"before"}\n')
 
             def acquire_after_append(fd: int, operation: int) -> None:
+                if operation == fcntl.LOCK_UN:
+                    flock(fd, operation)
+                    return
                 self.assertEqual(operation, fcntl.LOCK_SH)
                 with self.assertRaises(BlockingIOError):
                     flock(fd, operation | fcntl.LOCK_NB)
