@@ -490,8 +490,10 @@ class AdmissionAlertSend:
         try:
             if self.urgent:
                 return send_admission_alert(recipient, message, once_key=once_key, urgent=True)
-            # A plain alert keeps the call that the alert tests patch.
-            return send_admission_alert(recipient, message, once_key=once_key)
+            # A plain alert keeps the calls that the alert tests patch.
+            if once_key:
+                return send_admission_alert(recipient, message, once_key=once_key)
+            return send_admission_alert(recipient, message)
         finally:
             _ALERT_SEND.reset(token)
 
