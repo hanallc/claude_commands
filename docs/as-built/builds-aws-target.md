@@ -500,6 +500,7 @@ The reader compares up to 4 KiB from the end of the cached journal with the same
 It reads only new journal rows when that check passes.
 It checks that the spending inputs still match the snapshot used for the decision.
 It refuses a booking when another booking starts or ends during the check.
+The legacy reader checks the file stamps for the ledger, launch journal, bills, and saved Spot prices.
 It reuses closed gate prices and compute intervals for the retired builder when their inputs match.
 It recalculates the current booking, open charges, and bill eligibility for each request.
 The worker reads launch history again before it checks a start or saves costs.
@@ -961,13 +962,21 @@ Each Merge tests entry must be gate.py; if one is not, the run stops before any 
 2. Admission keeps one scaler reading and one spending answer for each scope type.
 3. `cloud_gate_run.run` writes the words in the worker request key `outside_daily_limit`.
 4. The worker books the run with the scope. The ledger saves `outside_daily_limit` on the reservation only for a marked run.
-5. The daily count of every check leaves out the charges of marked runs (source `gate:<attempt>`). The guard does the same for open runs.
+5. For estimated costs, the daily check excludes the charges of marked runs, including open runs (source `gate:<attempt>`).
+
+On a billed day, the ledger matches Spot rows by region and machine type.
+It reserves matching billed hours for counted gates, builder compute, compute requests, and Hana compute first.
+The amount outside the daily limit uses the remaining hours and cannot exceed the billed cost of the observed runtime.
+The guard and the booking check use the same cap.
+The monthly count includes the full bill.
 
 The Builds page reads the words from the run owner's command line.
 A marked cloud row adds "outside the daily limit" to its status, and its tooltip gives the words.
-Each day tile on the AWS page shows the amounts inside and outside the daily limit and the day total.
+Each AWS day tile shows the cost inside the daily limit, the cost outside it, and the day total.
+The tile shows a run count below each amount and uses the same type size for all three amounts.
 The tile uses the warning color for the amount and run count outside the daily limit, including zero.
-The tile shows the run count under each amount and gives the words for marked runs in its tooltip.
+The tooltip shows the words for marked runs.
+A billed day can show runs outside the daily limit with USD 0.00 outside when no matching billed hours remain.
 
 European deployment needs account and policy changes before the regional stacks can start.
 Enable `eu-south-1` and `eu-south-2` on the AWS Account page and wait until each status is `ENABLED`.

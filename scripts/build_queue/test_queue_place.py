@@ -6,6 +6,7 @@ from scripts.lib import atomic_file, build_folders, cancellation
 from contextlib import ExitStack, redirect_stderr, redirect_stdout, suppress
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime
 import fcntl
 import functools
@@ -804,6 +805,22 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                                          (repository, "build", str(source.resolve()), 4 * GIB))
                         self.assertEqual(record.queue_waiter.get("repository_name"), repository)
                         self.assertEqual("verify" in record.queue_waiter, verified)
+
+    def test_admitted_step_sizes_a_new_step_as_a_cargo_build_in_its_repository_row(self) -> None:
+        with QueuePlaceFixture() as fixture:
+            source = fixture.root / "hana"
+            source.mkdir()
+            argv = [sys.executable, "-c", "pass"]
+            first = step_estimator.memory_config().program_first_peaks["cargo"]
+            with queue.admitted_step(source, argv):
+                record, = fixture.admission.server.reservations.values()
+                self.assertEqual((record.repo, record.worktree, record.need), ("hana", str(source.resolve()), first))
+                self.assertNotIn("verify", record.queue_waiter)
+            config = step_estimator.memory_config()
+            with (mock.patch.object(step_estimator, "memory_config", return_value=replace(config, program_first_peaks={})),
+                  self.assertRaisesRegex(queue.QueuePlaceRefused, "program_first_peak_gib.cargo")):
+                with queue.admitted_step(source, argv):
+                    self.fail("a step with no cargo first peak was admitted")
 
     def test_cargo_command_sizes_from_its_step_history(self) -> None:
         with QueuePlaceFixture() as fixture:
