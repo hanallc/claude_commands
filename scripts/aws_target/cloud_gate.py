@@ -2341,14 +2341,13 @@ class GateWorker:
         self.apis = {region: timing.timed_api(regional) for region, regional in apis.items()}
         try:
             with ledger_writer(self.book.directory):
-                attempt = ledger.text(request, 'attempt')
                 start = _GateStart()
                 try:
-                    outcome = self._execute(folder, request, deployment, attempt, start)
+                    outcome = self._execute(folder, request, deployment, start)
                     self.settle_unlaunched(folder, request, start)
                 finally:
                     if request.get('source_form') == gate_source.SOURCE_FORM and request.get('task') != 'paired':
-                        discard_settled_source_archive(folder, self.book, attempt)
+                        discard_settled_source_archive(folder, self.book, timing.attempt)
                 if outcome_path is not None:
                     saved = {**outcome, **timing.cost_ledger_fields()}
                     if outcome.get('status') != 'complete':
@@ -2363,7 +2362,8 @@ class GateWorker:
             self._cli_timing = _NoGateCliTiming()
 
     def _execute(self, folder: Path, request: dict[str, object], deployment: dict[str, object],
-                 attempt: str, start: _GateStart) -> dict[str, object]:
+                 start: _GateStart) -> dict[str, object]:
+        attempt = ledger.text(request, 'attempt')
         if request.get('task') != 'paired':
             self.kept_modules = len(kept_passes(request))
         row: dict[str, object] = {}
