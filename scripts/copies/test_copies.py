@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Generator, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import fcntl
+from functools import partial
 import io
 import json
 import os
@@ -190,6 +191,12 @@ class CopyRemoverTests(unittest.TestCase):
             frozenset({"proof"}), frozenset({"queue"})))
         _ = self.enterContext(mock.patch.object(removal_guard, "read", return_value=guard))
         _ = self.enterContext(mock.patch.object(tmp_sweep, "live_entry_use", return_value=""))
+        _ = self.enterContext(mock.patch.object(tmp_sweep, "removal_process_paths",
+                                                return_value=tmp_sweep.ProcessUsesKnown([])))
+        _ = self.enterContext(mock.patch.object(finished_output, "form_folder_use", partial(
+            finished_output.form_folder_use, check_hold=lambda _: False, read_linux_uses=lambda _: {},
+            read_mac_use=lambda _: finished_output.NoBuildProcessUse(),
+        )))
         return path, worktree
 
     def test_remove_copy_removes_finished_output_in_report_mode(self) -> None:

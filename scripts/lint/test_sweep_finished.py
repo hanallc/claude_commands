@@ -1,6 +1,7 @@
 """Check that the unused-folder sweep handles finished worktree output, and prove it in the platform sandbox."""
 from __future__ import annotations
 
+import errno
 import fcntl
 import io
 import json
@@ -16,6 +17,7 @@ import unittest
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, nullcontext, redirect_stderr, redirect_stdout
+from functools import partial
 from pathlib import Path
 from typing import ClassVar, cast, override
 from unittest import mock
@@ -130,6 +132,97 @@ class FinishedFolderTests(unittest.TestCase):
         with build_folders.folder_removal_lease(path, create=True):
             pass
         return source, path
+
+    def finished_output_for_removal(self) -> Path:
+        (self.worktrees / "proof/unit").mkdir(parents=True)
+        folder = output(self.build, "gone")
+        host = conf.local_host_key_name()
+        _ = write_config_fixture(conf.path("build_folders"),
+                                 f"removal.path_templates.{host}={self.build}/<repo>/<unit>/<short>\n")
+        names = removal_guard.KnownNames(frozenset({"proof"}), frozenset({"unit"}))
+        guard = removal_guard.read(build_top=self.build, names=names, mount_reader=lambda: (Path("/"), self.build))
+        _ = self.enterContext(mock.patch.object(removal_guard, "read", return_value=guard))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"BUILDLOG_DIR": str(self.base / "buildlog")})))
+        _ = self.enterContext(mock.patch.object(finished_output, "form_folder_use", partial(
+            finished_output.form_folder_use, check_hold=lambda _: False,
+            read_linux_uses=partial(finished_output.process_uses, proc=str(self.proc)),
+        )))
+        return folder
+
+    def process(self, pid: int, *, uid: int, cwd: Path, capabilities: int = 0) -> Path:
+        process = self.proc / str(pid)
+        (process / "fd").mkdir(parents=True)
+        (process / "cwd").symlink_to(cwd)
+        _ = (process / "maps").write_text("")
+        _ = (process / "status").write_text(
+            f"State:\tS\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nCapPrm:\t{capabilities:016x}\nThreads:\t1\n")
+        return process
+
+    def unreadable_cwd(self, process: Path) -> AbstractContextManager[object]:
+        readlink = os.readlink
+        cwd = os.fsencode(process / "cwd")
+
+        def read[Name: (bytes, str)](path: Name, *, dir_fd: int | None = None) -> Name:
+            if os.fsencode(path) == cwd:
+                raise PermissionError(errno.EACCES, "permission denied")
+            return readlink(path, dir_fd=dir_fd)
+
+        return mock.patch.object(os, "readlink", read)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
+    def test_an_unreadable_process_of_another_user_does_not_keep_the_finished_folder(self) -> None:
+        folder = self.finished_output_for_removal()
+        process = self.process(1, uid=os.geteuid() + 1, cwd=Path("/"))
+        with self.unreadable_cwd(process):
+            self.assertEqual(finished_worktrees.remove_output(folder), "")
+        self.assertFalse(folder.exists())
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
+    def test_a_process_of_the_current_user_keeps_the_finished_folder(self) -> None:
+        folder = self.finished_output_for_removal()
+        _ = self.process(17, uid=os.geteuid(), cwd=folder)
+        self.assertEqual(finished_worktrees.remove_output(folder), f"pid 17 {tmp_sweep.WORKS_IN} {folder}")
+        self.assertTrue(folder.is_dir())
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
+    def test_an_unreadable_process_of_the_current_user_keeps_the_finished_folder(self) -> None:
+        folder = self.finished_output_for_removal()
+        process = self.process(17, uid=os.geteuid(), cwd=Path("/"))
+        with self.unreadable_cwd(process):
+            reason = finished_worktrees.remove_output(folder)
+        self.assertIn("process use scan is incomplete: pid 17", reason)
+        self.assertIn("permission denied", reason)
+        self.assertTrue(folder.is_dir())
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
+    def test_a_kernel_hidden_process_of_the_current_user_keeps_the_finished_folder(self) -> None:
+        folder = self.finished_output_for_removal()
+        (self.proc / "self").mkdir()
+        _ = (self.proc / "self/status").write_text("CapPrm:\t0000000000000000\n")
+        process = self.process(17, uid=os.geteuid(), cwd=folder, capabilities=1)
+        _ = (process / "comm").write_text("fixture-capable\n")
+        with self.unreadable_cwd(process):
+            scan = tmp_sweep.removal_process_paths(str(folder))
+            assert isinstance(scan, tmp_sweep.ProcessUsesKnown)
+            self.assertEqual(scan.kernel_hidden, (tmp_sweep.KernelHiddenProcess(17, "fixture-capable"),))
+            reason = finished_worktrees.remove_output(folder)
+        self.assertIn("process use scan is incomplete: pid 17 (fixture-capable)", reason)
+        self.assertTrue(folder.is_dir())
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
+    def test_removal_checks_for_a_process_that_starts_after_assessment(self) -> None:
+        folder = self.finished_output_for_removal()
+        publish = removal_guard.RemovalList.publish
+
+        def publish_with_holder(plan: removal_guard.RemovalList) -> Path:
+            path = publish(plan)
+            _ = self.process(17, uid=os.geteuid(), cwd=folder)
+            return path
+
+        with mock.patch.object(removal_guard.RemovalList, "publish", publish_with_holder):
+            reason = finished_worktrees.remove_output(folder)
+        self.assertEqual(reason, f"pid 17 {tmp_sweep.WORKS_IN} {folder}")
+        self.assertTrue(folder.is_dir())
 
     def test_nested_sessions_and_producers_protect_verified_main_output_without_a_link(self) -> None:
         checkout = self.base / "proof-main"

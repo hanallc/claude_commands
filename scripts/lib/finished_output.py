@@ -758,6 +758,10 @@ def form_folder_use(path: Path, guard: removal_guard.RemovalGuard,
     if not process_paths_checked:
         root = path.resolve()
         paths = tmp_sweep.removal_process_paths(str(root))
+        if isinstance(paths, tmp_sweep.ProcessUsesKnown) and paths.kernel_hidden:
+            process = paths.kernel_hidden[0]
+            return removal_guard.single_line(
+                f"{tmp_sweep.PROCESS_SCAN_INCOMPLETE}: pid {process.pid} ({process.comm}): the kernel denies access")
         if failure := _build_process_scan_failure(paths):
             return removal_guard.single_line(failure)
         assert isinstance(paths, tmp_sweep.ProcessUsesKnown)
