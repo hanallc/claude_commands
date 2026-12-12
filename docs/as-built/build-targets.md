@@ -122,7 +122,7 @@ A natedev lint step runs as a transient user unit, `build-step-<hash of episode 
 `invoke.sh` starts it with `systemd-run --user --pipe --wait -p 'ExecStopPost=/bin/sh -c "exit 1"'` when the grant names the unit.
 The failed stop-post command keeps the ended unit loaded as failed. `RemainAfterExit=yes` keeps the unit active, and then `systemd-run --wait` never returns.
 `systemd-run` then exits 1 for each step, so `invoke.sh` reads the step status from the unit's `ExecMainCode` and `ExecMainStatus`.
-The unit runs the step wrapper around the granted command, and it takes the caller's environment with `-E`.
+The unit runs the step wrapper around the granted command, and it takes the caller's exported variables with `-E`. `invoke.sh` reads their names with `env -0`, because the bash of `nix develop` has no `compgen`.
 At the step report, the queue reads the unit's ExecStart argv and its main exit status from the user manager, then removes the unit.
 The queue records the step only when the argv is the wrapper around the granted command and the main process exited by itself.
 The status in the caller's `finish-step` report does not count for a natedev lint step. A report from another process records nothing.
