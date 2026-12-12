@@ -10009,15 +10009,16 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
     def test_investigation_file_skips_an_unrelated_pending_record_with_invalid_utf8(self) -> None:
         keeper = fixture_member('producer', name='morty')
         owner = self.fixture.unit
+        old_title = 'Check the old log'
         with investigation.file_for_list(investigation.InvestigationPurpose.LIST_INVESTIGATION):
-            damaged = investigation.file(owner.id, 'Old report', 'Read the old log.', waiting_why='A check is due.')
+            damaged = investigation.file(owner.id, old_title, 'Read the old log.', waiting_why='A check is due.')
         path = investigation.review_record_path(owner.id, damaged.id)
         contents = path.read_bytes().replace(b'Read the old log.', b'Read the old log\xff')
         _ = path.write_bytes(contents)
 
         with (patch.object(staff, 'caller_identity', return_value=owner.current_session),
               redirect_stdout(io.StringIO()) as filed, redirect_stderr(io.StringIO()) as errors):
-            status = investigation.main(['file', '--title', 'New report', '--question', 'Read the new log.',
+            status = investigation.main(['file', '--title', 'Check the new log', '--question', 'Read the new log.',
                                          '--waiting-why', 'A check is due.'])
         self.assertEqual(status, 0, errors.getvalue())
         error, = errors.getvalue().splitlines()
@@ -10032,7 +10033,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
 
         with (patch.object(staff, 'caller_identity', return_value=owner.current_session),
               redirect_stdout(io.StringIO()) as refused, redirect_stderr(io.StringIO())):
-            status = investigation.main(['file', '--title', 'Old report', '--question', 'Read the old log.',
+            status = investigation.main(['file', '--title', old_title, '--question', 'Read the old log.',
                                          '--waiting-why', 'A check is due.'])
         self.assertEqual(status, 1)
         self.assertEqual(refused.getvalue(), '')

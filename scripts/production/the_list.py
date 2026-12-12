@@ -2374,14 +2374,10 @@ def require_title(title: str) -> None:
 
 
 def _title_setting(settings: conf.ConfigRead, key: str) -> str:
-    refusal = f"A title needs a valid {key} in {settings.source}."
     try:
-        value = settings.value(key, str, default="", allow_blank=True, recover_invalid=False)
+        return settings.text(key, recover_invalid=False)
     except conf.Unusable as error:
-        raise ListError(refusal) from error
-    if not value:
-        raise ListError(refusal)
-    return value
+        raise ListError(f"A title needs a valid {key} in {settings.source}.") from error
 
 
 def title_update_instruction() -> str:

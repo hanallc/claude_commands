@@ -13142,7 +13142,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                                           owner=OWNER.id, members=staff.snapshot())
         question = the_list.load(row.keeper, f"L{row.number}")
         with patch.object(staff, "caller_identity", return_value=OWNER.current_session):
-            _ = conf.path("the_list").write_text("# whole: 1..\nmax_chars.latest_status=200\n")
+            _ = write_config_fixture(conf.path("the_list"), "# whole: 1..\nmax_chars.latest_status=200\n")
             self.assertEqual(the_list.main(["update", "--id", question.id, "--latest-status", "The layout fits."]), 0)
             stale_status = self.rendered_list_read(question, status)
             self.assertEqual(the_list.main(["update", "--id", question.id, "--latest-status", "The labels fit."]), 0)

@@ -394,7 +394,7 @@ class ListPageFixture(unittest.TestCase):
   const {titleRequest,titleToken}=card().dataset;
   let shown=etag;
   for(const [step,applied,number] of [
-   ['change',()=>row(3)?.querySelector('strong').textContent==='Studio item 3 changed',3],
+   ['change',()=>row(3)?.querySelector('strong').textContent==='Change Studio item 3',3],
    ['add',()=>Boolean(row(25)),25],
    ['remove',()=>!row(2),2],
   ]){
@@ -436,7 +436,7 @@ class ListPageFixture(unittest.TestCase):
   check(onlyBugs() && recordIsOpen(card()) && words()?.value==='Keep this Studio draft.',
    'The clock refresh keeps the Bug filter and the open draft.');
   filter('all').click();
-  check(!row(3).hidden && row(3).querySelector('strong').textContent==='Studio item 3 changed',
+  check(!row(3).hidden && row(3).querySelector('strong').textContent==='Change Studio item 3',
    'The All filter restores the task with its updated title.');
   check(titleRequest && titleToken && card().dataset.titleRequest===titleRequest && card().dataset.titleToken===titleToken,
    'The kept row retains its signed title request across the deltas.');
@@ -486,7 +486,7 @@ class ListPageFixture(unittest.TestCase):
             def do_POST(self) -> None:
                 match self.path:
                     case "/fixture/change":
-                        _ = the_list.update(MORTY.id, "L3", {"title": "Studio item 3 changed"}, source="morty")
+                        _ = the_list.update(MORTY.id, "L3", {"title": "Change Studio item 3"}, source="morty")
                     case "/fixture/add":
                         _ = case.add("Studio item 25", number=25)
                     case "/fixture/remove":
