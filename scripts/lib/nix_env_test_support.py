@@ -38,6 +38,22 @@ sys.stdout.write(os.environ.get("DIRENV_DIFF", '{"IN_NIX_SHELL":"impure","NIX_LD
 '''
 
 
+def flake_shell_environment(directory: Path) -> dict[str, str]:
+    """Record the direnv watches for a fixture flake."""
+    directory = directory.resolve()
+    watches: list[dict[str, str | int | bool]] = []
+    for name in (".envrc", "flake.nix", "flake.lock"):
+        path = directory / name
+        try:
+            seconds = path.stat().st_mtime_ns // 1_000_000_000
+        except FileNotFoundError:
+            watches.append({"path": str(path), "modtime": 0, "exists": False})
+        else:
+            watches.append({"path": str(path), "modtime": seconds, "exists": True})
+    encoded = base64.urlsafe_b64encode(zlib.compress(json.dumps(watches).encode())).decode()
+    return {"IN_NIX_SHELL": "pure", "DIRENV_FILE": str(directory / ".envrc"), "DIRENV_WATCHES": encoded}
+
+
 class NixFixture(unittest.TestCase):
     root: Path = Path()
     home: Path = Path()
@@ -81,14 +97,9 @@ class NixFixture(unittest.TestCase):
         return path
 
     def flake(self, directory: Path) -> dict[str, str]:
-        envrc = self.envrc(directory)
-        flake = directory / "flake.nix"
-        _ = flake.write_text("{}\n", encoding="utf-8")
-        watches = [{"path": str(path), "modtime": path.stat().st_mtime_ns // 1_000_000_000, "exists": True}
-                   for path in (envrc, flake)]
-        watches.append({"path": str(directory / "flake.lock"), "modtime": 0, "exists": False})
-        encoded = base64.urlsafe_b64encode(zlib.compress(json.dumps(watches).encode())).decode()
-        return {"IN_NIX_SHELL": "pure", "DIRENV_FILE": str(envrc), "DIRENV_WATCHES": encoded}
+        _ = self.envrc(directory)
+        _ = (directory / "flake.nix").write_text("{}\n", encoding="utf-8")
+        return flake_shell_environment(directory)
 
     def direnv_calls(self) -> list[dict[str, object]]:
         path = Path(self.env["DIRENV_LOG"])
