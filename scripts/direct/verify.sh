@@ -95,6 +95,7 @@
 # Tests use fixed terminal values from direct.conf on every target.
 # workspace.metadata.dev.claude_checkout names a variable that gets a ~/.claude
 # checkout for the tests of its listed packages, at the commit of verify.sh.
+# Those tests run on natedev.
 # --no-cache ignores saved results. A pin to a named target also ignores them.
 # End help.
 #
@@ -733,6 +734,10 @@ set_claude_checkout() {
         if [[ -z "$VERIFY_PACKAGE" || "$VERIFY_PACKAGE" == "$package" ]]; then selected=1; fi
     done
     (( selected )) || return 0
+    # The checkout is a natedev path, so these tests run on natedev.
+    if [[ "$LOCAL_ONLY" == 0 && "$MAC_ONLY" == 0 && -z "$PINNED_TARGET" ]]; then
+        LOCAL_ONLY=1 LOCAL_REASON='the tests read a ~/.claude checkout'
+    fi
     CLAUDE_CHECKOUT_KEY="unpinned:$$:$RANDOM"
     [[ -z "${!variable+set}" ]] || return 0
     checkout="${VERIFY_START_DIR%/*/*}"

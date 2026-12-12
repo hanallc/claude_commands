@@ -56,6 +56,13 @@ class VerifyClaudeCheckoutTests(DevFeatureFixture):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.checkout_values(), [str(VERIFY.resolve().parents[2])])
 
+    def test_listed_package_tests_run_on_natedev(self) -> None:
+        add_claude_checkout(self.root)
+        self.environment["CARGO_ENV_PROBE"] = "BUILDLOG_LOCAL_REASON"
+        result = self.verify("test", "sample")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.checkout_values(), ["the tests read a ~/.claude checkout"])
+
     def test_other_packages_and_caller_values_keep_their_environment(self) -> None:
         self.environment["CARGO_ENV_PROBE"] = CHECKOUT_VARIABLE
         for packages, caller, expected in (('["other"]', None, "unset"), ('["sample"]', "/caller", "/caller")):
