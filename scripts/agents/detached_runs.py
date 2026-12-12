@@ -2386,6 +2386,10 @@ def restore_result_evidence(
                 if same_input and (not has_pane or (receipt.pane, receipt.terminal) == (pane.pane, pane.terminal)):
                     confirmed = receipt
                     continue
+                # A receipt from a former pane of this pass: the worker got this input and ended its turn after it,
+                # so the delivery is settled (a long pass can outlive many panes).
+                if same_input and send.worker_result_turn_ended(worker, membership, receipt.cursor):
+                    continue
             except (OSError, ValueError, subprocess.SubprocessError, herdr_types.HerdrFailure):
                 pass
         ownership = result_pass_ownership(record, worker, run, passed)

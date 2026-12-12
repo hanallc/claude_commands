@@ -876,7 +876,8 @@ class WorkerCommandTests(unittest.TestCase):
 
     def test_restore_checks_the_saved_result_receipt_on_a_second_invocation(self) -> None:
         for evidence in (
-            "valid", "different session", "different pane", "different prefix", "different input",
+            "valid", "former pane after turn end", "different session", "different pane", "different prefix",
+            "different input",
             "different run id", "different worker", "different folder", "conflicting pass",
             "wrong record id", "wrong record owner", "wrong record folder",
             "absent", "malformed", "previous pass", "previous stage", "idle", "closed",
@@ -1409,6 +1410,9 @@ class WorkerCommandTests(unittest.TestCase):
             self.fixture.world.locations[pane]["agent_status"] = "working"
         elif evidence == "different pane":
             receipt["pane"] = "w1:p999"
+        elif evidence == "former pane after turn end":
+            receipt["pane"] = "w1:p999"
+            self.agent.append_codex_record(pane, {"type": "event_msg", "payload": {"type": "task_complete"}})
         elif evidence == "different terminal":
             receipt["terminal"] = "another-terminal"
         elif evidence == "different prefix":
@@ -1486,7 +1490,11 @@ class WorkerCommandTests(unittest.TestCase):
 
         with patch.object(worker, "_resume_launcher", new=capture_resume):
             result = worker.restore(self.fixture.parent.id, only=frozenset({row.id}), report=report)
-        if evidence == "valid":
+        if evidence == "former pane after turn end":
+            # The settled result no longer blocks restore; the normal resume sends the assignment again.
+            self.assertIs(result, worker.ExitCode.OK, report.failures)
+            self.assertEqual([step.step for step in steps], [worker.UnsubmittedAssignment(expected_pass, expected_command)])
+        elif evidence == "valid":
             self.assertIs(result, worker.ExitCode.OK, report.failures)
             self.assertEqual(report.restored, {row.id})
             self.assertEqual(steps, [])
