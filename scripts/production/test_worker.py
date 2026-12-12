@@ -22,7 +22,7 @@ import time
 from threading import Event, Timer, current_thread
 from types import SimpleNamespace
 from concurrent.futures import Future, ThreadPoolExecutor
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Callable, Generator
 from dataclasses import asdict, replace
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from typing import Literal, TextIO, cast, final, override
@@ -8355,6 +8355,10 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(len(self.fixture.world.launches), before)
         self.assertNotIn(self.agent.submitted[-1][0], self.fixture.world.foreground)
 
+    def assert_run_root_scanned_once(self, scans: Mock, root: Path) -> None:
+        calls = [entry for entry in scans.call_args_list if entry.args in ((root,), (str(root),))]
+        self.assertEqual(len(calls), 1)
+
     def test_herdr_list_shares_history_and_staff_reads_across_workers(self) -> None:
         expected: dict[str, str] = {}
         for name, role in (("impl", "impl"), ("review", "review"), ("test", "test")):
@@ -8368,15 +8372,9 @@ class WorkerCommandTests(unittest.TestCase):
                 (self.run_dir / "progress_history_state.json").read_text())
             expected[name] = role
         started = time.perf_counter()
-        enumerated: list[Path] = []
-        iterdir = Path.iterdir
-        def read_directory(path: Path) -> Iterator[Path]:
-            if path == self.fixture.root:
-                enumerated.append(path)
-            return iterdir(path)
         with patch.object(staff, "snapshot", wraps=staff.snapshot) as snapshots, \
                 patch.object(staff, "local_snapshot", wraps=staff.local_snapshot) as local_snapshots, \
-                patch.object(Path, "iterdir", read_directory), \
+                patch.object(os, "scandir", wraps=os.scandir) as scans, \
                 patch.object(agents_log, "assignments", wraps=agents_log.assignments) as roles:
             code, output, errors = self.command("list", "--json")
         elapsed = time.perf_counter() - started
@@ -8385,7 +8383,7 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual({str(row["name"]): row["role"] for row in rows}, expected)
         self.assertEqual(snapshots.call_count, 1)
         self.assertEqual(local_snapshots.call_count, 0)
-        self.assertEqual(enumerated, [self.fixture.root])
+        self.assert_run_root_scanned_once(scans, self.fixture.root)
         self.assertEqual(roles.call_count, 0)
         print(f"herdr list with three workers: {elapsed:.6f} seconds")
 
@@ -8395,21 +8393,15 @@ class WorkerCommandTests(unittest.TestCase):
             pane = f"w1:p{index}"
             self.fixture.world.add(row, pane)
             self.fixture.world.unknown[pane] = "private process evidence is unavailable"
-        enumerated: list[Path] = []
-        iterdir = Path.iterdir
-        def read_directory(path: Path) -> Iterator[Path]:
-            if path == self.fixture.root:
-                enumerated.append(path)
-            return iterdir(path)
         with patch.object(staff, "local_snapshot", wraps=staff.local_snapshot) as snapshots, \
                 patch.object(agents_log, "assignments", wraps=agents_log.assignments) as roles, \
-                patch.object(Path, "iterdir", read_directory), redirect_stderr(io.StringIO()):
+                patch.object(os, "scandir", wraps=os.scandir) as scans, redirect_stderr(io.StringIO()):
             result = worker.assign(self.fixture.parent.id, "impl", self.prompt, session_dir=self.run_dir,
                 slot="impl", phase="8", kind="impl", launcher_command=["assign.sh"])
         self.assertEqual(result, worker.ExitCode.UNCERTAIN)
         self.assertEqual(snapshots.call_count, 0)
         self.assertEqual(roles.call_count, 0)
-        self.assertEqual(enumerated, [self.fixture.root])
+        self.assert_run_root_scanned_once(scans, self.fixture.root)
         self.assertEqual(self.agent.submitted, [])
 
     def text_command(self, *args: str) -> tuple[int, list[list[str]], str]:
@@ -9629,10 +9621,10 @@ class WorkerCommandTests(unittest.TestCase):
             run.mkdir(parents=True)
             atomic_file.write_text_atomic(run / unit_runs.STATE_FILE, '{}')
             atomic_file.write_text_atomic(run / "fixture-impl_status", "running\n")
-        with patch.object(unit_runs, "run_folders", wraps=unit_runs.run_folders) as scans:
+        with patch.object(os, "scandir", wraps=os.scandir) as scans:
             code, output, errors = self.command("list", "all", "--json")
         self.assertEqual(code, 0, errors)
-        self.assertEqual(scans.call_args_list.count(call(str(runs))), 1)
+        self.assert_run_root_scanned_once(scans, runs)
         listing = cast(list[dict[str, object]], json.loads(output))
         self.assertEqual({item["name"] for item in listing}, {row.name for row in rows})
         self.assertEqual(errors.splitlines(), [
