@@ -1484,8 +1484,7 @@ print("placement image", flush=True)
                 self.assertEqual(client.main(arguments), 78, errors.getvalue())
                 with fixture.loop_turn():
                     constraints = fixture.server.placement_requests[request.episode].constraints
-            # --mac-only is the caller's word for the Mac, so the queue pins the step to it (List 2760).
-            self.assertEqual(constraints.selection, placement.PinnedHost("mac"))
+            self.assertIsInstance(constraints.selection, placement.MacOnlyHost)
             mac = next(candidate for candidate in constraints.candidates if candidate.destination.target == "mac")
             self.assertIsInstance(mac.eligibility, placement.AllowedHost)
 

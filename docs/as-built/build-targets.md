@@ -103,12 +103,12 @@ The configured default needs no proof.
 The queue builds the candidates and the selection of each step from the request fields and its own configuration (List 2760).
 The client's candidates, its selection and its settings files name no machine and are not read. A caller's `CONF_DIR` changes nothing.
 The `asked` field alone names a machine: one asked machine that is not natedev becomes the pin, and more asked machines keep only those candidates.
-The `facts` field gives the route: `macos` without a tree write makes a Mac-only selection, and a `LocalRequired` fact keeps the step on natedev.
+The `facts` field gives the route: `macos` without a tree write makes a Mac-only selection and no pin, and a `LocalRequired` fact keeps the step on natedev. `--mac-only` sends the `macos` fact with its asked machine.
 A step whose candidates are only Hana GPU targets (`--gpu-targets`) keeps the configured `gpu_test_targets`.
 A step with a repository path that is not an absolute folder is refused with one line: the queue cannot read its configuration. The command kind is required.
 A read error of the queue's configuration files refuses the step with one line: "The queue cannot read its configuration for this step".
 A Mac copy (`copy_watch.py`) runs on the Mac target the same `cargo nextest run` words as a live `cargo nextest` step of the caller's own run. The parent's profile words are left out.
-The queue pins that copy to the Mac and drops its local candidates. Any other copy is refused: "The queue cannot prove this copy".
+The queue pins that copy to the Mac and drops its local candidates. Any other copy of a caller that is not a producer is refused: "The queue cannot prove this copy".
 `offload.py --target` and a direct `offload.py` run send the machine in `asked`.
 The rule and its configuration reading run at the first send of an episode. A repeat send of the same bytes passes as the first send did.
 It keeps the route and candidates that the rule gave the first send, and it takes no permission again. The service saves the digest of the first send, so a reload keeps the check.

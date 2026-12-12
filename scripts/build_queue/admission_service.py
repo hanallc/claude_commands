@@ -10352,10 +10352,12 @@ done
         asked = request.identity.asked.names if isinstance(request.identity.asked, wire.AskedMachines) else ()
         macos = False
         try:
-            if not pin and len(asked) == 1 and asked[0] not in named_machines.local_machines():
+            macos_step = (named_machines.request_fact(request) == target_config.StepFact.MACOS
+                          and not named_machines.writes_tree(request))
+            # A macOS step selects the Mac: a blocked Mac refuses it at once, as --mac-only did before (List 2760).
+            if not pin and not macos_step and len(asked) == 1 and asked[0] not in named_machines.local_machines():
                 pin = asked[0]
-            macos = (not pin and named_machines.request_fact(request) == target_config.StepFact.MACOS
-                     and not named_machines.writes_tree(request))
+            macos = not pin and macos_step
             built = self.step_candidates(request, pin or (target_config.macos_target(target_config.read_registry())
                                                           if macos else ""))
         except (OSError, conf.Unusable, target_config.ConfigError) as error:
@@ -10374,7 +10376,7 @@ done
 
         A Mac copy (copy_watch.py) runs on the Mac the same nextest command as a nextest step of the caller's own run.
         The queue binds the target and the command words, so a copy cannot name another machine or run other tests
-        (bob 00:54, point 5). The queue refuses a copy that it cannot prove.
+        (bob 00:54, point 5). The queue refuses a copy that it cannot prove, unless a producer sent it.
         """
         purpose, run = request.purpose, request.run
         if not isinstance(purpose, placement.SpeculativeCopy):
@@ -10384,7 +10386,10 @@ done
                 and named_machines.copy_of(request.constraints.command, parent.constraints.command)
                 and named_machines.run_on_chain(run, peer, proc=self.proc.path)):
             return named_machines.fact_machine(target_config.StepFact.MACOS)
-        return wire.Refused(named_machines.COPY_REFUSAL)
+        # A producer's word is its permission, so its copy needs no proof.
+        if isinstance(self.caller_role(peer), named_machines.NotProducer):
+            return wire.Refused(named_machines.COPY_REFUSAL)
+        return named_machines.fact_machine(target_config.StepFact.MACOS)
 
     def _unproved_fact(self, fact: target_config.StepFact, request: wire.PlacementRequest,
                        role: named_machines.NotProducer, peer: int) -> str:

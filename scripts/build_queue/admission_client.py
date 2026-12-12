@@ -2550,9 +2550,13 @@ def asked_machines(args: ClientArguments, registry: conf.ConfigRead | None
 
 
 def step_facts(args: ClientArguments) -> tuple[wire.StepFactWord, ...]:
-    """What the step needs, as the code of the step says: --needs, --writes-tree and --gpu-targets (List 2760)."""
+    """What the step needs, as the code of the step says: --needs, --mac-only, --writes-tree and --gpu-targets (List 2760).
+
+    --mac-only also says that the step runs only on macOS, so the queue selects the Mac and does not pin it.
+    """
+    needs = [*args.needs, *((target_config.StepFact.MACOS,) if args.mac_only else ())]
     facts: list[wire.StepFactWord] = [
-        "macos" if need == target_config.StepFact.MACOS else "linux-only" for need in dict.fromkeys(args.needs)]
+        "macos" if need == target_config.StepFact.MACOS else "linux-only" for need in dict.fromkeys(needs)]
     if args.writes_tree:
         facts.append("tree-write")
     if args.gpu_targets:
