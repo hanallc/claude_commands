@@ -24,7 +24,7 @@ from unittest.mock import call, patch
 from scripts.agents import (
     pane_record, remote, restart, restart_support, shutdown, shutdown_record, stop_resume, test_stop_resume,
 )
-from scripts.herdr import herdr, pane_launch
+from scripts.herdr import herdr, herdr_types, pane_launch
 from scripts.herdr.test_herdr import codex_foreground_cases
 from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.lib import atomic_file, build_folders, conf, finished_output, git_exclude, waiting_rows
@@ -741,6 +741,23 @@ class ProfileResumeTests(StaffTestCase):
 
     def test_resume_refuses_a_receipt_from_another_host(self) -> None:
         self.assert_resume_publishes_the_staged_profile(legacy_group=False, remote_receipt=True)
+
+    def test_resume_reports_profile_publication_failures_on_one_line(self) -> None:
+        director = local_unit("i1716-fixture-publication", fixture_member("showrunner", name="production").id)
+        pause = staff.Paused("2026-11-24T08:31:00-08:00", "director", "review")
+        _ = staff.set_hold(director.id, pause)
+        for error, reason in (
+            (herdr_types.HerdrFailure("Fixture pane failed.\nNo reply."), "Fixture pane failed. No reply."),
+            (staff.StaffNotFound(director.id), f"staff member not found: {director.id}"),
+        ):
+            with (self.subTest(error=type(error).__name__),
+                  patch.object(shutdown, "_forward_resume", return_value=None),
+                  patch.object(shutdown, "_finish_paused_profile_publication", side_effect=error),
+                  patch.object(stop_resume, "resume") as start,
+                  redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(shutdown.main(["resume", director.name]), 1)
+                self.assertEqual(errors.getvalue(), f"{director.name}: {reason}\n")
+                start.assert_not_called()
 
     def assert_resume_publishes_the_staged_profile(self, *, legacy_group: bool, alternate_registry: bool = False,
                                                   remote_receipt: bool = False) -> None:

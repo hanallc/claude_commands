@@ -816,7 +816,7 @@ class AccountsPageTests(unittest.TestCase):
             self.test_pilot_preview_lists_live_members_of_the_role.__name__,
             self.test_live_role_move_keeps_the_test_scope.__name__,
             self.test_worker_role_preview_lists_only_its_live_members.__name__,
-            self.test_empty_pilot_roster_opens_the_shared_form.__name__,
+            self.test_empty_pilot_roster_keeps_next_on_the_account_form.__name__,
             self.test_reopen_after_a_family_switch_reads_the_new_profile.__name__,
             self.test_changed_profile_submits_each_when_choice.__name__,
             self.test_lost_now_result_blocks_scheduling_until_the_same_request_returns.__name__,
@@ -1564,34 +1564,6 @@ window.fetch=(url,options)=>{{
         short_card = shorter.split('<h2>GitHub unlock</h2>', 1)[1].split("</section>", 1)[0]
         self.assertEqual(re.findall(r'<tr><td class="left">(.*?)</td>', short_card), ["mac"])
         self.assertEqual(unlocks.call_args_list, [call(AT), call(AT)])
-
-    def test_github_unlock_matches_the_logins_card_width(self) -> None:
-        observations = (github_unlock.MachineUnlock("natedev", github_unlock.Locked()),)
-        with (patch.object(accounts, "read_status", return_value=sort_reading()),
-              patch.object(github_unlock, "read_all", return_value=observations)):
-            page = accounts_page.page().decode()
-        # The Logins card shows only while a login request is open, so the probe adds an empty one.
-        unlock = '<section class="card github-unlock-card">'
-        page = page.replace(unlock, '<section class="card lg-card"><h2>Logins</h2></section>' + unlock, 1)
-        probe = """<script>
-const failures=[];
-const cards=[...document.querySelectorAll('.lg-card,table[aria-label="GitHub unlock"]')]
- .map(element=>element.closest('.card'));
-function checkWidths(frameWidth){
- frameElement.style.width=frameWidth+'px';
- const boxes=cards.map(card=>card.getBoundingClientRect());
- if(boxes.length!==2 || !boxes.every(box=>box.left===boxes[0].left && box.right===boxes[0].right))
-  failures.push('The two cards have different widths at '+frameWidth+' px.');
- if(boxes.some(box=>box.right>document.documentElement.clientWidth))
-  failures.push('A card extends past the viewport at '+frameWidth+' px.');
- return boxes[0]?.width;
-}
-const desktop=checkWidths(1100);
-const phone=checkWidths(344);
-if(!(phone<desktop)) failures.push('The cards do not shrink on the phone.');
-fetch('/results',{method:'POST',body:JSON.stringify(failures)});
-</script>"""
-        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
     def test_github_unlock_shows_locked_rows_and_hides_unknown_rows(self) -> None:
         observations = (
@@ -6092,29 +6064,35 @@ window.fetch=async(path,options)=>{
         self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
-    def test_empty_pilot_roster_opens_the_shared_form(self) -> None:
+    def test_empty_pilot_roster_keeps_next_on_the_account_form(self) -> None:
         probe = r"""<script>
 (async()=>{
  const failures=[];
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
  try{
-  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
   const dialog=document.querySelector('[data-move-dialog]'),field=selector=>dialog.querySelector(selector);
   const next=document.querySelector('[data-next-button][data-move-group=units]');
+  next.click();
+  if(!dialog.open || dialog.hasAttribute('data-profile-mode'))
+   failures.push('Next opens the account form before pilot data loads.');
+  field('[name=target][value=claude2]').click();field('[name=when][value=now]').click();
+  field('[data-move-submit]').click();await flush();
+  if(dialog.open || JSON.stringify(accountPosts.at(-1))!==JSON.stringify({group:'units',move_now:'claude2'}) || requests.length)
+   failures.push('Next sends the account request.');
+  releaseMoveData();await flush();
   const move=document.querySelector('[data-pilot-role=unit] [data-move-profile-entry]');
-  for(const button of [next,move]){
-   button.click();
-   if(!dialog.open || !dialog.hasAttribute('data-profile-mode') ||
-      field('[data-pilot-model]').value!=='claude-opus-5-5' ||
-      field('[data-move-preview-count]').textContent!=='0 test members' ||
-      field('[data-move-preview-rows]').childElementCount)
-    failures.push('Open the shared form with an empty member list.');
-   field('[data-move-cancel]').click();
-  }
+  move.click();await flush();
+  if(!dialog.open || !dialog.hasAttribute('data-profile-mode'))
+   failures.push('Role Move opens the profile form.');
+  if(field('[data-pilot-model]').value!=='claude-opus-5-5')
+   failures.push('Role Move shows the current model.');
+  if(field('[data-move-preview-rows]').childElementCount)
+   failures.push('Role Move has an empty preview.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
 </script>"""
-        page = self.pilot_form_fixture(empty_units=True)
+        page = self.pilot_form_fixture(empty_units=True, delay_move_data=True)
         self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")

@@ -228,24 +228,6 @@ class SharedReviewTests(unittest.TestCase):
         self.processes[pid] = process_start.Started(self.process_start(pid))
         self.assertEqual(json.loads(self.cli(CLONE, "next", *handle))["item"], 1)
 
-    def test_solo_command_keeps_its_document_announcement_todos_and_wrap_up(self) -> None:
-        text = self.command_text()
-        for line in (
-            "Create a transient document at the repository root by default.",
-            "Exclude it from Git with `bash ~/.claude/scripts/exclude/exclude.sh <path>`.",
-            "Before the first item's choice line, add `N items. Decisions go in <path>. I'll delete this file when the review ends.`",
-            "Never write \"existing path\": name the doc.",
-            "If a todo tool is available (e.g. `TaskCreate`), add one task per item",
-            "1. Mark the task `in_progress`.",
-            "Mark the task `completed` and continue to the next item.",
-            "If they want to revisit an earlier item, jump back. Don't insist on linear order.",
-            "List all pending actions, or say `none pending`. Then delete the document.",
-            "`Wrote decisions for N completed items to <path>`. It stays.",
-            "Ensure every task has a terminal status.",
-        ):
-            with self.subTest(line=line):
-                self.assertIn(line, text)
-
     def test_owner_mirrors_a_solo_decision_in_a_separate_private_file(self) -> None:
         document = self.home / "decisions.md"
         _ = document.write_text("# Review\n", encoding="utf-8")

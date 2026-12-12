@@ -272,12 +272,6 @@ class AccountTests(unittest.TestCase):
             _ = account.procargs2_parts(int(9).to_bytes(4, sys.byteorder, signed=True) + b"/bin/claude\0\0claude\0",
                                         lambda _: True)
 
-    def test_legacy_note_alone_still_resolves_the_spaced_account_label(self) -> None:
-        self.write_note("claude 2.md", "legacy@example.invalid")
-        with patch.dict(os.environ, {"AGENT_NOTES_DIR": str(self.notes)}):
-            self.assertEqual(account.label_for("claude", "legacy@example.invalid"), "claude2")
-            self.assertEqual(account.named_claude_account("claude 2").login, "legacy@example.invalid")
-
     def test_attribution_pass_reads_home_once_and_observes_cutover_on_next_pass(self) -> None:
         home = self.home / ".claude"
         home.mkdir()

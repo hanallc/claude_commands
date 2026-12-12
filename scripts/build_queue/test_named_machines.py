@@ -13,7 +13,8 @@ from pathlib import Path
 import socket
 import tempfile
 import threading
-from typing import override
+from collections.abc import Callable
+from typing import cast, override
 import unittest
 from unittest import mock
 import uuid
@@ -1147,3 +1148,42 @@ class PermissionEndTests(unittest.TestCase):
 
 if __name__ == "__main__":
     _ = unittest.main()
+
+class OldPermissionLoadTests(unittest.TestCase):
+    """List 2602: permissions saved before the one-machine pin load, so live state needs no hand edit."""
+
+    def test_old_permissions_load_and_a_taken_one_keeps_its_run_after_the_old_window(self) -> None:
+        fixture = self.enterContext(PlacementFixture())
+        request = placement_request(fixture)
+        assert isinstance(request.run, wire.RunIdentity)
+        run = request.run
+        granted = fixture.clock.now()
+        fixture.server.persist()
+        path = fixture.state_dir / "state.json"
+        state = cast(dict[str, object], json.loads(path.read_text()))
+        # The live shapes of Dec 12: dwight's unused permission for fastest and the one the f010 run took.
+        state["machine_permissions"] = {
+            "fastest-id": {"kind": "MachinePermission", "member_id": "fastest-id", "member": "fastest", "producer": "dwight",
+                           "machines": ["natedev"], "words": "before build", "granted_at": granted,
+                           "run": {"kind": "NoRun"}},
+            "f010-id": {"kind": "MachinePermission", "member_id": "f010-id", "member": "f010", "producer": "dwight",
+                        "machines": ["natedev"], "words": "after build", "granted_at": granted,
+                        "run": {"kind": "RunIdentity", "pid": run.pid, "start_time": run.start_time}}}
+        _ = path.write_text(json.dumps(state))
+        self.assertEqual(service.state_check(fixture.state_dir), 0)
+        fixture.restart()
+        taken = fixture.server.machine_permissions["f010-id"]
+        self.assertEqual((taken.machine, taken.run), ("natedev", run))
+        self.assertEqual(fixture.server.machine_permissions["fastest-id"].machine, "natedev")
+        self.assertEqual(taken.until, granted)
+        # The live f010 run took its permission more than 60 minutes ago.
+        fixture.clock.advance(3600 + 60)
+        held = cast(Callable[[str, wire.RunIdentity | wire.NoRun], wire.MachinePermission | None],
+                    getattr(fixture.server, "_held_permission"))
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(held("f010-id", run), taken, "the live run keeps its pin")
+            self.assertIsNone(held("fastest-id", wire.NO_RUN), "an old unused permission ends")
+        self.assertIn("f010-id", fixture.server.machine_permissions)
+        self.assertNotIn("fastest-id", fixture.server.machine_permissions)
+        fixture.restart()
+        self.assertEqual(fixture.server.machine_permissions["f010-id"], taken, "the new shape saves and loads")
