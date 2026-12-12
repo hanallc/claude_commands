@@ -3370,8 +3370,11 @@ if not changed.exists():
         self.assertEqual(group.group_id, initial.group_id)
         first, second = (member.published_tip for member in group.members)
         self.assertEqual(tested_parts, [(self.start, first), (first, second)])
+        # The first gate tests the whole group. When the second part merges in the same second, its tip is
+        # the same commit, so only the gates after the first one count.
+        self.assertEqual(self.gates[0].present, frozenset({"alpha", "beta"}))
         for tip in (first, second):
-            self.assertEqual(len([gate for gate in self.gates if gate.commit == tip]), 1)
+            self.assertEqual(len([gate for gate in self.gates[1:] if gate.commit == tip]), 1)
         self.assertEqual(self.origin_tip("production"), second)
         self.assertEqual(self.origin_tip(), self.start)
 
