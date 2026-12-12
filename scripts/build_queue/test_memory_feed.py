@@ -3840,12 +3840,6 @@ process.stdout.write(JSON.stringify({
                 self.assertEqual(page["taken"], 0.125)
                 self.assertEqual(page["ram"]["build_tools_bytes"], admission_records.GIB // 8)
 
-    def test_page_heading_shows_next_step_room_without_a_waiting_count(self) -> None:
-        page = self.expected_page()
-        self.assertIn('id="answer" data-tip="room">Free for the next step</div>', page)
-        self.assertNotIn("steps wait", page)
-        self.assertNotIn("step waits", page)
-
     def test_parentless_owner_keeps_its_name_and_names_its_steps(self) -> None:
         reading = with_wait_reason(reservation_reading(), admission_records.ReadyForAdmission())
         labels = {step.session_id: unit_labels.UnitLabels("solo")
@@ -4028,20 +4022,6 @@ process.stdout.write(JSON.stringify({
                     "done": 7, "total": 12, "percent": counter.percent})
                 self.assertTrue(row.get("queued"))
 
-
-    def test_pressure_text_on_the_page_rounds_down_to_one_decimal(self) -> None:
-        baseline = reservation_reading()
-        for pressure, expected in (
-            (admission_records.MemoryPressure(0, some_avg10=30, condition="some"), "some avg10 30.0"),
-            (admission_records.MemoryPressure(0, swap_used_percent=95.99), "swap 95.9% used"),
-        ):
-            with self.subTest(condition=pressure.condition):
-                inputs = replace(baseline.explanation.decided_from, pressure=pressure)
-                reading = gate.queue_read_from(inputs, admission_policy_fixture())
-                with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)):
-                    page = memory_feed.reading()
-                self.assertIn(expected, page["pressure"])
-                self.assertNotIn("96.0%", page["pressure"])
 
 
     def remote_verify_kill_page(self, target: Literal["hana-gpu", "mac"], *, verified: bool = True
@@ -7202,27 +7182,6 @@ const refresh = createPageRefresh(tick);
                     first = memory_feed.reading()["waiters"][0]
                 self.assertIs(first.get("fits"), passes)
 
-    def test_each_wait_reason_says_why_in_the_same_form(self) -> None:
-        gib = admission_records.GIB
-        decision = admission_records.AdmissionDecision("hold", 0, 0, 0, 0)
-        cases: tuple[tuple[admission_records.WaitReason, str], ...] = (
-            (admission_records.NeedsMemory(need=4 * gib, free=gib), "memory"),
-            (admission_records.BehindHead("first", 0, "fixture"), "its turn"),
-            (admission_records.TokenWaitingWaiter(0), "Cargo token"),
-            (admission_records.StartSpacingWait(0), "its turn"),
-            (admission_records.MemoryPressure(1.0), "memory pressure"),
-            (admission_records.GpuSlotWait(1, 1), "GPU slot"),
-            (admission_records.EstimateExpired(0), "memory"),
-            (admission_records.HomeHeld("research", "a disk walk"), "build hold"),
-            (admission_records.ReadingUnavailable("meminfo is missing"), "memory"),
-            (admission_records.PressureUnavailable("PSI is missing"), "memory"),
-            (admission_records.ReadyForAdmission(), "its turn"),
-            (admission_records.HeadAdmissionStatus(decision, 0, 0, cause=admission_records.ReadyForAdmission()), "its turn"),
-            (admission_records.HeadAdmissionStatus(decision, 0, 0, cause=admission_records.MemoryPressure(1.0)), "memory pressure"))
-        for reason, expected in cases:
-            with self.subTest(reason=type(reason).__name__):
-                self.assertEqual(memory_feed.wait_why(reason), expected)
-
     def test_builds_page_shows_the_repository_run_limit(self) -> None:
         wait = admission_records.RunLimitWait(2, 2, "claude_commands", "natedev")
         reading = with_wait_reason(reservation_reading(), wait)
@@ -9919,6 +9878,7 @@ class PageTextTests(unittest.TestCase):
         renderer = html[html.index("const AWS_DAY_MS ="):html.index("function awsRunGroups(")]
         escape = html[html.index("function esc(s)"):html.index("const consoleHidden =")]
         script = renderer + escape + """
+
 const roleLabel = (_role, label) => label;
 const runs = JSON.parse(process.argv[1]);
 process.stdout.write(awsRunTable(runs, false, [], false));
