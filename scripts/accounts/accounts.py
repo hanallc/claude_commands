@@ -9663,9 +9663,6 @@ class SessionModelReader:
         if not pane:
             return ()
         try:
-            # Added cost: one screen read for each live session, at each status read that includes models.
-            # No cache holds the result, because /model and /effort change the footer at once.
-            # Measured on natedev on 2026-12-03: 1 ms to 4 ms for each read, 0.1 s to 0.3 s for 72 sessions.
             return herdr.Herdr(herdr.shared_session()).footer(pane, codex=codex)
         except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
             return ()

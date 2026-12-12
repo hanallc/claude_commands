@@ -3453,7 +3453,14 @@ class Herdr:
 
     def footer(self, pane: str, *, codex: bool) -> tuple[str, ...]:
         """Read the footer from the active terminal screen."""
-        screen = self.run("pane", "read", pane, "--source", "detection")
+        if _pane_observations.get() is not None and not os.environ.get("HERDR_BIN"):
+            try:
+                reply = self.socket_request("pane.read", pane_id=pane, source="detection")
+                screen = json_text(json_object(reply.get("read"), "pane read").get("text"), "pane read text")
+            except (OSError, HerdrFailure, ValueError):
+                screen = self.run("pane", "read", pane, "--source", "detection")
+        else:
+            screen = self.run("pane", "read", pane, "--source", "detection")
         composer = _composer_region(screen, codex=codex)
         return tuple(screen.splitlines()[composer.end:]) if isinstance(composer, ComposerRegion) else ()
 

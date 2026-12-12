@@ -4658,6 +4658,21 @@ class HerdrTests(unittest.TestCase):
               patch.object(client, "run", side_effect=run)):
             yield commands
 
+    def test_observed_footer_reads_live_socket_text_and_falls_back_to_the_cli(self) -> None:
+        client = self.herdr
+        first = "›\n\n  gpt-6.2-astra xhigh"
+        updated = "›\n\n  gpt-6.2-sol medium"
+        with (patch.dict(os.environ), patch.object(client, "socket_request", side_effect=[
+                {"read": {"text": first}}, {"read": {"text": updated}}, OSError("socket unavailable")]) as request,
+              patch.object(client, "run", return_value=updated) as cli, herdr.observation_snapshot()):
+            _ = os.environ.pop("HERDR_BIN", None)
+            self.assertIn("  gpt-6.2-astra xhigh", client.footer("w1:p1", codex=True))
+            self.assertIn("  gpt-6.2-sol medium", client.footer("w1:p1", codex=True))
+            cli.assert_not_called()
+            self.assertIn("  gpt-6.2-sol medium", client.footer("w1:p1", codex=True))
+        request.assert_called_with("pane.read", pane_id="w1:p1", source="detection")
+        cli.assert_called_once_with("pane", "read", "w1:p1", "--source", "detection")
+
     def test_codex_clone_reads_the_footer_below_a_short_draft(self) -> None:
         from scripts.agents import clone_session
         from scripts.lib import models_registry
