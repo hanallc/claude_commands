@@ -31,7 +31,7 @@ from scripts.build_queue import admission_wire as wire, execution_identity, firs
 from scripts.build_queue.admission_client import OuterReservation
 from scripts.build_queue.placement_test_support import PlacementFixture
 from scripts.build_targets import build_targets, mac_linux
-from scripts.lib import build_folders, machines
+from scripts.lib import build_folders, conf, machines
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.mac_test.claim_state import RepositoryScope
 from scripts.production import gate
@@ -554,9 +554,9 @@ class GateRegistryContractTests(unittest.TestCase):
             _ = write_config_fixture(fixture.root / "build_targets.conf",
                 "targets=fixture-home\nkind.fixture-home=local\nplatform.fixture-home=linux\n"
                 + "sync.hosts.fixture-home=fixture-host\n")
-            with mock.patch.object(gate.conf, "local_host_key_name", return_value="fixture-host"):
+            with mock.patch.object(conf, "local_host_key_name", return_value="fixture-host"):
                 self.assertTrue(gate._on_local_gate_host())  # pyright: ignore[reportPrivateUsage]
-            with mock.patch.object(gate.conf, "local_host_key_name", return_value="fixture-guest"):
+            with mock.patch.object(conf, "local_host_key_name", return_value="fixture-guest"):
                 self.assertFalse(gate._on_local_gate_host())  # pyright: ignore[reportPrivateUsage]
 
 
