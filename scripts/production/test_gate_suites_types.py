@@ -507,6 +507,9 @@ class NightlyPushTests(unittest.TestCase):
               mock.patch.object(gate, "run_gate_suites", return_value=run,
                                 side_effect=run if isinstance(run, Exception) else None),
               mock.patch.object(showrunners, "tell", return_value="told sdlc"),
+              mock.patch.object(showrunners, "registered_showrunners", return_value=showrunners.ShowrunnerDiscovery([
+                  showrunners.Showrunner(name="sdlc", session="sdlc", socket="/fixture.sock", zone="", doc="")])),
+              mock.patch.object(showrunners, "send_to_address", return_value=showrunners.NoticeDelivery(("told sdlc",))),
               mock.patch.object(nightly_run, "log_place", return_value="journalctl --user -u claude-nightly.service"),
               mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
                   [], 0, "SENT: fixture\n", "")) as sent):
@@ -664,6 +667,8 @@ class NightlyPushTests(unittest.TestCase):
         accepted = subprocess.CompletedProcess([], 0, "SENT: fixture\n", "")
         with (self.execution(run) as sent, mock.patch.object(gate, "datetime", NightlyClock),
               mock.patch.object(showrunners, "tell", return_value="could not tell sdlc: offline"),
+              mock.patch.object(showrunners, "send_to_address",
+                  return_value=showrunners.NoticeDelivery(("could not tell sdlc: offline",), ("sdlc",))),
               redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
             path = self.red_daily(finished)
             saved = gate.read_nightly_red(path)
@@ -770,14 +775,15 @@ class NightlyPushTests(unittest.TestCase):
                     gate.save_main_red(main, gate.MainRedResult("older", "test/example.py", self.commit,
                         self.tree, self.commit, older.isoformat(), "sdlc", ()))
 
-                def tell(owner: str, _key: str, _text: str, *, sender: str = "") -> str:
+                def deliver(_address: str, _key: str, _text: str, *, recipient: str,
+                            sender: str) -> showrunners.NoticeDelivery:
                     del sender
                     sent.assert_called_once()
                     self.assertIsInstance(gate.read_nightly_red(nightly / "due.json").delivery, gate.NightlyPushAccepted)
-                    return f"told {owner}"
+                    return showrunners.NoticeDelivery((f"told {recipient}",))
 
                 NightlyClock.current = deadline
-                with mock.patch.object(showrunners, "tell", side_effect=tell) as alerts:
+                with mock.patch.object(showrunners, "send_to_address", side_effect=deliver) as alerts:
                     if backlog == "main-red":
                         with gate.main_red_lock(), redirect_stderr(io.StringIO()):
                             self.assertEqual(gate.main(["nightly-check"]), 1)
@@ -794,25 +800,26 @@ class NightlyPushTests(unittest.TestCase):
         with (self.execution(run) as sent, mock.patch.object(gate, "datetime", NightlyClock),
               redirect_stdout(io.StringIO())):
             record_path = self.red_daily(finished)
-            alerts = cast(mock.MagicMock, showrunners.tell)
+            alerts = cast(mock.MagicMock, showrunners.send_to_address)
             alerts.reset_mock()
             for minutes, expected in ((29, 0), (30, 1), (32, 1), (59, 1), (60, 2), (61, 2)):
                 NightlyClock.current = finished + timedelta(minutes=minutes)
                 self.assertEqual(gate.main(["nightly-check"]), 0)
                 self.assertEqual(alerts.call_count, expected, f"minute {minutes}")
-            owner, key, text = cast(tuple[str, str, str], alerts.call_args.args)
-            self.assertEqual(owner, "sdlc")
+            address, key, text = cast(tuple[str, str, str], alerts.call_args.args)
+            self.assertEqual(address, "uds:/fixture.sock")
+            self.assertEqual(alerts.call_args.kwargs["recipient"], "sdlc")
             self.assertEqual(key, f"gate-nightly-unassigned:{record_path.stem}")
             self.assertIn(f"nightly-assigned --result {record_path.stem} --unit UNIT", text)
             self.assertIn("Type check: failed. Full tests: not part of this check.", text)
             sent.assert_called_once()
-            alerts.return_value = "could not tell sdlc: offline"
+            alerts.return_value = showrunners.NoticeDelivery(("could not tell sdlc: offline",), ("sdlc",))
             NightlyClock.current = finished + timedelta(minutes=90)
             self.assertEqual(gate.main(["nightly-check"]), 0)
             NightlyClock.current = finished + timedelta(minutes=92)
             self.assertEqual(gate.main(["nightly-check"]), 0)
             self.assertEqual(alerts.call_count, 4)
-            alerts.return_value = "told sdlc"
+            alerts.return_value = showrunners.NoticeDelivery(("told sdlc",))
             self.assertEqual(gate.main(["nightly-assigned", "--unit", str(self.fixer.id)]), 0)
             sent.assert_called_once()
             NightlyClock.current = finished + timedelta(minutes=180)
@@ -1345,24 +1352,31 @@ class MainRedTests(unittest.TestCase):
         NightlyClock.current = finished
         assert self.fixer is not None
         with (mock.patch.object(gate, "datetime", NightlyClock), mock.patch.object(gate, "send_nightly_red") as push,
-              mock.patch.object(showrunners, "tell", return_value="told sdlc") as notice, redirect_stdout(io.StringIO())):
+              mock.patch.object(showrunners, "tell", return_value="told sdlc") as notice,
+              mock.patch.object(showrunners, "registered_showrunners", return_value=showrunners.ShowrunnerDiscovery([
+                  showrunners.Showrunner(name="sdlc", session="sdlc", socket="/fixture.sock", zone="", doc="")])),
+              mock.patch.object(showrunners, "send_to_address",
+                                return_value=showrunners.NoticeDelivery(("told sdlc",))) as alerts,
+              redirect_stdout(io.StringIO())):
             self.run_end(1, "killed: still running after 600 s, the module time limit")
             team, _key, text = cast(tuple[str, str, str], notice.call_args.args)
             self.assertEqual(team, "sdlc")
             self.assertIn(f"No author unit was found for change {first[:10]}.", text)
             self.assertIn("the module time limit", text)
             identity = self.saved().stem
-            for minutes, expected in ((29, 1), (30, 2), (59, 2), (60, 3)):
+            for minutes, expected in ((29, 0), (30, 1), (59, 1), (60, 2)):
                 NightlyClock.current = finished + timedelta(minutes=minutes)
                 self.assertEqual(gate.main(["nightly-check"]), 0)
-                self.assertEqual(notice.call_count, expected, f"minute {minutes}")
-            self.assertEqual(notice.call_args.args[0:2], ("sdlc", f"main-red-unassigned:{identity}"))
+                self.assertEqual(alerts.call_count, expected, f"minute {minutes}")
+            self.assertEqual(alerts.call_args.args[0:2], ("uds:/fixture.sock", f"main-red-unassigned:{identity}"))
+            self.assertEqual(alerts.call_args.kwargs["recipient"], "sdlc")
             self.assertEqual(gate.main(["nightly-assigned", "--result", identity, "--unit", str(self.fixer.id)]), 0)
             assignment = gate.read_main_red(self.saved()).assignment
             self.assertEqual(assignment, gate.NightlyFixAssigned(str(self.fixer.id), NightlyClock.current.isoformat()))
             NightlyClock.current += timedelta(hours=2)
             self.assertEqual(gate.main(["nightly-check"]), 0)
-            self.assertEqual(notice.call_count, 3)
+            notice.assert_called_once()
+            self.assertEqual(alerts.call_count, 2)
             push.assert_not_called()
 
 

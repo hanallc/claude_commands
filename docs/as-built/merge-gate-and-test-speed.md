@@ -917,9 +917,11 @@ The check processes due pushes before it alerts the production owner about unass
 The alert repeats once in each later deadline window until the fix is assigned.
 `nightly_assign_minutes=30` sets that window in `config/gate.conf`.
 The alert uses the key `gate-nightly-unassigned:<id>` and names the `nightly-assigned` command.
-A failed alert stays due, and the next check sends it again.
-The existing `scripts/maintenance/herdr_upkeep.py` job runs this check every 120 seconds.
-It checks results before it restores terminal sessions.
+The check discovers showrunners once when it has a due owner alert.
+It reuses each owner's address for main and nightly alerts in that pass.
+If an owner is unavailable or delivery fails, the other alerts for that owner stay due.
+The next check retries those alerts.
+The `scripts/maintenance/herdr_upkeep.py` job runs this check after the Herdr steps in each 120-second interval.
 Assignment and the check use the same file lock.
 If a push fails, the next check retries it while the result stays unassigned.
 Each result push uses need `note` and a separate key, `nightly-result:<id>`.

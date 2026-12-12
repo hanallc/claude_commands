@@ -6,12 +6,12 @@ import os
 import tempfile
 import time
 import unittest
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from dataclasses import dataclass
 from pathlib import Path
 from contextlib import redirect_stderr, redirect_stdout
 from typing import Literal, override
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from scripts.accounts import accounts
 from scripts.agents import member_launch, pane_record, remote, restart, shutdown, shutdown_record, stop_resume, test_stop_resume, worker_lifecycle
@@ -23,7 +23,7 @@ from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import sessions
 from scripts.message.codex_test_support import write_codex_account
-from scripts.production import gate, staff, the_list
+from scripts.production import gate, showrunners, staff, the_list
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file, private_publication_peer
 from scripts.whoami import account
 
@@ -111,6 +111,61 @@ class UpkeepTests(unittest.TestCase):
         layout.assert_called_once_with({"shared"})
         rules.assert_called_once_with({"shared"}, herdr.reload_agent_rules)
         self.assertEqual(self.scheduled_starts, [timedelta(seconds=120)])
+
+    def test_nightly_check_runs_last_and_retries_all_due_alerts_when_the_owner_returns(self) -> None:
+        _ = write_config_fixture(self.root / "gate.conf", "nightly_result_push=off\nnightly_assign_minutes=30\n")
+        state = self.root / "merge-gate"
+        main = state / "main-red"
+        nightly = state / "nightly-red"
+        main.mkdir(parents=True)
+        nightly.mkdir()
+        finished = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+        for number in range(26):
+            gate.save_main_red(main, gate.MainRedResult(f"main-{number}", "example/test_case.py",
+                "commit", "tree", "commit", finished, "quiet", ()))
+            gate.save_nightly_red(nightly, gate.NightlyRedResult(f"nightly-{number}", "main", "tree",
+                finished, (), "failed", "did not run"))
+        steps = Mock()
+        with (patch.object(herdr, "restore_server") as restore,
+              patch.object(herdr, "refresh_pane_shell", return_value=""),
+              patch.object(herdr, "live_sessions", return_value=[]),
+              patch.object(herdr, "save_shared_layout") as scan,
+              patch.object(detection_rules, "refresh") as rules,
+              patch.object(accounts, "producer_upkeep_members", return_value=()) as producers,
+              patch.object(gate, "nightly_owner_name", return_value="quiet") as owner,
+              patch.object(showrunners, "registered_showrunners",
+                           return_value=showrunners.ShowrunnerDiscovery()) as lookup,
+              patch.object(showrunners, "send_to_address",
+                  return_value=showrunners.NoticeDelivery(("told quiet",))) as send,
+              redirect_stdout(io.StringIO()) as output):
+            for name, action in (("restore", restore), ("scan", scan), ("rules", rules),
+                                 ("producers", producers), ("lookup", lookup)):
+                steps.attach_mock(action, name)
+            job.upkeep()
+            lookup.assert_called_once_with()
+            owner.assert_called_once()
+            send.assert_not_called()
+            self.assertEqual([action[0] for action in steps.mock_calls],
+                             ["restore", "scan", "rules", "producers", "lookup"])
+            self.assertEqual(output.getvalue().count("quiet is not running"), 1)
+            self.assertEqual(sum(isinstance(gate.read_main_red(path).alerted, gate.NightlyAlertUnsent)
+                                 for path in main.glob("*.json")), 26)
+            self.assertEqual(sum(isinstance(gate.read_nightly_red(path).alerted, gate.NightlyAlertUnsent)
+                                 for path in nightly.glob("*.json")), 26)
+
+            lookup.return_value = showrunners.ShowrunnerDiscovery([
+                showrunners.Showrunner(name="quiet", session="quiet", socket="/fixture.sock", zone="", doc="")])
+            job.upkeep()
+        self.assertEqual(lookup.call_args_list, [call(), call()])
+        self.assertEqual(owner.call_count, 2)
+        self.assertEqual(send.call_count, 52)
+        self.assertEqual({args.args[1] for args in send.call_args_list},
+                         {*(f"main-red-unassigned:main-{number}" for number in range(26)),
+                          *(f"gate-nightly-unassigned:nightly-{number}" for number in range(26))})
+        self.assertEqual(sum(isinstance(gate.read_main_red(path).alerted, gate.NightlyAlertSent)
+                             for path in main.glob("*.json")), 26)
+        self.assertEqual(sum(isinstance(gate.read_nightly_red(path).alerted, gate.NightlyAlertSent)
+                             for path in nightly.glob("*.json")), 26)
 
     def test_upkeep_skips_rows_during_live_restart(self) -> None:
         with (shutdown_record.active_operation(), patch.object(herdr, "restore_server") as restore,
