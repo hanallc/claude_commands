@@ -568,8 +568,30 @@ def own_call_waits(session_id: str) -> bool:
 
 
 def prompt_waits_offscreen(state: herdr.AgentStatus, session_id: str, *, claude: bool = True) -> bool:
-    """A scrolled pane can appear idle while its session waits at a tool call."""
-    return state == BLOCKED or (claude and state in AT_REST and own_call_waits(session_id))
+    """A scrolled pane can appear idle while its session waits at a tool call.
+
+    A pane at the usage limit menu also reads as blocked, but that menu is no permission prompt.
+    """
+    if state == BLOCKED:
+        return not (claude and at_usage_limit(session_id))
+    return claude and state in AT_REST and own_call_waits(session_id)
+
+
+def at_usage_limit(session_id: str) -> bool:
+    """Whether the session's newest exchange is a usage limit refusal, so its pane shows the limit menu."""
+    from scripts.accounts import refusal_watch
+
+    try:
+        main = sessions.latest_transcript(session_id, PROJECTS_DIR)
+        for line in lines_from_end(main) if main is not None else ():
+            if b'"user"' not in line and b'"assistant"' not in line:
+                continue
+            entry = transcript_entry(line)
+            if entry.get("type") in ("user", "assistant"):
+                return refusal_watch.claude_refusal_shape(entry)
+    except OSError:
+        return False
+    return False
 
 
 def transcript_pending(transcript: Path) -> PendingTool | None:
