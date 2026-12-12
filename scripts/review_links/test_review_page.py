@@ -57,8 +57,8 @@ from scripts.review_links import decision_items, for_you_page, list_page, send_h
 from scripts.review_links import efficiency_reviews, new_item_dialog, reply_tokens, review_actions, review_events, review_later, review_save_bug, review_submissions
 from scripts.review_links.for_you_rows import ForYouRow, RefusalAnswerDelivery
 from scripts.review_links.browser_test_support import (
-    FIREFOX_TEST_PREFS, UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results, newer_script_reload_results,
-    shared_firefox,
+    FIREFOX_TEST_PREFS, UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results, firefox_start_failure,
+    firefox_test_environment, newer_script_reload_results, shared_firefox,
 )
 from scripts.review_links.test_record_table import save_notice_failures
 from scripts.review_links.test_review_submissions import PNG
@@ -6949,7 +6949,7 @@ requestAnimationFrame(focusRow);
             environment = {**os.environ, 'MOZ_HEADLESS_WIDTH': '1600', 'MOZ_HEADLESS_HEIGHT': '1100',
                            'XDG_CACHE_HOME': str(profile / 'cache'), 'XDG_STATE_HOME': str(profile / 'state')}
             with launch(['firefox', '--headless', '--no-remote', '--profile', str(profile),
-                         '--marionette', 'about:blank'], env=environment,
+                         '--marionette', 'about:blank'], env=firefox_test_environment(profile, environment),
                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as browser:
                 try:
                     with cls.marionette_commands(browser) as command:
@@ -6979,7 +6979,7 @@ requestAnimationFrame(focusRow);
                 if time.monotonic() >= deadline:
                     break
         if not (match := re.search(rb'Listening on port (\d+)\b', log)):
-            raise AssertionError(log.decode(errors='replace'))
+            raise AssertionError(firefox_start_failure(browser, log.decode(errors='replace')))
         port = int(match[1])
 
         def drain_output(reader: int) -> None:
