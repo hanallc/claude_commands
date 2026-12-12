@@ -439,6 +439,7 @@ class PairedTrialTests(CostFixture):
                          'scripts/buildlog/parse.py', 'scripts/lib/build_steps.py',
                          'scripts/lib/copy_record.py',
                          'scripts/lib/proc_text.py', 'scripts/lib/process_group.py',
+                         'scripts/lib/process_lineage.py', 'scripts/lib/process_stat.py',
                          'scripts/production/gate_modules.py', 'scripts/production/gate_routes.py',
                          'scripts/production/hold_words.py',
                          'scripts/test_times/gate_record.py'):

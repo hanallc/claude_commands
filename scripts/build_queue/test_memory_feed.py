@@ -1585,6 +1585,18 @@ document.getElementById("result").textContent =
                                   for place in (1, 2)])
                 self.assertEqual([row.get("place") for row in rows], [1, 2])
 
+    def test_a_memory_wait_reason_shows_the_need_in_gib(self) -> None:
+        # List 2698: the row said "needs 17712046080.0 GiB" because the need went in as bytes.
+        base = with_wait_reason(captured_reading(), admission_records.NeedsMemory())
+        first, = base.view.waiting
+        first = replace(first, need=int(16.5 * admission_records.GIB))
+        reading = replace(base, view=replace(base.view, waiting=(first,)))
+        with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)):
+            page = memory_feed.reading()
+        row, = [row for row in page["waiters"] if row.get("pid") == first.pid]
+        self.assertRegex(str(row.get("reason")), r"^natedev: needs \d+\.\d GiB of memory; \d+\.\d GiB is free$")
+        self.assertIn(f"needs {row.get('need', 0.0):.1f} GiB of memory", str(row.get("reason")))
+
     def machine_move_pages(self) -> tuple[memory_feed.MemoryPage, memory_feed.MemoryPage]:
         base = with_wait_reason(captured_reading(), admission_records.NeedsMemory())
         first, = base.view.waiting
@@ -3907,8 +3919,11 @@ process.stdout.write(JSON.stringify({
             (["gate.py", "--tests-only"], StepJob("test-all")),
             (["gate.py", "--tests-only", "--module=a", "--module", "b"], StepJob("test-modules", modules=2)),
             (["gate.py", "--nightly", "--merge-branch", "sdlc"], StepJob("test-nightly", branch="sdlc")),
-            # The daily type check keeps the nightly job name.
             (["./scripts/lib/py", "scripts/production/gate.py", "--types-only", "--merge-branch", "main"],
+             StepJob("test-nightly", branch="main")),
+            # The daily type check keeps the nightly job name.
+            (["./scripts/lib/py", "scripts/production/gate.py", "--types-only", "--nightly-report",
+              "--merge-branch", "main"],
              StepJob("test-nightly", branch="main")),
             (["gate.py", "--promote-only", "--merge-branch", "sdlc"], StepJob("promote", branch="sdlc")),
             (["python3", "-m", "scripts.production.gate", "--tests-only"], StepJob("test-all")),
@@ -7769,6 +7784,24 @@ const refresh = createPageRefresh(tick);
         for rows in (integration["walk"], integration["waiters"]):
             row, = [row for row in rows if row.get("kind") == "cloud"]
             self.assertEqual(row["name"], "sdlc: integrate")
+
+    def test_pre_merge_test_rows_show_their_name_on_local_and_cloud_rows(self) -> None:
+        job = StepJob("pre-merge-test")
+        page = self.gate_job_page("gate", (), job=job)
+        local_run, = [row for row in page["walk"] if row.get("queued")]
+        cloud_run, = [row for row in page["walk"] if row.get("kind") == "cloud"]
+        local_wait, = [row for row in page["waiters"] if not row.get("kind")]
+        cloud_wait, = [row for row in page["waiters"] if row.get("kind") == "cloud"]
+        for row in (local_run, cloud_run, local_wait, cloud_wait):
+            self.assertEqual(row["name"], "devtools: pre-merge test")
+            self.assertEqual(row["title"]["step"], "pre-merge test")
+            self.assertEqual(row.get("about"), "Tests a change before the merge tool puts it on main")
+            self.assertEqual(row.get("changes"), "")
+
+        page = self.gate_job_page("gate", (), job=job, showrunner=True)
+        for rows in (page["walk"], page["waiters"]):
+            row, = [row for row in rows if row.get("kind") == "cloud"]
+            self.assertEqual(row["name"], "sdlc: pre-merge test")
 
     def test_cloud_full_tests_use_the_test_all_name_and_description(self) -> None:
         page = self.gate_job_page("gate", ("python3", "scripts/production/gate.py", "--tests-only", "--full"))

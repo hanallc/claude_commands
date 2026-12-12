@@ -124,7 +124,7 @@ class UpkeepTests(unittest.TestCase):
             gate.save_main_red(main, gate.MainRedResult(f"main-{number}", "example/test_case.py",
                 "commit", "tree", "commit", finished, "quiet", ()))
             gate.save_nightly_red(nightly, gate.NightlyRedResult(f"nightly-{number}", "main", "tree",
-                finished, (), "failed", "did not run"))
+                finished, (), "failed", "not part of this check", origin=gate.NightlyResultOrigin.NIGHTLY))
         steps = Mock()
         with (patch.object(herdr, "restore_server") as restore,
               patch.object(herdr, "refresh_pane_shell", return_value=""),

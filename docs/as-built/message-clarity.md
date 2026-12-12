@@ -185,11 +185,19 @@ A submission whose owner process is still alive stays pending.
 An urgent message joins a saved group only when the group can go at once.
 Otherwise the urgent message goes alone at once, and the group stays for its next release.
 The conversation lock for a staff recipient waits at most the delivery timeout.
-Then the message goes to the recipient's staff queue with the result "queued".
-Nothing sends a queued message to an idle Claude session, and a later send does not carry it.
-A Claude session reads its queue only when it runs `send.py pending`, for example after a restart or a compaction.
-The unit director Stop hook refuses the stop while a queued message waits, but its reason does not name the queue.
-A Codex session reads its queue in the `codex-queue-drain.py` hook at session start and after each tool.
+Then the message goes to the queue of the recipient's address as a kept message, with the result "queued". The kept message names the recipient's staff ID.
+The send then writes a mark beside the lock file and starts `send.py deliver-kept STAFF_ID`.
+Each holder of the conversation lock reads the mark after it frees the lock, and starts `deliver-kept` when the mark is there.
+The mark is written before the try for the lock, so one of the two starts finds the lock free. No polling timer runs.
+`deliver-kept` takes the lock without a wait. With the lock, it removes the mark first, then claims each kept message for that staff ID, in each queue, with a receipt.
+It sends each message again with the receipt as its once key, and removes the message from the queue after the send.
+The second send keeps the urgent mark and has one sender header. The once key is removed with the message.
+After a failed send, the message stays in the queue for the next kept message or `send.py pending`. The failure line goes only to the stderr of the `deliver-kept` process.
+A busy lock ends the run; the holder starts the next run when it frees the lock.
+An idle or busy Claude session gets the message as a normal message at once.
+A paused director gets it with the pause continuation, which takes the queue.
+After a crash before the send, the claimed message stays in the queue: the next run or `send.py pending` gives it.
+After a crash after the send, the once key stops a second send, and `send.py pending` drops the message.
 A group release or a pause message has its own store, so its send fails with the reason.
 An early timer schedules the current release time when necessary.
 An early director callback returns after it schedules the later release.
@@ -589,7 +597,10 @@ New escalate holds retain their registered template and values.
   At silence release, Pushover reads the session and account from the old saved text and renders the current push.
   Pushover drops an old push with one log entry if the saved text lacks either value.
 - `nixos.gpu_stopped`: sender `gpu`, need `decision` (priority 0 without an in-window `--due`), values `xid`, `meaning`, and `time` as `HH:MM <zone>` in the user's zone; wording lives in `push_catalog.py`. `scripts/notify/gpu_xid.py` owns the code-to-meaning table and CLI: `gpu_xid.py <code>` prints the meaning and exits 0; an unknown code exits 2.
-- `nightly.result` shows `Nightly check failed` when the daily type check fails and stays unassigned through the assignment window.
+- `nightly.unassigned` shows `Nightly check failed: no fix assigned` when a daily type check failure on `main` stays unassigned through the assignment window.
+  The check must run in `claude-nightly.service` with `--nightly-report`.
+  The text gives the assignment window, the type result, and the tests result.
+  The tests result says `not part of this check`.
   Each failed result has its own key, `nightly-result:<id>`.
 - `nightly.not_run` shows `Nightly check did not run`, the reason, and the next scheduled run in the user's time zone.
   It uses the key `nightly-result`. Silence keeps the newest push for each key.
