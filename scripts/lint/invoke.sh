@@ -147,7 +147,12 @@ BUILDLOG_UNIT_KEEP='ExecStopPost=/bin/sh -c "exit 1"'
 buildlog_exec_unit() {
     local unit=$BUILDLOG_STEP_UNIT name status=0 saved_traps
     local -a imports=()
-    while IFS= read -r name; do imports+=(-E "$name"); done < <(compgen -e)
+    # env -0 works in every bash build; the bash of nix develop has no compgen. An exported function
+    # (BASH_FUNC_name%%) is no variable name, so it stays out.
+    while IFS= read -r -d '' name; do
+        name=${name%%=*}
+        [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && imports+=(-E "$name")
+    done < <(command env -0)
     saved_traps=$(trap -p INT TERM HUP)
     trap 'buildlog_stop_unit INT' INT
     trap 'buildlog_stop_unit TERM' TERM
