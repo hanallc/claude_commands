@@ -393,20 +393,27 @@ def _detached_role(proc: Path, chain: dict[int, str], owner: MemberReader) -> Ca
     if chain.get(record["pid"]) != record.get("supervisor_started"):
         return NotProducer("a detached run whose supervisor is not on its process chain")
     row = owner(record["staff_id"])
-    if row is not None and not _in_own_run_folder(Path(path), row):
+    if row is not None and not _in_own_run_folder(Path(path), row, owner):
         return NotProducer("a detached run whose record is not in the run folder of its staff row")
     return _role(row, "a detached run with no staff row")
 
 
-def _in_own_run_folder(path: Path, row: staff.StaffRow) -> bool:
+def _in_own_run_folder(path: Path, row: staff.StaffRow, owner: MemberReader) -> bool:
     """True when the record is in the detached runs folder of the row's open run (bob 15:01, point 4).
 
     The environment value is the caller's own; only a record that the row's run keeps names that row.
+    A worker's detached run keeps its record in the run folder of its unit, the row it reports to (List 2762).
     """
-    if not isinstance(row.run, staff.OpenRun):
-        return False
+    folders = [row]
+    if row.kind == "worker" and isinstance(row.parent, staff.ReportsTo):
+        parent = owner(str(row.parent.id))
+        if parent is not None:
+            folders.append(parent)
     try:
-        return path.resolve().parent == (Path(row.run.path) / worker_lifecycle.DETACHED_RUNS_DIR).resolve()
+        record = path.resolve().parent
+        return any(isinstance(holder.run, staff.OpenRun)
+                   and record == (Path(holder.run.path) / worker_lifecycle.DETACHED_RUNS_DIR).resolve()
+                   for holder in folders)
     except OSError:
         return False
 

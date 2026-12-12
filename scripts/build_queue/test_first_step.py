@@ -23,8 +23,11 @@ from scripts.build_queue.placement_test_support import (
     local_candidate, mac_linux_candidate, placement_request, publish_candidate, register_scaler,
 )
 from scripts.copies import copies
+from scripts.copies.copies_test_support import CALLER_RUN_VARIABLES
 from scripts.lib import build_folders, conf
 from scripts.lib.build_copies import CopyQueuePosition
+from scripts.lib.checkout_test_support import copy_test_runner
+from scripts.lib.git_test_support import commit_repository
 from scripts.lib.build_steps import (
     CLAIM_FAILURE_SUFFIX, GATE_MACHINE_FAILURE_STATUS, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS,
     command_job,
@@ -213,6 +216,33 @@ class FirstStepTests(unittest.TestCase):
             # The natedev lane of 0 leaves natedev out of the request, so the run does not wait in its line.
             self.assertEqual([candidate.destination.target for candidate in request.constraints.candidates],
                              [SCALER_TARGET_NAME])
+
+    def test_hand_gate_uses_default_targets_despite_the_caller_environment(self) -> None:
+        from scripts.production import gate
+
+        with PlacementFixture() as fixture:
+            source = gate_source(fixture, "claude_commands")
+            cloud = register_scaler(fixture)
+            copy_test_runner(source)
+            _ = (source / ".gitignore").write_text("__pycache__/\n")
+            _ = commit_repository(source, "Install the gate test runner")
+            environment = {key: value for key, value in os.environ.items()
+                           if key not in (*CALLER_RUN_VARIABLES, "GATE_PARENT_PID", client.RESERVED_STEP_ENV)}
+            environment["BUILDLOG_GATE_TARGETS"] = "natedev"
+            with (mock.patch.dict(os.environ, environment, clear=True),
+                  mock.patch.object(copies, "caller_owner", return_value="fixture"),
+                  mock.patch.object(copies, "requested_source", return_value=nullcontext(source)),
+                  mock.patch.object(build_folders, "tool_folder", return_value=nullcontext(fixture.root)),
+                  mock.patch.object(first_step, "_placement_grant",
+                                    side_effect=first_step.FirstStepRefused("Fixture received the request")) as submit,
+                  forbid_admission_calls()):
+                self.assertEqual(gate.main(["--tests-only", "--repo", str(source)]), 2)
+            submit.assert_called_once()
+            request, = cast(tuple[wire.PlacementRequest], submit.call_args.args)
+            self.assertEqual(request.constraints.candidates, (cloud, mac_linux_candidate(), local_candidate(fixture)))
+            targets = request.identity.gate_targets
+            assert targets is not None
+            self.assertFalse(targets.caller_supplied)
 
     def test_gate_modes_submit_one_default_request(self) -> None:
         self.check_gate_mode_candidates(register_aws=True)
@@ -578,8 +608,8 @@ class FirstStepTests(unittest.TestCase):
 
             with (mock.patch.object(gate_targets, "outer_reservation", return_value=parent),
                   mock.patch.object(gate, "outer_reservation", return_value=parent),
+                  mock.patch.dict(os.environ, {client.RESERVED_STEP_ENV: "parent"}),
                   build_folders.use_build_root(fixture.root / "build"),
-                  mock.patch.object(gate, "checked_gate_target", return_value=gate.NO_GATE_ASSIGNMENT),
                   mock.patch.object(gate, "test_run_folder", return_value=nullcontext()),
                   mock.patch.object(gate, "run_tests_only", return_value=17),
                   mock.patch.object(copies, "run_prepared_gate", side_effect=run),
