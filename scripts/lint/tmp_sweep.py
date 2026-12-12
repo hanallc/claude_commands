@@ -95,7 +95,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -218,6 +218,12 @@ GIT_DEPTH = 3
 GIT_TIMEOUT_SECONDS = 10
 NO_PROC = "no /proc or lsof to show which processes use it"
 PROCESS_SCAN_INCOMPLETE = "process use scan is incomplete"
+# A task read can fail for a moment while the task exits or reuses a descriptor number, so a failed read
+# is read again after a short pause; a task that ended by then uses nothing.
+TASK_READS = 3
+TASK_REREAD_SECONDS = 0.01
+# A descriptor number that closes and opens again between the listing and the read is read again.
+DESCRIPTOR_READS = 3
 
 
 class DeletedEntry(TypedDict):
@@ -550,6 +556,8 @@ class ProcessUsesKnown:
     kernel_hidden: tuple[KernelHiddenProcess, ...] = ()
     cwd_only_processes: dict[int, CwdOnlyProcess] = field(default_factory=dict)
     commands: dict[int, str] = field(default_factory=dict)
+    # For each pid in unreadable_process_pids: the pid, its command name and why the read failed.
+    incomplete_reasons: dict[int, str] = field(default_factory=dict, compare=False)
 
 
 @dataclass(frozen=True)
@@ -801,14 +809,14 @@ def _read_process_paths(path: str, pid: int, prefix: tuple[bytes, ...], *, stric
                 if fd.name.isdecimal() and int(fd.name) in ignored_fds:
                     continue
                 try:
-                    target = os.readlink(os.fsencode(fd.path))
-                except FileNotFoundError:
-                    # A descriptor that closed after the listing holds nothing; a busy process such as kwin closes them often.
-                    if os.path.lexists(fd.path):
-                        read_errors.add(MissingProcessData.DESCRIPTOR)
-                    continue
+                    target = _descriptor_target(fd.path)
                 except OSError as error:
                     read_errors.add(error.errno)
+                    continue
+                if target is DescriptorClosed.CLOSED:
+                    continue
+                if isinstance(target, MissingProcessData):
+                    read_errors.add(target)
                     continue
                 matches = tuple(matching_paths(target))
                 if not matches:
@@ -850,6 +858,37 @@ def _read_process_paths(path: str, pid: int, prefix: tuple[bytes, ...], *, stric
     except OSError as error:
         read_errors.add(error.errno)
     return read_errors
+
+
+class DescriptorClosed(Enum):
+    CLOSED = "the descriptor closed"
+
+
+def _descriptor_target(path: str) -> bytes | DescriptorClosed | MissingProcessData:
+    """Read a descriptor link; a number that closed and opened again between two reads is read again."""
+    for _ in range(DESCRIPTOR_READS):
+        try:
+            return os.readlink(os.fsencode(path))
+        except FileNotFoundError:
+            # A descriptor that closed after the listing holds nothing; a busy process such as kwin closes them often.
+            if not os.path.lexists(path):
+                return DescriptorClosed.CLOSED
+    return MissingProcessData.DESCRIPTOR
+
+
+def _read_failure(errors: set[int | None | MissingProcessData]) -> str:
+    """Name the failed reads of one task."""
+    names = {error.value if isinstance(error, MissingProcessData)
+             else "an unknown read error" if error is None else os.strerror(error).lower() for error in errors}
+    return "; ".join(sorted(names))
+
+
+def _command_name(path: str) -> str:
+    try:
+        with open(os.path.join(path, "comm"), encoding="utf-8", errors="replace") as handle:
+            return handle.read().rstrip("\n").replace("\n", "\\n")
+    except OSError:
+        return ""
 
 
 def process_clear_beyond_cwd(process: Path, pid: int, folders: tuple[str, ...]) -> bool:
@@ -920,6 +959,13 @@ def process_paths(proc: str, prefix: str | tuple[str, ...], *,
     stop_after_first_use = stop_after_first_use and strict and len(path_prefix) == 1
     unreadable: set[int] = set()
     incomplete: set[int] = set()
+    reasons: dict[int, str] = {}
+
+    def keep_incomplete(pid: int, path: str, reason: str) -> None:
+        incomplete.add(pid)
+        name = _command_name(path)
+        _ = reasons.setdefault(pid, f"pid {pid} ({name}): {reason}" if name else f"pid {pid}: {reason}")
+
     kernel_hidden: dict[int, KernelHiddenProcess] = {}
     cwd_only_processes: dict[int, CwdOnlyProcess] = {}
     user = os.geteuid()
@@ -932,7 +978,7 @@ def process_paths(proc: str, prefix: str | tuple[str, ...], *,
             ignored_fds = ignored_fds | worker_fds.numbers
         leader = _user_task(entry.path, user)
         if leader is UserProcessStatus.UNREADABLE:
-            incomplete.add(pid)
+            keep_incomplete(pid, entry.path, "its status cannot be read")
         if not isinstance(leader, UserTask) or (owned_only and not leader.owned_by_user):
             continue
         if read_runner_uses is not None and not leader.exited:
@@ -943,15 +989,19 @@ def process_paths(proc: str, prefix: str | tuple[str, ...], *,
         compare_threads = False
         for task in chain((leader,), threads):
             task_ignored_fds = ignored_fds
+            if task is UserProcessStatus.UNREADABLE:
+                keep_incomplete(pid, entry.path, "its thread list cannot be read")
+                continue
             if isinstance(task, os.DirEntry):
                 tid = int(task.name)
                 if compare_threads and _shares_leader_paths(pid, tid):
                     continue
                 if ignored_fds and (not live_proc or not _shares_descriptor_table(pid, tid)):
                     task_ignored_fds = NO_IGNORED_FDS
-                task = _user_task(task.path, user)
-            if task is UserProcessStatus.UNREADABLE:
-                incomplete.add(pid)
+                thread_path = task.path
+                task = _user_task(thread_path, user)
+                if task is UserProcessStatus.UNREADABLE:
+                    keep_incomplete(pid, thread_path, "a thread status cannot be read")
             if not isinstance(task, UserTask) or task.exited or (owned_only and not task.owned_by_user):
                 continue
             start_ticks = -1
@@ -959,10 +1009,28 @@ def process_paths(proc: str, prefix: str | tuple[str, ...], *,
                 with suppress(OSError, ValueError, IndexError):
                     start_ticks = linux_process_stat(task.path).start_ticks
             first_path = len(found)
-            read_errors = _read_process_paths(task.path, pid, path_prefix, strict=strict, ignored_fds=task_ignored_fds,
-                                             found=found, unreadable=unreadable, read_shared_paths=read_shared_paths,
-                                             stop_after_first_use=stop_after_first_use,
-                                             classify_fd_access=classify_fd_access)
+            read_errors: set[int | None | MissingProcessData] = set()
+            task_unreadable: set[int] = set()
+            for read in range(TASK_READS):
+                del found[first_path:]
+                task_unreadable = set()
+                read_errors = _read_process_paths(task.path, pid, path_prefix, strict=strict, ignored_fds=task_ignored_fds,
+                                                 found=found, unreadable=task_unreadable,
+                                                 read_shared_paths=read_shared_paths,
+                                                 stop_after_first_use=stop_after_first_use,
+                                                 classify_fd_access=classify_fd_access)
+                # A missing executable is no failure, and a missing task link is none in a process with one thread.
+                # EACCES alone is the stable answer for a process that the kernel hides.
+                failed = read_errors - {ENOENT} - (set() if threaded else {MissingProcessData.TASK_LINK})
+                if not failed or failed == {EACCES} or read == TASK_READS - 1:
+                    break
+                time.sleep(TASK_REREAD_SECONDS)
+                again = _user_task(task.path, user)
+                if not isinstance(again, UserTask) or again.exited:
+                    read_errors = set()
+                    task_unreadable = set()
+                    break
+            unreadable |= task_unreadable
             if task is leader:
                 compare_threads = live_proc and not read_errors and not ignored_fds
             read_shared_paths = False
@@ -987,11 +1055,11 @@ def process_paths(proc: str, prefix: str | tuple[str, ...], *,
                 if isinstance(access, KernelHiddenProcess):
                     _ = kernel_hidden.setdefault(pid, access)
                 elif access is UserProcessStatus.UNREADABLE:
-                    incomplete.add(pid)
+                    keep_incomplete(pid, task.path, _read_failure(read_errors))
             if stop_after_first_use and len(found) > first_path:
                 break
     return ProcessUsesKnown(found, tuple(sorted(unreadable)), tuple(sorted(incomplete)),
-                            tuple(kernel_hidden.values()), cwd_only_processes)
+                            tuple(kernel_hidden.values()), cwd_only_processes, incomplete_reasons=reasons)
 
 
 def lsof_paths(prefix: str | tuple[str, ...], *, require_complete: bool = False,
@@ -1058,8 +1126,18 @@ def removal_process_scan_failure(uses: ProcessUsesKnown | ProcessUsesUnavailable
         return PROCESS_SCAN_INCOMPLETE if isinstance(uses, ProcessUsesIncomplete) else NO_PROC
     hidden = {process.pid for process in uses.kernel_hidden}
     if uses.unreadable_process_pids or not hidden.issuperset(uses.unreadable_cwd_pids):
-        return PROCESS_SCAN_INCOMPLETE
+        return f"{PROCESS_SCAN_INCOMPLETE}: {_first_scan_failure(uses, hidden)}"
     return ""
+
+
+def _first_scan_failure(uses: ProcessUsesKnown | ProcessUsesUnavailable, hidden: Collection[int] = ()) -> str:
+    """Name the first process that the scan could not read, and the failed read."""
+    if not isinstance(uses, ProcessUsesKnown):
+        return ""
+    failed = (*uses.unreadable_process_pids, *(pid for pid in uses.unreadable_cwd_pids if pid not in hidden))
+    if not failed:
+        return ""
+    return uses.incomplete_reasons.get(failed[0], f"pid {failed[0]}: its working directory cannot be read")
 
 
 def process_scan_failure(uses: ProcessUsesKnown | ProcessUsesUnavailable) -> str:
@@ -1683,11 +1761,11 @@ def remove_idle_entry(entry: RemovableEntry, result: Sweep, dry_run: bool, *,
 
 
 def live_entry_use(path: Path) -> str:
-    """Return the process that uses an entry, or a reason the scan failed."""
+    """Return the process that uses an entry, or a reason the scan failed that names the process."""
     root = str(path.resolve())
     paths = process_uses_with_lsof(PROC_DIR, (root,))
     if failure := process_scan_failure(paths):
-        return failure
+        return f"{failure}: {detail}" if (detail := _first_scan_failure(paths)) else failure
     assert isinstance(paths, ProcessUsesKnown)
     return next((f"pid {pid} {how} {name}" for name, pid, how in paths.paths
                  if Path(name).is_relative_to(root) and (pid != os.getpid() or how == WORKS_IN)), "")

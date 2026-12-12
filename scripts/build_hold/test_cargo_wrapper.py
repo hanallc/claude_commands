@@ -54,6 +54,13 @@ Path(os.environ['SCOPE_LOG']).write_text(json.dumps(sys.argv[1:]))
 command = sys.argv[sys.argv.index('--') + 1:]
 os.execv(command[0], command)
 """
+SYSTEMCTL_STUB = """import os, sys
+from pathlib import Path
+with Path(os.environ['SYSTEMCTL_LOG']).open('a') as log:
+    _ = log.write(' '.join(sys.argv[1:]) + '\\n')
+if 'show' in sys.argv:
+    print(os.environ['SCCACHE_STATE'].replace(',', '\\n'))
+"""
 QUEUE_STUB = """import json, os, sys
 from pathlib import Path
 Path(os.environ['QUEUE_LOG']).write_text(json.dumps(sys.argv[1:]))
@@ -285,6 +292,23 @@ class CargoWrapperTest(unittest.TestCase):
                 self.assertFalse(self.hold_log.exists())
                 self.assertFalse(self.python_log.exists())
                 self.assertFalse(self.queue_log.exists())
+
+    def test_a_build_starts_sccache_service_when_it_is_loaded_and_not_active(self) -> None:
+        self.write_program(self.tools / "systemctl", SYSTEMCTL_STUB)
+        log = self.root / "systemctl.log"
+        self.env["SYSTEMCTL_LOG"] = str(log)
+        self.env["FOLDER_EXIT"] = "1"
+        show = "--user show --property=LoadState,ActiveState --value sccache.service"
+        for state, calls in (("loaded,inactive", [show, "--user start sccache.service"]), ("loaded,failed", [show, "--user start sccache.service"]),
+                             ("loaded,active", [show]), ("not-found,inactive", [show])):
+            with self.subTest(state=state):
+                log.unlink(missing_ok=True)
+                self.env["SCCACHE_STATE"] = state
+                _ = self.invoke("check")
+                self.assertEqual(log.read_text().splitlines(), calls)
+        log.unlink(missing_ok=True)
+        _ = self.invoke("metadata")
+        self.assertFalse(log.exists())
 
     def test_building_commands_request_a_queue_place(self) -> None:
         calls = [[command, "--", "$HOME", "${HOME}", "$$", "two words", ""] for command in (

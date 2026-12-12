@@ -25,7 +25,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 from typing import Literal, cast, final, override
-from unittest.mock import ANY, MagicMock, patch
+from unittest.mock import ANY, MagicMock, call, patch
 from weakref import finalize
 
 from scripts.lint.memory_test_support import write_config_fixture
@@ -53,6 +53,9 @@ from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 LAUNCH_PREPARED_AGENT = herdr.launch_prepared_agent
+# Fixture pids start at the Linux PID_MAX_LIMIT, above the macOS limit too, so no live process can have one.
+# A lower fixture pid can match a live process under load, and a read of its start then succeeds.
+FIXTURE_PID_BASE = 4_194_304
 type LaunchConfiguration = member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff
 
 
@@ -272,7 +275,7 @@ class PaneWorld(herdr.Herdr):
         return result
 
     def activate(self, identity: str, pane: str, family: Literal["claude", "codex"]) -> None:
-        pid = 998600 + len(self.processes)
+        pid = FIXTURE_PID_BASE + 600 + len(self.processes)
         native = herdr.EnvironmentThread(identity) if family == "claude" else herdr.PaneSessionReport(identity)
         environment = {"UNIT_RUN_DIR": run} if (run := os.environ.get("UNIT_RUN_DIR")) else {}
         self.processes[pid] = herdr.NativeAgentProcess(native, "fixture-generation", environment)
@@ -526,7 +529,7 @@ class PaneWorld(herdr.Herdr):
             self.process_reads.append(pane)
             if pane in self.unknown:
                 raise herdr_types.HerdrFailure(self.unknown[pane])
-            shell = self.shells.setdefault(pane, 998000 + len(self.shells))
+            shell = self.shells.setdefault(pane, FIXTURE_PID_BASE + len(self.shells))
             pid, name, argv = self.foreground.get(pane, (shell, "zsh", ["zsh"]))
             return {"process_info": {"shell_pid": shell, "foreground_process_group_id": pid,
                                       "foreground_processes": [{"pid": pid, "name": name, "argv": argv,
@@ -1281,6 +1284,71 @@ class WorkerPaneTests(StaffTestCase):
         self.assertEqual(found[rows[0].id], (primary, older))
         self.assertEqual(found[rows[1].id], (primary,))
         self.assertCountEqual(reads, set(reads))
+
+    def test_worker_directories_index_passes_once_and_keep_run_order_on_a_tie(self) -> None:
+        rows, primary, older = self.pass_run_workers()
+        record = staff.snapshot()
+        read_state = worker_panes.run_state
+
+        def read(run: Path) -> dict[str, object]:
+            fields = read_state(run)
+            if run == older:
+                fields["pass"] = {
+                    "first": {"worker_id": rows[0].id, "instance_id": "tie", "started_at": 20},
+                    "second": {"worker_id": rows[1].id, "instance_id": "newest", "started_at": 30},
+                }
+            return fields
+
+        with patch.object(worker_panes, "_passes", wraps=getattr(worker_panes, "_passes")) as passes:
+            found = worker_panes.worker_run_directories(record, read=read).by_worker
+        self.assertEqual([found[row.id][0] for row in rows], [primary, older, primary])
+        self.assertEqual(passes.call_count, 2)
+
+    def test_worker_directory_discovery_reuses_the_run_states_for_pass_lookup(self) -> None:
+        rows, primary, older = self.pass_run_workers()
+        with patch.object(worker_panes, "run_state", wraps=worker_panes.run_state) as read:
+            found = worker_panes.worker_run_directories(staff.snapshot()).by_worker
+        self.assertEqual(found[rows[0].id][:2], (primary, older))
+        paths = [call.args[0] for call in read.call_args_list]
+        self.assertEqual(paths.count(primary), 1)
+        self.assertEqual(paths.count(older), 1)
+
+    def test_detached_directories_keep_older_runs_and_links_without_ranking_passes(self) -> None:
+        rows, primary, older = self.pass_run_workers()
+        (older / worker_lifecycle.DETACHED_RUNS_DIR).mkdir()
+        linked = self.root / "linked"
+        linked.mkdir()
+        self.write_json(linked / unit_runs.STATE_FILE, {unit_runs.OWNER_FIELD: self.parent.id})
+        link = staff.record_path().parent / "dispatches" / rows[0].id
+        link.unlink()
+        link.symlink_to(linked / unit_runs.STATE_FILE)
+        with (patch.object(worker_panes, "run_state", wraps=worker_panes.run_state) as read,
+              patch.object(worker_panes, "_passes", side_effect=AssertionError("a pass was read"))):
+            found = worker_panes.worker_detached_directories(staff.snapshot()).by_worker
+        self.assertEqual(set(found[rows[0].id]), {primary, older, linked, unit_runs.staff_run_folder(self.parent.id)})
+        self.assertEqual(set(found[rows[1].id]), {primary, older, unit_runs.staff_run_folder(self.parent.id)})
+        self.assertNotIn(call(linked), read.call_args_list)
+
+    def test_run_index_keeps_root_order_and_reads_a_linked_run_once(self) -> None:
+        _, primary, older = self.pass_run_workers()
+        alias = self.root / "0-linked"
+        alias.symlink_to(primary, target_is_directory=True)
+        record = staff.snapshot()
+        with patch.object(worker_panes, "run_state", wraps=worker_panes.run_state) as read:
+            found = worker_panes.parent_run_index(record, read=read)
+        self.assertEqual([path for path in found[self.parent.current_session] if Path(path).resolve() in {primary, older}],
+                         [str(alias), str(older)])
+        paths = [call.args[0] for call in read.call_args_list]
+        self.assertIn(alias, paths)
+        self.assertNotIn(primary, paths)
+
+    def test_workers_sharing_a_dispatch_run_rank_each_pass_once(self) -> None:
+        rows, primary, older = self.pass_run_workers()
+        with patch.object(worker_panes, "_pass_started_at", wraps=getattr(worker_panes, "_pass_started_at")) as started:
+            found = worker_panes.worker_run_directories(staff.snapshot()).by_worker
+        self.assertEqual([found[row.id][0] for row in rows], [primary, primary, primary])
+        self.assertIn(older, found[rows[0].id])
+        self.assertEqual(started.call_count, 4)
 
     def test_dispatch_checks_of_many_workers_read_staff_and_each_run_state_once(self) -> None:
         rows, primary, older = self.pass_run_workers()
@@ -4534,7 +4602,8 @@ worker.{row.id}=320000
         self.assertEqual(self.prompts(), [])
         self.assertNotIn(claude.id, scan.found)
         self.assertEqual(scan.unknown, [herdr.UnknownPane(
-            pane, "w1:t1", "agent argv is unavailable. Foreground programs are codex, claude")])
+            pane, "w1:t1", "agent argv is unavailable: herdr omitted it; /proc read ENOENT. "
+            + "Foreground programs are codex, claude")])
         self.assertEqual(delivery, send.Result("sent", "fixture holder"))
         holder.assert_called_once()
         options = cast(send.Options, holder.call_args.args[0])
@@ -4555,29 +4624,29 @@ worker.{row.id}=320000
             herdr.EnvironmentThread(claude.current_session), "fixture-generation", {})
         location = self.world.locations[pane]
         terminal = str(location["terminal_id"])
-        codex_process: dict[str, object] = {"pid": pid, "name": "codex"}
+        codex_process: dict[str, object] = {"pid": pid, "name": "codex", "argv": codex_arguments}
         child_process = {"pid": child, "name": "claude", "argv": claude_arguments}
         reply = {"process_info": {"shell_pid": pid - 1, "foreground_process_group_id": pid,
                                   "foreground_processes": [child_process, codex_process]}}
         with (patch.object(self.world, "result", return_value=reply),
               patch.object(self.world, "pane_row", return_value=location)):
-            for has_argv in (True, False):
-                if has_argv:
-                    codex_process["argv"] = codex_arguments
-                else:
+            for source in ("herdr", "proc", "unavailable"):
+                if source == "proc":
                     del codex_process["argv"]
-                with self.subTest(reader="pane_agent_process", has_argv=has_argv):
-                    if has_argv:
+                if source == "unavailable":
+                    (self.world.process_root / str(pid) / "cmdline").unlink()
+                with self.subTest(reader="pane_agent_process", source=source):
+                    if source != "unavailable":
                         self.assertEqual(self.world.pane_agent_process(pane, terminal),
                                          herdr.AgentProcessIdentity(pid, 1))
                     else:
-                        with self.assertRaisesRegex(herdr_types.HerdrFailure, "argv is unavailable"):
+                        with self.assertRaisesRegex(herdr_types.HerdrFailure, "argv is unavailable.*ENOENT"):
                             _ = self.world.pane_agent_process(pane, terminal)
-                with self.subTest(reader="retained launch", has_argv=has_argv):
-                    if has_argv:
+                with self.subTest(reader="retained launch", source=source):
+                    if source != "unavailable":
                         self.assertEqual(pane_launch.native_sessions(self.world, location), {codex.current_session})
                     else:
-                        with self.assertRaisesRegex(herdr_types.HerdrFailure, "argv is unavailable"):
+                        with self.assertRaisesRegex(herdr_types.HerdrFailure, "argv is unavailable.*ENOENT"):
                             _ = pane_launch.native_sessions(self.world, location)
 
     def test_codex_result_checks_descendant_stdin_without_losing_pane_identity(self) -> None:

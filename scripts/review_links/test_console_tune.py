@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from scripts.build_queue import limits_view
 from scripts.build_targets import target_config
 from scripts.lib import conf, live_settings, waiting_rows
 from scripts.lib.git_test_support import fixture_git_environment
@@ -44,6 +45,30 @@ class BuildLimitSaveTests(unittest.TestCase):
                     self.assertEqual(config.read_text(encoding="utf-8"), f"# one of: on, off\n{key}={new}\n{lanes}")
             with waiting_rows.locked_journal(waiting_rows.journal_path()) as journal:
                 self.assertEqual([(change.key, change.value) for change in journal.changes], [(key, "off"), (key, "on")])
+
+    def test_target_switch_with_a_host_override_is_refused(self) -> None:
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = fixture_git_environment(directory)
+        _ = subprocess.run(["git", "init", "-q", str(directory)], env=env,
+                           check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        config = directory / "build_targets.conf"
+        key = "enabled.mac-linux"
+        _ = config.write_text(f"# one of: on, off\n{key}=on\n{key}.natedev=on\nlanes.mac-linux.claude_commands=1\n",
+                              encoding="utf-8")
+        _ = (directory / "machines.conf").write_text("aliases=natedev\n", encoding="utf-8")
+        before = config.read_bytes()
+        with (mock.patch.dict("os.environ", {**env, "CONF_DIR": str(directory),
+                                             "XDG_STATE_HOME": str(directory / "state"), "USER_ZONE": "UTC"}),
+              mock.patch.object(live_settings, "start_readers"), mock.patch.object(live_settings, "write_mac"),
+              mock.patch.object(console_tune, "publish_build_limit", side_effect=publish_fixture_limit) as publish):
+            saved = console_tune.save("builds", key, "off", shown_value="on")
+            # The live value reads; only the host override makes the switch read-only.
+            self.assertEqual(limits_view.target_switches(conf.read("build_targets"))["mac-linux"],
+                             limits_view.TargetSwitch(key, "on", False))
+        assert isinstance(saved.result, console_tune.Refused)
+        self.assertEqual(saved.result.reason, "The live limit is unavailable or this page cannot change it.")
+        publish.assert_not_called()
+        self.assertEqual(config.read_bytes(), before)
 
     def test_hana_gpu_base_settings_save_with_gpu_test_children(self) -> None:
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))

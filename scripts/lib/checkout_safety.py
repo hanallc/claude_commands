@@ -198,6 +198,12 @@ def checkout_keep_reason(path: Path, *,
         return WorktreeKeepReason.DIRTY
     if kept_ignored_files(entries, generated=generated):
         return WorktreeKeepReason.IGNORED_FILES
+    return checkout_use_reason(path, read_directories=read_directories)
+
+
+def checkout_use_reason(path: Path, *,
+                        read_directories: ProcessDirectoryScan = process_directories) -> WorktreeKeepReason | None:
+    """Keep a checkout when a process works in it or the process scan cannot prove that none does."""
     directories = read_directories()
     if isinstance(directories, ProcessDirectoriesUnreadable):
         return WorktreeKeepReason.PROCESS_SCAN_UNAVAILABLE

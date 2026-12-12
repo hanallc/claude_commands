@@ -29,7 +29,7 @@ from unittest import mock
 @final
 class VerifyMacCopyOwnershipTests(VerifyMacOffloadFixture):
     def test_a_stopped_call_leaves_no_step_or_copy_running(self) -> None:
-        process, copy = self.start_copy_call(copy={"TEST_COPY_WAIT": "1"})
+        process, copy, _ = self.start_copy_call(copy={"TEST_COPY_WAIT": "1"})
         cargo = wait_for_pid(self.runner_state / "cargo-compiling", processes=(process,))
         # The step runs in its own process group, so a kill of verify's group alone misses it.
         self.assertNotEqual(os.getpgid(cargo), process.pid)
@@ -86,7 +86,7 @@ class VerifyMacCopyOwnershipTests(VerifyMacOffloadFixture):
             self.check_natedev_copy_result(fixture, with_slot=True)
 
     def check_natedev_copy_result(self, fixture: VerifyMacOffloadFixture, *, with_slot: bool = False) -> None:
-        process, copy = fixture.start_copy_call(copy={"TEST_COPY_WAIT": "1"})
+        process, copy, _ = fixture.start_copy_call(copy={"TEST_COPY_WAIT": "1"})
         release = fixture.runner_state / "cargo-release"
         if with_slot:
             cargo = wait_for_pid(fixture.runner_state / "cargo-compiling", processes=(process,))
@@ -115,7 +115,7 @@ class VerifyMacCopyOwnershipTests(VerifyMacOffloadFixture):
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, 0, output + errors)
         self.assertEqual((fixture.runner_state / "copy-signal").read_text(), str(signal.SIGTERM))
-        self.assertFalse((fixture.runner_state / "cargo-stopped").exists())
+        self.assertTrue((fixture.runner_state / "cargo-finished").is_file())
         self.assertEqual(len(fixture.saved_results()), 1)
         fixture.assert_copy_record("natedev_won", "natedev")
         record = fixture.last_call()
@@ -125,7 +125,7 @@ class VerifyMacCopyOwnershipTests(VerifyMacOffloadFixture):
         mac_test_script = str(VERIFY.parent.parent / "mac_test" / "mac_test.py")
         # No second copy after the first gives way: the next check is an hour off.
         self.environment["BUILD_TARGETS_POLL_S"] = "3600"
-        process, copy = self.start_copy_call(copy={"TEST_COPY_WAIT": "1", "TEST_COPY_CLAIM": mac_test_script})
+        process, copy, _ = self.start_copy_call(copy={"TEST_COPY_WAIT": "1", "TEST_COPY_CLAIM": mac_test_script})
 
         admission = caller_admission(self, self.root, self.environment)
         identity = ["--claim-id", "new-test-claim", "--episode", "new-test-episode", "--attempt", "new-test-attempt"]
@@ -147,7 +147,7 @@ class VerifyMacCopyOwnershipTests(VerifyMacOffloadFixture):
         _ = (self.runner_state / "cargo-release").write_text("release\n")
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, 0, output + errors)
-        self.assertFalse((self.runner_state / "cargo-stopped").exists())
+        self.assertTrue((self.runner_state / "cargo-finished").is_file())
         self.assertEqual(len(self.saved_results()), 1)
         self.assert_copy_record("gave_way", "natedev")
         self.assertEqual(claim("release").returncode, 0)

@@ -16,7 +16,7 @@ Use `test`, `lint`, and `doc` at most once each in a comma list.
 | one integration target alone | `bash ~/.claude/scripts/direct/verify.sh test [<package>] --test <test>` |
 | only the tests whose name contains `<name>`, while iterating | `bash ~/.claude/scripts/direct/verify.sh test [<package>] --filter <name> [--filter <name> …]` |
 | only ignored tests, with optional name filters | `bash ~/.claude/scripts/direct/verify.sh test [<package>] [--filter <name> …] --run-ignored only` |
-| a test that cannot pass on macOS | `bash ~/.claude/scripts/direct/verify.sh test [<package>] --local "<why it cannot pass on macOS>"` |
+| a test that cannot pass on macOS | ask the producer for a natedev pin, then `bash ~/.claude/scripts/direct/verify.sh test [<package>]` |
 | phase lint checks under <PhaseChecks/> | `bash ~/.claude/scripts/direct/verify.sh lint [<package>] [--check]` |
 | staged workspace rustdoc | `bash ~/.claude/scripts/direct/verify.sh doc [<package>]` |
 | example checks | `bash ~/.claude/scripts/direct/verify.sh example [<package>] [--name <name>]` |
@@ -48,8 +48,8 @@ prevents a saved pass. `--tree` requires `--saved`.
 Builds can run on any eligible target. A remote build prints `binary: <target>:<path>`.
 A build under `copies.py run` compiles in a numbered copy and prints the copy's binary.
 The next build in that copy can replace the file.
-Use `--local "<why>"` for a Linux-only test or a binary that must run on natedev.
-Name the Linux requirement or the local launch. The command refuses a reservation reason.
+No flag names a machine. For a Linux-only test or a binary that must run on natedev, ask the producer for a natedev pin.
+The producer runs `admission_client.py allow-machine <member> natedev --until <HH:MM> "<reason>"` with the Linux requirement or the local launch as the reason.
 Use `/build:mac block <why>` for a Mac hold only on Nate's explicit request.
 Before CI, either machine can run tests, including gate jobs.
 

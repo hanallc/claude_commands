@@ -1220,6 +1220,29 @@ class MoveJournalTests(unittest.TestCase):
         assert isinstance(evidence, moves.RecordedAutoEntries)
         self.assertEqual(evidence.entry_ids, frozenset({"workers-first", "workers-claude"}))
 
+    def test_replay_keeps_current_requests_with_a_route_without_why(self) -> None:
+        first: moves.RequestedMove = {**self.requested(), "cause": "auto", "why": "auto: first"}
+        second: moves.RequestedMove = {**first, "move_id": "second", "why": "auto: second"}
+        legacy_route = {"kind": "routed to claude", "at": first["at"], "tool": "codex",
+                        "fallback_at": first["at"], "owner": "codex1", "cause": "auto", "moved": ["direct"]}
+        path = moves.store_file()
+        path.parent.mkdir(parents=True)
+        saved = "".join(json.dumps(row) + "\n" for row in (first, legacy_route, second))
+        _ = path.write_text(saved)
+
+        evidence = moves.read_replay_evidence()
+
+        self.assertEqual(evidence, moves.MoveReplayEvidence((first, second),
+            moves.RecordedAutoEntries(frozenset({"first", "second"}))))
+        self.assertEqual(moves.read_journal(), [first, {**legacy_route, "why": "auto"}, second])
+        self.assertEqual(path.read_text(), saved)
+
+        for bad_route in ({**legacy_route, "why": None}, {**legacy_route, "moved": "direct"}):
+            with self.subTest(route=bad_route):
+                _ = path.write_text("".join(json.dumps(row) + "\n" for row in (first, bad_route, second)))
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(moves.read_replay_evidence(), moves.UnreadableMoveJournal())
+
     def test_replay_reader_skips_only_a_torn_final_line_and_holds_the_journal_lock(self) -> None:
         moves.append_move({**self.requested(), "cause": "auto", "why": "auto: first"})
         path = moves.store_file()
@@ -1296,18 +1319,6 @@ class MoveJournalTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[1], calls[0][7:])
         self.assertEqual(moves.read_moves(), [self.requested()])
-
-    def test_legacy_claude_routing_fills_reason_from_cause_at_read_boundary(self) -> None:
-        path = moves.store_file()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        _ = path.write_text(json.dumps({"kind": "routed to claude", "at": self.common()["at"],
-            "tool": "codex", "fallback_at": self.common()["at"], "owner": "codex1",
-            "cause": "refusal", "moved": ["direct"]}) + "\n")
-        rows = moves.read_journal()
-        self.assertEqual(len(rows), 1)
-        route = rows[0]
-        assert route["kind"] == "routed to claude"
-        self.assertEqual(route["why"], "refusal")
 
     def test_every_transition_kind_round_trips_without_losing_its_semantics(self) -> None:
         entries: list[moves.MoveWriteEntry] = [
@@ -2685,11 +2696,19 @@ class ProfileWorkerGroupTests(unittest.TestCase):
             capacity.assert_not_called()
             read.return_value = replace(reading, rows=(replace(row, read_at=now, resets_at=now + timedelta(days=7)),))
             with redirect_stderr(io.StringIO()) as errors:
-                self.assertEqual(accounts.main(["run-queued-profile", entry.id]), 3)
+                self.assertEqual(accounts.main(["run-queued-profile", entry.id]), 1)
             self.assertIn("no capacity", errors.getvalue())
             self.assertIsNone(moves.profile_submission_for_request(entry.controller_request))
             self.assertEqual(next_moves.read_profile_next_moves(), (entry,))
-            capacity.return_value = accounts.ProfileAccountCapacity("codex2", (choice,))
+            ready = accounts.ProfileAccountCapacity("codex2", (choice,))
+            unavailable = accounts.ProfileAccountCapacity("", ())
+            for readings in ([ready, unavailable], [ready, ready, unavailable]):
+                capacity.side_effect = readings
+                with redirect_stderr(io.StringIO()) as errors:
+                    self.assertEqual(accounts.main(["run-queued-profile", entry.id]), 1, errors.getvalue())
+                self.assertIsNone(moves.profile_submission_for_request(entry.controller_request))
+            capacity.side_effect = None
+            capacity.return_value = ready
             read.return_value = replace(reading, rows=(
                 replace(row, read_at=now, weekly_left_percent=65, resets_at=accounts.StatusUnavailable()),))
             self.assertEqual(accounts.main(["run-queued-profile", entry.id]), 0)

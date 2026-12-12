@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, NotRequired, TypedDict, cast
 from uuid import uuid4
 
+from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG
 from scripts.lib import cancellation, file_lock
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.main_push_lock import merge_lock
@@ -892,7 +893,10 @@ def _fetch_queued_commits() -> None:
 
 def claim_group(*, retry_filing: RetryFiling | None = None, destination: tuple[str, str] | None = None,
                 requested: Collection[BatchCommit] = ()) -> Claim | None:
-    """Claim the ready compatible rows in line order."""
+    """Claim the ready compatible rows in line order.
+
+    With a destination, the claim reads only the rows of that destination and branch.
+    """
     from scripts.production import merge_group_record
 
     _fetch_queued_commits()
@@ -919,8 +923,10 @@ def claim_group(*, retry_filing: RetryFiling | None = None, destination: tuple[s
                         refusals[entry.row] = claim
                 elif not _bump_owns(pending, *_target(row)[:2], claim.entry.row):
                     eligible.append((row, claim))
-        target = _target(eligible[0][0]) if eligible else ("", "", "")
-        rows = [(row, claim) for row, claim in eligible if _target(row) == target]
+        # Each destination claims its own first eligible rows; a row of another destination holds none of them.
+        candidates = [(row, claim) for row, claim in eligible if destination is None or _target(row)[:2] == destination]
+        target = _target(candidates[0][0]) if candidates else ("", "", "")
+        rows = [(row, claim) for row, claim in candidates if _target(row) == target]
         selected: set[BatchCommit] = {claim.entry.row for _, claim in rows} if destination == target[:2] else set()
         # A requested row that fails its own check stays in the line with its reason. It holds no other row.
         refused = tuple(refusals[request] for request in requested if request not in selected and request in refusals)
@@ -931,7 +937,8 @@ def claim_group(*, retry_filing: RetryFiling | None = None, destination: tuple[s
             if refused:
                 raise Refusal("; ".join(refused))
             return None
-        if recovery := _recoverable_group(groups):
+        # A group of another destination does not hold this claim (List 2467).
+        if recovery := _recoverable_group(groups, target[:2]):
             raise Refusal(f"Run group {recovery.group_id} before claiming another group.")
         members: list[merge_group_record.Member] = []
         for row, claim in rows:
@@ -1237,12 +1244,16 @@ def resume_group(group_id: str) -> None:
         write_text_atomic(_resume_path(group), _resume_token(group))
 
 
-def _recoverable_group(groups: dict[str, merge_group_record.GroupRecord]) -> merge_group_record.GroupRecord | None:
+def _recoverable_group(groups: dict[str, merge_group_record.GroupRecord],
+                       destination: tuple[str, str] | None = None) -> merge_group_record.GroupRecord | None:
+    """The first group to run again; with a destination, only a group of that destination and branch."""
     from scripts.production import merge_group_record
 
     running = land_runs.running_lands()
     for group in groups.values():
         if group.step is merge_group_record.Step.DONE or _running(group, running):
+            continue
+        if destination is not None and (group.pinned.production, group.pinned.merge_branch) != destination:
             continue
         hold = group.hold
         if (hold is None or hold.reason is merge_group_record.HoldReason.FILING_FAILED
@@ -1358,6 +1369,29 @@ def take_next(*, retry_filing: RetryFiling | None = None) -> str:
     return claim.group_id if claim is not None else ""
 
 
+def approve_daily_limit_use(group_id: str, words: str, approved_by: str) -> None:
+    """Check and record one approved run of a group outside the AWS daily limit (List 2683).
+
+    Only a production in outside_daily_limit_productions of merge_checkpoint.conf can use the words, and the showrunner
+    of the group's production approves each use. The monthly limit still counts the run.
+    """
+    from scripts.lib import conf
+    from scripts.production import merge_group_record
+
+    group = merge_group_record.load(group_id)
+    production = group.pinned.production
+    # With no key, no production can use the words.
+    allowed: tuple[str, ...] = conf.read("merge_checkpoint").value("outside_daily_limit_productions",
+                                                                   lambda value: tuple(value.split()), default=())
+    if production not in allowed:
+        raise Refusal(f"{OUTSIDE_DAILY_LIMIT_FLAG} applies only to a merge group of {' or '.join(allowed) or 'no production'}; "
+                      + f"group {group_id} merges into {production}.")
+    if approved_by != production:
+        raise Refusal(f"{OUTSIDE_DAILY_LIMIT_FLAG} needs --approved-by {production}: the showrunner of {production} "
+                      + "approves each use.")
+    _ = group.record_daily_limit_use(" ".join(words.split()), approved_by)
+
+
 def run_claim(group_id: str, *, inherited_merge_fd: int | None = None, daily_limit_words: str = "") -> int:
     """Run the saved group, including after the runner reloads its code."""
     from scripts.production import checkpoint_gate, merge_checkpoint, merge_group_record
@@ -1469,6 +1503,11 @@ def parser() -> argparse.ArgumentParser:
     for name, help_text in (("run-group", "run the saved group"), ("resume-group", "request a search limit resume")):
         subcommand = commands.add_parser(name, help=help_text)
         _ = subcommand.add_argument("group_id")
+        if name == "run-group":
+            _ = subcommand.add_argument(OUTSIDE_DAILY_LIMIT_FLAG, dest="daily_limit_words", default="",
+                                        help="nate's words that put the merge tests of the group outside the daily limit")
+            _ = subcommand.add_argument("--approved-by", default="",
+                                        help="the showrunner of the group's production, who approves this use")
     _ = commands.add_parser("list", help="print the line")
     return root
 
@@ -1488,6 +1527,7 @@ class Arguments(argparse.Namespace):
     approved_by: str | None = None
     by: str = ""
     group_id: str = ""
+    daily_limit_words: str = ""
     first: bool = False
     before: str | None = None
 
@@ -1521,7 +1561,9 @@ def main(argv: list[str] | None = None) -> int:
             case "resume-group":
                 resume_group(args.group_id)
             case "run-group":
-                return run_claim(args.group_id)
+                if args.daily_limit_words.strip():
+                    approve_daily_limit_use(args.group_id, args.daily_limit_words, args.approved_by or "")
+                return run_claim(args.group_id, daily_limit_words=args.daily_limit_words)
             case _:
                 print(listing())
     except (Refusal, CheckpointRefusal, OSError, ValueError, KeyError, TypeError) as error:

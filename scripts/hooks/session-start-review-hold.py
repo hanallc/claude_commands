@@ -16,6 +16,24 @@ from scripts.message import review_hold
 from scripts.production import staff
 
 
+def previous_session_for_clear(payload: dict[str, object], record: staff.StaffSnapshot, session: str) -> str:
+    if payload.get("source") != "clear" or payload.get("native_family") == "codex":
+        return ""
+    from scripts.hooks import staff_session_identity
+
+    try:
+        handoff = staff_session_identity.prove(payload, os.environ)
+    except (OSError, ValueError, staff.StaffRefused, staff.StaffNotFound):
+        return ""
+    if handoff.old_id == handoff.new_id or handoff.new_id != session:
+        return ""
+    before = record.by_current_session(handoff.old_id)
+    after = record.by_current_session(session)
+    if before is not None and after is not None and before.id != after.id:
+        return ""
+    return handoff.old_id
+
+
 def main() -> None:
     payload = cast(dict[str, object], json.load(sys.stdin))
     session = payload.get("session_id")
@@ -37,27 +55,23 @@ def main() -> None:
                 review_hold.start_director_batch_release(row.id)
         except OSError as error:
             print(f"director group: {error}", file=sys.stderr)
-    review_hold.sweep_legacy_reviews(lambda: record)
-    previous_session = ""
-    if payload.get("source") == "clear" and payload.get("native_family") != "codex":
-        from scripts.hooks import staff_session_identity
-
-        try:
-            handoff = staff_session_identity.prove(payload, os.environ)
-            if handoff.old_id != handoff.new_id:
-                previous_session = str(handoff.old_id)
-        except (OSError, ValueError, staff.StaffRefused, staff.StaffNotFound):
-            pass
-    review_hold_delivery.migrate_legacy_review(record, session, previous_session=previous_session)
-    key = review_hold_delivery.key_in(record, session)
-    if isinstance(key, review_hold_delivery.NoProducerBatchKey) and previous_session:
-        key = review_hold_delivery.key_in(record, previous_session)
+    previous = previous_session_for_clear(payload, record, session)
+    member = row or (record.by_current_session(previous) if previous else None)
+    if previous and member is not None:
+        _ = review_hold.remember_legacy_hold_owner(member.id, previous)
+    key = review_hold_delivery.key_in(record, member.current_session if member is not None else session)
     if isinstance(key, review_hold.BatchRecipientKey):
-        review_hold.deliver_at_session_start(key)
+        review_hold.deliver_at_session_start(key, session=session, previous_session=previous)
+    elif previous:
+        keys = review_hold.direct_review_keys(session, member, previous_session=previous)
+        if any(review_hold.has_saved_review(key) for key in keys):
+            review_hold.start_legacy_review_release(session, previous_session=previous)
+    else:
+        review_hold_delivery.release_saved_review(record, session)
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, staff.StaffRefused) as error:
+    except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused) as error:
         print(f"producer batch: {error}", file=sys.stderr)

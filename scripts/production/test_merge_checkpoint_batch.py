@@ -566,6 +566,8 @@ with open(sys.argv[1], "a") as lock:
                           else "publication exited 23")
                 report = f"change review: failed — {review}: {reason}"
                 self.assertIn(report, failed.stdout)
+                self.assertIn(f"{reason}; {merge_checkpoint.PUBLICATION_RETRY}", failed.stdout)
+                self.assertNotIn("resend the checkpoint", failed.stdout)
                 self.assertLess(failed.stdout.index("publisher output"), failed.stdout.index(report))
                 self.assert_entries_added(review, *self.git("rev-list", "--first-parent", "-n", "2", "HEAD").split())
                 completed = self.checkout / self.git("rev-parse", "--git-path", "checkpoint-completed")
@@ -1087,20 +1089,58 @@ raise SystemExit(1)
         self.assertEqual(self.git("rev-parse", "production^2", cwd=self.origin), commit)
 
     def test_docs_only_batch_pushes_without_tests(self) -> None:
+        self.production_doc(merge_tests_line="- **Merge tests:** `missing-checkpoint-gate`")
         alpha = self.checkpoint("docs/plans/alpha.md", "# Plan\n")
-        beta = self.beta_checkpoint("docs/as-built/beta.md", "# As built\n")
+        beta = self.beta_checkpoint("doc/README.md", "# As built\n")
         main = self.push_main_change("scripts/main.py", "VALUE = 1\n")
         rows = [self.batch_line("alpha", "2", alpha), self.batch_line("beta", "2", beta)]
 
         result = self.land_batch(rows)
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(result.stdout.count("test: skipped — docs-only (2 Markdown paths no test names)"), 1)
+        self.assertEqual(result.stdout.count("test: skipped — docs-only (2 Markdown files)"), 1)
         self.assertEqual(self.events("checkpoint-test"), [])
         tip = self.git("rev-parse", "production", cwd=self.origin)
         for commit in (alpha, beta, main):
             self.assertEqual(self.git("merge-base", commit, tip), commit)
         self.assertFalse(self.batch_record().exists())
+
+    def test_a_missing_batch_test_program_records_a_failure_for_each_row(self) -> None:
+        self.production_doc(merge_tests_line="- **Merge tests:** `missing-checkpoint-gate`")
+        published = self.git("rev-parse", "production", cwd=self.origin)
+        alpha = self.checkpoint()
+        beta = self.beta_checkpoint("src/beta.txt", "Beta change\n")
+
+        result = self.land_batch([self.batch_line("alpha", "2", alpha), self.batch_line("beta", "2", beta)])
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("test: failed — Merge tests entry `missing-checkpoint-gate`", result.stdout)
+        self.assertIn("send alpha:", result.stdout)
+        self.assertIn("send beta:", result.stdout)
+        with patch.dict("os.environ", self.env):
+            records = land_runs.last_results()
+        for checkpoint in (alpha, beta):
+            record = records[checkpoint]
+            self.assertEqual((record["landed"], record["step"], record["state"]), (False, "test", "failed"))
+            self.assertIn("missing-checkpoint-gate", record["detail"])
+        self.assertFalse(self.batch_record().exists())
+        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), published)
+
+    def test_as_built_batch_with_a_markdown_symlink_runs_no_tests(self) -> None:
+        path = "docs/as-built/alpha.md"
+        link = self.unit / path
+        link.parent.mkdir(parents=True)
+        link.symlink_to("../../README.md")
+        _ = self.git("add", path, cwd=self.unit)
+        _ = self.git("commit", "-m", "docs(alpha): as-built", cwd=self.unit)
+        alpha = self.git("rev-parse", "HEAD", cwd=self.unit)
+        _ = self.git("push", "origin", "alpha-branch", cwd=self.unit)
+
+        result = self.land_batch([self.batch_line("alpha", "2", alpha, "--as-built")])
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.events("checkpoint-test"), [])
+        self.assertIn("test: ok — shrink and as-built have no package tests", result.stdout)
 
     def test_a_stale_batch_with_a_pruned_checkpoint_allows_new_rows(self) -> None:
         tree = self.git("rev-parse", "HEAD^{tree}")
@@ -1782,7 +1822,7 @@ if "--validate-only" in args:
                 def test_then_move_main(
                         reference: merge_checkpoint.MergeRequest, paths: tuple[str, ...],
                         requests: Iterable[merge_checkpoint.MergeRequest],
-                        paths_for_row: Callable[[merge_checkpoint.MergeRequest], tuple[str, ...]],
+                        paths_for_row: Callable[[merge_checkpoint.MergeRequest], tuple[str, ...] | None],
                         log: Path, rollback: merge_checkpoint.BatchGateRun,
                 ) -> str:
                     result = test(reference, paths, requests, paths_for_row, log, rollback)
@@ -1853,13 +1893,15 @@ if "--validate-only" in args:
                 self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), pushed)
 
     def test_retained_batch_with_a_docs_first_row_reports_a_red_retest_for_all_rows(self) -> None:
-        for kind, path in self.batch_cases((("--shrink", "docs/plans/alpha.md"),
+        for kind, path in self.batch_cases((("", "doc/README.md"),
+                                            ("--shrink", "docs/plans/alpha.md"),
                                             ("--as-built", "docs/as-built/alpha.md"))):
             with self.subTest(kind=kind):
                 start = self.git("rev-parse", "HEAD")
                 alpha = self.checkpoint(path, "Phase 2 is complete\n")
                 beta = self.beta_checkpoint("src/beta.txt", "beta change\n")
-                rows = [self.batch_line("alpha", "2", alpha, kind), self.batch_line("beta", "2", beta)]
+                flags = (kind,) if kind else ()
+                rows = [self.batch_line("alpha", "2", alpha, *flags), self.batch_line("beta", "2", beta)]
                 with (patch.object(merge_checkpoint, "publish_checkpoint", side_effect=KeyboardInterrupt),
                       self.assertRaises(KeyboardInterrupt)):
                     _ = self.land_batch(rows)
@@ -2992,6 +3034,19 @@ class MergeGroupBatchTests(GroupBatchFixture):
         self.assert_group_entries(alpha, beta)
         self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.MERGED)
 
+    def test_docs_only_group_skips_missing_merge_test_program(self) -> None:
+        self.production_doc(merge_tests_line="- **Merge tests:** `missing-checkpoint-gate`", change_review=self.review)
+        alpha = self.row("alpha", 1, path="docs/alpha.md")
+        beta = self.row("beta", 2, path="doc/README.md")
+
+        with self.gate(lambda _: self.red("unexpected test")):
+            result = self.batch(alpha, beta)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("test: skipped — docs-only (2 Markdown files)", result.stdout)
+        self.assertEqual(self.gates, [])
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.MERGED)
+
     def invoke_group_reload_image(self, script: str) -> subprocess.CompletedProcess[str]:
         installed = self.root / "installed"
         source = str(code_pin.CODE_ROOT)
@@ -3468,6 +3523,19 @@ if not changed.exists():
         self.assertEqual(result.returncode, 1, self.last_batch_output)
         self.assertEqual(self.group().group_id, held.group_id)
         self.assert_input_refusal_returns_only_beta(alpha, beta, delta)
+
+    def test_saved_refusal_does_not_return_a_row_whose_line_was_corrected(self) -> None:
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2, names_item=False)
+        delta = self.row("delta", 3)
+        with self.gate(lambda _: self.red()):
+            held = self.save_legacy_merge_record_hold(alpha, beta, delta)
+            result = self.batch(alpha, GroupRow(beta.unit, beta.commit, beta.item, beta.path, True), delta)
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        group = self.group()
+        self.assertEqual(group.group_id, held.group_id)
+        self.assertFalse(group.returns)
+        self.assertEqual([member.outcome for member in group.members], [merge_bisect.Outcome.MERGED] * 3)
 
     def test_saved_group_completes_a_row_already_on_main_and_merges_the_rest(self) -> None:
         alpha = self.row("alpha", 1)

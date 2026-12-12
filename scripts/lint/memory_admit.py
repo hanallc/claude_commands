@@ -14,6 +14,7 @@ import json
 import math
 import mmap
 import os
+from statistics import median
 import subprocess
 import sys
 import uuid
@@ -53,6 +54,7 @@ from scripts.lib.test_phase import (
 )
 
 from scripts.buildlog import record, store
+from scripts.production import land_runs, staff
 
 
 from scripts.build_queue.admission_records import (
@@ -1575,8 +1577,6 @@ class WaiterAdmission:
     run_limit_line: HeldByRunLimit | NotHeldByRunLimit = NotHeldByRunLimit()
 
 
-
-
 def queue_life_identity(row: Waiter) -> QueueLifeIdentity:
     """Identify one logical step across its reservation intervals."""
     return {"pid": row["pid"], "start_time": row["start_time"], "since": row["since"], "unit": "",
@@ -1701,6 +1701,9 @@ class MemoryWaitIncomplete:
     """A later admission has no recorded token return time."""
 
 
+LandingHistoryMark = Literal["landing", "ordinary", "unmarked"]
+
+
 @dataclass(frozen=True)
 class QueueStepLifetime:
     pid: int
@@ -1712,6 +1715,9 @@ class QueueStepLifetime:
     token_gaps: tuple[QueueTokenGap, ...]
     end: ReservationEnded | LeftQueue | StepStillOpen
     memory_wait_s: float | MemoryWaitIncomplete
+    session_id: str = ""
+    unit: str = ""
+    landing_merge: LandingHistoryMark = "unmarked"
 
 
 def read_queue_lifetimes(directory: Path) -> tuple[QueueStepLifetime, ...]:
@@ -1722,6 +1728,8 @@ def read_queue_lifetimes(directory: Path) -> tuple[QueueStepLifetime, ...]:
         return ()
     grouped: dict[tuple[int, str, float], list[dict[str, object]]] = {}
     for event in events:
+        if event.get("kind") not in ("admitted", "ended", "left", "token_gap"):
+            continue
         pid, start, since = event.get("pid"), event.get("start_time"), event.get("since")
         if type(pid) is not int or not isinstance(start, str) or type(since) not in (int, float):
             continue
@@ -1734,13 +1742,23 @@ def read_queue_lifetimes(directory: Path) -> tuple[QueueStepLifetime, ...]:
         intervals: dict[str, ReservationInterval] = {}
         gaps: list[QueueTokenGap] = []
         end: ReservationEnded | LeftQueue | StepStillOpen = StepStillOpen()
-        step, repo = "", ""
+        step, repo, session, unit = "", "", "", ""
+        landing_merge: LandingHistoryMark = "unmarked"
+        # Use the first admission or departure to classify the original queue wait.
+        for row in rows:
+            if row.get("kind") in ("admitted", "left"):
+                mark = row.get("landing_merge")
+                if isinstance(mark, bool):
+                    landing_merge = "landing" if mark else "ordinary"
+                break
         # The append path preserves event order, including equal timestamps.
         for row in rows:
             try:
                 kind = row.get("kind")
                 step = str(row.get("step", step))
                 repo = str(row.get("repo", repo))
+                session = str(row.get("session_id") or session)
+                unit = str(row.get("unit") or unit)
                 if kind == "admitted":
                     admitted = cast(AdmittedEvent, codec.parse_snapshot_value(row, AdmittedEvent))
                     reservation = admitted["reservation_id"]
@@ -1781,7 +1799,8 @@ def read_queue_lifetimes(directory: Path) -> tuple[QueueStepLifetime, ...]:
             wait = max(0.0, end.ended_at - since)
         else:
             wait = MemoryWaitIncomplete()
-        steps.append(QueueStepLifetime(pid, start, since, step, repo, ordered, tuple(gaps), end, wait))
+        steps.append(QueueStepLifetime(pid, start, since, step, repo, ordered, tuple(gaps), end, wait,
+                                       session, unit, landing_merge))
     return tuple(sorted(steps, key=lambda step: (step.since, step.pid, step.start_time)))
 
 
@@ -2394,8 +2413,9 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
     folder_slot_bytes: dict[placement.CargoFolder, int] = {}
     for owner, claim in claims.items():
         folder = inputs.cargo_folders.get(owner)
-        if folder is not None:
-            folder_slot_bytes[folder] = folder_slot_bytes.get(folder, 0) + claim.slot.bytes
+        if folder is None:
+            continue
+        folder_slot_bytes[folder] = folder_slot_bytes.get(folder, 0) + claim.slot.bytes
     first_folder_wait: Waiter | NoWaiter = NoWaiter()
     first_held: RankedWaiter | NoWaiter = NoWaiter()
     first_held_other_than_gpu: RankedWaiter | NoWaiter = NoWaiter()
@@ -2664,11 +2684,13 @@ def admission_pass(inputs: QueueInputs, now: float, policy: AdmissionPolicy) -> 
         local_wait = inputs.local_waits.get(owner)
         holds_place = "gpu_claim" in row
         if isinstance(entry.state, TokenWaitingWaiter) and not isinstance(entry.cargo_folder, placement.CargoFolderWait):
-            reason: WaitReason = entry.state
+            reason = entry.state
         else:
             expired = not holds_place and estimate_expired(row, now, policy)
             if holds_place:
-                cause: HeadCause = gpu_claim_wait_cause(inputs, entry)
+                cause: HeadCause = (queue_order_reason(decision, RecordedQueueIdentities())
+                                    if isinstance(decision.order_hold, HeldBehindHead)
+                                    else gpu_claim_wait_cause(inputs, entry))
             elif (not remote_start_pending and can_use_natedev(row)
                     and isinstance(inputs.build_space, records.BuildSpaceHold)):
                 if expired:
@@ -2712,7 +2734,8 @@ def admission_pass(inputs: QueueInputs, now: float, policy: AdmissionPolicy) -> 
         blocker: BlockingIndex | NoSingleBlocker | BlockerNotRequested = BlockerNotRequested()
         if owner in inputs.blockers_for and decision.state == "hold" and isinstance(entry.state, QueuedWaiter):
             if not endings:
-                endings = tuple(admission_pass(inputs_after_steps_end(inputs, frozenset((ended,)), policy), now, policy)
+                endings = tuple(admission_pass(inputs_after_steps_end(inputs, frozenset((ended,)), policy),
+                                    now, policy)
                                 for ended in range(len(inputs.running)))
             blocker = blocking_index(owner, endings)
         holder = records.NoHolder() if holds_place else admission_wait_holder(decision, reason, inputs, resolved.room)
@@ -2823,7 +2846,9 @@ def queue_read_from(inputs: QueueInputs, policy: AdmissionPolicy) -> QueueRead:
 
 def queue_read_from_pass(inputs: QueueInputs, policy: AdmissionPolicy,
                          result: PassResult) -> QueueRead:
-    ordered = ranked_queue_waiters(inputs)
+    paths = {records.waiter_owner(row): path for path, row in inputs.ordered}
+    ordered = [(paths[owner], rank_waiter(entry.waiter, inputs.waiter_orders[owner]))
+               for entry in result.policy.walk if (owner := records.waiter_owner(entry.waiter)) in paths]
     candidate = result.policy.queued_head
     identities = RecordedQueueIdentities()
     available = inputs.host.available if isinstance(inputs.host, HostMemory) else 0
@@ -2888,7 +2913,7 @@ def queue_read_from_pass(inputs: QueueInputs, policy: AdmissionPolicy,
         WaitingLine(tuple(line), len(line), sum(item.fits_now for item in line),
                     min((item.waiter.need for item in line), default=0), max((item.waiter.need for item in line), default=0),
                     min((item.waiter.since for item in line), default=inputs.now)),
-        inputs, tuple(row for _, row in ordered), inputs.reservations,
+        replace(inputs, ordered=ordered), tuple(row for _, row in ordered), inputs.reservations,
         inputs.spacing, inputs.priority, room=result.policy.room, policy=policy)
     return QueueRead(view, explanation, ordered)
 
@@ -3052,7 +3077,7 @@ class FinalizationIntents(Protocol):
 def finalize_reservation(path: Path, row: Reservation, outcome: FinalOutcome, now: datetime,
                          status: int | OutcomeNotRecorded = OUTCOME_NOT_RECORDED, *,
                          intents: FinalizationIntents,
-                         end_kind: StepEnd | TokenReturn | HandOff) -> HistoryRecorded | NoHistoryRecorded:
+                         end_kind: StepEnd | TokenReturn | HandOff, landing_merge: bool = False) -> HistoryRecorded | NoHistoryRecorded:
     """Save the peak before removing evidence; the service owns reservation state."""
     maximum = path.with_suffix(".max")
     history_path = path.parent / "anon_peaks.jsonl"
@@ -3135,7 +3160,8 @@ def finalize_reservation(path: Path, row: Reservation, outcome: FinalOutcome, no
                          else HandOff() if intent.get("end_kind") == "handoff" else StepEnd()),
             "peak": PeakSampled(intent["peak"]) if intent["peak"] > 0 else NoPositiveSample(),
         }
-        append_queue_time(path.parent, cast(dict[str, object], codec.snapshot_value(event)), ended_at)
+        append_queue_time(path.parent, {**cast(dict[str, object], codec.snapshot_value(event)),
+                                       "landing_merge": landing_merge}, ended_at)
     maximum.unlink(missing_ok=True)
     path.with_suffix(".wave").unlink(missing_ok=True)
     if row["sidecar"]:
@@ -3148,6 +3174,36 @@ def finalize_reservation(path: Path, row: Reservation, outcome: FinalOutcome, no
                 pass
     intents.clear(row)
     return result
+
+
+def landing_wait_report(directory: Path, since: float) -> str:
+    """Summarize completed memory waits for the selected queue arrivals."""
+    try:
+        members = staff.local_snapshot()
+    except staff.StaffUnreadable:
+        members = staff.StaffSnapshot(())
+    landing: list[float] = []
+    before: list[float] = []
+    unit: list[float] = []
+    for step in read_queue_lifetimes(directory):
+        wait = step.memory_wait_s
+        if step.since < since or isinstance(wait, MemoryWaitIncomplete):
+            continue
+        if step.landing_merge == "landing":
+            landing.append(wait)
+            continue
+        staff_chain = tuple(land_runs.session_staff_chain(members, step.session_id))
+        if (step.landing_merge == "unmarked" and step.step == "gate"
+                and any(member.id == land_runs.NATEMERGE_STAFF_ID for member in staff_chain)):
+            before.append(wait)
+        elif step.unit or any(member.kind == "unit" for member in staff_chain):
+            unit.append(wait)
+    lines = ["Group\tCount\tMedian (s)\tMax (s)"]
+    for group, waits in (("Pre-merge tests", landing), ("Pre-merge tests before (by session)", before), ("Unit steps", unit)):
+        stats = f"{median(waits):.1f}\t{max(waits):.1f}" if waits else "-\t-"
+        lines.append(f"{group}\t{len(waits)}\t{stats}")
+    lines.append("The report excludes older sessions for unmarked pre-merge tests.")
+    return "\n".join(lines)
 
 
 def main() -> None:

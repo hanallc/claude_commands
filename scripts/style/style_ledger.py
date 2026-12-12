@@ -3381,6 +3381,8 @@ class Ledger:
             _ = self._connection.execute(
                 "CREATE INDEX IF NOT EXISTS proposal_completion ON held_findings(proposal,state) "
                 + "WHERE proposal<>'' AND state<>'withdrawn'")
+            _ = self._connection.execute(
+                "CREATE INDEX IF NOT EXISTS proposal_findings_order ON held_findings(proposal,created_at,finding_id)")
             self._connection.commit()
             if access == LedgerAccess.HELD_CORRECTION_PREVIEW:
                 _ = self._connection.execute("PRAGMA query_only=ON")
