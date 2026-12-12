@@ -3904,6 +3904,46 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertFalse((key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)).exists())
         self.assertEqual(self.relayed, [])
 
+    def queue_director_group_for_a_stopped_director(self) -> tuple[staff.StaffRow, str]:
+        at = self.director_batch()
+        _, batch, _ = self.pending_director_group(at, ready=True)
+        member = self.staff_rows["recipient"]
+        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=41)),
+              mock.patch.object(review_hold, "start_kept_delivery")):
+            result = send.release_director_batch("recipient", stopped=True)
+        self.assertEqual(result.outcome, "queued", result.detail)
+        return member, batch.receipt
+
+    def test_a_queued_director_group_is_sent_at_the_next_unlock(self) -> None:
+        member, receipt = self.queue_director_group_for_a_stopped_director()
+        [entry] = self.kept_entries(member)
+        self.assertEqual(entry["key"], receipt)
+        self.assertTrue(review_hold.kept_marker(member.id).exists())
+        self.assertEqual(self.relayed, [])
+        with mock.patch.object(review_hold, "start_kept_delivery"):
+            self.assertEqual(send.deliver_kept(member.id), 0)
+        [message] = self.relayed
+        self.assertIn("Original report.", message.text)
+        self.assertEqual(self.kept_entries(member), [])
+        self.assertFalse(review_hold.kept_marker(member.id).exists())
+        with mock.patch.object(review_hold, "start_kept_delivery"):
+            self.assertEqual(send.deliver_kept(member.id), 0)
+        self.assertEqual(len(self.relayed), 1)
+
+    def test_a_queued_director_group_waits_while_the_director_is_not_live(self) -> None:
+        member, _ = self.queue_director_group_for_a_stopped_director()
+        starts: list[staff.StaffId] = []
+        with (mock.patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
+              mock.patch.object(review_hold, "start_kept_delivery", side_effect=starts.append),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(send.deliver_kept(member.id), send.EXIT["failed"])
+        self.assertIn("the director's session is not live", errors.getvalue())
+        # The mark returns after the unlock, so the run starts no new run of its own.
+        self.assertEqual(starts, [])
+        self.assertTrue(review_hold.kept_marker(member.id).exists())
+        self.assertEqual(self.relayed, [])
+        self.assertEqual(len(self.kept_entries(member)), 1)
+
     def check_director_claim_expires(self, key: review_hold.BatchRecipientKey,
                                      batch: review_hold.ReservedMessageBatch, at: datetime) -> None:
         before = len(self.relayed)
