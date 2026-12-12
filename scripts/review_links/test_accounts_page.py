@@ -816,7 +816,7 @@ class AccountsPageTests(unittest.TestCase):
             self.test_pilot_preview_lists_live_members_of_the_role.__name__,
             self.test_live_role_move_keeps_the_test_scope.__name__,
             self.test_worker_role_preview_lists_only_its_live_members.__name__,
-            self.test_empty_pilot_roster_opens_the_shared_form.__name__,
+            self.test_empty_pilot_roster_keeps_next_on_the_account_form.__name__,
             self.test_reopen_after_a_family_switch_reads_the_new_profile.__name__,
             self.test_changed_profile_submits_each_when_choice.__name__,
             self.test_lost_now_result_blocks_scheduling_until_the_same_request_returns.__name__,
@@ -6092,29 +6092,35 @@ window.fetch=async(path,options)=>{
         self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
-    def test_empty_pilot_roster_opens_the_shared_form(self) -> None:
+    def test_empty_pilot_roster_keeps_next_on_the_account_form(self) -> None:
         probe = r"""<script>
 (async()=>{
  const failures=[];
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
  try{
-  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
   const dialog=document.querySelector('[data-move-dialog]'),field=selector=>dialog.querySelector(selector);
   const next=document.querySelector('[data-next-button][data-move-group=units]');
+  next.click();
+  if(!dialog.open || dialog.hasAttribute('data-profile-mode'))
+   failures.push('Next opens the account form before pilot data loads.');
+  field('[name=target][value=claude2]').click();field('[name=when][value=now]').click();
+  field('[data-move-submit]').click();await flush();
+  if(dialog.open || JSON.stringify(accountPosts.at(-1))!==JSON.stringify({group:'units',move_now:'claude2'}) || requests.length)
+   failures.push('Next sends the account request.');
+  releaseMoveData();await flush();
   const move=document.querySelector('[data-pilot-role=unit] [data-move-profile-entry]');
-  for(const button of [next,move]){
-   button.click();
-   if(!dialog.open || !dialog.hasAttribute('data-profile-mode') ||
-      field('[data-pilot-model]').value!=='claude-opus-5-5' ||
-      field('[data-move-preview-count]').textContent!=='0 test members' ||
-      field('[data-move-preview-rows]').childElementCount)
-    failures.push('Open the shared form with an empty member list.');
-   field('[data-move-cancel]').click();
-  }
+  move.click();await flush();
+  if(!dialog.open || !dialog.hasAttribute('data-profile-mode'))
+   failures.push('Role Move opens the profile form.');
+  if(field('[data-pilot-model]').value!=='claude-opus-5-5')
+   failures.push('Role Move shows the current model.');
+  if(field('[data-move-preview-rows]').childElementCount)
+   failures.push('Role Move has an empty preview.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
 </script>"""
-        page = self.pilot_form_fixture(empty_units=True)
+        page = self.pilot_form_fixture(empty_units=True, delay_move_data=True)
         self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")

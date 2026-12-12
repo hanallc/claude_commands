@@ -1,26 +1,44 @@
 """Check pilot launch, continuation, and Accounts contracts with private state."""
 from __future__ import annotations
 
+from contextlib import ExitStack, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timezone
+import io
 import json
 import os
+import re
+import shlex
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 from typing import cast, override
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 from uuid import uuid4
 
 from scripts.accounts import accounts, moves, role_map, session_state
-from scripts.agents import member_launch, remote, restart, stop_resume
+from scripts.agents import member_launch, remote, restart, shutdown, shutdown_record, stop_resume
+from scripts.astra import astra_work, design_roles
+from scripts.astra.design_role_test_support import write_empty_binding_record
+from scripts.direct import assign
+from scripts.hooks import codex_hooks
+from scripts.hooks.test_codex_hooks import STUB
+from scripts.agents.test_catch_up import claude_record, codex_item, codex_message
 from scripts.herdr import herdr, pane_launch, worker_panes
-from scripts.lib import session_folder
+from scripts.herdr.herdr_types import HerdrFailure
+from scripts.lib import conf, conf_fixture, models_registry, session_folder
 from scripts.lib.test_models_registry import write_registry
-from scripts.production import staff, worker_admission
-from scripts.review_links import accounts_page
+from scripts.production import staff
+from scripts.production.cli_fixture import invoke_cli
+from scripts.production.staff_test_support import fixture_runtime_id
+from scripts.review_links import accounts_page, console
 from scripts.review_links.setting_controls_test_support import MODEL_CONFIG_FIXTURE
-from scripts.whoami import agent_accounts, quota_state, run_out
+from scripts.whoami import agent_accounts, note_file, quota_state, run_out
+
+
+SCRIPTS = Path(__file__).resolve().parents[1]
 
 
 class RoleFamilyPilotTests(unittest.TestCase):
@@ -40,9 +58,25 @@ class RoleFamilyPilotTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         config = self.root / "config"
         config.mkdir()
+        _ = (config / "build_folders.conf").write_text(f"roots.build={self.root / 'build'}\n"
+            + f"roots.session={self.root / 'sessions'}\n" + f"roots.system={self.root / 'tmp'}\n"
+            + "# range: 0.001..\nlocks.probe_wait_seconds=2\n"
+            + "# range: 0.001..\nlocks.probe_retry_seconds=0.01\n", encoding="utf-8")
+        conf_fixture.write_session_retries_fixture(config)
+        _ = (config / "catch_up.conf").write_text(
+            "".join(f"# whole: 1..\n{key}={value}\n" for key, value in
+                    (("blocks", 2), ("message_chars", 4000), ("tool_chars", 500), ("window_bytes", 4096))),
+            encoding="utf-8")
+        _ = (config / "direct.conf").write_text(
+            "# range: 0..1\nworker_split_ratio=0.5\n# range: 1..60\npane_agent_start_seconds=1\n", encoding="utf-8")
         self.staff_file = self.root / "staff.json"
         self.registry = config / "models.conf"
-        routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1", showrunners="claude1"), "codex2")
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1", showrunners="claude1", producers="claude1"),
+                                  "codex2")
+        account_state = self.root / ".local/state/accounts"
+        account_state.mkdir(parents=True)
+        _ = (account_state / "groups.json").write_text(json.dumps(routes.groups), encoding="utf-8")
+        _ = (account_state / "accounts.json").write_text(json.dumps({"workers": routes.workers}), encoding="utf-8")
         _ = write_registry(self.registry, {"roles": {
             "design_reviewer": "claude:sonnet:medium", "worker.review": "codex:sol:high",
         }}, base_text=MODEL_CONFIG_FIXTURE)
@@ -91,30 +125,42 @@ status.accounts.age_limit_seconds=45
 """, encoding="utf-8")
         _ = (config / "user_zone.conf").write_text("zone=UTC\n", encoding="utf-8")
         _ = (config / "machines.conf").write_text("aliases=natedev mac\n", encoding="utf-8")
+        _ = (config / "staff.conf").write_text(
+            "producer_workspace=pilot-producers\n" + "# range: 1..\ndelivery_receipt_days=1\n", encoding="utf-8")
         _ = (config / "statusline.conf").write_text("", encoding="utf-8")
-        for folder in (".claude1", ".codex", ".codex2", "unit", "run"):
+        for folder in (".claude", ".claude1", ".codex", ".codex2", "unit", "run", "bin", "tmp", "sessions", "proc"):
             (self.root / folder).mkdir()
+        (self.root / "repository/config").mkdir(parents=True)
+        (self.root / ".claude/scripts").symlink_to(SCRIPTS, target_is_directory=True)
         _ = (self.root / ".codex/models_cache.json").write_text(json.dumps({"models": [
             {"slug": "gpt-6.2-astra", "visibility": "list", "supported_reasoning_levels": [{"effort": "xhigh"}]},
             {"slug": "gpt-6.2-sol", "visibility": "list", "supported_reasoning_levels": [{"effort": "high"}]},
         ]}), encoding="utf-8")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "HOME": str(self.root), "PATH": os.environ.get("PATH", os.defpath),
+            "DESIGN_ROLES_STATE": str(self.root / "held-designs"),
             "CONF_DIR": str(config), "STAFF_FILE": str(self.staff_file),
             "MODELS_CONFIG_FILE": str(self.registry), "MODELS_CONFIG_PUBLISH": "0", "MODELS_CONFIG_TIER_ONLY": "1",
             "XDG_STATE_HOME": str(self.root / "state"), "SHUTDOWN_STATE_DIR": str(self.root / "shutdown"),
             "REVIEW_LINKS_ROOT": str(self.root / "review"), "SESSION_TEMP_ROOT": str(self.root / "sessions"),
             "CODEX_HOME": str(self.root / ".codex2"), "CLAUDE_CONFIG_DIR": str(self.root / ".claude1"),
+            "CLAUDE_PYTHON": sys.executable, "TMPDIR": str(self.root / "tmp"), "GIT_CONFIG_NOSYSTEM": "1",
+            "PYTHONDONTWRITEBYTECODE": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+            "VERIFY_SCRIPT_PIN": str(SCRIPTS.parent), "VERIFY_SCRIPT_REPO": str(self.root / "repository"),
+            "VERIFY_PROC_ROOT": str(self.root / "proc"), "DEVTOOLS_TEST_LIVE_BUILD_ROOT": str(self.root / "host-build"),
+            "SESSION_FORMER_ROOT": str(self.root / "former-sessions"),
         }, clear=True)))
-        _ = self.enterContext(patch.object(remote, "local_machine", return_value="natedev"))
+        _ = self.enterContext(patch.object(tempfile, "tempdir", str(self.root / "tmp")))
+        _ = self.enterContext(patch.object(design_roles, "designer_instructions", return_value="Read the pilot brief."))
+        _ = self.enterContext(patch.object(conf, "_read_repository", side_effect=AssertionError("Repository config read.")))
         _ = self.enterContext(patch.object(role_map, "is_role_map_host", return_value=True))
         _ = self.enterContext(patch.object(role_map, "read_role_map", return_value=routes))
         _ = self.enterContext(patch.object(accounts, "read_authoritative_role_map", return_value=routes))
         _ = self.enterContext(patch.object(moves, "store_file", return_value=self.root / "moves.jsonl"))
         _ = self.enterContext(patch.object(run_out, "READINGS_LOG", self.root / "readings.jsonl"))
-        self.unit = replace(self.unit, worktree=staff.PresentWorktree("natedev", self.root / "unit"),
+        self.unit = replace(self.unit, worktree=staff.PresentWorktree(remote.local_machine(), self.root / "unit"),
                             home=staff.SessionHome(self.root / ".claude1"), run=staff.OpenRun(self.root / "run"),
-                            ownership=staff.RecordedOwnership(1, "claude", "natedev"))
+                            ownership=staff.RecordedOwnership(1, "claude", remote.local_machine()))
         self.write_staff(self.unit)
 
     def write_staff(self, unit: staff.StaffRow, *workers: staff.StaffRow) -> None:
@@ -155,7 +201,7 @@ status.accounts.age_limit_seconds=45
         self.assertEqual((launch.account.label, launch.model, launch.effort), ("codex2", "gpt-6.2-astra", "xhigh"))
         self.assertEqual(launch.arguments(), ["--model", "gpt-6.2-astra", "-c", 'model_reasoning_effort="xhigh"'])
         published = replace(self.unit, home=staff.SessionHome(self.root / ".codex2"),
-                            ownership=staff.RecordedOwnership(1, "codex", "natedev"))
+                            ownership=staff.RecordedOwnership(1, "codex", remote.local_machine()))
         self.write_staff(published)
         page = self.accounts_page((published, "units", accounts.ObservedSessionModel(launch.model, launch.effort)))
         self.assert_model(page, published, launch.model, launch.effort, "units")
@@ -180,8 +226,8 @@ status.accounts.age_limit_seconds=45
         self.assertEqual((review.settings.kind, review.settings.model, review.settings.effort),
                          ("claude", "sonnet", "medium"))
         self.assertEqual(design_arguments[design_arguments.index("-C") + 1], str(design_dir))
-        self.assertNotIn("resume", design_arguments)
-        self.assertNotIn("--resume", review_arguments)
+        self.assert_fresh_launch("codex", design_arguments)
+        self.assert_fresh_launch("claude", review_arguments)
         self.assertEqual(review_arguments[review_arguments.index("--permission-mode") + 1], "plan")
         self.assertNotEqual(designer.current_session, reviewer.current_session)
         page = self.accounts_page(
@@ -207,72 +253,583 @@ status.accounts.age_limit_seconds=45
     def document_worker(self, name: str, role: staff.WorkerRole, family: staff.NativeFamily, home: Path) -> staff.StaffRow:
         return staff.StaffRow(staff.StaffId(str(uuid4())), "worker", f"i1716-pilot-{name}", staff.ReportsTo(self.unit.id),
                               current_session=staff.StaffId(str(uuid4())), role=staff.KnownWorkerRole(role),
-                              home=staff.SessionHome(home), ownership=staff.RecordedOwnership(1, family, "natedev"))
+                              home=staff.SessionHome(home), ownership=staff.RecordedOwnership(1, family, remote.local_machine()))
 
-    def test_unit_family_switch_preserves_its_run_and_proves_continuation_once(self) -> None:
-        scope = moves.ProfileMoveScope("units", self.unit.id)
-        target = moves.ProfileMoveTarget("astra", "xhigh")
+    def test_document_roles_use_next_job_profiles_without_inheriting_history(self) -> None:
+        checkout = self.root / "documents"
+        checkout.mkdir()
+        self.install_document_hooks()
+        previous: list[str] = []
+        sessions: set[str] = set()
+        binding = write_empty_binding_record(checkout)
+        original_binding = binding.read_bytes()
+        for role in ("designer", "reviewer"):
+            name = f"i1716-pilot-{role}"
+            settings = ["set-model", role, "opus", "high", "--member", name, "--request-id", uuid4().hex]
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(shutdown.main([*settings, "--dry-run"]), 0)
+            keys = cast(dict[str, object], json.loads(output.getvalue()))
+            preview_id = keys["preview_id"]
+            assert isinstance(preview_id, str)
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(shutdown.main([*settings, "--preview-id", preview_id]), 0)
+            with self.subTest(role=role, family="claude"):
+                self.assert_document_job(checkout, role, name, "claude", previous, sessions)
+
+            fields = dict(action="preview", scope={"profile_key": f"{role}.{name}"},
+                          target={"profile": "codex:astra:xhigh"}, request_id=uuid4().hex)
+            preview = console.accounts_move(console.accounts_move_request(fields))
+            saved = console.accounts_move(console.accounts_move_request(
+                {**fields, "action": "submit", "preview_id": preview["preview_id"]}))
+            self.assertEqual(saved["state"], "saved", saved)
+            with self.subTest(role=role, family="codex"):
+                self.assert_document_job(checkout, role, name, "codex", previous, sessions)
+        self.assertEqual(len(sessions), 4)
+        self.assertEqual(binding.read_bytes(), original_binding)
+
+    def install_document_hooks(self) -> None:
+        binary = self.root / "bin/codex"
+        server = binary.with_name("codex-app-server")
+        _ = server.write_text(STUB.replace("__PYTHON__", sys.executable), encoding="utf-8")
+        server.chmod(0o700)
+        for executable in (binary, binary.with_name("claude")):
+            _ = executable.write_text(f"#!{sys.executable}\n"
+                + "import json, os, sys\nfrom uuid import uuid4\n"
+                + "args = sys.argv[1:]\n"
+                + f"if args[-1:] == ['app-server']: os.execv({str(server)!r}, [{str(server)!r}, *args])\n"
+                + "native = args[args.index('--session-id') + 1] if '--session-id' in args else str(uuid4())\n"
+                + "print(json.dumps([native, args, dict(os.environ), os.getcwd()]))\n", encoding="utf-8")
+            executable.chmod(0o700)
+        herdr_fixture = self.root / "bin/herdr"
+        pane = dict(pane_id="w1:p1", terminal_id="fixture-terminal", workspace_id="w1")
+        panes = json.dumps({"result": {"panes": [pane]}})
+        closed = shlex.quote(str(self.root / "document-pane-closed"))
+        _ = herdr_fixture.write_text("#!/bin/sh\n" + 'case "$*" in\n'
+            + f"  '--session pilot pane list') if test -f {closed}; then printf '%s\\n' '{{\"result\":{{\"panes\":[]}}}}'; "
+            + f"else printf '%s\\n' {shlex.quote(panes)}; fi ;;\n"
+            + f"  '--session pilot pane close w1:p1') : > {closed} ;;\n"
+            + "  *) exit 1 ;;\nesac\n", encoding="utf-8")
+        herdr_fixture.chmod(0o700)
+        managed = self.root / "config/managed-settings.json"
+        _ = managed.write_text("{}\n", encoding="utf-8")
+        system_managed = (Path("/Library/Application Support/ClaudeCode") if sys.platform == "darwin"
+                          else Path("/etc/claude-code")) / "managed-settings.json"
+        read_text = Path.read_text
+
+        def read_settings(path: Path, encoding: str | None = None, errors: str | None = None,
+                          newline: str | None = None) -> str:
+            return read_text(managed if path == system_managed else path, encoding, errors, newline)
+
+        _ = self.enterContext(patch.object(Path, "read_text", new=read_settings))
+        _ = (self.root / "config/copies.conf").write_text(
+            f"remote_registry={self.root / 'copy-mirrors'}\n"
+            + "# range: 0.001..\ngit_timeout_seconds=30\n"
+            + "# range: 0.001..\nguard_timeout_seconds=10\n"
+            + "# whole: 1..\nguard_choice_limit=32\n"
+            + "# whole: 1..\nmax_shell_work=131072\n"
+            + "# whole: 1..\nmax_syntax_depth=32\n"
+            + "allow.copies/copies.py=The fixture allows the copy command.\n", encoding="utf-8")
+        os.environ.update(PATH=f"{binary.parent}{os.pathsep}{os.environ['PATH']}", HERDR_BIN=str(herdr_fixture),
+                          STUB_STATE=str(self.root / "codex-hook-server.json"), CLAUDE_BIN=str(binary.with_name("claude")))
+        self.assertEqual(Path(os.environ["CODEX_HOME"]), self.root / ".codex2")
+        installed = invoke_cli(codex_hooks, codex_hooks.main, ["install"], dict(os.environ), self.root / "unit")
+        self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+
+    def job_hooks(self, settings: Path, event: str, tool: str = "") -> list[str]:
+        config = cast(dict[str, dict[str, list[dict[str, object]]]], json.loads(settings.read_text(encoding="utf-8")))
+        return [handler["command"] for group in config["hooks"][event]
+                if not tool or group.get("matcher") in (tool, "*")
+                for handler in cast(list[dict[str, str]], group["hooks"])]
+
+    def run_job_hook(self, command: str, payload: dict[str, object], launch: herdr.ForegroundLaunch, *,
+                     stop: bool = False) -> subprocess.CompletedProcess[str]:
+        if stop:
+            # Use the Stop handler's synchronous entry point.
+            command += " --handle-hook"
+        result = subprocess.run(["sh", "-c", command], cwd=launch.cwd,
+            env={**os.environ, **launch.process.environment}, input=json.dumps(payload),
+            capture_output=True, text=True, timeout=15, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result
+
+    def assert_document_job(self, checkout: Path, role: staff.DocumentJobRole, profile: str, family: staff.NativeFamily,
+                            previous: list[str], sessions: set[str]) -> None:
         request = uuid4().hex
-        destination = staff.StaffId(str(uuid4()))
-        account = accounts.CodexWorkersAccount("codex2", self.root / ".codex2")
+        job_id = astra_work.document_job_id(self.unit.id, request)
+        folder = astra_work.job_folder(job_id)
+        account: accounts.AccountSelection = (accounts.NamedAccount("claude1", self.root / ".claude1") if family == "claude"
+                                             else accounts.CodexWorkersAccount("codex2", self.root / ".codex2"))
+        home = account.dir if isinstance(account, accounts.NamedAccount) else account.home
+        brief = checkout / f"{request}-brief.md"
+        document = checkout / f"{request}-input.md"
+        plan = checkout / f"{request}-plan.md"
+        paths = checkout / f"{request}-paths"
+        brief_text = f"Private brief for {request}."
+        long_brief = role == "reviewer"
+        brief_body = brief_text + ("\nRead this private fixture.\n" * 1300 if long_brief else "")
+        full_brief = folder / "full-brief.md"
+        document_text = f"Private document for {request}."
+        _ = brief.write_text(brief_body, encoding="utf-8")
+        _ = document.write_text(document_text, encoding="utf-8")
+        _ = paths.write_text(plan.name + "\n", encoding="utf-8")
+        expected_input = astra_work.job_revision(checkout, document.name)
+        reply_text = f"The private job {request} finished."
+        reply = f"{reply_text}\nDONE {job_id}"
+        foreground: list[herdr.ForegroundLaunch] = []
         prompts: list[str] = []
-        receipt = self.root / "continuation.txt"
+        pane: herdr.PaneIdentity = {"pane_id": "w1:p1", "workspace_id": "w1", "terminal_id": "fixture-terminal",
+                                    "session_id": None}
+        closed = self.root / "document-pane-closed"
+        closed.unlink(missing_ok=True)
+        pending = astra_work.document_jobs_root() / "pending" / job_id
+
+        def account_for_job(settings: models_registry.LaunchSettings) -> member_launch.ConfiguredLaunch:
+            self.assertEqual(settings.kind, family)
+            label = note_file.parse_account_label(account.label)
+            assert isinstance(label, note_file.NumberedAccountLabel)
+            return member_launch.ConfiguredLaunch(label, member_launch.ModelId(settings.model), member_launch.Effort(settings.effort))
+
+        shell: dict[str, str] = {}
+
+        def pane_result(*options: str) -> dict[str, object]:
+            if options[:2] == ("pane", "split"):
+                self.assertEqual(options[options.index("--cwd") + 1], str(checkout))
+                for flag, value in zip(options, options[1:]):
+                    if flag == "--env":
+                        key, _, setting = value.partition("=")
+                        shell[key] = setting
+                return {"pane": pane}
+            self.assertEqual(options[:2], ("agent", "get"))
+            if not foreground:
+                raise HerdrFailure("no agent", "agent_not_found")
+            return {"agent": {"agent": family, "terminal_id": pane["terminal_id"], "agent_status": "idle"}}
+
+        def run_native(command: list[str]) -> subprocess.CompletedProcess[str]:
+            started = subprocess.run(command, cwd=checkout, env=shell, capture_output=True, text=True, timeout=15, check=False)
+            self.assertEqual(started.returncode, 0, started.stderr)
+            identity, options, environment, cwd = cast(tuple[str, list[str], dict[str, str], str], json.loads(started.stdout))
+            native = staff.native_id(identity)
+            self.assert_fresh_launch(family, options)
+            self.assertNotEqual(native, self.unit.current_session)
+            self.assertNotIn(native, sessions)
+            self.assertFalse((home / f"{native}.jsonl").exists())
+            self.assertEqual(cwd, str(checkout))
+            self.assertEqual(environment["CLAUDE_CONFIG_DIR" if family == "claude" else "CODEX_HOME"], str(home))
+            self.assertEqual(environment[astra_work.JOB_ENV], str(folder))
+            self.assertEqual(options[options.index("--model") + 1], "opus" if family == "claude" else "gpt-6.2-astra")
+            if family == "claude":
+                self.assertEqual(options[options.index("--session-id") + 1], native)
+                self.assertEqual(options[options.index("--effort") + 1], "high")
+                self.assertEqual(options[options.index("--settings") + 1], str(folder / "job-settings.json"))
+            else:
+                self.assertIn('model_reasoning_effort="xhigh"', options)
+            pane["session_id"] = native
+            process = herdr.NativeAgentProcess(herdr.PaneSessionReport(native), "fixture-start", environment)
+            foreground.append(herdr.ForegroundLaunch(process, 123, cwd, options))
+            return started
+
+        def run_in_pane(selected: str, command: list[str], *, terminal: str = "", exit_marker: str = "") -> None:
+            self.assertEqual(selected, pane["pane_id"])
+            if command[0] == ".":
+                shell.update(source_launch_script(command[1], checkout, shell))
+            else:
+                self.assertEqual((family, terminal), ("claude", pane["terminal_id"]))
+                self.assertTrue(exit_marker)
+                self.assertEqual(command[:3], [str(SCRIPTS / "lib/nix_env.py"), "exec-claude", "--prepared"])
+                self.assertIn(command[command.index("--") + 1], ("claude", str(self.root / "bin/claude")))
+                _ = run_native(command)
+
+        def start_command(argv: list[str], kind: str, selected: str, _timeout: float) -> subprocess.CompletedProcess[str]:
+            self.assertEqual((kind, family, selected), ("codex", "codex", pane["pane_id"]))
+            return run_native([str(self.root / "bin/codex"), *argv[argv.index("--") + 1:]])
+
+        def submit(_pane: str, text: str, *, target: str, on_submission: herdr.TrackedPromptSubmission) -> None:
+            launch = foreground[-1]
+            native = launch.process.current_identity
+            self.assertEqual(target, native)
+            on_submission()
+            inputs = [text, document.read_text(encoding="utf-8")]
+            self.assertEqual(full_brief.is_file(), long_brief)
+            if long_brief:
+                inputs.append(full_brief.read_text(encoding="utf-8"))
+                self.assertIn(brief_body, inputs[-1])
+                if family == "claude":
+                    self.assertIn(f"Read the full job brief in {full_brief}.", text)
+            else:
+                self.assertIn(brief_body, text)
+            if family == "codex":
+                prefix = "model_instructions_file="
+                (value,) = (value.removeprefix(prefix) for flag, value in zip(launch.arguments, launch.arguments[1:])
+                            if flag == "-c" and value.startswith(prefix))
+                context = Path(cast(str, json.loads(value)))
+                self.assertEqual(context, folder / "context.md")
+                inputs.append(context.read_text(encoding="utf-8"))
+                self.assertIn(document_text, inputs[-1])
+                if long_brief:
+                    self.assertIn(brief_body, inputs[-1])
+            for other in previous:
+                for content in inputs:
+                    self.assertNotIn(other, content)
+            prompts.append(text)
+            job = astra_work.read_document_job(folder)
+            self.assertIn(expected_input, job.brief.documents)
+            self.assertEqual(job.brief.plan_paths, (str(plan),) if role == "designer" else ())
+            settings = hook_settings(launch)
+            if family == "claude":
+                (read_hook,) = self.job_hooks(settings, "PreToolUse", "Read")
+                read_result = self.run_job_hook(read_hook, {"cwd": str(checkout), "hook_event_name": "PreToolUse",
+                    "session_id": native, "tool_name": "Read", "tool_input": {"file_path": str(document)}}, launch)
+                self.assertEqual(read_result.stdout, "")
+            for edit in (plan, document):
+                fields: dict[str, object] = {"cwd": str(checkout), "hook_event_name": "PreToolUse", "session_id": native}
+                if family == "claude":
+                    tool = "Write"
+                    fields["tool_input"] = {"file_path": str(edit)}
+                else:
+                    tool = "apply_patch"
+                    fields["tool_input"] = {"command": f"*** Begin Patch\n*** Add File: {edit}\n+Private output\n*** End Patch"}
+                fields["tool_name"] = tool
+                commands = self.job_hooks(settings, "PreToolUse", tool)
+                self.assertTrue(commands)
+                denials: list[str] = []
+                for command in commands:
+                    checked = self.run_job_hook(command, fields, launch)
+                    if checked.stdout:
+                        decision = cast(dict[str, dict[str, str]], json.loads(checked.stdout))["hookSpecificOutput"]
+                        self.assertEqual(decision["permissionDecision"], "deny")
+                        denials.append(decision["permissionDecisionReason"])
+                if role == "designer" and edit == plan:
+                    self.assertEqual(denials, [])
+                    _ = edit.write_text("Private output\n", encoding="utf-8")
+                else:
+                    reason = ("The edit is outside the named plan paths." if role == "designer"
+                              else "This reviewer has read-only access.")
+                    self.assertTrue(any(reason in denial for denial in denials), denials)
+            events = ([
+                {"type": "event_msg", "payload": {"type": "task_started"}},
+                {"type": "event_msg", "payload": {"type": "user_message", "message": text}},
+                {"type": "event_msg", "payload": {"type": "agent_message", "message": reply}},
+                {"type": "event_msg", "payload": {"type": "task_complete"}},
+            ] if family == "codex" else [claude_record(0, "user", text), claude_record(1, "assistant", reply)])
+            _ = (home / f"{native}.jsonl").write_text("".join(json.dumps(row) + "\n" for row in events), encoding="utf-8")
+
+        def hook_settings(launch: herdr.ForegroundLaunch) -> Path:
+            if family == "codex":
+                return Path(launch.process.environment["CODEX_HOME"]) / "hooks.json"
+            (path,) = (value for flag, value in zip(launch.arguments, launch.arguments[1:]) if flag == "--settings")
+            settings = Path(path)
+            self.assertEqual(settings.parent, folder)
+            return settings
+
+        def prepare(cwd: str, env: dict[str, str]) -> herdr.PreparedAgentEnvironment:
+            return herdr.PreparedAgentEnvironment(Path(cwd), {**os.environ, **env})
+
+        def observe(_pane: str, _family: staff.NativeFamily) -> herdr.ForegroundLaunch:
+            return foreground[-1]
+
+        def pane_row(selected: str) -> herdr.PaneIdentity | herdr.NoPane:
+            return herdr.NoPane(selected) if closed.exists() else pane
+
+        args = ["--role", role, "--request-id", request, "--profile-name", profile,
+                "--prompt", str(brief), "--cwd", str(checkout), "--document", document.name]
+        if role == "designer":
+            args += ["--paths", str(paths)]
+        env = {**os.environ, "HERDR_PANE_ID": "w1:p0", "CODEX_THREAD_ID": self.unit.current_session}
+        with (patch.object(assign, "require_live_director"),
+              patch.object(quota_state, "no_worker_mode", return_value=False),
+              patch.object(worker_panes, "start_hold", return_value=None),
+              patch.object(member_launch, "document_job_account", side_effect=account_for_job),
+              patch.object(accounts, "configured_launch_account", return_value=account),
+              patch.object(herdr, "prepare_agent_environment", side_effect=prepare),
+              patch.object(herdr, "shared_session", return_value="pilot"),
+              patch.object(herdr, "herdr_binary", return_value="fixture-herdr"),
+              patch.object(herdr.Herdr, "result", side_effect=pane_result),
+              patch.object(herdr.Herdr, "run", return_value=""),
+              patch.object(herdr.Herdr, "run_in_pane", side_effect=run_in_pane),
+              patch.object(herdr.Herdr, "command_terminal", return_value=pane["terminal_id"]),
+              patch.object(herdr.Herdr, "composer", return_value=herdr.ComposerInput("")),
+              patch.object(herdr.Herdr, "start_command", side_effect=start_command),
+              patch.object(herdr.Herdr, "codex_launch", side_effect=herdr.CodexSessionPending),
+              patch.object(herdr.Herdr, "pane_row", side_effect=pane_row),
+              patch.object(herdr.Herdr, "foreground_launch", side_effect=observe),
+              patch.object(herdr.Herdr, "prompt", side_effect=submit)):
+            result = invoke_cli(assign, assign.main, args, env, checkout)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            job = astra_work.read_document_job(folder)
+            assert isinstance(job.launch, astra_work.JobLaunchProved), job
+            native = staff.native_id(foreground[-1].process.current_identity)
+            self.assertEqual((job.profile.family, job.profile.model, job.profile.effort, job.brief.profile_name),
+                             (family, "opus" if family == "claude" else "gpt-6.2-astra",
+                              "high" if family == "claude" else "xhigh", profile))
+            self.assertEqual(job.launch.native_id, native)
+            self.assertNotIn(native, sessions)
+            sessions.add(native)
+            self.assertIsInstance(job.outcome, astra_work.JobStillRunning)
+            self.assertIsNotNone(staff.local_snapshot().by_id(native))
+            self.assertTrue(pending.is_file())
+            _ = staff.import_assignment_delivery(self.unit.id, f"document-job:{job_id}",
+                                                staff.DeliveryReceiptEvidence(datetime.now(timezone.utc)))
+            launch = foreground[-1]
+            (stop_command,) = self.job_hooks(hook_settings(launch), "Stop")
+            _ = self.run_job_hook(stop_command, {
+                "hook_event_name": "Stop", "session_id": native, "cwd": str(checkout),
+                "transcript_path": str(home / f"{native}.jsonl"),
+            }, launch, stop=True)
+            outcome = astra_work.read_document_job(folder).outcome
+            assert isinstance(outcome, astra_work.DocumentJobOutcome), outcome
+            self.assertEqual((outcome.status, outcome.reply.strip()), ("completed", reply))
+            final = invoke_cli(assign, assign.main, args, env, checkout)
+            self.assertEqual((final.returncode, final.stdout.strip()), (0, reply), final.stderr)
+            self.assertTrue(closed.is_file())
+            self.assertIsNone(staff.local_snapshot().by_id(native))
+            self.assertFalse(pending.exists())
+        self.assertEqual(len(foreground), 1)
+        self.assertEqual(len(prompts), 1)
+        self.assertEqual(plan.is_file(), role == "designer")
+        self.assertEqual(astra_work.job_revision(checkout, document.name), expected_input)
+        previous.extend((brief_text, document_text, reply_text))
+
+    def test_continuing_roles_switch_both_ways_with_one_receipt_per_request(self) -> None:
+        claude_binary = self.root / "bin/claude"
+        _ = claude_binary.write_text(f"#!{sys.executable}\n"
+            + "import json, os, sys\nprint(json.dumps([sys.argv[1:], dict(os.environ)]))\n", encoding="utf-8")
+        claude_binary.chmod(0o700)
+        os.environ["CLAUDE_BIN"] = str(claude_binary)
+        producer = replace(self.parent, id=staff.StaffId(str(uuid4())), kind="producer",
+                           name="i1716-pilot-producer", current_session=staff.StaffId(str(uuid4())))
+        showrunner = replace(self.parent, doc=staff.LiveDoc(remote.local_machine(), self.root / "production.md"))
+        worker = self.document_worker("worker", "review", "claude", self.root / ".claude1")
+        _ = write_registry(self.registry, {"roles": {"worker.review": "claude:opus:high, codex:sol:high"}}, update=True)
+        entries = (("producers", producer), ("showrunners", showrunner), ("units", self.unit), ("workers", worker))
+        rows = [replace(row, home=staff.SessionHome(self.root / ".claude1"),
+                        run=self.unit.run, ownership=staff.RecordedOwnership(1, "claude", remote.local_machine()),
+                        delivery_receipts={"accepted-work": datetime.now(timezone.utc)})
+                for _, row in entries]
+        _ = self.staff_file.write_text(staff.StaffSnapshot(tuple(rows)).encode(), encoding="utf-8")
+        for (role, _row), member in zip(entries, rows, strict=True):
+            with self.subTest(role=role):
+                codex = self.switch_member(role, member, "codex")
+                claude = self.switch_member(role, codex, "claude")
+                self.assertNotEqual(member.current_session, claude.current_session)
+        self.assertEqual(len(tuple(moves.profile_submissions())), 8)
+
+    def switch_member(self, role: str, source: staff.StaffRow, family: staff.NativeFamily) -> staff.StaffRow:
+        scope = moves.ProfileMoveScope(role, source.id)
+        target = (moves.ProfileMoveTarget("astra", "xhigh") if family == "codex" else
+                  moves.ProfileMoveTarget("opus", "high"))
+        request = uuid4().hex
+        destination = staff.native_id(fixture_runtime_id(request))
+        source_family = "claude" if family == "codex" else "codex"
+        account = (accounts.CodexWorkersAccount("codex2", self.root / ".codex2") if family == "codex" else
+                   accounts.NamedAccount("claude1", self.root / ".claude1"))
+        home = self.root / (".codex2" if family == "codex" else ".claude1")
+        source_logs = self.root / (".claude1/projects/fixture" if source_family == "claude" else ".codex2/sessions")
+        source_logs.mkdir(parents=True, exist_ok=True)
+        transcript = source_logs / f"{source.current_session}.jsonl"
+        turns = [f"Private source turn {number} for {source.current_session}." for number in range(4)]
+        if source_family == "claude":
+            summary = "Private summary of the Claude conversation."
+            records = [claude_record(0, "user", summary, isCompactSummary=True),
+                       *(claude_record(index, "assistant", [{"type": "text", "text": turn}])
+                         for index, turn in enumerate(turns, 1))]
+        else:
+            summary = "The Codex summary is encrypted."
+            records = [codex_item(0, {}, "compacted"),
+                       *(codex_message(index, "assistant", turn) for index, turn in enumerate(turns, 1))]
+        _ = transcript.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+        prompts: list[str] = []
+        foreground: list[herdr.ForegroundLaunch] = []
+        shell_environment: dict[str, str] = {}
+        _, directory = shutdown_record.launch_folder(source, staff.local_snapshot())
+        if family == "codex":
+            expected_permissions = ["-C", str(directory), "-c", 'projects={' + json.dumps(str(directory))
+                                    + '={trust_level="trusted"}}']
+            if role == "workers":
+                expected_permissions = ["--no-daemon", *expected_permissions, "--sandbox", "read-only",
+                                        "--ask-for-approval", "never", "-c", "notice.hide_rate_limit_model_nudge=true"]
+        elif role == "workers":
+            stop_command = shlex.join([str(SCRIPTS / "lib/py"), str(SCRIPTS / "herdr/turn_end.py")])
+            hooks = {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": stop_command, "async": True}]}]}}
+            expected_permissions = ["--permission-mode", "plan", "--settings", json.dumps(hooks, separators=(",", ":"))]
+        else:
+            expected_permissions = ["--settings", '{"disableAgentView": true}']
+        since = datetime.now(timezone.utc)
+
+        def receive(text: str) -> None:
+            if source.kind != "worker":
+                self.assertIn(f"Use the saved run at {self.root / 'run'}.", text)
+            command = re.search(r"Run `([^`]+)` and save its output to ([^\n]+)", text)
+            assert command is not None
+            args = shlex.split(command[1])
+            prefix = "session" if source_family == "claude" else "codex"
+            self.assertEqual(args[2:], [f"{prefix}:{source.current_session}", "--since-compaction"])
+            output = Path(command[2].removesuffix("."))
+            self.assertTrue(output.parent.is_dir(), output)
+            self.assertEqual(output.parent.parent, self.root / "sessions")
+            self.assertEqual(session_folder.folder_for(self.root / "sessions", destination), output.parent)
+            record = session_folder.read_record(output.parent)
+            assert record is not None
+            self.assertEqual(record["session_id"], destination)
+            with output.open("w", encoding="utf-8") as history:
+                command_result = subprocess.run(args, cwd=directory, env=shell_environment,
+                    stdout=history, stderr=subprocess.PIPE, text=True, timeout=15, check=False)
+            self.assertEqual(command_result.returncode, 0, command_result.stderr)
+            received = output.read_text(encoding="utf-8")
+            self.assertIn(summary, received)
+            for turn in turns:
+                self.assertIn(turn, received)
+            prompts.append(text)
 
         def prompt(pane: str, text: str, *, target: str) -> None:
             self.assertEqual((pane, target), ("pilot-pane", destination))
-            self.assertIn(f"session:{self.unit.current_session} --since-compaction", text)
-            self.assertIn(f"Use the saved run at {self.root / 'run'}.", text)
-            self.assertIn("Resume the unit with /unit:direct.", text)
-            prompts.append(text)
-            _ = receipt.write_text("user:\n" + text)
+            receive(text)
+            logs = home / "sessions"
+            logs.mkdir(exist_ok=True)
+            _ = (logs / f"{destination}.jsonl").write_text(json.dumps(codex_message(0, "user", text)) + "\n",
+                                                            encoding="utf-8")
 
-        def transcript_entries(path: Path, _seen: set[str]) -> list[str]:
-            return [path.read_text()] if path.exists() else []
+        def submit_claude(pane: str, text: str) -> None:
+            self.assertEqual(pane, "pilot-pane")
+            receive(text)
+            logs = home / "projects/fixture"
+            logs.mkdir(parents=True, exist_ok=True)
+            entry = claude_record(0, "user", text, timestamp=datetime.now(timezone.utc).isoformat())
+            _ = (logs / f"{destination}.jsonl").write_text(json.dumps(entry) + "\n", encoding="utf-8")
 
-        def start(launch: restart.ProfileSwitchLaunch, pane: str, _client: herdr.Herdr, *,
-                  started_at: datetime) -> restart.ProvedSwitchDestination:
-            self.assertIsInstance(launch.start, restart.NewProfileDestination)
-            assert isinstance(launch.start, restart.NewProfileDestination)
-            self.assertEqual(launch.start.pane, restart.ProfileSwitchPane("pilot", pane, "pilot-terminal"))
-            self.assertEqual(launch.home.path, account.home)
-            self.assertIn("gpt-6.2-astra", launch.arguments)
-            self.assertIn('model_reasoning_effort="xhigh"', launch.arguments)
-            self.assertNotIn("resume", launch.arguments)
-            proof = staff.NativeOwnerStart("codex", "natedev", started_at)
-            return restart.ProvedSwitchDestination(destination, pane, proof)
+        def observe_command(kind: staff.NativeFamily, options: list[str], environment: dict[str, str]) -> None:
+            nonlocal destination
+            self.assertEqual(kind, family)
+            self.assert_fresh_launch(kind, options)
+            if kind == "claude":
+                destination = staff.native_id(options[options.index("--session-id") + 1])
+                self.assertEqual(Path(environment["TMPDIR"]), session_folder.folder_for(self.root / "sessions", destination))
+            self.assertEqual(permission_arguments(options), expected_permissions)
+            native = herdr.NativeAgentProcess(herdr.PaneSessionReport(destination), "fixture-start", environment.copy())
+            foreground.append(herdr.ForegroundLaunch(native, 123, str(directory), [kind, *options]))
 
-        terminal = Mock(return_value="pilot-terminal")
-        client = Mock(spec=herdr.Herdr, session="pilot", command_terminal=terminal, prompt=prompt)
-        with (patch.object(accounts, "check_profile_switch_account", return_value=account),
-              patch.object(stop_resume, "preflight_profile_switch"),
-              patch.object(stop_resume, "export_profile_switch"),
-              patch("scripts.backup.state_backup_peer.restore_for_switch"),
-              patch.object(stop_resume, "stop", return_value=stop_resume.Stopped(self.unit.current_session, 1)) as stop,
-              patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
-              patch.object(herdr, "shared_session", return_value="pilot"),
-              patch.object(herdr, "Herdr", return_value=client),
-              patch.object(pane_launch, "staff_admitted"),
-              patch.object(restart, "profile_switch_pane", return_value="pilot-pane"),
-              patch.object(restart, "start_profile_destination", side_effect=start) as native_start,
-              patch.object(session_folder, "launch_folder", return_value=self.root / "sessions"),
-              patch.object(worker_admission, "codex_transcript_source", return_value=receipt),
-              patch.object(worker_admission, "transcript_entries", side_effect=transcript_entries)):
+        def run_in_pane(pane: str, command: list[str], *, terminal: str = "", exit_marker: str = "") -> None:
+            self.assertEqual((pane, terminal), ("pilot-pane", "pilot-terminal"))
+            if command[0] == ".":
+                shell_environment.update(source_launch_script(command[1], directory, dict(os.environ)))
+            else:
+                self.assertTrue(exit_marker)
+                self.assertEqual(command[:3], [str(SCRIPTS / "lib/nix_env.py"), "exec-claude", "--prepared"])
+                self.assertIn(command[command.index("--") + 1], ("claude", str(self.root / "bin/claude")))
+                result = subprocess.run(command, cwd=directory, env=shell_environment,
+                    capture_output=True, text=True, timeout=15, check=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                options, environment = cast(tuple[list[str], dict[str, str]], json.loads(result.stdout))
+                observe_command("claude", options, environment)
+
+        def start_command(argv: list[str], _kind: str, pane: str, _timeout: float) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(pane, "pilot-pane")
+            self.assertEqual(argv[argv.index("--kind") + 1], "codex")
+            observe_command("codex", argv[argv.index("--") + 1:], shell_environment)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        def prepare(_name: str, directory: str, env: dict[str, str], _removed: frozenset[str]
+                    ) -> herdr.PreparedAgentEnvironment:
+            return herdr.PreparedAgentEnvironment(Path(directory), env)
+
+        def observe(_pane: str, _family: staff.NativeFamily) -> herdr.ForegroundLaunch:
+            return foreground[-1]
+
+        with patch.object(herdr, "herdr_binary", return_value="fixture-herdr"):
+            client = herdr.Herdr("pilot")
+        pane_row: herdr.PaneIdentity = {"pane_id": "pilot-pane", "terminal_id": "pilot-terminal", "workspace_id": "w1",
+                                       "session_id": None}
+        with ExitStack() as patches:
+            _ = patches.enter_context(patch.object(accounts, "check_profile_switch_account", return_value=account))
+            _ = patches.enter_context(patch.object(stop_resume, "preflight_profile_switch"))
+            _ = patches.enter_context(patch.object(stop_resume, "export_profile_switch"))
+            _ = patches.enter_context(patch("scripts.backup.state_backup_peer.restore_for_switch"))
+            stop = patches.enter_context(patch.object(stop_resume, "stop", return_value=stop_resume.Stopped(source.current_session, 1)))
+            _ = patches.enter_context(patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()))
+            _ = patches.enter_context(patch.object(herdr, "shared_session", return_value="pilot"))
+            _ = patches.enter_context(patch.object(herdr, "Herdr", return_value=client))
+            _ = patches.enter_context(patch.object(client, "command_terminal", return_value="pilot-terminal"))
+            _ = patches.enter_context(patch.object(client, "pane_activity", return_value=herdr.PaneAtShell()))
+            _ = patches.enter_context(patch.object(client, "pane_row", return_value=pane_row))
+            _ = patches.enter_context(patch.object(client, "run", return_value=""))
+            _ = patches.enter_context(patch.object(client, "result", return_value={"agent": {
+                "agent": "claude", "agent_status": "idle", "terminal_id": "pilot-terminal"}}))
+            _ = patches.enter_context(patch.object(client, "composer", return_value=herdr.ComposerInput("")))
+            _ = patches.enter_context(patch.object(client, "start_command", side_effect=start_command))
+            _ = patches.enter_context(patch.object(client, "run_in_pane", side_effect=run_in_pane))
+            _ = patches.enter_context(patch.object(client, "codex_launch", side_effect=herdr.CodexSessionPending))
+            _ = patches.enter_context(patch.object(client, "foreground_launch", side_effect=observe))
+            _ = patches.enter_context(patch.object(client, "prompt", side_effect=prompt))
+            _ = patches.enter_context(patch.object(client, "wait_for_prompt_input", return_value=herdr.PromptInputReady(idle=True)))
+            _ = patches.enter_context(patch.object(herdr, "prompt_recipient_process",
+                return_value=herdr.PromptRecipientUnavailable("fixture process")))
+            _ = patches.enter_context(patch.object(herdr, "check_target", return_value=True))
+            _ = patches.enter_context(patch.object(client, "_prompt", side_effect=submit_claude))
+            _ = patches.enter_context(patch.object(pane_launch, "staff_admitted"))
+            _ = patches.enter_context(patch.object(restart, "profile_switch_pane", return_value="pilot-pane"))
+            verify_screen = patches.enter_context(patch.object(restart, "verify_live_pane_profile"))
+            _ = patches.enter_context(patch.object(herdr, "prepare_session_environment", side_effect=prepare))
+            _ = patches.enter_context(patch.object(worker_panes, "worker_run", return_value=self.root / "run"))
             preview = accounts.preview_move(scope, target, request)
-            self.assertEqual((preview["eligible"], preview["account"]), (True, "codex2"), preview)
+            self.assertEqual((preview["eligible"], preview["account"]), (True, account.label), preview)
             result = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
-            self.assertEqual((result.exit_code, result.report.get("status")), (0, "confirmed"), result.report)
+            self.assertEqual(result.exit_code, 0, result.report)
             self.assertEqual(accounts.apply_move(preview["preview_id"], request, scope=scope, target=target), result)
-        stop.assert_called_once_with(self.unit.current_session, "claude")
-        native_start.assert_called_once()
-        terminal.assert_called_with("pilot-pane")
+        stop.assert_called_once_with(source.current_session, source_family)
+        verify_screen.assert_called_once()
         self.assertEqual(len(prompts), 1)
-        owner = staff.resolve_owner(staff.local_snapshot(), self.unit.id)
+        if family == "claude":
+            self.assertIsInstance(herdr.submitted_prompt(herdr.SessionTranscript(home, destination), prompts[0], since),
+                                  herdr.PromptSubmitted)
+        self.assertEqual(len(foreground), 1)
+        owner = staff.resolve_owner(staff.local_snapshot(), source.id)
         assert isinstance(owner, staff.StaffOwner), owner
-        self.assertEqual((owner.native_session, owner.family, owner.generation), (destination, "codex", 2))
-        self.assertEqual(owner.row.run, self.unit.run)
-        self.assertIs(moves.read_member_move_claims(self.unit.id).admitted, moves.NoAdmittedMemberMove.NONE)
-        page = self.accounts_page((owner.row, "units", accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh")))
-        self.assert_model(page, owner.row, "gpt-6.2-astra", "xhigh", "units")
+        assert isinstance(source.ownership, staff.RecordedOwnership)
+        self.assertEqual((owner.row.id, owner.native_session, owner.family, owner.generation),
+                         (source.id, destination, family, source.ownership.generation + 1))
+        self.assertEqual((owner.row.home, owner.row.parent, owner.row.run, owner.row.delivery_receipts),
+                         (staff.SessionHome(home), source.parent, source.run, source.delivery_receipts))
+        self.assertIs(moves.read_member_move_claims(source.id).admitted, moves.NoAdmittedMemberMove.NONE)
+        saved = moves.profile_submission_for_request(request)
+        assert saved is not None
+        self.assertTrue(saved.result)
+        return owner.row
+
+    def assert_fresh_launch(self, family: staff.NativeFamily, options: list[str]) -> None:
+        for index, option in enumerate(options):
+            flag = option.partition("=")[0]
+            self.assertNotIn(flag, {"resume", "--resume", "-r", "--continue", "--fork-session", "fork"})
+            if flag == "-c":
+                self.assertEqual(family, "codex", options)
+                value = option[3:] if option.startswith("-c=") else options[index + 1]
+                self.assertRegex(value, r"^[\w.]+(?:\.\"[^\"]+\")?[^=]*=")
+
+
+def source_launch_script(path: str, directory: Path, environment: dict[str, str]) -> dict[str, str]:
+    result = subprocess.run(["bash", "--noprofile", "--norc", "-c", '. "$1"; env -0', "pilot", path],
+        cwd=directory, env=environment, capture_output=True, text=True, timeout=15, check=True)
+    fields = (item.partition("=") for item in result.stdout.split("\0"))
+    return {key: value for key, separator, value in fields if separator}
+
+
+def permission_arguments(options: list[str]) -> list[str]:
+    """Keep every option except the model, conversation ID and display name."""
+    comparable: list[str] = []
+    remaining = iter(options)
+    presentation = {"--model", "-m", "--effort", "--autocompact", "--session-id", "--remote-control", "--name", "-n"}
+    for argument in remaining:
+        flag, equals, value = argument.partition("=")
+        if flag in presentation:
+            if not equals:
+                _ = next(remaining)
+        elif flag in ("-c", "--config"):
+            value = value if equals else next(remaining)
+            key = value.partition("=")[0].strip()
+            if key not in {"model_reasoning_effort", "service_tier"} and not re.fullmatch(
+                    r"profiles\.profile_switch_[\da-f-]+\.model", key):
+                comparable.extend((flag, value))
+        else:
+            comparable.append(argument)
+    return comparable
 
 
 def accounts_row(label: str, folder: Path) -> accounts.StatusRow:
