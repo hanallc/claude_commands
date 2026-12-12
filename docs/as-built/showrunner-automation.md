@@ -348,12 +348,17 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   3. *conflicts*: `merge-tree --write-tree --name-only` exit 1 is held, asking the unit to merge the merge branch and send a new hash.
   4. *other units*: overlap of this change's paths with each other unit's branch diff and its worktree's `status --short`, printed as data, never a stop.
   5. *merge*: `<scratch>/merge_<short>.msg` (subject `Merge <unit> phase <N>[ shrink] (<short>) into <merge branch>`, body `--delivers` or `Phase plan shrink.`, then trailers), `merge --no-ff -q -F`.
-  6. *test*: `prepare_checkpoint` merges `origin/main` before test selection.
-     For a docs-only checkpoint, the merge skips the tests and reports the number of changed paths.
-     Git compares the exact checkpoint to its merge base with the destination before the checkpoint merge.
-     The docs-only rule requires every changed path to be a regular Markdown file under `docs/` or a `README.md`. No `*test*.py` file in the checkpoint or the destination may name the path. Any other file brings back the tests.
-     Git checks both paths in a rename. A batch skips tests when every checkpoint meets this rule.
-     Main changes that join the merge do not affect this decision. The push and promotion checks still apply.
+  6. *test*: The merge classifies each checkpoint before it checks for the gate executable.
+     Git compares the checkpoint with its merge base with the destination.
+     Each changed path must be a regular Markdown file under `docs/` or a `README.md`.
+     No `*test*.py` file in the checkpoint or destination can name the path.
+     Git checks both paths in a rename.
+     Child hand-off checkpoints use the same rule. Shrink and as-built checkpoints never run tests (nate: "i do not need test runs for document merges ever").
+     A docs-only row skips all checks in the merge test step.
+     In a mixed batch, only rows that require tests select gate checks.
+     If all rows are docs-only, the merge reports the number of changed Markdown files.
+     The full gate includes the role terms audit and the model name scan.
+     Main changes do not affect gate selection.
      When tests run, the merge selects every changed path from before the checkpoint merge through the prepared tip.
      Packages that can use the same Cargo workspace root share one Verify step list and one queue place.
      For example, the gate runs `verify.sh test alpha + test beta` from their workspace root.
@@ -382,7 +387,8 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      A remaining `$VAR` or an unavailable executable refuses the command by name.
      Output enters `<scratch>/merge_<short>_test.log` with `<name>_EXIT=<rc>` lines.
      A command that cannot start has exit 127.
-     A shrink runs no tests.
+     A shrink or as-built runs no tests.
+     If the gate executable is missing, the batch records a test failure for each row.
   7. *red*: run each failed command once alone.
      A gate rerun uses `copies.py run` with the same commit.
      If every nextest `FAIL` row names a Known flaky test, run only those tests again.

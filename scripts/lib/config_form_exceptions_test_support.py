@@ -198,6 +198,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Linux limits one argv string to 128 KiB; 500 run lines keep one release notice under it.",
     ),
     InternalLiteral(
+        "scripts/buildlog/store.py", "_READ_BLOCK_BYTES",
+        "Read build log rows in 1 MiB blocks to bound the memory of one read.",
+    ),
+    InternalLiteral(
         "scripts/build_queue/admission_records.py", "FAMILY_LIMIT",
         "Bound the process walk that identifies the caller.",
     ),
@@ -220,6 +224,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
     InternalLiteral(
         "scripts/build_queue/progress_profile.py", "_LOG_CHUNK_BYTES",
         "Read a progress log in fixed chunks.",
+    ),
+    InternalLiteral(
+        "scripts/build_queue/scheduled_runs.py", "MAX_LOG_LINE",
+        "Cap each displayed service log line at a fixed length.",
     ),
     InternalLiteral(
         "scripts/buildlog/index.py", "MARK_BYTES",

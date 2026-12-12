@@ -2590,7 +2590,7 @@ window.fixtureRefreshList=async()=>{
         self.assertNotIn("exceptionDetails", result, result)
         return cast(dict[str, object], result["result"]).get("value")
 
-    def studio_click(self, expression: str) -> None:
+    def studio_click(self, expression: str, *, before_release: Callable[[], None] | None = None) -> None:
         browser = self.chrome()
         point = self.studio_evaluate("""(async()=>{
  const end=performance.now()+3000;
@@ -2606,6 +2606,8 @@ window.fixtureRefreshList=async()=>{
  throw new Error('The button did not become available.');
 })()""".replace("BUTTON", expression))
         for event, buttons in (("mousePressed", 1), ("mouseReleased", 0)):
+            if event == "mouseReleased" and before_release is not None:
+                before_release()
             _ = browser.command("Input.dispatchMouseEvent",
                 {**cast(dict[str, object], point), "type": event, "button": "left", "buttons": buttons, "clickCount": 1},
                 browser.session)
@@ -3222,6 +3224,7 @@ function until(condition,message,handled){
   let finishedRetries=0;
   let syncSaveFinished=false,syncRecoveryStarted=false;
   let lostStatus=false,firstTop,topStatus,checkedRefusal=false,latePost,releaseStatus,releaseRetry;
+  let firstDeliveryToken,firstDeliveryStatus;
   const beforePost=['in-transit','reload','retry-first'].includes(mode);
   const postWins=mode==='in-transit' || mode==='reload';
   if(mode==='early' || beforePost) frame.contentDocument.querySelector('[data-list]').dataset.requestTimeoutSeconds='1';
@@ -3241,11 +3244,13 @@ function until(condition,message,handled){
      if(topRequests.length===2) return Response.json({priority_request:request,words_receipt:true});
      if(topRequests.length===3)
       return Response.json({priority_request:topRequests[0],priority_outcome:'saved',words_receipt:true});
-     await fetch(path,options);
+     const saved=await fetch(path,options);
+     firstDeliveryToken=(await saved.json()).delivery;
      return Response.json({priority_request:request,priority_outcome:'unknown',words_receipt:true});
     }
     const response=await fetch(path,options);
     topStatus=response.status;
+    if(mode==='lost') firstDeliveryToken=(await response.json()).delivery;
     reportProgress();
     if(mode==='lost' || (mode==='refused' && response.status===409) ||
        (mode==='prepare-failure' && response.status===503)) throw new Error('The action response was lost.');
@@ -3253,6 +3258,10 @@ function until(condition,message,handled){
    }
    if(url.searchParams.has('words-status')){
     if(mode==='sync' && url.searchParams.get('request')===topRequests[0]) syncRecoveryStarted=true;
+    if(firstDeliveryToken && url.searchParams.get('request')===topRequests.at(-1)){
+     url.searchParams.set('delivery',firstDeliveryToken);
+     firstDeliveryStatus=url;
+    }
     if(mode==='invalid-response'){
      await new Promise(resolve=>{releaseStatus=resolve;reportProgress();});
      return Response.json({priority_outcome:'unknown',priority_request:topRequests.at(-1),
@@ -3307,6 +3316,14 @@ function until(condition,message,handled){
    if(!syncRecoveryStarted) throw new Error('The save handler did not start words recovery.');
    return statusHandled();
   }
+  async function waitForFirstDelivery(){
+   if(!firstDeliveryStatus) throw new Error('The saved request did not provide a delivery token.');
+   const receipt=await fetch(firstDeliveryStatus);
+   const first=await receipt.json();
+   if(!receipt.ok || first.priority_request!==topRequests.at(-1) || first.priority_outcome!=='saved' ||
+      first.words_receipt!==true || first.words_delivery!=='unconfirmed')
+    throw new Error('The initial delivery did not leave saved words to retry.');
+  }
   function pressRetry(){
    const next=finishedRetries+1;
    retry().click();
@@ -3335,8 +3352,9 @@ function until(condition,message,handled){
     releaseStatus();
     await until(()=>retryReady() && notice()==='The server has not confirmed the priority save.',
      'An unknown outcome must keep Retry words.',statusHandled);
-    const retryHandled=pressRetry();
     const final=response==='an unknown outcome' ? 'delivered' : 'not_saved';
+    if(final==='delivered') await waitForFirstDelivery();
+    const retryHandled=pressRetry();
     await until(()=>retries.at(-1)?.request===topRequests.at(-1) && retries.at(-1)?.result===final && form() && !retry(),
      'Retry did not reach the final result.',retryHandled);
    }
@@ -3382,6 +3400,8 @@ function until(condition,message,handled){
   }else{
    await until(()=>retryReady() && (mode==='sync' ? topStatus!==undefined : lostStatus),
     'The item offers Retry words after a save error.',mode==='sync' ? syncStatusHandled : statusHandled);
+   // The probe reads the receipt after both page responses are lost.
+   if(mode==='lost') await waitForFirstDelivery();
    if(mode==='sync' && topStatus!==503) throw new Error('The sync error did not return 503.');
    if(mode==='reload'){
     await new Promise(resolve=>{frame.onload=resolve;win.location.reload();});
