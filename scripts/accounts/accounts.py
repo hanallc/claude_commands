@@ -7239,13 +7239,13 @@ class WeeklyQuota:
     resets_at: datetime | StatusUnavailable
 
 
-def stored_weekly_quotas(now: datetime, *, source: StoredUsageOnly = StoredUsageOnly()) -> dict[str, WeeklyQuota]:
+def stored_weekly_quotas(now: datetime, *, source: AccountsPageUsage | None = None) -> dict[str, WeeklyQuota]:
     """Read weekly quota for current sign-ins without counting sessions or refreshing usage."""
     usage = usage_store.load()
     if not usage:
         return {}
     account_config = read_account_settings(CURRENT_ACCOUNT_SETTINGS)
-    if isinstance(source, AccountsPageUsage):
+    if source is not None:
         saved = _read_accounts_page_observation()
         claude, codex = saved.claude, saved.codex
     else:
