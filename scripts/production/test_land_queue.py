@@ -990,6 +990,24 @@ class LandQueueTests(unittest.TestCase):
         row = self._rows()[label]
         self.assertEqual((row["commits"], row.get("claimed_by")), ([commit], group.group_id))
 
+    def test_return_member_marks_a_claimed_row_for_its_group(self) -> None:
+        # Group 8 (Dec 12): withdraw takes only a free row, so no route returned one claimed member.
+        self._private_list()
+        label, commit = "unit l1", "a" * 40
+        self._add_approved(label, commit)
+        status, _, error = self.run_line("return-member", label)
+        self.assertEqual(status, 1)
+        self.assertIn("No group claims unit l1. Use withdraw.", error)
+        group = self._claim()
+        self.assertEqual(land_queue.return_requests(group), frozenset())
+        self.assertEqual(self.run_line("return-member", label),
+                         (0, f"Group {group.group_id} returns {label} at its next step.\n", ""))
+        row = self._rows()[label]
+        self.assertEqual((row["commits"], row.get("claimed_by")), ([commit], group.group_id))
+        self.assertTrue(row.get("return_requested"))
+        self.assertEqual(land_queue.return_requests(group), frozenset(member.row for member in group.members))
+        self.assertIn(f"claimed by group {group.group_id}, return requested", land_queue.listing())
+
     def test_withdraw_removes_a_free_row(self) -> None:
         self._private_list()
         self._add_approved("unit l1", "a" * 40)

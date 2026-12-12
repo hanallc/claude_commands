@@ -1393,6 +1393,7 @@ A main check has no rows, so it cannot find such a conflict.
 Then the planner checks the new main.
 A row that failed alone on any tree in the group is a candidate after the move.
 The planner confirms each such candidate on the new main before it tests the other rows.
+A candidate that never failed alone runs first, so it can publish before main moves again.
 The split parts of the other pending rows stay, so the bisect does not start again.
 The planner uses the saved ledger when it already has the necessary test evidence.
 The subset search limit is `merge_groups.subset_run_limit`. Its default is 30.
@@ -1412,6 +1413,8 @@ A checkpoint that passes on main but fails with published changes goes back for 
 The group checks that published history does not contain a checkpoint before it returns it.
 A checkpoint with a returned ancestor stays held on that ancestor.
 A red main, a missing verdict or a search limit holds the undecided checkpoints.
+`land_queue.py return-member "<label>"` asks the claiming group to return one claimed checkpoint.
+The group returns it after its current step and tests the other rows again.
 A filing failure holds the undecided checkpoints before publication.
 The group records a return separately from a delivery.
 

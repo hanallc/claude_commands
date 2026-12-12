@@ -5289,12 +5289,23 @@ def _save_group_return(request: MergeRequest, group: merge_group_record.GroupRec
     if entry.receipt:
         return group, entry
     log_kind = "Preparation" if entry.input_refusal else "Test"
-    detail = f"{entry.detail} Decided on pinned main {group.pinned.main_commit}. {log_kind} log {entry.log}."
+    detail = (f"{entry.detail} Group {group.group_id}." if entry.requested
+              else f"{entry.detail} Decided on pinned main {group.pinned.main_commit}. {log_kind} log {entry.log}.")
     _group_land_receipt(request, group, landed=False, step="red", state="returned", detail=detail)
     print(f"send {request.unit.name}: phase {request.phase} ({request.commit[:12]}). "
           + f"List item {entry.item}. {detail}", flush=True)
     entry = replace(entry, receipt=request.commit)
     return group.update(returns=tuple(entry if saved.row == entry.row else saved for saved in group.returns)), entry
+
+
+def _requested_return(group: merge_group_record.GroupRecord) -> land_queue.BatchCommit | None:
+    """The first pending member that the line asks the group to return, between two steps (group 8, Dec 12)."""
+    if group.step not in (merge_group_record.Step.GATING, merge_group_record.Step.PLANNING) or group.plan is None:
+        return None
+    rows = land_queue.return_requests(group)
+    returned = {entry.row for entry in group.returns}
+    return next((member.row for member in group.members if member.row in rows and member.row not in returned
+                 and member.outcome is merge_bisect.Outcome.PENDING), None)
 
 
 def _return_group_input(batch: _GroupBatch, group: merge_group_record.GroupRecord, entry: merge_group_record.ReturnEntry
@@ -5517,6 +5528,9 @@ def _run_group(batch: _GroupBatch, group: merge_group_record.GroupRecord, upstre
     while True:
         batch = _with_member_items(batch, group)
         group = _save_group_failure_receipts(batch, group)
+        if (requested := _requested_return(group)) is not None:
+            gates = group.plan.gates if group.plan is not None else ()
+            group = group.begin_requested_return(requested, str(_group_log(group, gates[-1].run_id)) if gates else "")
         if group.step in (merge_group_record.Step.CLAIMED, merge_group_record.Step.GATING,
                           merge_group_record.Step.PLANNING, merge_group_record.Step.ADDING_ENTRIES):
             if _group_inputs_changed(batch, group):
