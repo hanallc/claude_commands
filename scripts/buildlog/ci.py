@@ -24,6 +24,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import subprocess
 import time
 from collections.abc import Callable, Generator
@@ -33,6 +34,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, cast
 
+from scripts.alerts import github_sign_in
 from scripts.buildlog import store
 from scripts.lib.atomic_file import write_locked_atomic
 
@@ -47,6 +49,7 @@ _RERUN_PASS_SECONDS = 20
 _RECENT_RUN_SECONDS = 30 * 60
 _RUNNER_LOST = "The self-hosted runner lost communication with the server."
 _SAFE_CONCLUSIONS = {"success", "skipped", "neutral"}
+_SIGN_IN_REFUSAL = re.compile(r"\b(?:HTTP 401|Bad credentials)\b", re.IGNORECASE)
 
 
 class GhRun(TypedDict):
@@ -150,6 +153,10 @@ class GhError(Exception):
     pass
 
 
+class GitHubSignInRefused(GhError):
+    pass
+
+
 def warm() -> bool:
     return _credentials_warm(30)
 
@@ -170,13 +177,21 @@ def _gh_get(path: str, fields: dict[str, str], timeout: float) -> object:
     args = ["gh", "api", "-X", "GET", path]
     for name, value in fields.items():
         args += ["-f", f"{name}={value}"]
+    environment = {**os.environ, "GH_PROMPT_DISABLED": "1"}
     try:
         result = subprocess.run(args, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL,
-                                env={**os.environ, "GH_PROMPT_DISABLED": "1"})
+                                env=environment)
     except (OSError, subprocess.SubprocessError) as error:
         raise GhError(f"gh api {path}: {error}") from error
     if result.returncode != 0:
+        if ("agent refused operation" not in result.stderr.casefold()
+                and _SIGN_IN_REFUSAL.search(result.stderr)):
+            if "GH_TOKEN" not in environment:
+                github_sign_in.refused(store.root())
+            raise GitHubSignInRefused(f"gh api {path}: GitHub refused sign-in (HTTP 401)")
         raise GhError(f"gh api {path}: {(result.stderr.strip().splitlines() or ['no output'])[-1]}")
+    if "GH_TOKEN" not in environment:
+        github_sign_in.accepted(store.root())
     return cast(object, json.loads(result.stdout))
 
 
@@ -592,7 +607,7 @@ def _check_recovery_repo(repo: str, budget: _RerunBudget, state: dict[str, _Repo
         runs = cast(GhRuns, budget.get(f"repos/{repo}/actions/runs",
                                       {"per_page": str(PER_PAGE)}))["workflow_runs"]
     except GhError as error:
-        if budget.warm():
+        if isinstance(error, GitHubSignInRefused) or budget.warm():
             print(f"buildlog ci rerun: {repo}: {error}")
         return
     recovery = state.setdefault(repo, {"requested": {}})
@@ -629,7 +644,7 @@ def _check_recovery_repo(repo: str, budget: _RerunBudget, state: dict[str, _Repo
         except _BudgetExhausted:
             return
         except GhError as error:
-            if budget.warm():
+            if isinstance(error, GitHubSignInRefused) or budget.warm():
                 print(f"buildlog ci rerun: {repo}: {error}")
 
 

@@ -9,13 +9,18 @@ import subprocess
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta
+from io import StringIO
 from pathlib import Path
 from typing import cast, override
 from unittest import mock
 
 from scripts.buildlog import ci, store
 from scripts.buildlog.test_index import point_root_at
+from scripts.lib import machines
+from scripts.message import send_budget
+from scripts.production import duty_alert, staff
 
 
 RUNNER_LOST = ("The self-hosted runner lost communication with the server. Verify the machine is running and has "
@@ -38,6 +43,8 @@ class CiPollTests(unittest.TestCase):
         self.gh_paths: list[str] = []
         self.reruns: list[list[str]] = []
         self.refuse_cold_rerun: bool = False
+        self.alerts: list[list[str]] = []
+        self.alert_accepted: bool = True
 
     @override
     def setUp(self) -> None:
@@ -55,6 +62,11 @@ class CiPollTests(unittest.TestCase):
         if args == ["github-warm-status"]:
             return subprocess.CompletedProcess(args, self.warm_code)
         self.assertEqual(options["stdin"], subprocess.DEVNULL)
+        if len(args) > 1 and Path(args[1]).name == "send.py":
+            self.alerts.append(args)
+            if self.alert_accepted:
+                return subprocess.CompletedProcess(args, 0, "SENT: fixture\n", "")
+            return subprocess.CompletedProcess(args, 3, "FAILED: fixture\n", "")
         if args[:4] == ["gh", "api", "-X", "GET"]:
             self.gh_calls += 1
             self.gh_paths.append(args[4])
@@ -121,10 +133,84 @@ class CiPollTests(unittest.TestCase):
         _ = path.write_bytes(prior)
         self.warm_code = 1
 
-        self.assertEqual(ci.ci(), 0)
+        with redirect_stdout(StringIO()) as output:
+            self.assertEqual(ci.ci(), 0)
 
         self.assertEqual(path.read_bytes(), prior)
         self.assertEqual(self.gh_calls, 0)
+        self.assertEqual(self.alerts, [])
+        self.assertEqual(output.getvalue(),
+                         "buildlog ci: GitHub credentials are cold (github-warm-status); skipped until github-warmup\n")
+
+    def fixture_alert_route(self, machine: str) -> None:
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"BUILDLOG_DIR": str(self.root)}, clear=True)))
+        _ = self.enterContext(mock.patch.object(machines, "this_machine", return_value=machine))
+        _ = self.enterContext(mock.patch.object(send_budget, "seconds", return_value=2.0))
+        holder = duty_alert.Recipient(staff.StaffId("fixture-alerts"))
+        route = self.enterContext(mock.patch.object(duty_alert, "recipient", return_value=holder))
+        self.addCleanup(lambda: self.assertTrue(all(
+            call.args == (staff.Duty.UNROUTED_ALERTS,) for call in route.call_args_list)))
+
+    def assert_sign_in_alert(self, machine: str) -> None:
+        [command] = self.alerts
+        self.assertEqual(command[command.index("--text") + 1],
+                         f"GitHub sign-in on {machine} is refused (HTTP 401): the stored gh token no longer works.")
+        self.assertEqual(command[command.index("--to") + 1], "staff:fixture-alerts")
+        self.assertIn("--once-per-key", command)
+
+    def test_natedev_sign_in_refusal_alert(self) -> None:
+        self.fixture_alert_route("natedev")
+        self.gh_error = "gh: Bad credentials (HTTP 401)\nAdditional detail"
+        with redirect_stdout(StringIO()) as output:
+            self.assertEqual(ci.ci(), 1)
+        self.assertNotIn("github-warmup", output.getvalue())
+        self.assertEqual(self.gh_calls, 1)
+        self.assert_sign_in_alert("natedev")
+
+    def test_mac_sign_in_refusal_alert(self) -> None:
+        self.fixture_alert_route("mac")
+        self.gh_error = "gh: Bad credentials"
+        ci.check_runner_losses()
+        self.assertEqual(self.gh_calls, 1)
+        self.assert_sign_in_alert("mac")
+
+    def test_agent_refusal_after_warm_check_does_not_send_sign_in_alert(self) -> None:
+        self.fixture_alert_route("mac")
+        self.gh_error = "gpg: agent refused operation\ngh: HTTP 401"
+        self.assertEqual(ci.ci(), 1)
+        self.assertEqual(self.alerts, [])
+
+    def test_sign_in_alert_waits_for_a_success_before_sending_again(self) -> None:
+        self.fixture_alert_route("natedev")
+        self.gh_error = "gh: HTTP 401"
+        self.assertEqual(ci.ci(), 1)
+        ci.check_runner_losses()
+        self.assert_sign_in_alert("natedev")
+        original = self.alerts[0]
+
+        self.gh_error = "connection unavailable"
+        self.assertEqual(ci.ci(), 1)
+        self.gh_error = "gh: HTTP 401"
+        self.assertEqual(ci.ci(), 1)
+        self.assertEqual(self.alerts, [original])
+
+        self.gh_error = None
+        self.assertEqual(ci.ci(), 0)
+        self.gh_error = "gh: HTTP 401"
+        self.assertEqual(ci.ci(), 1)
+        self.assertEqual(len(self.alerts), 2)
+        self.assertNotEqual(self.alerts[0], self.alerts[1])
+
+    def test_sign_in_alert_reuses_key_after_delivery_failure(self) -> None:
+        self.fixture_alert_route("natedev")
+        self.gh_error = "gh: HTTP 401"
+        self.alert_accepted = False
+        self.assertEqual(ci.ci(), 1)
+        self.alert_accepted = True
+        self.assertEqual(ci.ci(), 1)
+        self.assertEqual(ci.ci(), 1)
+        self.assertEqual(len(self.alerts), 2)
+        self.assertEqual(self.alerts[0], self.alerts[1])
 
     def test_github_error_leaves_prior_stamp_unchanged(self) -> None:
         path = self.root / "ci" / "polled.json"
