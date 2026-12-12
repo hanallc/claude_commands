@@ -960,7 +960,7 @@ class ReviewLinksServerTests(unittest.TestCase):
         self.addCleanup(cache.close)
         request = new_item_dialog.NewItemRequest(
             "r6-" + uuid4().hex, new_item_dialog.SubmissionKind.QUESTION, producer.id,
-            "Which check should Builds run?", new_item_dialog.NoEvidence(), page="builds",
+            "Decide which check Builds must run.", new_item_dialog.NoEvidence(), page="builds",
             page_recipient=new_item_dialog.PageRecipient.PRODUCER, assignment=new_item_dialog.ChosenAssignee(unit.id))
         body = self.new_item_body(request)
         with (patch.object(self.server, "review_cache", cache),
@@ -1026,7 +1026,7 @@ class ReviewLinksServerTests(unittest.TestCase):
         self.addCleanup(cache.close)
         request = new_item_dialog.NewItemRequest(
             "r6-" + uuid4().hex, new_item_dialog.SubmissionKind.QUESTION, producer.id,
-            "Which check should Builds run?", new_item_dialog.NoEvidence(), page="builds",
+            "Decide which check Builds must run.", new_item_dialog.NoEvidence(), page="builds",
             page_recipient=new_item_dialog.PageRecipient.PRODUCER, assignment=new_item_dialog.ChosenAssignee(unit.id))
         with (patch.object(self.server, "review_cache", cache),
               patch.object(self.server, "delivery_status", case.status),
@@ -1469,7 +1469,7 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(self.server, "delivery_status", case.status), capture_sender("send_message"),
               patch.object(handler, "new_item_post", finish),
               ThreadPoolExecutor(max_workers=2) as workers):
-            first, second = tuple(workers.map(send, ("First words.", "Second words.")))
+            first, second = tuple(workers.map(send, ("Check the first draft.", "Check the second draft.")))
             _ = completed.wait()
         self.assertEqual(sorted((first.status, second.status)), [200, 409])
         first_fields, second_fields = (cast(dict[str, str], json.loads(reply.body)) for reply in (first, second))
@@ -1561,7 +1561,7 @@ addEventListener('DOMContentLoaded', async () => {
                 ("review", new_item_dialog.PageRecipient.PRODUCER, False)):
             with self.subTest(page=page, route=route, old_receipt=old_receipt):
                 draft = replace(request, page=page, request_id="r6-" + uuid4().hex,
-                                words=f"File from {page} with {route}. Old receipt: {old_receipt}.",
+                                words=f"Send from {page} with {route}. Old receipt: {old_receipt}.",
                                 page_recipient=route)
                 body = self.new_item_body(draft)
                 with (patch.object(server, "review_cache", cache),
@@ -2734,7 +2734,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.server.verified_tailscale_address = self.server.bound_address
         browser = shared_chrome(self)
         url = f"http://127.0.0.1:{self.port}{studio_page.PAGE_PATH}"
-        words = "Can the queue show the next check?"
+        words = "Check if the queue shows the next check."
 
         def evaluate(expression: str) -> object:
             result = browser.command("Runtime.evaluate", {
@@ -3249,7 +3249,7 @@ addEventListener('DOMContentLoaded', async () => {
 
     def test_new_item_command_files_a_proposal_for_its_producer(self) -> None:
         _ = self.check_new_item_command(kind=new_item.ItemType.PROPOSAL, review_type=review_items.ReviewType.PROPOSAL,
-                                        words_for_limit=lambda _limit: "frame time graph")
+                                        words_for_limit=lambda _limit: "show the frame time graph")
 
     def test_new_item_command_reuses_the_draft_after_a_lost_reply(self) -> None:
         for change_mapping in (False, True):
@@ -5836,7 +5836,7 @@ addEventListener('DOMContentLoaded', async () => {
                         ("full", capture_fields(replace(FIXTURE_CAPTURE, place=path)))):
                     with self.subTest(page=page, failure=failure):
                         attempt = replace(request, page=page, kind=kind, request_id=prefix + uuid4().hex,
-                                          words=f"Report the {failure}.",
+                                          words=f"Check the {failure}.",
                                           page_state=request.page_state if page == "review" else None)
                         key = attempt.request_id + uuid4().hex
                         body = json.dumps({**asdict(attempt), "token": self.server.new_item_token, "capture_key": key,
@@ -6486,7 +6486,7 @@ addEventListener('DOMContentLoaded', async () => {
             first, = investigation.records(request.recipient_id)
             send.assert_not_called()
             edited = replace(request, kind=new_item_dialog.SubmissionKind.INVESTIGATION,
-                             words="These are the edited words.", page_state=None)
+                             words="Check the edited words.", page_state=None)
             second = self.new_item_http(self.new_item_body(edited), finished=True)
             self.assertEqual(second.status, 409)
             self.assertEqual(json.loads(second.body)["id"], first.id)
@@ -15956,8 +15956,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         response = self.request(studio_page.PAGE_PATH)
         self.assertEqual(response.status, 200)
         self.assertIn(b"Read the List page", response.body)
-        _ = the_list.update(morty.id, item.id, {"title": "Read the new List page"}, source="morty")
-        self.assertIn(b"Read the new List page", self.request(studio_page.PAGE_PATH).body)
+        _ = the_list.update(morty.id, item.id, {"title": "Check the new List page"}, source="morty")
+        self.assertIn(b"Check the new List page", self.request(studio_page.PAGE_PATH).body)
         self.assertNotEqual(self.post(list_page.PAGE_PATH, "id=L1")[0], 200)
         # The inputs are the same as for the kept page, so the test makes the kept page not current.
         with (patch.object(list_page, "render", side_effect=OSError("fixture read failed")),
@@ -16017,12 +16017,12 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertNotEqual(themed.headers["etag"], etag)
         self.assertIn(b'<html data-theme="dark" lang="en">', gzip.decompress(themed.body))
         refresh_headers = {**encoding, "If-None-Match": themed.headers["etag"]}
-        _ = the_list.update(keeper.id, item.id, {"title": "Read the updated Studio page"}, source="morty")
+        _ = the_list.update(keeper.id, item.id, {"title": "Check the updated Studio page"}, source="morty")
         changed = self.request(studio_page.PAGE_PATH, headers=refresh_headers)
         self.assertEqual(changed.status, 200)
         self.assertNotEqual(changed.headers["etag"], etag)
         self.assertNotEqual(changed.headers["etag"], themed.headers["etag"])
-        self.assertIn(b"Read the updated Studio page", gzip.decompress(changed.body))
+        self.assertIn(b"Check the updated Studio page", gzip.decompress(changed.body))
         delta_headers = {**refresh_headers, studio_page.DELTA_HEADER: "1"}
         delta = self.request(studio_page.PAGE_PATH, headers=delta_headers)
         self.assertEqual((delta.status, delta.content_type, delta.headers["etag"]),
@@ -16032,7 +16032,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertEqual(difference["removed"], [])
         self.assertNotIn("order", difference)
         self.assertEqual(difference["rows"].count('<tbody data-list-item'), 1)
-        self.assertIn("Read the updated Studio page", difference["rows"])
+        self.assertIn("Check the updated Studio page", difference["rows"])
         self.assertNotIn(stable.title, difference["rows"])
         self.assertIn(f'data-studio-etag="{html.escape(changed.headers["etag"], quote=True)}"', difference["shell"])
         for validator in ('W/"unknown"', etag):
@@ -16049,7 +16049,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             self.assertEqual(difference["base"], filtered_etag)
             self.assertIn('id="filter-type-bug" data-filter-value="bug" aria-pressed="true"', difference["shell"])
             self.assertEqual(difference["rows"].count('<tbody data-list-item'), 1)
-            self.assertIn("Read the updated Studio page", difference["rows"])
+            self.assertIn("Check the updated Studio page", difference["rows"])
             self.assertNotIn(stable.title, difference["rows"])
             current = self.request(filtered_path, headers={**filtered_headers, "If-None-Match": delta.headers["etag"]})
             self.assertEqual((current.status, current.body, current.headers["etag"]), (304, b"", delta.headers["etag"]))

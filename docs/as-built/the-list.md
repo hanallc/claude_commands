@@ -162,6 +162,7 @@ After a title conflict, the next save uses the current title as its starting val
 A title states the work to do. A Bug title states the fix.
 An Enhancement title states the new ability. Put results and details in the status.
 The List checks new and changed titles against `max_chars.title`. The default limit is 200 characters.
+The first word of a new or changed title must be an action verb from `title.verbs` in `config/the_list.conf` (List 2761). The refusal names the rule and gives `title.example`. Stored titles are not rewritten. New item Bug and Enhancement titles come from nate's words and skip this check (List 2493).
 New item checks the first line with words before it creates a Review record.
 A List item from Review uses at most 120 characters from that line.
 A Scheduled item uses the instruction as its title.

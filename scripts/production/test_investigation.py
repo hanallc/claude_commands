@@ -43,6 +43,7 @@ class InvestigationTests(unittest.TestCase):
         _ = (configuration / "console.conf").write_text(f"page.list.owner={LIST_KEEPER.id}\n")
         _ = (configuration / "producer_map.conf").write_text("")
         _ = write_config_fixture(configuration / "notify.conf")
+        _ = write_config_fixture(configuration / "the_list.conf")
         _ = write_config_fixture(configuration / "user_zone.conf")
         _ = self.enterContext(patch.object(reply_tokens, "platform", "linux"))
         _ = self.enterContext(patch.object(review, "reviewer_environment", side_effect=OSError("Fixture reviewer.")))
@@ -237,12 +238,28 @@ class InvestigationTests(unittest.TestCase):
 
     def test_file_refuses_a_long_title_before_it_saves(self) -> None:
         _ = write_config_fixture(self.root / "config" / "the_list.conf", "max_chars.title=200\n")
-        result, output, errors = self.command("file", "--title", "Find the cause ".ljust(201, "x"),
-                                              "--question", "Why did it stop?")
-        self.assertEqual((result, output), (1, ""), errors)
-        self.assertIn("A title has 201 characters. The limit is 200.", errors)
-        self.assertEqual(investigation.records(OWNER.id), [])
-        self.assertEqual(the_list.records(LIST_KEEPER.id), [])
+        cases = (
+            ("Find the cause ".ljust(201, "x"), ("A title has 201 characters. The limit is 200.",)),
+            ("Queue guesses if a run asked for a machine", (
+                "A title starts with an action verb that says what the work does",
+                "Fix it so that the queue says why a run waits for a machine",
+            )),
+            ("Find why a run waits for a machine", ()),
+        )
+        for title, messages in cases:
+            with self.subTest(title=title):
+                result, output, errors = self.command("file", "--title", title, "--question", "Why did it stop?")
+                if messages:
+                    self.assertEqual((result, output), (1, ""), errors)
+                    for message in messages:
+                        self.assertIn(message, errors)
+                    self.assertEqual(investigation.records(OWNER.id), [])
+                    self.assertEqual(the_list.records(LIST_KEEPER.id), [])
+                else:
+                    self.assertEqual((result, output, errors), (0, "I1\n", ""))
+                    report = investigation.load(OWNER.id, "I1")
+                    row, = the_list.records(LIST_KEEPER.id)
+                    self.assertEqual((report.title, row.title), (title, title))
 
     def test_file_refuses_an_unreadable_staff_record(self) -> None:
         _ = (self.root / "staff.json").write_text("invalid staff record")
@@ -403,7 +420,7 @@ class InvestigationTests(unittest.TestCase):
         _ = investigation.mark_read(OWNER.id, "I12")
         self.assertEqual(investigation.file(OWNER.id, "Another cause", "What caused this?", waiting_why='The owner must complete the investigation.').id, "I13")
         with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session}):
-            self.assertEqual(self.command("file", "--title", "Other cause", "--question", "Why?"), (0, "I14\n", ""))
+            self.assertEqual(self.command("file", "--title", "Find the other cause", "--question", "Why?"), (0, "I14\n", ""))
             self.assertEqual(len(self.command("list")[1].splitlines()), 1)
             self.assertEqual(self.command("answer", "--id", "I1", "--owner", OWNER.id, "--text", "Found it.")[0], 0)
             self.assertEqual(self.command("read", "--id", "I1", "--owner", OWNER.id)[0], 0)
@@ -509,7 +526,7 @@ class InvestigationTests(unittest.TestCase):
         _ = (self.root / "staff.json").write_text(json.dumps({
             "schema": 1, "rows": [owner.to_json(), LIST_KEEPER.to_json()],
         }))
-        self.assertEqual(self.command("file", "--title", "Cause", "--question", "Why?"), (0, "I1\n", ""))
+        self.assertEqual(self.command("file", "--title", "Find the cause", "--question", "Why?"), (0, "I1\n", ""))
         row, = the_list.records(LIST_KEEPER.id)
         self.assertEqual((row.owner, row.producer), (owner.id, LIST_KEEPER.id))
 

@@ -876,6 +876,11 @@ TEST_CONFIG_DEFAULTS = {
         "membership=python\n"
         "minimum_version=0.1.0\n"
     ),
+    "the_list.conf": (
+        "title.verbs=Fix, Make, Stop, Remove, Add, Show, Let, Keep, Move, Send, Correct, Change, Rename, Split, Merge, "
+        "Replace, Run, Measure, Limit, Check, Find, Decide, Answer, Restore, Hide, Use, Document, Write, Build, Test\n"
+        "title.example=Fix it so that the queue says why a run waits for a machine\n"
+    ),
     "test_times.conf": (
         "module_cost_stage_timeout_s=60\n"
         "module_cost_leftover_s=2\n"

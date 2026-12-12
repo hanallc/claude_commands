@@ -2345,7 +2345,7 @@ def _validate_item_text(item: ListItem) -> None:
         _ = _field_text(value, name)
 
 
-def require_title_limit(title: str) -> None:
+def require_title(title: str) -> None:
     """Check a title supplied for a new or changed item."""
     settings = conf.read_or_repository("the_list", missing_keys_from_repository=True)
     try:
@@ -2356,6 +2356,28 @@ def require_title_limit(title: str) -> None:
         raise ListError(f"A title has {len(title)} characters. The limit is {limit}. "
                         + "A title states the work to do. A Bug title states the fix. "
                         + "An Enhancement title states the new ability. Put results and details in the status.")
+    verbs = {verb.strip().casefold() for verb in _title_setting(settings, "title.verbs").split(",") if verb.strip()}
+    if not verbs:
+        raise ListError(f"A title needs a valid title.verbs in {settings.source}.")
+    example = _title_setting(settings, "title.example")
+    words = title.split(maxsplit=1)
+    first_word = words[0] if words else ""
+    while first_word and category(first_word[-1]).startswith("P"):
+        first_word = first_word[:-1]
+    if first_word.casefold() not in verbs:
+        raise ListError(f'A title starts with an action verb that says what the work does, for example "{example}". '
+                        + f'"{first_word}" is not a title verb. The verbs are in {settings.source} title.verbs.')
+
+
+def _title_setting(settings: conf.ConfigRead, key: str) -> str:
+    refusal = f"A title needs a valid {key} in {settings.source}."
+    try:
+        value = settings.value(key, str, default="", allow_blank=True, recover_invalid=False)
+    except conf.Unusable as error:
+        raise ListError(refusal) from error
+    if not value:
+        raise ListError(refusal)
+    return value
 
 
 def _validate(item: ListItem) -> None:
@@ -5441,7 +5463,7 @@ def file_cli_investigation(owner: staff.StaffId, title: str, words: str, reason:
                            members: staff.StaffSnapshot) -> Generator[str]:
     """File the List report and retain its native ID until the CLI prints it."""
     _ = report_route(owner, members)
-    with investigation.cli_filing(owner, title, words, reason, check_title=require_title_limit) as (path, report):
+    with investigation.cli_filing(owner, title, words, reason, check_title=require_title) as (path, report):
         finish_cli_investigation(path, members)
         yield report.id
 
@@ -8215,7 +8237,7 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
                 isinstance(entry.what, PageRequest) and entry.what.action == "edit-description" for entry in item.log):
             raise ListError("Nate saved this description in Studio. Only Nate can change it there.")
         if "title" in changes and changes["title"] != item.title:
-            require_title_limit(changes["title"])
+            require_title(changes["title"])
         state = changes.get("state", item.state)
         if state is ItemState.CLOSED and not type_only:
             raise ListError("use close to record closing words and a time")
@@ -12192,7 +12214,7 @@ def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str
     keeper = _cli_list_keeper(record).id
     changes = _resolve_unit_change(_cli_changes(args, record, add_evidence), record)
     title = cast(str, args.title)
-    require_title_limit(title)
+    require_title(title)
     if changes.get("state") is ItemState.DELIVERED:
         raise ListError(DELIVER_COMMAND)
     number = cast(int | None, args.number)
@@ -12418,7 +12440,7 @@ def main(argv: list[str] | None = None) -> int:
                 source = caller.name
             changes = _cli_changes(args, record, add_evidence)
             if (title := changes.get("title")) is not None and title != load(keeper, identity).title:
-                require_title_limit(title)
+                require_title(title)
             if "description" in changes:
                 _check_cli_description_size(keeper, identity, changes["description"])
             review_keys = _review_cli_fields((keeper, identity), changes, add_evidence or "")

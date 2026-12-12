@@ -5889,7 +5889,7 @@ class ActionTest(unittest.TestCase):
         self.assertEqual(run(*args, "--write", *backup)[::2], (0, ""))
         _ = change_review.record_verdict(self.path, "C76", "not works: test again", date(2026, 12, 2), PRODUCTION)
         later = the_list.add(KEEPER_ID, "Filed later", owner=staff.StaffId(DEMO_ID), source="test", changes={})
-        updated = the_list.update(KEEPER_ID, target.id, {"title": "Later title"}, source="test")
+        updated = the_list.update(KEEPER_ID, target.id, {"title": "Show the later title"}, source="test")
         _ = the_list.link(KEEPER_ID, target.id, ("another/C1",), source="test")
         counter = the_list.folder(KEEPER_ID) / ".next-number"
         value = counter.read_text()
@@ -5913,7 +5913,7 @@ class ActionTest(unittest.TestCase):
         args, backup = self._backfill_setup()
         self.assertEqual(run(*args, "--write", *backup)[::2], (0, ""))
         _ = change_review.record_verdict(self.path, "C76", "works", date(2026, 12, 2), PRODUCTION)
-        _ = the_list.update(KEEPER_ID, "L2", {"title": "Edited new item"}, source="test")
+        _ = the_list.update(KEEPER_ID, "L2", {"title": "Show the edited new item"}, source="test")
         later = the_list.add(KEEPER_ID, "Depends on L3", owner=staff.StaffId(DEMO_ID), source="test",
                              changes={"related_to": (3,)})
         status, output, error = run(*args, "--restore", backup[-1])
@@ -5924,7 +5924,7 @@ class ActionTest(unittest.TestCase):
         rows = {row["#"]: row for row in change_review.review_rows(self.path)}
         self.assertEqual((rows["C76"]["Item"], rows["C76"]["Verdict"]), ("L1", "works"))
         self.assertEqual(the_list.load(KEEPER_ID, "L1").reviews, ("change-review/C76",))
-        self.assertEqual(the_list.load(KEEPER_ID, "L2").title, "Edited new item")
+        self.assertEqual(the_list.load(KEEPER_ID, "L2").title, "Show the edited new item")
         self.assertEqual(the_list.load(KEEPER_ID, "L2").reviews, ())
         self.assertEqual(the_list.load(KEEPER_ID, "L3").reviews, ())
         self.assertEqual(the_list.load(KEEPER_ID, later.id), later)

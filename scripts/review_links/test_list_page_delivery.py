@@ -1393,7 +1393,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     send.assert_called_once()
                     self.assertEqual(send.call_args.args[0], f"session:{MORTY.current_session}")
 
-                edited = the_list.update(MORTY.id, item.id, {"title": "New title"}, source="morty")
+                edited = the_list.update(MORTY.id, item.id, {"title": "Show the new title"}, source="morty")
                 target = change_page.list_question_target(Path(claimed.source.path), edited.id, edited.number,
                                                           edited.title, MORTY.id, keeper=MORTY.id)
                 with status.locked(), self.subTest(check="state after edit"):

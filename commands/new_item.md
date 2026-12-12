@@ -12,17 +12,22 @@ The CLI is `"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/review_links/n
 The model can refuse a draft once and show feedback. Repeat the command with the same or revised words.
 Keep the same type, assignee, and session for the edit.
 The fixed text rules apply on each call. The command keeps the requester's words. It uses the first line as the title for the model and includes that line once.
-A Bug or Enhancement skips the text check and the title limit. The requester's words are its description.
+A Bug or Enhancement skips the text check and the title check. The requester's words are its description.
 The command still checks the type, assignee, and required words.
 
 If Send loses its reply, reopen New item in the same tab. Select Retry to recover the submitted item.
 
 ## Title
 
-A Bug or Enhancement has no title line. Its List title uses the first line of the requester's words. It ends at a full word within 120 characters.
-For the other types, a title states the work to do. Put results and details in the status.
-Use the first line for the title. The default limit is 200 characters.
-For a Scheduled item, use the instruction as the title.
+A Bug or Enhancement has no title line. The List builds its title from the first line of the description.
+The List adds `Enhancement:` for an Enhancement. It cuts a long title at a word boundary when possible and adds an ellipsis within 120 characters.
+
+For the other types, start the title with an action verb that states the work to do.
+Use a verb from `title.verbs` in `config/the_list.conf`. The check ignores case and punctuation after the first word.
+Use the first line with words for the title. For a Scheduled item, use the instruction.
+The command saves Efficiency words with an `Efficiency:` prefix. The title check skips this prefix.
+The default limit is 200 characters. See `max_chars.title` and `title.example` in `config/the_list.conf`.
+Put results and details in the status.
 
 ## Steps
 

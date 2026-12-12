@@ -95,10 +95,10 @@ class GoalTests(StaffTestCase):
         _ = the_list.update(self.keeper.id, other.id, {"state": the_list.ItemState.WORKING}, source="morty")
         self.assertEqual(path.stat().st_ino, before)
         _ = the_list.update(self.keeper.id, marked.id, {
-            "title": "Publish the panel", "state": the_list.ItemState.WORKING, "eta": date(2026, 11, 25),
+            "title": "Show the panel", "state": the_list.ItemState.WORKING, "eta": date(2026, 11, 25),
         }, source="morty")
         card = goal.read_card(self.producer.id)
-        self.assertIn(f"Main goal: {marked.id} Publish the panel\nState: Working\nETA: 2026-11-25", card)
+        self.assertIn(f"Main goal: {marked.id} Show the panel\nState: Working\nETA: 2026-11-25", card)
         self.assertIn("Blocked by: Review waits.", card)
         _ = the_list.close(self.keeper.id, marked.id, "The panel is live.", source="nate")
         self.assertIn("State: Closed", goal.read_card(self.producer.id))
@@ -106,12 +106,12 @@ class GoalTests(StaffTestCase):
     def test_goal_defaults_to_the_callers_store_and_refreshes_for_that_keeper(self) -> None:
         item = self.add("Morty's copy", self.producer.id)
         copy_list_item(item.id, source_keeper=self.keeper.id, destination_keeper=self.producer.id)
-        _ = the_list.update(self.producer.id, item.id, {"title": "Producer's copy"}, source=self.producer.name)
+        _ = the_list.update(self.producer.id, item.id, {"title": "Show the producer's copy"}, source=self.producer.name)
 
         with staff.supplied_snapshot(staff.StaffSnapshot((self.producer,))):
             code, card, errors = self.run_goal("set", item.id)
             self.assertEqual((code, errors), (0, ""))
-            self.assertIn("Producer's copy", card)
+            self.assertIn("Show the producer's copy", card)
             self.assertEqual(self.run_goal("note", "--blocked", "Review waits.", "--faster", "Review now.")[0], 0)
 
         before = goal.read_card(self.producer.id)
@@ -130,18 +130,18 @@ class GoalTests(StaffTestCase):
         copy_list_item(item.id, source_keeper=self.keeper.id, destination_keeper=legacy.id)
         copy_list_item(other.id, source_keeper=self.keeper.id, destination_keeper=legacy.id)
         copy_list_item(item.id, source_keeper=self.keeper.id, destination_keeper=self.producer.id)
-        _ = the_list.update(legacy.id, item.id, {"title": "Legacy copy"}, source="morty")
+        _ = the_list.update(legacy.id, item.id, {"title": "Show the legacy copy"}, source="morty")
 
         self.assertEqual(self.run_goal("set", other.id, "--keeper", legacy.id),
                          (1, "", f"goal: {other.id} is assigned to another producer."))
         code, card, errors = self.run_goal("set", item.id, "--keeper", legacy.id)
         self.assertEqual((code, errors), (0, ""))
-        self.assertIn("Legacy copy", card)
+        self.assertIn("Show the legacy copy", card)
         self.assertEqual(self.run_goal("note", "--blocked", "Review waits.", "--faster", "Review now.")[0], 0)
 
         _ = the_list.update(legacy.id, item.id, {"state": the_list.ItemState.WORKING}, source="morty")
         card = goal.read_card(self.producer.id)
-        self.assertIn("Legacy copy\nState: Working", card)
+        self.assertIn("Show the legacy copy\nState: Working", card)
         self.assertIn("Faster if: Review now.", card)
         self.assertEqual(self.run_goal("card"), (0, card, ""))
 

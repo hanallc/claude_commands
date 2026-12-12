@@ -735,9 +735,12 @@ def post_item(address: for_you.ConsoleAddress, options: Options, item_type: Item
     return reply
 
 
+_EFFICIENCY_PREFIX = "Efficiency: "
+
+
 def words_text(item_type: ItemType, description: str, extra: str) -> str:
     """Add the Efficiency prefix and append any extra words."""
-    first = f"Efficiency: {description.strip()}" if item_type == ItemType.EFFICIENCY else description.strip()
+    first = _EFFICIENCY_PREFIX + description.strip() if item_type == ItemType.EFFICIENCY else description.strip()
     return first + (f"\n\n{extra.strip()}" if extra.strip() else "")
 
 
@@ -750,7 +753,7 @@ def _review_draft(key: review.QuestionKey, kind: str, words: str) -> None:
     if kind in DESCRIPTION_KINDS:
         return  # nate's own words: no check refuses them or asks him to revise them.
     title, _, body = words.lstrip().partition("\n")
-    original_title = title.removeprefix("Efficiency: ") if kind == ItemType.EFFICIENCY else title
+    original_title = title.removeprefix(_EFFICIENCY_PREFIX) if kind == ItemType.EFFICIENCY else title
     console_text.require(original_title.strip(), "list field", refusal=record_store.SubmissionError)
     draft = f"## {title.strip()}\n\n{body.lstrip()}" if body.strip() else f"## {title.strip()}"
     console_text.require(draft, cast(console_text.Kind, kind), identity=key, refusal=record_store.SubmissionError)
@@ -761,7 +764,9 @@ def require_submitted_title(words: str, kind: object) -> None:
     if kind in DESCRIPTION_KINDS:
         return
     if title := new_item_dialog.submitted_title(words, kind):
-        the_list.require_title_limit(title)
+        if kind is ItemType.EFFICIENCY:
+            title = title.removeprefix(_EFFICIENCY_PREFIX)
+        the_list.require_title(title)
 
 
 def has_filing_record(request_id: str, *, receipt_only: bool) -> bool:
@@ -835,7 +840,7 @@ def _checked_schedule(words: str) -> Scheduled:
     except (ValueError, OverflowError) as error:
         raise FilingRefused(FilingRefusal.INVALID_SCHEDULE, str(error)) from error
     try:
-        the_list.require_title_limit(scheduled_title(schedule))
+        the_list.require_title(scheduled_title(schedule))
     except the_list.ListError as error:
         raise FilingRefused(FilingRefusal.INVALID_SCHEDULE, str(error)) from error
     return schedule
@@ -1268,7 +1273,7 @@ def main(arguments: list[str] | None = None) -> int:
 
         title_refusal: the_list.ListError | None = None
         try:
-            require_submitted_title(words, FILED_KINDS[item_type])
+            require_submitted_title(words, item_type)
         except the_list.ListError as error:
             if isinstance(find_draft(member)[2], NoPendingListDraft):
                 raise

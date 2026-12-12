@@ -3157,14 +3157,18 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         """Refuse a fresh title or let a pending draft recover its saved item."""
         if "page_capture" in fields or "discard_capture" in fields:
             return None
+        kind = fields.get("kind")
         list_title = (new_item_dialog.is_list_submission_page(fields.get("page"))
                       or fields.get("page_recipient") == new_item_dialog.PageRecipient.PRODUCER
-                      or fields.get("kind") in (new_item_dialog.SubmissionKind.BUG,
-                                                new_item_dialog.SubmissionKind.INVESTIGATION,
-                                                *new_item_dialog.LIST_KINDS))
+                      or kind in (new_item_dialog.SubmissionKind.BUG, new_item_dialog.SubmissionKind.INVESTIGATION,
+                                  *new_item_dialog.LIST_KINDS))
         if list_title and isinstance(words := fields.get("words"), str):
+            notice = fields.get("notice")
+            if (kind == new_item_dialog.SubmissionKind.INVESTIGATION and isinstance(notice, dict)
+                    and cast(dict[str, object], notice).get("kind") == new_item.ItemType.EFFICIENCY):
+                kind = new_item.ItemType.EFFICIENCY
             try:
-                new_item.require_submitted_title(words, fields.get("kind"))
+                new_item.require_submitted_title(words, kind)
             except the_list.ListError as error:
                 draft = fields.get("request_id")
                 refusal = review_submissions.FreshTitleRefusal(str(error))

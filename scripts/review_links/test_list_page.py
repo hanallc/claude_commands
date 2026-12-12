@@ -294,7 +294,7 @@ class ListPageTests(ListPageFixture):
         row_revision = re.compile(rb'<tbody data-list-item[^>]* data-key="' + re.escape(studio_key.encode())
                                   + rb'"[^>]* data-list-card-version="([^"]+)"')
         versions: list[bytes] = []
-        for title in ('Original layout result', 'Renamed layout result'):
+        for title in ('Original layout result', 'Show the renamed layout result'):
             with self.subTest(filed_question_target=title):
                 if title != target.title:
                     _ = the_list.update(DWIGHT.id, target.id, {'title': title}, source='test')
@@ -1767,12 +1767,12 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
             for edit in edits:
                 with self.subTest(edit=edit):
                     if edit == "rename the target":
-                        _ = the_list.update(MORTY.id, target.id, {"title": "Renamed target"}, source="morty")
-                        expected = ["Renamed target"]
+                        _ = the_list.update(MORTY.id, target.id, {"title": "Show the renamed target"}, source="morty")
+                        expected = ["Show the renamed target"]
                         changed = 2262
                     else:
                         _ = self.add("New target", number=2270)
-                        expected = ["Renamed target", "New target"]
+                        expected = ["Show the renamed target", "New target"]
                         changed = 2270
                     self.studio_review_check(r"""
  const expected=EXPECTED;
@@ -1928,9 +1928,9 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_saves_title_and_undo_restores_it(self) -> None:
         _ = self.studio_avatars(MORTY.id)
-        item = self.add("Review Studio labels", number=1)
+        item = self.add("Check Studio labels", number=1)
         other = self.add("Review the second title", number=2)
-        revised = "Save Studio labels"
+        revised = "Change Studio labels"
         with self.studio_title_browser() as browser:
             _ = self.title_eval(browser, f"""
  document.querySelector('[data-filter-row="producer"] [data-filter-value="staff:{MORTY.id}"]').click();
@@ -2022,7 +2022,7 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
                     self.assertEqual(saved.log[-1].what, the_list.FieldChange("Updated", {"title": revised}))
                     _ = self.title_eval(browser, f"{undo}.click()")
                     _ = self.title_eval(browser, """
- titleWait(()=>titleText(1)==='Review Studio labels' &&
+ titleWait(()=>titleText(1)==='Check Studio labels' &&
                !document.querySelector('[aria-label="Undo title change"]'))
 """)
                     self.assertEqual(saved_row, [True, True, 1])
@@ -2033,10 +2033,10 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
 """)
             for action, control, expected in (
                 ("cancel", "[data-cancel-title]", other.title),
-                ("save", "[data-title-editor] [type=submit]", "Save the second title"),
+                ("save", "[data-title-editor] [type=submit]", "Change the second title"),
             ):
                 with self.subTest(row=other.number, action=action):
-                    _ = self.title_eval(browser, "titleRow(2).querySelector('[name=title]').value='Save the second title'")
+                    _ = self.title_eval(browser, "titleRow(2).querySelector('[name=title]').value='Change the second title'")
                     _ = self.title_eval(browser, f"""
  titleRow(2).querySelector('{control}').click();
  titleWait(()=>titleText(2)==={json.dumps(expected)} && titleRow(2).querySelector('[data-title-editor]').hidden);
@@ -3054,7 +3054,7 @@ window.fetch=()=>new Promise(resolve=>{
         root = self.root / "reviews"
         initial = self.render_card_fixture(root, include_counts=False).decode()
         pages: list[str] = []
-        for title in ("New owner row title", "New tag row title"):
+        for title in ("Show the new owner row title", "Show the new tag row title"):
             _ = the_list.update(MORTY.id, "L1", {"title": title}, source="morty")
             pages.append(self.render_card_fixture(root, include_counts=False).decode())
         added = self.add("Atlas item", owner=OTHER.id, number=6)
@@ -3120,7 +3120,7 @@ window.fetch=()=>new Promise(resolve=>{
         root = self.root / "reviews"
         initial = self.render_card_fixture(root, include_counts=False).decode()
         pages: list[str] = []
-        for title in ("Refresh the closed menu", "Refresh the open menu"):
+        for title in ("Show the closed menu", "Show the open menu"):
             _ = the_list.update(MORTY.id, item.id, {"title": title}, source="morty")
             pages.append(self.render_card_fixture(root, include_counts=False).decode())
         _ = the_list.add_tag(MORTY.id, item.id, the_list.Tag("gamma"), source="morty")
@@ -4294,7 +4294,7 @@ window.fetch=()=>new Promise(resolve=>{
  item.querySelector('[data-edit-title]').click();
  item.querySelector('[data-title-editor]').elements.title.value='Keep my title draft';
 """)
-            _ = the_list.update(MORTY.id, target.id, {'title': 'Read the new title'}, source='morty')
+            _ = the_list.update(MORTY.id, target.id, {'title': 'Check the new title'}, source='morty')
             self.check_studio_linked_changes(r"""
  const item=dialog.querySelector('[data-list-item]');
  const title=()=>item.querySelector('[data-label="Item"] strong').textContent;
@@ -4311,7 +4311,7 @@ window.fetch=()=>new Promise(resolve=>{
  await ready(()=>!notice.hidden && !form.elements.title.disabled,'the refused title save');
  check(notice.textContent.includes('The title changed.'),'The editor shows the refusal.');
  check(dialog.open && !form.hidden,'The dialog and editor stay open.');
- check(reads===1 && title()==='Read the new title' && dialog.querySelector('h2').textContent.endsWith(title()),
+ check(reads===1 && title()==='Check the new title' && dialog.querySelector('h2').textContent.endsWith(title()),
        'One refresh applies the current title to the row and dialog.');
  check(form.elements.title.value==='Keep my title draft','The title editor keeps the draft.');
  check(document.activeElement===form.elements.title,'Focus returns to the title editor.');
@@ -4669,7 +4669,7 @@ window.fetch=()=>new Promise(resolve=>{
             result = change_review.save_verdict(page.review_list, 'C1', 'works: The window stays open.', page.production,
                                                 validation_id=validation.attempt)
             self.assertIsInstance(result, change_review.VerdictSaved)
-            _ = the_list.update(MORTY.id, target.id, {'title': 'The current item title'}, source='morty')
+            _ = the_list.update(MORTY.id, target.id, {'title': 'Show the current item title'}, source='morty')
             self.check_studio_linked_changes(r"""
  const card=()=>dialog.querySelector('[data-studio-change="sdlc/C1"]');
  const count=()=>dialog.querySelector('.list-changes>h3').textContent;
@@ -8977,10 +8977,10 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
         with patch.dict(list_page.FIELD_LABELS, {"closing_words": "Recorded closing words"}):
             renamed = self.render_card_fixture(self.root / "reviews").decode()
         self.assertIn("<dt>Recorded closing words</dt>", renamed)
-        _ = the_list.update(MORTY.id, "L106", {"title": "New title <script>", "latest_status": "New status"}, source="morty")
+        _ = the_list.update(MORTY.id, "L106", {"title": "Show the new title <script>", "latest_status": "New status"}, source="morty")
         changed = self.render_card_fixture(self.root / "reviews").decode()
-        self.assertIn('New title &lt;script&gt;', changed)
-        self.assertNotIn('<script>New title', changed)
+        self.assertIn('Show the new title &lt;script&gt;', changed)
+        self.assertNotIn('<script>Show the new title', changed)
         self.assertIn('New status', changed)
 
     def test_date_eta_renders_and_sorts_after_a_time_on_the_same_day(self) -> None:
@@ -12215,10 +12215,10 @@ window.fetch=async(_path,options={})=>{
         (the_list.folder(MORTY.id) / 'L12.md').unlink()
         removed_above = page()
         _ = the_list.update(MORTY.id, 'L14', {
-            'title': 'The refreshed title above the open row uses enough words to wrap across several lines.',
+            'title': 'Show a long title above the open row with enough words to wrap across several lines.',
         }, source='morty')
         _ = the_list.update(MORTY.id, 'L15', {
-            'title': 'The refreshed title also changes the open row.',
+            'title': 'Show the refreshed title in the open row.',
             'latest_status': 'The fresh List result. ' + 'The producer reports another completed check. ' * 12,
         }, source='morty')
         fresh = page()
@@ -12554,7 +12554,7 @@ window.fetch=async(_path,options={})=>{
         _ = self.add("Open item", owner=OTHER.id, number=1)
         visible = self.add("Original title", number=2)
         initial = self.render_card_fixture(root, include_counts=False).decode()
-        _ = the_list.update(MORTY.id, visible.id, {"title": "Updated title"}, source="morty")
+        _ = the_list.update(MORTY.id, visible.id, {"title": "Show the updated title"}, source="morty")
         fresh = self.render_card_fixture(root, include_counts=False).decode()
         steps = r'''
  const first=()=>document.querySelector('[data-number="1"]');
@@ -12563,14 +12563,14 @@ window.fetch=async(_path,options={})=>{
  refreshMarkup=FRESH_PAGE;
  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  await flush();
- check(recordIsOpen(first()) && title()==='Updated title','The refresh applies the new title and keeps the first row open.');
+ check(recordIsOpen(first()) && title()==='Show the updated title','The refresh applies the new title and keeps the first row open.');
  const owner=document.getElementById('filter-owner-all');
  const filter=owner.parentElement.querySelector('[data-filter-value="staff:'+second().dataset.owner+'"]');
  filter.click();
  await flush();
  check(first().hidden && !recordIsOpen(first()) && first().querySelector('[data-detail]').hidden,
   'The filter closes the hidden row.');
- check(!second().hidden && title()==='Updated title' && pageReads===1,
+ check(!second().hidden && title()==='Show the updated title' && pageReads===1,
   'The visible row keeps its updated title after one read.');
  check(!new URLSearchParams(location.hash.slice(1)).has('item'),'The address clears the closed item.');
 '''
@@ -12582,7 +12582,7 @@ window.fetch=async(_path,options={})=>{
         root = self.root / "reviews"
         item = self.add("Original title", number=1)
         initial = self.render_card_fixture(root, include_counts=False).decode()
-        _ = the_list.update(MORTY.id, item.id, {"title": "Updated title", "latest_status": "The refreshed status.",
+        _ = the_list.update(MORTY.id, item.id, {"title": "Show the updated title", "latest_status": "The refreshed status.",
                                                 "marks": frozenset({the_list.ItemMark.BLOCKED})}, source="morty")
         fresh = self.render_card_fixture(root, include_counts=False).decode()
         steps = r'''
@@ -12595,7 +12595,7 @@ window.fetch=async(_path,options={})=>{
  await flush();
  const current=document.querySelector('[data-number="1"]'),words=recordDetails(current).querySelector('[name="words"]');
  check(current===row && recordIsOpen(row) && pageReads===1,'The refresh keeps the open row node and keeps it open.');
- check(row.querySelector('.list-row')!==summary && row.querySelector('strong').textContent==='Updated title' &&
+ check(row.querySelector('.list-row')!==summary && row.querySelector('strong').textContent==='Show the updated title' &&
   [...row.querySelectorAll('.list-row .list-state')].map(pill=>pill.textContent).join()==='Blocked',
   'The open row shows the new summary and mark.');
  check(row.dataset.state==='Working' && row.dataset.detailRevision!==revision,'The open row takes the new data attributes.');
