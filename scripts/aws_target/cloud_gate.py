@@ -31,7 +31,7 @@ import sys
 import tempfile
 from threading import Lock, local
 import time
-from typing import BinaryIO, Final, Literal, cast, final, get_args, override
+from typing import BinaryIO, Final, Literal, TextIO, cast, final, get_args, override
 from uuid import uuid4
 
 from scripts.aws_target import admin_secrets, gate_box, gate_dispatch, gate_source, key_refusal, ledger, machines, run_cost, s3_presign
@@ -3326,7 +3326,38 @@ def old_candidate_reason(mode: gate.SuiteMode) -> str:
 
 
 def run_user_service(command: Sequence[str]) -> int:
-    return subprocess.call(command, env=process_stop.user_systemd_environment())
+    environment = process_stop.user_systemd_environment()
+    if '--worker' not in command:
+        return subprocess.call(command, env=environment)
+
+    prefix = f'--setenv={process_stop.GATE_CONTROLLER_ENV}='
+    record, = (Path(word.removeprefix(prefix)) for word in command if word.startswith(prefix))
+    started = record.with_suffix('.started')
+    try:
+        process: subprocess.Popen[str] = subprocess.Popen(
+            command, env=environment, stderr=subprocess.PIPE, text=True, errors='replace')
+    except OSError as error:
+        raise GateRequestRefused(f'The AWS gate controller could not start. {error}') from error
+    diagnostics: list[str] = []
+    with process:
+        assert process.stderr is not None
+        stderr = cast(TextIO, process.stderr)
+        try:
+            for line in stderr:
+                print(line, end='', file=sys.stderr, flush=True)
+                if not started.exists():
+                    diagnostics.append(line)
+            status = process.wait()
+        except BaseException:
+            process.kill()
+            raise
+    # systemd reserves exit codes from 200 for failures before the service process starts.
+    submitted = any(line.startswith('Running as unit: ') for line in diagnostics)
+    if status > 0 and not started.exists() and (status >= 200 or not submitted):
+        detail = ' '.join(''.join(diagnostics).split())
+        message = f'The AWS gate controller could not start. systemd-run exited with status {status}.'
+        raise GateRequestRefused(f'{message} {detail}'.rstrip())
+    return status
 
 
 def run(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: float,
@@ -3899,7 +3930,7 @@ def controller_service_command(module: str, arguments: Sequence[str], unit: str,
             '--property=KillMode=' + ('mixed' if paired else 'control-group'), '--property=UMask=0077',
             '--property=TimeoutStopSec=' + str(stop_timeout),
             '--property=UnsetEnvironment=AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_CONFIG_FILE AWS_PROFILE',
-            '--working-directory=' + str(Path.home() / '.claude'), *controller_argv(module, arguments)]
+            '--working-directory=' + str(Path(__file__).resolve().parents[2]), *controller_argv(module, arguments)]
 
 
 def controller_argv(module: str, arguments: Sequence[str]) -> list[str]:
@@ -4211,6 +4242,8 @@ def route(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: 
                 settlement = report_assigned_gate(assignment, dispatch)
     assert settlement is not None
     outcome = dispatch.outcome
+    if isinstance(outcome, CloudDeclined) and outcome.decline_kind == 'run_ends':
+        raise GateRequestRefused(outcome.reason)
     if isinstance(outcome, CloudMachineFailure) and settlement != 'no launch':
         raise AwsGateUnavailable(f'The AWS gate could not complete. {outcome.reason}')
     if isinstance(settlement, placement.DispatchPathPending):
@@ -4223,8 +4256,6 @@ def route(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: 
     if isinstance(outcome, CloudCompleted):
         return outcome.run
     if settlement == 'no launch':
-        if outcome.decline_kind == 'run_ends':
-            raise GateRequestRefused(outcome.reason)
         raise gate.AwsGateTookNoRun(f'AWS gate took no run. {outcome.reason}')
     alert_unknown_verdict(dispatch)
     raise gate.AwsGateLaunchPending(f'The AWS gate result is unknown. {outcome.reason}')

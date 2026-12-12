@@ -9593,7 +9593,7 @@ print('200', end='')
                 self.assertEqual(sidecar, folder / 'reservation.cgroup')
                 self.assertIn('--setenv=AWS_SHARED_CREDENTIALS_FILE=' + str(self.root / '.config/aws-build/credentials'), commands[0])
                 self.assertIn('--property=KillMode=control-group', commands[0])
-                self.assertIn('--working-directory=' + str(self.root / '.claude'), commands[0])
+                self.assertIn('--working-directory=' + str(Path(cloud_gate.__file__).resolve().parents[2]), commands[0])
                 self.assertEqual(ledger.mapping(cast(object, json.loads(destination.read_text())))['host'], 'remote-host')
 
                 record = cloud_gate.read(destination)
@@ -9791,6 +9791,70 @@ print('200', end='')
                               errors.getvalue())
 
         self.assert_aws_fallback_report('The scaler service has no final result', 'fixture worker refusal')
+
+    def test_controller_start_failure_ends_the_run_with_its_cause(self) -> None:
+        cloud_gate.save(self.state / 'gate-deployment.json', {'image': 'fixture-image', 'template': 'fixture-template'})
+        home = self.root / 'test-home'
+        home.mkdir()
+        diagnostics = ('Running as unit: cloud-gate-fixture.service\n'
+                       'Failed at step CHDIR: No such file or directory\n')
+        reason = ('The AWS gate controller could not start. systemd-run exited with status 200. '
+                  + ' '.join(diagnostics.split()))
+        process = mock.MagicMock(stderr=StringIO(diagnostics), wait=mock.Mock(return_value=200))
+        popen = mock.Mock(return_value=process)
+        with (PlacementFixture() as fixture, redirect_stderr(StringIO()),
+              mock.patch.dict(os.environ, {'AWS_TARGET_CONFIG': str(self.settings)}),
+              mock.patch.object(store, 'host_name', return_value=fixture.server.host),
+              mock.patch.object(fixture.server, '_dispatch_settlement_probe', return_value=None),
+              mock.patch.object(cloud_gate, 'subprocess', mock.Mock(wraps=subprocess,
+                  Popen=popen, PIPE=subprocess.PIPE, SubprocessError=subprocess.SubprocessError)),
+              mock.patch.object(cloud_gate, 'AwsCli', side_effect=AssertionError('No AWS call may start'))):
+            _ = os.environ.pop(process_stop.DETACHED_SLICE_ENV, None)
+            book = ledger.CostLedger(self.state)
+            assignment, binding, sidecar = assigned_cloud_fixture(fixture, book, ('gate.py', '--tests-only'))
+            request = fixture.server.placement_requests[assignment.episode]
+            text_setting(fixture.root / 'cloud_gate.conf', 'regions', conf.read(binding.account_settings).text('region'))
+            cloud_gate.save(book.path, {'version': -1})
+            queue_home = os.environ['HOME']
+
+            def queue_call(message: wire.ConsumePermission | wire.ExecutionReport) -> wire.Reply:
+                with mock.patch.dict(os.environ, {'HOME': queue_home}):
+                    reply, = fixture.server.handle_request(message)
+                return reply
+
+            with (mock.patch.dict(os.environ, {'HOME': str(home), 'BUILDLOG_PLACEMENT_SIDECAR': str(sidecar)}),
+                  mock.patch.object(admission_client, 'consume_permission', side_effect=queue_call),
+                  mock.patch.object(admission_client, 'report_execution', side_effect=queue_call) as report,
+                  self.assertRaises(cloud_gate.GateRequestRefused) as raised):
+                _ = cloud_gate.route(self.repo, mode=gate.SuiteMode.GATE, full=False,
+                                     module_time_limit_s=1800, assignment=assignment)
+
+            self.assertEqual(str(raised.exception), reason)
+            popen.assert_called_once()
+            command = cast(Sequence[str], popen.call_args.args[0])
+            self.assertFalse((home / '.claude').exists())
+            working_directory, = (Path(word.removeprefix('--working-directory=')) for word in command
+                                  if word.startswith('--working-directory='))
+            self.assertEqual(working_directory, Path(cloud_gate.__file__).resolve().parents[2])
+            self.assertTrue(working_directory.is_dir())
+            report.assert_called_once()
+            sent = cast(wire.ExecutionReport, report.call_args.args[0])
+            self.assertEqual(sent.outcome, placement.AttemptCancelled(reason))
+            self.assertIsInstance(sent.path, placement.DispatchPathPending)
+            reply, = fixture.server.handle_request(request)
+            assert isinstance(reply, wire.DispatchStatus), reply
+            self.assertEqual((reply.assignment, reply.reason, reply.retry),
+                             (assignment, reason, placement.DoNotRetry(reason)))
+
+    def test_controller_exit_after_submission_can_retry(self) -> None:
+        record = self.root / 'fixture.controller'
+        command = ['systemd-run', f'--setenv={process_stop.GATE_CONTROLLER_ENV}={record}', '--worker']
+        detail = 'The AWS ledger migration is in progress'
+        process = mock.MagicMock(stderr=StringIO(f'Running as unit: cloud-gate-fixture.service\n{detail}\n'),
+                                 wait=mock.Mock(return_value=1))
+        with (mock.patch.object(subprocess, 'Popen', return_value=process), redirect_stderr(StringIO()) as errors):
+            self.assertEqual(cloud_gate.run_user_service(command), 1)
+        self.assertIn(detail, errors.getvalue())
 
     def test_controller_stop_exceptions_do_not_enter_aws_report_text(self) -> None:
         cloud_gate.save(self.state / 'gate-deployment.json', {'image': 'fixture-image', 'template': 'fixture-template'})
