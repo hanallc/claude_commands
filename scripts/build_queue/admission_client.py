@@ -1086,7 +1086,7 @@ def _transport_failure(error: OSError, retry: AcquisitionRetry,
                        *, bound_outage: bool) -> bool:
     restarted = isinstance(error, TransportUnavailable) or error.errno in (errno.ECONNRESET, errno.EPIPE)
     if bound_outage and not isinstance(configuration, wire.CleanupTiming) and (
-            restarted or isinstance(error, (FileNotFoundError, ConnectionRefusedError))):
+            restarted or isinstance(error, (FileNotFoundError, ConnectionRefusedError, TimeoutError))):
         _begin_unreachable(retry, configuration)
     if not restarted:
         interval = (configuration.outage_notice_seconds if not isinstance(configuration, (wire.AcquisitionTiming, wire.CleanupTiming))
@@ -1145,10 +1145,11 @@ def _control_reply(request: wire.Request, retry: AcquisitionRetry,
                     connection.settimeout(send_timeout)
                 connection.sendall(outgoing)
                 pending = bytearray()
+                read_start = CLOCK.monotonic()
                 while True:
-                    deadline = max(last_valid, last_notice) + configuration.silence_seconds
-                    if generation_query:
-                        deadline = min(deadline, CLOCK.monotonic() + configuration.reconnect_seconds)
+                    # A build history try waits from its own start, so an old call still reads the answer.
+                    deadline = (read_start + interval if generation_query
+                                else max(last_valid, last_notice) + configuration.silence_seconds)
                     try:
                         line = _line(connection, pending, min(deadline, retry.deadline, retry.next_leave,
                                                              retry.unreachable_deadline))
@@ -1196,6 +1197,7 @@ def _control_reply(request: wire.Request, retry: AcquisitionRetry,
                         if isinstance(reply, wire.BuildHistoryReply):
                             return reply
                         if isinstance(reply, wire.Wait):
+                            read_start = CLOCK.monotonic()
                             continue
                         raise CheckerFailure("invalid build history generation answer")
                     if isinstance(reply, wire.Ok):

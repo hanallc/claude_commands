@@ -2639,6 +2639,26 @@ print("placement image", flush=True)
             self.assertEqual(output.getvalue().count(
                 "build queue unreachable for 0.3 s; step stopped; cargo token given back"), 1)
 
+    def test_an_old_history_call_still_reads_a_later_answer(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.configure(silence_seconds=120, reconnect_seconds=2, unreachable_limit_seconds=300)
+            silent = [Exchange(TimeoutError()) for _ in range(40)]
+            transport = self.use_transport(fixture, *silent, Exchange(reply_bytes(wire.BuildHistoryReply(7))))
+            with redirect_stderr(io.StringIO()):
+                generation = client.build_history_generation()
+            self.assertEqual(generation, records.BuildHistoryGeneration(7))
+            self.assertGreater(fixture.clock.monotonic(), 120)
+            self.assertEqual(len(transport.requests), 41)
+
+    def test_a_silent_history_service_stops_at_the_unreachable_limit(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.configure(silence_seconds=120, reconnect_seconds=2, unreachable_limit_seconds=10)
+            _ = self.use_transport(fixture, *(Exchange(TimeoutError()) for _ in range(10)))
+            with redirect_stderr(io.StringIO()), self.assertRaisesRegex(
+                    client.CheckerFailure, "build queue unreachable for 10 s"):
+                _ = client.build_history_generation()
+            self.assertGreaterEqual(fixture.clock.monotonic(), 10)
+
     def test_a_valid_reply_after_the_unreachable_limit_keeps_the_wait(self) -> None:
         with AdmissionFixture() as fixture:
             fixture.configure(unreachable_limit_seconds=5)
