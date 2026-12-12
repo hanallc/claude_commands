@@ -7239,19 +7239,23 @@ class WeeklyQuota:
     resets_at: datetime | StatusUnavailable
 
 
-def stored_weekly_quotas(now: datetime) -> dict[str, WeeklyQuota]:
+def stored_weekly_quotas(now: datetime, *, source: StoredUsageOnly = StoredUsageOnly()) -> dict[str, WeeklyQuota]:
     """Read weekly quota for current sign-ins without counting sessions or refreshing usage."""
     usage = usage_store.load()
     if not usage:
         return {}
     account_config = read_account_settings(CURRENT_ACCOUNT_SETTINGS)
-    with role_map.stored_role_map():
-        claude = account_statuses()
-        try:
-            workers_home = _status_workers_account().home
-        except AccountsError:
-            workers_home = accounts_home() / ".codex"
-        codex = codex_statuses(workers_home)
+    if isinstance(source, AccountsPageUsage):
+        saved = _read_accounts_page_observation()
+        claude, codex = saved.claude, saved.codex
+    else:
+        with role_map.stored_role_map():
+            claude = account_statuses()
+            try:
+                workers_home = _status_workers_account().home
+            except AccountsError:
+                workers_home = accounts_home() / ".codex"
+            codex = codex_statuses(workers_home)
     return weekly_quotas(
         _status_row(status, usage.get(usage_store.key(tool, status.login)), now, (), account_config=account_config)
         for tool, statuses in (("Claude", claude), ("Codex", codex)) for status in statuses
@@ -9068,7 +9072,9 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
     notes.extend(local_sessions.native_account_problems)
     notes.extend(counts.peer_count_notes)
     if saved is not None and not saved.available:
-        notes.append("The saved Accounts observation is unavailable.")
+        missing_note = "The saved Accounts observation is unavailable."
+        notes.append(missing_note)
+        hand_steps = (*hand_steps, missing_note)
     detail_lines: tuple[str, ...] = ()
     if detail:
         journal = moves.read_journal()
@@ -9662,18 +9668,19 @@ class AccountsPageObservation:
     workers: CodexWorkersAccount | None = None
     workers_problem: str = ""
     workers_cause: ObservedStateCause | NoObservedStateCause = NO_OBSERVED_STATE_CAUSE
+    mapped_workers_label: str = ""
     available: bool = True
 
     def workers_account(self) -> CodexWorkersAccount:
         label = read_role_map().workers
         if not label:
             raise AccountsError("accounts: workers has no mapped account; run accounts.py set-role workers <codexN>")
-        if self.workers is not None and self.workers.label == label:
+        if self.workers is not None and self.mapped_workers_label == label:
             return self.workers
         for status in self.codex:
             if status.label == label and status.login and status.account_is_safe_to_inspect:
                 return CodexWorkersAccount(label, status.home)
-        if self.workers_problem:
+        if self.workers_problem and self.mapped_workers_label == label:
             raise AccountsError(self.workers_problem, source=self.workers_cause)
         raise AccountsError(f"accounts: {label} has no saved workers sign-in")
 
@@ -9871,7 +9878,8 @@ def _read_accounts_page_observation() -> AccountsPageObservation:
                    if fields["workers_label"] else None)
         return AccountsPageObservation(claude, codex, _decode_page_sessions(fields["sessions"]),
             _page_text(fields, "default_claude_login"), _page_text(fields, "default_codex_login"),
-            workers, _page_text(fields, "workers_problem"), _decode_page_cause(fields["workers_cause"]))
+            workers, _page_text(fields, "workers_problem"), _decode_page_cause(fields["workers_cause"]),
+            _page_text(fields, "mapped_workers_label") if "mapped_workers_label" in fields else _page_text(fields, "workers_label"))
     except (KeyError, OSError, OverflowError, RecursionError, ValueError):
         return AccountsPageObservation((), (), LocalRoleSessions({}, {}, (str(path),), (), (), True, frozenset()),
                                        available=False)
@@ -10091,7 +10099,7 @@ class WorkerModelRecorder:
 
     def __init__(self, *, read_footers: bool = False) -> None:
         self.models: dict[WorkerModelKey, ObservedSessionModel] = {}
-        self.read_footers = read_footers
+        self.read_footers: bool = read_footers
         self._codex_transcripts: dict[Path, list[tuple[str, Path]]] = {}
 
     def observe(self, key: WorkerModelKey) -> None:
@@ -10406,8 +10414,10 @@ def record_accounts_page_observation() -> None:
                 workers_problem, workers_cause = str(error), error.source
             try:
                 groups = group_accounts()
+                mapped_workers = read_role_map().workers
             except AccountsError:
                 groups = GroupAccounts()
+                mapped_workers = ""
             claude, codex = account_statuses(), codex_statuses(workers.home)
             observed = _read_local_role_sessions(groups, include_models=True, include_session_starts=True,
                                                  worker_models=recorder)
@@ -10416,7 +10426,7 @@ def record_accounts_page_observation() -> None:
                 "codex": [_encode_page_status(status) for status in codex], "sessions": _encode_page_sessions(observed),
                 "default_claude_login": _default_claude_login(), "default_codex_login": _codex_home_login(accounts_home() / ".codex"),
                 "workers_label": workers.label, "workers_home": str(workers.home), "workers_problem": workers_problem,
-                "workers_cause": _encode_page_cause(workers_cause),
+                "workers_cause": _encode_page_cause(workers_cause), "mapped_workers_label": mapped_workers,
             }
         path = _accounts_page_observation_path()
         atomic_file.write_text_atomic(path, json.dumps(document) + "\n", new_file_mode=0o600,
