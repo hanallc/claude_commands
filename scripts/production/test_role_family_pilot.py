@@ -415,7 +415,7 @@ status.accounts.age_limit_seconds=45
             self.assertFalse((home / f"{native}.jsonl").exists())
             self.assertEqual(cwd, str(checkout))
             self.assertEqual(environment["CLAUDE_CONFIG_DIR" if family == "claude" else "CODEX_HOME"], str(home))
-            self.assertEqual(environment[astra_work.JOB_ENV], str(folder))
+            self.assertEqual(environment[member_launch.DOCUMENT_JOB_ENV], str(folder))
             self.assertEqual(options[options.index("--model") + 1], "opus" if family == "claude" else "gpt-6.2-astra")
             if family == "claude":
                 self.assertEqual(options[options.index("--session-id") + 1], native)
