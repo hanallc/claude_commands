@@ -49,6 +49,8 @@ class MemoryStopTests(unittest.TestCase):
         self.attempts: list[tuple[str, str]] = []
         self.accepted: set[str] = set()
         self.refuse: set[str] = set()
+        self.archived: set[str] = set()
+        self.journal_reads: list[list[str]] = []
 
     @override
     def setUp(self) -> None:
@@ -65,17 +67,22 @@ class MemoryStopTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(ci, "check_runner_losses"))
         _ = self.enterContext(mock.patch.object(subprocess, "run", side_effect=self.run_command))
         _ = self.enterContext(mock.patch.object(admission_service, "run_admission_sender", side_effect=self.run_sender))
+        _ = self.enterContext(mock.patch.object(memory_stop, "MACHINE_ID", self.root / "machine-id"))
+        _ = self.enterContext(mock.patch.object(memory_stop, "JOURNAL_ROOTS", (self.root / "journal",)))
         self.add_journal("old", START - 1, "An earlier journal entry.")
 
     def run_command(self, command: list[str], *, input: str = "", **_options: object) -> subprocess.CompletedProcess[str]:
         if command[0] == "journalctl":
             until = next(word.removeprefix("--until=@") for word in command if word.startswith("--until=@"))
+            self.journal_reads.append(command)
             rows = [row for row in self.journal if int(row["__REALTIME_TIMESTAMP"]) <= float(until) * 1_000_000]
+            if any(word.startswith("--file=") for word in command):
+                rows = [row for row in rows if row["__CURSOR"] not in self.archived]
             if "--lines=1" in command:
                 rows = rows[-1:]
             else:
                 cursor = next(word.removeprefix("--cursor=") for word in command if word.startswith("--cursor="))
-                index = next(index for index, row in enumerate(rows) if row["__CURSOR"] == cursor)
+                index = next((index for index, row in enumerate(rows) if row["__CURSOR"] == cursor), 0)
                 rows = rows[index:]
             return subprocess.CompletedProcess(command, 0, "".join(json.dumps(row) + "\n" for row in rows), "")
         self.assertEqual(Path(command[1]).name, "send.py")
@@ -100,6 +107,13 @@ class MemoryStopTests(unittest.TestCase):
         if early:
             row["_SYSTEMD_UNIT"] = "earlyoom.service"
         self.journal.append(row)
+
+    def open_journal(self) -> Path:
+        _ = (self.root / "machine-id").write_text("fixture-machine\n", encoding="utf-8")
+        path = self.root / "journal/fixture-machine/system.journal"
+        path.parent.mkdir(parents=True)
+        path.touch()
+        return path
 
     def check_sample(self) -> None:
         self.assertEqual(cli.main(["sample"]), 0)
@@ -291,6 +305,31 @@ class MemoryStopTests(unittest.TestCase):
         for _, _, message in self.sent:
             self.assertNotIn("fixture-check", message)
         self.assertEqual(self.cursor.read_text().strip(), "stop")
+
+    def test_the_minute_read_opens_only_the_system_journal(self) -> None:
+        path = self.open_journal()
+        self.start()
+        self.add_journal("stop", START + 10, GLOBAL, kernel=True)
+        self.check_sample()
+        self.assertEqual(len(self.journal_reads), 1)
+        self.assertIn(f"--file={path}", self.journal_reads[0])
+        self.assert_notice("Kernel global OOM killed cargo")
+        self.assertEqual(self.cursor.read_text().strip(), "stop")
+
+    def test_a_cursor_in_an_archived_file_reads_all_files_once(self) -> None:
+        _ = self.open_journal()
+        self.start()
+        self.add_journal("stop", START + 10, GLOBAL, kernel=True)
+        self.add_journal("later", START + 20, "A later journal entry.")
+        self.archived = {"old", "stop"}
+        self.check_sample()
+        self.assertEqual([any(word.startswith("--file=") for word in read) for read in self.journal_reads], [True, False])
+        self.assert_notice("Kernel global OOM killed cargo")
+        self.assertEqual(self.cursor.read_text().strip(), "later")
+        self.journal_reads = []
+        self.at += 60
+        self.check_sample()
+        self.assertEqual([any(word.startswith("--file=") for word in read) for read in self.journal_reads], [True])
 
     def test_the_first_pass_skips_old_events(self) -> None:
         self.add_journal("old-stop", START - 1, EARLY, early=True)
