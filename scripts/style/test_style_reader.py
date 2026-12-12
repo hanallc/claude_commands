@@ -49,7 +49,7 @@ class ReaderClientTests(unittest.TestCase):
             binary = fixed_reader(root, "blob_reader", version=version, calls=count)
             client = style_reader.ReaderClient(binary)
             missing = "0" * 40
-            with style_reader.use_client(client):
+            with style_reader.use_client(client), patch.object(style_reader, "LARGE_FACT_LINE", 0):
                 facts = style_reader.read_blob_facts(repo, [missing], commits=["HEAD"])
             self.assertEqual(count.read_text(), "call\n")
             self.assertEqual(set(facts), {*blobs.values(), missing})
@@ -66,6 +66,8 @@ class ReaderClientTests(unittest.TestCase):
                     self.assertEqual(file._others, expected._others)  # pyright: ignore[reportPrivateUsage]
                     self.assertEqual(file.word_values, expected.word_values)
                     self.assertEqual(file.word_lines, expected.word_lines)
+                    if name in ("crlf.rs", "separators.rs"):
+                        self.assertEqual(file.normalized_token_spans, expected.normalized_token_spans)
                     name_sites = reading.name_sites(file)
                     self.assertEqual(name_sites, tuple(declarations.name_sites(body, item.declaration.name)
                         if isinstance(body := declarations.item_body(expected, item), declarations.ReadableBody)

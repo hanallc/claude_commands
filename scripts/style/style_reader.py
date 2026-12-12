@@ -238,6 +238,9 @@ class SourceFactCache:
 
     def __init__(self, connection: sqlite3.Connection) -> None:
         self.connection: sqlite3.Connection = connection
+        cache_size, = cast(tuple[int], connection.execute("PRAGMA cache_size").fetchone())
+        page_size, = cast(tuple[int], connection.execute("PRAGMA page_size").fetchone())
+        self.memory_budget: int = cache_size * page_size if cache_size > 0 else -cache_size * 1024
         _ = connection.execute("CREATE TABLE blob_facts (blob TEXT PRIMARY KEY, words BLOB, kinds BLOB, starts BLOB, "
                                + "lines BLOB, declarations BLOB, names BLOB, modules, code) WITHOUT ROWID")
         _ = connection.execute("CREATE TABLE declaration_facts (blob TEXT PRIMARY KEY, value) WITHOUT ROWID")
@@ -334,6 +337,15 @@ def json_integer(value: object) -> int:
 
 
 type ArchivedTokens = tuple[bytes, bytes, array[int], array[int]]
+type TokenFields = tuple[str, str, int, int]
+
+LARGE_FACT_LINE = 1_000_000
+_TOKEN_FIELDS = frozenset({"value", "kind", "start", "line"})
+_TOKEN_FACT = re.compile(rb'^\s*\{\s*"blob"\s*:\s*"[^"]+"\s*,\s*"fact"\s*:\s*"(?:tokens|declarations)"')
+
+
+def _token_fields(token: dict[str, object]) -> TokenFields:
+    return json_text(token["value"]), json_text(token["kind"]), json_integer(token["start"]), json_integer(token["line"])
 
 
 def _archive_tokens(row: dict[str, object]) -> ArchivedTokens | UnreadableFact:
@@ -344,11 +356,11 @@ def _archive_tokens(row: dict[str, object]) -> ArchivedTokens | UnreadableFact:
     starts = array("I")
     lines = array("I")
     for entry in json_list(row["value"]):
-        token = json_object(entry)
-        words.append(json_text(token["value"]))
-        kinds.append(json_text(token["kind"]))
-        starts.append(json_integer(token["start"]))
-        lines.append(json_integer(token["line"]))
+        word, kind, start, line = cast(TokenFields, entry) if isinstance(entry, tuple) else _token_fields(json_object(entry))
+        words.append(word)
+        kinds.append(kind)
+        starts.append(start)
+        lines.append(line)
     return _archive(words), _archive(kinds), starts, lines
 
 
@@ -371,11 +383,27 @@ def _archive(value: object) -> bytes:
     return zlib.compress(json.dumps(value, ensure_ascii=True).encode(), level=1)
 
 
+def _compact_token_fact(line: bytes) -> dict[str, object]:
+    """Share token strings and store token fields in tuples for a large reply."""
+    strings: dict[str, str] = {}
+
+    def compact(fields: dict[str, object]) -> dict[str, object] | TokenFields:
+        if fields.keys() == _TOKEN_FIELDS:
+            word, kind, start, number = _token_fields(fields)
+            return strings.setdefault(word, word), strings.setdefault(kind, kind), start, number
+        return fields
+
+    return json_object(cast(object, json.loads(line, object_hook=compact)))
+
+
 def _reply_lines(output: BinaryIO) -> Iterator[dict[str, object]]:
     """Parse one reply line at a time."""
     for line in output:
         try:
-            yield json_object(cast(object, json.loads(line)))
+            row = (_compact_token_fact(line) if len(line) >= LARGE_FACT_LINE and _TOKEN_FACT.match(line)
+                   else json_object(cast(object, json.loads(line))))
+            del line
+            yield row
         except (ValueError, UnicodeError) as error:
             raise ReaderError(f"the reader returned an invalid JSON line: {error}") from error
 

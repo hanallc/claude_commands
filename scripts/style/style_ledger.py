@@ -98,7 +98,6 @@ BUSY_TIMEOUT_SECONDS = 30
 FOLLOW_BATCH_SIZE = 64
 FOLLOW_SOURCE_FILES = 8
 FOLLOW_ITEM_FILES = 128
-FOLLOW_BODY_BYTES = 2 * 1024 * 1024
 FOLLOW_BODY_CHECKS = 4096
 FOLLOW_BUILT_TREES = 4
 # Beside the ledger: one line per membership=rust refill that compares the Rust and Python sites.
@@ -8312,8 +8311,8 @@ class Ledger:
         size = sys.getsizeof(body) + 256
         if isinstance(body, declarations.ReadableBody):
             size += sys.getsizeof(body.lines) + sum(map(sys.getsizeof, body.lines))
-        if size <= FOLLOW_BODY_BYTES:
-            while self._follow_body_bytes + size > FOLLOW_BODY_BYTES:
+        if size <= cached.memory_budget:
+            while self._follow_body_bytes + size > cached.memory_budget:
                 _, (_, removed) = self._follow_bodies.popitem(last=False)
                 self._follow_body_bytes -= removed
             self._follow_bodies[key] = (body, size)

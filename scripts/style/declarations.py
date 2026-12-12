@@ -618,26 +618,30 @@ def _reader_span(value: object) -> _Span:
                  _Body(_reader_number(bounds["open"]), _reader_number(bounds["close"])))
 
 
-def _reader_body_spans(value: object, tokens: tuple[style_footprint.TokenSpan, ...]
-                       ) -> tuple[style_footprint.TokenSpan, ...] | style_footprint.UnreadableTokenSpans:
+def _reader_body_tokens(value: object) -> NormalizedSourceTokens | style_footprint.UnreadableTokenSpans:
     if value == "unreadable":
         return style_footprint.UnreadableTokenSpans("the reader cannot locate normalized tokens")
-    if value == "original":
-        result = tokens
-    else:
-        spans: list[style_footprint.TokenSpan] = []
-        for entry in _reader_values(value):
+    words: list[str] = []
+    kinds: list[str] = []
+    starts, ends = array("I"), array("I")
+    for entry in _reader_values(value):
+        if isinstance(entry, list):
+            word_value, kind_value, start_value, _ = cast(list[object], entry)
+        else:
             fields = _reader_fields(entry)
-            word = _reader_text(fields["value"])
-            kind = _reader_text(fields["kind"])
-            if kind not in ("identifier", "literal", "punctuation", "unknown"):
-                raise ValueError("the declaration reader returned an unknown token kind")
-            start = _reader_number(fields["start"])
-            spans.append(style_footprint.TokenSpan(style_footprint.Token(word, kind), start, start + len(word)))
-        result = tuple(spans)
-    if any(span.token.kind == "unknown" for span in result):
+            word_value, kind_value, start_value = fields["value"], fields["kind"], fields["start"]
+        word, kind = _reader_text(word_value), _reader_text(kind_value)
+        if kind not in ("identifier", "literal", "punctuation", "unknown"):
+            raise ValueError("the declaration reader returned an unknown token kind")
+        start = _reader_number(start_value)
+        words.append(word)
+        kinds.append(kind)
+        starts.append(start)
+        ends.append(start + len(word))
+    if "unknown" in kinds:
         return style_footprint.UnreadableTokenSpans("the reader returned an unknown normalized token")
-    return result
+    return NormalizedSourceTokens(zlib.compress(json.dumps(words, ensure_ascii=True).encode(), level=1),
+                                  zlib.compress(json.dumps(kinds).encode(), level=1), (starts, ends))
 
 
 def decode_reader_items(value: dict[str, object]) -> tuple[DeclaredItem, ...]:
@@ -682,14 +686,7 @@ def decode_reader_fact(text: str, value: dict[str, object], archived_words: byte
             if isinstance(offsets, style_footprint.UnreadableTokenSpans)
             else NormalizedSourceTokens(archived_words, archived_kinds, offsets))
         return file
-    normalized = _reader_body_spans(body, ())
-    if isinstance(normalized, style_footprint.UnreadableTokenSpans):
-        file.__dict__["normalized_source_tokens"] = normalized
-    else:
-        file.__dict__["normalized_source_tokens"] = NormalizedSourceTokens(
-            zlib.compress(json.dumps(tuple(span.token.value for span in normalized), ensure_ascii=True).encode(), level=1),
-            zlib.compress(json.dumps(tuple(span.token.kind for span in normalized)).encode(), level=1),
-            (array("I", (span.start for span in normalized)), array("I", (span.end for span in normalized))))
+    file.__dict__["normalized_source_tokens"] = _reader_body_tokens(body)
     return file
 
 
