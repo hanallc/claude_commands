@@ -6868,19 +6868,21 @@ def _live_server_processes(candidates: list[Path], *, failures: list[str] | None
     if not listeners:
         return {}
     holders: dict[str, set[int]] = {}
+    uid = os.getuid()
     for process in candidates:
         try:
-            if process.stat().st_uid != os.getuid():
+            if process.stat().st_uid != uid:
                 continue
-            for descriptor in process.joinpath("fd").iterdir():
-                try:
-                    link = os.readlink(descriptor)
-                except OSError:
-                    continue
-                if link.startswith("socket:[") and link.endswith("]"):
-                    inode = link[8:-1]
-                    if inode in listeners:
-                        holders.setdefault(inode, set()).add(int(process.name))
+            with os.scandir(process / "fd") as descriptors:
+                for descriptor in descriptors:
+                    try:
+                        link = os.readlink(descriptor.path)
+                    except OSError:
+                        continue
+                    if link.startswith("socket:[") and link.endswith("]"):
+                        inode = link[8:-1]
+                        if inode in listeners:
+                            holders.setdefault(inode, set()).add(int(process.name))
         except OSError:
             continue
     if failures is not None:
