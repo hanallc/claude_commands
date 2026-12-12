@@ -874,7 +874,7 @@ The gate caps each diagnostic line at 512 bytes.
 **Daily type check.** `copies.py basedpyright --repo DIR --production <showrunner> [--branch B]` type checks `origin/B` through the queue. The default branch is `main`.
 The `claude-nightly.service` job runs this command on `main` at 03:00.
 It fetches `origin/B` with no credential prompt.
-It runs `./scripts/lib/py scripts/production/gate.py --types-only --merge-branch B --production <showrunner>` in a copy of that commit.
+It runs `./scripts/lib/py scripts/production/gate.py --types-only --nightly-report --merge-branch B --production <showrunner>` in a copy of that commit.
 The copy's own gate script lets the queue place the run on AWS.
 The copy owner is the configured `owner.nightly`.
 `gate.py --types-only` runs basedpyright over `NIGHTLY_TYPE_DIRS` and starts no test module.
@@ -890,9 +890,9 @@ Other AWS gate runs check types on natedev, as before.
 When an AWS box returns no type check (no tools, a failed install, or an unread natedev version), natedev runs it after the box result.
 The Mac Linux guest refuses the run when it cannot install the type checker, for example when `type_checker_heap_mib` is not usable.
 A successful type check sends no result push.
-The gate sends type diagnostics to the author units and a failure notice to the production owner.
+With `--nightly-report`, the gate sends type diagnostics to the author units and a failure notice to the production owner.
 A type-only failure leaves the full-required marker as it is.
-A run with no result follows the `nightly.not_run` rules above.
+A run with `--nightly-report` that gives no result follows the `nightly.not_run` rules above.
 The owner notice names the job, the error line and the log place.
 The log place is `journalctl [--user] -u <service>` from `/proc/self/cgroup`, or the process id outside a service.
 These runs have no result: a failed fetch, a refused or failed copy, a refused placement, a gate failure before the check ends, and a placement exit.
@@ -901,7 +901,8 @@ The queue reads the gate job of the `copies.py basedpyright` owner as its gate c
 The notice names the files and gives a `basedpyright` command.
 When the file list exceeds 512 bytes, the notice shows part of the list and gives the command for all of `scripts`.
 The notice to the production owner also shows up to 20 lines from the list of author units and their diagnostics.
-Only a failed type check on `main` from `claude-nightly.service` creates a row in `${GATE_STATE_DIR:-~/.local/state/gate}/nightly-red/<id>.json`.
+The gate saves a nightly red row for a failed type check on `main` with `--nightly-report` in `claude-nightly.service`.
+It saves the row in `${GATE_STATE_DIR:-~/.local/state/gate}/nightly-red/<id>.json`.
 The record stores the branch, tree, finish time, failure lines, receipt time, assignment, push state, and last owner alert.
 The receipt time records successful delivery to the production owner.
 When all diagnostics reach their authors, the gate assigns the result to the unit with the most diagnostics.
@@ -911,8 +912,10 @@ The command accepts a unit director of any production.
 `UNIT` accepts the staff ID, a `<production>/<unit>` path, or the name of an sdlc unit.
 The command confirms receipt if the original notice has no delivery confirmation.
 An assignment prevents any future push for that result.
-`gate.py nightly-check` sends one `nightly.result` push for each failure that stays unassigned through the assignment window.
-The push shows the title `Nightly check failed`.
+`gate.py nightly-check` sends one `nightly.unassigned` push for each failure that stays unassigned through the assignment window.
+The push shows the title `Nightly check failed: no fix assigned`.
+The push gives the assignment window, the type result, and the tests result.
+The tests result says `not part of this check`.
 The check processes due pushes before it alerts the production owner about unassigned results.
 The alert repeats once in each later deadline window until the fix is assigned.
 `nightly_assign_minutes=30` sets that window in `config/gate.conf`.
