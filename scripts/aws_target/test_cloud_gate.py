@@ -6408,7 +6408,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(aws_trial.trial_cost(self.book, {'uncertain'}, self.settings, int(self.now) + 2), (Decimal(0), True))
 
     def test_paired_coordinator_interrupt_and_kill_cleanup(self) -> None:
-        script = r'''import faulthandler, multiprocessing, os, signal, sys, threading, time
+        script = r'''import faulthandler, os, signal, socket, sys, threading, time
 from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
@@ -6419,18 +6419,27 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 folder, directory, settings = map(Path, sys.argv[1:4])
 at, number, before_launch = float(sys.argv[4]), int(sys.argv[5]), bool(int(sys.argv[6]))
 coordinator = os.getpid()
-barrier = multiprocessing.get_context('fork').Barrier(2)
+first_attempt = min(path.parent.name for path in folder.glob('*/request.json'))
+first_ready, second_ready = socket.socketpair()
 reserve_trial = aws_trial.reserve_trial
 paired_module = aws_trial.paired_module
 trace_at = float(sys.argv[7])
 
 def reserve(*args, **kwargs):
+    # Only the workers keep the sockets after both forks.
+    first_ready.close()
+    second_ready.close()
     if before_launch:
         os.kill(coordinator, number)
     return reserve_trial(*args, **kwargs)
 
 def trace_worker(folder, *args, **kwargs):
-    with (folder / 'worker-stacks.log').open('w') as stacks:
+    global ready, sends_signal
+    sends_signal = folder.name == first_attempt
+    ready, peer = (first_ready, second_ready) if sends_signal else (second_ready, first_ready)
+    peer.close()
+    ready.settimeout(TEST_HANG_GUARD_SECS)
+    with ready, (folder / 'worker-stacks.log').open('w') as stacks:
         faulthandler.dump_traceback_later(max(0.001, trace_at - time.monotonic()), file=stacks)
         try:
             paired_module(folder, *args, **kwargs)
@@ -6452,8 +6461,11 @@ def create_api(*args, **kwargs):
         assert not before_launch or 'run-instances' not in arguments
         reply = fake(arguments, **options)
         if 'list-objects-v2' in arguments:
-            turn = barrier.wait(timeout=TEST_HANG_GUARD_SECS)
-            if turn == 0:
+            # A worker exit closes its socket and releases the peer.
+            ready.sendall(b'1')
+            if ready.recv(1) != b'1':
+                raise AssertionError('The other worker exited before it read the result')
+            if sends_signal:
                 os.kill(coordinator, number)
             if number != signal.SIGINT:
                 os._exit(0)
