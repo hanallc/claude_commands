@@ -1291,16 +1291,23 @@ When Codex still has no session identity at the limit, the scan reports unknown 
 Accounts records unknown row pane evidence and incomplete worker pane evidence from status diagnostics.
 It also recognizes the earlier row startup message.
 
-These warnings do not appear in Accounts Problems.
+These pane placement warnings do not appear in Accounts Problems.
+A failed pane list still appears as a read warning.
 `~/.local/state/accounts/launch_warnings.json` records the first example, first and last capture times, and read count for each warning kind.
 An example includes the fixed warning text and a validated pane or process identifier when one is available.
 The local record also keeps a fixed reason for unknown pane evidence when the reason is recognized.
+For a pane scan timeout, the record keeps the step, its time limit, and the elapsed scan time.
+It uses the time available when the scan starts for an inherited deadline.
+It uses the query limit when a pane list or process query times out.
+A captured timeout takes priority over other reasons for the same kind and UTC day.
 Each read counts each kind at most once.
 The first read of a new UTC day starts a new count.
 Existing reports keep their saved dates and delivery keys.
 The stream saves each warning under an fcntl lock as it captures it.
 A detached sender reports the first example of each kind to brain once per UTC day.
 Each report includes the kind's read count at send time.
+The report includes the saved timeout reason when available.
+The Accounts page does not show the timing.
 The report shows the first capture time in the user's configured zone with its zone label.
 Delivery or durable acceptance clears a pending report.
 The sender writes failures to `launch_warnings.log` next to the record.
