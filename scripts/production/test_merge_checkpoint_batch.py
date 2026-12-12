@@ -3476,18 +3476,22 @@ if not changed.exists():
         self.assertEqual(self.group().group_id, held.group_id)
         self.assert_input_refusal_returns_only_beta(alpha, beta, delta)
 
-    def test_saved_refusal_does_not_return_a_row_whose_line_was_corrected(self) -> None:
+    def test_saved_refusal_refuses_a_corrected_line_and_keeps_the_group(self) -> None:
+        # A started group takes no changed merge message (List 2467 rule D). The row returns on a resend first.
         alpha = self.row("alpha", 1)
         beta = self.row("beta", 2, names_item=False)
         delta = self.row("delta", 3)
         with self.gate(lambda _: self.red()):
             held = self.save_legacy_merge_record_hold(alpha, beta, delta)
             result = self.batch(alpha, GroupRow(beta.unit, beta.commit, beta.item, beta.path, True), delta)
-        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        self.assertEqual(result.returncode, 1, self.last_batch_output)
+        self.assertIn(f"Group {held.group_id} has started", self.last_batch_output)
+        self.assertIn("merge message for beta 2", self.last_batch_output)
         group = self.group()
         self.assertEqual(group.group_id, held.group_id)
         self.assertFalse(group.returns)
-        self.assertEqual([member.outcome for member in group.members], [merge_bisect.Outcome.MERGED] * 3)
+        self.assertEqual([member.outcome for member in group.members], [merge_bisect.Outcome.PENDING] * 3)
+        self.assertFalse(self.gates)
 
     def test_saved_group_completes_a_row_already_on_main_and_merges_the_rest(self) -> None:
         alpha = self.row("alpha", 1)
