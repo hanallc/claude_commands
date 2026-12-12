@@ -258,6 +258,27 @@ class CloudGateHangGuard(unittest.TestCase):
             return super().run(result)
 
 
+class LaunchErrorCodeTests(unittest.TestCase):
+    def test_reads_aws_codes_from_launch_reasons(self) -> None:
+        for reason, expected in (
+            ('aws: [ERROR]: An error occurred (UnauthorizedOperation) when calling the RunInstances operation: denied',
+             'UnauthorizedOperation'),
+            ('An error occurred (InvalidAMIID.NotFound)', 'InvalidAMIID.NotFound'),
+            ('An error occurred (Unsupported)', 'Unsupported'),
+            ('An error occurred (503)', '503'),
+            ('MaxSpotInstanceCountExceeded: quota reached', 'MaxSpotInstanceCountExceeded'),
+            ('EndpointConnectionError', 'EndpointConnectionError'),
+        ):
+            with self.subTest(reason=reason):
+                self.assertEqual(cloud_gate.launch_error_code(reason), expected)
+
+    def test_ignores_plain_text_and_non_aws_code_words(self) -> None:
+        for reason in ('The result differs from the current attempt', 'candidate predates guest entry point',
+                       'Unsupported instance choice (retry)', 'daily_limit', 'UnexpectedWord: fixture', ''):
+            with self.subTest(reason=reason):
+                self.assertEqual(cloud_gate.launch_error_code(reason), '')
+
+
 class CloudWorkerHoldTests(CloudGateHangGuard, IsolatedBuildHoldTest):
     @classmethod
     @override

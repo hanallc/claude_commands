@@ -35,7 +35,7 @@ from typing import BinaryIO, Final, Literal, cast, final, get_args, override
 from uuid import uuid4
 
 from scripts.aws_target import admin_secrets, gate_box, gate_dispatch, gate_source, key_refusal, ledger, machines, run_cost, s3_presign
-from scripts.aws_target.aws_cli import aws_error_code
+from scripts.aws_target.aws_cli import KEY_REFUSED_CODES, aws_error_code
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock
 from scripts.aws_target.config import (
     AwsOn, CloudGateSwitch, SpotPolicy, account_settings_path, cloud_gate_launch_switch, cloud_gate_off_reason,
@@ -769,9 +769,29 @@ def definite_refusal(reason: str) -> bool:
     return 'An error occurred (' in reason and not aws_down(reason)
 
 
+AWS_LAUNCH_ERROR = re.compile(
+    r'\bAn error occurred \(([A-Za-z0-9_.-]+)\) when calling the ([A-Z][A-Za-z0-9]*) operation\b')
+_LAUNCH_CODE_WORDS = KEY_REFUSED_CODES | ledger.GATE_ZONE_REFUSALS | run_cost.QUOTA_REFUSALS | SPOT_INTERRUPTION_CODES | {
+    'AccessDenied', 'AccessDeniedException', 'Client.UnauthorizedOperation', 'DryRunOperation', 'EndpointConnectionError', 'Forbidden',
+    'IdempotentParameterMismatch', 'InsufficientFreeAddressesInSubnet', 'InternalError', 'InternalFailure',
+    'InvalidAMIID.NotFound', 'InvalidInstanceID.NotFound', 'InvalidInstanceType', 'InvalidInstanceType.NotFound',
+    'InvalidParameter', 'InvalidParameterCombination', 'InvalidParameterValue', 'OptInRequired',
+    'RequestLimitExceeded', 'RequestTimeout', 'ServerInternal', 'ServiceUnavailable', 'Throttling',
+    'ThrottlingException', 'UnauthorizedOperation', 'Unavailable', 'Unsupported', 'UnsupportedOperation',
+    'ValidationError', 'ValidationException',
+}
+_BRACKETED_LAUNCH_CODE = re.compile(r'[A-Z][a-z0-9]*(?:[A-Z.][A-Za-z0-9]+)+|[1-5][0-9]{2}')
+
+
 def launch_error_code(reason: str) -> str:
-    code = re.search(r'\(([A-Za-z0-9_.-]+)\)', reason) or re.match(r'[A-Za-z0-9_.-]+', reason)
-    return code[1] if code and code.lastindex else code[0] if code else ''
+    header = AWS_LAUNCH_ERROR.search(reason)
+    matches = (header,) if header else re.finditer(r'\(([A-Za-z0-9_.-]+)\)', reason)
+    for match in matches:
+        code = match[1]
+        if code in _LAUNCH_CODE_WORDS or _BRACKETED_LAUNCH_CODE.fullmatch(code):
+            return code
+    code = reason.partition(':')[0].strip()
+    return code if code in _LAUNCH_CODE_WORDS else ''
 
 
 def safe_launch_reason(reason: str, links: dict[str, str]) -> str:
