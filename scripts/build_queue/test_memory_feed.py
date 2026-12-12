@@ -6631,7 +6631,7 @@ const refresh = createPageRefresh(tick);
                 constraints=replace(step.constraints, candidates=(local_candidate(fixture), *step.constraints.candidates)))
             reply, = fixture.connect(request).replies()
             assert isinstance(reply, wire.PlacementWait), reply
-            self.assertEqual(reply.eligibility[0].eligibility, placement.TemporaryExclusion("repository lane is closed"))
+            self.assertEqual(reply.eligibility[0].eligibility, placement.FixedExclusion("the fixture lane on natedev is 0"))
             view, = fixture.connect(wire.ViewRequest()).replies()
             assert isinstance(view, wire.ViewReply)
             job = targets.RunningJob("nextest fixture", datetime.now(UTC), targets.NotSeenIdle())
