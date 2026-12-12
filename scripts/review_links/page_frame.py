@@ -123,8 +123,8 @@ def snapshot_generation() -> str:
     return _snapshot_generation
 
 
-OWNER_PAGES = frozenset(("accounts", "alerts", "aws", "builds", "disks", "images", "list", "aws_machines", "placement_disk",
-                         "rebuilds", "review", "settings", "studio"))
+OWNER_PAGES = frozenset(("accounts", "alerts", "aws", "builds", "disks", "images", "jack_panel", "list", "aws_machines",
+                         "placement_disk", "rebuilds", "review", "settings", "studio"))
 TITLE_ELEMENT = re.compile(rb"<h1(?=[\s>])[^>]*>.*?</h1>", re.DOTALL)
 STATUS_ELEMENT = re.compile(rb'\s*<p class="page-status"(?=[\s>])[^>]*>.*?</p>', re.DOTALL)
 PAGE_TOP = '<div class="page-top">'
@@ -206,7 +206,7 @@ def with_owner(content: bytes, page: str, owner: staff.StaffRow | NoShownOwner, 
         return content
     control = owner_control(page, owner, members, recipient=recipient, actions=actions).encode()
     area = HEADING_ACTIONS.encode() + control + b'</div>'
-    heading = TITLE_ELEMENT.search(content, main.end())
+    heading = TITLE_ELEMENT.search(content, 0 if page == "jack_panel" else main.end())
     top = PAGE_TOP.encode()
     if heading is None:
         row = area + b'<div class="page-heading"></div>'
@@ -1039,7 +1039,7 @@ def console_dialog(dialog_id: str, title_id: str, title: str, body: str, *,
 CONSOLE_DIALOG_STYLE = '''
 [data-console-dialog] {
  position: fixed; inset: 0; box-sizing: border-box; margin: auto; padding: 0;
- width: min(560px, calc(100vw - 32px)); max-width: none;
+ width: min(var(--console-dialog-width-limit, 560px), calc(100vw - 32px)); max-width: none;
  max-height: calc(100dvh - 2 * max(16px, var(--page-window-top, 16px)));
  color: var(--ink, #f0efec); background: var(--card, #1a1a19); border: 1px solid var(--line, #34332f);
  border-radius: 12px; box-shadow: 0 20px 60px #0006; overflow: hidden;
@@ -1216,14 +1216,15 @@ def action_select(name: str, label: str, options: str) -> str:
             + f'<select name="{html.escape(name, quote=True)}">{options}</select></label>')
 
 
-COPY_BUTTON = '''<button type="button" data-copy-code aria-label="Copy code" title="Copy">
+COPY_ICONS = '''
 <svg data-copy-icon width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
 stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
 <rect width="14" height="14" x="8" y="8" rx="2" ry="2"/>
 <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
 <svg data-copied-icon hidden width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
 stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-<path d="M20 6 9 17l-5-5"/></svg></button>'''
+<path d="M20 6 9 17l-5-5"/></svg>'''
+COPY_BUTTON = '<button type="button" data-copy-code aria-label="Copy code" title="Copy">' + COPY_ICONS + '</button>'
 
 COPY_STYLE = '''
 .code-block{position:relative;margin:16px 0}
@@ -1239,8 +1240,12 @@ background:transparent;color:inherit;opacity:.55;cursor:pointer;user-select:none
 COPY_SCRIPT = r'''(() => {
 const resultMs=2000, states=new WeakMap();
 function show(button,copied,failed=false){
- button.setAttribute('aria-label',failed ? 'Copy failed' : 'Copy code');
- button.title=failed ? 'Copy failed' : 'Copy';
+ const label=button.querySelector('[data-copy-label]');
+ if(label) label.textContent=failed ? 'Copy failed' : copied ? 'Copied' : 'Copy';
+ else{
+  button.setAttribute('aria-label',failed ? 'Copy failed' : 'Copy code');
+  button.title=failed ? 'Copy failed' : 'Copy';
+ }
  button.querySelector('[data-copy-icon]').toggleAttribute('hidden',copied);
  button.querySelector('[data-copied-icon]').toggleAttribute('hidden',!copied);
 }
@@ -1260,16 +1265,17 @@ function copyText(text){
  }
 }
 document.addEventListener('click',async event=>{
- const button=event.target instanceof Element ? event.target.closest('[data-copy-code]') : null;
+ const button=event.target instanceof Element ? event.target.closest('[data-copy-code],[data-copy-text]') : null;
  if(!button) return;
- const code=button.closest('.code-block')?.querySelector('pre code');
- if(!code) return;
+ const source=button.hasAttribute('data-copy-text') ? document.getElementById(button.dataset.copyText)
+  : button.closest('.code-block')?.querySelector('pre code');
+ if(!source) return;
  const state=states.get(button) || {timer:0,request:0};states.set(button,state);
  clearTimeout(state.timer);const request=++state.request;
  let copied=false;
  try{
-  if(navigator.clipboard?.writeText) await navigator.clipboard.writeText(code.textContent);
-  else copyText(code.textContent);
+  if(navigator.clipboard?.writeText) await navigator.clipboard.writeText(source.textContent);
+  else copyText(source.textContent);
   copied=true;
  }catch{}
  if(request!==state.request) return;

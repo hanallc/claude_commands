@@ -348,14 +348,26 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   3. *conflicts*: `merge-tree --write-tree --name-only` exit 1 is held, asking the unit to merge the merge branch and send a new hash.
   4. *other units*: overlap of this change's paths with each other unit's branch diff and its worktree's `status --short`, printed as data, never a stop.
   5. *merge*: `<scratch>/merge_<short>.msg` (subject `Merge <unit> phase <N>[ shrink] (<short>) into <merge branch>`, body `--delivers` or `Phase plan shrink.`, then trailers), `merge --no-ff -q -F`.
-  6. *test*: `prepare_checkpoint` merges `origin/main` before test selection.
-     For a docs-only checkpoint, the merge skips the tests and reports the number of changed paths.
-     Git compares the exact checkpoint to its merge base with the destination before the checkpoint merge.
-     The docs-only rule requires every changed path to be a regular Markdown file under `docs/` or a `README.md`. No `*test*.py` file in the checkpoint or the destination may name the path. Any other file brings back the tests.
-     Git checks both paths in a rename. A batch skips tests when every checkpoint meets this rule.
-     Main changes that join the merge do not affect this decision. The push and promotion checks still apply.
+  6. *test*: The merge classifies each checkpoint before it checks for the gate executable.
+     Git compares the checkpoint with its merge base with the destination.
+     Each changed path must be a regular Markdown file under `docs/` or a `README.md`.
+     No `*test*.py` file in the checkpoint or destination can name the path.
+     Git checks both paths in a rename.
+     Child hand-off checkpoints use the same rule. Shrink and as-built checkpoints never run tests (nate: "i do not need test runs for document merges ever").
+     A docs-only row skips all checks in the merge test step.
+     In a mixed batch, only rows that require tests select gate checks.
+     If all rows are docs-only, the merge reports the number of changed Markdown files.
+     The full gate includes the role terms audit and the model name scan.
+     Main changes do not affect gate selection.
      When tests run, the merge selects every changed path from before the checkpoint merge through the prepared tip.
-     Packages run through `verify.sh test`, and changed examples run through `verify.sh example`.
+     Packages that can use the same Cargo workspace root share one Verify step list and one queue place.
+     For example, the gate runs `verify.sh test alpha + test beta` from their workspace root.
+     Verify logs each package's exit status. The gate uses that status to name the failed package.
+     A package with its own Cargo configuration below the workspace root runs from its package folder.
+     A standalone package runs from its package folder. A separate workspace gets its own Verify call.
+     A bump gate uses the same joined command to prepare admission and run the first group from the checkout root.
+     When the first group needs another folder, Verify requests admission from that folder.
+     Changed examples run through `verify.sh example`.
      Then each configured Merge tests command runs without a shell.
      Gate commands run through `copies.py run --repo <checkout> --commit <tested tip> -- <command>`.
      The gate uses the copy path for `--checkout` and the normal target selection.
@@ -375,7 +387,8 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      A remaining `$VAR` or an unavailable executable refuses the command by name.
      Output enters `<scratch>/merge_<short>_test.log` with `<name>_EXIT=<rc>` lines.
      A command that cannot start has exit 127.
-     A shrink runs no tests.
+     A shrink or as-built runs no tests.
+     If the gate executable is missing, the batch records a test failure for each row.
   7. *red*: run each failed command once alone.
      A gate rerun uses `copies.py run` with the same commit.
      If every nextest `FAIL` row names a Known flaky test, run only those tests again.
@@ -423,18 +436,15 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      Before it moves the checkout that the running code imports from, `code_pin.pin_before_move` pins later `scripts` imports to that checkout's start commit.
      So a step after the promotion never imports a new module beside old modules in memory. A checkout with local changes under `scripts` is not pinned.
      It pushes main only when main holds no foreign commits outside origin main and the production merge branch.
-     Mac promotion calls `pull_mac_checkout(mac, source)` with the first Promote checkout as source.
-     The Mac pulls through [`main_publish.mac_pull_command`](repair-rounds.md#mac-pulls-and-visible-change-ownership).
-     It reads the printed `rc=` line and uses `mac_pull_tries` and `mac_pull_retry_seconds` from `config/merge_checkpoint.conf`.
-     An unreachable Mac queues its target and source through `main_publish` and permits the merge to finish.
-     An answering Mac whose pull fails still fails promotion.
+     A merge does nothing for the Mac (nate, Dec 11). The Mac's own 15 minute `claude-sync` job (nixos `modules/common/claude-sync.nix`) pulls main from GitHub.
+     A `mac` entry in the Promote line is read and ignored.
   10. Record the code checkpoint's review ledger row and production log line.
      The merge command passes the checkpoint commit as the required `--checkpoint` argument to `review_regime.py add`.
      It also passes the configured plan, unit, phase, merge time, review numbers, and any exclusion.
      The review ledger matches rows by unit, plan, phase and checkpoint.
      The LOG line identifies the checkpoint, merge, tests, push, and promotion.
      An existing matching log line skips the write.
-- **Merge report.** Step 9 prints `into: <path> (<branch>) — <why>; unblocks: <what>` as it reaches each place: the merge-branch checkout (`the merge branch collects every unit's checkpoints`; unblocks `<gate id>: <Waiting cell>` for each Gates row whose **Waits on** is `<unit> phase <N>`, else `no gate`), then each Promote checkout and the Mac (`sessions on <machine> run the installed commands from it`; unblocks `the live gate of <unit> phase <N>`). Only a code checkpoint's first merge names a gate.
+- **Merge report.** Step 9 prints `into: <path> (<branch>) — <why>; unblocks: <what>` as it reaches each place: the merge-branch checkout (`the merge branch collects every unit's checkpoints`; unblocks `<gate id>: <Waiting cell>` for each Gates row whose **Waits on** is `<unit> phase <N>`, else `no gate`), then each Promote checkout (`sessions on <machine> run the installed commands from it`; unblocks `the live gate of <unit> phase <N>`). Only a code checkpoint's first merge names a gate.
 - **Rerun.** A published checkpoint resumes its completion steps.
   A published handoff retries the showrunner fast-forward even when the production has no promotion target.
   The gate can resume an unpublished push only when its exact tip has a matching green record.
@@ -1225,6 +1235,22 @@ Pane labels do not identify a consultation.
   Missing or damaged staff data displays `unassigned`.
   Copied `STAFF_ID`, timer targets, folders, and names do not select a row.
   Quota and notifier refresh paths keep their own behavior.
+
+- **Codex status line.** `scripts/statusline/codex_footer.py` serves the footer through an MCP resource.
+  Set `features.tui_extensions_statusline` and select `local-statusline` and `statusline` in `tui.status_line_provider`.
+  The provider uses the displayed thread ID, folder, model, effort, context use, and quota from Codex.
+  It gets the account label from the local Codex home and account notes.
+  Both footers use the same local row reader and `statusline.jq` formatter.
+  The Codex provider shares one local staff snapshot and reads local action and rebuild records without locks or writes.
+  On natedev, `mcp_servers.local-statusline` looks for the provider in `~/.claude` first and uses the rollout worktree if necessary.
+  The registration uses `/run/current-system/sw/bin/python3 -I -B -S` to skip startup hooks and bytecode writes.
+  The launcher puts the selected checkout first on `sys.path` and uses its module as the entry point.
+  It passes `-c 'import runpy, sys; sys.path.insert(0, sys.argv[1]); runpy.run_module("scripts.statusline.codex_footer", run_name="__main__", alter_sys=True)'` and the selected checkout path.
+  Merge the provider to main, then check the footer in a fresh Codex session.
+  After the check passes, remove the worktree fallback from `~/.codex/config.toml` and `~/.chatgpt-app/codex/config.toml`.
+  Codex draws its own shortcut hints and limits the space for status rows.
+  Codex 0.174.0 shows one status row in inline mode when the shortcut hints are visible.
+  Fullscreen mode can show three status rows with the shortcut hints.
 
 - **Review row.** The status line `Review:` row shows only the session's adhoc review items (List 1096, nate 2026-12-01).
   It shows no production counts in any role, and the status line does not run `counts_row.py`.

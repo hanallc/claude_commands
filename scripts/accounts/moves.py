@@ -19,6 +19,7 @@ from importlib import import_module
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
+from threading import Event, Thread
 from uuid import uuid4
 from typing import TYPE_CHECKING, Literal, NotRequired, ReadOnly, TypedDict, Protocol, cast, override, assert_never
 
@@ -109,18 +110,54 @@ _PAUSED_PROFILE_PINS = "paused_profile_pins"
 PAUSED_PROFILE_PUBLICATION_PENDING = "The paused profile move is pending. Retry the move before resuming the member."
 
 
-def paused_profile_publication_pending(row: staff.StaffRow) -> bool:
-    """Check whether the test member can resume."""
+@dataclass(frozen=True)
+class PausedProfilePublication:
+    operation: str
+    action: MemberPinAction | None = None
+    registry_host: str = ""
+
+    def __post_init__(self) -> None:
+        if (not re.fullmatch(r"[a-f0-9]{32}", self.operation)
+                or self.registry_host and not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", self.registry_host)):
+            raise ValueError(PAUSED_PROFILE_PUBLICATION_PENDING)
+
+
+def paused_profile_publication(member: staff.StaffId, group: role_map.Role) -> PausedProfilePublication | None:
+    """Read the receipt location and the action of a staged profile pin."""
+    if not role_map.is_role_map_host():
+        arguments = ("member-pin-read", member, group, "test-role")
+        try:
+            data = role_map.ssh_role_map((*arguments, "paused-profile-route")).strip()
+        except role_map.RemoteCommandRefused as error:
+            if not development_pin_command_unsupported(error):
+                raise
+            operation = paused_profile_operation(member, group)
+            return PausedProfilePublication(operation) if operation else None
+        return _decode_paused_profile_publication(_json_object(cast(object, json.loads(data)))) if data else None
+    path = role_map.groups_file()
+    pending = _member_pins(path, _member_pin_document(path), _PAUSED_PROFILE_PINS).get(member)
+    return _decode_paused_profile_publication(_json_object(pending)) if pending is not None else None
+
+
+def _decode_paused_profile_publication(fields: dict[str, object]) -> PausedProfilePublication:
+    operation, action, host = fields.get("operation"), fields.get("action"), fields.get("registry_host", "")
+    if not isinstance(operation, str) or not isinstance(host, str) or action not in (None, "move", "profile"):
+        raise ValueError(PAUSED_PROFILE_PUBLICATION_PENDING)
+    return PausedProfilePublication(operation, MemberPinAction(action) if isinstance(action, str) else None, host)
+
+
+def paused_profile_operation(member: staff.StaffId, group: role_map.Role) -> str:
+    """Read the operation for a staged profile pin."""
     if role_map.is_role_map_host():
-        path = role_map.groups_file()
-        return row.id in _member_pins(path, _member_pin_document(path), _PAUSED_PROFILE_PINS)
+        publication = paused_profile_publication(member, group)
+        return publication.operation if publication is not None else ""
     try:
-        _ = member_pin(row.id, member_group(row), test_pin=True)
+        return role_map.ssh_role_map(("member-pin-read", member, group, "test-role", "paused-profile")).strip()
     except role_map.RemoteCommandRefused as error:
-        if str(error) == f"accounts: {PAUSED_PROFILE_PUBLICATION_PENDING}":
-            return True
-        raise
-    return False
+        if not development_pin_command_unsupported(error):
+            raise
+        _ = member_pin(member, group, test_pin=True)
+        return ""
 
 
 def _pin_selection(path: Path, groups: dict[str, object], group: role_map.Role) -> MemberPinSelection:
@@ -228,10 +265,10 @@ def member_pin(staff_id: staff.StaffId, group: role_map.Role, *,
 class PausedProfilePin:
     operation: str
     stage: bool
+    registry_host: str | None = None
 
     def __post_init__(self) -> None:
-        if not re.fullmatch(r"[a-f0-9]{32}", self.operation):
-            raise ValueError("Invalid paused profile move.")
+        _ = PausedProfilePublication(self.operation, registry_host=self.registry_host or "")
 
 
 def pin_member(staff_id: staff.StaffId, group: role_map.Role, target: str, *, test_pin: bool,
@@ -248,9 +285,14 @@ def pin_member(staff_id: staff.StaffId, group: role_map.Role, target: str, *, te
         arguments = ("member-pin-write", staff_id, group, label)
         if paused_profile is not None:
             phase = "stage" if paused_profile.stage else "publish"
-            return role_map.ssh_role_map(
-                (*arguments, "test-role", "paused-profile", action.value, phase, paused_profile.operation)
-            ).strip() != "changed"
+            request = (*arguments, "test-role", "paused-profile", action.value, phase, paused_profile.operation)
+            if paused_profile.stage:
+                try:
+                    return role_map.ssh_role_map((*request, machines.this_machine())).strip() != "changed"
+                except role_map.RemoteCommandRefused as error:
+                    if not development_pin_command_unsupported(error):
+                        raise
+            return role_map.ssh_role_map(request).strip() != "changed"
         if test_pin:
             try:
                 response = role_map.ssh_role_map((*arguments, "test-role", action.value, expected_revision)).strip()
@@ -323,9 +365,12 @@ def _stage_or_publish_paused_pin(path: Path, document: dict[str, object], member
         return False
     requested = {"operation": paused.operation, "group": group, "label": label, "action": action.value}
     saved = pending.get(member)
-    if saved is not None and saved != requested:
+    if saved is not None and any(_json_object(saved).get(key) != value for key, value in requested.items()):
         raise ValueError("The member has a different paused profile move.")
     if paused.stage:
+        if saved is not None:
+            return True
+        requested["registry_host"] = role_map.ROLE_MAP_HOST if paused.registry_host is None else paused.registry_host
         pending[member] = requested
         document[_PAUSED_PROFILE_PINS] = pending
         write_text_atomic(path, json.dumps(document, sort_keys=True) + "\n")
@@ -526,6 +571,74 @@ def has_pending_member_move(operation: str) -> bool:
 
 def _member_move_claim_path(member: staff.StaffId) -> Path:
     return member_move_claim_folder() / native_row_key(member)
+
+
+@contextmanager
+def keep_member_move_claim_fresh(member: staff.StaffId, claim: MemberMoveClaim) -> Generator[None]:
+    """Refresh this claim until the move exits or loses the claim."""
+    path = _member_move_claim_path(member)
+    try:
+        interval = conf.read("shutdown").number("moves.admitted_claim_lease_seconds") / 3
+    except conf.Unusable:
+        yield
+        return
+    end = Event()
+
+    def touch_claim() -> bool:
+        try:
+            with claim_lock():
+                current = _read_member_move_claims(path).admitted
+                if (end.is_set() or not isinstance(current, MemberMoveClaim)
+                        or (current.request, current.generation) != (claim.request, claim.generation)):
+                    return False
+                now = time.time()
+                os.utime(path, (now, now))
+        except (OSError, ValueError) as error:
+            print(f"{member}: could not refresh the admitted move claim: {error}", file=sys.stderr)
+        return True
+
+    def renew() -> None:
+        while not end.wait(interval) and touch_claim():
+            pass
+
+    if not touch_claim():
+        yield
+        return
+    renewal = Thread(target=renew, daemon=True)
+    renewal.start()
+    try:
+        yield
+    finally:
+        end.set()
+        renewal.join()
+
+
+class NoProfileMoveClaimRenewals(Enum):
+    NONE = "no profile move holds this scope"
+
+
+_profile_move_claim_renewals: ContextVar[ExitStack | NoProfileMoveClaimRenewals] = ContextVar(
+    "profile_move_claim_renewals", default=NoProfileMoveClaimRenewals.NONE)
+
+
+@contextmanager
+def profile_move_claim_renewals() -> Generator[None]:
+    """Keep profile claims fresh through the stop, export, and start."""
+    if isinstance(_profile_move_claim_renewals.get(), ExitStack):
+        yield
+        return
+    with ExitStack() as renewals:
+        token = _profile_move_claim_renewals.set(renewals)
+        try:
+            yield
+        finally:
+            _profile_move_claim_renewals.reset(token)
+
+
+def renew_profile_move_claim(member: staff.StaffId, claim: MemberMoveClaim) -> None:
+    renewals = _profile_move_claim_renewals.get()
+    if isinstance(renewals, ExitStack):
+        renewals.enter_context(keep_member_move_claim_fresh(member, claim))
 
 
 def _decode_member_move_request(value: object) -> MemberMoveRequest:
@@ -966,6 +1079,13 @@ class ProfileMoveResult:
     exit_code: int
 
 
+class StaleProfilePreview(ValueError):
+    """The preview no longer matches the requested move."""
+
+    def __init__(self) -> None:
+        super().__init__("the preview is stale or belongs to a different request")
+
+
 @dataclass(frozen=True)
 class ProfileSubmission:
     request_id: str
@@ -976,6 +1096,16 @@ class ProfileSubmission:
     result: str = ""
     owner: ClaimOwner | None = None
     progress: str = ""
+    registry: str = ""
+    pilot: bool | None = None
+
+    def request_target(self) -> tuple[ProfileMoveScope, ProfileMoveTarget]:
+        """Read the original scope and target from a receipt."""
+        match cast(object, json.loads(self.inputs)):
+            case [str(role), str(member), str(model), str(effort), str(account), bool(remove)]:
+                return ProfileMoveScope(role, member), ProfileMoveTarget(model, effort, account, remove)
+            case _:
+                raise ValueError("invalid profile move inputs")
 
 
 def _profile_submission_path(request_id: str) -> Path:
@@ -983,8 +1113,10 @@ def _profile_submission_path(request_id: str) -> Path:
     return store_file().parent / "profile-move-requests" / f"{key}.json"
 
 
-def queued_profile_request_id(registry: Path, entry_id: str) -> str:
-    identity = json.dumps(("queued profile move", str(registry), entry_id))
+def queued_profile_request_id(registry: Path, entry_id: str, *, scope: ProfileMoveScope | None = None,
+                              host: str = "") -> str:
+    key = ("queued profile move", str(registry), entry_id)
+    identity = json.dumps(key if scope is None else (*key, host, scope.role, scope.member))
     return sha256(identity.encode()).hexdigest()
 
 
@@ -1015,10 +1147,12 @@ def _decode_profile_submission(fields: dict[str, object]) -> ProfileSubmission:
     saved_id, saved_inputs, saved_preview_id = fields.get("request_id"), fields.get("inputs"), fields.get("preview_id")
     operation, preview, result = fields.get("operation_id"), fields.get("preview"), fields.get("result", "")
     progress = fields.get("progress", "")
+    registry, pilot = fields.get("registry", ""), fields.get("pilot")
     pid, start = fields.get("pid"), fields.get("start")
     if (not isinstance(saved_id, str) or not isinstance(saved_inputs, str) or not isinstance(saved_preview_id, str)
             or not isinstance(operation, str) or not re.fullmatch(r"[a-f0-9]{32}", operation)
-            or not isinstance(preview, str) or not isinstance(result, str) or not isinstance(progress, str)):
+            or not isinstance(preview, str) or not isinstance(result, str) or not isinstance(progress, str)
+            or not isinstance(registry, str) or pilot is not None and not isinstance(pilot, bool)):
         raise ValueError("invalid profile move submission")
     if type(pid) is int and isinstance(start, str):
         owner = ClaimOwner(pid, start)
@@ -1026,7 +1160,8 @@ def _decode_profile_submission(fields: dict[str, object]) -> ProfileSubmission:
         owner = None
     else:
         raise ValueError("invalid profile move owner")
-    return ProfileSubmission(saved_id, saved_inputs, saved_preview_id, operation, preview, result, owner, progress)
+    return ProfileSubmission(saved_id, saved_inputs, saved_preview_id, operation, preview, result, owner, progress,
+                             registry, pilot)
 
 
 def profile_submissions() -> Generator[ProfileSubmission]:
@@ -1109,6 +1244,10 @@ def _write_profile_submission(saved: ProfileSubmission) -> None:
         fields.update(pid=saved.owner.pid, start=saved.owner.start)
     if saved.progress:
         fields["progress"] = saved.progress
+    if saved.registry:
+        fields["registry"] = saved.registry
+    if saved.pilot is not None:
+        fields["pilot"] = saved.pilot
     write_text_atomic(_profile_submission_path(saved.request_id), json.dumps(fields), new_file_mode=0o600)
 
 
@@ -1122,14 +1261,19 @@ def claim_profile_submission(request_id: str, inputs: str, preview_id: str, prev
     with (admission if admission is not None else nullcontext()), claim_lock():
         saved = read_profile_submission(request_id, inputs, preview_id, digest=digest)
         if saved is None:
-            saved = ProfileSubmission(request_id, inputs, preview_id, operation_id or uuid4().hex, preview)
+            from scripts.lib import models_registry
+
+            registry = models_registry.registry_path()
+            saved = ProfileSubmission(request_id, inputs, preview_id, operation_id or uuid4().hex, preview,
+                                      registry=str(registry.absolute()), pilot=is_profile_pilot_registry(registry))
         if not saved.result:
             if saved.owner is not None and _claim_owner_is_live(saved.owner):
                 raise ValueError("the profile move request is in progress")
             saved = replace(saved, owner=own_claim_owner())
             _write_profile_submission(saved)
     try:
-        yield saved
+        with profile_move_claim_renewals():
+            yield saved
     finally:
         if saved.owner is not None:
             with claim_lock():
@@ -1680,6 +1824,8 @@ class GroupStopRequest:
     revision: str
     requested: datetime
     restored_account: str | None = None
+    restored_at: datetime | None = None
+    restored_explicit: bool | None = None
 
 
 def _group_stop_path(group: role_map.ClaudeGroup) -> Path:
@@ -1748,6 +1894,13 @@ def finish_group_restore(group: role_map.ClaudeGroup, revision: str, restored_ac
         request = _json_object(requests[cast(str, restore["selection"])])
         request["revision"] = revision
         request["restored_account"] = restored_account
+        request["restored_at"] = datetime.now(timezone.utc).isoformat()
+        try:
+            previous = decode_previous_group_selection(group, restore)
+        except (KeyError, ValueError):
+            _ = request.pop("restored_explicit", None)
+        else:
+            request["restored_explicit"] = isinstance(previous, PreviousExplicitSelection)
     write_text_atomic(path, json.dumps(document), new_file_mode=0o600)
 
 
@@ -1784,13 +1937,18 @@ def group_stop_request(group: role_map.ClaudeGroup, batch_id: str, move_id: str)
     if not isinstance(source, str) or not isinstance(revision, str):
         raise ValueError("invalid group stop request")
     restored_account = fields.get("restored_account")
+    restore_fields = fields
     if move_id and move_id != batch_id and not revision and move_id in requests:
-        selection_request = _json_object(requests[move_id])
-        revision = selection_request.get("revision", "")
-        restored_account = selection_request.get("restored_account")
+        restore_fields = _json_object(requests[move_id])
+        revision = restore_fields.get("revision", "")
+        restored_account = restore_fields.get("restored_account")
     if not isinstance(revision, str) or restored_account is not None and not isinstance(restored_account, str):
         raise ValueError("invalid group stop restore result")
-    return GroupStopRequest(source, revision, _progress_time(fields["requested"]), restored_account)
+    restored_at = restore_fields.get("restored_at")
+    explicit = restore_fields.get("restored_explicit")
+    return GroupStopRequest(source, revision, _progress_time(fields["requested"]), restored_account,
+                            _progress_time(restored_at) if isinstance(restored_at, str) else None,
+                            explicit if isinstance(explicit, bool) else None)
 
 
 def completion_paused(group: role_map.ClaudeGroup, groups: role_map.StoredGroupSelections) -> bool:
@@ -2059,8 +2217,23 @@ def native_group_claim(development_member: staff.StaffId, identity: str) -> Memb
 def member_move_claim(member: staff.StaffId, identity: str) -> MemberMoveClaim | NoAdmittedMemberMove:
     claim = read_member_move_claims(member).admitted
     if isinstance(claim, MemberMoveClaim) and move_claim_matches_member(claim.request, member, identity):
-        return claim
+        with suppress(FileNotFoundError, conf.Unusable):
+            if _read_admitted_claim_lease(_member_move_claim_path(member)).is_fresh():
+                return claim
     return NoAdmittedMemberMove.NONE
+
+
+@dataclass(frozen=True)
+class AdmittedMoveClaimLease:
+    expires_at: float
+
+    def is_fresh(self) -> bool:
+        return time.time() <= self.expires_at
+
+
+def _read_admitted_claim_lease(path: Path) -> AdmittedMoveClaimLease:
+    seconds = conf.read("shutdown").number("moves.admitted_claim_lease_seconds")
+    return AdmittedMoveClaimLease(path.stat().st_mtime + seconds)
 
 
 @dataclass(frozen=True)
@@ -2069,6 +2242,7 @@ class ObservedAdmittedMoveClaim:
 
     path: Path
     version: os.stat_result
+    lease: AdmittedMoveClaimLease
 
     def still_held(self) -> bool:
         try:
@@ -2076,13 +2250,14 @@ class ObservedAdmittedMoveClaim:
         except OSError:
             return False
         return (os.path.samestat(current, self.version) and current.st_mtime_ns == self.version.st_mtime_ns
-                and current.st_ctime_ns == self.version.st_ctime_ns)
+                and current.st_ctime_ns == self.version.st_ctime_ns and self.lease.is_fresh())
 
 
-def _observe_admitted_claim(path: Path, matches: Callable[[MemberMoveRequest], bool]
+def _observe_admitted_claim(path: Path, matches: Callable[[MemberMoveRequest], bool], lease_seconds: float
                             ) -> ObservedAdmittedMoveClaim | NoAdmittedMemberMove:
     try:
-        observed = ObservedAdmittedMoveClaim(path, path.stat())
+        version = path.stat()
+        observed = ObservedAdmittedMoveClaim(path, version, AdmittedMoveClaimLease(version.st_mtime + lease_seconds))
         claim = _read_member_move_claims(path).admitted
         if isinstance(claim, MemberMoveClaim) and matches(claim.request) and observed.still_held():
             return observed
@@ -2091,35 +2266,38 @@ def _observe_admitted_claim(path: Path, matches: Callable[[MemberMoveRequest], b
     return NoAdmittedMemberMove.NONE
 
 
-def observe_member_move_claim(member: staff.StaffId, identity: str) -> ObservedAdmittedMoveClaim | NoAdmittedMemberMove:
+def observe_member_move_claim(member: staff.StaffId, identity: str, lease_seconds: float
+                              ) -> ObservedAdmittedMoveClaim | NoAdmittedMemberMove:
     return _observe_admitted_claim(_member_move_claim_path(member),
-                                  lambda request: move_claim_matches_member(request, member, identity))
+                                  lambda request: move_claim_matches_member(request, member, identity), lease_seconds)
 
 
-def observe_native_group_claim(identity: str) -> ObservedAdmittedMoveClaim | NoAdmittedMemberMove:
+def observe_native_group_claim(identity: str, lease_seconds: float) -> ObservedAdmittedMoveClaim | NoAdmittedMemberMove:
     """Read atomically replaced claim files without the move lock."""
     def matches(request: MemberMoveRequest) -> bool:
         return isinstance(request.driver, NativeGroupMove) and request.driver.identity == identity
 
     for path in member_move_claim_folder().glob("native-*"):
-        observed = _observe_admitted_claim(path, matches)
+        observed = _observe_admitted_claim(path, matches, lease_seconds)
         if isinstance(observed, ObservedAdmittedMoveClaim):
             return observed
     return NoAdmittedMemberMove.NONE
 
 
-def has_native_group_claim(identity: str) -> bool:
+def native_group_claim_lease(identity: str) -> AdmittedMoveClaimLease | NoAdmittedMemberMove:
     """Find an admitted native claim after its staff row is gone."""
     with claim_lock():
         for path in member_move_claim_folder().glob("native-*"):
             try:
                 claim = _read_member_move_claims(path).admitted
+                if (isinstance(claim, MemberMoveClaim) and isinstance(claim.request.driver, NativeGroupMove)
+                        and claim.request.driver.identity == identity):
+                    lease = _read_admitted_claim_lease(path)
+                    if lease.is_fresh():
+                        return lease
             except (OSError, ValueError):
                 continue
-            if (isinstance(claim, MemberMoveClaim) and isinstance(claim.request.driver, NativeGroupMove)
-                    and claim.request.driver.identity == identity):
-                return True
-    return False
+    return NoAdmittedMemberMove.NONE
 
 
 def reserve_group_resume(member: staff.StaffId, claim: MemberMoveClaim) -> MemberMoveClaim:
@@ -2818,13 +2996,17 @@ def recorded_move_routes(names: set[str]) -> dict[str, LocalMoveRoute | machines
     return routes
 
 
-def read_move_progress() -> tuple[MoveProgress, ...]:
+def read_move_progress(*, recover: bool = True) -> tuple[MoveProgress, ...]:
+    """Read recorded batches. Recover results from live sessions when requested."""
     directory = _progress_folder()
     tracked: list[TrackedMove] = []
     records: list[MoveProgress] = []
     for path in directory.glob("*.json"):
         try:
             record = read_tracked_move(path.stem)
+            if not recover:
+                records.append(record.progress)
+                continue
             progress = visible_move_progress(record)
             group = claude_move_group(progress.group)
             if group is not None and progress.stop_allowed and isinstance(record.ended, MoveNotEnded):
@@ -2835,6 +3017,8 @@ def read_move_progress() -> tuple[MoveProgress, ...]:
             continue
         tracked.append(record)
         records.append(progress)
+    if not recover:
+        return tuple(sorted(records, key=lambda move: (move.started, move.batch_id), reverse=True))
     candidates = [index for index, progress in enumerate(records) if _can_recover(progress)]
     routes = recorded_move_routes({records[index].machine for index in candidates})
     local_indexes = [index for index in candidates if isinstance(routes.get(records[index].machine), LocalMoveRoute)]

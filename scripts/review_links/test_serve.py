@@ -59,7 +59,8 @@ from scripts.accounts import login_sittings, moves
 from scripts.alerts import switch
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
-from scripts.build_queue import admission_wire, kill_action, memory_feed, memory_files
+from scripts.build_queue import admission_wire, kill_action, memory_feed, memory_files, scheduled_runs
+from scripts.build_queue.test_scheduled_runs import SYNC, TimerFixture, journal_run
 from scripts.disks import disks_page
 from scripts.for_you.action import ActionListItem, ActionStore, NoActionListItem, review_place
 from scripts.message import send_result, session_send
@@ -1610,8 +1611,11 @@ addEventListener('DOMContentLoaded', async () => {
         owner = fixture_member("producer", name="console-owner")
         poc = self.root.parent / placement_disk.PAGE_NAME
         _ = poc.write_bytes(change_page.document("<h1>placement_disk</h1>"))
+        jack_panel = self.root.parent / "jack-panel-hide.html"
+        _ = jack_panel.write_bytes(change_page.document("<h1>Jack panel</h1>"))
         _ = write_config_fixture(conf.path("console"), "".join(
-            f"page.{page}.owner={owner.id}\n" for page in sorted(page_frame.OWNER_PAGES)) + f"placement_disk.file={poc}\n")
+            f"page.{page}.owner={owner.id}\n" for page in sorted(page_frame.OWNER_PAGES))
+            + f"placement_disk.file={poc}\njack_panel.file={jack_panel}\n")
         for name, leaf in (("aws_page", aws_page.PAGE_NAME), ("disks", disks_page.PAGE_NAME),
                            ("memory_feed", memory_files.PAGE_NAME)):
             folder = self.root / name
@@ -1629,6 +1633,7 @@ addEventListener('DOMContentLoaded', async () => {
             "builds": f"/memory_feed/{memory_files.PAGE_NAME}",
             "disks": f"/disks/{disks_page.PAGE_NAME}",
             "images": images.PAGE_PATH,
+            "jack_panel": placement_disk.JACK_PANEL_PATH,
             "list": list_page.PAGE_PATH,
             "placement_disk": placement_disk.PAGE_PATH,
             "rebuilds": f"/console/{change_page.REBUILDS_NAME}",
@@ -1711,6 +1716,42 @@ addEventListener('DOMContentLoaded', async () => {
             reply = self.request("/console/for-you.json?view=console")
         self.assertEqual(cast(dict[str, object], json.loads(reply.body))["alerts"], mark)
 
+    def test_alerts_receiver_moves_the_live_duty_and_reports_a_staff_refusal(self) -> None:
+        origin = f"http://127.0.0.1:{self.port}"
+        duty = staff.Duty.AWS_NOTICES
+        first = fixture_member("showrunner", name="first-receiver")
+        second = fixture_member("producer", name="second-receiver")
+        _ = write_config_fixture(conf.path("aws_target"), f"notification_recipient={duty}\n")
+        _ = write_config_fixture(conf.path("production_backup"), "failure_alert_recipient=backup-alerts\n")
+        _ = write_config_fixture(conf.path("prompt_ledger"), "alert_to=prompt-ledger-alerts\n")
+        _ = write_config_fixture(conf.path("settings"), "local_key_notice_to=settings-key-notices\n")
+        _ = write_config_fixture(conf.path("console"), "owner.default=missing-owner\n")
+        unassigned = self.request(alerts_page.PAGE_PATH)
+        self.assertIn(b'data-receiver="21" data-duty="aws-notices" data-holder="" data-current=""', unassigned.body)
+        initial = urlencode({"alert": 21, "duty": duty, "recipient": first.id})
+        self.assertEqual(self.post(alerts_page.PAGE_PATH, initial, origin=origin)[0], 403)
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            status, body = self.post(alerts_page.PAGE_PATH, initial, origin=origin)
+        self.assertEqual((status, json.loads(body)), (200, {"receiver": first.name}))
+        request = urlencode({"alert": 21, "duty": duty, "recipient": second.id})
+        self.assertIn(b"first-receiver holds the duty aws-notices", self.request(alerts_page.PAGE_PATH).body)
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            self.assertEqual(self.post(alerts_page.PAGE_PATH, request)[0], 403)
+            stale = request.replace("aws-notices", "backup-alerts")
+            self.assertEqual(self.post(alerts_page.PAGE_PATH, stale, origin=origin)[0], 400)
+            refused = request.replace(second.id, "missing-recipient")
+            status, body = self.post(alerts_page.PAGE_PATH, refused, origin=origin)
+            self.assertEqual((status, json.loads(body)), (400, {
+                "reason": "missing-recipient: choose an active unit, showrunner, or producer by staff ID or unique name",
+            }))
+            self.assertIn(b"first-receiver holds the duty aws-notices", self.request(alerts_page.PAGE_PATH).body)
+            status, body = self.post(alerts_page.PAGE_PATH, request, origin=origin)
+        self.assertEqual((status, json.loads(body)), (200, {"receiver": second.name}))
+        holder = staff.duty_holder(staff.snapshot(), duty)
+        assert isinstance(holder, staff.StaffRow)
+        self.assertEqual(holder.id, second.id)
+        self.assertIn(b"second-receiver holds the duty aws-notices", self.request(alerts_page.PAGE_PATH).body)
+
     def test_placement_disk_page_reads_its_file_on_each_request(self) -> None:
         owner = fixture_member("producer", name="console-owner")
         poc = self.root.parent / placement_disk.PAGE_NAME
@@ -1733,6 +1774,26 @@ addEventListener('DOMContentLoaded', async () => {
                               + page_frame.HEADING_MEASURE.encode() + b'</aside>', response.body)
                 self.assertIn(b'data-page-owner="placement_disk"', response.body)
                 self.assertTrue(response.body.endswith(page_frame.STUDIO_DETAIL_END.encode()))
+
+    def test_jack_panel_page_reads_its_file_on_each_request(self) -> None:
+        owner = fixture_member("producer", name="console-owner")
+        poc = self.root.parent / "jack-panel-hide.html"
+        _ = write_config_fixture(conf.path("console"), f"page.jack_panel.owner={owner.id}\njack_panel.file={poc}\n")
+        missing = self.request(placement_disk.JACK_PANEL_PATH)
+        self.assertEqual(missing.status, 503, missing.body)
+        self.assertIn(b"The Jack panel page is not available.", missing.body)
+        for heading in (b"Jack panel", b"Jack panel revised"):
+            with self.subTest(heading=heading):
+                _ = poc.write_bytes(b'<!doctype html><html><head><title>POC</title></head><body>'
+                                    + b'<aside aria-labelledby="title"><h1 id="title">' + heading + b'</h1></aside>'
+                                    + b'<main id="stage"></main></body></html>')
+                response = self.request(placement_disk.JACK_PANEL_PATH)
+                self.assertEqual(response.status, 200, response.body)
+                self.assertNotIn("content-security-policy", response.headers)
+                panel, _, scene = response.body.partition(b'</aside>')
+                self.assertIn(b'data-page-owner="jack_panel"', panel)
+                self.assertIn(b'<h1 id="title">' + heading + b'</h1>', panel)
+                self.assertIn(b'<main id="stage"></main>', scene)
 
     def test_placement_disk_file_expands_the_home_folder(self) -> None:
         home = self.root.parent / "home"
@@ -1831,9 +1892,11 @@ addEventListener('DOMContentLoaded', async () => {
                           ownership=staff.RecordedOwnership(2, "codex", "mac"))
         placement_source = self.root / "placement-fixture.html"
         _ = placement_source.write_bytes(change_page.document("<h1>Placement disk</h1>"))
+        jack_source = self.root / "jack-fixture.html"
+        _ = jack_source.write_bytes(change_page.document("<h1>Jack panel</h1>"))
         _ = write_config_fixture(conf.path("console"),
                                  "".join(f"page.{page}.owner={member.id}\n" for page in sorted(shared))
-                                 + f"placement_disk.file={placement_source}\n")
+                                 + f"placement_disk.file={placement_source}\njack_panel.file={jack_source}\n")
         published = self.root / "published"
         published.mkdir()
         static_routes = {
@@ -1984,10 +2047,12 @@ addEventListener('DOMContentLoaded', async () => {
 })();
 """}, session)
             self.assertNotIn("exceptionDetails", result, result)
-            screenshot.assert_called_once()
-            capture = cast(new_item_dialog.LivePageCapture, screenshot.call_args.args[2])
-            self.assertEqual(capture.request.place, settings_page.PAGE_PATH)
-            self.assertIn("<title>Settings</title>", capture.document)
+            # The patch is shared by every server in the process; keep only the Settings page captures.
+            captures = [call.args[2] for call in screenshot.call_args_list
+                        if isinstance(call.args[2], new_item_dialog.LivePageCapture)
+                        and call.args[2].request.place == settings_page.PAGE_PATH]
+            self.assertEqual(len(captures), 1, screenshot.call_args_list)
+            self.assertIn("<title>Settings</title>", captures[0].document)
 
     def test_settings_saves_at_once_and_changes_the_send_hold_time(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
@@ -11904,8 +11969,9 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertTrue(response.body.endswith(list_page.STUDIO_DETAIL_END.encode()), response.body[-100:])
         for part in (b'Both layouts fit the list.', b'Use the compact layout.', b'Use the wide layout.',
                      b'so readers can see the controls.', b'Your words', b'>Answer</button>',
-                     b'>Ask question</button>', b'data-later-toggle>Later'):
+                     b'>Ask question</button>'):
             self.assertIn(part, response.body)
+        self.assertNotIn(b'data-later-toggle', response.body)
         self.assertNotIn(b'<dialog', response.body)
         self.assertEqual(self.request(fragment.replace(row.item.id, "L999")).status, 404)
         revision = re.search(rb'name="revision" value="([^"]+)"', response.body)
@@ -15556,8 +15622,9 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertEqual(headers["cache-control"], "no-store")
         self.assertEqual(json.loads(body), {"available": True, "count": 2, "other_count": 1,
                                            "rebuild_machines": ["mac"], "rebuild_reasons": reasons})
-        read.assert_called_once_with(conf.path("statusline"), rebuild=None, include_running_revision=False,
-                                     include_status_reasons=True, watch=None)
+        read.assert_called_once_with(conf.path("statusline"), rebuild=None, members=None,
+                                     include_running_revision=False, include_status_reasons=True, watch=None,
+                                     read_only=False)
         partial = replace(snapshot, unavailable=(for_you.UnavailableSource("rebuild needs", "Bad record.", partial=True),))
         with patch.object(for_you, "read", return_value=partial):
             status, _, body = self.head("/console/for-you.json?view=count")
@@ -20994,6 +21061,11 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             self.assertEqual(registry.read_text(encoding="utf-8"), saved_text)
             self.assertIs(self.server.accounts_cache, cache)
 
+            status, content = self.post(accounts_page.PAGE_PATH, "context_role=unit&context_tokens=auto", origin=origin)
+            self.assertEqual((status, json.loads(content)), (200, {"state": "saved", "window": 0, "notice": ""}))
+            self.assertIs(cache.context_saves["unit"], models_registry.AutomaticWindow.AUTO)
+            self.assertNotIsInstance(cache.context_saves["unit"], int)
+
     def test_accounts_post_rejects_an_invalid_context_section_before_writing(self) -> None:
         registry = self.root / "models.conf"
         original = "[compact_windows]\nunit=283800\nworker=broken\n"
@@ -21266,6 +21338,69 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             status, content = self.post(accounts_page.PAGE_PATH, body)
             self.assertEqual((status, json.loads(content)), (200, {"state": "saved"}))
             tune.assert_called_once()
+
+    def test_scheduled_run_logs_return_service_output_for_a_known_timer(self) -> None:
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        at = int(now.timestamp()) * 1_000_000
+        timer = TimerFixture((SYNC,))
+        timer.journal.extend(journal_run(SYNC, 1, now - timedelta(minutes=10)))
+        path = f"{scheduled_runs.LOG_PATH}?timer={SYNC}.timer&at={at}&before={at}&limit=2"
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(scheduled_runs, "subprocess", Mock(wraps=subprocess, run=timer.run))):
+            self.assertEqual(self.request(path, method="POST").status, 405)
+            self.assertEqual(self.request(path, method="HEAD").status, 405)
+            self.assertEqual(self.request(path, headers={"Origin": "http://other.invalid"}).status, 403)
+            self.assertEqual(timer.commands, [])
+            reply = self.request(path)
+        self.assertEqual(reply.status, 200, reply.body)
+        self.assertEqual(reply.headers.get("cache-control"), "no-store")
+        page = cast(scheduled_runs.LogPage, json.loads(reply.body))
+        self.assertEqual([run["id"] for run in page["runs"]], [f"{1:032x}"])
+        self.assertIn("--- production/test_fixture_1.py exit=0 ---", "\n".join(page["runs"][0]["lines"]))
+        self.assertIsNone(page["before"])
+
+    def test_scheduled_run_logs_refuse_unknown_timers_and_invalid_bounds(self) -> None:
+        at = int(time.time()) * 1_000_000
+        timer = TimerFixture(())
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(scheduled_runs, "subprocess", Mock(wraps=subprocess, run=timer.run))):
+            for name, before, limit in (
+                ("unknown.timer", at, 2),
+                (f"{SYNC}.timer", at + 1, 2),
+                (f"{SYNC}.timer", "../journal", 2),
+                (f"{SYNC}.timer", at, 11),
+            ):
+                with self.subTest(timer=name, before=before, limit=limit):
+                    query = urlencode({"timer": name, "at": at, "before": before, "limit": limit})
+                    reply = self.request(f"{scheduled_runs.LOG_PATH}?{query}")
+                    self.assertEqual(reply.status, 400, reply.body)
+            self.assertEqual(timer.commands, [])
+            reply = self.request(f"{scheduled_runs.LOG_PATH}?timer={SYNC}.timer&at={at}&before={at}&limit=2")
+        self.assertEqual(reply.status, 400, reply.body)
+        self.assertEqual(json.loads(reply.body), {"error": "Unknown scheduled timer."})
+        self.assertEqual(len(timer.commands), 1)
+        self.assertEqual(timer.commands[0][0], "systemctl")
+
+    def test_scheduled_run_logs_return_the_next_ten_older_invocations(self) -> None:
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        at = int(now.timestamp()) * 1_000_000
+        timer = TimerFixture((SYNC,))
+        for invocation in range(1, 14):
+            timer.journal.extend(journal_run(SYNC, invocation, now - timedelta(hours=14 - invocation)))
+        path = f"{scheduled_runs.LOG_PATH}?timer={SYNC}.timer&at={at}"
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(scheduled_runs, "subprocess", Mock(wraps=subprocess, run=timer.run))):
+            newest = self.request(f"{path}&before={at}&limit=2")
+            self.assertEqual(newest.status, 200, newest.body)
+            first = cast(scheduled_runs.LogPage, json.loads(newest.body))
+            self.assertEqual([run["id"] for run in first["runs"]], [f"{n:032x}" for n in (13, 12)])
+            older = self.request(f"{path}&before={first['before']}&limit=10")
+        self.assertEqual(older.status, 200, older.body)
+        second = cast(scheduled_runs.LogPage, json.loads(older.body))
+        self.assertEqual([run["id"] for run in second["runs"]], [f"{n:032x}" for n in range(11, 1, -1)])
+        self.assertLess(second["runs"][0]["end"], first["runs"][-1]["end"])
+        limits = [arg for cmd in timer.commands if "--reverse" in cmd for arg in cmd if arg.startswith("--lines=")]
+        self.assertEqual(limits, ["--lines=2", "--lines=10"])
 
     def test_builds_move_requires_the_owner_origin_token_and_bounded_body(self) -> None:
         from scripts.build_queue import admission_client, admission_protocol as admission, admission_records as records
@@ -21704,6 +21839,43 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             self.assertIn(f"{key}=3", config.read_text())
             self.assertIn(f"{cloud_key}=8", config.read_text())
 
+    def test_builds_tune_holds_writes_for_undo_and_replays_only_a_confirmed_hold(self) -> None:
+        path = console_tune.PAGE_PATH
+        origin = f"http://127.0.0.1:{self.port}"
+        result = console_tune.TuneOutcome(console_tune.Saved(), conf.UsableLiveValue("off"), 123.0)
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(settings_page, "undo_seconds", return_value=30),
+              patch.object(console_tune, "save", return_value=result) as save):
+            form = {"page": "builds", "key": "enabled.mac-linux", "shown_value": "on", "value": "off",
+                    "token": self.server.new_item_token}
+            headers = {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: send_hold.new_hold_id()}
+            status, _ = self.post(path, urlencode({**form, "token": "wrong"}), origin=origin, headers=headers)
+            self.assertEqual(status, 403)
+            status, _ = self.post(path, urlencode(form), origin=origin,
+                                  headers={send_hold.REPLAY_HEADER: "1", send_hold.REPLAY_PROOF_HEADER: "wrong"})
+            self.assertEqual(status, 409)
+            other_page = {"page": "settings", "key": "github_unlock_days", "value": "7", "token": self.server.new_item_token}
+            status, body = self.post(path, urlencode(other_page), origin=origin, headers=headers)
+            self.assertEqual(status, 400, body)
+            self.assertIn(b"Use Undo on the Builds page.", body)
+            for undo in (True, False):
+                hold = send_hold.new_hold_id()
+                status, body = self.post(path, urlencode(form), origin=origin,
+                                         headers={**headers, send_hold.REQUEST_HEADER: hold})
+                self.assertEqual(status, 202, body)
+                save.assert_not_called()
+                endpoint = f"{send_hold.HOLD_PATH}/{hold}"
+                if undo:
+                    self.assertEqual(self.post(endpoint + "/undo", "", origin=origin)[0], 200)
+                    self.assertFalse(self.server.send_holds.send_now(hold))
+                else:
+                    self.assertTrue(self.server.send_holds.send_now(hold))
+                    response = self.request(endpoint)
+                    self.assertEqual(response.status, 200, response.body)
+                    self.assertEqual(json.loads(response.body),
+                                     {"state": "saved", "live_value": "off", "live_read_at": 123.0})
+                    save.assert_called_once_with("builds", "enabled.mac-linux", "off", shown_value="on")
+
     def test_console_tune_reports_live_value_after_publish_failure_and_refusal(self) -> None:
         key = "faster_box_max_cost_ratio"
         document = "console_tune_test"
@@ -21798,6 +21970,97 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
                     clear.assert_not_called()
         with patch.object(accounts_page, "render_with_facts", return_value=accounts_page.AccountsRender(b"new color", .5, 101)):
             self.assertEqual(self.request(accounts_page.PAGE_PATH).body, page_frame.complete_detail(b"new color"))
+
+    def test_accounts_move_now_refuses_the_latest_empty_quota_for_the_roles_model(self) -> None:
+        from scripts.accounts import accounts, next_moves, role_map
+        from scripts.agents import member_launch, pane_record, restart, stop_resume
+
+        _ = write_config_fixture(conf.path("machines"))
+        directory = self.root / ".claude2"
+        registry = self.root / "models.conf"
+        usage_file = self.root / "usage.json"
+        checked_at = datetime.now(timezone.utc)
+        weekly = usage_store.StoredWindow(left=60, at=checked_at.isoformat(),
+                                          resets=(checked_at + timedelta(days=1)).isoformat())
+        store_key = usage_store.key("Claude", "fixture-login")
+        origin = f"http://127.0.0.1:{self.port}"
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              patch.object(accounts, "claude_account_dir", return_value=directory),
+              patch.object(accounts, "account_identity",
+                           return_value=agent_accounts.NumberedAccount("claude2", directory, "fixture-login")),
+              patch.object(usage_store, "store_file", return_value=usage_file),
+              patch.object(moves, "read_move_progress", return_value=()),
+              patch.object(next_moves, "read_next_moves", return_value=()),
+              patch.object(stop_resume, "detach", return_value=self.root / "move.log") as detach,
+              redirect_stderr(StringIO())):
+            model_catalog = "[claude.families]\nfable=fable\nopus=opus\n[claude.agents]\nfable=high\nopus=high\n"
+            for model, left, reason in (
+                ("opus", 0, "claude2 has 0% left this week. The showrunners cannot move to it now."),
+                ("fable", 60, "claude2 has no Fable capacity left (0%). The showrunners run on Fable and cannot move to it now."),
+            ):
+                with self.subTest(group="showrunners", model=model, left=left):
+                    _ = registry.write_text(model_catalog + f"[roles]\nshowrunner=claude:{model}:high\n")
+                    usage_store.write({store_key: {"weekly": {**weekly, "left": left},
+                                                   "weekly_fable": {**weekly, "left": 0}}})
+                    status, body = self.post(accounts_page.PAGE_PATH, "group=showrunners&move_now=claude2", origin=origin)
+                    self.assertEqual((status, json.loads(body)), (400, {"state": "capacity-refused", "reason": reason}))
+            detach.assert_not_called()
+
+            usage_store.write({store_key: {"weekly": weekly, "weekly_fable": {**weekly, "left": 0}}})
+            producer = fixture_member("producer", name="active-producer")
+            entry = pane_record.launch("w1:p1", str(producer.current_session), str(self.root), {},
+                                       ["claude", "--model", "opus"])
+            fable_refusal = {"state": "capacity-refused", "reason":
+                "claude2 has no Fable capacity left (0%). The producers run on Fable and cannot move to it now."}
+            for model_rows, resumed_model, expected in (
+                ("[roles]\nproducer=claude:fable:high\nproducer.active-producer=claude:opus:high\n",
+                 "opus", (200, {"state": "saved"})),
+                ("[roles]\nproducer=claude:opus:high\nproducer.active-producer=claude:fable:high\n",
+                 "fable", (400, fable_refusal)),
+                ("[producer_defaults]\nmodel=claude:fable:high\n",
+                 "fable", (400, fable_refusal)),
+            ):
+                with self.subTest(group="producers", model_rows=model_rows):
+                    _ = registry.write_text(model_catalog + model_rows)
+                    _, _, arguments = restart.producer_resume(producer, entry, mode=pane_record.NORMAL_CLAUDE_RESUME)
+                    self.assertEqual(arguments[arguments.index("--model") + 1], resumed_model)
+                    detach.reset_mock()
+                    status, body = self.post(accounts_page.PAGE_PATH, "group=producers&move_now=claude2", origin=origin)
+                    self.assertEqual((status, json.loads(body)), expected)
+                    self.assertEqual(detach.call_count, int(status == 200))
+
+            _ = fixture_member("producer", name="default-producer")
+            _ = registry.write_text(model_catalog + "[roles]\nproducer=claude:fable:high\n"
+                                    + "producer.active-producer=claude:opus:high\n")
+            status, body = self.post(accounts_page.PAGE_PATH, "group=producers&move_now=claude2", origin=origin)
+            self.assertEqual((status, json.loads(body)), (400, fable_refusal))
+            detach.assert_not_called()
+
+            detach.reset_mock()
+            _ = registry.write_text(model_catalog + "[roles]\nshowrunner=claude:opus:high\n")
+            status, body = self.post(accounts_page.PAGE_PATH, "group=showrunners&move_now=claude2", origin=origin)
+            self.assertEqual((status, json.loads(body)), (200, {"state": "saved"}))
+            detach.assert_called_once()
+
+            _ = fixture_member("showrunner", name="active-runner")
+            routes = role_map.RoleMap(role_map.StoredGroupSelections(showrunners="claude1"), "codex1")
+            for model, override, expected_status in (("fable", "opus", 400), ("opus", "fable", 200)):
+                with self.subTest(model=model, override=override):
+                    _ = registry.write_text(
+                        model_catalog + f"[roles]\nshowrunner=claude:{model}:high\nshowrunner.active-runner=claude:{override}:high\n")
+                    with role_map.supplied_role_map(routes):
+                        self.assertEqual(member_launch.director_launch("showrunner").model, model)
+                    detach.reset_mock()
+                    status, body = self.post(accounts_page.PAGE_PATH, "group=showrunners&move_now=claude2", origin=origin)
+                    self.assertEqual(status, expected_status)
+                    if expected_status == 400:
+                        self.assertEqual(json.loads(body), {"state": "capacity-refused", "reason":
+                            "claude2 has no Fable capacity left (0%). The showrunners run on Fable and cannot move to it now."})
+                        detach.assert_not_called()
+                    else:
+                        self.assertEqual(json.loads(body), {"state": "saved"})
+                        detach.assert_called_once()
 
     def test_accounts_reuses_gzip_for_the_same_final_page(self) -> None:
         body = b"<p>Cached Accounts page</p>"

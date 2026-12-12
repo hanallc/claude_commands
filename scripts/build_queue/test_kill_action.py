@@ -1880,7 +1880,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                 environment = dict(argument.removeprefix("--setenv=").split("=", 1)
                                    for argument in command if argument.startswith("--setenv="))
                 with (patch.dict(os.environ, {**environment, "INVOCATION_ID": invocation}),
-                      patch.object(sys, "argv", command[command.index("-m") + 1:]),
+                      patch.object(sys, "argv", command[command.index("scripts.aws_target.cloud_gate"):]),
                       patch.object(cloud_gate, "cleanup_folder", side_effect=interrupted_cleanup)):
                     return cloud_gate.main()
 

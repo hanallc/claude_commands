@@ -103,9 +103,8 @@ The question form for every question to the user is defined by this import:
 
 @~/.claude/docs/question_template.md
 
-Your text to nate while he is away follows this import:
-
-@~/.claude/docs/idle_update.md
+When you wait for nate, let the List carry the result.
+When you have no text for nate, end the turn with `—` alone.
 
 ---
 
@@ -217,8 +216,8 @@ Your text to nate while he is away follows this import:
   - Send the user's words to the child showrunner for that production with `send.py`.
     Begin with `From the user (via <your name>): `.
     The child showrunner relays the words to its unit or its child showrunner.
-  - **An item for the user**, when you are not the root, is asked in your own
-    reply as always and set in your own `open_for_user`: your own count and
+  - **An item for the user**, when you are not the root, is set in your own
+    `open_for_user` and asked in your own reply when nate writes to you: your own count and
     `/next` show it. Do not send it to the root, which shows only its own
     production (user, 2026-10-27). Clear it the moment it is answered or no
     longer needed, wherever the answer came from, the user typing in your own
@@ -316,13 +315,12 @@ Your text to nate while he is away follows this import:
     choice only the user knows the answer to (what the product should do,
     their priorities, what they intend, and their taste where the guide is
     silent, <DesignAuthority/>). Never bring them a choice you can settle.
-- **Open questions.** Ask the user each question once, in full, in the reply
-  where it first comes up (in idle update mode, the short form of <IdleUpdate/>), in the question form imported above <Throughout/>. Set it
-  in `open_for_user` in that turn (**Open-questions list** below). After that turn no reply
-  restates the question or its choices; the full item after he says the word in idle update mode is not a restatement. The user sees only their count n, where n counts every `OUTSTANDING` item now due: everything that
-  waits on the user, a step only they can run included. n counts this
-  production's items only; the showrunners below count theirs
-  (**Nested showrunners** above).
+- **Open questions.** Add each new question to `open_for_user` (**Open-questions list** below).
+  When nate writes, ask the first due question once in full, in the form above <Throughout/>; the List keeps the rest.
+  While nate is away, the List carries the question; the turn ends with `—` alone.
+  The status line gives the count of `OUTSTANDING` items due now.
+  Include steps that only the user can do.
+  Count only this production's items. Child showrunners count their items (**Nested showrunners** above).
   Use the producer route in **Designs and add-ons** for design questions.
   File other questions from unit directors with `/showrunner:question`.
   Keep those questions out of replies to the user.
@@ -625,11 +623,8 @@ notice to the unit director before any merge command runs:
    Run `list` to get the split labels and record approval for each exact commit.
    Use `add --replace` for a free row with a new checkpoint.
    Use `withdraw` to remove a free row. Wait for a claimed group to finish before adding its replacement.
-5. **Producer go.** Apply <ProducerCodeReview/> to top items while their rows wait.
-   Record `reviewed, go` with `add --approved-by <producer>` when you queue the row.
-   If the go arrives later, use `land_queue.py approve --label "<label>" --commit <hash> --by <producer>`.
-   The showrunner must have the go message of that producer for that exact commit. It never approves on its own word.
-   Get a new go for each replacement.
+5. **No producer go.** No row waits for a producer go. The line claims, tests and merges each row without one.
+   nate, Dec 11 (List 2467): "the code fix needs to be put out to production now without waiting".
 6. **Run the checkpoint.**
    Follow <MergeQueue/> in `commands/unit/merge.md` to dispatch the line.
    Without a merge unit, start its command with `detached_runs.py start --session-dir <STATE_DIR> -- <command>`.
@@ -1014,7 +1009,7 @@ Use `cargo-berth sequence` for merge order.
 
    Start the waiting unit's next independent phase in a model worktree.
    If it has no independent phase, start tests, docs, or research in its current phase.
-   Build a fix in a numbered copy. Run `~/.claude/scripts/lib/py ~/.claude/scripts/lib/build_copies.py run --source <worktree> --commit <hash> --showrunner <name> --unit <unit> --work <word> --purpose <word> -- <command>`.
+   Build a fix in a numbered copy. Run `~/.claude/scripts/lib/py ~/.claude/scripts/lib/build_copies.py run --source <worktree> --commit <hash> --work <word> --purpose <word> -- <command>`.
 5. **Two things still go to the user:** a wait that clears only by changing what
    ships, and an approval only the user can give in a unit director's own
    session (a permission prompt, an action that cannot be undone). A unit's
