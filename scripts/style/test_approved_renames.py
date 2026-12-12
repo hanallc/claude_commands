@@ -675,6 +675,29 @@ class FileRenameTests(unittest.TestCase):
         self.assertIsInstance(approved_renames.classify_rename(path, before, after + " Move the tests into helper.rs."),
                               approved_renames.UnparsedFileRenames)
 
+    def test_reference_updates_name_reexports_and_path_references(self) -> None:
+        path = "crates/cargo-port/src/http/client/github_jobs_and_meta/repo_metadata.rs"
+        moved = approved_renames.FileRenamePlan(FileRename(path, path.removesuffix("repo_metadata.rs")
+                                                           + "repo_metadata_availability.rs"))
+        for update in (
+            "Update the module declaration, imports, re-exports, and any module path references.",
+            "Update the module declaration and pub use paths.",
+            "Update the parent declaration, re-exports and documentation references.",
+            "Update the parent module declaration and re-exports. Update any path references.",
+            "Update the module declaration and its imports, re-exports, documentation references, and any matching test paths.",
+            "Update the module declaration and re-exports in rate_limit/mod.rs.",
+            "Update the parent mod declaration and the decode_viewer_login re-export path.",
+            "Update the module declaration and the four search re-export paths in github_pull_requests/mod.rs.",
+            "Update the module declaration and both status re-export paths in github_pull_requests/mod.rs.",
+            "Update the module declaration, caller imports, and pub use paths.",
+        ):
+            with self.subTest(update=update):
+                after = "Rename repo_metadata.rs to repo_metadata_availability.rs. " + update
+                self.assertEqual(approved_renames.classify_rename(path, "repo_metadata.rs", after), moved)
+        self.assertIsInstance(approved_renames.classify_rename(
+            path, "repo_metadata.rs", "Rename repo_metadata.rs to repo_metadata_availability.rs. Update re-exports in lib.rs and move the tests."),
+            approved_renames.UnparsedFileRenames)
+
     def test_a_binding_with_division_is_an_item_rename(self) -> None:
         rename = approved_renames.classify_rename("src/lib.rs", "let old = total / count;", "let new = total / count;")
         self.assertEqual(rename, approved_renames.ItemRename(BindingRename(0, "", "old", "new")))
