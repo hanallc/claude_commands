@@ -128,9 +128,44 @@ cat "$cgroup/io.stat" > "$0.io.stat" 2>/dev/null || true
 cat "$cgroup/memory.peak" "$cgroup/memory.pressure" > "$0" 2>/dev/null
 exit $s'
 BUILDLOG_SCOPE_SH="${BUILDLOG_SCOPE_SH//@BUILD_OOM_SCORE_ADJ@/$BUILD_OOM_SCORE_ADJ}"
+# A unit gets only fds 0 to 2 (systemd-run --pipe), so its wrapper leaves stderr where it is.
+BUILDLOG_UNIT_SH=${BUILDLOG_SCOPE_SH/'exec 2>&3 3>&-'/:}
 source "$BUILD_HELPER_ROOT/lint/memory_gate.sh" || {
     printf 'invoke.sh: cannot load admission and hold checks; step refused\n' >&2
     return 2
+}
+
+# List 2681: a local lint grant names a transient unit. The step runs as that unit, so the queue
+# reads the unit's argv and exit status from systemd, not a status that this shell reports. The unit
+# gets this shell's folder and its exported variables (-E NAME imports the value). --pipe passes only
+# fds 0 to 2, so the wrapper keeps stderr on fd 2. A signal to systemd-run does not stop the unit:
+# the trap stops it and then ends this shell with the same signal. The queue removes the ended unit.
+buildlog_exec_unit() {
+    local unit=$BUILDLOG_STEP_UNIT name status=0 saved_traps
+    local -a imports=()
+    while IFS= read -r name; do imports+=(-E "$name"); done < <(compgen -e)
+    saved_traps=$(trap -p INT TERM HUP)
+    trap 'buildlog_stop_unit INT' INT
+    trap 'buildlog_stop_unit TERM' TERM
+    trap 'buildlog_stop_unit HUP' HUP
+    BUILDLOG_RUNNING_UNIT=$unit
+    systemd-run --user --pipe --wait --quiet --same-dir --expand-environment=no -p RemainAfterExit=yes \
+        --unit="$unit" --slice="${DETACHED_RUN_SLICE:-builds.slice}" "${imports[@]}" -- \
+        /bin/sh -c "$BUILDLOG_UNIT_SH" "$BUILDLOG_PEAK" "$@" || status=$?
+    BUILDLOG_RUNNING_UNIT=""
+    trap - INT TERM HUP
+    eval "$saved_traps"
+    if [[ -e "$BUILDLOG_PEAK" ]]; then
+        return "$status"
+    fi
+    # The unit never ran the step (no user manager): run it plainly; the queue then records no result.
+    "$@"
+}
+
+buildlog_stop_unit() {
+    systemctl --user stop -- "$BUILDLOG_RUNNING_UNIT" 2>/dev/null || true
+    trap - INT TERM HUP
+    kill -s "$1" "${BASHPID:-$$}"
 }
 
 buildlog_now() {
@@ -191,6 +226,10 @@ buildlog_exec() {
     fi
     if [[ -z "${BUILDLOG_PEAK:-}" ]]; then
         "$@"
+        return
+    fi
+    if [[ -n "${BUILDLOG_STEP_UNIT:-}" ]]; then
+        buildlog_exec_unit "$@"
         return
     fi
     local status=0
