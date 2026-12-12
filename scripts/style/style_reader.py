@@ -188,14 +188,19 @@ class BlobFacts:
             readings: list[declarations.NameSites | declarations.UnreadableBody] = []
             values = json_list(cast(object, json.loads(zlib.decompress(self.archived_name_sites))))
             for item, value in zip(file.declared_items, values, strict=True):
-                body = declarations.item_body(file, item)
-                if value == "unreadable" or isinstance(body, declarations.UnreadableBody):
-                    readings.append(declarations.UnreadableBody())
-                else:
-                    sites = tuple((json_integer(pair[0]), json_integer(pair[1]))
-                                  for pair in (json_list(site) for site in json_list(json_object(value)["sites"])))
-                    readings.append(declarations.NameSites("\n".join(body.lines), sites))
+                readings.append(_name_site(value, declarations.item_body(file, item)))
             return tuple(readings)
+        except (KeyError, IndexError, TypeError, ValueError) as error:
+            raise ReaderError(f"the reader returned invalid name sites: {error}") from error
+
+    def name_site(self, file: declarations.DeclaredFile, number: int,
+                  body: declarations.ReadableBody) -> declarations.NameSites | declarations.UnreadableBody:
+        """Read one item's name sites without expanding the other bodies."""
+        try:
+            values = json_list(cast(object, json.loads(zlib.decompress(self.archived_name_sites))))
+            if len(values) != len(file.declared_items):
+                raise ValueError("the reader returned different item and name site counts")
+            return _name_site(values[number], body)
         except (KeyError, IndexError, TypeError, ValueError) as error:
             raise ReaderError(f"the reader returned invalid name sites: {error}") from error
 
@@ -215,6 +220,17 @@ class BlobFacts:
             return ModuleScanFact(tuple(found))
         except (KeyError, IndexError, TypeError, ValueError) as error:
             raise ReaderError(f"the reader returned invalid module declarations: {error}") from error
+
+
+def _name_site(value: object, body: declarations.ReadableBody | declarations.UnreadableBody
+               ) -> declarations.NameSites | declarations.UnreadableBody:
+    from scripts.style import declarations
+
+    if value == "unreadable" or isinstance(body, declarations.UnreadableBody):
+        return declarations.UnreadableBody()
+    sites = tuple((json_integer(pair[0]), json_integer(pair[1]))
+                  for pair in (json_list(site) for site in json_list(json_object(value)["sites"])))
+    return declarations.NameSites("\n".join(body.lines), sites)
 
 
 class SourceFactCache:

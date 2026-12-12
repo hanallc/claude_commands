@@ -96,8 +96,8 @@ ProcessedTipReason = Literal["linted", "own hand-off"]
 BUSY_TIMEOUT_SECONDS = 30
 # Limit the source proofs held during a file step.
 FOLLOW_BATCH_SIZE = 64
-FOLLOW_SOURCE_FILES = 16
-FOLLOW_ITEM_FILES = 256
+FOLLOW_SOURCE_FILES = 8
+FOLLOW_ITEM_FILES = 128
 FOLLOW_BUILT_TREES = 4
 # Beside the ledger: one line per membership=rust refill that compares the Rust and Python sites.
 MEMBERSHIP_COMPARE = "membership_compare.log"
@@ -8238,23 +8238,40 @@ class Ledger:
         return self._follow_names_by_blob[blob]
 
     def _outside_body_check(self, read: str, old_path: str, old: DeclaredItem, commit: str, path: str,
-                            item: DeclaredItem) -> tuple[int, int, tuple[OutsideFailure, ...]]:
+                            item: DeclaredItem, immutable: tuple[str, int, str, int] | None
+                            ) -> tuple[int, int, tuple[OutsideFailure, ...]]:
+        index = self._follow_words
+        if index is not None and immutable is not None:
+            source, _, destination, _ = immutable
+            if self._maintaining_findings:
+                self._finding_objects.update((source, destination))
+                self._finding_metadata.update(((read, old_path), (commit, path)))
+            row = cast(tuple[int, int, str] | None, index.execute(
+                "SELECT unchanged, lines, reason FROM bodies WHERE source=? AND old_item=? "
+                + "AND destination=? AND new_item=?", immutable).fetchone())
+            if row is not None:
+                return row[0], row[1], (OutsideFailure(row[2]),) if row[2] else ()
+            result = self._compare_outside_bodies(read, old_path, old, commit, path, item)
+            unchanged, count, failures = result
+            _ = index.execute("INSERT INTO bodies VALUES (?,?,?,?,?,?,?)",
+                              (*immutable, unchanged, count, failures[0].value if failures else ""))
+            return result
         key = (read, old_path, commit, old, path, item)
         if key not in self._outside_bodies:
-            old_body = self._item_body(read, old_path, old)
-            body = self._item_body(commit, path, item)
-            count = len(old_body.lines) if isinstance(old_body, declarations.ReadableBody) else 0
-            unchanged = 0
-            failures: tuple[OutsideFailure, ...] = ()
-            if not count or not isinstance(body, declarations.ReadableBody) or not body.lines:
-                failures = (OutsideFailure.BODY_UNREADABLE,)
-            elif isinstance(old_body, declarations.ReadableBody):
-                unchanged = declarations.preserved_body(self._old_name_sites(read, old_path, old, old_body), body,
-                                                        item.declaration.name)
-                if 2 * unchanged < count:
-                    failures = (OutsideFailure.BODY_FAILED,)
-            self._outside_bodies[key] = (unchanged, count, failures)
+            self._outside_bodies[key] = self._compare_outside_bodies(read, old_path, old, commit, path, item)
         return self._outside_bodies[key]
+
+    def _compare_outside_bodies(self, read: str, old_path: str, old: DeclaredItem, commit: str, path: str,
+                                item: DeclaredItem) -> tuple[int, int, tuple[OutsideFailure, ...]]:
+        old_body = self._item_body(read, old_path, old)
+        body = self._item_body(commit, path, item)
+        count = len(old_body.lines) if isinstance(old_body, declarations.ReadableBody) else 0
+        if (not count or not isinstance(old_body, declarations.ReadableBody)
+                or not isinstance(body, declarations.ReadableBody) or not body.lines):
+            return 0, count, (OutsideFailure.BODY_UNREADABLE,)
+        unchanged = declarations.preserved_body(self._old_name_sites(read, old_path, old, old_body), body,
+                                                item.declaration.name)
+        return unchanged, count, (OutsideFailure.BODY_FAILED,) if 2 * unchanged < count else ()
 
     def _old_name_sites(self, commit: str, path: str, item: DeclaredItem,
                         body: declarations.ReadableBody) -> declarations.NameSites | declarations.UnreadableBody:
@@ -8264,10 +8281,14 @@ class Ledger:
             if self.reader_source == style_config.ReaderSource.RUST:
                 blob = self._tip(commit).blobs[path]
                 file = self._declared_file(commit, path)
-                if blob not in self._reader_name_sites:
+                if self._follow_outcomes_only:
                     with _reader_prerequisite():
-                        self._reader_name_sites[blob] = self.blob_facts(blob).name_sites(file)
-                self._name_sites[key] = self._reader_name_sites[blob][file.declared_items.index(item)]
+                        self._name_sites[key] = self.blob_facts(blob).name_site(file, file.declared_items.index(item), body)
+                else:
+                    if blob not in self._reader_name_sites:
+                        with _reader_prerequisite():
+                            self._reader_name_sites[blob] = self.blob_facts(blob).name_sites(file)
+                    self._name_sites[key] = self._reader_name_sites[blob][file.declared_items.index(item)]
             else:
                 self._name_sites[key] = declarations.name_sites(body, item.declaration.name)
         return self._name_sites[key]
@@ -8441,10 +8462,13 @@ class Ledger:
         examined: list[OutsideCandidate] = []
         passing: list[tuple[str, DeclaredItem]] = []
         requirement = _trait_requirement(old, read, finding.path)
+        source = ((self._tip(read).blobs[finding.path], old_file.declared_items.index(old))
+                  if self._follow_words is not None and self.reader_source == style_config.ReaderSource.RUST else None)
         for path in sorted(set(tip.rust_files) & changed):
             if tip.crate(path) != crate:
                 continue
-            for item in self._file_items(tip.commit, path):
+            prior: set[Declaration] | None = None
+            for number, item in enumerate(self._file_items(tip.commit, path)):
                 if item.declaration.keyword != target.keyword:
                     continue
                 if item.declaration.owner not in (target.owner, old.declaration.owner):
@@ -8465,9 +8489,13 @@ class Ledger:
                         checks.append(OutsideFailure.TRAIT_UNCERTAIN)
                     elif identity == TraitIdentity.DIFFERENT:
                         checks.append(OutsideFailure.WRONG_OWNER)
-                if any(other.declaration == item.declaration for other in self._file_items(read, path)):
+                if prior is None:
+                    prior = {other.declaration for other in self._file_items(read, path)}
+                if item.declaration in prior:
                     checks.append(OutsideFailure.NOT_GAINED)
-                unchanged, count, body_checks = self._outside_body_check(read, finding.path, old, tip.commit, path, item)
+                immutable = (*source, tip.blobs[path], number) if source is not None else None
+                unchanged, count, body_checks = self._outside_body_check(read, finding.path, old, tip.commit, path, item,
+                                                                       immutable)
                 checks.extend(body_checks)
                 examined.append(OutsideCandidate(path, item.declaration, item.keyword_line, unchanged, count, tuple(checks)))
                 if not checks:
@@ -9808,6 +9836,9 @@ class Ledger:
             _ = index.execute("PRAGMA journal_mode=OFF")
             _ = index.execute("CREATE TABLE names (word_class TEXT, word TEXT, blob TEXT, "
                               + "PRIMARY KEY (word_class, word, blob)) WITHOUT ROWID")
+            _ = index.execute("CREATE TABLE bodies (source TEXT, old_item INTEGER, destination TEXT, new_item INTEGER, "
+                              + "unchanged INTEGER, lines INTEGER, reason TEXT, "
+                              + "PRIMARY KEY (source, old_item, destination, new_item)) WITHOUT ROWID")
             self._follow_words = index
             self._follow_source_facts = style_reader.SourceFactCache(index)
             self._follow_outcomes_only = True
@@ -9822,7 +9853,9 @@ class Ledger:
                 self._follow_source_facts = None
                 self._follow_names_by_blob.clear()
                 self._quiet_follow_inputs.clear()
-                self._clear_site_rows()
+                self._clear_site_proofs()
+                self._built_rename_evidence = {commit: evidence for commit, evidence in self._built_rename_evidence.items()
+                                               if commit in self._built_rename_objects}
                 self._site_maps.clear()
                 self._outside_bodies.clear()
                 self._binding_proofs.clear()
