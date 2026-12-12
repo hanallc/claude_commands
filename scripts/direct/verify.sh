@@ -1093,12 +1093,17 @@ prepare_verify_environment() {
             printf '%s\n' 'verify.sh: nix_env.py re-exec still has no nix shell (IN_NIX_SHELL unset)' >&2
             exit 1
         fi
-    elif [[ -z "${IN_NIX_SHELL:-}" ]]; then
+    elif [[ -z "${IN_NIX_SHELL:-}" ]] ||
+            { [[ -f "$VERIFY_REPO_ROOT/flake.nix" ]] &&
+              ! "$PY" -S -c 'import sys; from scripts.lib.nix_env import inherited_flake_shell; sys.exit(not inherited_flake_shell(sys.argv[1]))' "$VERIFY_REPO_ROOT"; }; then
         prepare_verify_python_trace
         VERIFY_NIX_SCRIPT_DIR="${BASH_SOURCE[0]%/*}"
         [[ "$VERIFY_NIX_SCRIPT_DIR" != "${BASH_SOURCE[0]}" ]] || VERIFY_NIX_SCRIPT_DIR=.
         VERIFY_NIX_SCRIPT_DIR="$(cd -- "$VERIFY_NIX_SCRIPT_DIR" && pwd -P)"
         export VERIFY_NIX_ENV_REEXEC=1
+        if [[ -f "$VERIFY_REPO_ROOT/flake.nix" ]]; then
+            VERIFY_NIX_ENV_REEXEC="$VERIFY_REPO_ROOT"
+        fi
         VERIFY_NIX_COMMAND=("$PY" -S "${VERIFY_NIX_SCRIPT_DIR%/*}/lib/nix_env.py"
             exec "$VERIFY_NIX_SCRIPT_DIR/${BASH_SOURCE[0]##*/}" "$@")
         if [[ -z "$VERIFY_OWNED_PIN" ]]; then exec "${VERIFY_NIX_COMMAND[@]}"; fi
