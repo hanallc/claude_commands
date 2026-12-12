@@ -958,6 +958,7 @@ def worker_run_directories(record: staff.StaffSnapshot, *, scanned: dict[str, li
     elif scanned is None:
         scanned = parent_run_index(record)
     linked = progress_history.recorded_dispatch_runs(row.id for row in workers)
+    held_for_session = unit_runs.held_lookup(scanned, record=record)
 
     @cache
     def newest_by_worker(run: Path) -> dict[StaffId, dict[str, object]]:
@@ -980,7 +981,7 @@ def worker_run_directories(record: staff.StaffSnapshot, *, scanned: dict[str, li
     for row in workers:
         parent = record.parent_of(row) or row
         if parent.id not in parents:
-            held = unit_runs.held(str(parent.current_session), record=record, scanned=scanned)
+            held = held_for_session(str(parent.current_session))
             fallback = worker_fallback_run(parent, record=record)
             runs = _parent_runs(parent, held, read=read)
             parents[parent.id] = (runs, (*runs.pass_candidates, fallback))
