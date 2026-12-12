@@ -388,7 +388,7 @@ class RemoteEntryTests(unittest.TestCase):
 
         def changed_hold(path: Path, mode: build_folders.MacMirrorHold, *,
                          removal_parent: build_folders.AuthorizedRemovalParent | None = None,
-                         ) -> AbstractContextManager[int | build_folders.NotInMacMirror]:
+                         ) -> AbstractContextManager[int | build_folders.NotInMacMirror | build_folders.MacFloorRemovalProbe]:
             if not held.exists():
                 _ = parent.rename(held)
                 parent.symlink_to(outside, target_is_directory=True)

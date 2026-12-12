@@ -930,7 +930,7 @@ done
                                   result.process.stdout)
                 else:
                     self.assertEqual(result.process.returncode, 0, result.process.stderr + result.process.stdout)
-                    self.assertIn("test: skipped — docs-only", result.process.stdout)
+                    self.assertIn("test: ok — shrink and as-built have no package tests", result.process.stdout)
                     tree = self.git("ls-tree", "-r", "--name-only", "HEAD")
                     self.assertIn("docs/as-built/alpha.md", tree)
                     self.assertNotIn("docs/plans/alpha.md", tree)
@@ -2026,7 +2026,7 @@ raise SystemExit(1)
 
         self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
         self.assertEqual(self.events("checkpoint-test"), [])
-        self.assertIn("test: ok — shrink has no package tests", result.process.stdout)
+        self.assertIn("test: ok — shrink and as-built have no package tests", result.process.stdout)
 
     def test_python_path_in_plan_folder_runs_merge_tests(self) -> None:
         _ = self.checkpoint("docs/as-built/alpha.md", "# As built\n")

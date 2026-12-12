@@ -4,7 +4,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 
 from collections import Counter
 from collections.abc import Callable
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import fcntl
@@ -1369,7 +1369,8 @@ window.fetch=(path,options)=>{
 
     def test_login_card_shows_reported_dates_in_end_order_and_the_following_request(self) -> None:
         reading = self.login_card_reading()
-        with (patch.object(remote, "local_machine", return_value="natedev"),
+        with (patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": ""}),
+              patch.object(remote, "local_machine", return_value="natedev"),
               patch.object(accounts, "read_status", return_value=reading) as status):
             page = accounts_page.page().decode()
         start = page.index('<h2>Logins</h2>')
@@ -1386,7 +1387,8 @@ window.fetch=(path,options)=>{
         self.assertIn('Next request: claude3 on mac, Fri 11-20', card)
         self.assertNotIn("fixture@example.invalid", card)
         self.assertIn('<button type="button" data-read-logins data-login-read-timeout-ms="60000">Read now</button>', card)
-        status.assert_called_once_with(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
+        status.assert_called_once_with(source=accounts.AccountsPageUsage(), include_models=True,
+                                       include_upcoming_move_lines=False, account_config=ANY)
 
     def test_login_card_uses_configured_tones_and_the_user_zone(self) -> None:
         reading = self.login_card_reading()
@@ -1779,6 +1781,7 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
               patch.object(time, "monotonic", return_value=100),
               patch.object(accounts_page, "render_with_facts", side_effect=render_fixture)):
             create_claude_account("claude4", login)
+            accounts.record_accounts_page_observation()
             self.assertTrue(usage_store.store_file().is_relative_to(home))
             stored_room(login, warning + 1, resets_at)
             self.assertFalse(marker in cache.get())
@@ -2418,7 +2421,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         stored = {claude_key: usage_store.StoredUsage(weekly=weekly_claude),
                   codex_key: usage_store.StoredUsage(weekly=weekly_codex)}
 
-        def refresh_store(reading: accounts.StatusReading) -> str:
+        def refresh_store(reading: accounts.StatusReading, **_settings: object) -> str:
             refreshed_at = (reading.checked_at + timedelta(seconds=1)).isoformat()
             updated = usage_store.StoredUsage(weekly={**weekly_codex, "at": refreshed_at})
             with usage_store.read_lock():
@@ -2441,6 +2444,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
               patch.object(accounts_page, "logins_board", side_effect=refresh_store) as refresh):
             with usage_store.read_lock():
                 usage_store.write(stored)
+            accounts.record_accounts_page_observation()
             page = accounts_page.page()
         refresh.assert_called_once()
         load.assert_called_once_with()
@@ -2972,18 +2976,16 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
         self.assertIn("Invalid model registry section header", errors.getvalue())
 
     def test_accounts_refresh_gives_the_context_snapshot_to_each_registry_reader(self) -> None:
-        home = self.review_root.parent / "home"
-        (home / ".claude").mkdir(parents=True)
-        _ = (home / ".claude.json").write_text("{}", encoding="utf-8")
-        configuration = Path(os.environ["CONF_DIR"])
-        write_machine_config(configuration)
-        first = "[compact_windows]\nunit=283800\n[claude.families]\nopus=claude-opus-5-5\n"
-        newer = "[compact_windows]\nunit=308000\n[claude.families]\nsonnet=claude-sonnet-4-6\n"
-        registry = configuration / "models.conf"
+        families = "[claude.families]\nfable=fable\nopus=claude-opus-5-5\n"
+        first = "[compact_windows]\nunit=283800\n[production.claude]\ndirector=fable:high\n" + families
+        newer = "[compact_windows]\nunit=308000\n[production.claude]\ndirector=opus:high\n" + families
+        registry = Path(os.environ["MODELS_CONFIG_FILE"])
         physical_reads = iter((first, newer))
         read_paths: list[Path] = []
         read_file = conf_reads.read_text
-        observed: list[str] = []
+        reading = accounts.StatusReading(
+            (replace(status_row("claude1"), selected_roles=("units",)),), (), (), timezone.utc, AT,
+            first_next_moves=accounts.FirstNextMoveEntries())
 
         def read_text(path: str | os.PathLike[str]) -> str:
             if Path(path) == registry:
@@ -2991,24 +2993,11 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
                 return next(physical_reads)
             return read_file(path)
 
-        def observe(groups: accounts.GroupAccounts, *, include_workers: bool, include_models: bool,
-                    include_session_starts: bool, model_reader: accounts.SessionModelReader) -> accounts.LocalRoleSessions:
-            self.assertIsInstance(groups, dict)
-            self.assertTrue(include_workers and include_models and include_session_starts)
-            del model_reader
-            observed.append(models_registry.registry_text(registry))
-            return accounts.LocalRoleSessions({}, {}, (), (), (), False, frozenset())
-
-        with (scratch_account_home(home, {"REVIEW_LINKS_ROOT": str(self.review_root), "USER_ZONE": "UTC"}),
-              patch.dict(os.environ, {"CONF_DIR": str(configuration)}),
-              patch.object(role_map, "is_role_map_host", return_value=True),
-              patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected SSH")),
-              patch.object(accounts, "_start_session_counts_fetch", return_value=False),
-              patch.object(accounts, "_observed_role_sessions", side_effect=observe),
+        with (patch.object(accounts, "read_status", return_value=reading),
               patch.object(conf_reads, "read_text", side_effect=read_text)):
             page = accounts_page.page()
         self.assertIn(b'data-context-value="283800"', page)
-        self.assertEqual(observed, [first])
+        self.assertIn(b'data-move-group="units" data-move-default-measure="fable"', page)
         self.assertEqual(read_paths, [registry])
 
     def test_max_context_tooltips_distinguish_the_saved_window_from_the_next_save(self) -> None:
@@ -4474,11 +4463,18 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
               patch.object(accounts, "_codex_home_login", return_value=""),
               patch.object(role_map, "is_role_map_host", return_value=True),
               patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected SSH"))):
-            accounts.record_worker_models()
-            with patch.object(transcripts, "open_transcript", side_effect=AssertionError("render opened a transcript")):
+            accounts.record_accounts_page_observation()
+            with ExitStack() as render:
+                _ = render.enter_context(patch.object(transcripts, "open_transcript",
+                                        side_effect=AssertionError("render opened a transcript")))
+                for name in ("_read_local_role_sessions", "account_statuses", "codex_statuses", "_codex_home_login",
+                             "_default_claude_login", "_start_session_counts_fetch"):
+                    _ = render.enter_context(patch.object(accounts, name, side_effect=AssertionError(f"render called {name}")))
                 page = accounts_page.page()
-                launched.return_value = replace(launch, started="new launch")
-                restarted = accounts_page.page()
+            launched.return_value = replace(launch, started="new launch")
+            source.unlink()
+            accounts.record_accounts_page_observation()
+            restarted = accounts_page.page()
 
         self.assertIn(b'id="model-count-gpt-6.2-astra-xhigh-workers" tabindex="0" aria-label="1: i1716-fixture-worker"', page)
         self.assertIn(b'id="model-count-unknown---workers" tabindex="0" aria-label="1: i1716-fixture-worker"', restarted)
@@ -7389,12 +7385,15 @@ window.fetch=async(path,options)=>{
             for seconds in (15, 37):
                 with self.subTest(refresh_seconds=seconds):
                     _ = write_config_fixture(settings, f"page_refresh_seconds={seconds}\naccounts_move_refresh_seconds=3\n")
+                    claude_home = Path(temporary) / ".claude-fixture"
+                    source = accounts.AccountsPageUsage(agent_accounts.ClaudeConfigHome(
+                        claude_home, agent_accounts.ClaudeConfigLayout.EXPLICIT))
                     with (patch.object(accounts, "read_status", return_value=reading) as status,
-                          patch.dict(os.environ, {"CONF_DIR": temporary, "USER_ZONE": "UTC"})):
+                          patch.dict(os.environ, {"CONF_DIR": temporary, "USER_ZONE": "UTC",
+                                                  "CLAUDE_CONFIG_DIR": str(claude_home)})):
                         page = accounts_page.page().decode()
-                    source: object = status.call_args.kwargs["source"]  # pyright: ignore[reportAny]
-                    self.assertIsInstance(source, accounts.StoredUsageOnly)
-                    status.assert_called_once_with(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
+                    status.assert_called_once_with(source=source, include_models=True,
+                                                   include_upcoming_move_lines=False, account_config=ANY)
                     self.assertIn("<div data-accounts>", page)
                     self.assertIn(console_theme.CSS, page)
                     self.assertIn(page_frame.STYLE, page)

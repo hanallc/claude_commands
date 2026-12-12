@@ -497,6 +497,7 @@ The reader compares up to 4 KiB from the end of the cached journal with the same
 It reads only new journal rows when that check passes.
 It checks that the spending inputs still match the snapshot used for the decision.
 It refuses a booking when another booking starts or ends during the check.
+The legacy reader checks the file stamps for the ledger, launch journal, bills, and saved Spot prices.
 It reuses closed gate prices and compute intervals for the retired builder when their inputs match.
 It recalculates the current booking, open charges, and bill eligibility for each request.
 The worker reads launch history again before it checks a start or saves costs.
@@ -960,11 +961,18 @@ Each Merge tests entry must be gate.py; if one is not, the run stops before any 
 4. The worker books the run with the scope. The ledger saves `outside_daily_limit` on the reservation only for a marked run.
 5. The daily count of every check leaves out the charges of marked runs (source `gate:<attempt>`). The guard does the same for open runs.
 
+On a billed day, only matching Spot rows can supply the outside amount.
+The ledger matches the region and machine type. It caps the outside share at the billed cost of the observed runtime.
+It sets aside hours for counted gates, builder compute, compute requests, and Hana compute before it allocates the outside share.
+When the bill lacks enough matching hours, the daily count can exclude only the outside share that the remaining hours support.
+The guard and the booking check use this cap. The monthly count uses the full bill.
+
 The Builds page reads the words from the run owner's command line.
 A marked cloud row adds "outside the daily limit" to its status, and its tooltip gives the words.
 Each AWS page spend card shows two amounts side by side, at the same size, also at zero.
 The first is the cost inside the daily limit, and the second, in the warning color, is the machine time outside it.
 On a day with marked runs, its note gives the count of runs inside and outside, and its tooltip gives the words.
+A billed day can show runs outside the daily limit and USD 0.00 outside when the bill supports no outside share.
 
 European deployment needs account and policy changes before the regional stacks can start.
 Enable `eu-south-1` and `eu-south-2` on the AWS Account page and wait until each status is `ENABLED`.
