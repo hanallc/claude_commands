@@ -1,6 +1,7 @@
 """Isolated command fixtures for the nix launch contract; never evaluate nix."""
 from __future__ import annotations
 
+import base64
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import tempfile
 from typing import cast, override
 import unittest
 from unittest.mock import patch
+import zlib
 
 from scripts.buildlog.store import host_name
 from scripts.lib import conf_reads, testing_folders
@@ -77,6 +79,16 @@ class NixFixture(unittest.TestCase):
         path = directory / ".envrc"
         _ = path.write_text("use flake\n", encoding="utf-8")
         return path
+
+    def flake(self, directory: Path) -> dict[str, str]:
+        envrc = self.envrc(directory)
+        flake = directory / "flake.nix"
+        _ = flake.write_text("{}\n", encoding="utf-8")
+        watches = [{"path": str(path), "modtime": path.stat().st_mtime_ns // 1_000_000_000, "exists": True}
+                   for path in (envrc, flake)]
+        watches.append({"path": str(directory / "flake.lock"), "modtime": 0, "exists": False})
+        encoded = base64.urlsafe_b64encode(zlib.compress(json.dumps(watches).encode())).decode()
+        return {"IN_NIX_SHELL": "pure", "DIRENV_FILE": str(envrc), "DIRENV_WATCHES": encoded}
 
     def direnv_calls(self) -> list[dict[str, object]]:
         path = Path(self.env["DIRENV_LOG"])

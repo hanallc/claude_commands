@@ -70,6 +70,46 @@ def nearest_envrc(directory: Path) -> Path | None:
                  if (parent / ".envrc").is_file()), None)
 
 
+def inherited_flake_shell(root: str, environment: Mapping[str, str] = os.environ) -> bool:
+    """Check the worktree and file times from the direnv export."""
+    if not environment.get("IN_NIX_SHELL") or environment.get("NIX_DIRENV_DID_FALLBACK"):
+        return False
+    import base64
+    import json
+    import zlib
+
+    try:
+        directory = Path(root).resolve()
+        envrc = directory / ".envrc"
+        if environment.get("DIRENV_FILE") != str(envrc) or not envrc.is_file():
+            return False
+        watches = cast(object, json.loads(zlib.decompress(
+            base64.urlsafe_b64decode(environment.get("DIRENV_WATCHES", "")))))
+        if not isinstance(watches, list):
+            return False
+        checked: set[Path] = set()
+        for watch in cast(list[object], watches):
+            match watch:
+                case {"path": str(name), "modtime": int(seconds), "exists": bool(exists)}:
+                    path = Path(name)
+                    if not path.is_absolute() or not _watch_matches(path, seconds, exists):
+                        return False
+                    checked.add(path)
+                case _:
+                    return False
+        return {envrc, directory / "flake.nix", directory / "flake.lock"} <= checked
+    except (OSError, RuntimeError, ValueError, zlib.error):
+        return False
+
+
+def _watch_matches(path: Path, seconds: int, exists: bool) -> bool:
+    try:
+        current = max(path.lstat().st_mtime_ns, path.stat().st_mtime_ns) // 1_000_000_000
+    except FileNotFoundError:
+        return not exists
+    return exists and current == seconds
+
+
 def trusted_root(path: Path) -> bool:
     """Whether the resolved path belongs to an automatically approved root."""
     try:
@@ -301,7 +341,22 @@ def main(arguments: list[str]) -> int:
 
 
 def _load_exec_environment() -> dict[str, str] | Refused:
-    outcome = ensure(Path.cwd())
+    verify_root = os.environ.get("VERIFY_NIX_ENV_REEXEC", "")
+    if Path(verify_root).is_absolute():
+        directory = Path(verify_root)
+        if not (directory / ".envrc").is_file():
+            return Refused(f"nix_env: {directory}: the flake requires a worktree .envrc")
+        base = dict(os.environ)
+        # Let direnv unload the old export, then require a fresh shell marker.
+        for name in ("DIRENV_WATCHES", "IN_NIX_SHELL", "NIX_DIRENV_DID_FALLBACK"):
+            _ = base.pop(name, None)
+        outcome = ensure(directory, base)
+        if isinstance(outcome, NoEnvrc):
+            return Refused(f"nix_env: {directory}: the flake requires a worktree .envrc")
+        if isinstance(outcome, Loaded) and outcome.env.get("NIX_DIRENV_DID_FALLBACK"):
+            return Refused(f"nix_env: {directory}: direnv loaded an older nix shell")
+    else:
+        outcome = ensure(Path.cwd())
     if isinstance(outcome, Refused):
         return outcome
     if isinstance(outcome, Loaded):
