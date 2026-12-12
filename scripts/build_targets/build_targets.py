@@ -36,8 +36,12 @@ from scripts.build_hold import override_guard
 from scripts.mac_test import claim_state
 from scripts.mac_test.eligibility import local_command_eligibility
 from scripts.build_targets.execution_transport import HanaGpuNextestTransport, SshCommandTransport
-from scripts.lib import cancellation, conf
+from scripts.lib import cancellation, conf, process_lineage
 from scripts.lib.display_text import display_field
+from scripts.lib.process_lineage import (
+    CallerLineage as CallerLineage, ConfirmedCallerLineage as ConfirmedCallerLineage,
+    UnavailableCallerLineage as UnavailableCallerLineage,
+)
 from scripts.build_queue.placement import (
     HAND_MADE_KIND, MAC_RUN_KINDS, CommandKind, ConfiguredProviderSettings, ExplicitProviderSettings, ProviderSettings,
 )
@@ -1730,34 +1734,12 @@ class NoBlockingHold:
     """No hold in force prevents this session from starting."""
 
 
-@dataclass(frozen=True)
-class ConfirmedCallerLineage:
-    """The caller identity matches the checked process lineage."""
-
-    processes: frozenset[build_hold.ProcessIdentity]
-
-
-@dataclass(frozen=True)
-class UnavailableCallerLineage:
-    """The caller lineage cannot grant permission through a keep list."""
-
-    reason: str
-
-
-CallerLineage = ConfirmedCallerLineage | UnavailableCallerLineage
-
-
 def read_caller_lineage(proc_root: Path, pid: int, start_time: str) -> CallerLineage:
-    """Read the lineage only while the checked caller identity matches."""
+    """Read the lineage for a local hold decision."""
     from scripts.build_hold import build_hold
 
-    if not start_time or build_hold.process_start_time(pid, proc_root) != start_time:
-        return UnavailableCallerLineage("the caller start time is unavailable or differs")
-    processes = build_hold.caller_processes(proc_root, pid)
-    if (build_hold.ProcessIdentity(pid, start_time) not in processes
-            or build_hold.process_start_time(pid, proc_root) != start_time):
-        return UnavailableCallerLineage("the caller lineage is unavailable or its identity changed")
-    return ConfirmedCallerLineage(processes)
+    return process_lineage.read_caller_lineage(
+        proc_root, pid, start_time, read_start=build_hold.process_start_time, read_processes=build_hold.caller_processes)
 
 
 def current_caller_lineage() -> CallerLineage:

@@ -1874,7 +1874,7 @@ def step_job(step: str, pid: int | admission_records.PidNotRecorded, proc: Path 
         return NotGateStep()
     if not isinstance(pid, int):
         return pid
-    return gate_job_from_process(step, proc / str(pid), start_time=start_time)
+    return gate_job_from_process(step, proc / str(pid), start_time=start_time, include_landing=True)
 
 
 def job_step(job: StepJobReading, step: str) -> str:
