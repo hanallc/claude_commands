@@ -12,6 +12,8 @@ _GATE_ENVIRONMENT_LIMIT = 64 * 1024
 SYSTEMD_SERVICE = "org.freedesktop.systemd1"
 _SYSTEMD_INFINITE_RUNTIME = (1 << 64) - 1
 GATE_PARENT_SOURCE_FD = "DEVTOOLS_GATE_PARENT_SOURCE_FD"
+GATE_CONTAINER_PROOF_FD = "DEVTOOLS_GATE_CONTAINER_PROOF_FD"
+_CONTAINER_PROOF_SECONDS = 10
 
 
 def checkout_root(start: str) -> str:
@@ -53,6 +55,14 @@ class VerifiedGateParentWithDescriptor:
         self.descriptor: int = descriptor
 
 
+class VerifiedContainerGateParent(VerifiedGateParentWithDescriptor):
+    """The process verified the gate and its container launcher."""
+
+    def __init__(self, pid: str, descriptor: int, proof: int) -> None:
+        super().__init__(pid, descriptor)
+        self.proof: int = proof
+
+
 type GateParent = (UnverifiedGateParent | TrustedGateParent
                    | VerifiedGateParentWithoutDescriptor | VerifiedGateParentWithDescriptor)
 
@@ -61,12 +71,15 @@ def _gate_source_descriptor(raw: str) -> int:
     return int(raw) if raw.isascii() and raw.isdecimal() and len(raw) <= 10 else -1
 
 
-def _gate_source_stat(parent: str, descriptor: int) -> os.stat_result:
-    path = f"/proc/{parent}/fd/{descriptor}"
+def _source_stat(path: str) -> os.stat_result:
     target = os.readlink(path)
     if not target.endswith("/scripts/production/gate.py") or not checkout_root(os.path.dirname(target)):
         raise ValueError("the descriptor does not name a gate source file")
     return os.stat(path)
+
+
+def _gate_source_stat(parent: str, descriptor: int) -> os.stat_result:
+    return _source_stat(f"/proc/{parent}/fd/{descriptor}")
 
 
 def _gate_source_identity(parent: str) -> VerifiedGateParentWithDescriptor | UnverifiedGateParent:
@@ -113,14 +126,67 @@ def _gate_command(pid: str) -> bool:
     return False
 
 
+def _parent_and_session(pid: int) -> tuple[int, int]:
+    with open(f"/proc/{pid}/stat", "rb") as source:
+        fields = source.read().rpartition(b") ")[2].split()
+    return int(fields[1]), int(fields[3])
+
+
+def container_parent_proof(pid: int, expected: os.stat_result, descriptor: int) -> bytes:
+    """Compare the launcher's kernel executable with the selected executable."""
+    running = os.stat(f"/proc/{pid}/exe")
+    if not os.path.samestat(running, expected):
+        raise ValueError("The test container has a different executable")
+    source = _gate_source_stat(str(os.getpid()), descriptor)
+    return f"{pid} {running.st_dev} {running.st_ino} {source.st_dev} {source.st_ino}".encode("ascii")
+
+
+def _container_gate_identity(pid: int, gate: str) -> GateParent:
+    import select
+    import socket
+    import struct
+
+    try:
+        parent, session = _parent_and_session(pid)
+        proof = _gate_source_descriptor(os.environ.get(GATE_CONTAINER_PROOF_FD, ""))
+        descriptor = _gate_source_descriptor(os.environ.get(GATE_PARENT_SOURCE_FD, ""))
+        if str(parent) != gate or session != pid or min(proof, descriptor) < 3:
+            return UnverifiedGateParent()
+        source = _source_stat(f"/proc/self/fd/{descriptor}")
+        if not stat.S_ISREG(source.st_mode):
+            return UnverifiedGateParent()
+        with socket.socket(fileno=os.dup(proof)) as channel:
+            credentials = channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+            sender, _, _ = struct.unpack("3i", credentials)
+            if sender != parent or not select.select([channel], [], [], _CONTAINER_PROOF_SECONDS)[0]:
+                return UnverifiedGateParent()
+            reported_pid, device, inode, source_device, source_inode = map(
+                int, channel.recv(256, socket.MSG_PEEK).split())
+        if reported_pid != pid or (source_device, source_inode) != (source.st_dev, source.st_ino):
+            return UnverifiedGateParent()
+        try:
+            running = os.stat(f"/proc/{pid}/exe")
+        except PermissionError:
+            # A new user namespace can deny access to its parent's executable.
+            # The peer is the gate, which checks the executable before it sends the proof.
+            pass
+        else:
+            if (running.st_dev, running.st_ino) != (device, inode):
+                return UnverifiedGateParent()
+        return VerifiedContainerGateParent(gate, descriptor, proof)
+    except (OSError, IndexError, ValueError):
+        return UnverifiedGateParent()
+
+
 def _gate_identity() -> GateParent:
     parent = os.environ.get("GATE_PARENT_PID", "")
     if not parent:
         return UnverifiedGateParent()
     if sys.platform != "linux":
         return TrustedGateParent(parent)
-    if parent != str(os.getppid()):
-        return UnverifiedGateParent()
+    caller = os.getppid()
+    if parent != str(caller):
+        return _container_gate_identity(caller, parent)
     identity = _gate_source_identity(parent)
     if isinstance(identity, UnverifiedGateParent) and _gate_command(parent):
         return VerifiedGateParentWithoutDescriptor(parent)
@@ -145,11 +211,16 @@ def gate_parent(consume: bool = False) -> GateParent:
     if consume or not accepted:
         _ = os.environ.pop("GATE_PARENT_PID", None)
         _ = os.environ.pop(GATE_PARENT_SOURCE_FD, None)
+        _ = os.environ.pop(GATE_CONTAINER_PROOF_FD, None)
         if isinstance(identity, VerifiedGateParentWithDescriptor):
             os.close(identity.descriptor)
+            if isinstance(identity, VerifiedContainerGateParent):
+                os.close(identity.proof)
             identity = VerifiedGateParentWithoutDescriptor(identity.pid)
     elif isinstance(identity, VerifiedGateParentWithDescriptor):
         os.set_inheritable(identity.descriptor, False)
+        if isinstance(identity, VerifiedContainerGateParent):
+            os.set_inheritable(identity.proof, False)
     return identity if accepted else UnverifiedGateParent()
 
 
@@ -186,10 +257,7 @@ def _descends_from_gate_module() -> bool:
         if pid <= 1:
             break
         try:
-            with open(f"/proc/{pid}/stat", "rb") as source:
-                fields = source.read().rpartition(b") ")[2].split()
-            parent = int(fields[1])
-            session = int(fields[3])
+            parent, session = _parent_and_session(pid)
         except (OSError, IndexError, ValueError):
             return False
         # The gate starts each module in a new session.

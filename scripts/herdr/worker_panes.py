@@ -891,10 +891,50 @@ def parent_run_roots() -> tuple[Path, ...]:
     return unit_runs.ASTRA_RUN_ROOT, design_root
 
 
-def parent_run_index(record: staff.StaffSnapshot) -> dict[str, list[str]]:
+def parent_run_index(record: staff.StaffSnapshot, *,
+                     read: Callable[[Path], dict[str, object]] | None = None,
+                     includes: Callable[[Path], bool] | None = None) -> dict[str, list[str]]:
     """Read the launcher's run roots once for all parent sessions."""
-    return unit_runs.held_by_session(os.environ.get("ROSTER_RUN_ROOT"), record=record,
-                                     additional_roots=parent_run_roots())
+    root_override = os.environ.get("ROSTER_RUN_ROOT")
+    roots = parent_run_roots()
+    if read is None and includes is None:
+        return unit_runs.held_by_session(root_override, record=record, additional_roots=roots)
+    read = run_state if read is None else read
+    seen: set[str] = set()
+    folders: list[Path] = []
+    for root in (root_override, *roots):
+        for directory in unit_runs.run_roots(root):
+            try:
+                with os.scandir(directory) as entries:
+                    names = sorted((entry.name, entry.is_symlink()) for entry in entries if entry.is_dir())
+            except OSError:
+                continue
+            real = os.path.realpath(directory)
+            for name, linked in names:
+                folder = os.path.join(real, name)
+                if linked:
+                    folder = os.path.realpath(folder)
+                if folder not in seen:
+                    seen.add(folder)
+                    folders.append(directory / name)
+    found: dict[str, list[str]] = {}
+    for folder in folders:
+        if (includes is not None and not includes(folder)) or not (folder / unit_runs.STATE_FILE).is_file():
+            continue
+        try:
+            fields = read(folder)
+            owner = unit_runs.recorded_run_owner(fields, record)
+        except (OSError, ValueError):
+            session = unit_runs.director(folder, record=record)
+        else:
+            if isinstance(owner, staff.StaffRow):
+                session = owner.current_session
+            elif isinstance(owner, unit_runs.RunOwnerRetired):
+                session = ""
+            else:
+                session = unit_runs.director(folder, record=record)
+        found.setdefault(session, []).append(str(folder))
+    return found
 
 
 def run_state(run: Path) -> dict[str, object]:
@@ -910,32 +950,80 @@ class ParentRuns:
 def worker_run_directories(record: staff.StaffSnapshot, *, scanned: dict[str, list[str]] | None = None,
                            read: Callable[[Path], dict[str, object]] | None = None) -> unit_runs.LauncherRunDirectories:
     """Resolve each worker through the launcher and retain its candidate directories."""
+    return _worker_run_directories(record, scanned=scanned, read=read)
+
+
+def worker_detached_directories(record: staff.StaffSnapshot) -> unit_runs.LauncherRunDirectories:
+    """Find where detached work can run without selecting a worker's primary pass."""
+    def has_detached_directory(run: Path) -> bool:
+        try:
+            _ = (run / worker_lifecycle.DETACHED_RUNS_DIR).lstat()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            # Let the detached reader report errors in this directory.
+            pass
+        return True
+
+    return _worker_run_directories(record, detached_only=has_detached_directory)
+
+
+def _worker_run_directories(record: staff.StaffSnapshot, *, scanned: dict[str, list[str]] | None = None,
+                            read: Callable[[Path], dict[str, object]] | None = None,
+                            detached_only: Callable[[Path], bool] | None = None) -> unit_runs.LauncherRunDirectories:
     workers = record.find(kind="worker")
     if not workers:
         return unit_runs.LauncherRunDirectories({}, {})
 
-    scanned = parent_run_index(record) if scanned is None else scanned
+    if read is None:
+        read = cache(run_state)
+        if scanned is None:
+            scanned = parent_run_index(record, read=read, includes=detached_only)
+    elif scanned is None:
+        scanned = parent_run_index(record)
     linked = progress_history.recorded_dispatch_runs(row.id for row in workers)
-    read = cache(run_state) if read is None else read
+    held_for_session = unit_runs.held_lookup(scanned, record=record)
+
+    @cache
+    def newest_by_worker(run: Path) -> dict[StaffId, dict[str, object]]:
+        return _index_worker_passes(_run_state(run, read), record)
+
+    @cache
+    def selected_runs(runs: ParentRuns, linked_run: Path | None) -> dict[StaffId, Path]:
+        candidates = dict.fromkeys((*runs.pass_candidates,
+                                    *(() if linked_run is None else (linked_run,)), runs.default_run))
+        latest: dict[StaffId, tuple[float, Path]] = {}
+        for run in candidates:
+            for worker, passed in newest_by_worker(run).items():
+                started = _pass_started_at(passed)
+                if worker not in latest or started > latest[worker][0]:
+                    latest[worker] = (started, run)
+        return {worker: run for worker, (_, run) in latest.items()}
+
     parents: dict[StaffId, tuple[ParentRuns, tuple[Path, ...]]] = {}
     found: dict[StaffId, tuple[Path, ...]] = {}
     for row in workers:
         parent = record.parent_of(row) or row
         if parent.id not in parents:
-            held = unit_runs.held(str(parent.current_session), record=record, scanned=scanned)
+            held = held_for_session(str(parent.current_session))
             fallback = worker_fallback_run(parent, record=record)
             runs = _parent_runs(parent, held, read=read)
             parents[parent.id] = (runs, (*runs.pass_candidates, fallback))
         runs, shared = parents[parent.id]
         dispatched = linked[row.id].directory if row.id in linked else None
+        candidates = (*shared, *((dispatched,) if dispatched is not None else ()))
+        if detached_only is not None:
+            found[row.id] = tuple(dict.fromkeys(candidates))
+            continue
         try:
-            selected = (_worker_run_in(row, runs, dispatched, record=record, read=read) if parent is not row
+            selected = (selected_runs(runs, dispatched).get(row.id, runs.default_run)
+                        if parent is not row
                         else worker_run(row, record=record, scanned=scanned))
         except recorder_state.OldRecorderState as error:
             print(error, file=sys.stderr)
             # Detached records prove their worker by staff id.
             selected = runs.default_run
-        found[row.id] = tuple(dict.fromkeys((selected, *shared, *((dispatched,) if dispatched is not None else ()))))
+        found[row.id] = tuple(dict.fromkeys((selected, *candidates)))
     return unit_runs.LauncherRunDirectories(found, scanned)
 
 
@@ -1034,7 +1122,7 @@ def worker_run(member: staff.StaffRow, *,
 
     dispatched = progress_history.recorded_dispatch_run(member.id)
     linked = dispatched.directory if isinstance(dispatched, progress_history.RecordedDispatchRun) else None
-    return _worker_run_in(member, runs, linked, record=record, read=read)
+    return _worker_run_in(runs, linked, lambda run: _pass_in(member, _run_state(run, read), record))
 
 
 def _parent_runs(parent: staff.StaffRow, held: list[str], *, read: Callable[[Path], dict[str, object]]) -> ParentRuns:
@@ -1053,11 +1141,11 @@ def _parent_runs(parent: staff.StaffRow, held: list[str], *, read: Callable[[Pat
     return ParentRuns(tuple(runs), first)
 
 
-def _worker_run_in(member: staff.StaffRow, runs: ParentRuns, linked: Path | None, *,
-                   record: staff.StaffSnapshot, read: Callable[[Path], dict[str, object]]) -> Path:
+def _worker_run_in(runs: ParentRuns, linked: Path | None,
+                   newest_pass: Callable[[Path], dict[str, object]]) -> Path:
     """Select the parent run or linked run that holds the worker's newest pass."""
     candidates = dict.fromkeys((*runs.pass_candidates, *(() if linked is None else (linked,)), runs.default_run))
-    passes = [(run, passed) for run in candidates if (passed := _pass_in(member, _run_state(run, read), record))]
+    passes = [(run, passed) for run in candidates if (passed := newest_pass(run))]
     return max(passes, key=lambda item: _pass_started_at(item[1]))[0] if passes else runs.default_run
 
 
@@ -1077,6 +1165,26 @@ def _passes(state: dict[str, object]) -> list[dict[str, object]]:
 def _pass_started_at(item: dict[str, object]) -> float:
     value = item.get("started_at")
     return value if isinstance(value, (int, float)) else float("-inf")
+
+
+def _index_worker_passes(fields: dict[str, object], record: staff.StaffSnapshot) -> dict[StaffId, dict[str, object]]:
+    """Index the newest pass for each worker of the recorded owner."""
+    owner = unit_runs.run_owner(fields, record)
+    newest: dict[StaffId, dict[str, object]] = {}
+    if not isinstance(owner, staff.StaffRow):
+        return newest
+    parent = staff.ReportsTo(owner.id)
+    for item in reversed(_passes(fields)):
+        worker_id = item.get("worker_id")
+        if not isinstance(worker_id, str):
+            continue
+        worker = record.by_id(staff.StaffId(worker_id))
+        if worker is None or worker.kind != "worker" or worker.parent != parent:
+            continue
+        previous = newest.get(worker.id)
+        if previous is None or _pass_started_at(item) > _pass_started_at(previous):
+            newest[worker.id] = item
+    return newest
 
 
 def worker_pass(row: staff.StaffRow, run: Path, *,

@@ -1215,9 +1215,23 @@ def _record_runner_use(owners: TargetOwnerIndex, uses: dict[str, TargetUse], pro
 
 def unprotected_output_folders(paths: tuple[Path, ...], root: Path, *,
                                report_use: Collection[Path] = (),
+                               report_checkouts: Mapping[Path, Path] | None = None,
                                read_runner_uses: Callable[[str, int], None] | None = None) -> tuple[Path, ...]:
-    """Keep staff home outputs and folders that a process uses."""
+    """Keep staff home outputs and folders that a process uses.
+
+    A folder in report_use, or a checkout location in report_checkouts, gets a "kept" line that names the process.
+    """
     from scripts.lint import tmp_sweep
+
+    checkouts = report_checkouts or {}
+    reported: set[Path] = set()
+
+    def report(path: Path, process: str) -> None:
+        if path in report_use:
+            print(f"kept {str(path)!r}: {process}")
+        elif (copy := checkouts.get(path)) is not None and copy not in reported:
+            reported.add(copy)
+            print(f"kept {str(copy)!r}: {checkout_safety.WorktreeKeepReason.IN_USE.value} ({process})")
 
     if not paths:
         return ()
@@ -1240,8 +1254,8 @@ def unprotected_output_folders(paths: tuple[Path, ...], root: Path, *,
         location = Path(name)
         for parent in (location, *location.parents):
             path = candidates.pop(parent, None)
-            if path in report_use:
-                print(f"kept {str(path)!r}: pid {pid} {how} {name}")
+            if path is not None:
+                report(path, f"pid {pid} {how} {name}")
     if sys.platform == "darwin" and candidates:
         processes = read_mac_process_table()
         for location in tuple(candidates):
@@ -1250,14 +1264,16 @@ def unprotected_output_folders(paths: tuple[Path, ...], root: Path, *,
                 print(f"kept, not listed: {root} ({use.reason})", file=sys.stderr)
                 return ()
             if isinstance(use, TargetUse):
-                path = candidates.pop(location)
-                if path in report_use:
-                    print(f"kept {str(path)!r}: pid {use.pid} {use.how}")
+                report(candidates.pop(location), f"pid {use.pid} {use.how}")
     return tuple(candidates.values())
 
 
 def ignore_sweep_path(_path: Path) -> None:
     """Discard path data when the caller makes no sweep notices."""
+
+
+def ignore_kept_checkout(_path: Path, _reason: checkout_safety.WorktreeKeepReason) -> None:
+    """Discard a kept checkout when the caller makes no sweep notices."""
 
 
 def scoped_build_units(root: Path, scope: RepositorySweep) -> Iterator[Path]:
@@ -1286,18 +1302,21 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
                            cutoff: float, *, scope: SweepScope = ALL_SWEEP_FOLDERS,
                            on_assess: Callable[[Path], None] = ignore_sweep_path,
                            on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure,
-                           on_dirty: Callable[[Path], None] = ignore_sweep_path,
+                           on_kept: Callable[[Path, checkout_safety.WorktreeKeepReason], None] = ignore_kept_checkout,
                            remove_copies: bool = False) -> FinishedBuildFolders:
     """List saved copy removals and expired folders for review, and assess finished worktree output.
 
-    With remove_copies, a numbered copy is listed for removal only; it gets no "kept" line and no manual row.
+    A numbered copy that fails a check gets a "kept" line. With remove_copies, a copy that passes is listed for
+    removal only; it gets no manual row.
     """
     read_directories = cache(checkout_safety.process_directories)
 
     def keeps_checkout(path: Path, locations: tuple[Path, ...]) -> bool:
         try:
             for location in locations:
-                check_numbered_checkout(path, location, on_dirty, read_directories=read_directories)
+                # Only a staged checkout shows a started delete; the checkout at its own path gets the Git checks.
+                check_numbered_checkout(path, location, on_kept, delete_started=location != path,
+                                        read_directories=read_directories)
         except CopyCheckoutKept as error:
             print(f"kept {str(path)!r}: {error}")
             return True
@@ -1341,8 +1360,11 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
     owners = TargetOwnerIndex([str(path) for path in finished])
     runner_uses: dict[str, TargetUse] = {}
 
+    copy_locations = {location: path for path, locations in saved.items() for location in locations}
+    copy_locations.update((path, path) for path in old if isinstance(expiry_candidates[path], build_folders.BuildCopy))
     unused = frozenset(unprotected_output_folders(
         (*old, *finished, *sorted(saved_locations)), root, report_use=frozenset(finished),
+        report_checkouts=copy_locations,
         read_runner_uses=partial(_record_runner_use, owners, runner_uses) if finished else None,
     ))
     copy_paths: set[Path] = set()
@@ -1410,29 +1432,47 @@ class CopyCheckoutKept(build_copies.BuildFolderInUse):
     """The sweep cannot prove the copy checkout is safe to remove."""
 
 
-def check_numbered_checkout(path: Path, location: Path, on_dirty: Callable[[Path], None], *,
+# A copy kept for one of these reasons holds work that only a person can save or drop.
+PERSON_KEEP_REASONS = frozenset({
+    checkout_safety.WorktreeKeepReason.DIRTY,
+    checkout_safety.WorktreeKeepReason.AWAITING_MAIN,
+    checkout_safety.WorktreeKeepReason.IGNORED_FILES,
+})
+
+
+def check_numbered_checkout(path: Path, location: Path,
+                            on_kept: Callable[[Path, checkout_safety.WorktreeKeepReason], None], *, delete_started: bool,
                             read_directories: checkout_safety.ProcessDirectoryScan | None = None,
                             ) -> None:
-    reason = checkout_safety.checkout_keep_reason(
-        location, read_directories=read_directories or checkout_safety.process_directories,
-        generated=("target/", build_folders.COPY_USE_STAMP),
-    )
+    """Keep a copy checkout that Git or the process scan cannot prove safe to remove.
+
+    A started delete renamed the checkout to its stage and can have deleted files in it.
+    So a staged checkout gets only the process check. A saved removal with no started delete gets every check:
+    the hand command and the unit release save a removal with no Git check.
+    """
+    read = read_directories or checkout_safety.process_directories
+    if delete_started:
+        reason = checkout_safety.checkout_use_reason(location, read_directories=read)
+    else:
+        reason = checkout_safety.checkout_keep_reason(
+            location, read_directories=read, generated=("target/", build_folders.COPY_USE_STAMP))
     if reason is not None:
-        if reason is checkout_safety.WorktreeKeepReason.DIRTY:
-            on_dirty(path)
+        if reason in PERSON_KEEP_REASONS:
+            on_kept(path, reason)
         raise CopyCheckoutKept(reason.value)
 
 
 def remove_finished_numbered_copy(row: FinishedNumberedCopy, *, cutoff: float,
                                   on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure,
-                                  on_dirty: Callable[[Path], None] = ignore_sweep_path) -> int:
+                                  on_kept: Callable[[Path, checkout_safety.WorktreeKeepReason], None]
+                                  = ignore_kept_checkout) -> int:
     """Use the numbered copy claim to check a listed copy again before removal."""
     path = str(row.path)
     checkout_present = os.path.lexists(row.path)
     size = 0
 
-    def check_checkout(location: Path) -> None:
-        check_numbered_checkout(row.path, location, on_dirty)
+    def check_checkout(location: Path, *, delete_started: bool) -> None:
+        check_numbered_checkout(row.path, location, on_kept, delete_started=delete_started)
 
     try:
         size = _folder_file_bytes(path)

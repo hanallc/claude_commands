@@ -595,9 +595,11 @@ def structured_call(runner: ProcessRunner, binary: Path, environment: dict[str, 
         model = models_registry.claude_model(model, environment)
     except (OSError, ValueError) as error:
         return StructuredCall(model, ModelUnavailable(str(error)))
-    command = [str(binary), "-p", "--model", model, "--effort", effort, "--system-prompt", system_prompt,
-               "--json-schema", json.dumps(schema), "--output-format", "json",
-               "--tools", "", "--no-session-persistence", "--setting-sources", "", prompt]
+    command = [str(binary), "-p", "--model", model]
+    if effort:
+        command.extend(["--effort", effort])
+    command.extend(["--system-prompt", system_prompt, "--json-schema", json.dumps(schema), "--output-format", "json",
+                    "--tools", "", "--no-session-persistence", "--setting-sources", "", prompt])
     try:
         launch = session_folder.claude_launch(command[1:])
         with session_folder.prepare_launch(launch, environment, Path.cwd(), deadline=deadline) as folder:
@@ -895,11 +897,12 @@ def reviewer_environment(group: accounts.ClaudeGroup = "units") -> tuple[dict[st
 def reviewer_assignment(runner: ProcessRunner, environment: dict[str, str],
                         timeout: float) -> tuple[str, str]:
     try:
-        result = runner(["bash", "-c", 'source "$1" && agents_resolve_print message_review.reviewer', "review-model",
+        result = runner(["bash", "-c", 'source "$1" && _agents_resolve_print_in_family message_review.reviewer claude',
+                         "review-model",
                          str(Path(__file__).resolve().parents[1] / "agents/models_config.sh")],
                         timeout=timeout, env=environment)
         fields = dict(item.split("=", 1) for item in result.stdout.split() if "=" in item)
-        if result.returncode == 0 and fields.get("agent") and fields.get("effort"):
+        if result.returncode == 0 and fields.get("agent") and "effort" in fields:
             return fields["agent"], fields["effort"]
     except (OSError, subprocess.SubprocessError):
         pass
