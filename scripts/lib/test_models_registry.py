@@ -30,6 +30,7 @@ from scripts.lib.checkout_test_support import write_python_tool
 from scripts.lib.conf_fixture import APPROVED_CLI_CHOICES
 from scripts.lib.rerun_test_support import ScriptRepositoryTestCase
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.notify import review
 from scripts.production import staff
 from scripts.production.cli_fixture import invoke_cli
 
@@ -199,6 +200,16 @@ class RegistryPublicationTests(ScriptRepositoryTestCase):
               patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account")):
             pure = models_registry.preview_role_migration(self.repo)
             published = models_registry.preview_role_migration(self.repo, publication=True)
+            approved = self.repo / "config/models.conf"
+            for profile, expected in (("codex:gpt-test:high, claude:opus:high", "claude:opus:high"),
+                                      ("codex:gpt-test:high", "claude:opus:medium")):
+                with self.subTest(profile=profile):
+                    _ = self.write(approved, published.after.models.replace(
+                        "message_review.reviewer=claude:opus:medium", f"message_review.reviewer={profile}", 1))
+                    _ = self.git("add", str(approved))
+                    _ = self.git("commit", "--quiet", "-m", "Set the message reviewer profile")
+                    preview = models_registry.preview_role_migration(self.repo, publication=True)
+                    self.assertEqual(preview.selections["message_review.reviewer"].profile.value(), expected)
         key = "message_review.reviewer"
         self.assertNotIn(key, registry_rows.parse_registry(pure.after.models)["roles"])
         self.assertIn("\nunit=claude:opus:xhigh\n\n# text: family:model:effort for one or both families\n" +
@@ -1596,6 +1607,11 @@ class RegistryRowReplayTests(unittest.TestCase):
         self.assertEqual(published_roles["producer"], "claude:fable:medium, codex:astra:medium")
         self.assertEqual(published_roles["showrunner"], "claude:opus:high, codex:sol:high")
         self.assertEqual(published_roles["worker.review"], "codex:sol:high, claude:opus:")
+        for unit_line in ("", "unit =claude:opus:medium\n", "unit=claude:opus:medium # note\n"):
+            with self.subTest(unit_line=unit_line):
+                changed = after._replace(models=after.models.replace("unit=claude:opus:medium\n", unit_line, 1))
+                with self.assertRaisesRegex(ValueError, r"\[roles\] unit line"):
+                    _ = models_registry._migration_publication_edits(changed)  # pyright: ignore[reportPrivateUsage]
 
     def test_role_row_requires_a_value_separator(self) -> None:
         with self.assertRaisesRegex(ValueError, "missing value separator for role key 'unit'"):
@@ -1668,13 +1684,50 @@ class LaunchSettingsTests(unittest.TestCase):
         _ = self.path.write_text("[roles]\nunit=claude:opus:high\nmessage_review.reviewer=claude:opus:medium\n" +
                                  "\n[claude.agents]\nopus=medium,high\n")
         self.assertEqual(self.settings("message_review", "reviewer"), ("claude", "opus", "medium", ""))
-        for form in ("[roles]\nunit=claude:opus:high\n",
-                     "[assignments]\nproduction=claude\n\n[production.claude]\ndirector=opus:high\n"):
+        legacy = "[assignments]\nproduction=claude\n\n[production.claude]\ndirector=opus:high\n"
+        for form in ("[roles]\nunit=claude:opus:high\n", legacy,
+                     legacy + "\n[message_review.claude]\nreviewer=opus:high\n"):
             with self.subTest(form=form):
                 _ = self.path.write_text(form + "\n[claude.agents]\nopus=medium,high\n")
                 self.assertEqual(self.settings("production", "director"), ("claude", "opus", "high", ""))
                 with self.assertRaisesRegex(ValueError, r"no \[assignments\] entry for 'message_review'"):
                     _ = self.settings("message_review", "reviewer")
+
+    def test_legacy_message_reviewer_matches_main(self) -> None:
+        fallback = ("opus", "medium")
+        sonnet = ("sonnet", "high")
+        claude_assignment = "message_review=claude\n"
+        codex_assignment = "message_review=codex\n"
+        claude_pair = "sonnet:high"
+        codex_pair = "gpt-test:high"
+        cases = (
+            ("unassigned", "", claude_pair, codex_pair, fallback),
+            ("missing row", claude_assignment, "", "", fallback),
+            ("Claude assignment", claude_assignment, claude_pair, codex_pair, sonnet),
+            ("task assignment", "message_review.reviewer=claude\n", claude_pair, codex_pair, sonnet),
+            ("Claude task override", codex_assignment + "message_review.reviewer=claude\n", claude_pair, codex_pair, sonnet),
+            ("Codex assignment without a Codex row", codex_assignment, claude_pair, "", fallback),
+            ("Codex assignment with an invalid Codex row", codex_assignment, claude_pair, "gpt-test:low", fallback),
+            ("Codex assignment with a valid Codex row", codex_assignment, claude_pair, codex_pair, ("gpt-test", "high")),
+            ("native effort", claude_assignment, "sonnet", "", fallback),
+            ("invalid effort", claude_assignment, "sonnet:low", "", fallback),
+            ("alternate only", claude_assignment, "", codex_pair, fallback),
+        )
+
+        def run(argv: list[str], *, timeout: float, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(argv, timeout=timeout, env=env, capture_output=True, text=True)
+
+        environment = {**os.environ, "MODELS_CONFIG_FILE": str(self.path)}
+        for name, assignments, claude, codex, expected in cases:
+            with self.subTest(case=name):
+                sections = [f"[assignments]\nproduction=claude\n{assignments}"]
+                if claude:
+                    sections.append(f"[message_review.claude]\nreviewer={claude}\n")
+                if codex:
+                    sections.append(f"[message_review.codex]\nreviewer={codex}\n")
+                sections.extend(("[claude.agents]\nsonnet=high\n", "[codex.agents]\ngpt-test=high\n"))
+                _ = self.path.write_text("\n".join(sections))
+                self.assertEqual(review.reviewer_assignment(run, environment, TEST_HANG_GUARD_SECS), expected)
 
     def test_message_reviewer_role_accepts_a_service_tier(self) -> None:
         rows = registry_rows.role_values("[roles]\nmessage_review.reviewer=claude:opus:medium\n"

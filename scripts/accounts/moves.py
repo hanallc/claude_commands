@@ -549,7 +549,7 @@ def keep_member_move_claim_fresh(member: staff.StaffId, claim: MemberMoveClaim) 
                     return False
                 now = time.time()
                 os.utime(path, (now, now))
-        except (OSError, ValueError) as error:
+        except Exception as error:
             print(f"{member}: could not refresh the admitted move claim: {error}", file=sys.stderr)
         return True
 
