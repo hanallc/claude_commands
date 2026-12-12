@@ -927,6 +927,7 @@ It reuses each owner's address for main and nightly alerts in that pass.
 If an owner is unavailable or delivery fails, the other alerts for that owner stay due.
 The next check retries those alerts.
 The `scripts/maintenance/herdr_upkeep.py` job runs this check after the Herdr steps in each 120-second interval.
+The job still runs this check if a Herdr step raises an exception.
 Assignment and the check use the same file lock.
 If a push fails, the next check retries it while the result stays unassigned.
 Each result push uses need `note` and a separate key, `nightly-result:<id>`.

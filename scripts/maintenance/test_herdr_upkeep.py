@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import os
+import sys
 import tempfile
 import time
 import unittest
@@ -166,6 +167,16 @@ class UpkeepTests(unittest.TestCase):
                              for path in main.glob("*.json")), 26)
         self.assertEqual(sum(isinstance(gate.read_nightly_red(path).alerted, gate.NightlyAlertSent)
                              for path in nightly.glob("*.json")), 26)
+
+    def test_restore_failure_runs_the_nightly_check_and_fails_the_job(self) -> None:
+        with (patch.object(herdr, "restore_server", side_effect=OSError("restore failed")) as restore,
+              patch.object(gate, "check_nightly_assignments") as check,
+              patch.object(sys, "argv", ["herdr_upkeep.py", "--work"]),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(job.main(), 1)
+        restore.assert_called_once()
+        check.assert_called_once_with()
+        self.assertIn("herdr-upkeep: restore failed", errors.getvalue())
 
     def test_upkeep_skips_rows_during_live_restart(self) -> None:
         with (shutdown_record.active_operation(), patch.object(herdr, "restore_server") as restore,

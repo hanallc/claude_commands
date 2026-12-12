@@ -28,14 +28,16 @@ def _cadence() -> Schedule:
 
 
 def upkeep() -> None:
-    _upkeep_herdr()
-    from scripts.production import gate
-    from scripts.production.gate_modules import GateRefused
-
     try:
-        _ = gate.check_nightly_assignments()
-    except (GateRefused, OSError, ValueError, subprocess.SubprocessError) as error:
-        print(f"herdr-upkeep: nightly result check: {error}", file=sys.stderr)
+        _upkeep_herdr()
+    finally:
+        from scripts.production import gate
+        from scripts.production.gate_modules import GateRefused
+
+        try:
+            _ = gate.check_nightly_assignments()
+        except (GateRefused, OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"herdr-upkeep: nightly result check: {error}", file=sys.stderr)
 
 
 def _upkeep_herdr() -> None:
