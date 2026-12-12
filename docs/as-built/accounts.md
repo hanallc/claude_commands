@@ -102,6 +102,9 @@ A measurement at or below the limit clears the crossing and permits a new notice
 
 Natedev sends the Claude low quota and expiry pushes.
 The quota check uses saved weekly readings from `~/.local/state/agent-notes/readings.jsonl`.
+The default log has a derived `readings.history-v1.json` cache with the decoded series.
+The reader reuses it only when the open log has the same file identity, size, and times.
+A missing or damaged cache causes a fresh log read.
 It divides the remaining percentage by the hourly usage rate from `run_out.py`.
 It adds that duration to the current time.
 The rate includes valid spans before and after a weekly reset and skips the refill span.
@@ -890,14 +893,18 @@ If the pane list has no session ID for a worker, the reader uses the pane that t
 `set_model` and `clone_session` use the same parser.
 A Claude footer shows the model name and the effort. The full model ID is `claude-` and the model key.
 A Codex footer shows the model ID or its display name. The Codex models cache of the account gives the model ID.
-If the footer is unavailable, the reader checks complete transcript records from the end of the file.
-For Claude, the reader uses the model and effort from the latest complete assistant turn from the current launch.
+Herdr upkeep saves confirmed worker model pairs in `worker_models.json` under the Accounts state folder.
+Upkeep reads complete transcript records from the end of the file.
+For Claude, upkeep uses the model and effort from the latest complete assistant turn from the current launch.
 For Codex, a later record with a missing value keeps the last confirmed pair if its other values agree.
-The reader uses a worker's launch arguments when neither the footer nor the transcript supplies the pair.
+When the footer is unavailable, the page uses the saved pair for the same account, conversation, and process start.
+The page uses the launch arguments if it has no matching saved pair.
+The page does not open transcripts.
 The Models table counts the pair in the same row regardless of its source (List 2408).
 The reader verifies the conversation before it uses either source.
 Each status read that includes models reads each footer again.
 A `/model` or `/effort` change shows at the next read with a readable footer.
+With a hidden footer, the change shows after the next successful upkeep read of the pair.
 The Accounts page reads at each refresh.
 `page_refresh_seconds` in `config/review_links.conf` sets the refresh to 15 seconds.
 One screen read takes 1 ms to 4 ms on natedev. 72 sessions take 0.1 s to 0.3 s.
@@ -1281,6 +1288,9 @@ It reports the peer as unavailable when no usable copy exists.
 `status --stored` reads saved usage, role maps, and peer counts.
 It does not wait for the detached counts fetch.
 Local session counts still use current local registry evidence.
+The count reads detached command records from each owner's open run, worker fallback run, and dispatch links.
+It also checks older run folders that contain a `detached_runs` entry.
+The count does not rank worker passes because it uses every candidate folder.
 The [console Accounts page](review-links.md#accounts-page) defines the display and refresh behavior.
 
 Pane scans keep proved startup quiet within the configured start limit.

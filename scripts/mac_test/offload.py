@@ -5660,12 +5660,13 @@ def stopped_by_target_hold(target: str) -> bool:
     """Check whether a hold on the target, which does not keep this run, applies now."""
     from scripts.build_hold import build_hold
     from scripts.build_hold.shared_state_defaults import ssh_hold_target
-    from scripts.build_targets import build_targets
 
+    caller_waits_on_hold = cast(Callable[[build_hold.HomeHolds, Path], bool],
+                               import_module("scripts.build_targets.build_targets").caller_waits_on_hold)
     try:
         with ssh_hold_target(target):
             directory = build_hold.holder_directory()
-            return build_targets.caller_waits_on_hold(build_hold.home_holds(directory), directory)
+            return caller_waits_on_hold(build_hold.home_holds(directory), directory)
     except (OSError, ValueError):
         return False
 

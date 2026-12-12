@@ -2145,10 +2145,12 @@ class AccountsTests(unittest.TestCase):
               patch.object(herdr.Herdr, "agents", return_value=agents) as activity,
               patch.object(process_table, "snapshot", return_value=processes) as table,
               patch.object(pane_record, "process_arguments", new=arguments),
+              patch.object(herdr, "observed_process_candidates", wraps=herdr.observed_process_candidates) as candidates,
               patch.object(herdr, "native_process", side_effect=conversations) as native):
             observed = local_codex_processes()
         activity.assert_called_once_with()
         table.assert_called_once_with()
+        candidates.assert_called_once_with(frozenset({990, 991, 992}))
         self.assertEqual(native.call_count, 3)
         self.assertEqual(observed, {"busy-thread": accounts.CodexRoleProcess(990, "busy", "start"),
                                     "idle-thread": accounts.CodexRoleProcess(991, "idle", "start"),
@@ -2689,7 +2691,7 @@ class AccountsTests(unittest.TestCase):
         reader = accounts.SessionModelReader()
         arguments = ["codex", "--model", "gpt-6.2-sol", "-c", 'model_reasoning_effort="high"']
         with (patch.object(reader, "_footer", side_effect=[("  gpt-6.2-sol high · fixture",), ()]),
-              patch.object(reader, "_worker_launch", return_value=(arguments, accounts.NoRunningSessionStart()))):
+              patch.object(reader, "_worker_launch", return_value=accounts.WorkerModelLaunch(arguments, 42, "start"))):
             readings = (reader.worker(home, "footer-worker", "codex", staff_pane="fixture:footer"),
                         reader.worker(home, "launch-worker", "codex", staff_pane="fixture:launch"))
         row = replace(SharedStatusDocumentTests().row(), label="codex1", tool="codex", folder=str(home),
@@ -2706,6 +2708,38 @@ class AccountsTests(unittest.TestCase):
             reported=True, expected=accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh"),
             flags=["--model", "gpt-6.2-sol", "-c", 'model_reasoning_effort="medium"'],
             changes=((1, "gpt-6.2-sol", "medium"), (2, "gpt-6.2-astra", "xhigh")))
+
+    def test_worker_models_share_the_transcript_search_during_upkeep(self) -> None:
+        home = self.home / ".codex1"
+        started = datetime(2026, 12, 4, tzinfo=timezone.utc)
+        turns = {"worker-a": "gpt-6.2-astra", "worker-b": "gpt-6.2-sol"}
+
+        def write_turn(identity: str, model: str, folder: str) -> None:
+            path = home / folder / f"rollout-{identity}.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _ = path.write_text(json.dumps({"timestamp": started.isoformat(), "type": "turn_context",
+                                            "payload": {"model": model, "effort": "high"}}) + "\n")
+
+        for identity, model in turns.items():
+            write_turn(identity, model, "sessions")
+        compressed = home / "sessions/rollout-worker-a.jsonl.zst"
+        compressed.touch()
+        os.utime(compressed, (started.timestamp(), started.timestamp() + 100))
+        plain = compressed.with_suffix("")
+        os.utime(plain, (started.timestamp(), started.timestamp()))
+        recorder = accounts.WorkerModelRecorder()
+        with (patch.object(accounts, "_session_started_at", return_value=started),
+              patch.object(os, "walk", wraps=os.walk) as search):
+            for identity, model in turns.items():
+                key = accounts.WorkerModelKey(str(home), identity, "codex", 42, "start")
+                recorder.observe(key)
+                self.assertEqual(recorder.models[key], accounts.ObservedSessionModel(model, "high"))
+            self.assertEqual(search.call_args_list, [call(home / "sessions"), call(home / "archived_sessions")])
+            write_turn("worker-c", "gpt-6.2-sol", "archived_sessions")
+            recorder = accounts.WorkerModelRecorder()
+            key = accounts.WorkerModelKey(str(home), "worker-c", "codex", 43, "start")
+            recorder.observe(key)
+            self.assertEqual(recorder.models[key], accounts.ObservedSessionModel("gpt-6.2-sol", "high"))
 
     def test_worker_model_keeps_a_confirmed_codex_pair_after_a_turn_without_effort(self) -> None:
         self._check_worker_model(
@@ -2735,23 +2769,23 @@ class AccountsTests(unittest.TestCase):
             }) + "\n"
 
         _ = path.write_text(turn(-1, "xhigh") * 512 + turn(2, "ultra", session="other-worker"), encoding="utf-8")
-        arguments = ["claude", "--model", "claude-opus-5-5", "--effort", "medium"]
-        reader = accounts.SessionModelReader()
-        with (patch.object(reader, "_footer", return_value=()),
-              patch.object(reader, "_worker_launch", return_value=(arguments, started))):
+        key = accounts.WorkerModelKey(str(home), identity, "claude", 42, "start")
+        recorder = accounts.WorkerModelRecorder()
+        with patch.object(accounts, "_session_started_at", return_value=started):
             with patch.object(json, "loads", wraps=json.loads) as decode:
-                self.assertEqual(reader.worker(home, identity, "claude"),
-                                 accounts.ObservedSessionModel("claude-opus-5-5", "medium"))
+                recorder.observe(key)
+                self.assertNotIn(key, recorder.models)
             self.assertLess(decode.call_count, 10)
             with path.open("a", encoding="utf-8") as stream:
                 _ = stream.write(turn(1, "high"))
                 _ = stream.write('{"type":"assistant","nested":' + "[" * 12000 + "0" + "]" * 12000 + "}\n")
                 _ = stream.write(turn(3, "max").removesuffix("\n"))
-            self.assertEqual(reader.worker(home, identity, "claude"),
-                             accounts.ObservedSessionModel("claude-opus-5-5", "high"))
+            recorder.observe(key)
+            self.assertEqual(recorder.models[key], accounts.ObservedSessionModel("claude-opus-5-5", "high"))
 
     def _check_worker_model(self, *, screen: str, reported: bool, expected: accounts.ObservedSessionModel,
                             flags: list[str] | None = None, changes: tuple[tuple[int, str, str | None], ...] = ()) -> None:
+        from scripts.lib import transcripts
         from scripts.production.staff_test_support import unit_membership
 
         home = self.home / ".codex1"
@@ -2793,7 +2827,11 @@ class AccountsTests(unittest.TestCase):
               patch.object(world, "foreground_launch", return_value=launch) as read_launch):
             pane_row = next(item for item in world.panes() if item["pane_id"] == pane)
             self.assertEqual(pane_row["session_id"], row.current_session if reported else None)
-            observed = read_sessions(accounts.GroupAccounts(), include_models=True)
+            if changes:
+                accounts.record_worker_models()
+                read_launch.reset_mock()
+            with patch.object(transcripts, "open_transcript", side_effect=AssertionError("render opened a transcript")):
+                observed = read_sessions(accounts.GroupAccounts(), include_models=True)
         self.assertEqual(observed.counts[(home, "workers")], {row.current_session: "idle"})
         self.assertEqual(observed.models[(home, row.current_session)], expected)
         read_screen.assert_called_once_with("pane", "read", pane, "--source", "detection")
