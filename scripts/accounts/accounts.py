@@ -50,7 +50,7 @@ _ = sys.modules.setdefault("scripts.accounts.accounts", sys.modules[__name__])
 from scripts.whoami import account  # noqa: E402
 from scripts.herdr import herdr_types  # noqa: E402
 from scripts.whoami.account import ResolvedHistoryLabel as ResolvedHistoryLabel, HistoricalAccountUnresolved as HistoricalAccountUnresolved  # noqa: E402
-from scripts.lib import atomic_file, conf, file_lock, machines, models_registry, process_start, registry_rows, session_folder, session_footer  # noqa: E402
+from scripts.lib import atomic_file, boot_identity, conf, file_lock, machines, models_registry, operation_deadline, process_start, registry_rows, session_folder, session_footer  # noqa: E402
 from scripts.lib.agent_program import resolve_program as resolve_program
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
@@ -58,7 +58,7 @@ from scripts.lib.user_zone import user_zone
 from scripts.whoami import agent_accounts  # noqa: E402
 from scripts.whoami import note_file, run_out  # noqa: E402
 from scripts.whoami import usage_store  # noqa: E402
-from scripts.accounts import account_faults, refusals  # noqa: E402
+from scripts.accounts import refusals, status_note  # noqa: E402
 from scripts.accounts import claude_login as claude_login_cli  # noqa: E402
 from scripts.accounts import moves, worker_names, role_map, session_state  # noqa: E402
 from scripts.accounts.refusals import (  # noqa: E402
@@ -395,6 +395,7 @@ class UnreadableAccountNote:
     """The existing label note cannot establish its expected login."""
 
     problem: str
+    read_failed: bool = False
 
 
 AccountNote = ExpectedAccountLogin | MissingAccountNote | UnreadableAccountNote
@@ -447,6 +448,10 @@ class AccountsError(ValueError):
 
 class ProfileQuotaUnavailable(AccountsError):
     """The destination lost quota before launch."""
+
+
+class AccountNoteReadFailed(AccountsError):
+    """The file read failed before the note could be checked."""
 
 
 class GroupMoveBusy(AccountsError):
@@ -524,6 +529,8 @@ class CommandLine(argparse.Namespace):
     hold_mode: next_moves.HoldMode = next_moves.FixedHold(0)
     fallback_targets: list[str] = []
     next_expect: list[str] = []
+    next_remove_group: next_moves.NextMoveRemoveGroup = "units"
+    next_remove_key: str = ""
     next_position: next_moves.GroupPosition = next_moves.GroupPosition(1)
     next_destination: next_moves.GroupPosition = next_moves.GroupPosition(1)
     insertion: next_moves.AppendToGroup | next_moves.InsertAt = next_moves.AppendToGroup()
@@ -1240,7 +1247,9 @@ def _account_note(label: str) -> AccountNote:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return MissingAccountNote(f"accounts: {label} has no account note at {path}")
-    except (OSError, UnicodeError) as error:
+    except OSError as error:
+        return UnreadableAccountNote(f"accounts: could not read {path}: {error}", read_failed=True)
+    except UnicodeError as error:
         return UnreadableAccountNote(f"accounts: could not read {path}: {error}")
     close = text.find("\n---", 3)
     if text.startswith("---\n") and close != -1:
@@ -2332,8 +2341,8 @@ def _apply_queued_profile_move(entry: next_moves.ProfileNextMove) -> bool:
     except ProfileQuotaUnavailable as error:
         print(str(error), file=sys.stderr)
         return False
-    except ValueError as error:
-        if saved is not None or str(error) != "the preview is stale or belongs to a different request":
+    except moves.StaleProfilePreview as error:
+        if saved is not None:
             raise
         print(str(error), file=sys.stderr)
         return False
@@ -2463,7 +2472,8 @@ def _run_due_profile_moves(identities: tuple[str, ...]) -> list[str]:
                 result = _run_queued_profile_move(entry)
             except OSError as error:
                 result = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr=str(error))
-            reason = result.stderr.strip()
+            reason = (next((line.strip() for line in reversed(result.stderr.splitlines()) if line.strip()), "")
+                      if result.returncode else "")
             with next_moves.next_moves_lock():
                 current = next_moves.find_profile_next_move(next_moves.read_profile_next_moves(), entry.controller_request)
                 if current is None:
@@ -2473,10 +2483,12 @@ def _run_due_profile_moves(identities: tuple[str, ...]) -> list[str]:
                         receipt = _queued_profile_receipt(current)
                         receipt.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                         receipt.touch(mode=0o600, exist_ok=True)
+                    if current.reason:
+                        next_moves.update_profile_next_move(current, replace(current, reason=""))
                     continue
                 if result.returncode == 3 and not next_moves.profile_move_admitted(current):
                     next_moves.update_profile_next_move(current, replace(current, outcome="refused", reason=reason))
-                elif reason and reason != current.reason:
+                elif reason != current.reason:
                     next_moves.update_profile_next_move(current, replace(current, reason=reason))
             lines.append(f"{entry.scope.role}: {reason or 'The profile move is pending.'}")
     return lines
@@ -2493,7 +2505,9 @@ def check_profile_switch_account(family: member_launch.Family, label: str) -> Ac
             raise ProfileQuotaUnavailable(f"{label}: credits are off")
         return CodexWorkersAccount(selected.label, selected.home)
     _ = numbered_account_label(label, "claude")
-    ready = check_move_target(label, now, repair=False)
+    ready = check_move_target(label, now, repair=False, profile_move=True)
+    if isinstance(ready, MoveTargetNoteReadFailed):
+        raise AccountNoteReadFailed(ready.reason)
     if isinstance(ready, MoveRefused):
         raise (ProfileQuotaUnavailable if ready.quota else AccountsError)(ready.reason)
     return ready.destination
@@ -3270,7 +3284,10 @@ def _require_claude_account_note(label: str) -> ExpectedAccountLogin:
 def claude_account_dir(label: str) -> Path:
     """Resolve a numbered Claude note to the directory holding that login."""
     parsed = numbered_account_label(label, "claude")
-    _ = _require_claude_account_note(parsed.label)
+    expected = _account_note(parsed.label)
+    if not isinstance(expected, ExpectedAccountLogin):
+        failure = AccountNoteReadFailed if isinstance(expected, UnreadableAccountNote) and expected.read_failed else AccountsError
+        raise failure(expected.problem, source=_note_source(parsed.label, expected))
     return account_dir(parsed.label)
 
 
@@ -4559,6 +4576,10 @@ class MoveRefused:
     quota: bool = field(default=False, compare=False, repr=False)
 
 
+class MoveTargetNoteReadFailed(MoveRefused):
+    """The account note could not be read during the move check."""
+
+
 @dataclass(frozen=True)
 class SessionMoveRefused:
     session_id: str
@@ -5034,7 +5055,8 @@ def _move_target(target: str, now: datetime, *, repair: bool = True) -> NamedAcc
             return MoveRefused(line, quota_summary=summary)
         destination = NamedAccount(target, claude_account_dir(target))
     except AccountsError as error:
-        return MoveRefused(str(error).partition("\n")[0])
+        refusal = MoveTargetNoteReadFailed if isinstance(error, AccountNoteReadFailed) else MoveRefused
+        return refusal(str(error).partition("\n")[0])
     return _check_move_target_directory(destination)
 
 
@@ -5085,12 +5107,17 @@ class MoveTargetSignedIn:
     login_end: agent_accounts.LoginEndKnown
 
 
-def move_target_sign_in(destination: NamedAccount, now: datetime) -> MoveTargetSignedIn | MoveRefused:
+def move_target_sign_in(destination: NamedAccount, now: datetime, *,
+                        profile_move: bool = False) -> MoveTargetSignedIn | MoveRefused:
     """Check the local identity and the available token's expiry."""
     checked = _check_move_target_directory(destination)
     if isinstance(checked, MoveRefused):
         return checked
     refusal = _move_target_sign_in_refusal(destination)
+    if profile_move:
+        expected = _account_note(destination.label)
+        if isinstance(expected, UnreadableAccountNote) and expected.read_failed:
+            return MoveTargetNoteReadFailed(expected.problem.partition("\n")[0])
     identity = account_identity(destination.dir)
     if not isinstance(identity, agent_accounts.NumberedAccount) or identity.label != destination.label:
         return refusal
@@ -5116,13 +5143,14 @@ def claude_move_usage_refusal(label: str, reading: FreshReading, now: datetime) 
                        f"{label} has {block.left:g}% {block.window_name} usage left.", quota=True)
 
 
-def check_move_target(target: str, now: datetime, *, repair: bool = True, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> MoveTargetReady | MoveRefused:
+def check_move_target(target: str, now: datetime, *, repair: bool = True, profile_move: bool = False,
+                      account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> MoveTargetReady | MoveRefused:
     """Check the destination without changing a group or starting a shutdown."""
     account_config = read_account_settings(account_config)
     destination = _move_target(target, now, repair=repair)
     if isinstance(destination, MoveRefused):
         return destination
-    sign_in = move_target_sign_in(destination, now)
+    sign_in = move_target_sign_in(destination, now, profile_move=profile_move)
     if isinstance(sign_in, MoveRefused):
         return sign_in
     reading = refusals.stored_reading("claude", sign_in.identity.login, now)
@@ -6074,7 +6102,8 @@ def _codex_move_target(label: str) -> SelectableCodexAccount:
     home = _codex_account_home(label)
     expected = _account_note(label)
     if not isinstance(expected, ExpectedAccountLogin):
-        raise AccountsError(expected.problem)
+        failure = AccountNoteReadFailed if isinstance(expected, UnreadableAccountNote) and expected.read_failed else AccountsError
+        raise failure(expected.problem)
     return SelectableCodexAccount(home, _codex_home_login(home), label)
 
 
@@ -9002,7 +9031,7 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
     for problem in problems:
         _observe_status_problem(problem)
     merged = merge_status_problems(problems)
-    notes: list[str] = [account_faults.StatusNote(render_status_problem(problem),
+    notes: list[str] = [status_note.StatusNote(render_status_problem(problem),
         login_state_unknown=problem.login_state_unknown) for problem in merged]
     hand_steps = tuple(render_status_problem(problem) for problem in merged if is_hand_step(problem))
     notes.extend(counts.problems)
@@ -9619,13 +9648,66 @@ def _full_session_model(model: str) -> bool:
     return bool(re.fullmatch(r"(?:claude-[a-z][a-z0-9-]*-[0-9][a-z0-9-]*|gpt-[0-9][a-z0-9.-]*)", model))
 
 
+@dataclass(frozen=True)
+class WorkerModelLaunch:
+    arguments: list[str]
+    pid: int
+    started: str
+
+
+@dataclass(frozen=True)
+class WorkerModelKey:
+    home: str
+    identity: str
+    family: Literal["claude", "codex"]
+    pid: int
+    started: str
+
+
+def _worker_models_path() -> Path:
+    return _accounts_state_dir() / "worker_models.json"
+
+
+def _worker_models_boot() -> str:
+    return boot_identity.boot_identity() if sys.platform == "linux" else process_start.process_start_format()
+
+
+def _read_worker_models(path: Path) -> dict[WorkerModelKey, ObservedSessionModel]:
+    """Read the complete pairs that upkeep saved for current process generations."""
+    try:
+        document = _model_fields(cast(object, json.loads(path.read_text(encoding="utf-8"))))
+        if document.get("boot") != _worker_models_boot():
+            return {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+    values = document.get("models")
+    if not isinstance(values, list):
+        return {}
+    models: dict[WorkerModelKey, ObservedSessionModel] = {}
+    for value in cast(list[object], values):
+        fields = _model_fields(value)
+        home, identity, family = fields.get("home"), fields.get("identity"), fields.get("family")
+        pid, started = fields.get("pid"), fields.get("started")
+        model, effort = fields.get("model"), fields.get("effort")
+        if (isinstance(home, str) and isinstance(identity, str) and isinstance(family, str)
+                and family in {"claude", "codex"}
+                and type(pid) is int and pid > 0 and isinstance(started, str) and started
+                and isinstance(model, str) and _full_session_model(model)
+                and isinstance(effort, str) and effort in MODEL_EFFORTS):
+            kind: Literal["claude", "codex"] = "claude" if family == "claude" else "codex"
+            models[WorkerModelKey(home, identity, kind, pid, started)] = ObservedSessionModel(model, effort)
+    return models
+
+
 def _worker_transcript_records(source: Path, started: datetime) -> Generator[tuple[datetime, dict[str, object]]]:
     """Read complete records from the end of this launch."""
     from scripts.herdr import herdr
     from scripts.lib.transcripts import open_transcript
 
-    with open_transcript(source) as stream:
+    timeout = operation_deadline.remaining()
+    with open_transcript(source, decode_timeout=timeout if math.isfinite(timeout) else None) as stream:
         for line in herdr.complete_transcript_lines_from_end(stream):
+            operation_deadline.check()
             try:
                 row = _model_fields(cast(object, json.loads(line)))
             except (ValueError, RecursionError):
@@ -9639,10 +9721,15 @@ def _worker_transcript_records(source: Path, started: datetime) -> Generator[tup
 
 
 class SessionModelReader:
-    """Read a live footer, a worker's session records, or its launch settings."""
+    """Read a live footer, a saved pair, or the launch arguments."""
 
-    def __init__(self) -> None:
+    def __init__(self, recorder: WorkerModelRecorder | None = None) -> None:
         self._codex_catalogs: dict[Path, dict[str, set[str]]] = {}
+        self._recorder: WorkerModelRecorder | None = recorder
+
+    @cached_property
+    def _saved_worker_models(self) -> dict[WorkerModelKey, ObservedSessionModel]:
+        return _read_worker_models(_worker_models_path())
 
     @cached_property
     def _panes(self) -> dict[str, str]:
@@ -9663,9 +9750,6 @@ class SessionModelReader:
         if not pane:
             return ()
         try:
-            # Added cost: one screen read for each live session, at each status read that includes models.
-            # No cache holds the result, because /model and /effort change the footer at once.
-            # Measured on natedev on 2026-12-03: 1 ms to 4 ms for each read, 0.1 s to 0.3 s for 72 sessions.
             return herdr.Herdr(herdr.shared_session()).footer(pane, codex=codex)
         except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
             return ()
@@ -9692,25 +9776,71 @@ class SessionModelReader:
 
     def worker(self, home: Path, identity: str, kind: Literal["claude", "codex"], *,
                staff_pane: str = "", pid: int | None = None) -> SessionModel:
-        if kind == "codex":
-            shown = self.codex(home, identity, staff_pane=staff_pane)
-        else:
-            shown = self.claude(identity, staff_pane=staff_pane)
-        if isinstance(shown, ObservedSessionModel):
-            return shown
+        if self._recorder is None:
+            shown = (self.codex(home, identity, staff_pane=staff_pane) if kind == "codex"
+                     else self.claude(identity, staff_pane=staff_pane))
+            if isinstance(shown, ObservedSessionModel):
+                return shown
 
         pane = staff_pane or self._panes.get(identity, "")
-        arguments, started = self._worker_launch(identity, kind, pane, pid)
-        if isinstance(started, datetime):
-            live = (self._codex_transcript_model(home, identity, started) if kind == "codex"
-                    else self._claude_transcript_model(home, identity, started))
-            if isinstance(live, ObservedSessionModel):
-                return live
+        launch = self._worker_launch(identity, kind, pane, pid)
+        if launch is None:
+            return SessionModelUnknown()
+        key = WorkerModelKey(str(home), identity, kind, launch.pid, launch.started)
+        if self._recorder is not None:
+            self._recorder.observe(key)
+            return SessionModelUnknown()
+        if saved := self._saved_worker_models.get(key):
+            return saved
         worker_panes = cast(AccountPaneReader, cast(object, import_module("scripts.herdr.worker_panes")))
-        settings = worker_panes.kept_settings(models_registry.LaunchSettings(kind, "", "", ""), arguments)
+        settings = worker_panes.kept_settings(models_registry.LaunchSettings(kind, "", "", ""), launch.arguments)
         if _full_session_model(settings.model) and settings.effort in MODEL_EFFORTS:
             return ObservedSessionModel(settings.model, settings.effort)
         return SessionModelUnknown()
+
+    @staticmethod
+    def _worker_launch(identity: str, kind: Literal["claude", "codex"], pane: str,
+                       pid: int | None) -> WorkerModelLaunch | None:
+        from scripts.agents import pane_record
+        from scripts.herdr import herdr
+
+        if pane:
+            try:
+                launch = herdr.Herdr(herdr.shared_session()).foreground_launch(pane, kind)
+                if launch.process.current_identity == identity:
+                    return WorkerModelLaunch(launch.arguments, launch.pid, launch.process.started)
+            except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
+                pass
+        if pid is not None:
+            try:
+                process = herdr.native_process(pid, kind)
+                if process.current_identity == identity:
+                    arguments = pane_record.process_arguments(pid)
+                    if process_start.process_start(pid) == process_start.Started(process.started):
+                        return WorkerModelLaunch(arguments, pid, process.started)
+            except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
+                pass
+        return None
+
+
+class WorkerModelRecorder:
+    """Collect confirmed pairs during Herdr upkeep."""
+
+    def __init__(self) -> None:
+        self.models: dict[WorkerModelKey, ObservedSessionModel] = {}
+        self._codex_transcripts: dict[Path, list[tuple[str, Path]]] = {}
+
+    def observe(self, key: WorkerModelKey) -> None:
+        operation_deadline.check()
+        started = _session_started_at(key.pid, key.started)
+        if isinstance(started, datetime):
+            home = Path(key.home)
+            model = (self._codex_transcript_model(home, key.identity, started) if key.family == "codex"
+                     else self._claude_transcript_model(home, key.identity, started))
+            if isinstance(model, ObservedSessionModel):
+                self.models[key] = model
+            else:
+                _ = self.models.pop(key, None)
 
     @staticmethod
     def _claude_transcript_model(home: Path, identity: str, started: datetime) -> SessionModel:
@@ -9736,18 +9866,39 @@ class SessionModelReader:
                 _, model, effort = latest
                 if isinstance(effort, str) and effort in MODEL_EFFORTS:
                     return ObservedSessionModel(model, effort)
+        except TimeoutError:
+            raise
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
         return SessionModelUnknown()
 
     @staticmethod
-    def _codex_transcript_model(home: Path, identity: str, started: datetime) -> SessionModel:
-        """Find a model pair that agrees with later records from this launch."""
-        from scripts.production import worker_admission
+    def _codex_transcript_paths(root: Path) -> list[tuple[str, Path]]:
+        """Walk once and prefer plain transcripts over compressed copies."""
+        found: dict[str, str] = {}
+        for directory, folders, files in os.walk(root):
+            operation_deadline.check()
+            for name in (*folders, *files):
+                logical = name.removesuffix(".zst")
+                if logical.endswith(".jsonl"):
+                    path = os.path.join(directory, name)
+                    key = os.path.join(directory, logical)
+                    if name == logical:
+                        found[key] = path
+                    else:
+                        _ = found.setdefault(key, path)
+        return [(os.path.basename(key), Path(path)) for key, path in sorted(found.items(), key=lambda item: item[1])]
 
+    def _codex_transcript_model(self, home: Path, identity: str, started: datetime) -> SessionModel:
+        """Find a model pair that agrees with later records from this launch."""
         later_model, later_effort = "", ""
         try:
-            source = worker_admission.codex_transcript_source(identity, home)
+            if home not in self._codex_transcripts:
+                self._codex_transcripts[home] = [entry for folder in ("sessions", "archived_sessions")
+                                                 for entry in self._codex_transcript_paths(home / folder)]
+            suffix = f"{identity}.jsonl"
+            sources = (path for name, path in self._codex_transcripts[home] if name.endswith(suffix))
+            source = max(sources, key=lambda path: path.stat().st_mtime)
             with closing(_worker_transcript_records(source, started)) as records:
                 for _, row in records:
                     payload = _model_fields(row.get("payload"))
@@ -9771,33 +9922,11 @@ class SessionModelReader:
                         return ObservedSessionModel(model, effort)
                     later_model = later_model or model
                     later_effort = later_effort or effort
+        except TimeoutError:
+            raise
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
         return SessionModelUnknown()
-
-    @staticmethod
-    def _worker_launch(identity: str, kind: Literal["claude", "codex"], pane: str,
-                       pid: int | None) -> tuple[list[str], datetime | NoRunningSessionStart]:
-        from scripts.agents import pane_record
-        from scripts.herdr import herdr
-
-        if pane:
-            try:
-                launch = herdr.Herdr(herdr.shared_session()).foreground_launch(pane, kind)
-                if launch.process.current_identity == identity:
-                    return launch.arguments, _session_started_at(launch.pid, launch.process.started)
-            except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
-                pass
-        if pid is not None:
-            try:
-                process = herdr.native_process(pid, kind)
-                if process.current_identity == identity:
-                    arguments = pane_record.process_arguments(pid)
-                    if process_start.process_start(pid) == process_start.Started(process.started):
-                        return arguments, _session_started_at(pid, process.started)
-            except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
-                pass
-        return [], NoRunningSessionStart()
 
 
 @dataclass(frozen=True)
@@ -9843,6 +9972,7 @@ def _local_codex_processes() -> dict[str | int, CodexRoleProcess]:
     except (OSError, ValueError, subprocess.SubprocessError):
         observed.complete = False
         return observed
+    candidates: list[tuple[int, list[str], process_start.ProcessStart]] = []
     for process in processes.values():
         command = Path(process.command).name
         codex_candidate = command == "codex" or herdr.is_codex_process(process.arguments.split())
@@ -9859,32 +9989,35 @@ def _local_codex_processes() -> dict[str | int, CodexRoleProcess]:
             continue
         if not herdr.is_codex_process(arguments) or herdr.codex_managed_daemon(arguments):
             continue
-        observed.unreadable.add(process.pid)
-        try:
-            native = herdr.native_process(process.pid, "codex")
-            if not isinstance(native.identity, herdr.LaunchArgument):
-                observed.unreadable.remove(process.pid)
-                identity = native.current_identity
-                current = CodexRoleProcess(process.pid, activities.get(identity, "idle"), native.started)
-                if observed.setdefault(identity, current) != current:
-                    observed.duplicates.add(identity)
-                continue
-        except herdr.CodexPaneStarting:
-            pass
-        except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
+        candidates.append((process.pid, arguments, started))
+    with herdr.observed_process_candidates(frozenset(pid for pid, _, _ in candidates)):
+        for pid, arguments, started in candidates:
+            observed.unreadable.add(pid)
             try:
-                launch = herdr.codex_launch_identity(process.pid, "")
+                native = herdr.native_process(pid, "codex")
+                if not isinstance(native.identity, herdr.LaunchArgument):
+                    observed.unreadable.remove(pid)
+                    identity = native.current_identity
+                    current = CodexRoleProcess(pid, activities.get(identity, "idle"), native.started)
+                    if observed.setdefault(identity, current) != current:
+                        observed.duplicates.add(identity)
+                    continue
+            except herdr.CodexPaneStarting:
+                pass
             except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
-                continue
-            if isinstance(launch, herdr.CodexLaunchIdentityUnknown):
-                offset = 2 if Path(arguments[0]).name in {"node", "nodejs"} else 1
-                if (launch.reason.endswith(": unsupported subcommand")
-                        or arguments[offset:] in (["--help"], ["-h"], ["--version"], ["-V"])):
-                    observed.unreadable.remove(process.pid)
-            if not isinstance(launch, (herdr.LaunchArgument, herdr.StartingCodexPane)):
-                continue
-        if isinstance(started, process_start.Started):
-            observed[process.pid] = CodexRoleProcess(process.pid, "idle", started.start)
+                try:
+                    launch = herdr.codex_launch_identity(pid, "")
+                except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
+                    continue
+                if isinstance(launch, herdr.CodexLaunchIdentityUnknown):
+                    offset = 2 if Path(arguments[0]).name in {"node", "nodejs"} else 1
+                    if (launch.reason.endswith(": unsupported subcommand")
+                            or arguments[offset:] in (["--help"], ["-h"], ["--version"], ["-V"])):
+                        observed.unreadable.remove(pid)
+                if not isinstance(launch, (herdr.LaunchArgument, herdr.StartingCodexPane)):
+                    continue
+            if isinstance(started, process_start.Started):
+                observed[pid] = CodexRoleProcess(pid, "idle", started.start)
     return observed
 
 
@@ -9965,7 +10098,8 @@ def _moving_role_suffix(role: str, label: str, groups: GroupAccounts) -> str:
 
 @settings_report_scope()
 def _read_local_role_sessions(groups: GroupAccounts, *, include_workers: bool = True,
-                              include_models: bool = False, include_session_starts: bool = False) -> LocalRoleSessions:
+                              include_models: bool = False, include_session_starts: bool = False,
+                              worker_models: WorkerModelRecorder | None = None) -> LocalRoleSessions:
     """Read local membership, processes, and activity for counts and moves."""
     from scripts.herdr import herdr
 
@@ -9973,7 +10107,22 @@ def _read_local_role_sessions(groups: GroupAccounts, *, include_workers: bool = 
     with herdr.observation_snapshot():
         return _observed_role_sessions(groups, include_workers=include_workers, include_models=include_models,
                                        include_session_starts=include_session_starts,
-                                       model_reader=SessionModelReader())
+                                       model_reader=SessionModelReader(worker_models))
+
+
+def record_worker_models() -> None:
+    """Save model pairs for the local Accounts page during Herdr upkeep."""
+    path = _worker_models_path()
+    try:
+        boot = _worker_models_boot()
+        recorder = WorkerModelRecorder()
+        with role_map.stored_role_map():
+            _ = _read_local_role_sessions(GroupAccounts(), include_models=True, worker_models=recorder)
+        operation_deadline.check()
+        rows = [asdict(key) | asdict(model) for key, model in recorder.models.items()]
+        atomic_file.write_text_atomic(path, json.dumps({"boot": boot, "models": rows}) + "\n", new_file_mode=0o600)
+    except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+        print(f"accounts: worker models not saved: {error}", file=sys.stderr)
 
 
 def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, include_models: bool,
@@ -9985,6 +10134,8 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
 
     checked_at = datetime.now(timezone.utc)
     inputs = {sessions.sessions_dir(), pane_launch.record_directory()}
+    if include_models:
+        inputs.add(_worker_models_path())
     counts: dict[tuple[Path, str], dict[str, session_state.SessionState]] = {}
     models: dict[tuple[Path, str], ObservedSessionModel] = {}
     names: dict[tuple[Path, str], str] = {}
@@ -10193,7 +10344,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                 except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError):
                     environment = (launch["environment"] if launch is not None
                                    and pane_launch.reference_id(launch) == identity else {})
-                if isinstance(code_mode.resume_mode(named_staff, identity, environment, directory), staff.CodeMode):
+                if isinstance(code_mode.live_mode(named_staff, environment), staff.CodeMode):
                     live_code_mode_sessions.add((directory, identity))
             if role == "workers":
                 claude_workers[identity] = directory
@@ -10837,7 +10988,7 @@ def _routing_status_lines(entries: list[moves.JournalEntry], zone: tzinfo) -> li
     return ["Codex work routing:", *lines] if lines else []
 
 
-def _parser() -> argparse.ArgumentParser:
+def _parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action")
     _ = commands.add_parser("trust", help="trust configured folders in every Claude home")
@@ -10894,10 +11045,11 @@ def _parser() -> argparse.ArgumentParser:
     _ = next_add.add_argument("--at", dest="insertion", type=insertion, default=next_moves.AppendToGroup())
     _ = next_verbs.add_parser("list")
     next_remove = next_verbs.add_parser("remove")
-    _ = next_remove.add_argument("group", choices=(*CLAUDE_GROUPS, "workers"))
+    _ = next_remove.add_argument("next_remove_group", metavar="GROUP",
+                                 choices=(*CLAUDE_GROUPS, "workers", "profile-moves"))
     def position(text: str) -> next_moves.GroupPosition:
         return next_moves.GroupPosition(int(text))
-    _ = next_remove.add_argument("next_position", type=position)
+    _ = next_remove.add_argument("next_remove_key", metavar="POSITION_OR_KEY")
     next_move = next_verbs.add_parser("move")
     _ = next_move.add_argument("group", choices=(*CLAUDE_GROUPS, "workers"))
     _ = next_move.add_argument("next_position", type=position)
@@ -10976,7 +11128,7 @@ def _parser() -> argparse.ArgumentParser:
     burn_command = commands.add_parser("burn")
     _ = burn_command.add_argument("--since", required=True)
     _ = burn_command.add_argument("--until", default="")
-    return parser
+    return parser, next_remove
 
 
 def group_half_point_hold(group: ClaudeGroup, now: datetime, *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> next_moves.ResolvedHold:
@@ -11305,7 +11457,7 @@ def _run_one_queued_profile(argv: list[str]) -> int:
             print(result.stderr, end="", file=sys.stderr)
             return result.returncode
         return 0 if _apply_queued_profile_move(entry) else 1
-    except staff.StaffSlotBusy as error:
+    except (AccountNoteReadFailed, staff.StaffSlotBusy) as error:
         print(str(error), file=sys.stderr)
         return 1
     except (ValueError, staff.StaffRefused) as error:
@@ -11316,6 +11468,60 @@ def _run_one_queued_profile(argv: list[str]) -> int:
     except OSError as error:
         print(str(error), file=sys.stderr)
         return 1
+
+
+def _member_move_claim(argv: list[str]) -> int:
+    from scripts.production import staff
+
+    if not role_map.is_role_map_host():
+        return 2
+    match argv[1:]:
+        case ["finish", member, operation, generation] if generation.isdecimal() and moves.development_move_member(member):
+            if moves.finish_authority_member_move(staff.StaffId(member), operation, int(generation)):
+                print("finished")
+            return 0
+        case ["read", member, operation] if moves.development_move_member(member):
+            claim = moves.read_authority_group_claim(staff.StaffId(member), operation)
+            if claim is not None:
+                print(json.dumps({**asdict(claim.admission), "generation": claim.generation, "revision": claim.revision}))
+            return 0
+        case ["recover", member, identity] if moves.development_move_member(member):
+            print(json.dumps(_recovery_move_fields(staff.StaffId(member), identity)))
+            return 0
+        case _:
+            print("accounts: invalid member move claim request", file=sys.stderr)
+            return 2
+
+
+def _expire_test_group_pins(argv: list[str]) -> int:
+    from scripts.production import staff
+
+    match argv[1:]:
+        case ["units" | "showrunners" | "producers" as group, selection_id, *members]:
+            record_failure = members[:1] == ["--record-failure"]
+            if record_failure:
+                members = members[1:]
+            arguments = members
+            mode = moves.TestPinExpiryMode.CURRENT
+            if members[:1] == ["--stale"]:
+                mode = moves.TestPinExpiryMode.STALE
+                members = members[1:]
+            try:
+                before, members = _pin_expiry_arguments(members)
+                moves.expire_test_group_pins(group, selection_id,
+                    tuple(staff.StaffId(member) for member in members if moves.development_move_member(member)),
+                    mode=mode, before=before)
+                _test_pin_cleanup_log(selection_id).unlink(missing_ok=True)
+            except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as error:
+                message = (_test_pin_cleanup_failure(selection_id, [*argv[:3], *arguments], error) if record_failure
+                           else f"Test pin cleanup pending: {error}")
+                print(message, file=sys.stderr)
+                return 1
+            if mode is moves.TestPinExpiryMode.STALE:
+                print("Test pin cleanup complete.")
+            return 0
+        case _:
+            return 2
 
 
 @role_map.role_map_command
@@ -11330,55 +11536,9 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
     if argv[:1] in (["run-queued-profile"], ["next-profile-run"]):
         return _run_one_queued_profile(argv)
     if argv[:1] == ["member-move-claim"]:
-        from scripts.production import staff
-
-        if not role_map.is_role_map_host():
-            return 2
-        match argv[1:]:
-            case ["finish", member, operation, generation] if generation.isdecimal() and moves.development_move_member(member):
-                if moves.finish_authority_member_move(staff.StaffId(member), operation, int(generation)):
-                    print("finished")
-                return 0
-            case ["read", member, operation] if moves.development_move_member(member):
-                claim = moves.read_authority_group_claim(staff.StaffId(member), operation)
-                if claim is not None:
-                    print(json.dumps({**asdict(claim.admission), "generation": claim.generation, "revision": claim.revision}))
-                return 0
-            case ["recover", member, identity] if moves.development_move_member(member):
-                print(json.dumps(_recovery_move_fields(staff.StaffId(member), identity)))
-                return 0
-            case _:
-                print("accounts: invalid member move claim request", file=sys.stderr)
-                return 2
+        return _member_move_claim(argv)
     if argv[:1] == ["expire-test-group-pins"]:
-        from scripts.production import staff
-
-        match argv[1:]:
-            case ["units" | "showrunners" | "producers" as group, selection_id, *members]:
-                record_failure = members[:1] == ["--record-failure"]
-                if record_failure:
-                    members = members[1:]
-                arguments = members
-                mode = moves.TestPinExpiryMode.CURRENT
-                if members[:1] == ["--stale"]:
-                    mode = moves.TestPinExpiryMode.STALE
-                    members = members[1:]
-                try:
-                    before, members = _pin_expiry_arguments(members)
-                    moves.expire_test_group_pins(group, selection_id,
-                        tuple(staff.StaffId(member) for member in members if moves.development_move_member(member)),
-                        mode=mode, before=before)
-                    _test_pin_cleanup_log(selection_id).unlink(missing_ok=True)
-                except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as error:
-                    message = (_test_pin_cleanup_failure(selection_id, [*argv[:3], *arguments], error) if record_failure
-                               else f"Test pin cleanup pending: {error}")
-                    print(message, file=sys.stderr)
-                    return 1
-                if mode is moves.TestPinExpiryMode.STALE:
-                    print("Test pin cleanup complete.")
-                return 0
-            case _:
-                return 2
+        return _expire_test_group_pins(argv)
     if argv and argv[0] in {"member-pin-read", "member-pin-write", "member-pins-current"}:
         try:
             return _member_pin_command(argv)
@@ -11412,7 +11572,7 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
                 print("accounts: exec-prepared requires the agent family and program", file=sys.stderr)
                 return 2
     account_config = read_account_settings(account_config)
-    parser = _parser()
+    parser, next_remove_parser = _parser()
     options = cast(CommandLine, parser.parse_args(argv))
     if options.as_json and options.detail:
         parser.error("--json and --detail cannot be used together")
@@ -11491,11 +11651,23 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
                 _ = next_moves.add_next_move(options.group, options.percent, options.label,
                                              options.hold_mode, fallback_targets=tuple(options.fallback_targets),
                                              insertion=options.insertion, measure=options.measure)
-                print(next_moves.list_next_moves() if role_map.is_role_map_host()
+                print(next_moves.list_next_moves(include_set_aside=False) if role_map.is_role_map_host()
                       else f"added {options.group} account move")
             elif options.next_action == "remove":
-                next_moves.remove_next_move(options.group, options.next_position)
-                print(f"removed {options.group} {options.next_position.value}")
+                group = options.next_remove_group
+                key = options.next_remove_key
+                if group == "profile-moves":
+                    if not re.fullmatch(r"[0-9a-f]{64}", key):
+                        next_remove_parser.error("use a profile row key from next list")
+                    next_moves.remove_set_aside_profile(key)
+                else:
+                    try:
+                        position = next_moves.GroupPosition(int(key))
+                    except ValueError:
+                        next_remove_parser.error("position must be a positive integer")
+                    next_moves.remove_next_move(group, position)
+                    key = str(position.value)
+                print(f"removed {group} {key}")
             elif options.next_action == "move":
                 next_moves.move_next_move(options.group, options.next_position, options.next_destination)
                 print(f"moved {options.group} {options.next_position.value} to {options.next_destination.value}")

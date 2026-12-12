@@ -40,6 +40,7 @@ from scripts.copies.copies_test_support import (
 from scripts.build_queue import step_estimator
 from scripts.mac_test import eligibility, offload
 from scripts.direct.verify_mac_offload_test_support import VerifyMacOffloadFixture, reap
+from scripts.direct.verify_machine_pin_test_support import machine_pin, pinned_command
 from scripts.direct.wait_for_test_state import wait_for_pid, wait_until
 from scripts.lib import build_folders, build_copies, conf, copy_record, nix_env
 from scripts.build_queue.admission_jobs import StepJob
@@ -855,6 +856,7 @@ placement_once
         gate = self.root / "gate.py"
         _ = gate.write_text(GATE_COMMAND)
         verify = str(CHECKOUT / "scripts/direct/verify.sh")
+        environment.update(machine_pin(("--local", "fixture"))[1])
         with locked_environment({**os.environ, **environment}, self.queue.loop_access):
             gate_process = self.start((sys.executable, str(gate), "--tests-only"))
             gate_copy = Path(self.next_step(gate_process)["cwd"])
@@ -863,7 +865,7 @@ placement_once
             _ = self.queue.run_pass()
             first_request = len(self.requests)
             first_reply = len(self.replies)
-            step = self.start(("bash", verify, "check", "sample", "--local", "fixture"))
+            step = self.start(("bash", verify, "check", "sample"))
             wait_until(lambda: step.poll() is not None or any(memory_pressure_wait(reply)
                        or isinstance(reply, wire.LocalPlacementGranted) for reply in self.replies[first_reply:]),
                        self.root, processes=(step,))
@@ -1162,19 +1164,20 @@ placement_once
             capacity_command = ("env", f"PYTHONPATH={CHECKOUT}", sys.executable, str(capacity_caller), str(endpoint), str(caller),
                                 source_key, str(tools.root))
             caller_environment = {**os.environ, "NUMBERED_COPY_TEST_CALLER": str(caller), "UNIT_RUN_DIR": str(board),
-                                  "VERIFY_SCRIPT": verify, "TMPDIR": str(temporary)}
+                                  "VERIFY_SCRIPT": verify, "TMPDIR": str(temporary),
+                                  **machine_pin(("--local", "fixture"))[1]}
             if variant == "capacity":
                 process = subprocess.Popen(capacity_command,
                     cwd=tools.root, env=caller_environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 self.processes.append(process)
                 return process
             if variant == "mac":
-                remote = 'bash "$VERIFY_SCRIPT" test sample --mac fixture --no-cache'
-                local = 'exec bash "$VERIFY_SCRIPT" test sample --local fixture --no-cache'
+                remote = shlex.join(pinned_command(("--mac", "fixture"))) + ' bash "$VERIFY_SCRIPT" test sample --no-cache'
+                local = "exec " + shlex.join(pinned_command(("--local", "fixture"))) + ' bash "$VERIFY_SCRIPT" test sample --no-cache'
                 command = ("bash", "-c", remote + " && " + local)
                 options = ()
             else:
-                command = ("bash", verify, "test", "sample", "--local", "fixture", "--no-cache")
+                command = ("bash", verify, "test", "sample", "--no-cache")
                 options = ()
                 if variant == "env":
                     command = ("env", "MODE=ci", *command)
@@ -1317,7 +1320,8 @@ placement_once
             ''').strip()
         _ = cargo.write_text(cargo.read_text().replace('if arguments[:2] == ["nextest", "run"]:', pause))
         tree = copies.git(tools.root, "rev-parse", "HEAD^{tree}").decode().strip()
-        verify_command = ("bash", str(CHECKOUT / "scripts/direct/verify.sh"), "test", "sample", "--local", "fixture")
+        verify_command = ("bash", str(CHECKOUT / "scripts/direct/verify.sh"), "test", "sample")
+        environment.update(machine_pin(("--local", "fixture"))[1])
         with (mock.patch.dict(os.environ, environment),
               socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener):
             listener.bind(str(endpoint))
@@ -1432,7 +1436,7 @@ placement_once
         verify = str(CHECKOUT / "scripts/direct/verify.sh")
         asset = "target/doc/sample/index.html"
         with mock.patch.dict(os.environ, environment):
-            process = self.start(("bash", "-c", 'exec bash "$1" doc sample --local fixture', "verify-doc", verify),
+            process = self.start(("bash", "-c", 'exec bash "$1" doc sample', "verify-doc", verify),
                                  "--publish", asset)
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, 0, output + errors)
@@ -1449,8 +1453,9 @@ placement_once
         tools = self.verify_source()
         environment = self.verify_run_environment(tools)
         environment["UNIT_DETACHED_RUN"] = "1"
+        environment.update(machine_pin(("--local", "fixture"))[1])
         verify = str(CHECKOUT / "scripts/direct/verify.sh")
-        command = 'printf "edited\\n" > "$2" && exec bash "$1" doc sample --local fixture'
+        command = 'printf "edited\\n" > "$2" && exec bash "$1" doc sample'
         for edited in ("src/lib.rs", "src/untracked.rs"):
             with self.subTest(edited=edited), mock.patch.dict(os.environ, environment):
                 process = self.start(("bash", "-c", command, "verify-doc", verify, edited))
@@ -1466,10 +1471,11 @@ placement_once
         tools = self.verify_source()
         environment = self.verify_run_environment(tools)
         environment["UNIT_DETACHED_RUN"] = "1"
+        environment.update(machine_pin(("--local", "fixture"))[1])
         applied = "pub fn applied() {}\n"
         _ = (tools.root / "src/lib.rs").write_text(applied)
         verify = str(CHECKOUT / "scripts/direct/verify.sh")
-        command = 'touch target/ignored && exec bash "$1" doc sample --local fixture'
+        command = 'touch target/ignored && exec bash "$1" doc sample'
         with mock.patch.dict(os.environ, environment):
             process = self.start(("bash", "-c", command, "verify-doc", verify),
                                  "--apply-uncommitted", str(tools.root))
@@ -1485,9 +1491,10 @@ placement_once
         tools = self.verify_source()
         environment = self.verify_run_environment(tools)
         environment["UNIT_DETACHED_RUN"] = "1"
+        environment.update(machine_pin(("--local", "fixture"))[1])
         verify = str(CHECKOUT / "scripts/direct/verify.sh")
         command = ('git update-index --assume-unchanged -- src/lib.rs && '
-                   + 'printf "edited\\n" > src/lib.rs && exec bash "$1" doc sample --local fixture')
+                   + 'printf "edited\\n" > src/lib.rs && exec bash "$1" doc sample')
         with mock.patch.dict(os.environ, environment):
             process = self.start(("bash", "-c", command, "verify-doc", verify))
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
@@ -1502,6 +1509,7 @@ placement_once
         tools = self.verify_source()
         environment = self.verify_run_environment(tools)
         environment["UNIT_DETACHED_RUN"] = "1"
+        environment.update(machine_pin(("--local", "fixture"))[1])
         cargo = tools.bin_directory / "cargo"
         heading = 'if arguments[:2] == ["nextest", "--version"]:'
         program = cargo.read_text()
@@ -1515,7 +1523,7 @@ placement_once
 
         verify = str(CHECKOUT / "scripts/direct/verify.sh")
         with mock.patch.dict(os.environ, environment):
-            process = self.start(("bash", "-c", 'exec bash "$1" doc sample --local fixture', "verify-doc", verify))
+            process = self.start(("bash", "-c", 'exec bash "$1" doc sample', "verify-doc", verify))
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, 77, output + errors)
         self.assertIn("verify.sh: the prepared copy changed during the build. No doc pass was recorded.",
@@ -1693,12 +1701,13 @@ placement_once
                     continue
                 observed = self.root / f"remote-{scenario}.json"
                 ready = self.root / f"remote-{scenario}-ready"
-                words = ("bash", str(verify), "check", "sample", "--target", "mac")
-                case_environment = {**environment, "VERIFY_MAC_RUNNER": str(parser_runner),
+                words = ("bash", str(verify), "check", "sample")
+                case_environment = {**environment, **machine_pin(("--target", "mac"))[1],
+                                    "VERIFY_MAC_RUNNER": str(parser_runner),
                                     "TEST_REMOTE_SOURCE": str(observed), "COPY_ORDER_CHECK": str(started),
                                     "TEST_RUNNER_MAC": "passed", "TEST_RUNNER_STATUS": "0"}
                 if scenario == "retry":
-                    words = words[:-2]
+                    case_environment.update(machine_pin(())[1])
                     startup = self.root / f"{scenario}-verify-startup.sh"
                     commands = [
                         f'if [[ "$0" == {shlex.quote(str(verify))} && "$PWD" == "${{COPIES_STEP_SOURCE:-}}" ]]; then',
@@ -1804,9 +1813,10 @@ placement_once
         source_key = treekey.committed_tree_key(copies.git(tools.root, "rev-parse", "HEAD^{tree}").strip())
         cases: tuple[tuple[tuple[str, ...], placement.HostSelection, target_config.StepRoute], ...] = (
             (("check", "sample"), placement.ConfiguredOrder(), target_config.ANY_ELIGIBLE_TARGET),
-            (("build", "sample", "--target", "mac"), placement.PinnedHost("mac"), target_config.PinnedTarget("mac")),
+            # List 2602: the fixture's producer pin stands in for each old machine flag; a Mac pin is a Mac-only run.
+            (("build", "sample", "--target", "mac"), placement.MacOnlyHost(), target_config.MAC_ONLY),
             (("test", "sample", "--local", "requires Linux eventfd"), placement.ConfiguredOrder(),
-                target_config.LocalRequired("requires Linux eventfd")),
+                target_config.LocalRequired("producer fixture producer: requires Linux eventfd")),
             (("test", "sample", "--mac", "requires AppKit"), placement.MacOnlyHost(), target_config.MAC_ONLY),
             (("lint", "sample"), placement.ConfiguredOrder(), target_config.WRITES_TREE),
             (("doc", "sample"), placement.ConfiguredOrder(), target_config.ANY_ELIGIBLE_TARGET),
@@ -1820,8 +1830,9 @@ placement_once
                     "BUILDLOG_FIRST_STEP_PID": str(os.getpid()), "BUILDLOG_FIRST_STEP_EPISODE": episode,
                     "BUILDLOG_FIRST_STEP_SINCE": str(since), "ADMISSION_SOCKET": str(self.queue.socket_path)}
                 started = time.monotonic()
-                result = subprocess.run(["bash", str(CHECKOUT / "scripts/direct/verify.sh"), *arguments],
-                    cwd=tools.root, env=environment, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+                words, pin = machine_pin(arguments)
+                result = subprocess.run(["bash", str(CHECKOUT / "scripts/direct/verify.sh"), *words],
+                    cwd=tools.root, env={**environment, **pin}, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
                 elapsed = time.monotonic() - started
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 request = wire.parse_request(request_file.read_text())
@@ -1838,8 +1849,9 @@ placement_once
                 assert isinstance(request.local, wire.LocalAdmissionContext)
                 self.assertEqual(request.local.argv, request.constraints.command)
                 self.assertFalse((tools.root / "build").exists())
-                self.assertTrue(all(isinstance(request, wire.BuildHistoryRequest) for request in self.requests),
-                    self.requests)
+                # verify.sh also asks the queue for the producer's pin (List 2602).
+                self.assertTrue(all(isinstance(request, (wire.BuildHistoryRequest, wire.MachinePinRequest))
+                                    for request in self.requests), self.requests)
                 print(f"verify {arguments[0]} startup to its first placement request: {elapsed:.3f} s")
         self.assertTrue(tools.cargo_events())
         self.assertTrue(all(event["args"][0] == "metadata" or "--version" in event["args"]

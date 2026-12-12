@@ -33,6 +33,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from scripts.agents import detached_run_record
 from scripts.alerts import switch
 from scripts.lib.process_failure import failure_detail
+from scripts.lib.process_lineage import (
+    ProcessIdentity as ProcessIdentity, caller_processes as caller_processes, process_start_time as process_start_time,
+)
 from scripts.lib.user_zone import user_zone
 from scripts.build_hold import owning_session as session_owner
 from scripts.build_hold import override_guard
@@ -349,22 +352,6 @@ class Quiet:
 @dataclass(frozen=True)
 class Busy:
     reasons: tuple[str, ...]
-
-
-def process_start_time(pid: int, proc_root: Path = PROC_ROOT) -> str:
-    if pid <= 0:
-        return ""
-    try:
-        fields = (proc_root / str(pid) / "stat").read_text(encoding="utf-8", errors="replace").rsplit(")", 1)[1].split()
-        return fields[19] if fields[0] != "Z" else ""
-    except (OSError, IndexError):
-        return ""
-
-
-@dataclass(frozen=True)
-class ProcessIdentity:
-    pid: int
-    start_time: str
 
 
 @dataclass(frozen=True)
@@ -883,28 +870,6 @@ def home_holds(directory: Path) -> HomeHolds:
     if isinstance(holders, NoHolders):
         return HomeHolds(())
     return HomeHolds(holders.holders)
-
-
-def caller_processes(proc_root: Path, pid: int) -> frozenset[ProcessIdentity]:
-    """Read the caller and its live ancestors without scanning other processes."""
-    lineage: set[ProcessIdentity] = set()
-    seen: set[int] = set()
-    child_start = float("inf")
-    while pid > 0 and pid not in seen:
-        seen.add(pid)
-        try:
-            fields = (proc_root / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()
-            start = fields[19]
-            if fields[0] == "Z" or int(start) > child_start:
-                break
-            identity = ProcessIdentity(pid, start)
-            if process_start_time(pid, proc_root) != start:
-                break
-            lineage.add(identity)
-            pid, child_start = int(fields[1]), int(start)
-        except (OSError, ValueError, IndexError):
-            break
-    return frozenset(lineage)
 
 
 def release_eta_text(release: ReleaseEta) -> str:
@@ -1499,12 +1464,6 @@ def recorded_releases(held: ReleaseLockHeld) -> list[RecordedRelease]:
 def release_records_for_change(held: ReleaseLockHeld) -> ReleaseRecordsForChange:
     """Read releases under the lock, preserving damaged pending records and continuing."""
     held.require()
-    # Migrate old receipts once; later releases read only one receipt per holder.
-    for path in [release_directory() / "completed-release.json",
-                 *sorted((release_directory() / "releases").glob("*/completed-release.json"))]:
-        intent = read_release_intent(path)
-        if not isinstance(intent, NoReleaseIntent):
-            complete_release_record(held, RecordedRelease(path, intent, "completed"))
     records: list[RecordedRelease] = []
     set_aside: list[DamagedRecordSetAside] = []
     for state in ("pending", "completed"):

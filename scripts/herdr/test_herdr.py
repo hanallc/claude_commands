@@ -389,6 +389,31 @@ class NativePaneSessionTests(StaffTestCase):
                     _ = herdr.native_process(998077, "codex")
                 birth.assert_not_called()
 
+    def test_observed_process_candidates_limit_one_scan_and_keep_the_pid_fallback(self) -> None:
+        placement = herdr.UnprovedHerdrPlacement("pane cannot be proved")
+        pids = frozenset({41, 42})
+        with (herdr.observation_snapshot(), herdr.observed_process_candidates(pids),
+              patch.object(herdr, "herdr_places", return_value=herdr.HerdrProcessPlacements({41: placement})) as scan,
+              patch.object(herdr, "herdr_place_of", return_value=placement) as fallback):
+            for pid in (41, 42, 42):
+                with self.assertRaisesRegex(ValueError, placement.reason):
+                    _ = herdr.native_process(pid, "codex")
+        scan.assert_called_once_with(pids, include_unplaced=True)
+        fallback.assert_called_once_with(42)
+
+    def test_candidate_pane_process_read_requests_only_its_pane(self) -> None:
+        with (patch.object(herdr, "herdr_binary", return_value="herdr"),
+              patch.dict(os.environ, {"HERDR_BIN": ""}), herdr.observation_snapshot(),
+              herdr.observed_process_candidates(frozenset({41}))):
+            client = herdr.Herdr("fixture")
+            info = {"shell_pid": 40}
+            with (patch.object(client, "socket_request", return_value={"process_info": info}) as request,
+                  patch.object(client, "run", side_effect=AssertionError("use the selected pane socket"))):
+                for _ in range(2):
+                    reply = client.result("pane", "process-info", "--pane", "one")
+                    self.assertEqual(reply["process_info"], info)
+        request.assert_called_once_with("pane.process_info", pane_id="one")
+
     def test_codex_native_process_refuses_an_unheld_thread_from_environment(self) -> None:
         identity = fixture_runtime_id("unheld-thread")
         proc = self.root / "unheld-proc"
@@ -4658,6 +4683,34 @@ class HerdrTests(unittest.TestCase):
               patch.object(client, "run", side_effect=run)):
             yield commands
 
+    def test_observed_footer_reads_live_socket_text_and_falls_back_to_the_cli(self) -> None:
+        client = self.herdr
+        first = "›\n\n  gpt-6.2-astra xhigh"
+        updated = "›\n\n  gpt-6.2-sol medium"
+        with (patch.dict(os.environ), patch.object(client, "socket_request", side_effect=[
+                {"read": {"text": first}}, {"read": {"text": updated}}, OSError("socket unavailable")]) as request,
+              patch.object(client, "run", return_value=updated) as cli, herdr.observation_snapshot()):
+            _ = os.environ.pop("HERDR_BIN", None)
+            self.assertIn("  gpt-6.2-astra xhigh", client.footer("w1:p1", codex=True))
+            self.assertIn("  gpt-6.2-sol medium", client.footer("w1:p1", codex=True))
+            cli.assert_not_called()
+            self.assertIn("  gpt-6.2-sol medium", client.footer("w1:p1", codex=True))
+        request.assert_called_with("pane.read", pane_id="w1:p1", source="detection")
+        cli.assert_called_once_with("pane", "read", "w1:p1", "--source", "detection")
+
+    def test_report_lists_use_the_socket_and_keep_the_cli_fallback(self) -> None:
+        client = self.herdr
+        panes = {"panes": [{"pane_id": "w1:p1"}]}
+        agents = {"agents": [{"pane_id": "w1:p1", "agent": "codex"}]}
+        with (patch.dict(os.environ, {"HERDR_BIN": ""}), herdr.observation_snapshot(),
+              patch.object(client, "socket_request", side_effect=[panes, {"agents": None}]) as request,
+              patch.object(client, "run", return_value=json.dumps({"result": agents})) as cli):
+            for _ in range(2):
+                self.assertEqual(client.result("pane", "list"), panes)
+                self.assertEqual(client.result("agent", "list"), agents)
+        self.assertEqual(request.call_args_list, [call("pane.list"), call("agent.list")])
+        cli.assert_called_once_with("agent", "list")
+
     def test_codex_clone_reads_the_footer_below_a_short_draft(self) -> None:
         from scripts.agents import clone_session
         from scripts.lib import models_registry
@@ -7120,6 +7173,20 @@ class HerdrTests(unittest.TestCase):
                 self.assertEqual(herdr.herdr_places().placements, expected)
                 self.assertEqual([command for command in self.commands() if command[2:4] == ["pane", "list"]],
                                  [["--session", "writing", "pane", "list"]])
+
+    def test_unplaced_candidates_do_not_trigger_handoff_shell_reads(self) -> None:
+        server = self.process(30, 1, ["herdr", "server"], {})
+        self.unix_socket(self.root / "config/herdr/sessions/writing/herdr.sock", 100)
+        self.socket_fd(server, 100)
+        _ = self.process(11, 30, ["codex"], {"HERDR_PANE_ID": "w1:p1"})
+        outside = self.process(12, 1, ["codex"], {})
+        for process in (server, outside):
+            _ = (process / "cgroup").write_text("0::/user.slice/session-7.scope\n")
+        self.configure(["--session", "writing", "pane", "list"],
+                       json.dumps({"result": {"panes": [{"pane_id": "w1:p1"}]}}))
+        with patch.object(herdr, "_pane_shell_pids", side_effect=AssertionError("no handoff search")):
+            observed = herdr.herdr_places({11, 12}, include_unplaced=True)
+        self.assertEqual(observed.placements, {11: herdr.HerdrPlace("writing", "w1:p1"), 12: herdr.NotInHerdr()})
 
     def test_process_sessions_without_scope_reads_does_not_read_the_agent_slice(self) -> None:
         server = self.process(30, 1, ["herdr", "server"], {})
@@ -10171,10 +10238,14 @@ class SavedLayoutTests(unittest.TestCase):
         tab = next(tab for tab in client.tabs if tab["label"] == "roles")
         _ = client.run("tab", "rename", tab["tab_id"], renamed.name)
         client.label_pane(tab["pane_id"], renamed.name)
-        with patch.object(herdr, "shared_session", return_value="fixture"), patch.object(herdr, "Herdr", return_value=client):
+        with (patch.object(herdr, "shared_session", return_value="fixture"),
+              patch.object(herdr, "Herdr", return_value=client),
+              patch.object(herdr, "_record_worker_models") as record_models):
             herdr.save_shared_layout({"other"})
             self.assertEqual(herdr.saved_layout("fixture"), saved_before)
+            record_models.assert_not_called()
             herdr.save_shared_layout({"fixture", "other"})
+            record_models.assert_called_once_with()
         saved = {space["name"]: [tab["staff_id"] for tab in space["tabs"]]
                  for space in herdr.saved_layout("fixture")["workspaces"]}
         self.assertEqual(saved["sdlc"], layout_row_ids(["sdlc", "design"]))

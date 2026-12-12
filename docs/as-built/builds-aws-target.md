@@ -947,6 +947,10 @@ The flag is `gate.py --outside-daily-limit "<his words>"`; the words must not be
 The marked run can start when the day is at its limit.
 The monthly limit still counts the run.
 `merge_checkpoint.py` takes the same flag for a merge run: a single run, a `--batch` run or a `--from-child` hand-off (List 1095).
+`land_queue.py run-group <id>` takes the same flag for a group run, and a code reload of the run keeps the words (List 2683).
+Only a production named in `outside_daily_limit_productions` of `config/merge_checkpoint.conf` can use it. With no key, no production can.
+Each use needs `--approved-by <production>`: the showrunner of the group's production approves it.
+The group record saves the words, the approver and the time of each use before the run starts.
 It adds the flag and the words to each Merge tests command, so each gate, rerun, base check, batch probe and bump gate of the run carries them.
 Each Merge tests entry must be gate.py; if one is not, the run stops before any merge.
 
@@ -1941,10 +1945,11 @@ The Hana route reads the kind and cap from `needs.hana-gpu.*` and `cap.hana-gpu.
 If the live file lacks either key, the route uses the tested checkout's value.
 Each route chooses the cheapest live Spot offer within the cap of its lane.
 
-Run `verify.sh` with `--target hana-gpu` from the Hana checkout.
+A producer pins the run to hana-gpu with `admission_client.py allow-machine <member> hana-gpu --until <HH:MM> "<reason>"`.
+Then the member runs `verify.sh` from the Hana checkout.
 
 ```sh
-~/.claude/scripts/direct/verify.sh test hana_mimesis_tools --test shader_variants --target hana-gpu
+~/.claude/scripts/direct/verify.sh test hana_mimesis_tools --test shader_variants
 ```
 
 The target accepts the repository in `hana_gpu_repository`.
@@ -2007,7 +2012,7 @@ The GPU guest uses the G and VT Spot quota.
 The worker uses the selected nextest profile.
 The test step also accepts features and `--run-ignored only`.
 The command selects the tests that the box runs.
-`verify.sh test --target hana-gpu` omits the implicit workspace dev features.
+`verify.sh test` on a hana-gpu pin omits the implicit workspace dev features.
 The box checks that nextest reports a pass for each selected test across all test binaries.
 Plain test calls can pass with a warning if nextest selects no tests.
 The request carries the configured test environment to the nextest command on the box.

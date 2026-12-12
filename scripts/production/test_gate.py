@@ -1001,7 +1001,10 @@ class DirectGatePlacementTests(unittest.TestCase):
         (source / script).parent.mkdir(parents=True, exist_ok=True)
         # Keep the fixture launcher out of the placement source key.
         _ = (source / ".git/info/exclude").write_text(f"/{script}\n")
+        repository = Path(__file__).resolve().parents[2]
         _ = (source / script).write_text(dedent(f"""\
+            import sys
+            sys.path.insert(0, {str(repository)!r})
             from scripts.production.gate_handoff_test_support import run_affected_gate_fixture
 
             raise SystemExit(run_affected_gate_fixture(
@@ -1010,9 +1013,7 @@ class DirectGatePlacementTests(unittest.TestCase):
         events = source / GATE_EVENTS
         events.unlink(missing_ok=True)
         command = [sys.executable, "-B", script, *arguments]
-        repository = Path(__file__).resolve().parents[2]
-        with (mock.patch.dict(os.environ, {"PYTHONPATH": str(repository)}),
-              mock.patch.object(copies, "caller_owner", return_value="fixture"),
+        with (mock.patch.object(copies, "caller_owner", return_value="fixture"),
               mock.patch.object(copies, "requested_source", return_value=nullcontext(source)),
               mock.patch.object(copies, "standing", return_value=nullcontext(source)),
               tempfile.TemporaryFile(mode="w+") as diagnostic, redirect_stderr(diagnostic)):

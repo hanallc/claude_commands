@@ -63,7 +63,8 @@ class RegistrationTests(RegistrationFixture):
         asker = members.by_id(self.owner_id)
         assert asker is not None
         draft = registration.RefusalQuestion(identity, "Archive the draft", "mv draft archive",
-                                             "The command needs approval.", "Keep the draft.", ())
+                                             "The command needs approval.", "Keep the draft.", (),
+                                             "Where should the draft go?")
         moment = datetime(2026, 12, 5, tzinfo=timezone.utc)
         folder = record_store.default_question_folder(self.owner_id)
         folder.mkdir(parents=True, exist_ok=True)
@@ -125,7 +126,7 @@ class RegistrationTests(RegistrationFixture):
         stored = registration.read_question_record(record.path, record.owner).item.get("studio_filing_error", "")
         with (mock.patch.object(refused_actions, "retry_minutes", return_value=1),
               mock.patch.object(refused_actions, "filing_failure_limit", return_value=3)):
-            expected = ('<p role="status">This question is not ready to answer yet. ' +
+            expected = ('<p role="status">Studio could not add this question. ' +
                         'Another process holds a lock. It is tried again each minute.</p>')
             self.assertEqual(for_you_page.question_link(row), expected)
             saved = replace(row, studio_filing_error=registration.StudioFilingReason(stored))

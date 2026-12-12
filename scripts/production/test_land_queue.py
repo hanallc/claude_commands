@@ -6,6 +6,7 @@ import io
 import json
 import os
 import shlex
+import sys
 import tempfile
 import unittest
 from collections.abc import Generator
@@ -1292,6 +1293,56 @@ class LandQueueTests(unittest.TestCase):
         self.assertEqual(results[second.commit]["state"], "stopped")
         self.assertEqual(results[second.commit].get("group_id"), group.group_id)
         self.assertNotIn("send first:", output)
+
+    _WORDS: str = "nate Dec 1: linus merge runs can pass the daily limit"
+
+    def _daily_limit_group(self, productions: str) -> merge_group_record.GroupRecord:
+        self._private_list()
+        _ = write_config_fixture(self.root / "config" / "merge_checkpoint.conf",
+                                 f"outside_daily_limit_productions={productions}\n")
+        self._add_approved("first l1", "a" * 40)
+        return self._claim()
+
+    def _run_group_with_words(self, group: merge_group_record.GroupRecord, *approval: str
+                              ) -> tuple[tuple[int, str, str], Mock]:
+        with patch.object(merge_checkpoint, "batch_requests", side_effect=production_doc.Refusal("Stop here")) as read:
+            result = self.run_line("run-group", group.group_id, "--outside-daily-limit", self._WORDS, *approval)
+        return result, read
+
+    def test_run_group_passes_the_approved_daily_limit_words_and_records_them(self) -> None:
+        group = self._daily_limit_group("example")
+        (status, _, _), read = self._run_group_with_words(group, "--approved-by", "example")
+        self.assertEqual(status, 1)
+        self.assertEqual(read.call_args.args[2], self._WORDS)
+        use, = merge_group_record.load(group.group_id).daily_limit_uses
+        self.assertEqual((use.words, use.approved_by), (self._WORDS, "example"))
+
+    def test_run_group_refuses_the_daily_limit_words_for_another_production(self) -> None:
+        group = self._daily_limit_group("linus")
+        (status, _, error), read = self._run_group_with_words(group, "--approved-by", "example")
+        self.assertEqual(status, 1)
+        self.assertIn("only to a merge group of linus", error)
+        read.assert_not_called()
+        self.assertEqual(merge_group_record.load(group.group_id).daily_limit_uses, ())
+
+    def test_run_group_refuses_the_daily_limit_words_without_the_showrunner_approval(self) -> None:
+        group = self._daily_limit_group("example")
+        for approval in ((), ("--approved-by", "bob")):
+            with self.subTest(approval=approval):
+                (status, _, error), read = self._run_group_with_words(group, *approval)
+                self.assertEqual(status, 1)
+                self.assertIn("--approved-by example", error)
+                read.assert_not_called()
+        self.assertEqual(merge_group_record.load(group.group_id).daily_limit_uses, ())
+
+    def test_a_reloaded_run_group_keeps_the_daily_limit_words(self) -> None:
+        words = "nate Dec 1: linus merge runs can pass the daily limit"
+        merge_fd, code_fd = os.pipe()
+        with (patch.object(sys, "argv", ["land_queue.py", "run-group", "g-1", "--outside-daily-limit", words]),
+              patch.object(land_queue, "run_claim", return_value=0) as run):
+            self.assertEqual(merge_checkpoint._resume_reloaded_group(  # pyright: ignore[reportPrivateUsage]
+                f"g-1 {merge_fd} {code_fd}"), 0)
+        self.assertEqual(run.call_args.kwargs["daily_limit_words"], words)
 
     def test_run_group_releases_an_unstarted_claim_after_input_refusal(self) -> None:
         self._private_list()

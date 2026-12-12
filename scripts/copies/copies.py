@@ -61,6 +61,7 @@ from scripts.production.staff import CopyOwner, RoleCopyOwner, StaffCopyOwner, S
 from scripts.lib.build_steps import (
     GATE_PRELAUNCH_REFUSED_STATUS, GATE_SCRIPTS,
     TYPE_CHECK_BRANCH, OtherCommand, StepJob, VerifyCommand, build_call_arguments, command_job, command_program,
+    current_command_job,
     parse_command_program, read_step_names, type_check_command, verify_command,
 )
 from scripts.lib.conf import UseConfiguredValue
@@ -2150,7 +2151,7 @@ def _command_copy(
     from scripts.build_queue import admission_client, admission_records, first_step
     from scripts.build_targets.gate_targets import uses_parent_reservation
 
-    job = command_job(command)
+    job = current_command_job(command)
     label = step or (job.step if isinstance(job, StepJob) else "")
     named = gate_targets is not None and bool(gate_targets.names)
     try:

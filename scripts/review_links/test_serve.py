@@ -11924,7 +11924,9 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(cache.get().version, retained.version)
             response = self.request(path)
         self.assertEqual(response.status, 200, response.body[-1000:])
-        self.assertEqual(response.body.count(b'value="answer"'), 1)
+        self.assertEqual(len(re.findall(rb'<form\b[^>]*\sdata-review-form(?=[\s>])', response.body)), 1)
+        answers = re.findall(rb'<button\b[^>]*\svalue="answer"[^>]*\sdata-refusal-answer="([^"]+)"', response.body)
+        self.assertEqual(answers, [b"Move it", b"Keep it"])
         self.assertNotEqual(cache.get().version, retained.version)
         self.assertEqual(response.headers["x-review-version"], cache.get().version)
 
@@ -12353,6 +12355,38 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(retry.args[0], row.item.owner)
         self.assertIn(words, cast(str, retry.args[2]))
         self.assertEqual(case.status.slots(delivery.page, delivery.row).intents(), ())
+
+    def test_held_studio_answer_returns_its_save_receipt_before_delivery(self) -> None:
+        case, key, row = self.filed_studio_team_question()
+        data = self.server.review_cache.get().body(key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=row.key)
+        shown = re.search(rb'name="revision" value="([^"]+)"', data)
+        assert shown is not None
+        body = case.body(key, "answer", "Use the wide layout.") + "&" + urlencode({"revision": shown[1].decode()})
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
+        sending, release = threading.Event(), threading.Event()
+
+        def send_answer(*_args: object, **_kwargs: object) -> str:
+            sending.set()
+            return "sent" if release.wait(5) else "pending"
+
+        with patch.object(change_page, "send_to_staff", side_effect=send_answer) as send:
+            status, marker, held = self.held_http("POST", review_page.PAGE_PATH, body.encode(), headers={
+                "Content-Type": "application/x-www-form-urlencoded", send_hold.HOLD_HEADER: "1",
+                review_page.DELIVERY_RESULT_HEADER: "studio-answer"})
+            self.assertEqual((status, marker), (202, "held"), held)
+            send.assert_not_called()
+            endpoint = f"{send_hold.HOLD_PATH}/{held['hold']}"
+            try:
+                self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+                status, _, reply = self.held_http("GET", endpoint)
+                self.assertEqual(status, 200, reply)
+                self.assertIs(reply.get("words_saved"), True)
+                self.assertEqual(reply.get("words_delivery"), "pending")
+                self.assertTrue(sending.wait(2))
+                self.assertEqual(self.held_http("GET", endpoint)[2], reply)
+            finally:
+                release.set()
+        send.assert_called_once()
 
     def test_studio_answer_retries_when_the_team_record_write_fails(self) -> None:
         case, key, row = self.filed_studio_team_question()
@@ -13728,7 +13762,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual((name.get('data-color-text'), name.get('style')), ('role.showrunner', 'color:#a379fd'))
             self.assertIn(b'value="question">Ask a question</button>', body)
             self.assertNotIn(b'value="works"', body)
-            self.assertNotIn(b'data-later-toggle', body.split(b'</template>', 1)[0])
+            self.assertNotRegex(body, rb'<button\b[^>]*\sdata-later-toggle(?=[\s=>])')
         self.assertEqual(missing.status, 404)
         self.assertIn(b'role="alert"', missing.body)
 
