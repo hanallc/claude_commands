@@ -1334,19 +1334,21 @@ def _image_delivery_routes(directory: Path, saved: image_store.ImageAnswers, att
             if isinstance(item, the_list.ListItem):
                 producer = item.producer
         fallback = producer if producer != recipient else MOCKUPS_UNIT
+        attempt["recipients"].remove(recipient)
+        confirmed.discard(recipient)
+        _ = waits.pop(recipient, None)
+        prior_reason = redirected.pop(recipient, "")
+        changed = True
+        if fallback in confirmed:
+            continue
         target = _image_delivery_address(members, fallback, key, waiting=False)
         if isinstance(target, UnavailableImageRecipient):
             fallback, target = MOCKUPS_UNIT, ImageDeliveryAddress(MOCKUPS_UNIT)
-        attempt["recipients"].remove(recipient)
         if fallback not in attempt["recipients"]:
             attempt["recipients"].append(fallback)
-        confirmed.difference_update((recipient, fallback))
-        _ = waits.pop(recipient, None)
         _ = waits.pop(fallback, None)
-        prior_reason = redirected.pop(recipient, "")
         redirected[fallback] = " ".join(filter(None, (redirected.get(fallback), prior_reason, address.reason)))
         routes[fallback] = target
-        changed = True
     if changed:
         attempt["confirmed"] = sorted(confirmed)
         attempt["redirected"] = redirected
@@ -1360,9 +1362,11 @@ class ImageAnswerDelivery(change_page.OutboundReviewMessage):
     redirected: Mapping[str, str] = field(default_factory=dict[str, str])
     prior_waits: Mapping[str, send_result.HandoffWait] = field(default_factory=dict[str, send_result.HandoffWait])
     waits: dict[staff.StaffId, send_result.HandoffWait] = field(default_factory=dict, compare=False)
+    final_failures: set[staff.StaffId] = field(default_factory=set, compare=False)
 
     @override
     def send(self, recipient: staff.StaffId, sender: str, key: str) -> change_page.DeliveryOutcome:
+        self.final_failures.discard(recipient)
         address = self.routes[recipient]
         message = self.text
         if reason := self.redirected.get(recipient):
@@ -1377,6 +1381,7 @@ class ImageAnswerDelivery(change_page.OutboundReviewMessage):
         except change_page.FinalSendFailure:
             if address.owned and staff.delivery_recorded(recipient, key):
                 return change_page.DeliveryUnconfirmed()
+            self.final_failures.add(recipient)
             raise
         if result == "pending":
             return change_page.DeliveryUnconfirmed()
@@ -1428,15 +1433,24 @@ def send_answer(root: Path, identity: str, answer: str, feedback: str, *, round_
         attempted = {recipient for recipient in remaining if recipient in delivery["recipients"]
                      and _image_delivery_key(delivery_key, recipient, attempt)
                      == _image_delivery_key(delivery_key, recipient, delivery)}
+        owner = staff.StaffId(current["owner"])
+        drop_owner = (len(delivery["recipients"]) > 1
+                      and owner in attempted & outbound.final_failures
+                      and owner not in previously_confirmed)
+        if drop_owner:
+            # The producer already has a route for this answer.
+            delivery["recipients"].remove(owner)
+            attempted.remove(owner)
         confirmed = sorted(previously_confirmed | (attempted - failed - pending))
         missing = set(delivery["recipients"]) - set(confirmed)
         waiting = bool(missing) and missing <= pending
         saved_waits = delivery.get("waits", {})
         waits: dict[str, send_result.HandoffWait] = {
             recipient: wait for recipient, wait in saved_waits.items()
-            if recipient not in attempted or recipient in pending or recipient in failed}
+            if recipient in delivery["recipients"]
+            and (recipient not in attempted or recipient in pending or recipient in failed)}
         waits.update((recipient, wait) for recipient, wait in outbound.waits.items() if recipient in attempted)
-        if delivery["confirmed"] != confirmed or delivery.get("pending", False) != waiting or waits != saved_waits:
+        if drop_owner or delivery["confirmed"] != confirmed or delivery.get("pending", False) != waiting or waits != saved_waits:
             delivery["confirmed"] = confirmed
             if waits:
                 delivery["waits"] = waits

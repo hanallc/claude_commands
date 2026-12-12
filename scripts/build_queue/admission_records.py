@@ -2195,19 +2195,6 @@ class ReplaceAfterFailNotRead(_FieldlessTag):
     """The configuration has no replace-after-fail settings, so no ended run keeps its place."""
 
 
-NAMED_MACHINE_PERMISSION_KEY = "named_machine_permission.unused_minutes"
-
-
-@dataclass(frozen=True)
-class NamedMachinePermission:
-    """List 2602: how long a producer's machine permission waits for a run to use it."""
-    unused_seconds: float
-
-
-class NamedMachinePermissionNotRead(_FieldlessTag):
-    """The configuration has no machine permission setting, so no producer can give one."""
-
-
 @dataclass(frozen=True)
 class MemoryConfig:
     """The configuration holds admission policy, service timings, and memory estimate settings."""
@@ -2241,8 +2228,6 @@ class MemoryConfig:
     free_floor_gib: int | None = field(default=None, kw_only=True)
     replace_after_fail: ReplaceAfterFail | ReplaceAfterFailNotRead = field(
         default=ReplaceAfterFailNotRead(), kw_only=True)
-    named_machine_permission: NamedMachinePermission | NamedMachinePermissionNotRead = field(
-        default=NamedMachinePermissionNotRead(), kw_only=True)
     diagnostics: tuple[ConfigurationDiagnostic, ...] = field(default=(), compare=False)
 
 
@@ -2370,10 +2355,7 @@ def read_memory_config(*, report: bool = True,
                     if settings_read.effective_key("free_floor_gib") in values else None,
                 replace_after_fail=ReplaceAfterFail(whole(REPLACE_AFTER_FAIL_MAX_KEY),
                                                     whole("replace_after_fail.time_limit_minutes") * 60.0)
-                    if settings_read.effective_key(REPLACE_AFTER_FAIL_MAX_KEY) in values else ReplaceAfterFailNotRead(),
-                named_machine_permission=NamedMachinePermission(whole(NAMED_MACHINE_PERMISSION_KEY) * 60.0)
-                    if settings_read.effective_key(NAMED_MACHINE_PERMISSION_KEY) in values
-                    else NamedMachinePermissionNotRead())
+                    if settings_read.effective_key(REPLACE_AFTER_FAIL_MAX_KEY) in values else ReplaceAfterFailNotRead())
         finally:
             diagnostics = configuration_diagnostics(messages)
     config = replace(config, diagnostics=diagnostics)

@@ -39,7 +39,7 @@ from scripts.build_targets.execution_transport import HanaGpuNextestTransport, S
 from scripts.lib import cancellation, conf
 from scripts.lib.display_text import display_field
 from scripts.build_queue.placement import (
-    MAC_RUN_KINDS, CommandKind, ConfiguredProviderSettings, ExplicitProviderSettings, ProviderSettings,
+    HAND_MADE_KIND, MAC_RUN_KINDS, CommandKind, ConfiguredProviderSettings, ExplicitProviderSettings, ProviderSettings,
 )
 
 CONFIGURED_PROVIDER_SETTINGS = ConfiguredProviderSettings()
@@ -75,7 +75,7 @@ class CliArguments(argparse.Namespace):
         self.caller: str = ""
         self.reservation_file: str = ""
         self.target: str = ""
-        self.gpu_test_targets: str = ""
+        self.gpu_targets: bool = False
         self.new_step: bool = False
         self.recovery_fd: int = -1
         self.probe_marks_file: str = ""
@@ -176,7 +176,7 @@ def parser() -> argparse.ArgumentParser:
     _ = eligible.add_argument("--kind", choices=("check", "lint", "doc", "test", "build", "example", "final"), default="")
     _ = eligible.add_argument("--local", dest="local_reason", default="")
     _ = eligible.add_argument("--target", default="")
-    _ = eligible.add_argument("--gpu-test-targets", default="")
+    _ = eligible.add_argument("--gpu-targets", action="store_true")
     _ = eligible.add_argument("--mac", dest="mac_only", action="store_true")
     _ = eligible.add_argument("--remote-kinds-file", default="")
     _ = eligible.add_argument("--natedev-followup-file", default="")
@@ -212,6 +212,7 @@ from scripts.build_targets.target_config import (
     SshTarget,
     WRITES_TREE,
     StepRoute,
+    local_target,
     read_targets,
 )
 from scripts.direct.step_selection import Pinned, ROUTED, TargetSelection
@@ -456,10 +457,6 @@ def step_routing_rule(kind: CommandKind, routing: Routing = ANY_ELIGIBLE_TARGET,
     return AnyTarget()
 
 
-# The command kind of a hand made run. The Mac takes it as a Mac run, and the guest line takes it as a gate step.
-HAND_MADE_KIND: CommandKind = "run"
-
-
 def mac_run_bypasses_repository_policy(target: LocalTarget | SshTarget, kind: str) -> bool:
     """A Mac run has no repository step policy."""
     return isinstance(target, SshTarget) and target.platform == "macos" and kind in MAC_RUN_KINDS
@@ -564,7 +561,7 @@ def fixed_remote_candidates(
             if isinstance(rule, NatedevOnly):
                 policy = placement.FixedExclusion(rule.reason)
             elif not isinstance(selection, Pinned) or selection.target != target.name:
-                policy = placement.FixedExclusion('This target requires --target hana-gpu')
+                policy = placement.FixedExclusion("This target requires a producer's hana-gpu permission")
             else:
                 # The adapter loads the Hana box module, so only a Hana target imports it.
                 from scripts.aws_target import hana_placement_adapter
@@ -641,7 +638,7 @@ def fixed_mac_linux_candidate(target: SshTarget, settings: ProviderSettings, rep
     return placement.PlacementCandidate(destination, policy, settings)
 
 
-def natedev_followup_targets(constraints: placement.PlacementConstraints, eligible_targets: Mapping[str, LocalTarget | SshTarget],
+def local_followup_targets(constraints: placement.PlacementConstraints, eligible_targets: Mapping[str, LocalTarget | SshTarget],
                             repo_root: Path, package: str) -> list[str]:
     """List the Mac targets whose compile step also needs a Linux compile."""
     from scripts.mac_test import eligibility
@@ -754,7 +751,7 @@ def command_constraints(args: CliArguments) -> int:
         inspect_followup = (args.natedev_followup_file and kind in ("check", "lint")
                             and selection == ROUTED and routing == ANY_ELIGIBLE_TARGET)
         constraints = fixed_placement_constraints(repo_root, args.package, kind, (), session, source, routing, selection,
-            gpu_test_targets=tuple(args.gpu_test_targets.split()))
+            gpu_test_targets=target_config.gpu_test_targets(registry) if args.gpu_targets else ())
         for candidate in constraints.candidates:
             name = candidate.destination.target
             target = targets.get(name)
@@ -767,7 +764,7 @@ def command_constraints(args: CliArguments) -> int:
             try:
                 eligible_targets = {name: result.target for name, result in results.items()
                                     if isinstance(result, EligibleTarget)}
-                followup = natedev_followup_targets(constraints, eligible_targets, repo_root, args.package)
+                followup = local_followup_targets(constraints, eligible_targets, repo_root, args.package)
             except (OSError, ValueError, conf.Unusable) as error:
                 print(f"build targets: cannot check Linux-only package coverage: {error}", file=sys.stderr)
                 return 2
@@ -1127,7 +1124,7 @@ def ssh_target_eligibility(target: SshTarget, repo_root: Path, package: str,
         if isinstance(routing, LocalRequired):
             return ExcludedTarget(target, routing.reason)
         if not isinstance(selection, Pinned) or selection.target != target.name:
-            return ExcludedTarget(target, 'This target requires --target hana-gpu')
+            return ExcludedTarget(target, "This target requires a producer's hana-gpu permission")
         identity = eligibility.repository_identity(repo_root)
         # The adapter loads the Hana box module, so only a Hana target imports it.
         from scripts.aws_target import hana_placement_adapter
@@ -1693,14 +1690,6 @@ LOCAL_HOLD_WAIT: ContextVar[LocalHoldWait | NoActiveLocalHoldWait] = ContextVar(
 def wait_sleep(seconds: float) -> None:
     # Keep the existing wait boundary; its owner selects notifications or polling.
     LOCAL_HOLD_WAIT.get().wait(seconds)
-
-
-def local_target() -> LocalTarget:
-    """Return the one local target: the home machine, which runs the build queue."""
-    local = tuple(target for target in read_targets() if isinstance(target, LocalTarget))
-    if len(local) != 1:
-        raise ConfigError(f"targets: expected one local target, found {len(local)}")
-    return local[0]
 
 
 # wait-local's status when its leave hook found another target free: the call
