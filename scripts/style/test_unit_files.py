@@ -20,11 +20,11 @@ from scripts.production import session_staff, staff
 from scripts.agents import remote
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, recorded_showrunner, recorded_unit
 
-from scripts.style.style_reader_test_support import oracle_reader
+from scripts.style.style_reader_test_support import python_reader
 
 
 def setUpModule() -> None:
-    _ = unittest.enterModuleContext(oracle_reader())
+    _ = unittest.enterModuleContext(python_reader())
 
 
 class UnitFilesTests(unittest.TestCase):

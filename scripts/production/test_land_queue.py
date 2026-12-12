@@ -6,6 +6,7 @@ import io
 import json
 import os
 import shlex
+import sys
 import tempfile
 import unittest
 from collections.abc import Generator
@@ -171,6 +172,29 @@ class LandQueueTests(unittest.TestCase):
         assert not isinstance(rows, land_queue.NoLine)
         self.assertEqual(rows[0].get("item"), f"{former}/{item.id}")
         self.assertEqual(self._claimed_labels(land_queue.take_next()), ["builds fix", "builds ordinary"])
+
+    def test_take_bump_takes_a_red_main_fix_first_with_no_bump_flag(self) -> None:
+        self._private_list()
+        _ = the_list.add(OTHER.id, "A queued change", owner=RUNNER.id, source="test", changes={})
+        red = self._blocker("Main fails a test")
+        self._add_approved("urgent l1", "a" * 40, bump=True)
+        self._add_approved("builds ordinary", "b" * 40)
+        self._add_approved("builds fix", "c" * 40, item=red.id)
+        self.assertIn("builds fix: ccccccccc (red fix: next for take-bump)", land_queue.listing())
+
+        words = shlex.split(land_queue.take_bump())
+
+        self.assertEqual(words[4:], [*shlex.split(self._invocation("builds fix", "c" * 40, red.id)), "--bump"])
+        self.assertEqual(list(self._rows()), ["urgent l1", "builds ordinary"])
+
+    def test_a_closed_blocking_item_makes_no_red_fix(self) -> None:
+        self._private_list()
+        red = self._blocker("Main fails a test")
+        self._add_approved("builds fix", "c" * 40, item=red.id)
+        _ = the_list.close(OTHER.id, red.id, "The test passes.", source="test")
+
+        self.assertEqual(land_queue.take_bump(), "")
+        self.assertEqual(list(self._rows()), ["builds fix"])
 
     def test_next_releases_a_row_only_when_both_items_close(self) -> None:
         self._private_list()
@@ -966,6 +990,24 @@ class LandQueueTests(unittest.TestCase):
         row = self._rows()[label]
         self.assertEqual((row["commits"], row.get("claimed_by")), ([commit], group.group_id))
 
+    def test_return_member_marks_a_claimed_row_for_its_group(self) -> None:
+        # Group 8 (Dec 12): withdraw takes only a free row, so no route returned one claimed member.
+        self._private_list()
+        label, commit = "unit l1", "a" * 40
+        self._add_approved(label, commit)
+        status, _, error = self.run_line("return-member", label)
+        self.assertEqual(status, 1)
+        self.assertIn("No group claims unit l1. Use withdraw.", error)
+        group = self._claim()
+        self.assertEqual(land_queue.return_requests(group), frozenset())
+        self.assertEqual(self.run_line("return-member", label),
+                         (0, f"Group {group.group_id} returns {label} at its next step.\n", ""))
+        row = self._rows()[label]
+        self.assertEqual((row["commits"], row.get("claimed_by")), ([commit], group.group_id))
+        self.assertTrue(row.get("return_requested"))
+        self.assertEqual(land_queue.return_requests(group), frozenset(member.row for member in group.members))
+        self.assertIn(f"claimed by group {group.group_id}, return requested", land_queue.listing())
+
     def test_withdraw_removes_a_free_row(self) -> None:
         self._private_list()
         self._add_approved("unit l1", "a" * 40)
@@ -1292,6 +1334,56 @@ class LandQueueTests(unittest.TestCase):
         self.assertEqual(results[second.commit]["state"], "stopped")
         self.assertEqual(results[second.commit].get("group_id"), group.group_id)
         self.assertNotIn("send first:", output)
+
+    _WORDS: str = "nate Dec 1: linus merge runs can pass the daily limit"
+
+    def _daily_limit_group(self, productions: str) -> merge_group_record.GroupRecord:
+        self._private_list()
+        _ = write_config_fixture(self.root / "config" / "merge_checkpoint.conf",
+                                 f"outside_daily_limit_productions={productions}\n")
+        self._add_approved("first l1", "a" * 40)
+        return self._claim()
+
+    def _run_group_with_words(self, group: merge_group_record.GroupRecord, *approval: str
+                              ) -> tuple[tuple[int, str, str], Mock]:
+        with patch.object(merge_checkpoint, "batch_requests", side_effect=production_doc.Refusal("Stop here")) as read:
+            result = self.run_line("run-group", group.group_id, "--outside-daily-limit", self._WORDS, *approval)
+        return result, read
+
+    def test_run_group_passes_the_approved_daily_limit_words_and_records_them(self) -> None:
+        group = self._daily_limit_group("example")
+        (status, _, _), read = self._run_group_with_words(group, "--approved-by", "example")
+        self.assertEqual(status, 1)
+        self.assertEqual(read.call_args.args[2], self._WORDS)
+        use, = merge_group_record.load(group.group_id).daily_limit_uses
+        self.assertEqual((use.words, use.approved_by), (self._WORDS, "example"))
+
+    def test_run_group_refuses_the_daily_limit_words_for_another_production(self) -> None:
+        group = self._daily_limit_group("linus")
+        (status, _, error), read = self._run_group_with_words(group, "--approved-by", "example")
+        self.assertEqual(status, 1)
+        self.assertIn("only to a merge group of linus", error)
+        read.assert_not_called()
+        self.assertEqual(merge_group_record.load(group.group_id).daily_limit_uses, ())
+
+    def test_run_group_refuses_the_daily_limit_words_without_the_showrunner_approval(self) -> None:
+        group = self._daily_limit_group("example")
+        for approval in ((), ("--approved-by", "bob")):
+            with self.subTest(approval=approval):
+                (status, _, error), read = self._run_group_with_words(group, *approval)
+                self.assertEqual(status, 1)
+                self.assertIn("--approved-by example", error)
+                read.assert_not_called()
+        self.assertEqual(merge_group_record.load(group.group_id).daily_limit_uses, ())
+
+    def test_a_reloaded_run_group_keeps_the_daily_limit_words(self) -> None:
+        words = "nate Dec 1: linus merge runs can pass the daily limit"
+        merge_fd, code_fd = os.pipe()
+        with (patch.object(sys, "argv", ["land_queue.py", "run-group", "g-1", "--outside-daily-limit", words]),
+              patch.object(land_queue, "run_claim", return_value=0) as run):
+            self.assertEqual(merge_checkpoint._resume_reloaded_group(  # pyright: ignore[reportPrivateUsage]
+                f"g-1 {merge_fd} {code_fd}"), 0)
+        self.assertEqual(run.call_args.kwargs["daily_limit_words"], words)
 
     def test_run_group_releases_an_unstarted_claim_after_input_refusal(self) -> None:
         self._private_list()

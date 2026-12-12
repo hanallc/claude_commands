@@ -1,0 +1,47 @@
+[
+  {
+    "request": {"commits": ["d7b315c446b756a9f77510bc334a3b76f2f37639"], "extensions": [], "facts": [], "trees": true},
+    "reply": [
+      {"commit": "d7b315c446b756a9f77510bc334a3b76f2f37639", "entries": [["Cargo.toml", "100644", "blob", "e51065af5d92349b0a5f30fab0254c13c5c3290a"], ["README.md", "100644", "blob", "5924b8414f1e13ac540d5d6a554dc066f5daaae8"], ["crates", "040000", "tree", "64fa8e0f6db51522a7641be336992aa48e50b632"], ["crates/alpha", "040000", "tree", "7c618efaab9d08b19d32ac0f9dab95019b43e6e4"], ["crates/alpha/Cargo.toml", "100644", "blob", "f0c18ccba7296dad009783cba55f1f23737a8fb7"], ["crates/alpha/src", "040000", "tree", "2cbbf6833b0167f38632982623af9a5f53dbe6fd"], ["crates/alpha/src/a.rs", "100644", "blob", "6e33bc11525023ff020bf1942c91b2bce4567f0b"], ["crates/alpha/src/lib.rs", "100644", "blob", "e0a050d722853843e38dab0aa87070164910bc15"], ["crates/alpha/src/other.rs", "100644", "blob", "635f627bc754f227909df285337b3162be8b6c84"], ["crates/alpha/src/removal_twin.rs", "100644", "blob", "047f10a9dff26392a19be016a46be4b20913739c"], ["crates/alpha/src/rename.rs", "100644", "blob", "f9a320d31b14ae7f7363d57577799da737e19ff2"], ["crates/alpha/vendor", "040000", "tree", "983e49ecf4f33878f60b90d8d44b6dfa92c5e2e1"], ["crates/alpha/vendor/embedded.rs", "100644", "blob", "65421bde76ab1e07dab7dce48dec3c19fe9c9fd0"], ["crates/beta", "040000", "tree", "1d835d7548a0a5d1c49fa1059382c82c86d0b063"], ["crates/beta/Cargo.toml", "100644", "blob", "3d1c5f1bded2ab3d20aa32ba046fc6e15bc3c53e"], ["crates/beta/src", "040000", "tree", "ea0699c0b97b88f0f4de24609a5abfe603defc90"], ["crates/beta/src/lib.rs", "100644", "blob", "e0a050d722853843e38dab0aa87070164910bc15"], ["crates/beta/src/other.rs", "100644", "blob", "4e37ec7c20310c1d05e10ee45de99888d73b18db"], ["vendor", "040000", "tree", "bf69c740a05e19db6dba2f5614371fd140490af7"], ["vendor/third-party", "040000", "tree", "33676d478beb026d1d34be8ff9f3e750ebf95937"], ["vendor/third-party/src", "040000", "tree", "eb629ed80c55a60dc780b15a6abfeb1c5122eaf9"], ["vendor/third-party/src/lib.rs", "100644", "blob", "9fcd8390a04eef88b13874343ec3ecac14a1723a"]], "tree": "d7b315c446b756a9f77510bc334a3b76f2f37639"}
+    ]
+  },
+  {
+    "request": {"commits": ["69d8ae9b71486ca679bec66061c7eac123c9ae24"], "extensions": [], "facts": [], "trees": true},
+    "reply": [
+      {"commit": "69d8ae9b71486ca679bec66061c7eac123c9ae24", "entries": [["Cargo.toml", "100644", "blob", "e51065af5d92349b0a5f30fab0254c13c5c3290a"], ["README.md", "100644", "blob", "5924b8414f1e13ac540d5d6a554dc066f5daaae8"], ["crates", "040000", "tree", "316917d53969ab1e22a99efb261a65dbc2525574"], ["crates/alpha", "040000", "tree", "ffb41762fe518d33cd479a5a2053d9987c1f4541"], ["crates/alpha/Cargo.toml", "100644", "blob", "f0c18ccba7296dad009783cba55f1f23737a8fb7"], ["crates/alpha/src", "040000", "tree", "8bc0727cf65cddea51e293bb95973298a5ca62a6"], ["crates/alpha/src/a.rs", "100644", "blob", "7f7830a62d58ceb7e00cf063b89fa65b04b7a17f"], ["crates/alpha/src/b.rs", "100644", "blob", "635f627bc754f227909df285337b3162be8b6c84"], ["crates/alpha/src/c.rs", "100644", "blob", "047f10a9dff26392a19be016a46be4b20913739c"], ["crates/alpha/src/lib.rs", "100644", "blob", "e0a050d722853843e38dab0aa87070164910bc15"], ["crates/alpha/src/other.rs", "100644", "blob", "4e37ec7c20310c1d05e10ee45de99888d73b18db"], ["crates/alpha/src/removal_twin.rs", "100644", "blob", "047f10a9dff26392a19be016a46be4b20913739c"], ["crates/alpha/src/rename.rs", "100644", "blob", "f15fa22d066ffb8efb4c20da106d0ac40b50114d"], ["crates/alpha/vendor", "040000", "tree", "983e49ecf4f33878f60b90d8d44b6dfa92c5e2e1"], ["crates/alpha/vendor/embedded.rs", "100644", "blob", "65421bde76ab1e07dab7dce48dec3c19fe9c9fd0"], ["crates/beta", "040000", "tree", "1d835d7548a0a5d1c49fa1059382c82c86d0b063"], ["crates/beta/Cargo.toml", "100644", "blob", "3d1c5f1bded2ab3d20aa32ba046fc6e15bc3c53e"], ["crates/beta/src", "040000", "tree", "ea0699c0b97b88f0f4de24609a5abfe603defc90"], ["crates/beta/src/lib.rs", "100644", "blob", "e0a050d722853843e38dab0aa87070164910bc15"], ["crates/beta/src/other.rs", "100644", "blob", "4e37ec7c20310c1d05e10ee45de99888d73b18db"], ["vendor", "040000", "tree", "bf69c740a05e19db6dba2f5614371fd140490af7"], ["vendor/third-party", "040000", "tree", "33676d478beb026d1d34be8ff9f3e750ebf95937"], ["vendor/third-party/src", "040000", "tree", "eb629ed80c55a60dc780b15a6abfeb1c5122eaf9"], ["vendor/third-party/src/lib.rs", "100644", "blob", "9fcd8390a04eef88b13874343ec3ecac14a1723a"]], "tree": "69d8ae9b71486ca679bec66061c7eac123c9ae24"}
+    ]
+  },
+  {
+    "request": {"blobs": ["f15fa22d066ffb8efb4c20da106d0ac40b50114d"], "commits": [], "facts": ["declarations", "module_scan", "name_sites", "rust_code", "tokens"]},
+    "reply": [
+      {"blob": "f15fa22d066ffb8efb4c20da106d0ac40b50114d", "fact": "declarations", "value": {"body_tokens": "original", "items": [{"first_line": 1, "implemented_trait": "none", "implemented_type": "none", "import_position": "file_level", "keyword": "fn", "keyword_line": 1, "last_line": 1, "name": "old_name", "owner": "module"}], "others": [], "spans": [{"body": {"close": 6, "open": 5}, "end": 6, "keyword": 1}]}},
+      {"blob": "f15fa22d066ffb8efb4c20da106d0ac40b50114d", "fact": "module_scan", "value": {"declarations": []}},
+      {"blob": "f15fa22d066ffb8efb4c20da106d0ac40b50114d", "fact": "name_sites", "value": [{"sites": []}]},
+      {"blob": "f15fa22d066ffb8efb4c20da106d0ac40b50114d", "fact": "rust_code", "value": "2220d100f4887f8fdc97ac27084cf10af09421c6948fdb18ac6ec14fce3ab104"},
+      {"blob": "f15fa22d066ffb8efb4c20da106d0ac40b50114d", "fact": "tokens", "value": [{"kind": "identifier", "line": 1, "start": 0, "value": "pub"}, {"kind": "identifier", "line": 1, "start": 4, "value": "fn"}, {"kind": "identifier", "line": 1, "start": 7, "value": "old_name"}, {"kind": "punctuation", "line": 1, "start": 15, "value": "("}, {"kind": "punctuation", "line": 1, "start": 16, "value": ")"}, {"kind": "punctuation", "line": 1, "start": 18, "value": "{"}, {"kind": "punctuation", "line": 1, "start": 19, "value": "}"}]}
+    ]
+  },
+  {
+    "request": {"blobs": ["f9a320d31b14ae7f7363d57577799da737e19ff2"], "commits": [], "facts": ["declarations", "module_scan", "name_sites", "rust_code", "tokens"]},
+    "reply": [
+      {"blob": "f9a320d31b14ae7f7363d57577799da737e19ff2", "fact": "declarations", "value": {"body_tokens": "original", "items": [{"first_line": 1, "implemented_trait": "none", "implemented_type": "none", "import_position": "file_level", "keyword": "fn", "keyword_line": 1, "last_line": 1, "name": "new_name", "owner": "module"}], "others": [], "spans": [{"body": {"close": 6, "open": 5}, "end": 6, "keyword": 1}]}},
+      {"blob": "f9a320d31b14ae7f7363d57577799da737e19ff2", "fact": "module_scan", "value": {"declarations": []}},
+      {"blob": "f9a320d31b14ae7f7363d57577799da737e19ff2", "fact": "name_sites", "value": [{"sites": []}]},
+      {"blob": "f9a320d31b14ae7f7363d57577799da737e19ff2", "fact": "rust_code", "value": "9ed0552db162df1e0bb480b1e576faf0c45e4cb61e3068e2230156069c133b50"},
+      {"blob": "f9a320d31b14ae7f7363d57577799da737e19ff2", "fact": "tokens", "value": [{"kind": "identifier", "line": 1, "start": 0, "value": "pub"}, {"kind": "identifier", "line": 1, "start": 4, "value": "fn"}, {"kind": "identifier", "line": 1, "start": 7, "value": "new_name"}, {"kind": "punctuation", "line": 1, "start": 15, "value": "("}, {"kind": "punctuation", "line": 1, "start": 16, "value": ")"}, {"kind": "punctuation", "line": 1, "start": 18, "value": "{"}, {"kind": "punctuation", "line": 1, "start": 19, "value": "}"}]}
+    ]
+  },
+  {
+    "request": {"blobs": ["047f10a9dff26392a19be016a46be4b20913739c", "4e37ec7c20310c1d05e10ee45de99888d73b18db", "635f627bc754f227909df285337b3162be8b6c84", "65421bde76ab1e07dab7dce48dec3c19fe9c9fd0", "6e33bc11525023ff020bf1942c91b2bce4567f0b", "9fcd8390a04eef88b13874343ec3ecac14a1723a", "e0a050d722853843e38dab0aa87070164910bc15", "f9a320d31b14ae7f7363d57577799da737e19ff2"], "commits": [], "facts": ["names"], "name_word_class": "ascii"},
+    "reply": [
+      {"blob": "047f10a9dff26392a19be016a46be4b20913739c", "fact": "names", "value": ["One", "Removed", "Two", "enum", "pub"]},
+      {"blob": "4e37ec7c20310c1d05e10ee45de99888d73b18db", "fact": "names", "value": ["1", "fn", "pub", "u32", "value"]},
+      {"blob": "635f627bc754f227909df285337b3162be8b6c84", "fact": "names", "value": ["Moving", "pub", "struct"]},
+      {"blob": "65421bde76ab1e07dab7dce48dec3c19fe9c9fd0", "fact": "names", "value": ["embedded", "fn", "pub"]},
+      {"blob": "6e33bc11525023ff020bf1942c91b2bce4567f0b", "fact": "names", "value": ["791", "Lead", "comment", "fn", "let", "old", "work"]},
+      {"blob": "9fcd8390a04eef88b13874343ec3ecac14a1723a", "fact": "names", "value": ["external", "fn", "pub"]},
+      {"blob": "e0a050d722853843e38dab0aa87070164910bc15", "fact": "names", "value": ["1", "a", "b", "c", "fn", "mod", "other", "pub", "u32", "value"]},
+      {"blob": "f9a320d31b14ae7f7363d57577799da737e19ff2", "fact": "names", "value": ["fn", "new_name", "pub"]}
+    ]
+  }
+]

@@ -32,8 +32,9 @@ REPLAY_HEADER = "X-Undo-Replay"
 REPLAY_PROOF_HEADER = "X-Undo-Replay-Proof"
 LIST_COMMIT_HEADER = "X-Undo-List-Commit"
 HOLD_FOLDER = ".review-link-holds"
-# The request headers that a replay needs. The handlers read the body, its type, and the origin checks.
-REPLAY_HEADERS = frozenset(("content-type", "origin", "host", "accept"))
+# Keep the body type, origin checks, and receipt request for replay.
+REVIEW_DELIVERY_RESULT_HEADER = "X-Review-Delivery-Result"
+REPLAY_HEADERS = frozenset(("content-type", "origin", "host", "accept", REVIEW_DELIVERY_RESULT_HEADER.lower()))
 # The server waits this long after the browser's Undo time ends, so a late Undo click still wins.
 RELEASE_GRACE_SECONDS = 1.0
 # A browser reads the result of a released send within this time; the sweep then deletes the result file.
