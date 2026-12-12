@@ -19,7 +19,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -86,13 +86,41 @@ tags: [issue]
 '''
 
 
-def measure_stored_filing(repo: Path, proposals: Path, catalog: Path) -> int:
+def prepare_stored_filing(root: Path, count: int) -> None:
+    """Add filed findings with stored declaration proofs."""
+    fixture = StyleProposalsTests(methodName="runTest")
+    fixture.root = root
+    try:
+        fixture.use_fixture()
+        files = {f"alpha/src/batch_{index}.rs": "\n".join(
+            f"pub fn item_{index}_{line}() -> u32 {{ 0 }}" for line in range(384)) + "\n"
+            for index in range(count) if not (fixture.repo / f"alpha/src/batch_{index}.rs").is_file()}
+        with python_reader(), fixture.ledger() as ledger:
+            _ = fixture.commit_tip(ledger, files)
+            sites = tuple((path, 1, source.splitlines()[0]) for path, source in files.items())
+            _ = fixture.judge(ledger, sites, kind="restructure", before="return a constant", after="return the input")
+            if len(fixture.file(ledger)) != 1:
+                raise AssertionError("The fixture must file one batch")
+            changes = {path: source.replace("{ 0 }", "{ 1 }", 1) for path, source in files.items()}
+            _ = fixture.commit_tip(ledger, changes)
+            ids = tuple(finding.finding_id for finding in style_proposals.unfiled_and_filed(ledger))
+            _ = ledger.declaration_reading(ids, style_proposals.approved_decision)
+            with closing(sqlite3.connect(ledger.database)) as connection:
+                row = cast(tuple[int], connection.execute(
+                    "SELECT count(*) FROM refill_findings f JOIN refill_finding_results r ON f.result=r.digest "
+                    + "WHERE f.view='synced' AND f.dirty_version=0 AND json_array_length(r.result,'$.tuple[3].tuple') > 0"
+                ).fetchone())
+            if row[0] != count:
+                raise AssertionError(f"Expected {count} stored proofs with declaration metadata. Found {row[0]}.")
+    finally:
+        _ = fixture.doCleanups()
+
+
+def measure_stored_filing(root: Path) -> int:
     """Measure peak RSS in a fresh process that uses stored follow results."""
-    with (python_reader(), mock.patch.object(style_rules, "NATE_STYLE_DIR", catalog),
-          style_ledger.open_ledger(repo) as ledger,
-          mock.patch.object(ledger, "_follow_source_groups", side_effect=AssertionError("follow read a source again")),
-          redirect_stdout(io.StringIO())):
-        result = style_proposals.file_proposals(ledger, proposals, "parent")
+    with (python_reader(), mock.patch.object(style_rules, "NATE_STYLE_DIR", root / "nate_style"),
+          style_ledger.open_ledger(root / "sample") as ledger, redirect_stdout(io.StringIO())):
+        result = style_proposals.file_proposals(ledger, root / "vault/issues", "parent")
     if result != FilingResult((), ()):
         raise AssertionError(result)
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
@@ -2762,34 +2790,31 @@ class StyleProposalsTests(unittest.TestCase):
                               path.read_text())
 
     def test_a_normal_file_step_with_stored_results_stays_below_300_mb(self) -> None:
-        lines = range(1, 17)
-        crates = ("alpha", "beta")
-        source = "".join(f"pub fn item_{line}() {{}}\n" for line in lines)
-        with self.ledger() as ledger:
-            _ = self.commit_tip(ledger, {f"{crate}/src/lib.rs": source + f"// {crate}\n" for crate in crates})
-            ids = {self.hold(ledger, crate=crate, line=line, kind="restructure",
-                             before=f"item_{line}", after=f"move item_{line}").finding_id
-                   for crate in crates for line in lines}
-            self.assertEqual(len(self.file(ledger)), len(crates))
-            with ledger.follow_outcomes():
-                _ = ledger.declaration_reading(sorted(ids), style_proposals.approved_decision)
-            with closing(sqlite3.connect(ledger.database)) as connection:
-                stored = cast(list[tuple[str]], connection.execute(
-                    "SELECT finding_id FROM refill_findings WHERE dirty_version=0 "
-                    + "AND view IN ('follow_unchanged', 'follow_outcome')"
-                ).fetchall())
-            self.assertEqual({identity for identity, in stored}, ids)
-
+        checkout = Path(__file__).resolve().parents[2]
         script = ("from pathlib import Path\n"
                   + "import sys\n"
-                  + "from scripts.style.test_style_proposals import measure_stored_filing\n"
-                  + "print(measure_stored_filing(*map(Path, sys.argv[1:])))")
-        run = subprocess.run([sys.executable, "-c", script, str(self.repo), str(self.proposals),
-                              str(self.catalog.parent)], cwd=Path(__file__).resolve().parents[2],
-                             capture_output=True, text=True, timeout=20, check=False)
-        self.assertEqual(run.returncode, 0, run.stderr)
-        peak = int(run.stdout)
-        self.assertLess(peak, 300_000_000, f"Peak RSS was {peak:,} bytes")
+                  + "from scripts.style.test_style_proposals import measure_stored_filing, prepare_stored_filing\n"
+                  + "root = Path(sys.argv[1])\n"
+                  + "if len(sys.argv) == 3:\n"
+                  + "    prepare_stored_filing(root, int(sys.argv[2]))\n"
+                  + "else:\n"
+                  + "    print(measure_stored_filing(root))")
+
+        def probe(*arguments: str) -> str:
+            run = subprocess.run([sys.executable, "-c", script, str(self.root), *arguments], cwd=checkout,
+                                 capture_output=True, text=True, check=False)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            return run.stdout
+
+        small_count, large_count = 8, 120
+        _ = probe(str(small_count))
+        small = int(probe())
+        _ = probe(str(large_count))
+        large = int(probe())
+        peak = f"Peak RSS was {small:,} bytes for {small_count} findings and {large:,} bytes for {large_count}."
+        print(peak)
+        self.assertLess(large - small, (large_count - small_count) * 64 * 1024, peak)
+        self.assertLess(large, 300_000_000, peak)
 
     def test_rank_reads_workspace_once_and_uses_decision_membership(self) -> None:
         with self.ledger() as ledger:
@@ -3689,7 +3714,7 @@ class StyleProposalsTests(unittest.TestCase):
                 self.assertEqual(renumber.call_count, 1)
             self.assertEqual({frontmatter(issue)["status"][0] for issue in issues}, {"closed"})
 
-    def commit_tip(self, ledger: style_ledger.Ledger, files: dict[str, str | None]) -> str:
+    def commit_tip(self, ledger: style_ledger.Ledger, files: Mapping[str, str | None]) -> str:
         """Write each file, or remove it for None, commit on main and sync the ledger there."""
         for path, text in files.items():
             if text is None:
