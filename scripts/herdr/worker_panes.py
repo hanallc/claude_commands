@@ -898,12 +898,25 @@ def parent_run_index(record: staff.StaffSnapshot, *,
     roots = parent_run_roots()
     if read is None:
         return unit_runs.held_by_session(root_override, record=record, additional_roots=roots)
-    folders: dict[Path, Path] = {}
+    seen: set[str] = set()
+    folders: list[Path] = []
     for root in (root_override, *roots):
-        for folder in unit_runs.run_folders(root):
-            _ = folders.setdefault(folder.resolve(), folder)
+        for directory in unit_runs.run_roots(root):
+            try:
+                with os.scandir(directory) as entries:
+                    names = sorted((entry.name, entry.is_symlink()) for entry in entries if entry.is_dir())
+            except OSError:
+                continue
+            real = os.path.realpath(directory)
+            for name, linked in names:
+                folder = os.path.join(real, name)
+                if linked:
+                    folder = os.path.realpath(folder)
+                if folder not in seen:
+                    seen.add(folder)
+                    folders.append(directory / name)
     found: dict[str, list[str]] = {}
-    for folder in folders.values():
+    for folder in folders:
         if not (folder / unit_runs.STATE_FILE).is_file():
             continue
         try:

@@ -1313,6 +1313,18 @@ class WorkerPaneTests(StaffTestCase):
         self.assertEqual(paths.count(primary), 1)
         self.assertEqual(paths.count(older), 1)
 
+    def test_run_index_keeps_root_order_and_reads_a_linked_run_once(self) -> None:
+        _, primary, older = self.pass_run_workers()
+        alias = self.root / "0-linked"
+        alias.symlink_to(primary, target_is_directory=True)
+        record = staff.snapshot()
+        with patch.object(worker_panes, "run_state", wraps=worker_panes.run_state) as read:
+            found = worker_panes.parent_run_index(record, read=read)
+        self.assertEqual(found[self.parent.current_session], [str(alias), str(older)])
+        paths = [call.args[0] for call in read.call_args_list]
+        self.assertIn(alias, paths)
+        self.assertNotIn(primary, paths)
+
     def test_dispatch_checks_of_many_workers_read_staff_and_each_run_state_once(self) -> None:
         rows, primary, older = self.pass_run_workers()
         record = staff.snapshot()
