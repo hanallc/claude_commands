@@ -15,15 +15,25 @@ class StepFactTests(unittest.TestCase):
 
     def test_facts_that_keep_a_step_on_this_host_give_their_reasons(self) -> None:
         fact = target_config.StepFact
-        cases: tuple[tuple[frozenset[target_config.StepFact], str], ...] = ((frozenset(), ""), (frozenset({fact.MACOS, fact.GPU}), ""),
-                                (frozenset({fact.THIS_HOST}), "needs this host"),
-                                (frozenset({fact.NO_COPY}), "cannot use a copy"),
-                                (frozenset({fact.NO_COPY, fact.THIS_HOST}), "needs this host; cannot use a copy"))
+        cases: tuple[tuple[frozenset[target_config.StepFact], str], ...] = (
+            (frozenset(), ""), (frozenset({fact.MACOS}), ""),
+            (frozenset({fact.LINUX_ONLY}), "the package has Linux-only code"))
         for facts, expected in cases:
             with self.subTest(facts=sorted(facts)):
                 self.assertEqual(target_config.step_fact_local_reason(facts), expected)
 
-    def test_the_configuration_names_the_macos_and_gpu_machines(self) -> None:
+    def test_a_route_claims_the_fact_that_made_it(self) -> None:
+        fact = target_config.StepFact
+        cases: tuple[tuple[target_config.StepRoute, target_config.StepFact | None], ...] = (
+            (target_config.MAC_ONLY, fact.MACOS),
+            (target_config.LocalRequired("the package has Linux-only code"), fact.LINUX_ONLY),
+            (target_config.LOCAL_CALLER, None), (target_config.WRITES_TREE, None),
+            (target_config.PinnedTarget("mac"), None), (target_config.ANY_ELIGIBLE_TARGET, None))
+        for route, expected in cases:
+            with self.subTest(route=route):
+                self.assertEqual(target_config.step_fact(route), expected)
+
+    def test_the_configuration_names_the_macos_machine(self) -> None:
         with TemporaryDirectory() as folder:
             path = Path(folder) / "build_targets.conf"
             _ = (Path(folder) / "studio.conf").write_text("")
@@ -32,7 +42,6 @@ class StepFactTests(unittest.TestCase):
                                 + "gpu_test_targets=studio natedev\n")
             registry = conf.read(path)
             self.assertEqual(target_config.macos_target(registry), "studio")
-            self.assertEqual(target_config.gpu_targets(registry), ("studio", "natedev"))
 
 
 class LaneConfigurationTests(unittest.TestCase):

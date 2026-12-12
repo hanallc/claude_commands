@@ -344,6 +344,8 @@ MacRunKind = Literal["shot", "install", "probe", "run"]
 CommandKind = StepCommandKind | MacRunKind
 STEP_COMMAND_KINDS: tuple[StepCommandKind, ...] = ("check", "lint", "doc", "test", "build", "example", "final")
 MAC_RUN_KINDS: tuple[MacRunKind, ...] = ("shot", "install", "probe", "run")
+# The command kind of a hand made run. The Mac takes it as a Mac run, and the guest line takes it as a gate step.
+HAND_MADE_KIND: MacRunKind = "run"
 
 
 @dataclass(frozen=True)

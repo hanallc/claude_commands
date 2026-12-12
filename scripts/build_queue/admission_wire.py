@@ -428,26 +428,49 @@ class ServiceReloadRequest(CallerCode):
 
 @dataclass(frozen=True)
 class MachinePermissionRequest(CallerCode):
-    """A producer lets the next run of one staff member name machines (List 2602)."""
+    """A producer pins the next run of one staff member to one machine until a time (List 2602)."""
     request_id: str
     member: str
-    machines: tuple[str, ...]
+    machine: str
+    until: float
     words: str
 
 
 @dataclass(frozen=True)
-class MachinePermission:
-    """A producer let one run of a staff member name these machines (List 2602).
+class MachinePinRequest(CallerCode):
+    """verify.sh asks which machine a producer pinned the caller's next run to (List 2602)."""
+    request_id: str
 
-    The first run that names them takes the permission. Later steps of that run keep it until the run ends.
+
+@dataclass(frozen=True)
+class MachinePermission:
+    """A producer pins one run of a staff member to one machine (List 2602).
+
+    The next run of the member takes the permission before `until`. Later steps of that run keep the pin until the run ends.
     """
     member_id: str
     member: str
     producer: str
-    machines: tuple[str, ...]
+    machine: str
     words: str
-    granted_at: float
+    until: float
     run: RunIdentity | NoRun = NO_RUN
+
+
+@dataclass(frozen=True)
+class StepResult:
+    """A completed step of a run: its command kind, its target, and its exit status (List 2602)."""
+    step: str
+    target: str
+    macos: bool
+    status: int
+
+
+@dataclass(frozen=True)
+class RunSteps:
+    """The completed steps of one run. The queue reads them to prove a step fact (List 2602)."""
+    run: RunIdentity
+    steps: tuple[StepResult, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -589,8 +612,8 @@ REPLACED_REASON = "a newer run of this unit took its place"
 # A withdrawn run records itself as the run that took its place, so this reason needs no saved field (List 590).
 WITHDRAWN_REASON = "its unit withdrew this waiting run"
 # A refusal under the List 845 rule starts with this text; the client prints it as a rule, not an outage.
-# bob, Dec 9 15:36: the refusal says first that the run may not name a machine, so it never reads as a missing argument.
-NAMED_MACHINES_RULE = "This run may not name a machine; the queue chooses the machine."
+# nate via bob, Dec 9 08:44 HKT (List 2602): one line, first, so the refusal never reads as a missing argument.
+NAMED_MACHINES_RULE = "You may not ask for a machine; only a producer can authorize a named machine."
 
 
 @dataclass(frozen=True)
@@ -600,10 +623,18 @@ class Ok:
 
 @dataclass(frozen=True)
 class MachinePermissionGranted:
-    """The reply names the permission and the time at which it ends if no run uses it."""
+    """The reply names the member, the machine and the time at which the permission ends if no run uses it."""
     member: str
-    machines: tuple[str, ...]
-    ends_at: float
+    machine: str
+    until: float
+
+
+@dataclass(frozen=True)
+class MachinePin:
+    """The machine a producer pinned the caller's next run to; empty when no permission waits (List 2602)."""
+    machine: str
+    producer: str = ""
+    words: str = ""
 
 
 @dataclass(frozen=True)
@@ -856,12 +887,12 @@ Request = (VerifyRunSlotRequest | ServiceEstimateRequest | AdmitRequest | Launch
            | ReleaseRequest | WidthRequest | ParentGateTargets | ViewRequest
            | BuildHistoryRequest | ExplainRequest | MineRequest | PrioritySetRequest | PriorityClearRequest
            | QueueMoveRequest | QueueUndoRequest | KeptPlaceEndRequest | ServiceReloadRequest | RunWithdrawRequest
-           | MachinePermissionRequest | TokenWaitRequest | EndStepPlanRequest
+           | MachinePermissionRequest | MachinePinRequest | TokenWaitRequest | EndStepPlanRequest
            | PlacementRequest | PlacementStatusRequest | ClaimFailure | ConsumePermission | ExecutionReport
            | SettlementRequest | PrerequisiteReport | CancelPlacement)
 
 Reply = (VerifyRunSlotWaiting
-         | Wait | RunnerAdmitted | Admitted | LaunchAdmitted | Refused | Ok | MachinePermissionGranted | BuildHistoryReply
+         | Wait | RunnerAdmitted | Admitted | LaunchAdmitted | Refused | Ok | MachinePermissionGranted | MachinePin | BuildHistoryReply
          | PlacementWait | Assignment | LocalPlacementGranted | FirstAuthorization | DispatchStatus | PlacementStatusReply
          | QueueMoved | QueueMoveConflict)
 
@@ -874,7 +905,7 @@ _REQUESTS: dict[str, type] = {
     "build_history": BuildHistoryRequest, "mine": MineRequest,
     "queue_move": QueueMoveRequest, "queue_undo": QueueUndoRequest, "kept_place_end": KeptPlaceEndRequest,
     "service_reload": ServiceReloadRequest, "run_withdraw": RunWithdrawRequest,
-    "machine_permission": MachinePermissionRequest,
+    "machine_permission": MachinePermissionRequest, "machine_pin": MachinePinRequest,
     "end_step_plan": EndStepPlanRequest,
     "priority_set": PrioritySetRequest, "priority_clear": PriorityClearRequest, "token_wait": TokenWaitRequest,
     "placement": PlacementRequest, "placement_status": PlacementStatusRequest, "claim_failure": ClaimFailure,
@@ -887,7 +918,7 @@ REPLY_TYPES: dict[str, type] = {
     "wait": Wait, "runner_admitted": RunnerAdmitted, "admitted": Admitted, "launch_admitted": LaunchAdmitted,
     "queue_moved": QueueMoved, "queue_move_conflict": QueueMoveConflict,
     "build_history": BuildHistoryReply, "refused": Refused, "ok": Ok,
-    "machine_permission_granted": MachinePermissionGranted,
+    "machine_permission_granted": MachinePermissionGranted, "machine_pin": MachinePin,
     "placement_wait": PlacementWait, "assignment": Assignment,
     "first_authorization": FirstAuthorization, "dispatch_status": DispatchStatus,
     "local_placement_granted": LocalPlacementGranted, "placement_status": PlacementStatusReply,

@@ -69,7 +69,7 @@ def check_local_release(call_id: str, episode: str = "", *, provider_evidence_pe
                         wait_for_assignment: bool = False) -> list[str] | None:
     """Return None to wake, or the watch and stamp lines the shell compares until a change."""
     _ = call_id
-    from scripts.build_targets import build_targets
+    from scripts.build_targets import target_config
     from scripts.build_targets.targets import Held, target_state
     from scripts.build_hold import build_hold
     from scripts.buildlog import store
@@ -81,7 +81,7 @@ def check_local_release(call_id: str, episode: str = "", *, provider_evidence_pe
     paths = watch_paths(build_hold.holder_directory(), build_hold.release_directory(), wake_files)
     # Stamp before reading state: a change after the read moves the stamp the shell compares.
     stamps = [line for path in paths if (line := stamp_line(path))] if sys.platform == "linux" else []
-    held = isinstance(target_state(build_targets.local_target()), Held)
+    held = isinstance(target_state(target_config.local_target()), Held)
     if held == wait_for_assignment or (episode and episode_is_assigned(state_file, episode)):
         return None
     return [*(f"watch {path}" for path in paths), *stamps]

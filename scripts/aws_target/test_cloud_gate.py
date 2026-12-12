@@ -6549,6 +6549,36 @@ wait_for_watchdog()
 
 
 class GateDispatchJournalTests(unittest.TestCase):
+    def fixture_dispatch(self, folder: Path, attempt: str) -> cloud_gate.AssignedCloudGate:
+        claim = placement.ProviderClaimReference('scaler', 'claude-aws', WHOLE_MAC, attempt, 'episode', attempt)
+        binding = gate_dispatch.GateDispatchBinding(claim, folder / f'aws-gate-{attempt}.json', folder / 'aws',
+                                                    folder / 'build_targets.conf', folder / 'aws_target.conf')
+        return cloud_gate.AssignedCloudGate(binding, placement.ClaimHolderIdentity('host', 1, '1'))
+
+    def test_a_settled_dispatch_removes_only_its_own_request_file(self) -> None:
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            own, newer = self.fixture_dispatch(folder, 'own'), self.fixture_dispatch(folder, 'newer')
+            for dispatch, name in ((own, 'own'), (newer, 'taken')):
+                path = folder / f'aws-gate-request-{name}.json'
+                dispatch.binding.publish(path)
+                path.with_suffix('.lock').touch()
+                own.request = path
+                cloud_gate.release_aws_gate_request(own)
+            self.assertEqual(sorted(path.name for path in folder.iterdir()),
+                             ['aws-gate-request-taken.json', 'aws-gate-request-taken.lock'])
+
+    def test_a_removed_journal_reads_as_a_closed_dispatch(self) -> None:
+        with TemporaryDirectory() as directory:
+            dispatch = self.fixture_dispatch(Path(directory), 'closed')
+            dispatch.journal.begin(dispatch.binding, dispatch.holder)
+            with dispatch.journal.lock():
+                self.assertFalse(dispatch.journal.remove())
+            self.assertTrue(dispatch.journal.path.exists())
+            self.assertTrue(dispatch.journal.remove())
+            self.assertEqual(list(Path(directory).iterdir()), [])
+            self.assertTrue(dispatch.journal.previous_dispatch_closed(dispatch.binding))
+
     def test_worker_logs_the_run_word_refusal_before_a_controller_stop_error(self) -> None:
         with TemporaryDirectory() as directory, redirect_stderr(StringIO()) as errors:
             folder = Path(directory)
@@ -7343,7 +7373,14 @@ print('200', end='')
     def test_same_request_launches_after_the_holder_ends_without_a_result(self) -> None:
         self.run_matching_requests(self.repo, holder_has_result=False)
 
-    def run_matching_requests(self, other: Path, *, holder_has_result: bool) -> None:
+    def test_a_waiter_takes_the_saved_result_after_the_queue_removes_the_journal(self) -> None:
+        # List 2718: the queue removes the closed journal between two polls of the waiter.
+        self.run_matching_requests(self.repo, holder_has_result=True, journal_removed=True)
+
+    def test_a_waiter_claims_after_the_queue_removes_a_journal_with_no_result(self) -> None:
+        self.run_matching_requests(self.repo, holder_has_result=False, journal_removed=True)
+
+    def run_matching_requests(self, other: Path, *, holder_has_result: bool, journal_removed: bool = False) -> None:
         self.configure_targets('\n'.join(('targets=natedev,claude-aws', 'kind.claude-aws=scaler',
                                          'settings.claude-aws=cloud_gate.conf', 'enabled.claude-aws=on')))
         deployment: dict[str, object] = {'image': 'fixture-image', 'template': 'fixture-template',
@@ -7400,8 +7437,8 @@ print('200', end='')
                              else 'no launch')
             return outcome
 
-        def check_holder(expected: str) -> None:
-            arguments = ['cloud_gate.py', '--check-request', str(dispatches['first'].journal.path), 'first']
+        def check_holder(expected: str, *result_file: str) -> None:
+            arguments = ['cloud_gate.py', '--check-request', str(dispatches['first'].journal.path), 'first', *result_file]
             with mock.patch.object(sys, 'argv', arguments), redirect_stdout(StringIO()) as output:
                 self.assertEqual(cloud_gate.main(), 0)
             self.assertEqual(output.getvalue().strip(), expected)
@@ -7426,6 +7463,13 @@ print('200', end='')
                 release.set()
                 _ = first.result(TEST_HANG_GUARD_SECS)
                 check_holder('result ready' if holder_has_result else 'ended with no result')
+                if journal_removed:
+                    folders = dispatches['first'].journal.read().folders
+                    result_file = str(folders[0].parent / 'first.json')
+                    self.assertTrue(dispatches['first'].journal.remove())
+                    check_holder('ended with no result')
+                    check_holder('result ready' if holder_has_result else 'ended with no result',
+                                 '--result-file', result_file)
 
             try:
                 self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))

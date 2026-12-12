@@ -26,45 +26,41 @@ from scripts.direct.test_verify_result_environment import FIXED_ENVIRONMENT
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE
+from scripts.direct.verify_machine_pin_test_support import FIXTURE_PIN_READER, PARSER_FUNCTIONS, machine_pin
 
 from scripts.direct.step_selection import Pinned, ROUTED
 
 
 class RoutingRuleTests(unittest.TestCase):
-    def test_routing_flag_errors_describe_commands_and_configured_targets(self) -> None:
-        parser = shell_functions(Path(__file__).with_name("verify.sh"),
-                                 "verify_option_takes_value", "parse_routing_arguments")
-        cases = (
-            ("--target", "--target needs one configured target, including natedev."),
-            ("--mac", '--mac needs a reason: --mac "<why this command must run on macOS>".'),
-            ("--local", '--local needs a reason: --local "<why this command must run on natedev>".'),
-        )
+    def test_each_machine_flag_is_refused_with_one_line(self) -> None:
+        parser = shell_functions(Path(__file__).with_name("verify.sh"), *PARSER_FUNCTIONS) + FIXTURE_PIN_READER
         with tempfile.TemporaryDirectory() as directory:
-            for flag, message in cases:
+            for flag in ("--target", "--mac", "--local"):
                 with self.subTest(flag=flag):
                     result = subprocess.run(["bash", "-c", parser + '\nCMD=build\nparse_routing_arguments "$@"',
                         "verify-parser", flag],
                         env=verify_test_environment(), cwd=directory, capture_output=True, text=True,
                         check=False, timeout=TEST_HANG_GUARD_SECS)
                     self.assertEqual(result.returncode, 2)
-                    self.assertIn(message, result.stderr)
+                    self.assertEqual(result.stderr, f"verify.sh: {flag} refused: {NAMED_MACHINES_RULE}\n")
 
     def test_outside_daily_limit_needs_a_value_and_the_hana_gpu_target(self) -> None:
-        parser = shell_functions(Path(__file__).with_name("verify.sh"),
-                                 "verify_option_takes_value", "parse_routing_arguments")
+        parser = shell_functions(Path(__file__).with_name("verify.sh"), *PARSER_FUNCTIONS) + FIXTURE_PIN_READER
         script = parser + '\nCMD=test\nparse_routing_arguments "$@"\nprintf "%s|" "${GPU_RUN_FLAGS[@]}" "${ARGS[@]}"'
         cases = (
             (("--outside-daily-limit",), 2, "--outside-daily-limit needs a value."),
             (("--outside-daily-limit", "nate allows it", "--target", "mac"), 2,
-             "--outside-daily-limit needs --target hana-gpu."),
+             "--outside-daily-limit needs a run that a producer pinned to hana-gpu"),
             (("pkg", "--target", "hana-gpu", "--outside-daily-limit", "nate allows it"), 0,
              "--outside-daily-limit|nate allows it|pkg|"),
         )
         with tempfile.TemporaryDirectory() as directory:
             for words, status, text in cases:
                 with self.subTest(words=words):
-                    result = subprocess.run(["bash", "-c", script, "verify-parser", *words],
-                        env=verify_test_environment(), cwd=directory, capture_output=True, text=True,
+                    kept, pinned = machine_pin(words)
+                    result = subprocess.run(["bash", "-c", script, "verify-parser", *kept],
+                        env={**verify_test_environment(), **pinned}, cwd=directory, capture_output=True, text=True,
                         check=False, timeout=TEST_HANG_GUARD_SECS)
                     self.assertEqual(result.returncode, status, result.stderr)
                     self.assertIn(text, result.stderr if status else result.stdout)
@@ -104,16 +100,14 @@ printf '%s\n' "${ARGS[@]}"
                     writing = build_targets.step_routing_rule(command, routing, selection, writes_tree=True)
                     self.assertIsInstance(writing, build_targets.NatedevOnly)
 
-        parser = shell_functions(Path(__file__).with_name("verify.sh"),
-                                 "verify_option_takes_value", "parse_routing_arguments") + r'''
+        # List 2602: a producer's pin replaces the removed flags; each pin sets the same route for each command.
+        parser = shell_functions(Path(__file__).with_name("verify.sh"), *PARSER_FUNCTIONS) + FIXTURE_PIN_READER + r'''
 VERIFY_CALL_ENVIRONMENT=()
 for CMD in check test doc lint example build final; do
-    for flag in --target --mac --local; do
-        value=linux
-        [[ "$flag" != --mac ]] || value='macOS API'
-        [[ "$flag" != --local ]] || value='local files'
-        parse_routing_arguments sample "$flag" "$value"
-        printf '%s %s %s %s %s\n' "$CMD" "$flag" "$PINNED_TARGET" "$MAC_ONLY" "$LOCAL_ONLY"
+    for machine in linux mac natedev; do
+        FIXTURE_MACHINE_PIN="$machine"$'\t''bob'$'\t''proof'
+        parse_routing_arguments sample
+        printf '%s %s %s %s %s\n' "$CMD" "$machine" "$PINNED_TARGET" "$MAC_ONLY" "$LOCAL_ONLY"
     done
 done
 '''
@@ -125,7 +119,7 @@ done
         self.assertEqual(result.stdout.splitlines(), [
             f"{command} {flag} {target} {mac} {local}"
             for command in commands
-            for flag, target, mac, local in (("--target", "linux", 0, 0), ("--mac", "", 1, 0), ("--local", "", 0, 1))
+            for flag, target, mac, local in (("linux", "linux", 0, 0), ("mac", "", 1, 0), ("natedev", "", 0, 1))
         ])
 
 
@@ -450,7 +444,7 @@ class PinnedLintTests(VerifyStepRoutesFixture):
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertTrue(any("mend" in event["args"] and "--fix" in event["args"]
                             for event in self.fixture.cargo_events()))
-        self.assertIn("lint --mac refused", result.stderr)
+        self.assertIn("lint on the Mac refused", result.stderr)
         self.assertNotIn("nothing ran on natedev", result.stderr)
 
     def test_mac_pin_keeps_repairs_on_natedev_and_judges_on_the_mac(self) -> None:

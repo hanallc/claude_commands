@@ -317,7 +317,7 @@ CALL_COLUMNS: list[Column] = [
     (
         "local_reason",
         "TEXT",
-        "verify.sh test --local: why the test must run on Linux; empty otherwise",
+        "why the test had to run on natedev (a producer's natedev pin or the configuration); empty otherwise",
     ),
     ("mac_s", "REAL", "seconds spent deciding or running on the Mac"),
     ("target", "TEXT", "where the call was when it ended: mac, natedev, or empty"),

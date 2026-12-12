@@ -7,7 +7,7 @@ from collections.abc import Generator, Iterable
 from contextlib import AbstractContextManager, contextmanager, redirect_stderr, redirect_stdout
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from enum import Enum, auto
 from importlib import import_module
 import errno
@@ -235,7 +235,7 @@ type DeadlineStop = AcquisitionDeadline | CheckerFailure
 type CheckDeadline = Callable[[], DeadlineStop | None]
 type AdmissionRequest = wire.AdmitRequest | wire.LaunchRequest | wire.ServiceEstimateRequest
 type AdmissionReply = wire.Admitted | wire.LaunchAdmitted | wire.Refused
-type CallReply = AdmissionReply | wire.Ok | wire.BuildHistoryReply | LeftQueue | wire.Assignment | wire.LocalPlacementGranted | wire.PlacementWait | wire.DispatchStatus | wire.FirstAuthorization | status_wire.PlacementStatusReply
+type CallReply = AdmissionReply | wire.Ok | wire.MachinePermissionGranted | wire.BuildHistoryReply | LeftQueue | wire.Assignment | wire.LocalPlacementGranted | wire.PlacementWait | wire.DispatchStatus | wire.FirstAuthorization | status_wire.PlacementStatusReply
 
 
 @dataclass
@@ -487,7 +487,7 @@ def _waits_for_live_service(request: wire.Request) -> bool:
         isinstance(request, status_wire.PlacementStatusRequest) and not request.include_permission)
 
 
-def _query(request: wire.ViewRequest | wire.ExplainRequest | wire.MineRequest | wire.PlacementRequest
+def _query(request: wire.ViewRequest | wire.ExplainRequest | wire.MineRequest | wire.MachinePinRequest | wire.PlacementRequest
            | wire.ClaimFailure | wire.ConsumePermission | wire.ExecutionReport | wire.PrerequisiteReport
            | wire.CancelPlacement | wire.SettlementRequest | wire.EndStepPlanRequest
            | status_wire.PlacementStatusRequest, *, wait_for_service: bool = True) -> wire.Reply:
@@ -1031,7 +1031,7 @@ def _call(request: wire.Request, on_wait: Callable[[wire.Wait], None],
           refresh: Callable[[], wire.AdmitRequest | wire.LaunchRequest] | None = None,
           *, attempt: Callable[[], None] = _no_attempt_hook, report_refusal: bool = True,
           configuration: records.MemoryConfig | wire.AcquisitionTiming | wire.CleanupTiming | ReadConfigurationAtUse = READ_CONFIGURATION_AT_USE
-          ) -> wire.Admitted | wire.LaunchAdmitted | wire.Refused | wire.Ok | wire.BuildHistoryReply | LeftQueue | wire.Assignment | wire.LocalPlacementGranted | wire.PlacementWait | wire.DispatchStatus | wire.FirstAuthorization | status_wire.PlacementStatusReply:
+          ) -> CallReply:
     def refuse(reason: str, *, checker: bool = False) -> wire.Refused:
         return _refused(reason, checker=checker) if report_refusal else wire.Refused(reason)
 
@@ -1265,6 +1265,11 @@ def _control_reply(request: wire.Request, retry: AcquisitionRetry,
                         if isinstance(reply, wire.Wait):
                             continue
                         raise CheckerFailure("invalid build history generation answer")
+                    if isinstance(request, wire.MachinePermissionRequest):
+                        # The service saves the permission, then answers with its end (builds 17:50, dwight's allow-machines).
+                        if isinstance(reply, wire.MachinePermissionGranted):
+                            return reply
+                        raise CheckerFailure("invalid machine permission answer")
                     if isinstance(reply, wire.Ok):
                         return reply
                     raise CheckerFailure("invalid admission answer")
@@ -1853,24 +1858,55 @@ def _print_reload(words: str | wire.WordsNotGiven) -> int:
     return 0
 
 
-def allow_machines(member: str, machines: tuple[str, ...], words: str) -> wire.MachinePermissionGranted | wire.Refused:
-    """Ask the service to let the next run of one staff member name machines; only a producer can (List 2602)."""
+def allow_machine(member: str, machine: str, until: float, words: str) -> wire.MachinePermissionGranted | wire.Refused:
+    """Ask the service to pin the next run of one staff member to one machine; only a producer can (List 2602)."""
     return cast(wire.MachinePermissionGranted | wire.Refused,
-                _call(wire.MachinePermissionRequest(uuid.uuid4().hex, member, machines, words),
+                _call(wire.MachinePermissionRequest(uuid.uuid4().hex, member, machine, until, words),
                       lambda waiting: None, report_refusal=False))
 
 
-def _print_machine_permission(member: str, machines: str, words: str | wire.WordsNotGiven) -> int:
-    """Give the permission, then say who may name which machines and when an unused permission ends."""
+def machine_pin() -> wire.MachinePin:
+    """Ask once which machine a producer pinned this caller's next run to (List 2602).
+
+    A queue that does not answer at once has no permission to give; the queue pins a permitted run's steps anyway.
+    """
+    try:
+        reply = _query(wire.MachinePinRequest(uuid.uuid4().hex), wait_for_service=False)
+    except (OSError, wire.AdmissionUnavailable):
+        return wire.MachinePin("")
+    return reply if isinstance(reply, wire.MachinePin) else wire.MachinePin("")
+
+
+def permission_end(clock_time: str, now: datetime) -> datetime | None:
+    """HH:MM today or YYYY-MM-DD HH:MM in the user's zone, or None when the text is not such a time."""
+    day, _, time_of_day = clock_time.strip().rpartition(" ")
+    try:
+        hour, minute = (int(part) for part in time_of_day.split(":"))
+        end = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if day:
+            end = datetime.combine(date.fromisoformat(day.strip()), end.timetz())
+    except ValueError:
+        return None
+    return end
+
+
+def _print_machine_permission(member: str, machine: str, until: str, words: str) -> int:
+    """Give the permission, then say whose next run goes to which machine and when an unused permission ends."""
     from scripts.lib import user_zone
 
-    answer = allow_machines(member, tuple(name.strip() for name in machines.split(",")),
-                            "" if isinstance(words, wire.WordsNotGiven) else words)
+    end = permission_end(until, datetime.now(user_zone.user_zone()))
+    if end is None:
+        print(f"Refused: --until needs HH:MM or YYYY-MM-DD HH:MM in the user's zone, not {until}.", file=sys.stderr)
+        return 2
+    if end <= datetime.now(user_zone.user_zone()):
+        print(f"Refused: --until {until} is in the past; give a later time, or a date and a time.", file=sys.stderr)
+        return 2
+    answer = allow_machine(member, machine, end.timestamp(), words)
     if isinstance(answer, wire.Refused):
         print(f"Refused: {answer.reason}.", file=sys.stderr)
         return 2
-    ends = datetime.fromtimestamp(answer.ends_at, UTC).astimezone(user_zone.user_zone()).strftime("%H:%M %Z")
-    print(f"Allowed: the next run of {answer.member} may name {', '.join(answer.machines)}. "
+    ends = datetime.fromtimestamp(answer.until, UTC).astimezone(user_zone.user_zone()).strftime("%Y-%m-%d %H:%M %Z")
+    print(f"Allowed: the next run of {answer.member} goes to {answer.machine}. "
           + f"The permission ends at {ends} if no run uses it.")
     return 0
 
@@ -2446,9 +2482,12 @@ def step_request(argv: list[str], cwd: str, owner: wire.Owner, since: float, sid
         route=records.direct_cargo_route(), session=owning_session.owning_session(), plan=plan)
 
 
-def write_shell_grant(path: Path, grant: wire.Admitted | wire.LaunchAdmitted, elapsed: int) -> None:
-    """Write assignments in the client process; the shell parses no protocol data."""
-    values = {"BUILDLOG_MEM_OUTCOME": "Granted", "BUILDLOG_MEM_WAIT_S": str(elapsed)}
+def write_shell_grant(path: Path, grant: wire.Admitted | wire.LaunchAdmitted, elapsed: int, unit: str = "") -> None:
+    """Write assignments in the client process; the shell parses no protocol data.
+
+    A unit name tells the shell to run the step as that transient unit, so the queue reads its status (List 2681).
+    """
+    values = {"BUILDLOG_MEM_OUTCOME": "Granted", "BUILDLOG_MEM_WAIT_S": str(elapsed), "BUILDLOG_STEP_UNIT": unit}
     if isinstance(grant, wire.Admitted):
         values.update(BUILDLOG_MEM_RESERVATION=grant.reservation, BUILDLOG_MEM_MAX_PATH=grant.max_path,
             BUILDLOG_MEM_WAVE_PATH=grant.wave_path, BUILDLOG_MEM_SAMPLING_CONTEXT=wire.encode_record(grant.sampling_context),
@@ -2546,7 +2585,8 @@ class ClientArguments(argparse.Namespace):
     words: str | wire.WordsNotGiven = wire.WORDS_NOT_GIVEN
     unit: str = ""
     member: str = ""
-    machines: str = ""
+    machine: str = ""
+    until: str = ""
     pid: int = 0
     since: float = 0.0
     sidecar: str = ""
@@ -2562,7 +2602,7 @@ class ClientArguments(argparse.Namespace):
     kind: str = ""
     source_key: str = ""
     target: str = ""
-    gpu_test_targets: str = ""
+    gpu_targets: bool = False
     region: str = ""
     run: str = ""
     item: str | None = None
@@ -2706,11 +2746,9 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
         needs = frozenset(args.needs)
         mac_only = args.mac_only or target_config.StepFact.MACOS in needs
         local_reason = args.local_reason or target_config.step_fact_local_reason(needs)
-        gpu_test_targets = tuple(args.gpu_test_targets.split())
-        registry = (conf.read("build_targets") if mac_only or target_config.StepFact.GPU in needs and not gpu_test_targets
-                    else None)
-        if registry is not None and target_config.StepFact.GPU in needs and not gpu_test_targets:
-            gpu_test_targets = target_config.gpu_targets(registry)
+        # A GPU-only test step keeps the configured GPU targets; the caller cannot name machines (List 2602).
+        gpu_test_targets = target_config.gpu_test_targets(conf.read("build_targets")) if args.gpu_targets else ()
+        registry = conf.read("build_targets") if mac_only else None
         # A Mac-only step is pinned to the configured macOS target, so the routing rule lets a build leave natedev.
         selection = (step_selection.Pinned(args.target) if args.target else
                      step_selection.Pinned(target_config.macos_target(registry)) if registry is not None and mac_only
@@ -2824,7 +2862,10 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
             return 2
         write_assignment(args.assignment_file, answer)
         if isinstance(answer, wire.LocalPlacementGranted) and args.shell_state is not None:
-            write_shell_grant(args.shell_state, answer.grant, finished_elapsed)
+            from scripts.build_queue import step_unit
+
+            unit = (step_unit.unit_name(answer.assignment) if target_config.command_is_lint(placement_argv) else "")
+            write_shell_grant(args.shell_state, answer.grant, finished_elapsed, unit)
         if finished_elapsed and args.wait_events and not wait_result:
             output.on_event(f"memory-seconds {finished_elapsed}")
         output.finished(left=isinstance(answer, wire.Assignment), placement_events=args.wait_events)
@@ -2876,7 +2917,7 @@ def main(argv: list[str] | None = None) -> int:
         _ = placement_parser.add_argument("--" + name, default="")
     _ = placement_parser.add_argument("--region", default="")
     _ = placement_parser.add_argument("--item", metavar="LNNNN")
-    _ = placement_parser.add_argument("--gpu-test-targets", default="")
+    _ = placement_parser.add_argument("--gpu-targets", action="store_true")
     _ = placement_parser.add_argument("--cargo-folder", type=Path)
     _ = placement_parser.add_argument("--pid", type=int, default=os.getppid())
     _ = placement_parser.add_argument("--since", type=float, required=True)
@@ -2934,10 +2975,13 @@ def main(argv: list[str] | None = None) -> int:
     for words_parser in (priority_parser, clear_parser, reload_parser):
         _ = words_parser.add_argument("--words", default=wire.WORDS_NOT_GIVEN, help="the user's words")
     allow_parser = subcommands.add_parser(
-        "allow-machines", help="a producer lets the next run of one staff member name machines (List 2602)")
-    _ = allow_parser.add_argument("member", help="the staff member whose next run may name the machines")
-    _ = allow_parser.add_argument("machines", help="the machine names, separated by commas")
+        "allow-machine", help="a producer pins the next run of one staff member to one machine (List 2602)")
+    _ = allow_parser.add_argument("member", help="the staff member whose next run goes to the machine: a staff id, a current session id or one exact name")
+    _ = allow_parser.add_argument("machine", help="the machine name")
+    _ = allow_parser.add_argument("--until", required=True, help="HH:MM today or YYYY-MM-DD HH:MM in the user's zone; an unused permission ends then")
     _ = allow_parser.add_argument("words", help="the reason in words")
+    _ = subcommands.add_parser(
+        "machine-pin", help="print the machine a producer pinned this caller's next run to, then the producer and reason")
     args = parser.parse_args(argv, namespace=ClientArguments())
     if args.command in ("check-nested", "place-step"):
         reason = nested_reservation_reason()
@@ -2992,8 +3036,14 @@ def main(argv: list[str] | None = None) -> int:
             return _place_step(args, output)
         if args.command == "reload":
             return _print_reload(args.words)
-        if args.command == "allow-machines":
-            return _print_machine_permission(args.member, args.machines, args.words)
+        if args.command == "machine-pin":
+            pin = machine_pin()
+            if pin.machine:
+                print(f"{pin.machine}\t{pin.producer}\t{pin.words}")
+            return 0
+        if args.command == "allow-machine":
+            return _print_machine_permission(args.member, args.machine, args.until,
+                                             "" if isinstance(args.words, wire.WordsNotGiven) else args.words)
         def command_actor() -> str:
             from scripts.build_queue import admission_records as records
             return records.queue_command_actor()

@@ -4,13 +4,14 @@
 # Usage:
 #   verify <command> [<package>] [flags]
 #   verify test,lint,doc [<package>] [--gpu-tests only|none]
-#   verify check + lint + test <package> + doc --mac "<reason>"
+#   verify check + lint + test <package> + doc
 #
 # A verb list accepts test, lint, and doc once each, in any order.
 # Give one package or omit it for the workspace.
 # A lone + separates check, test, lint, and doc steps unless it is a flag value.
 # Each step has its own package and flags. Verify checks all arguments first.
 # On Linux, both lists share one run identity. The first failure ends the list.
+# No flag names a machine. Only a producer's permission pins a run to a machine.
 #
 # Commands:
 #   check [<package>]      check every workspace target, test code included
@@ -34,10 +35,9 @@
 #   --features <list>    check, test, doc, build: enable Cargo features
 #   --no-cache           test, lint: ignore saved results
 #   --attached           build: stay in the foreground; never detach
-#   --target <name>      pin movable steps to one configured target
 #   --item LNNNN        name the List item for all steps
-#   --mac "<reason>"     pin movable steps to the Mac
-#   --local "<reason>"   pin steps to natedev
+#   --env <name>         Mac pin: forward a variable; repeat for more
+#   --fetch <folder>     Mac pin: retrieve one ignored folder from the Mac
 #   --session-dir <dir>  use a worker session; put this before the command
 # End usage.
 #
@@ -52,7 +52,7 @@
 # Without a package, pass feature names unchanged.
 # Add workspace.metadata.dev.features to the requested features.
 # Try eligible targets in config/build_targets.conf order.
-# --target, --mac and --local pin movable steps to one target.
+# A producer's pin moves movable steps to one target.
 # Always run this check; do not reuse a saved result.
 # End help.
 #
@@ -78,13 +78,12 @@
 # Cargo builds the package's test targets and workspace libraries as needed.
 # A full package run refuses examples that contain tests or set test = true.
 #
-# --mac "<reason>" waits for the Mac without a local fallback.
-# With --mac, repeat --env NAME to forward named environment variables.
+# A producer's Mac pin waits for the Mac without a local fallback.
+# With a Mac pin, repeat --env NAME to forward named environment variables.
 # --fetch <folder> retrieves one ignored folder from the Mac.
-# --local "<reason>" runs on natedev for a test that cannot pass on macOS.
-# --target <name> selects one configured target, including natedev.
-# The command waits for that target without a fallback.
-# With --target hana-gpu, --outside-daily-limit "<nate's words>" puts the run
+# A producer's natedev pin runs on natedev.
+# A producer's pin to another target waits for that target without a fallback.
+# With a hana-gpu pin, --outside-daily-limit "<nate's words>" puts the run
 # outside daily_limit_usd.
 #
 # A manual run without a worker session always runs the tests.
@@ -94,7 +93,7 @@
 # A run that a signal or a hold stop ends saves no pass.
 # Test keys include configured result variables and each --env value.
 # Tests use fixed terminal values from direct.conf on every target.
-# --no-cache ignores saved results. --target also ignores saved results.
+# --no-cache ignores saved results. A pin to a named target also ignores them.
 # End help.
 #
 # Help lint:
@@ -123,7 +122,7 @@
 # End help.
 #
 # Help doc:
-# Usage: verify doc [<package>] [--features <list>] [--target <name>]
+# Usage: verify doc [<package>] [--features <list>]
 #
 # Document the staged workspace with rustdoc. Deny warnings.
 # `copies.py hold` locks a standing checkout under the configured copies root.
@@ -131,7 +130,7 @@
 # Keep the real index unchanged.
 # Always run rustdoc, even with doc=off in config/lint.conf.
 # Try eligible targets in config/build_targets.conf order.
-# --target, --mac and --local pin movable steps to one target.
+# A producer's pin moves movable steps to one target.
 # A named package owns feature names without a slash.
 # Also add workspace.metadata.dev.features.
 #
@@ -145,7 +144,7 @@
 # Usage: verify example [<package>] [--name <name>]
 #
 # Run Clippy on examples on the first eligible target. Deny warnings.
-# --target, --mac and --local pin movable steps to one target.
+# A producer's pin moves movable steps to one target.
 # Without --name, check all examples in the selection.
 # Enable the example's required features for the named package.
 # Cargo resolves features for the whole workspace.
@@ -157,8 +156,7 @@
 # Usage: verify build [<package>] [--bin <name> | --example <name>]
 #                     [--release] [--features <list>] [--attached]
 #
-# Build binaries on an eligible target. --target or --mac pins the step.
-# --local pins the step to natedev.
+# Build binaries on an eligible target. A producer's pin moves the step.
 # --bin selects one binary. --example selects one example.
 # Enable the example's required features when building an example.
 # --release selects the release profile.
@@ -187,8 +185,7 @@
 # The unit director uses this command for the final workspace gate.
 # A clean, unchanged workspace gets a saved pass when both steps succeed.
 # A named package runs its tests and saves no pass.
-# --target or --mac pins both steps and saves no pass.
-# --local pins both steps to natedev and saves no pass.
+# A producer's pin moves both steps and saves no pass.
 # A pinned final still requires a clean tree.
 # --saved reads a saved workspace pass; --tree selects its tree.
 # Return 0 for a matching pass, or 1 when the pass is absent or differs.
@@ -257,6 +254,28 @@ command_help() {
     }" "${BASH_SOURCE[0]}"
 }
 
+# List 2602: a producer's permission pins this run; the queue answers once for each verify call.
+# MACHINE_PIN: machine, producer and reason, separated by tabs, or nothing. Only the queue sets it.
+MACHINE_PIN="" MACHINE_PIN_READ=0
+read_machine_pin() {
+    if (( MACHINE_PIN_READ )); then return 0; fi
+    MACHINE_PIN=$("$VERIFY_START_DIR/../lib/py" "$VERIFY_START_DIR/../build_queue/admission_client.py" machine-pin 2>/dev/null || true)
+    MACHINE_PIN_READ=1
+}
+
+# Set the run's machine from the producer's permission.
+apply_machine_pin() {
+    read_machine_pin
+    [[ -n "$MACHINE_PIN" ]] || return 0
+    local machine producer words
+    IFS=$'\t' read -r machine producer words <<< "$MACHINE_PIN"
+    case "$machine" in
+        mac) MAC_ONLY=1 MAC_REASON="producer $producer: $words" ;;
+        natedev) LOCAL_ONLY=1 LOCAL_REASON="producer $producer: $words" ;;
+        *) PINNED_TARGET=$machine ;;
+    esac
+}
+
 # Remove routing flags before constructing command words and records.
 parse_routing_arguments() {
     NO_CACHE=0
@@ -293,12 +312,10 @@ parse_routing_arguments() {
         fi
         case "$1" in
             --gpu-tests) ;;
-            --target)
-                if [[ $# -lt 2 || -z "${2:-}" || "${2:-}" == -* || -n "$PINNED_TARGET" ]]; then
-                    echo 'verify.sh: --target needs one configured target, including natedev.' >&2
-                    exit 2
-                fi
-                PINNED_TARGET=$2
+            --target|--mac|--local)
+                # List 2602 (nate, Dec 9): no caller names a machine; a producer's permission pins the run.
+                printf 'verify.sh: %s refused: You may not ask for a machine; only a producer can authorize a named machine.\n' "$1" >&2
+                exit 2
                 ;;
             --outside-daily-limit)
                 if [[ $# -lt 2 || "${2:-}" =~ ^[[:space:]]*$ || "${2:-}" == --* ]]; then
@@ -306,13 +323,6 @@ parse_routing_arguments() {
                     exit 2
                 fi
                 GPU_RUN_FLAGS+=("$1" "$2")
-                ;;
-            --mac)
-                if [[ $# -lt 2 || "${2:-}" =~ ^[[:space:]]*$ || "${2:-}" == --* ]]; then
-                    echo 'verify.sh: --mac needs a reason: --mac "<why this command must run on macOS>".' >&2
-                    exit 2
-                fi
-                MAC_ONLY=1 MAC_REASON=$2
                 ;;
             --env)
                 name=${2:-}
@@ -333,20 +343,6 @@ parse_routing_arguments() {
                 fi
                 MAC_FETCH_GIVEN=1 MAC_FETCH=${2%/}
                 ;;
-            --local)
-                if [[ $# -lt 2 || "${2:-}" =~ ^[[:space:]]*$ || "${2:-}" == --* ]]; then
-                    echo 'verify.sh: --local needs a reason: --local "<why this command must run on natedev>". Leave it off to run on the Mac.' >&2
-                    exit 2
-                fi
-                # A reservation used as a --local reason never ends.
-                # Use a Mac hold to keep tests off the Mac (user, 2026-10-18).
-                if [[ "$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')" =~ (^|[^[:alpha:]])(reserve|reserved|reservation|hold|holds|held|blocked|claim|claims|busy|showrunner|ruling)([^[:alpha:]]|$) ]]; then
-                    printf 'verify.sh: --local requires a test that cannot pass on macOS ("%s"). To reserve the Mac, use /build:mac block <why>. Tests skip a held Mac. /build:status shows the hold. The hold ends at its expiry. Omit --local.\n' "$2" >&2
-                    exit 2
-                fi
-                LOCAL_ONLY=1
-                LOCAL_REASON=$2
-                ;;
             *)
                 ARGS+=("$1")
                 shift
@@ -355,12 +351,9 @@ parse_routing_arguments() {
         esac
         shift 2
     done
-    if [[ "$MAC_ONLY" == 1 && "$LOCAL_ONLY" == 1 ]]; then
-        echo 'verify.sh: --mac and --local cannot be used together.' >&2
-        exit 2
-    fi
+    apply_machine_pin
     if [[ "$MAC_ONLY" == 0 && ( ${#MAC_ENV_NAMES[@]} -gt 0 || "$MAC_FETCH_GIVEN" == 1 ) ]]; then
-        echo 'verify.sh: --env and --fetch need --mac "<why>".' >&2
+        echo 'verify.sh: --env and --fetch need a run that a producer pinned to the Mac (admission_client.py allow-machine).' >&2
         exit 2
     fi
     for name in ${MAC_ENV_NAMES[@]+"${MAC_ENV_NAMES[@]}"}; do
@@ -394,16 +387,10 @@ parse_routing_arguments() {
         fi
     fi
     if [[ ${#GPU_RUN_FLAGS[@]} -gt 0 && "$PINNED_TARGET" != hana-gpu ]]; then
-        echo 'verify.sh: --outside-daily-limit needs --target hana-gpu.' >&2
+        echo 'verify.sh: --outside-daily-limit needs a run that a producer pinned to hana-gpu (admission_client.py allow-machine).' >&2
         exit 2
     fi
-    if [[ -n "$PINNED_TARGET" ]]; then
-        if [[ "$LOCAL_ONLY" == 1 || "$MAC_ONLY" == 1 ]]; then
-            echo 'verify.sh: --target cannot combine with --local or --mac.' >&2
-            exit 2
-        fi
-        NO_CACHE=1
-    fi
+    if [[ -n "$PINNED_TARGET" ]]; then NO_CACHE=1; fi
     export BUILDLOG_PINNED_TARGET="$PINNED_TARGET"
 }
 
@@ -531,13 +518,15 @@ read_gpu_test_options() {
                 fi
                 GPU_TEST_MODE=$2
                 ;;
-            --target) GPU_TEST_PIN=${2:-} ;;
-            --mac) GPU_TEST_PIN=mac ;;
-            --local) GPU_TEST_PIN=natedev ;;
             --saved) saved=1 ;;
         esac
         if (( $# >= 2 )) && verify_option_takes_value "$1"; then shift 2; else shift; fi
     done
+    # List 2602: the producer's pin names the machine; parse_routing_arguments reuses this answer.
+    if [[ -n "$GPU_TEST_MODE" ]]; then
+        read_machine_pin
+        GPU_TEST_PIN=${MACHINE_PIN%%$'\t'*}
+    fi
     if [[ "$verb" == final && "$saved" == 0 && -z "$GPU_TEST_PIN" ]]; then GPU_TEST_PIN=natedev; fi
 }
 
@@ -3584,7 +3573,7 @@ initialize_step_record() {
     if [[ "$LOCAL_ONLY" == 1 ]]; then arguments+=(--local "$LOCAL_REASON"); fi
     if [[ -n "$PINNED_TARGET" ]]; then arguments+=(--target "$PINNED_TARGET"); fi
     if [[ "$CMD" == test && "${GPU_TEST_MODE:-}" == only ]]; then
-        arguments+=(--gpu-test-targets "$GPU_TEST_TARGETS")
+        arguments+=(--gpu-targets)
     fi
     answer=$(verify_helper "$BUILD_TARGETS_SCRIPT" "${arguments[@]}") || status=$?
     if (( status != 0 )); then
@@ -3728,7 +3717,7 @@ judge_coverage_tree() {
 }
 
 run_natedev_followup() {
-    local LOCAL_ONLY=1 LOCAL_REASON='the package has Linux-only code'
+    local LOCAL_ONLY=1 LOCAL_REASON='the package has Linux-only code' LOCAL_FACT=linux-only
     local STEP_FORCE_MAC=0 LINT_MEMORY_JUDGMENT=0 natedev_followup=1
     local -x BUILDLOG_LOCAL_REASON="$LOCAL_REASON"
     "$@"
@@ -3938,9 +3927,9 @@ mac_only_refuse() {
     esac
     export BUILDLOG_TARGET=""
     if [[ "$CMD" == lint ]]; then
-        printf 'verify.sh: %s --mac refused: %s.\n' "$CMD" "$text" >&2
+        printf 'verify.sh: %s on the Mac refused: %s.\n' "$CMD" "$text" >&2
     else
-        printf 'verify.sh: %s --mac refused: %s; nothing ran on natedev.\n' "$CMD" "$text" >&2
+        printf 'verify.sh: %s on the Mac refused: %s; nothing ran on natedev.\n' "$CMD" "$text" >&2
     fi
     note_event failed "$SECONDS" 0 "" 0 2
     exit 2
@@ -4068,7 +4057,7 @@ placement_once() {
     if [[ "${BUILDLOG_ITEM_SOURCE:-}" == SUBMITTED ]]; then placement_args+=(--item "$BUILDLOG_ITEM"); fi
     if [[ "${GPU_TEST_MODE:-}" == only && ( "${PLACEMENT_COMMAND[0]:-} ${PLACEMENT_COMMAND[1]:-}" == 'cargo nextest'
             || "${PLACEMENT_COMMAND[0]:-} ${PLACEMENT_COMMAND[1]:-}" == 'env HANA_GPU_TEST_MODE=only' ) ]]; then
-        placement_args+=(--gpu-test-targets "$GPU_TEST_TARGETS")
+        placement_args+=(--gpu-targets)
     fi
     # An adopted copy replays the parent's request with its original owner.
     if [[ -n "$parent_run" && ( -z "${VERIFY_COPY_SOURCE:-}" || "${PLACEMENT_ADOPTED_ASSIGNMENT:-0}" == 0 ) ]]; then
@@ -4077,9 +4066,14 @@ placement_once() {
     if [[ -n "${PINNED_TARGET:-}" ]]; then
         placement_args+=(--target "$PINNED_TARGET")
     elif [[ "${STEP_FORCE_MAC:-0}" != 0 ]]; then
-        placement_args+=(--target mac)
+        # The code needs macOS (a lint repair of macOS cfg code); the queue picks the macOS target (List 2602).
+        placement_args+=(--needs macos)
     fi
-    [[ "${LOCAL_ONLY:-0}" == 0 ]] || placement_args+=(--local-only --local-reason "$LOCAL_REASON")
+    if [[ "${LOCAL_ONLY:-0}" == 1 && -n "${LOCAL_FACT:-}" ]]; then
+        placement_args+=(--needs "$LOCAL_FACT")
+    elif [[ "${LOCAL_ONLY:-0}" == 1 ]]; then
+        placement_args+=(--local-only --local-reason "$LOCAL_REASON")
+    fi
     # The Hana GPU assignment holds capacity for local lint. It does not send the repair to the box.
     if [[ "${STEP_WRITES_TREE:-0}" == 1 && "${HANA_GPU_LOCAL_LINT:-0}" == 0 ]]; then
         placement_args+=(--writes-tree)
@@ -4156,7 +4150,7 @@ placement_once() {
                         && ( "${last_decline:-}" == unreachable || "${last_decline:-}" == busy ) ]]; then
                     refusal=$last_decline
                 fi
-                if [[ ( "${MAC_ONLY:-0}" == 1 || "${PINNED_TARGET:-}" == mac )
+                if [[ "${MAC_ONLY:-0}" == 1
                         && ( "$refusal" == unreachable || "$refusal" == backoff || "$refusal" == busy
                             || "$refusal" == 'retry deadline has not passed'
                             || "$refusal" == 'the Mac must answer before the run can start' ) ]]; then
@@ -4179,6 +4173,11 @@ placement_once() {
                 if [[ "${LINT_MAC_FIX:-0}" == 1 ]]; then
                     LAST_TARGET_OUTCOME=declined LAST_TARGET_REASON=$refusal
                     status=$LINT_LEFT_QUEUE_STATUS
+                    continue
+                fi
+                # The code's own macOS need (a held lint judgment) ends only this placement; lint goes on.
+                if [[ "${MAC_ONLY:-0}" == 0 && "${STEP_FORCE_MAC:-0}" != 0 ]]; then
+                    status=2
                     continue
                 fi
                 BUILDLOG_MAC=declined BUILDLOG_MAC_REASON=$refusal BUILDLOG_MAC_S=0
@@ -4543,11 +4542,11 @@ route_test() {
             printf "verify.sh: waiting for the Mac (%s) or natedev's release.\n" "$last_decline" >&2
             wait_reason=$last_decline
         fi
-        # The queue can assign the Mac while another run takes its claim. A pinned run waits for its turn.
+        # The queue can assign a target while another run takes its claim. A pinned run waits for its turn.
+        # A producer's Mac pin is a Mac-only run (apply_machine_pin), so no pinned target is the Mac.
         # A held target stopped the step; the step waits for the release like a busy target.
         if [[ -n "$PINNED_TARGET" && "${LAST_TARGET_REASON:-}" != source_changed && "${LAST_TARGET_REASON:-}" != busy
-                && "${LAST_TARGET_REASON:-}" != held
-                && ( "$PINNED_TARGET" != mac || "${LAST_TARGET_REASON:-}" != unreachable ) ]]; then
+                && "${LAST_TARGET_REASON:-}" != held ]]; then
             pinned_target_refuse "${LAST_TARGET_REASON:-runner}"
         fi
         if [[ "$MAC_ONLY" == 1 && "${LAST_TARGET_REASON:-}" != busy && "${LAST_TARGET_REASON:-}" != held
@@ -4772,7 +4771,7 @@ build_seconds() {
 # (VERDICT_KEY; lint's rewrites are part of it), before the token is released
 # so a peer queued on the same call finds it. A record replaces the other kind
 # on the same tree. A third word `mac` marks a pass the Mac ran (`host=mac`),
-# which a --local call does not reuse. Fails when there is nothing to record,
+# which a natedev-pinned call does not reuse. Fails when there is nothing to record,
 # or when the tree has changed since that verdict.
 # The time in the user's zone setting, with its label; UTC (labeled) when the setting cannot be read.
 user_clock() {
@@ -5975,9 +5974,11 @@ lint_fix_tree_key() {
 # Each machine compiles only its own cfg code, so a clippy failure is cleared
 # only by a pass on the machine that found it.
 invoke_judging_clippy() {
-    local LOCAL_ONLY=${LOCAL_ONLY:-0} LOCAL_REASON=${LOCAL_REASON:-} STEP_FORCE_MAC=${STEP_FORCE_MAC:-0} status=0
+    local LOCAL_ONLY=${LOCAL_ONLY:-0} LOCAL_REASON=${LOCAL_REASON:-} LOCAL_FACT=${LOCAL_FACT:-}
+    local STEP_FORCE_MAC=${STEP_FORCE_MAC:-0} status=0
     case "$LINT_HELD_CLIPPY_TARGET" in
-        natedev) LOCAL_ONLY=1 LOCAL_REASON='clippy failed on natedev before the lint repair' STEP_FORCE_MAC=0 ;;
+        # natedev compiles the Linux cfg code that clippy failed on.
+        natedev) LOCAL_ONLY=1 LOCAL_REASON='clippy failed on natedev before the lint repair' LOCAL_FACT=linux-only STEP_FORCE_MAC=0 ;;
         mac) STEP_FORCE_MAC=1 ;;
     esac
     invoke_clippy "$@" || status=$?
@@ -6056,9 +6057,10 @@ run_lint_judgment() {
 
 judge_formatted_mac_fix() {
     # The fix pass judged the Mac copy before natedev formatted the returned files.
-    local PINNED_TARGET=$1 LINT_MAC_FIX=0
-    lint_compile_judgment || return $?
-    PINNED_TARGET="" run_natedev_followup lint_compile_judgment
+    # The failed Mac lint step of this run proves the macOS need to the queue.
+    # Each Mac step of a Linux-only package gets its natedev follow-up in run_step.
+    local STEP_FORCE_MAC=1 LINT_MAC_FIX=0
+    lint_compile_judgment
 }
 
 lint_compile_judgment() {
@@ -6072,7 +6074,7 @@ lint_compile_judgment() {
 # The Mac runs mend --fix and then clippy on its copy in one run. offload.py
 # returns fixes only if the worktree still matches the copied tree.
 run_mac_lint_fix() {
-    local STEP_FORCE_MAC=1 LINT_MAC_FIX=1 fix_status=0 fix_target
+    local STEP_FORCE_MAC=1 LINT_MAC_FIX=1 fix_status=0
     local followup=0 source
     MAC_FIX_RESULT=""
     echo 'verify.sh: mend found findings on the Mac; running the fix pass there.'
@@ -6089,7 +6091,6 @@ run_mac_lint_fix() {
         echo 'verify.sh: the Mac fix pass did not finish; natedev repairs the tree.'
         return 1
     fi
-    fix_target=$BUILDLOG_TARGET
     if needs_natedev_followup; then followup=1; fi
     # Format the returned files with natedev's rustfmt, then judge this tree.
     lint_copy_begin
@@ -6097,7 +6098,7 @@ run_mac_lint_fix() {
     lint_copy_return || exit 1
     if (( followup )); then
         source=$(current_coverage_source) || coverage_source_unavailable
-        judge_coverage_tree "$source" judge_formatted_mac_fix "$fix_target" || exit "$?"
+        judge_coverage_tree "$source" judge_formatted_mac_fix || exit "$?"
     fi
     if [[ -n "${RUN_LOG}" ]]; then
         set_verdict_keys
@@ -6105,6 +6106,7 @@ run_mac_lint_fix() {
     echo 'verify.sh: the Mac fix pass passed; the worktree has its files.'
 }
 
+# A held natedev sends the judgment to the Mac; the queue proves the macOS need from the hold (List 2602).
 run_lint_held_sequence() {
     local STEP_FORCE_MAC=${1:-0}
     LINT_HELD_CLIPPY_FAILED=0

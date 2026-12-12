@@ -38,6 +38,7 @@ from scripts.lib import inotify
 from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.shell_test_support import shell_functions
+from scripts.direct.verify_machine_pin_test_support import machine_pin
 
 if TYPE_CHECKING:
     from scripts.build_queue import admission_protocol as wire, admission_service as service, placement
@@ -1557,8 +1558,10 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
     def start_verify(
         self, *arguments: str, extra: dict[str, str] | None = None
     ) -> ManagedProcess[str]:
+        arguments, pin = machine_pin(arguments)
+        extra = {**pin, **(extra or {})}
         command = self.prepare_verify(*arguments, extra=extra)
-        environment = {**self.environment, **(extra or {})}
+        environment = {**self.environment, **extra}
         # Mark the verify workload and its descendants.
         runner_state = environment.pop("TEST_RUNNER_STATE")
         return self.enterContext(launch_process(

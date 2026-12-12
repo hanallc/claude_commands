@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import unittest
 from typing import final
+from scripts.direct.verify_machine_pin_test_support import FIXTURE_PRODUCER
 from scripts.direct.verify_mac_offload_test_support import VerifyMacOffloadFixture
 
 
@@ -36,7 +37,8 @@ class VerifyMacLocalArgumentsTests(VerifyMacOffloadFixture):
                 record = self.last_call()
                 self.assertEqual(record["command"], "test sample --filter alpha")
                 self.assertEqual(record["mac_reason"], "local_flag")
-                self.assertEqual(record["local_reason"], reason)
+                # List 2602: the reason comes from the producer's run pin.
+                self.assertEqual(record["local_reason"], f"producer {FIXTURE_PRODUCER}: {reason}")
 
 
 if __name__ == "__main__":

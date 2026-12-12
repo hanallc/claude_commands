@@ -23,6 +23,8 @@ from scripts.direct import verify_mac_offload_test_support
 from scripts.direct.verify_mac_offload_test_support import (
     CARGO_STUB, VERIFY, VerifyMacOffloadFixture, install_fixed_cargo,
 )
+from scripts.direct.verify_machine_pin_test_support import (ENV_NEEDS_MAC_PIN, FIXTURE_PIN_READER, FIXTURE_PRODUCER,
+                                                            PARSER_FUNCTIONS, PIN_ENVIRONMENT, machine_pin)
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.process_supervisor import ManagedProcess
 from scripts.lib.shell_test_support import shell_functions
@@ -95,10 +97,12 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
         assert git is not None
         output = self.root / "parser-results"
         output.mkdir(exist_ok=True)
-        commands = ["set -u", shell_functions(VERIFY, "verify_option_takes_value", "parse_routing_arguments")]
-        for index, arguments in enumerate(cases):
+        commands = ["set -u", shell_functions(VERIFY, *PARSER_FUNCTIONS) + FIXTURE_PIN_READER]
+        for index, case in enumerate(cases):
+            arguments, pin = machine_pin(case)
             commands.append(
                 f"( CMD={shlex.quote(arguments[0])}; VERIFY_CALL_ENVIRONMENT=(); "
+                + f"{PIN_ENVIRONMENT}={shlex.quote(pin[PIN_ENVIRONMENT])}; "
                 + f"parse_routing_arguments {shlex.join(arguments[1:])} ) "
                 + f">{shlex.quote(str(output / f'{index}.out'))} "
                 + f"2>{shlex.quote(str(output / f'{index}.err'))}; "
@@ -291,7 +295,7 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
         controls.set_host("mac", placement.AllowedHost())
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, 2, output + errors)
-        self.assertIn("verify.sh: test --mac refused: the Mac is blocked (/build:status names the holder and when it lifts); nothing ran on natedev.\n", errors)
+        self.assertIn("verify.sh: test on the Mac refused: the Mac is blocked (/build:status names the holder and when it lifts); nothing ran on natedev.\n", errors)
         self.assertEqual(len(self.runner_events()), 2)
         self.assertEqual(self.local_runs(), [])
         self.assertEqual(self.last_call()["mac_reason"], "blocked")
@@ -335,7 +339,7 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
         self.assertEqual(self.local_runs(), [])
         self.assertGreaterEqual(sum(key.destination.provider == "mac" for key in self.provider_observations), 2)
         self.assertEqual(len(self.runner_events()), 1)
-        self.assertIn("Mac only (needs macOS)", errors)
+        self.assertIn(f"Mac only (producer {FIXTURE_PRODUCER}: needs macOS)", errors)
         self.assertEqual(self.last_call()["mac"], "passed_full")
         self.assertEqual(self.routing_record()["target"], "mac")
         self.assertGreater(self.routing_record()["hold_wait_s"], 0)
@@ -368,16 +372,12 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
     def test_policy_refusals_start_nothing(self) -> None:
         result, = self.parser_results([("test", "sample", "--env", "SHOTS")])
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertEqual(result.stderr, 'verify.sh: --env and --fetch need --mac "<why>".\n')
+        self.assertEqual(result.stderr, f"verify.sh: {ENV_NEEDS_MAC_PIN}\n")
         self.assertEqual(self.runner_events(), [])
         self.assertEqual(self.cargo_events(), [])
         self.assertEqual(self.call_records(), [])
         cases = (
-            (("final", "--saved", "--mac"), '--mac needs a reason: --mac "<why this command must run on macOS>".'),
-            (("lint", "--mac", "  "), '--mac needs a reason: --mac "<why this command must run on macOS>".'),
-            (("example", "--name", "sample", "--mac", "--filter"), '--mac needs a reason: --mac "<why this command must run on macOS>".'),
-            (("test", "sample", "--test", "case", "--mac", "why", "--local", "requires Linux"), '--mac and --local cannot be used together.'),
-            (("test", "sample", "--fetch", "target/shots"), '--env and --fetch need --mac "<why>".'),
+            (("test", "sample", "--fetch", "target/shots"), ENV_NEEDS_MAC_PIN),
             (("test", "sample", "--mac", "why", "--env"), '--env : not a variable name.'),
             (("test", "sample", "--mac", "why", "--env", "1SHOTS"), '--env 1SHOTS: not a variable name.'),
             (("test", "sample", "--mac", "why", "--env", "UNSET_SHOTS"), '--env UNSET_SHOTS: not set here; set it on the call (NAME=value verify.sh …).'),
@@ -445,7 +445,7 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
         texts = self.refusal_texts(list(reasons))
         for reason, text in reasons.items():
             with self.subTest(reason=reason):
-                self.assertEqual(texts[reason], f"verify.sh: test --mac refused: {text}; nothing ran on natedev.\n")
+                self.assertEqual(texts[reason], f"verify.sh: test on the Mac refused: {text}; nothing ran on natedev.\n")
         for reason in ("off", "blocked", "lost", "runner"):
             text = reasons[reason]
             with self.subTest(reason=reason, run="full"):
@@ -454,7 +454,7 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
                 result = self.mac_result(extra={
                     "TEST_RUNNER_MAC": mode, "TEST_RUNNER_REASON": reason, "TEST_RUNNER_STATUS": "75"})
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-                self.assertIn(f"verify.sh: test --mac refused: {text}; nothing ran on natedev.\n", result.stderr)
+                self.assertIn(f"verify.sh: test on the Mac refused: {text}; nothing ran on natedev.\n", result.stderr)
                 self.assertEqual(len(self.runner_events()), 1)
                 self.assertEqual(self.local_runs(), [])
                 self.assertEqual(self.routing_record()["target"], "")
@@ -483,7 +483,7 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
             (self.runner_state / "continue-sleep").touch()
             result = self.finish_verify(process)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertNotIn("verify.sh: test --mac refused:", result.stderr)
+            self.assertNotIn("verify.sh: test on the Mac refused:", result.stderr)
             events = self.runner_events()
             self.assertEqual(len(events), 2)
             files = {event["args"][event["args"].index("--assignment-file") + 1] for event in events}
