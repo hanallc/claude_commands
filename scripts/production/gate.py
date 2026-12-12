@@ -5042,7 +5042,12 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
                 release_local_gate(local_assignment, status)
         case "natedev" | NoGateAssignment():
             if named:
-                return run_named_modules(repo, named, mode)
+                # The gate chose natedev for this run, so the named modules do not ask the queue again.
+                token = GATE_CHOSE_NATEDEV.set(True)
+                try:
+                    return run_named_modules(repo, named, mode)
+                finally:
+                    GATE_CHOSE_NATEDEV.reset(token)
             # A gate assigned to natedev checks its checkout at the end, like every other gate.
             return run_routed(lambda _routed, _dirty: run_local_subset((), type_dirs) if types_only
                               else run_local(type_dirs))
@@ -5149,6 +5154,10 @@ def tell_time_limit(owner: str, repo: Path, run: GateRun) -> None:
         print(f"Gate time limit notice could not be sent: {error}", flush=True)
 
 
+# Set while a gate runs named modules on natedev by its own choice: a nested parent, a prepared copy or no targets.
+GATE_CHOSE_NATEDEV: ContextVar[bool] = ContextVar("gate_chose_natedev", default=False)
+
+
 def run_named_modules(repo: Path, names: Sequence[str], mode: SuiteMode, *,
                       local_grant: LocalGateAssignment | NoLocalGateGrant = NO_LOCAL_GATE_GRANT) -> GateRun:
     """Run the named modules through shared admission, with the hold exemption for the configured unit.
@@ -5156,7 +5165,8 @@ def run_named_modules(repo: Path, names: Sequence[str], mode: SuiteMode, *,
     The unit identity is not proof against a session that claims to be that unit.
     It is the same trust that the run limit exemption uses, and builds accepts it.
     """
-    if (isinstance(local_grant, NoLocalGateGrant) and "BUILDLOG_PLACEMENT_FILE" not in os.environ
+    if (isinstance(local_grant, NoLocalGateGrant) and not GATE_CHOSE_NATEDEV.get()
+            and "BUILDLOG_PLACEMENT_FILE" not in os.environ
             and not isinstance(outer_reservation(match_cpu_pool=True), OuterReservation)):
         return run_named_modules_in_queue_place(repo, names, mode)
     try:
@@ -5386,11 +5396,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 elif args.modules and isinstance(parent := outer_reservation(match_cpu_pool=True), OuterReservation):
                     scope.enter_context(first_step.report_parent_gate_targets(parent))
                     target = "natedev"
-                elif args.modules and args.tests_only and not args.nightly:
-                    # Named modules with no queue place ask the queue for one; the queue picks the machine (List 2754).
-                    repo = Path(args.repo).expanduser().resolve()
-                    return subprocess.run(named_modules_gate_step(repo, args.modules, SuiteMode.GATE),
-                                          cwd=repo, check=False).returncode
             checkpoint = not (args.affected or args.tests_only or args.nightly or args.promote_only)
             with unwind_gate_on_sigterm(settle_sigint=args.nightly) if not checkpoint else nullcontext():
                 return run_gate_command(args, target)

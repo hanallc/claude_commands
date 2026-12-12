@@ -94,9 +94,9 @@ The local runner keeps the queue grant until the suites end.
 The suites publish progress to the sidecar from the granted request.
 Standalone named module tests use the same default targets as full gates.
 A nested named gate reuses its live parent reservation on natedev.
-A named gate with no queue place and no parent reservation runs `copies.py gate-step` (List 2754).
-This covers `gate.run_named_modules` and `gate.py --tests-only --module`.
+A `gate.run_named_modules` call with no queue place and no parent reservation runs `copies.py gate-step` (List 2754).
 The queue then picks the machine, so a natedev lane of 0 does not hold the run.
+A gate that puts its named modules on natedev itself runs them there and does not ask again.
 Copy wrappers apply this rule before target overrides.
 `--promote-only` runs on natedev.
 Named module results supply no pass certificate.
