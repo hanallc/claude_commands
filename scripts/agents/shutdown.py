@@ -729,8 +729,10 @@ def _lifecycle(options: CommandLine) -> int:
                     and moves.is_test_profile_member(row, row.kind)):
                 try:
                     _finish_paused_profile_publication(row)
-                except (OSError, ValueError, staff.StaffRefused, subprocess.TimeoutExpired) as error:
-                    print(f"{row.name}: {error}", file=sys.stderr)
+                except (OSError, ValueError, staff.StaffRefused, staff.StaffNotFound,
+                        herdr_types.HerdrFailure, subprocess.TimeoutExpired) as error:
+                    reason = " ".join(str(error).splitlines())
+                    print(f"{row.name}: {reason}", file=sys.stderr)
                     code = max(code, 1)
                     continue
             with ExitStack() as operation:
