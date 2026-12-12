@@ -101,8 +101,6 @@ def _move(source: Path, target: Path, locks: set[Path], kind: LegacyFileKind,
                     _ = source.replace(target)
                 action = "Moved" if preview is None else "Would move"
             else:
-                if preview is None:
-                    source.unlink()
                 action = "Merged" if preview is None else "Would merge"
             print(f"{action} {source} -> {target}")
             return
