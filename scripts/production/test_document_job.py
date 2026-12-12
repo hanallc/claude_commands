@@ -71,7 +71,7 @@ class DocumentJobCleanupTests(StaffTestCase):
             source.unlink()
             return True
 
-        with (patch.dict(os.environ, {astra_work.JOB_ENV: str(folder), "USAGE_STATE_DIR": str(self.root / "usage")}),
+        with (patch.dict(os.environ, {member_launch.DOCUMENT_JOB_ENV: str(folder), "USAGE_STATE_DIR": str(self.root / "usage")}),
               patch.object(herdr, "herdr_binary", return_value="fixture-herdr"),
               patch.object(herdr.Herdr, "pane_row", return_value=pane),
               patch.object(herdr.Herdr, "pane_activity", return_value=herdr.AgentProcessPresent()),
@@ -147,7 +147,7 @@ class DocumentJobCleanupTests(StaffTestCase):
             first = document_job.open_document_job(folder, brief, parent)
             prepared = cast(herdr.PreparedAgentEnvironment, launch.call_args.args[2])
             self.assertEqual(prepared.env["CLAUDE_CONFIG_DIR"], str(selected))
-            self.assertEqual(prepared.env[astra_work.JOB_ENV], str(folder))
+            self.assertEqual(prepared.env[member_launch.DOCUMENT_JOB_ENV], str(folder))
             self.assertFalse((folder / "native/.credentials.json").exists())
             assert isinstance(first.outcome, astra_work.DocumentJobOutcome)
             self.assertEqual(first.outcome.status, "interrupted")
@@ -187,7 +187,7 @@ class DocumentJobCleanupTests(StaffTestCase):
         _ = (registry / "321.json").write_text(json.dumps(
             {"pid": 321, "sessionId": native, "name": job.name, "procStart": "fixture-start",
              "messagingSocketPath": "", "updatedAt": int(at.timestamp() * 1000)}))
-        environment = {astra_work.JOB_ENV: str(folder), "CLAUDE_CONFIG_DIR": str(home)}
+        environment = {member_launch.DOCUMENT_JOB_ENV: str(folder), "CLAUDE_CONFIG_DIR": str(home)}
         with (patch.dict(os.environ, {"USAGE_STATE_DIR": str(self.root / "usage")}),
               patch.object(session_records, "process_start", return_value="fixture-start"),
               patch.object(session_records, "running_session", return_value=True),
@@ -378,7 +378,7 @@ class DocumentJobCleanupTests(StaffTestCase):
                 saved = astra_work.read_document_job(folder)
                 assert isinstance(saved.launch, astra_work.JobLaunchProved)
                 self.assertEqual(saved.launch.session_store, str(store))
-                with (patch.dict(os.environ, {**environment, astra_work.JOB_ENV: str(folder)}),
+                with (patch.dict(os.environ, {**environment, member_launch.DOCUMENT_JOB_ENV: str(folder)}),
                       patch.object(assign, "require_live_director"),
                       patch.object(herdr, "herdr_binary", return_value="fixture-herdr"),
                       patch.object(herdr.Herdr, "pane_row", return_value=herdr.NoPane("w1:p1")),
@@ -441,7 +441,7 @@ class DocumentJobCleanupTests(StaffTestCase):
 
         def launch(_session: str, destination: herdr.SplitPane, prepared: herdr.PreparedAgentEnvironment,
                    family: str, options: list[str], *_args: object, **_kwargs: object) -> herdr.AgentLaunched:
-            folder = Path(prepared.env[astra_work.JOB_ENV])
+            folder = Path(prepared.env[member_launch.DOCUMENT_JOB_ENV])
             current = astra_work.read_document_job(folder)
             self.assertIsInstance(current.launch, astra_work.JobLaunchUnproved)
             self.assertEqual(destination.label, current.name)
@@ -563,7 +563,7 @@ class DocumentJobCleanupTests(StaffTestCase):
                             assert isinstance(job.launch, astra_work.JobLaunchProved)
                             store = Path(job.launch.session_store)
                             transcript, = list(store.glob("*.jsonl"))
-                            with (patch.dict(os.environ, {**environment, astra_work.JOB_ENV: str(launches[-1]),
+                            with (patch.dict(os.environ, {**environment, member_launch.DOCUMENT_JOB_ENV: str(launches[-1]),
                                                           "USAGE_STATE_DIR": str(self.root / "usage")}),
                                   patch.object(herdr.Herdr, "pane_row", return_value=herdr.NoPane("w1:p1")),
                                   patch.object(process_start, "process_start", return_value=process_start.Gone()),
@@ -649,7 +649,7 @@ class DocumentJobCleanupTests(StaffTestCase):
                         os.utime(source, (begun.timestamp(), begun.timestamp()))
                     self.assertFalse(document_job.save_document_job_outcome(folder, "stale-native", reply))
                     if outcome == "completed":
-                        with (patch.dict(os.environ, {astra_work.JOB_ENV: str(folder)}),
+                        with (patch.dict(os.environ, {member_launch.DOCUMENT_JOB_ENV: str(folder)}),
                               patch.object(document_job, "recover_document_job", return_value=job)):
                             self.assertEqual(turn_end.handle(turn_end.WorkerEvent("stale-native", reply=reply)),
                                              turn_end.TurnOutcome.IGNORED)
