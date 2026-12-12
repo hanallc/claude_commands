@@ -12,6 +12,7 @@ import io
 import json
 import os
 import re
+import resource
 import shutil
 import sqlite3
 import subprocess
@@ -83,6 +84,19 @@ status: open
 tags: [issue]
 ---
 '''
+
+
+def measure_stored_filing(repo: Path, proposals: Path, catalog: Path) -> int:
+    """Measure peak RSS in a fresh process that uses stored follow results."""
+    with (python_reader(), mock.patch.object(style_rules, "NATE_STYLE_DIR", catalog),
+          style_ledger.open_ledger(repo) as ledger,
+          mock.patch.object(ledger, "_follow_source_groups", side_effect=AssertionError("follow read a source again")),
+          redirect_stdout(io.StringIO())):
+        result = style_proposals.file_proposals(ledger, proposals, "parent")
+    if result != FilingResult((), ()):
+        raise AssertionError(result)
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return peak if sys.platform == "darwin" else peak * 1024
 
 
 @final
@@ -2746,6 +2760,36 @@ class StyleProposalsTests(unittest.TestCase):
                 self.assertIn(f"# Style decision: names in {crate}\n", path.read_text())
                 self.assertIn("Proposed ranking: goal 1 - Ship Hana · alignment ⭐⭐ · impact ⭐ · urgency ⭐ · effort ⭐⭐\n",
                               path.read_text())
+
+    def test_a_normal_file_step_with_stored_results_stays_below_300_mb(self) -> None:
+        lines = range(1, 17)
+        crates = ("alpha", "beta")
+        source = "".join(f"pub fn item_{line}() {{}}\n" for line in lines)
+        with self.ledger() as ledger:
+            _ = self.commit_tip(ledger, {f"{crate}/src/lib.rs": source + f"// {crate}\n" for crate in crates})
+            ids = {self.hold(ledger, crate=crate, line=line, kind="restructure",
+                             before=f"item_{line}", after=f"move item_{line}").finding_id
+                   for crate in crates for line in lines}
+            self.assertEqual(len(self.file(ledger)), len(crates))
+            with ledger.follow_outcomes():
+                _ = ledger.declaration_reading(sorted(ids), style_proposals.approved_decision)
+            with closing(sqlite3.connect(ledger.database)) as connection:
+                stored = cast(list[tuple[str]], connection.execute(
+                    "SELECT finding_id FROM refill_findings WHERE dirty_version=0 "
+                    + "AND view IN ('follow_unchanged', 'follow_outcome')"
+                ).fetchall())
+            self.assertEqual({identity for identity, in stored}, ids)
+
+        script = ("from pathlib import Path\n"
+                  + "import sys\n"
+                  + "from scripts.style.test_style_proposals import measure_stored_filing\n"
+                  + "print(measure_stored_filing(*map(Path, sys.argv[1:])))")
+        run = subprocess.run([sys.executable, "-c", script, str(self.repo), str(self.proposals),
+                              str(self.catalog.parent)], cwd=Path(__file__).resolve().parents[2],
+                             capture_output=True, text=True, timeout=20, check=False)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        peak = int(run.stdout)
+        self.assertLess(peak, 300_000_000, f"Peak RSS was {peak:,} bytes")
 
     def test_rank_reads_workspace_once_and_uses_decision_membership(self) -> None:
         with self.ledger() as ledger:
