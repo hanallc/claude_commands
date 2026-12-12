@@ -188,6 +188,23 @@ class RegistryPublicationTests(ScriptRepositoryTestCase):
             catalog = claude_catalog_environment(account_home, {model: model for model in models})
         return {**self.environment, **catalog}
 
+    def test_publication_adds_the_message_reviewer_after_unit(self) -> None:
+        _ = write_registry(self.repo / "config/models.conf", {
+            "producer_defaults": {"model": "claude:opus:high"},
+        })
+        environment = self.migration_claude_environment("opus")
+        self.seed()
+        with (patch.dict(os.environ, environment, clear=True),
+              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
+              patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account")):
+            pure = models_registry.preview_role_migration(self.repo)
+            published = models_registry.preview_role_migration(self.repo, publication=True)
+        key = "message_review.reviewer"
+        self.assertNotIn(key, registry_rows.parse_registry(pure.after.models)["roles"])
+        self.assertIn("\nunit=claude:opus:xhigh\n\n# text: family:model:effort for one or both families\n" +
+                      "message_review.reviewer=claude:opus:medium\n", published.after.models)
+        self.assertEqual(published.selections[key].profile.value(), "claude:opus:medium")
+
     def test_role_migration_rejects_a_missing_named_window_before_publication_edits(self) -> None:
         _ = write_registry(self.repo / "config/models.conf", {
             "producer_defaults": {"model": "claude:opus:high"},
@@ -1646,6 +1663,23 @@ class LaunchSettingsTests(unittest.TestCase):
         if (section, key) == models_registry.PRODUCER_PROFILE_ROW:
             return models_registry.producer_launch_settings()
         return models_registry.launch_settings(section, key)
+
+    def test_missing_message_reviewer_keeps_the_legacy_lookup_result(self) -> None:
+        _ = self.path.write_text("[roles]\nunit=claude:opus:high\nmessage_review.reviewer=claude:opus:medium\n" +
+                                 "\n[claude.agents]\nopus=medium,high\n")
+        self.assertEqual(self.settings("message_review", "reviewer"), ("claude", "opus", "medium", ""))
+        for form in ("[roles]\nunit=claude:opus:high\n",
+                     "[assignments]\nproduction=claude\n\n[production.claude]\ndirector=opus:high\n"):
+            with self.subTest(form=form):
+                _ = self.path.write_text(form + "\n[claude.agents]\nopus=medium,high\n")
+                self.assertEqual(self.settings("production", "director"), ("claude", "opus", "high", ""))
+                with self.assertRaisesRegex(ValueError, r"no \[assignments\] entry for 'message_review'"):
+                    _ = self.settings("message_review", "reviewer")
+
+    def test_message_reviewer_role_accepts_a_service_tier(self) -> None:
+        rows = registry_rows.role_values("[roles]\nmessage_review.reviewer=claude:opus:medium\n"
+                                        + "[service_tiers]\nmessage_review.reviewer=flex\n")
+        self.assertEqual(rows["roles", "message_review.reviewer.service_tier"], "flex")
 
     def forced_worker_shell_settings(self) -> tuple[str, ...]:
         result = subprocess.run([
