@@ -435,10 +435,9 @@ def verify_retry_names(output: str) -> frozenset[str]:
     return frozenset(names)
 
 
-# A failed module in the gate output: `--- accounts/test_accounts.py exit=1 ---`.
-GATE_RED = re.compile(r"^--- (\S+) (?:rerun alone )?exit=(-?\d+) ---$", re.MULTILINE)
-# A module that passed when the gate ran it again alone.
-GATE_GREEN_ALONE = re.compile(r"^--- (\S+) passed on rerun alone; first run exit=", re.MULTILINE)
+# The gate starts its headings at column 0 and indents module output.
+GATE_RED = re.compile(r"^--- (\S+) (?:rerun alone )?exit=(?P<status>-?\d+) ---$", re.MULTILINE)
+GATE_GREEN_ALONE = re.compile(r"^--- (\S+) passed on rerun alone; first run exit=-?\d+ ---$", re.MULTILINE)
 
 
 def runs_gate(command: Sequence[str]) -> bool:
@@ -450,7 +449,7 @@ def red_names(command: Sequence[str], output: str) -> frozenset[str]:
     if not runs_gate(command):
         return failed_tests(output)
     green = frozenset(GATE_GREEN_ALONE.findall(output))
-    return frozenset(match[1] for match in GATE_RED.finditer(output) if match[2] != "0") - green
+    return frozenset(match[1] for match in GATE_RED.finditer(output) if match["status"] != "0") - green
 
 
 def mac_gate_red(step: CheckpointTestStep, result: subprocess.CompletedProcess[str],
@@ -463,7 +462,7 @@ def mac_gate_red(step: CheckpointTestStep, result: subprocess.CompletedProcess[s
     if "Mac Linux guest gate failed" not in lines or any(line.startswith("REFUSED: ") for line in lines):
         return False
     guest_jobs = "\n".join(lines[lines.index("Mac Linux guest gate failed") + 1:])
-    failures = [(match[1], match[2]) for match in GATE_RED.finditer(guest_jobs) if match[2] != "0"]
+    failures = [(match[1], match["status"]) for match in GATE_RED.finditer(guest_jobs) if match["status"] != "0"]
     return (names == frozenset(name for name, _ in failures)
             and all(name.endswith(".py") and status == "1" for name, status in failures))
 
@@ -516,7 +515,7 @@ def batch_module_command(red: RedStep, checkout: Path, probe: Path) -> list[str]
 def batch_probe_reproduced(command: Sequence[str], output: str, modules: frozenset[str]) -> bool:
     """Require an ordinary test failure for each selected module."""
     return (red_names(command, output) == modules
-            and all(match[2] == "1" for match in GATE_RED.finditer(output) if match[1] in modules))
+            and all(match["status"] == "1" for match in GATE_RED.finditer(output) if match[1] in modules))
 
 
 def only_tests(command: list[str], names: frozenset[str]) -> list[str]:
@@ -799,9 +798,11 @@ def _gate_failure(step: CheckpointTestStep, result: subprocess.CompletedProcess[
         gate_output.append(preamble)
         for heading, body in zip(sections[::2], sections[1::2], strict=True):
             if match := GATE_RED.fullmatch(heading):
-                if match[2] != "0" and match[1] not in retried:
-                    modules[match[1]] = heading + body
+                if match["status"] != "0" and match[1] not in retried:
+                    modules[match[1]] = heading + re.sub(r"^  ", "", body, flags=re.MULTILINE)
             elif not heading.startswith("--- ") or heading == "--- end module failure ---":
+                if heading.startswith("basedpyright: "):
+                    body = re.sub(r"^  ", "", body, flags=re.MULTILINE)
                 gate_output.append(heading + body)
     summary = "\n".join(gate_output)
     if GATE_DID_NOT_START.search(summary) or any(GATE_DID_NOT_START.match(output) for output in modules.values()):

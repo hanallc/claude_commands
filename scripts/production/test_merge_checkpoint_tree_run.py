@@ -207,18 +207,34 @@ class MergeCheckpointTreeRunTests(MergeCheckpointFixture):
         self.assertIsInstance(result.results[command], merge_bisect.NoVerdict)
 
     def test_gate_module_that_did_not_start_has_no_verdict(self) -> None:
-        output = ("--- lib/test_red.py exit=1 ---\n"
-                  + "--- lib/test_pending.py exit=124 ---\n"
-                  + "did not start before the time limit\n"
-                  + "gate: types or suites failed\n")
-        command, = self._gate_commands((1, output))
+        outputs = tuple(
+            (1, "--- lib/test_red.py exit=1 ---\n"
+             + "--- lib/test_pending.py exit=124 ---\n"
+             + f"{indent}did not start before the time limit\n"
+             + "gate: types or suites failed\n")
+            for indent in ("", "  ")
+        )
+        commands = self._gate_commands(*outputs)
 
-        result = self._tree_result((), commands=(command.args,))
+        result = self._tree_result((), commands=tuple(command.args for command in commands))
 
-        verdict = result.results[command]
-        self.assertIsInstance(verdict, merge_bisect.NoVerdict)
-        assert isinstance(verdict, merge_bisect.NoVerdict)
-        self.assertIn("did not start before the time limit", verdict.reason)
+        for command in commands:
+            verdict = result.results[command]
+            self.assertIsInstance(verdict, merge_bisect.NoVerdict)
+            assert isinstance(verdict, merge_bisect.NoVerdict)
+            self.assertIn("did not start before the time limit", verdict.reason)
+
+    def test_indented_module_diagnostics_keep_their_verdicts(self) -> None:
+        heading = "--- lib/test_red.py exit=1 ---\n"
+        build, runner = self._gate_commands(
+            (1, heading + "  SyntaxError: invalid syntax\n"),
+            (1, heading + "  ModuleNotFoundError: No module named '_sqlite3'\n"),
+        )
+
+        result = self._tree_result((), commands=(build.args, runner.args))
+
+        self.assertEqual(result.results[build], merge_bisect.Failed(frozenset({f"build:{shlex.join(build.args)}"})))
+        self.assertIsInstance(result.results[runner], merge_bisect.NoVerdict)
 
     def test_placement_stop_keeps_earlier_pass_and_retry(self) -> None:
         first, second = self._gate_commands((0, MODULE_RETRY + GATE_PASS),

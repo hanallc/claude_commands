@@ -1444,7 +1444,7 @@ Path({str(marker)!r}).write_text(merge)
         result = self.run_gate("--types-only")
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("\n--no-warnings --max-old-space-size=7168\n", result.stdout)
+        self.assertIn("\n  --no-warnings --max-old-space-size=7168\n", result.stdout)
 
     def test_natedev_type_reservation_covers_the_configured_node_heap(self) -> None:
         config = Path(self.environment["CONF_DIR"]) / "gate.conf"
@@ -1965,12 +1965,12 @@ gate.run_gate_suites = fail_suites
         self.assertIn("alpha fixture failure output", run.time_limit_report)
         self.assertIn("beta fixture failure output", run.time_limit_report)
         lines = output.getvalue().splitlines()
-        failure = lines.index("alpha fixture failure output")
+        failure = lines.index("  alpha fixture failure output")
         self.assertLess(failure, lines.index("Starting module: beta/test_first.py"))
-        self.assertIn("beta fixture failure output", lines)
+        self.assertIn("  beta fixture failure output", lines)
         pending = lines.index("--- gamma/test_first.py exit=124 ---")
-        self.assertEqual(lines[pending + 1], "did not start before the time limit")
-        self.assertEqual(lines.count("did not start before the time limit"), 1, lines)
+        self.assertEqual(lines[pending + 1], "  did not start before the time limit")
+        self.assertEqual(lines.count("  did not start before the time limit"), 1, lines)
 
     @gate_suites("hooks")
     def test_gate_module_uses_private_temp_and_drops_the_caller_session(self) -> None:
