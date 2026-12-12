@@ -35,10 +35,10 @@ from zoneinfo import ZoneInfo
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, CountedInDailyLimit, DailyLimitScope,
                                              OutsideDailyLimit, daily_limit_scope)
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
-from scripts.lib import atomic_file, conf, machines, process_start, user_zone
+from scripts.lib import atomic_file, conf, machines, process_start, process_stop, user_zone
 from scripts.lib.file_lock import LockAvailability, LockResult, exclusive, probe_existing_exclusive
 from scripts.alerts import active, switch
-from scripts.aws_target import machines as aws_machines, remote
+from scripts.aws_target import controller_lock, machines as aws_machines, remote
 from scripts.message import send_result, session_send
 from scripts.aws_target.config import (
     LimitSettingEvidence, MeasurementUnavailable, SpotPolicy, SpendingConfigurationUnavailable, SpendingSettings, gate_spot_policy, money,
@@ -46,8 +46,10 @@ from scripts.aws_target.config import (
 )
 from scripts.production import duty_alert
 from scripts.build_targets.target_config import build_targets_state_root
-from scripts.aws_target.controller_lock import (LEDGER_MIGRATION_PENDING, ledger_migration_fence, ledger_writer,
-                                                release_ledger_migration_fence)
+from scripts.aws_target.controller_lock import (
+    LEDGER_MIGRATION_PENDING, LedgerWriterFenced, ledger_writer, release_ledger_migration_fence,
+    _MIGRATION_LOCK, _WRITERS_LOCK, _writer_folders,  # pyright: ignore[reportPrivateUsage]
+)
 
 InstanceState = Literal["pending", "running", "stopping", "stopped", "shutting-down", "terminated", "unknown"]
 SpendingPurpose = Literal["deployment", "start", "admission"]
@@ -58,6 +60,7 @@ LEDGER_WRITER_PROTOCOL = 3
 _GATE_START_VERSION = 3
 _GATE_START_TARGET_BYTES = 32 * 1024
 GATE_BOOKING_HISTORY_NAME = 'cost-ledger-history.sqlite'
+GATE_POLL_STATE = 'poll-state.json'
 LAUNCH_JOURNAL_LOCK = "cloud-gate-launches.lock"
 SPOT_INTERRUPTION_CODES = frozenset(('Server.SpotInstanceTermination', 'Server.SpotInstanceShutdown'))
 GATE_ZONE_REFUSALS = frozenset({'InsufficientInstanceCapacity', 'InsufficientSpotCapacity', 'SpotMaxPriceTooLow'})
@@ -397,6 +400,48 @@ def gate_booking(values: conf.ConfigRead, attempt: str, now: int, expires: int, 
         raise conf.Unusable('No machine type matches the cloud gate lane')
     return GateReservation(attempt, now, expires, policy.cap,
         money(str(values.number('attempt_allowance_usd'))), instance_type=policy.types[0])
+
+
+def gate_poll_record(folder: Path) -> dict[str, object]:
+    try:
+        return mapping(cast(object, json.loads((folder / GATE_POLL_STATE).read_text())))
+    except FileNotFoundError:
+        return {}
+
+
+def gate_poll_active(folder: Path) -> bool:
+    state = gate_poll_record(folder)
+    owner = state.get('owner')
+    return (bool(state.get('instance')) and state.get('cleaned') is not True
+            and isinstance(owner, dict) and mapping(cast(object, owner)).get('folder') == str(folder.resolve()))
+
+
+def close_gate_poll(folder: Path) -> None:
+    state = gate_poll_record(folder)
+    if state and state.get('cleaned') is not True:
+        write_text_atomic(folder / GATE_POLL_STATE, json.dumps({**state, 'cleaned': True}) + '\n')
+
+
+@contextmanager
+def gate_phase_writer(directory: Path, folder: Path) -> Generator[None]:
+    """Let a started gate continue while the migration fence drains writers."""
+    if not gate_poll_active(folder):
+        with ledger_writer(directory):
+            yield
+        return
+    directory = directory.resolve()
+    with (directory / _WRITERS_LOCK).open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        if (directory / LEDGER_MIGRATION_PENDING).exists():
+            booking = CostLedger(directory).read_gate_booking(folder.name)
+            if (booking is None or not isinstance(booking.owner, GateWorkerOwner)
+                    or booking.owner.folder != str(folder.resolve()) or not gate_poll_active(folder)):
+                raise LedgerWriterFenced('The AWS ledger migration has fenced writers')
+        token = _writer_folders.set(_writer_folders.get() | {directory})
+        try:
+            yield
+        finally:
+            _writer_folders.reset(token)
 
 
 def gate_charge_source(attempt: str) -> str:
@@ -4104,24 +4149,53 @@ class CostLedger:
         verify_writers()
         if self.requires_gate_history() and not (self.directory / LEDGER_MIGRATION_PENDING).exists():
             raise LedgerUnavailable('the AWS ledger already uses version 3')
-        with self._migration_scratch() as root, ledger_migration_fence(self.directory) as pending:
-            try:
-                verify_writers()
-                if self.requires_gate_history():
-                    _ = self.read_snapshot()
-                    sync_folder(self.directory)
-                    report: dict[str, object] = {'version': _GATE_START_VERSION, 'recovered': True}
-                else:
-                    with self._drained_legacy_locks():
-                        report = self._apply_migration_copy(root, settings_path, gate_settings, now, verify_writers)
-            except BaseException:
-                # Keep the fence when the replacement is visible or the version is uncertain.
-                with suppress(OSError, ValueError):
-                    if not self.requires_gate_history():
-                        release_ledger_migration_fence(pending)
-                raise
+        with self._migration_scratch() as root, self._gate_migration_fence() as pending:
+            verify_writers()
+            if self.requires_gate_history():
+                _ = self.read_snapshot()
+                sync_folder(self.directory)
+                report: dict[str, object] = {'version': _GATE_START_VERSION, 'recovered': True}
+            else:
+                with self._drained_legacy_locks():
+                    report = self._apply_migration_copy(root, settings_path, gate_settings, now, verify_writers)
             release_ledger_migration_fence(pending)
             return report
+
+    @contextmanager
+    def _gate_migration_fence(self) -> Generator[Path]:
+        """Fence new writers and let started short-command gates finish."""
+        if self.directory.resolve() in _writer_folders.get():
+            raise LedgerWriterFenced('An active writer cannot migrate its account')
+        with (self.directory / _MIGRATION_LOCK).open('a') as intent:
+            try:
+                fcntl.flock(intent, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise LedgerWriterFenced('Another AWS ledger migration is in progress') from None
+            pending = self.directory / LEDGER_MIGRATION_PENDING
+            if not pending.exists():
+                controller_lock.write_text_atomic(  # pyright: ignore[reportPrivateLocalImportUsage]
+                    pending, 'AWS ledger migration in progress\n', new_file_mode=0o600)
+            try:
+                with (self.directory / _WRITERS_LOCK).open('a') as writers:
+                    fcntl.flock(writers, fcntl.LOCK_EX)
+                    folders = {Path(owner.folder) for row in self.read_snapshot().gate_reservations
+                               if isinstance(owner := row.owner, GateWorkerOwner)
+                               and gate_poll_active(Path(owner.folder))}
+                    if folders:
+                        fcntl.flock(writers, fcntl.LOCK_UN)
+                        for folder in sorted(folders):
+                            with process_stop.gate_controller_lock(folder).open('r') as controller:
+                                fcntl.flock(controller, fcntl.LOCK_EX)
+                        fcntl.flock(writers, fcntl.LOCK_EX)
+                        if any(gate_poll_active(folder) for folder in folders):
+                            raise LedgerUnavailable('A started AWS gate still needs cleanup')
+                    yield pending
+            except BaseException:
+                # Keep the fence if migration has published the compact ledger.
+                with suppress(OSError, ValueError):
+                    if pending.exists() and not self.requires_gate_history():
+                        release_ledger_migration_fence(pending)
+                raise
 
     @contextmanager
     def _drained_legacy_locks(self) -> Generator[None]:

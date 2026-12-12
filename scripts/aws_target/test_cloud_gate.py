@@ -45,7 +45,7 @@ from scripts.aws_target.config import AwsOn, CloudGateDisabled, SpotPolicy, gate
 from scripts.aws_target import machines
 from scripts.aws_target.test_gate_box import unpack_boot_script
 from scripts.aws_target.test_machines import machine_entries
-from scripts.aws_target.controller_lock import account_stack_lock, control_lock
+from scripts.aws_target.controller_lock import LEDGER_MIGRATION_PENDING, account_stack_lock, control_lock
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, OutsideDailyLimit
 from scripts.aws_target.gate_pin import BOX_TYPE_PIN, REGION_PIN, GatePin, gate_pin
 from scripts.aws_target.ledger_test_support import (
@@ -1770,6 +1770,43 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         for book in (first_book, second_book):
             rows = book.launches()
             self.assertEqual([row['result'] for row in rows], ['launched', 'finished'])
+
+    def test_the_migration_fence_allows_only_a_started_gate_to_continue(self) -> None:
+        cloud_gate.save(self.folder / 'deployment.json', self.deployment)
+        controller = process_stop.GateController.register(cloud_gate.gate_unit(self.folder), 10, self.folder)
+        self.fake.has_result = False
+        _ = self.run_poll_command('--launch', self.folder, self.book, controller, 0)
+        _ = (self.book.directory / LEDGER_MIGRATION_PENDING).write_text('fixture migration\n')
+        self.fake.has_result = True
+        _ = self.run_poll_command('--step', self.folder, self.book, controller, cloud_gate.GatePollExit.RESULT_READY)
+        _ = self.run_poll_command('--finish', self.folder, self.book, controller, 0)
+        _ = self.run_poll_command('--cleanup', self.folder, self.book, controller, 0)
+        self.assertFalse(ledger.gate_poll_active(self.folder))
+        self.assertIn('complete', (self.folder / 'outcome.json').read_text())
+
+        fresh = self.root / 'fresh'
+        fresh.mkdir()
+        new_controller = process_stop.GateController.register(cloud_gate.gate_unit(fresh), 10, fresh)
+        for operation in ('--launch', '--step', '--finish', '--cleanup'):
+            with self.subTest(operation=operation):
+                reply = self.run_poll_command(operation, fresh, self.book, new_controller, cloud_gate.GatePollExit.FAILED)
+                self.assertIn('The AWS ledger migration has fenced writers', reply.stderr)
+        self.assertFalse((fresh / 'launch.json').exists())
+        booking, = self.book.read_snapshot().gate_reservations
+        self.assertIsInstance(booking.state, ledger.GateTerminated)
+
+    def test_a_copy_refuses_all_live_gate_commands_before_any_aws_call(self) -> None:
+        home = self.root / 'copy-home'
+        live = home / '.local/state/build-targets/aws'
+        with (mock.patch.dict(os.environ, {'HOME': str(home)}),
+              mock.patch.object(cloud_gate, 'AwsCli', side_effect=AssertionError('The copy called AWS'))):
+            for operation in ('--launch', '--step', '--finish', '--cleanup', '--poll-config'):
+                with (self.subTest(operation=operation), redirect_stderr(StringIO()) as errors,
+                      mock.patch.object(sys, 'argv', ['cloud_gate', operation, str(self.folder),
+                                                    '--directory', str(live), '--sidecar', str(self.folder / 'sidecar')])):
+                    self.assertEqual(cloud_gate.main(), cloud_gate.GatePollExit.FAILED)
+                self.assertIn('Run the AWS gate from the installed checkout', errors.getvalue())
+        self.assertFalse(live.exists())
 
     def test_stop_cleans_a_gate_between_poll_steps(self) -> None:
         self.fake.has_result = False
@@ -8506,11 +8543,16 @@ print('200', end='')
 
     def test_switch_off_runs_only_the_reconcile_step_for_an_open_gate(self) -> None:
         service = mock.Mock(return_value=0)
-        outcome = self.off_route_with_gate('dead-worker-start', service)
+        installed = Path(cloud_gate.__file__).resolve().parents[2]
+        with mock.patch.object(cloud_gate, 'installed_gate_root', return_value=installed):
+            outcome = self.off_route_with_gate('dead-worker-start', service)
         self.assertEqual(outcome, cloud_gate.CloudDeclined('cloud gates are off (check the switch and lane in build_targets.conf)', 'aws_closed'))
         service.assert_called_once()
         command = cast(list[str], service.call_args.args[0])
-        self.assertEqual(command[command.index('-m') + 1:command.index('-m') + 3], ['scripts.aws_target.cloud_gate', '--reconcile'])
+        reconcile = command.index('--reconcile')
+        self.assertEqual(command[reconcile - 3:reconcile + 1], [
+            str(installed / 'scripts/lib/py'), '-I', str(installed / 'scripts/aws_target/cloud_gate.py'), '--reconcile',
+        ])
         self.assertNotIn('--worker', command)
         self.assertNotIn('--sidecar', command)
         self.assertFalse(any(part.startswith('--property=ExecStopPost=') for part in command))
@@ -9403,6 +9445,7 @@ print('200', end='')
         start.assert_not_called()
 
     def test_both_service_types_have_stop_cleanup(self) -> None:
+        installed = Path(cloud_gate.__file__).resolve().parents[2]
         stop_timeout = cloud_gate.controller_stop_timeout(cloud_gate.settings())
         for paired in (False, True):
             results = ('cleaned', 'gone', 'still running', 'no receipt', 'live boxes',
@@ -9421,14 +9464,15 @@ print('200', end='')
                     if result == 'client interrupted with journal held':
                         options.extend(('--placement-journal', str(folder / 'dispatch.json')))
                     unit = ('cloud-paired-trial-' if paired else 'cloud-gate-') + folder.name
-                    command = cloud_gate.controller_service_command(module, options, unit, paired=paired,
-                                                                   stop_timeout=stop_timeout)
+                    with mock.patch.object(cloud_gate, 'installed_gate_root', return_value=installed):
+                        command = cloud_gate.controller_service_command(module, options, unit, paired=paired,
+                                                                       stop_timeout=stop_timeout)
                     cleanup = [argument for argument in command if argument.startswith('--property=ExecStopPost=')]
                     self.assertEqual(len(cleanup), 1)
                     arguments = shlex.split(cleanup[0].split('=', 2)[2])
                     expected = (['--paired-cleanup', str(folder)] if paired else
                                 ['--cleanup' if value == '--worker' else value for value in options])
-                    waiter = [sys.executable, '-I', '-S', str(Path(cloud_gate.__file__).with_name('gate_fork_waiter.py')),
+                    waiter = [sys.executable, '-I', '-S', str(installed / 'scripts/aws_target/gate_fork_waiter.py'),
                               '--memory-max-mib', '256']
                     self.assertEqual(arguments, [sys.executable, '-m', module, *expected] if paired
                                      else [*waiter, module, *expected])

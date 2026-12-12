@@ -1,9 +1,8 @@
-"""Run one AWS gate controller in the shared fork server. Import no scripts modules.
+"""Run one installed AWS gate phase through the fork server.
 
-The unit runs this file with python -I -S, so the waiter stays near 12 MB. It sends its standard
-streams, its environment, its folder and its cgroup to the fork server. The server forks the
-controller into this unit's cgroup. A stop signal reaches the controller through the cgroup.
-If the server cannot start the controller, the waiter runs the controller itself.
+The waiter sends its standard streams, environment, folder, and cgroup.
+The server moves the child into the caller's cgroup so it receives stop signals.
+If the server cannot start the phase, the waiter runs it in the caller's unit.
 """
 from __future__ import annotations
 
@@ -19,6 +18,10 @@ import sys
 from typing import cast
 
 SERVER_MODULE = 'scripts.aws_target.gate_fork_server'
+CONTROLLER_MODULE = 'scripts.aws_target.cloud_gate'
+SHORT_COMMANDS = ('--launch', '--step', '--finish', '--cleanup')
+FORK_COMMANDS = (*SHORT_COMMANDS, '--worker')
+INSTALLED_ROOT = Path(__file__).resolve().parents[2]
 STARTED = b'S'
 
 
@@ -36,7 +39,7 @@ def start_server(path: Path, memory_max_mib: int, home: Path) -> None:
     _ = subprocess.run(['systemd-run', '--user', '--collect', '--quiet', '--unit=' + server_unit(),
                         '--socket-property=ListenStream=' + str(path), '--socket-property=SocketMode=0600',
                         f'--property=MemoryMax={memory_max_mib}M', '--property=KillMode=process',
-                        '--working-directory=' + str(home), sys.executable, '-m', SERVER_MODULE],
+                        '--working-directory=' + str(home), str(home / 'scripts/lib/py'), '-I', '-m', SERVER_MODULE],
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
 
@@ -55,7 +58,8 @@ def hand_over(client: socket.socket, module: str, arguments: list[str], status: 
     mask = os.umask(0o077)
     _ = os.umask(mask)
     request = {'module': module, 'arguments': arguments, 'environment': dict(os.environ), 'folder': os.getcwd(),
-               'cgroup': Path('/proc/self/cgroup').read_text(), 'python': sys.executable, 'umask': mask}
+               'cgroup': Path('/proc/self/cgroup').read_text(), 'python': sys.executable, 'umask': mask,
+               'parent_pid': os.getppid()}
     try:
         _ = socket.send_fds(client, [json.dumps(request).encode() + b'\n'], [0, 1, 2, status])
         client.shutdown(socket.SHUT_WR)
@@ -78,9 +82,10 @@ def wait_for_controller(reader: int) -> int | None:
 
 
 def run_here(module: str, arguments: list[str]) -> None:
-    print(f'Cloud gate fork server did not start the controller; the unit runs {module} itself.',
-          file=sys.stderr, flush=True)
-    os.execv(sys.executable, [sys.executable, '-m', module, *arguments])
+    print('Cloud gate fork server did not start the controller. '
+          + f'The unit runs {module} itself.', file=sys.stderr, flush=True)
+    python = str(INSTALLED_ROOT / 'scripts/lib/py')
+    os.execv(python, [python, '-I', '-m', module, *arguments])
 
 
 def main() -> int:
@@ -91,12 +96,14 @@ def main() -> int:
     args = parser.parse_args()
     module = cast(str, args.module)
     arguments = cast(list[str], args.arguments)
+    if module != CONTROLLER_MODULE or not arguments or arguments[0] not in FORK_COMMANDS:
+        parser.error('The waiter requires an AWS gate command')
     memory_max_mib = cast(int, args.memory_max_mib)
     path = socket_path()
     for attempt in range(2):
         client = connect(path)
         if client is None and attempt == 0:
-            start_server(path, memory_max_mib, Path.cwd())
+            start_server(path, memory_max_mib, INSTALLED_ROOT)
             client = connect(path)
         if client is None:
             break

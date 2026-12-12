@@ -1,9 +1,7 @@
-"""Hold the AWS gate controller code once and fork one controller for each run unit.
+"""Share the installed AWS gate code between run units.
 
-systemd starts this server from the socket unit that gate_fork_waiter creates. Each run unit runs
-the waiter, which sends its standard streams, environment, folder and cgroup. The server forks a
-child, moves it into the run unit's cgroup and runs the same controller code there. The children
-share the imported code with the server, so each run adds only its own data.
+systemd starts this server from the socket unit that gate_fork_waiter creates.
+The server forks a child and moves it into the caller's cgroup to run one phase.
 """
 from __future__ import annotations
 
@@ -17,14 +15,14 @@ import socket
 import subprocess
 import sys
 import traceback
-from typing import TypedDict, cast
+from typing import NotRequired, TypedDict, cast
 
 from scripts.aws_target import cloud_gate, gate_fork_waiter
 from scripts.lib import conf
 from scripts.message import send_budget, session_send
 from scripts.production import duty_alert
 
-CONTROLLER_MODULE = 'scripts.aws_target.cloud_gate'
+CONTROLLER_MODULE = gate_fork_waiter.CONTROLLER_MODULE
 RESTART_ALERT_KEY = 'fork_server_restart_to'
 LISTEN_FD = 3
 REQUEST_LIMIT_BYTES = 1 << 20
@@ -38,6 +36,7 @@ class ForkRequest(TypedDict):
     cgroup: str
     python: str
     umask: int
+    parent_pid: NotRequired[int]
 
 
 type CodeIdentity = tuple[tuple[str, int, int], ...]
@@ -121,7 +120,7 @@ def run_child(request: ForkRequest, descriptors: list[int]) -> int:
     sys.argv = [cloud_gate.__file__ or CONTROLLER_MODULE, *request['arguments']]
     _ = os.write(status, gate_fork_waiter.STARTED)
     try:
-        code = cloud_gate.main()
+        code = cloud_gate.main(launch_owner_pid=request.get('parent_pid'))
     except SystemExit as stop:
         code = stop.code if isinstance(stop.code, int) else (0 if stop.code is None else 1)
         if not isinstance(stop.code, int | None):
@@ -143,7 +142,11 @@ def serve(listener: socket.socket, identity: CodeIdentity) -> None:
         except (OSError, ValueError):
             connection.close()
             continue
+        arguments = request.get('arguments')
+        parent_pid = cast(object, request.get('parent_pid'))
         if (len(descriptors) != 4 or request.get('module') != CONTROLLER_MODULE
+                or not arguments or arguments[0] not in gate_fork_waiter.FORK_COMMANDS
+                or (arguments[0] == '--launch' and not isinstance(parent_pid, int))
                 or request.get('python') != sys.executable or code_identity() != identity):
             for descriptor in descriptors:
                 os.close(descriptor)

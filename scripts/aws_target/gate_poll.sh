@@ -1,21 +1,28 @@
 #!/bin/sh
-# Poll the artifacts of a launched AWS gate. Return the terminal step status.
+# Run the short commands in one AWS gate unit.
 set +x
 set -uf
-unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN CLAUDE_PYTHON
 
+launch=no
+if [ "$1" = --launch ]; then
+    launch=yes
+    shift
+fi
 folder=$1
 shift
 here=${0%/*}
 
 gate() {
-    "$here/../lib/py" "$here/cloud_gate.py" "$@"
+    if [ "$launch" = no ]; then
+        "$here/../lib/py" "$here/cloud_gate.py" "$@"
+    elif [ "$1" = --poll-config ]; then
+        "$here/../lib/py" -I "$here/cloud_gate.py" "$@"
+    else
+        "$CLOUD_GATE_FORK_PYTHON" -I -S "$here/gate_fork_waiter.py" \
+            --memory-max-mib "$CLOUD_GATE_FORK_MEMORY_MIB" scripts.aws_target.cloud_gate "$@"
+    fi
 }
-
-config=$(gate --poll-config "$folder" "$@") || exit 1
-read -r result_poll_s instance_check_s api_timeout_s bucket region prefix check_at <<EOF
-$config
-EOF
 
 artifact_etags() {
     # Only curl reads the credentials from this pipe. Never print its configuration.
@@ -58,14 +65,35 @@ artifact_etags() {
         '
 }
 
-previous='||'
-while :; do
-    current=$(artifact_etags) || current=$previous
-    now=$(date +%s) || exit 1
-    if [ "$current" != "$previous" ] || [ "$now" -ge "$check_at" ]; then
-        next=$(gate --step "$folder" "$@") || exit "$?"
-        check_at=${next:-$((now + instance_check_s))}
-        previous=$current
-    fi
-    sleep "$result_poll_s" || exit "$?"
-done
+poll() {
+    config=$(gate --poll-config "$folder" "$@") || return 1
+    read -r result_poll_s instance_check_s api_timeout_s bucket region prefix check_at <<EOF
+$config
+EOF
+    previous='||'
+    while :; do
+        current=$(artifact_etags) || current=$previous
+        now=$(date +%s) || return 1
+        if [ "$current" != "$previous" ] || [ "$now" -ge "$check_at" ]; then
+            next=$(gate --step "$folder" "$@") || return "$?"
+            check_at=${next:-$((now + instance_check_s))}
+            previous=$current
+        fi
+        sleep "$result_poll_s" || return "$?"
+    done
+}
+
+if [ "$launch" = no ]; then
+    poll "$@"
+    exit "$?"
+fi
+
+status=0
+gate --launch "$folder" "$@" || status=$?
+if [ "$status" -eq 0 ]; then
+    poll "$@" || status=$?
+fi
+case "$status" in
+    10|11|12) gate --finish "$folder" "$@" ;;
+    *) exit "$status" ;;
+esac

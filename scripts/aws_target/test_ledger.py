@@ -23,7 +23,7 @@ from unittest import mock
 import unittest
 from zoneinfo import ZoneInfo
 
-from scripts.aws_target import aws_trial, config, ledger, measurement, spend, teardown
+from scripts.aws_target import aws_trial, config, controller_lock, ledger, measurement, spend, teardown
 from scripts.aws_target.controller_lock import control_lock
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit
 from scripts.aws_target.ledger_test_support import (
@@ -32,6 +32,7 @@ from scripts.aws_target.ledger_test_support import (
 from scripts.buildlog import aws_costs, store
 from scripts.lib import atomic_file, conf, process_stop
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, sync_folder, write_text_atomic
+from scripts.lib.file_lock import exclusive
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff
 from scripts.production.staff_test_support import duty_holder_fixture
@@ -1834,6 +1835,46 @@ class LedgerTests(CostFixture):
                 self.book.stage_gate_start(staging, self.settings, self.start + 1)
         self.assertFalse((staging / self.book.path.name).exists())
         self.assertEqual(self.book.path.read_bytes(), previous)
+
+    def test_migration_waits_for_a_started_short_gate(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        folder = self.root / 'active-gate'
+        folder.mkdir()
+        owner = ledger.GateWorkerOwner(os.getpid(), 'fixture', str(folder))
+        now = self.start + 1
+        reservation = ledger.GateReservation(folder.name, now, now + 900, Decimal(1), Decimal(0),
+            ledger.GateRunning('i-fixture'), instance_type='m7a.4xlarge', region='us-east-2', owner=owner)
+        with self.book.transaction() as state:
+            state.gate_reservations.append(reservation)
+        write_text_atomic(folder / ledger.GATE_POLL_STATE, json.dumps({
+            'owner': {'folder': str(folder)}, 'instance': 'i-fixture',
+        }))
+        fenced = Event()
+
+        def publish(path: Path, text: str, *, new_file_mode: int | None = None) -> None:
+            write_text_atomic(path, text, new_file_mode=new_file_mode)
+            if path.name == controller_lock.LEDGER_MIGRATION_PENDING:
+                fenced.set()
+
+        values = conf.read_or_repository('cloud_gate')
+        with (ThreadPoolExecutor(max_workers=1) as pool,
+              mock.patch('scripts.aws_target.controller_lock.write_text_atomic', side_effect=publish)):
+            with exclusive(process_stop.gate_controller_lock(folder)):
+                future = pool.submit(self.book.apply_gate_start_migration, self.settings, values, now,
+                                     verify_writers=lambda: None)
+                self.assertTrue(fenced.wait(TEST_HANG_GUARD_SECS))
+                with self.assertRaises(controller_lock.LedgerWriterFenced), controller_lock.ledger_writer(self.state):
+                    self.fail('The fence admitted a new writer')
+                with ledger.gate_phase_writer(self.state, folder):
+                    self.book.resolve_gate(folder.name, ledger.GateTerminated(now, 'i-fixture'))
+                    ledger.close_gate_poll(folder)
+                self.assertFalse(future.done())
+            self.assertEqual(future.result(TEST_HANG_GUARD_SECS)['version'], 3)
+        self.assertFalse(ledger.gate_poll_active(folder))
+        closed = self.book.read_gate_booking(folder.name)
+        assert closed is not None
+        self.assertIsInstance(closed.state, ledger.GateTerminated)
 
     def test_migration_copies_booking_facts_without_writing_the_source(self) -> None:
         self.inventory(self.start)

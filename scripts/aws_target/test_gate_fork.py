@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -54,12 +55,13 @@ class WaiterTests(unittest.TestCase):
                   mock.patch.object(gate_fork_waiter, 'start_server') as start,
                   mock.patch.object(os, 'execv', execv),
                   mock.patch('sys.argv', ['waiter', '--memory-max-mib', '256', gate_fork_server.CONTROLLER_MODULE,
-                                          '--worker', 'run']),
+                                          '--launch', 'run']),
                   contextlib.redirect_stderr(error), self.assertRaises(ExecCalled)):
                 _ = gate_fork_waiter.main()
         start.assert_called_once()
-        self.assertEqual(calls[0][1:], ['-m', gate_fork_server.CONTROLLER_MODULE, '--worker', 'run'])
-        self.assertEqual(error.getvalue(), 'Cloud gate fork server did not start the controller; the unit runs '
+        python = gate_fork_waiter.INSTALLED_ROOT / 'scripts/lib/py'
+        self.assertEqual(calls, [[str(python), '-I', '-m', gate_fork_server.CONTROLLER_MODULE, '--launch', 'run']])
+        self.assertEqual(error.getvalue(), 'Cloud gate fork server did not start the controller. The unit runs '
                          + gate_fork_server.CONTROLLER_MODULE + ' itself.\n')
 
 
@@ -68,13 +70,20 @@ class ProtocolTests(unittest.TestCase):
         client, server = socket.socketpair()
         reader, writer = os.pipe()
         accepted: list[bool] = []
-        sender = threading.Thread(target=lambda: accepted.append(gate_fork_waiter.hand_over(
-            client, gate_fork_server.CONTROLLER_MODULE, ['--worker', 'run'], writer)))
+        parent_pid = 1234
+
+        def send() -> None:
+            with mock.patch.object(os, 'getppid', return_value=parent_pid):
+                accepted.append(gate_fork_waiter.hand_over(
+                    client, gate_fork_server.CONTROLLER_MODULE, ['--launch', 'run'], writer))
+
+        sender = threading.Thread(target=send)
         sender.start()
         try:
             request, descriptors = gate_fork_server.read_request(server)
             self.assertEqual(request['module'], gate_fork_server.CONTROLLER_MODULE)
-            self.assertEqual(request['arguments'], ['--worker', 'run'])
+            self.assertEqual(request['arguments'], ['--launch', 'run'])
+            self.assertEqual(request.get('parent_pid'), parent_pid)
             self.assertEqual(request['folder'], os.getcwd())
             self.assertEqual(request['environment'], dict(os.environ))
             mask = os.umask(0o077)
@@ -119,7 +128,7 @@ class ServerTests(unittest.TestCase):
 
 
 class ControllerCommandTests(unittest.TestCase):
-    def test_a_worker_and_a_cleanup_start_through_the_waiter(self) -> None:
+    def test_short_commands_start_through_the_waiter(self) -> None:
         keys: list[str] = []
 
         class Values:
@@ -127,15 +136,23 @@ class ControllerCommandTests(unittest.TestCase):
                 keys.append(key)
                 return 256
 
+        root = Path.home() / '.claude' / 'scripts'
+        module = gate_fork_server.CONTROLLER_MODULE
         with mock.patch.object(cloud_gate, 'settings', return_value=Values()):
-            for argument in ('--worker', '--cleanup'):
-                command = cloud_gate.controller_argv(gate_fork_server.CONTROLLER_MODULE, [argument, 'run'])
-                self.assertEqual(command[1:4], ['-I', '-S', str(Path(gate_fork_waiter.__file__))])
-                self.assertEqual(command[4:], ['--memory-max-mib', '256', gate_fork_server.CONTROLLER_MODULE,
-                                               argument, 'run'])
+            self.assertEqual(cloud_gate.controller_argv(module, ['--launch', 'run']), [
+                '/usr/bin/env', f'CLOUD_GATE_FORK_PYTHON={sys.executable}', 'CLOUD_GATE_FORK_MEMORY_MIB=256',
+                '/bin/sh', str(root / 'aws_target/gate_poll.sh'), '--launch', 'run',
+            ])
+            for argument in ('--worker', '--step', '--finish', '--cleanup'):
+                command = cloud_gate.controller_argv(module, [argument, 'run'])
+                self.assertEqual(command, [
+                    sys.executable, '-I', '-S', str(root / 'aws_target/gate_fork_waiter.py'),
+                    '--memory-max-mib', '256', module, argument, 'run',
+                ])
             self.assertEqual(set(keys), {'fork_server_memory_max_mib'})
-            self.assertEqual(cloud_gate.controller_argv(gate_fork_server.CONTROLLER_MODULE, ['--reconcile'])[1:],
-                             ['-m', gate_fork_server.CONTROLLER_MODULE, '--reconcile'])
+            self.assertEqual(cloud_gate.controller_argv(module, ['--reconcile']), [
+                str(root / 'lib/py'), '-I', str(root / 'aws_target/cloud_gate.py'), '--reconcile',
+            ])
 
 
 class RestartAlertTests(unittest.TestCase):

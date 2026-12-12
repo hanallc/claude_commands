@@ -10,6 +10,7 @@ import ast
 from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext, redirect_stdout, suppress
+from contextvars import ContextVar
 from copy import copy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
@@ -69,9 +70,13 @@ from scripts.production import gate
 from scripts.style.git_process import parse_tree_listing
 from scripts.test_times import gate_record
 
-from scripts.aws_target.controller_lock import ledger_writer
+from scripts.aws_target import gate_fork_waiter
+from scripts.aws_target.controller_lock import LedgerWriterFenced, ledger_writer
 
 LEDGER_WRITER_PROTOCOL = 3
+
+# The in-copy route still submits --worker until the installed request reader is available.
+_INSTALLED_ASSIGNMENT = ContextVar('_INSTALLED_ASSIGNMENT', default=False)
 
 
 @dataclass(frozen=True)
@@ -1181,7 +1186,7 @@ class GatePollExit(IntEnum):
 
 
 type GatePhase = Literal['launch', 'step', 'finish']
-POLL_STATE = 'poll-state.json'
+POLL_STATE = ledger.GATE_POLL_STATE
 _GATE_ATTEMPT_ERRORS = (OSError, ValueError, KeyError, TypeError, AwsUnavailable, subprocess.SubprocessError)
 
 
@@ -3239,7 +3244,7 @@ def request_spot_retry(request: dict[str, object]) -> remote_use.SpotRetry | rem
     return remote_use.SpotRetry(lost, float(str(request.get('box_started_at', 0))))
 
 
-def gate_attempt_command(operation: Literal['--worker', '--cleanup'], folder: Path,
+def gate_attempt_command(operation: Literal['--worker', '--launch', '--cleanup'], folder: Path,
                          directory: Path, sidecar: Path, *, stop_timeout: float,
                          dispatch: AssignedCloudGate | UnassignedCloudGate = UNASSIGNED_CLOUD_GATE) -> list[str]:
     account = dispatch.binding.account_settings if isinstance(dispatch, AssignedCloudGate) else account_settings_path()
@@ -3452,6 +3457,20 @@ def old_candidate_reason(mode: gate.SuiteMode) -> str:
     return f'The tested commit does not read SuiteMode value {mode.value!r}. Merge main first.'
 
 
+def installed_gate_root() -> Path:
+    return Path.home() / '.claude'
+
+
+def require_installed_gate(directory: Path) -> None:
+    """Refuse live gate writes from a source copy."""
+    home = Path.home()
+    state = (home / '.local/state/build-targets/aws').resolve()
+    if directory.resolve().is_relative_to(state):
+        installed = installed_gate_root() / 'scripts' / 'aws_target' / 'cloud_gate.py'
+        if Path(__file__).resolve() != installed.resolve():
+            raise GateRefused('Run the AWS gate from the installed checkout')
+
+
 def run_user_service(command: Sequence[str]) -> int:
     return subprocess.call(command, env=process_stop.user_systemd_environment())
 
@@ -3465,6 +3484,8 @@ def run(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: fl
     # Record the final failure here so worker replies and service errors produce one row.
     directory = (dispatch.binding.directory if isinstance(dispatch, AssignedCloudGate)
                  else target_config.ssh_target_state_directory('aws'))
+    if _INSTALLED_ASSIGNMENT.get():
+        require_installed_gate(directory)
     attempt = CloudAttempt(directory, mode, gate_job=gate_job, dispatch=dispatch, daily_limit=daily_limit)
     try:
         outcome = run_cloud(repo, mode=mode, full=full, module_time_limit_s=module_time_limit_s,
@@ -3893,7 +3914,8 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
                         decline = CloudMachineFailure if attempt.interruptions or box_failures else CloudDeclined
                         return decline(cloud_gate_off_reason(switch), 'aws_closed')
                 stop_timeout = controller_stop_timeout(values)
-                command = gate_attempt_command('--worker', folder, directory, reservation.sidecar,
+                operation = '--launch' if _INSTALLED_ASSIGNMENT.get() else '--worker'
+                command = gate_attempt_command(operation, folder, directory, reservation.sidecar,
                                                dispatch=dispatch, stop_timeout=stop_timeout)
                 saved_deployment = folder / 'deployment.json'
                 attempt_deployment = read(saved_deployment) if saved_request and saved_deployment.is_file() else deployment
@@ -4016,7 +4038,7 @@ def controller_service_command(module: str, arguments: Sequence[str], unit: str,
             folder = arguments[arguments.index('--paired-worker') + 1]
             cleanup_arguments = ['--paired-cleanup', folder]
         else:
-            cleanup_arguments = ['--cleanup' if value == '--worker' else value for value in arguments]
+            cleanup_arguments = ['--cleanup', *arguments[1:]]
         command = shlex.join(controller_argv(module, cleanup_arguments))
         cleanup = ['--property=ExecStopPost=' + command.replace('%', '%%').replace('$', '$$')]
     launch = ['--no-block'] if start_only else ['--wait', '--pipe']
@@ -4026,16 +4048,22 @@ def controller_service_command(module: str, arguments: Sequence[str], unit: str,
             '--property=KillMode=' + ('mixed' if paired else 'control-group'), '--property=UMask=0077',
             '--property=TimeoutStopSec=' + str(stop_timeout),
             '--property=UnsetEnvironment=AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_CONFIG_FILE AWS_PROFILE',
-            '--working-directory=' + str(Path.home() / '.claude'), *controller_argv(module, arguments)]
+            '--working-directory=' + str(installed_gate_root()), *controller_argv(module, arguments)]
 
 
 def controller_argv(module: str, arguments: Sequence[str]) -> list[str]:
-    """Run a gate worker or cleanup through the shared fork server, which holds the imported code once."""
-    if module != 'scripts.aws_target.cloud_gate' or not {'--worker', '--cleanup'} & set(arguments):
+    """Start the installed AWS commands and keep the trial commands as modules."""
+    if module != 'scripts.aws_target.cloud_gate':
         return [sys.executable, '-m', module, *arguments]
-    waiter = Path(__file__).with_name('gate_fork_waiter.py')
-    return [sys.executable, '-I', '-S', str(waiter), '--memory-max-mib',
-            str(settings().whole('fork_server_memory_max_mib')), module, *arguments]
+    root = installed_gate_root() / 'scripts'
+    if arguments and arguments[0] in gate_fork_waiter.FORK_COMMANDS:
+        memory = str(settings().whole('fork_server_memory_max_mib'))
+        if arguments[0] == '--launch':
+            return ['/usr/bin/env', 'CLOUD_GATE_FORK_PYTHON=' + sys.executable, 'CLOUD_GATE_FORK_MEMORY_MIB=' + memory,
+                    '/bin/sh', str(root / 'aws_target' / 'gate_poll.sh'), *arguments]
+        return [sys.executable, '-I', '-S', str(root / 'aws_target' / 'gate_fork_waiter.py'),
+                '--memory-max-mib', memory, module, *arguments]
+    return [str(root / 'lib' / 'py'), '-I', str(root / 'aws_target' / 'cloud_gate.py'), *arguments]
 
 
 def run_gate_controller(command: Sequence[str], unit: str, folder: Path, stop_timeout: float,
@@ -4175,9 +4203,54 @@ def _complete_outcome(repo: Path, folder: Path, request: dict[str, object],
     return completed
 
 
-def main() -> int:
+@dataclass(frozen=True)
+class AwsGateRequest:
+    repo: Path
+    commit: str
+    tree: str
+    mode: str
+    full: bool
+    module_time_limit_s: float
+    selected: gate.AllModules | gate.TreeSelection
+    gate_job: StepJob | GateJobNotRecorded
+    type_dirs: tuple[str, ...]
+    daily_limit: DailyLimitScope
+
+
+def run_assigned_request(reply_fd: int) -> int:
+    """Run the queue assignment with the checkout and selection from the copy."""
+    with os.fdopen(reply_fd, 'w') as reply:
+        try:
+            request = cast(AwsGateRequest, snapshot_codec.parse_snapshot_value(
+                cast(object, json.load(sys.stdin)), AwsGateRequest))
+            mode = gate.SuiteMode(request.mode)
+            selected = gate.current_gate_placement(mode, request.gate_job)
+            target = gate.placement_target(selected)
+            if not isinstance(target, gate.AwsGateAssignment):
+                raise gate.AwsGateTookNoRun('The installed AWS gate has no AWS assignment')
+            if gate.checked_git(request.repo, 'rev-parse', 'HEAD') != request.commit:
+                raise GateRefused('The checkout changed after the test selection')
+            assignment_token = _INSTALLED_ASSIGNMENT.set(True)
+            token = gate.ACTIVE_ROUTED_GATE_TREE.set(gate.RoutedGateTree(request.repo, request.tree))
+            try:
+                result = route(request.repo, mode=mode, full=request.full,
+                               module_time_limit_s=request.module_time_limit_s, assignment=target.assignment,
+                               selected=request.selected, gate_job=request.gate_job, type_dirs=request.type_dirs,
+                               daily_limit=request.daily_limit)
+            finally:
+                gate.ACTIVE_ROUTED_GATE_TREE.reset(token)
+                _INSTALLED_ASSIGNMENT.reset(assignment_token)
+        except (GateRefused, ValueError, OSError, subprocess.SubprocessError) as error:
+            json.dump({'reason': str(error)}, reply)
+            return error.status if isinstance(error, GatePlacementIncomplete) else 1
+        json.dump({'run': gate_box.encode_run(result)}, reply)
+        return 0
+
+
+def main(*, launch_owner_pid: int | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group(required=True)
+    _ = group.add_argument('--run-assigned', type=int, help=argparse.SUPPRESS)
     _ = group.add_argument('--worker', type=Path)
     _ = group.add_argument('--launch', type=Path)
     _ = group.add_argument('--step', type=Path)
@@ -4188,11 +4261,14 @@ def main() -> int:
     _ = group.add_argument('--check-request', nargs=2, metavar=('JOURNAL', 'CLAIM_ID'),
                            help='print the state of the saved request holder')
     _ = parser.add_argument('--directory', type=Path)
-    _ = parser.add_argument('--sidecar', type=Path, help='required with --worker and --cleanup')
+    _ = parser.add_argument('--sidecar', type=Path, help='required with the gate phases, --worker, and --cleanup')
     _ = parser.add_argument('--settings', type=Path)
     _ = parser.add_argument('--placement-journal', type=Path)
     _ = parser.add_argument('--cleanup-submission', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
+    reply_fd = cast(int | None, args.run_assigned)
+    if reply_fd is not None:
+        return run_assigned_request(reply_fd)
     check = cast(list[str] | None, args.check_request)
     if check is not None:
         record_path, claim_id = check
@@ -4205,6 +4281,11 @@ def main() -> int:
     directory = cast(Path | None, args.directory)
     if directory is None:
         parser.error('the following arguments are required: --directory')
+    try:
+        require_installed_gate(directory)
+    except GateRefused as error:
+        print(str(error), file=sys.stderr)
+        return GatePollExit.FAILED
     settings_path = cast(Path | None, args.settings) or account_settings_path()
     sidecar = cast(Path | None, args.sidecar)
     reconcile = cast(bool, args.reconcile)
@@ -4238,34 +4319,54 @@ def main() -> int:
     launch = cast(Path | None, args.launch)
     step = cast(Path | None, args.step)
     finish = cast(Path | None, args.finish)
-    folder = cleanup or launch or step or finish or cast(Path, args.worker)
-    phase: GatePhase | None = 'launch' if launch is not None else 'step' if step is not None else (
-        'finish' if finish is not None else None)
+    resident = cast(Path | None, args.worker)
+    folder = cleanup or launch or step or finish or resident
+    assert folder is not None
+    phase: GatePhase | None = ('launch' if launch is not None else 'step' if step is not None else
+                               'finish' if finish is not None else None)
+    writer = (ledger_writer(directory) if launch is not None or resident is not None
+              else ledger.gate_phase_writer(directory, folder))
+    try:
+        with ExitStack() as locks:
+            _ = locks.enter_context(writer)
+            _ = locks.enter_context(control_lock(folder))
+            return run_gate_phase(folder, phase, cleanup is not None, cleanup_submission, directory, settings_path,
+                                  cast(Path | None, args.placement_journal), gate_worker,
+                                  launch_owner_pid=launch_owner_pid)
+    except LedgerWriterFenced as error:
+        print(str(error), file=sys.stderr)
+        return GatePollExit.FAILED
 
-    def execute(worker: Callable[[], GateWorker]) -> int:
+
+def run_gate_phase(folder: Path, phase: GatePhase | None, cleanup: bool, cleanup_submission: bool, directory: Path,
+                   settings_path: Path, journal_path: Path | None,
+                   worker: Callable[[gate_dispatch.GateDispatchRecord | UnassignedCloudGate], GateWorker], *,
+                   launch_owner_pid: int | None = None) -> int:
+    if not cleanup and ledger.gate_poll_record(folder).get('cleaned') is True:
+        return GatePollExit.FAILED
+    if (not cleanup or cleanup_submission) and not process_stop.start_gate_controller():
+        return GatePollExit.FAILED
+    if cleanup:
+        with cancellation.defer_cleanup_signals():
+            if not cleanup_folder(folder, worker(UNASSIGNED_CLOUD_GATE)):
+                return GatePollExit.FAILED
+            ledger.close_gate_poll(folder)
+            process_stop.record_gate_controller_cleanup()
+            return 0
+    def execute(dispatch: gate_dispatch.GateDispatchRecord | UnassignedCloudGate) -> int:
         if phase is None:
-            return execute_gate_worker(folder, worker)
-        return execute_gate_phase(folder, worker, phase)
+            return execute_gate_worker(folder, lambda: worker(dispatch))
+        return execute_gate_phase(folder, lambda: worker(dispatch), phase, launch_owner_pid=launch_owner_pid)
 
-    with ledger_writer(directory), control_lock(folder):
-        if (cleanup is None or cleanup_submission) and not process_stop.start_gate_controller():
-            return 1
-        if cleanup is not None:
-            with cancellation.defer_cleanup_signals():
-                if not cleanup_folder(folder, gate_worker()):
-                    return 1
-                process_stop.record_gate_controller_cleanup()
-                return 0
-        journal_path = cast(Path | None, args.placement_journal)
-        if journal_path is None:
-            return execute(gate_worker)
-        journal = gate_dispatch.GateDispatchJournal(journal_path)
-        with journal.lock():
-            dispatch = journal.read()
-            if (dispatch.state != "prelaunch" or folder not in dispatch.folders
-                    or (directory, settings_path) != (dispatch.binding.directory, dispatch.binding.account_settings)):
-                return 0 if phase is None else GatePollExit.FAILED
-            return execute(lambda: gate_worker(dispatch))
+    if journal_path is None:
+        return execute(UNASSIGNED_CLOUD_GATE)
+    journal = gate_dispatch.GateDispatchJournal(journal_path)
+    with journal.lock():
+        dispatch = journal.read()
+        if (dispatch.state != "prelaunch" or folder not in dispatch.folders
+                or (directory, settings_path) != (dispatch.binding.directory, dispatch.binding.account_settings)):
+            return 0 if phase is None else GatePollExit.FAILED
+        return execute(dispatch)
 
 
 def gate_worker_request(folder: Path) -> dict[str, object] | None:
@@ -4294,7 +4395,8 @@ def execute_gate_worker(folder: Path, worker: Callable[[], GateWorker]) -> int:
     return 0
 
 
-def execute_gate_phase(folder: Path, make_worker: Callable[[], GateWorker], phase: GatePhase) -> int:
+def execute_gate_phase(folder: Path, make_worker: Callable[[], GateWorker], phase: GatePhase, *,
+                       launch_owner_pid: int | None = None) -> int:
     state_path = folder / POLL_STATE
     outcome_path = folder / 'outcome.json'
     if phase == 'launch':
@@ -4305,7 +4407,8 @@ def execute_gate_phase(folder: Path, make_worker: Callable[[], GateWorker], phas
             return GatePollExit.FAILED
         worker = make_worker()
         with worker.timed_attempt(request) as timing:
-            poll = worker.begin_poll(folder, request, read(folder / 'deployment.json'), os.getppid())
+            owner_pid = launch_owner_pid if launch_owner_pid is not None else os.getppid()
+            poll = worker.begin_poll(folder, request, read(folder / 'deployment.json'), owner_pid)
             if isinstance(poll, dict):
                 worker.save_outcome(outcome_path, poll, timing)
                 worker.discard_poll_source(folder, request)
@@ -4328,8 +4431,9 @@ def execute_gate_phase(folder: Path, make_worker: Callable[[], GateWorker], phas
     worker = make_worker()
     if phase == 'step':
         if poll.outcome is None:
-            with redirect_stdout(sys.stderr), worker.timed_attempt(request, poll.timings):
+            with redirect_stdout(sys.stderr), worker.timed_attempt(request, poll.timings) as timing:
                 worker.observe_poll(folder, request, poll)
+                poll.timings = timing.saved
                 poll.save(state_path)
         if poll.outcome is None:
             print(poll.check_at(request, worker.clock()))
@@ -4363,6 +4467,8 @@ def begin_assigned_gate(assignment: placement.PlacementAssignment) -> AssignedCl
         binding = gate_dispatch.GateDispatchBinding.read(gate_dispatch.gate_dispatch_binding_path(Path(sidecar)))
         if binding.claim != placement.assigned_claim_reference(assignment):
             raise ValueError('The AWS binding names a different claim')
+        if _INSTALLED_ASSIGNMENT.get():
+            require_installed_gate(binding.directory)
         dispatch = AssignedCloudGate(binding, holder)
         dispatch.journal.begin(binding, holder)
         return dispatch
