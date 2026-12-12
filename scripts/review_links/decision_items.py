@@ -97,18 +97,23 @@ def file_item(decision: Decision, item: review_items.ReviewItem, members: staff.
               reservation: Path | the_list.NextNumber | investigation.ListDestination = the_list.NextNumber.AVAILABLE,
               submission_scope: str = "") -> investigation.ListDestination:
     """File one report and confirm its List destination before saving the move marker."""
+    requested_by: the_list.ListRequester = the_list.RequestedBy.NATE
     if filing is None:
         route = the_list.report_route(item.owner, members)
         owner = item.owner or the_list.UnassignedOwner.NOT_RECORDED
         source = decision.source
+        unit = route.unit
     else:
         route = the_list.ReportRoute(filing["keeper"], filing["producer"], filing["unit"])
         owner = filing["owner"]
         source = filing["source"]
+        unit = the_list.ReviewListUnit(filing["unit_id"]) if "unit_id" in filing else route.unit
+        if "author" in filing:
+            requested_by = the_list.filing_requester(filing["author"], members)
     report = the_list.ListReport(decision.report, item.key, decision.words(item), submission_scope)
     destination = the_list.file_report(route.keeper, report, " ".join(item.title.split()),
-                                       owner=owner, producer=route.producer, unit=route.unit,
-                                       source=source, reservation=reservation)
+                                       owner=owner, producer=route.producer, unit=unit,
+                                       source=source, reservation=reservation, requested_by=requested_by)
     the_list.verify_report_destination(destination, report)
     marker = f"moved to List item {destination.number}"
     current_marker = next((event.words for event in reversed(item.log) if review_items.list_move_event(event)), "")

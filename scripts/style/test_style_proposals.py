@@ -47,7 +47,11 @@ from scripts.production.issues import Issue, frontmatter, open_issues
 from scripts.style.ledger_test_support import style_staff_fixture, style_unit_id
 from scripts.style.style_proposals import FilingResult, proposal_command, renumber as renumber_issues
 from scripts.production.staff_test_support import isolated_staff_file, recorded_unit, fixture_member, fixture_runtime_id
-from scripts.production import record_store, staff, unit_names
+from scripts.lib import conf
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.production import record_store, staff, the_list, unit_names
+from scripts.review_links import decision_items, review_items
+from scripts.review_links.decision_items import file_proposal
 
 from scripts.style.style_reader_test_support import oracle_reader
 
@@ -398,6 +402,31 @@ class StyleProposalsTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(style_proposals.file_proposals(ledger, current, "parent").filed, ())
             self.assertEqual(frontmatter(issue)["style_count"], ["2"])
+
+    def test_style_retry_files_the_missing_list_report_before_the_finding(self) -> None:
+        keeper = fixture_member("producer", name="morty")
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
+        with (self.ledger() as ledger,
+              mock.patch.object(decision_items, "file_proposal", new=file_proposal),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
+            finding = self.hold(ledger)
+            with mock.patch.object(the_list, "file_report", side_effect=OSError("The List save failed.")):
+                first = style_proposals.file_proposals(ledger, self.proposals, "parent")
+            self.assertFalse(first.filed)
+            self.assertEqual(len(first.skipped), 1)
+            issue, = self.proposals.glob("*.md")
+            self.assertFalse(the_list.records(keeper.id))
+            self.assertFalse(ledger.proposal_findings(issue))
+
+            self.assertEqual(self.file(ledger), (issue,))
+            self.assertEqual(self.file(ledger), ())
+            self.assertEqual(list(self.proposals.glob("*.md")), [issue])
+            filed, = ledger.proposal_findings(issue)
+            self.assertEqual(filed.finding_id, finding.finding_id)
+            item, = the_list.records(keeper.id)
+            assert isinstance(item.report, the_list.ListReport)
+            self.assertEqual((item.report.kind, item.report.evidence_key),
+                             (the_list.ReportKind.PROPOSAL, review_items.proposal_record_key(issue)))
 
     def test_f080_style_create_files_for_the_standing_production(self) -> None:
         with self.ledger() as ledger:

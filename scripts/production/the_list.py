@@ -5563,7 +5563,7 @@ def apply_linked_change_fault(keeper: staff.StaffId, identity: str, key: str, at
 
 
 def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner: ItemOwner,
-                producer: staff.StaffId, unit: str, source: str,
+                producer: staff.StaffId, unit: str | ReviewListUnit, source: str,
                 reservation: Path | NextNumber | investigation.ListDestination |
                              investigation.PendingListMove | NewReportItem | _ChangeVerdictFiling = NextNumber.AVAILABLE,
                 state: ItemState = ItemState.NEW,
@@ -5664,12 +5664,14 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
             chosen = store.next_number() if isinstance(reserved, NextNumber) else reserved.number
             linked = any(report.evidence_key in row.item.reviews for row in rows)
             reviews = () if linked or report.evidence_key.startswith('investigation/') else (report.evidence_key,)
-            new_fields: ItemChanges = {"producer": producer, "unit": unit, "state": state}
+            members = staff.authority_snapshot()
+            unit_name = _review_unit_name(unit, members) if isinstance(unit, ReviewListUnit) else unit
+            new_fields: ItemChanges = {"producer": producer, "unit": unit_name, "state": state}
             if state is ItemState.WORKING:
                 new_fields["eta"] = EtaStatus.NO_ETA_YET
             item = replace(_new_item(chosen, title, owner, keeper, source, new_fields,
                                      reviews=reviews, requested_by=requested_by), report=report)
-            _require_active_producers((item.producer,), staff.authority_snapshot())
+            _require_active_producers((item.producer,), members)
             if isinstance(reserved, NextNumber):
                 store.reserve_number(chosen)
         if verdict is not None:

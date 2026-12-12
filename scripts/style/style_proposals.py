@@ -814,6 +814,11 @@ def file_decision(writer: DecisionWriter, key: DecisionKey, items: tuple[style_l
     existing = find_decision(writer.proposals, key, owner=writer.owner)
     issue = writer.create(key, items, {}) if isinstance(existing, DecisionNotFiled) else existing
     action = join_action(writer.ledger, issue)
+    if isinstance(existing, Path):
+        try:
+            proposal_issue.ensure_decision_list_report(existing, writer.proposals, owner=writer.owner)
+        except (ValueError, OSError, UnicodeError) as error:
+            raise style_ledger.LedgerError(str(error)) from error
     apply_answer(writer.ledger, issue, action, tuple(finding.finding_id for finding in items))
     if not isinstance(action, WaiveWithAnswer):
         for finding in items:

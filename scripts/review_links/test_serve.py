@@ -8389,6 +8389,42 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(the_list.item_type(row), the_list.ItemType.PROPOSAL)
             self.assertIn(request.words.encode(), self.studio_detail(target.keeper, row).body)
 
+    def test_new_item_proposal_records_the_requester_and_selected_unit(self) -> None:
+        case = self.review_fixture()
+        recipient = fixture_member("producer", name="proposal-producer")
+        unit = case.fixture.unit
+        caller = fixture_member("unit", name="proposal-requester", parent=case.fixture.showrunner_id)
+        author = new_item.current_filing_caller(caller.current_session, staff.snapshot())
+        keeper = self.configure_list_keeper()
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        options = new_item.Options(self.server.new_item_token, ())
+        body = new_item.request_body(
+            options, new_item.ItemType.PROPOSAL, recipient.id, "Show the frame time graph.",
+            unit.id, "r6-" + uuid4().hex, new_item_dialog.PageRecipient.PRODUCER,
+            caller=new_item.filing_identity(author),
+        )
+
+        with (patch.object(self.server, "review_cache", cache),
+              patch.object(self.server, "delivery_status", case.status),
+              patch.object(change_page, "send_to_staff") as send):
+            response = self.new_item_http(body, finished=True)
+            self.assertEqual(response.status, 200, response.body)
+            saved = cast(dict[str, object], json.loads(response.body))
+            deliveries = send.call_count
+            retry = self.new_item_http(body, finished=True)
+            self.assertEqual(retry.status, 200, retry.body)
+            self.assertEqual(json.loads(retry.body)["list_number"], saved["list_number"])
+            self.assertGreater(deliveries, 0)
+            self.assertEqual(send.call_count, deliveries)
+        item, = the_list.records(keeper.id)
+        self.assertEqual(item.number, saved["list_number"])
+        self.assertEqual(item.requested_by, caller.id)
+        self.assertEqual((item.owner, item.producer, item.unit), (unit.id, recipient.id, unit.name))
+        assert isinstance(item.report, the_list.ListReport)
+        self.assertEqual((item.report.kind, item.report.evidence_key),
+                         (the_list.ReportKind.PROPOSAL, saved["key"]))
+
     def test_new_item_proposal_requires_a_list_keeper_before_delivery(self) -> None:
         case = self.review_fixture(list_keeper=False)
         document = case.fixture.production.parent / "producer.md"
