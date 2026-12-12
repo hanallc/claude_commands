@@ -140,6 +140,10 @@ source "$BUILD_HELPER_ROOT/lint/memory_gate.sh" || {
 # gets this shell's folder and its exported variables (-E NAME imports the value). --pipe passes only
 # fds 0 to 2, so the wrapper keeps stderr on fd 2. A signal to systemd-run does not stop the unit:
 # the trap stops it and then ends this shell with the same signal. The queue removes the ended unit.
+# The failed stop-post command keeps the ended unit loaded as failed, so the queue can read its exit.
+# RemainAfterExit=yes keeps it too, but then the unit stays active and systemd-run --wait never returns.
+# systemd-run then exits 1 for every step, so the shell reads the step status from the unit.
+BUILDLOG_UNIT_KEEP='ExecStopPost=/bin/sh -c "exit 1"'
 buildlog_exec_unit() {
     local unit=$BUILDLOG_STEP_UNIT name status=0 saved_traps
     local -a imports=()
@@ -149,17 +153,34 @@ buildlog_exec_unit() {
     trap 'buildlog_stop_unit TERM' TERM
     trap 'buildlog_stop_unit HUP' HUP
     BUILDLOG_RUNNING_UNIT=$unit
-    systemd-run --user --pipe --wait --quiet --same-dir --expand-environment=no -p RemainAfterExit=yes \
+    systemd-run --user --pipe --wait --quiet --same-dir --expand-environment=no -p "$BUILDLOG_UNIT_KEEP" \
         --unit="$unit" --slice="${DETACHED_RUN_SLICE:-builds.slice}" "${imports[@]}" -- \
         /bin/sh -c "$BUILDLOG_UNIT_SH" "$BUILDLOG_PEAK" "$@" || status=$?
     BUILDLOG_RUNNING_UNIT=""
     trap - INT TERM HUP
     eval "$saved_traps"
     if [[ -e "$BUILDLOG_PEAK" ]]; then
-        return "$status"
+        buildlog_unit_status "$unit" "$status"
+        return
     fi
     # The unit never ran the step (no user manager): run it plainly; the queue then records no result.
     "$@"
+}
+
+# buildlog_unit_status UNIT FALLBACK: the main exit status of the ended unit, as systemd saw it.
+buildlog_unit_status() {
+    local line code="" main=""
+    while IFS= read -r line; do
+        case "$line" in
+            ExecMainCode=*) code=${line#*=} ;;
+            ExecMainStatus=*) main=${line#*=} ;;
+        esac
+    done < <(systemctl --user show -p ExecMainCode -p ExecMainStatus -- "$1" 2>/dev/null)
+    case "$code" in
+        1) return "$main" ;;
+        2 | 3) return $((128 + main)) ;;
+    esac
+    return "$2"
 }
 
 buildlog_stop_unit() {

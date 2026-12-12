@@ -119,7 +119,9 @@ A step that names `linux-only` is proved when an earlier lint step of its run fa
 The second proof is for every step kind: `run_step` in `verify.sh` gives each Mac step of a Linux-only package its natedev follow-up.
 An earlier step proves a fact only for its own run: the run's process (pid and start time) must be on the caller's chain.
 A natedev lint step runs as a transient user unit, `build-step-<hash of episode and attempt>.service` (List 2681).
-`invoke.sh` starts it with `systemd-run --user --pipe --wait -p RemainAfterExit=yes` when the grant names the unit.
+`invoke.sh` starts it with `systemd-run --user --pipe --wait -p 'ExecStopPost=/bin/sh -c "exit 1"'` when the grant names the unit.
+The failed stop-post command keeps the ended unit loaded as failed. `RemainAfterExit=yes` keeps the unit active, and then `systemd-run --wait` never returns.
+`systemd-run` then exits 1 for each step, so `invoke.sh` reads the step status from the unit's `ExecMainCode` and `ExecMainStatus`.
 The unit runs the step wrapper around the granted command, and it takes the caller's environment with `-E`.
 At the step report, the queue reads the unit's ExecStart argv and its main exit status from the user manager, then removes the unit.
 The queue records the step only when the argv is the wrapper around the granted command and the main process exited by itself.
