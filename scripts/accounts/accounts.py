@@ -9643,7 +9643,7 @@ class SessionModelReader:
 
     def __init__(self) -> None:
         self._codex_catalogs: dict[Path, dict[str, set[str]]] = {}
-        self._codex_transcripts: dict[Path, list[Path]] = {}
+        self._codex_transcripts: dict[Path, list[tuple[str, Path]]] = {}
 
     @cached_property
     def _panes(self) -> dict[str, str]:
@@ -9740,15 +9740,15 @@ class SessionModelReader:
 
     def _codex_transcript_model(self, home: Path, identity: str, started: datetime) -> SessionModel:
         """Find a model pair that agrees with later records from this launch."""
-        from scripts.lib.transcripts import transcript_paths, uncompressed_path
+        from scripts.lib.transcripts import transcript_paths
 
         later_model, later_effort = "", ""
         try:
             if home not in self._codex_transcripts:
-                self._codex_transcripts[home] = [path for folder in ("sessions", "archived_sessions")
-                                                for path in transcript_paths(home / folder)]
-            sources = (path for path in self._codex_transcripts[home]
-                       if uncompressed_path(path).name.endswith(f"{identity}.jsonl"))
+                self._codex_transcripts[home] = [(path.name.removesuffix(".zst"), path)
+                    for folder in ("sessions", "archived_sessions") for path in transcript_paths(home / folder)]
+            suffix = f"{identity}.jsonl"
+            sources = (path for name, path in self._codex_transcripts[home] if name.endswith(suffix))
             source = max(sources, key=lambda path: path.stat().st_mtime)
             with closing(_worker_transcript_records(source, started)) as records:
                 for _, row in records:
