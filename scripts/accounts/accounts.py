@@ -37,7 +37,7 @@ from pathlib import Path
 from threading import Event, Lock, Thread
 from time import time_ns
 from types import TracebackType
-from typing import override, TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict, TextIO, cast, overload
+from typing import override, TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict, TextIO, cast, get_args, overload
 from importlib import import_module
 from uuid import uuid4
 
@@ -3084,19 +3084,31 @@ def group_account(group: ClaudeGroup) -> ClaudeLaunchAccount:
     return NamedAccount(selected, claude_account_dir(selected))
 
 
-def _claude_role_selection(group: ClaudeGroup, label: str) -> NamedAccount:
+def _claude_role_selection(group: ClaudeGroup, label: str, *,
+                           observed: AccountStatus | MissingPageAccount | None = None) -> NamedAccount:
     directory = account_dir(label)
-    state = "not set up" if not directory.is_dir() else "not logged in" if account.claude_account(directory) is None else ""
+    if observed is None:
+        set_up = directory.is_dir()
+        signed_in = set_up and account.claude_account(directory) is not None
+    else:
+        set_up = isinstance(observed, AccountStatus) and observed.is_set_up
+        signed_in = isinstance(observed, AccountStatus) and bool(observed.login)
+    state = "not set up" if not set_up else "not logged in" if not signed_in else ""
     if state:
         step = (f"run accounts.py setup {label}" if state == "not set up"
                 else f"run CLAUDE_CONFIG_DIR={shlex.quote(str(directory))} claude and /login")
-        inspection = account_directory_readiness(label)
-        source = inspection.state_source
+        inspection = account_directory_readiness(label) if observed is None else observed
+        source = inspection.state_source if not isinstance(inspection, MissingPageAccount) else NO_OBSERVED_STATE_CAUSE
         if isinstance(source, NoObservedStateCause):
             kind: ProblemKind = "access" if state == "not set up" else "signed out"
-            source = _observed_state_cause(NamedAccount(label, directory), kind, directory, str(inspection.problems[0]) if inspection.problems else state)
+            problems = () if isinstance(inspection, MissingPageAccount) else inspection.problems
+            source = _observed_state_cause(NamedAccount(label, directory), kind, directory, str(problems[0]) if problems else state)
         raise AccountsError(f"accounts: {group} is on {label}, which is {state} on this machine; {step}", source=source)
-    return NamedAccount(label, claude_account_dir(label))
+    if observed is None:
+        return NamedAccount(label, claude_account_dir(label))
+    if isinstance(observed, AccountStatus) and isinstance(observed.note_source, ObservedStateCause):
+        raise AccountsError(observed.note_source.diagnostic, source=observed.note_source)
+    return NamedAccount(label, directory)
 
 
 def prepare_claude_launch(label: str, *, resume: bool, starts_session: bool = True) -> PreparedAccount:
@@ -6970,6 +6982,13 @@ class StoredUsageOnly:
 
 
 @dataclass(frozen=True)
+class AccountsPageUsage(StoredUsageOnly):
+    """Read account and session observations from Herdr upkeep."""
+
+    legacy_claude_home: agent_accounts.ClaudeConfigHome | None = None
+
+
+@dataclass(frozen=True)
 class RefreshResetUsage:
     """Refresh the destination if its quota predates the reset."""
 
@@ -7356,6 +7375,7 @@ class StatusReading:
     hand_steps: tuple[str, ...] = ()
     explicit_role_assignments: dict[str, str] | None = None
     local_sessions: LocalRoleSessions | LocalSessionsNotObserved = field(default_factory=LocalSessionsNotObserved)
+    legacy_workers_target: str | None = None
 
 
 @dataclass(frozen=True)
@@ -8152,10 +8172,10 @@ def account_board_sort_orders(reading: StatusReading, board: Board) -> dict[str,
 
 
 def status_board(reading: StatusReading, *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS,
-                 include_empty_total: bool = False) -> Board:
+                 include_empty_total: bool = False, colors: dict[str, str] | None = None) -> Board:
     """The accounts board: one line per role of each account, then the total line."""
     account_config = read_account_settings(account_config)
-    return _status_board(reading, account_config=account_config, colors=role_colors(),
+    return _status_board(reading, account_config=account_config, colors=role_colors() if colors is None else colors,
                          include_empty_total=include_empty_total)
 
 
@@ -8897,8 +8917,14 @@ def codex_status_labels() -> frozenset[str]:
         return frozenset(status.label for status in codex_statuses(workers_home))
 
 
+@dataclass(frozen=True)
+class MissingPageAccount:
+    """The local observation has no row for the selected account."""
+
+
 def _claude_role_directories(groups: GroupAccounts, *,
-                             report_problem: Callable[[AccountsError | str], None]) -> dict[ClaudeGroup, Path]:
+                             report_problem: Callable[[AccountsError | str], None],
+                             observed: Mapping[str, AccountStatus] | None = None) -> dict[ClaudeGroup, Path]:
     directories: dict[ClaudeGroup, Path] = {}
     for group in CLAUDE_GROUPS:
         if group == "producers" and group not in groups:
@@ -8910,7 +8936,8 @@ def _claude_role_directories(groups: GroupAccounts, *,
             report_problem(f"accounts: {group} has no account; run accounts.py move {group} <claudeN>")
         elif _label_is(label, "claude"):
             try:
-                directories[group] = _claude_role_selection(group, label).dir
+                saved = None if observed is None else observed.get(label, MissingPageAccount())
+                directories[group] = _claude_role_selection(group, label, observed=saved).dir
             except AccountsError as error:
                 report_problem(error)
     return directories
@@ -8924,22 +8951,25 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
     """
     account_config = read_account_settings(account_config)
     zone = user_zone()
-    statuses = account_statuses()
-    for status in statuses:
-        for problem in _status_problems(status, detail=detail, zone=zone):
+    saved = _read_accounts_page_observation() if isinstance(source, AccountsPageUsage) else None
+    statuses = list(saved.claude) if saved is not None else account_statuses()
+    claude_problems = [_status_problems(status, detail=detail, zone=zone) for status in statuses]
+    for diagnostics in claude_problems:
+        for problem in diagnostics:
             _observe_status_problem(problem)
     role_problems: list[AccountsError | str] = []
     try:
-        selected_workers = _status_workers_account()
+        selected_workers = saved.workers_account() if saved is not None else _status_workers_account()
     except AccountsError as error:
         role_problems.append(error)
         _observe_status_problem(_role_problem(error, tuple(str(note_file.note_path(status.label)) for status in statuses)))
         selected_workers = CodexWorkersAccount("", accounts_home() / ".codex")
-    codex = codex_statuses(selected_workers.home)
+    codex = saved.codex_statuses(selected_workers) if saved is not None else codex_statuses(selected_workers.home)
     if not selected_workers.label:
         codex = [replace(status, role="spare") if status.role == CODEX_ROLE else status for status in codex]
-    for status in codex:
-        for problem in _status_problems(status, detail=detail, zone=zone):
+    codex_problems = [_status_problems(status, detail=detail, zone=zone) for status in codex]
+    for diagnostics in codex_problems:
+        for problem in diagnostics:
             _observe_status_problem(problem)
     now = datetime.now(timezone.utc)
     store_problems: list[StatusProblem] = []
@@ -8979,7 +9009,8 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
         paths = tuple(str(note_file.note_path(status.label)) for status in statuses) if isinstance(problem, AccountsError) else ()
         _observe_status_problem(_role_problem(problem, paths))
 
-    group_directories = _claude_role_directories(groups, report_problem=report_role_problem)
+    group_directories = _claude_role_directories(groups, report_problem=report_role_problem,
+        observed={status.label: status for status in statuses} if saved is not None else None)
     all_statuses: list[AccountStatus | CodexStatus] = [*statuses, *codex]
     rows = tuple(
         replace(row, roles=(("spare" if workers_claude_label else status.role),)
@@ -8991,18 +9022,17 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
                      + (("workers",) if status.label == workers_claude_label else ()))
         for row, status in zip(usage_rows, all_statuses, strict=True)
     )
-    local_sessions = _read_local_role_sessions(groups, include_models=include_models,
-                                               include_session_starts=include_models)
+    local_sessions = saved.sessions if saved is not None else _read_local_role_sessions(
+        groups, include_models=include_models, include_session_starts=include_models)
     rows, session_inputs = _count_role_sessions(rows, local_sessions)
     if "producers" not in groups:
         rows = tuple(replace(row, inherited_roles=("producers",)) if "producers" in row.selected_roles else row
                      for row in rows)
     counts = _machine_role_counts(rows, now, zone=zone, account_config=account_config,
-        claude_registry_unreadable=local_sessions.claude_registry_unreadable)
+        claude_registry_unreadable=local_sessions.claude_registry_unreadable, refresh_peer=saved is None)
     rows = counts.rows
     session_inputs = (*session_inputs, str(_session_counts_cache()))
-    diagnostics_by_status = [_status_problems(status, detail=detail, zone=zone) for status in all_statuses]
-    diagnostics = [problem for local in diagnostics_by_status for problem in local]
+    diagnostics = [problem for local in (*claude_problems, *codex_problems) for problem in local]
     problems: list[StatusProblem] = list(store_problems)
     problems.extend(_map_provenance_problem(role_map.observed_map_provenance()))
     for row, status in zip(rows, all_statuses):
@@ -9016,11 +9046,11 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
         if _test_signin_role_advice(problem, test_accounts):
             continue
         problems.append(problem)
-    main_login = account.claude_account(main_config_dir())
-    if main_login is not None and is_test_login(main_login.login):
+    main_login = _default_claude_login() if saved is None else saved.default_claude_login
+    if is_test_login(main_login):
         problems.append(test_login_problem("~/.claude", agent_accounts.claude_config_file(main_config_dir()), zone))
     codex_home = accounts_home() / ".codex"
-    codex_login = _codex_home_login(codex_home)
+    codex_login = _codex_home_login(codex_home) if saved is None else saved.default_codex_login
     if codex_login:
         home_status = next((status for status in codex if status.home == codex_home), None)
         subject = next((_status_subject(status) for status in codex
@@ -9037,6 +9067,8 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
     notes.extend(counts.problems)
     notes.extend(local_sessions.native_account_problems)
     notes.extend(counts.peer_count_notes)
+    if saved is not None and not saved.available:
+        notes.append("The saved Accounts observation is unavailable.")
     detail_lines: tuple[str, ...] = ()
     if detail:
         journal = moves.read_journal()
@@ -9047,7 +9079,9 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
     return StatusReading(rows, tuple(notes), detail_lines, zone, now, tuple(represented_stderr), session_inputs,
                          claude_registry_unreadable=counts.claude_registry_unreadable,
                          live_claude_accounts=local_sessions.live_claude_accounts, hand_steps=hand_steps,
-                         explicit_role_assignments=explicit_role_assignments, local_sessions=local_sessions)
+                         explicit_role_assignments=explicit_role_assignments, local_sessions=local_sessions,
+                         legacy_workers_target=(saved.legacy_workers_target(source.legacy_claude_home, group_directories)
+                             if isinstance(source, AccountsPageUsage) and saved is not None else None))
 
 
 @dataclass
@@ -9260,12 +9294,13 @@ class LaunchWarningStream(DiagnosticStream):
             self._observe(line.removesuffix("\r"))
         return super().write(text)
 
-    def finish(self) -> None:
+    def finish(self, *, report: bool = True) -> None:
         if self._partial:
             self._observe(self._partial.removesuffix("\r"))
         for error in self._record_errors:
             _launch_warning_error("could not record observations", error)
-        _retry_launch_warning_reports(self._record_path)
+        if report:
+            _retry_launch_warning_reports(self._record_path)
 
     def _observe(self, line: str) -> None:
         for kind in LaunchWarningKind:
@@ -9520,7 +9555,7 @@ def read_status(*, source: UsageSource = REFRESH_STALE_USAGE, detail: bool = Fal
         raise
     finally:
         _status_diagnostics.reset(token)
-        held.finish()
+        held.finish(report=not isinstance(source, AccountsPageUsage))
     diagnostics.retain_raw(held.getvalue(), delivered=tty)
     for problem in _map_provenance_problem(role_map.observed_map_provenance()):
         diagnostics.observe(problem)
@@ -9615,6 +9650,231 @@ class LocalRoleSessions:
     staff_unreadable: bool = False
     document_workers: dict[str, DocumentJobSession] = field(default_factory=dict)
     live_code_mode_sessions: frozenset[tuple[Path, str]] = frozenset()
+
+
+@dataclass(frozen=True)
+class AccountsPageObservation:
+    claude: tuple[AccountStatus, ...]
+    codex: tuple[CodexStatus, ...]
+    sessions: LocalRoleSessions
+    default_claude_login: str = ""
+    default_codex_login: str = ""
+    workers: CodexWorkersAccount | None = None
+    workers_problem: str = ""
+    workers_cause: ObservedStateCause | NoObservedStateCause = NO_OBSERVED_STATE_CAUSE
+    available: bool = True
+
+    def workers_account(self) -> CodexWorkersAccount:
+        label = read_role_map().workers
+        if not label:
+            raise AccountsError("accounts: workers has no mapped account; run accounts.py set-role workers <codexN>")
+        if self.workers is not None and self.workers.label == label:
+            return self.workers
+        for status in self.codex:
+            if status.label == label and status.login and status.account_is_safe_to_inspect:
+                return CodexWorkersAccount(label, status.home)
+        if self.workers_problem:
+            raise AccountsError(self.workers_problem, source=self.workers_cause)
+        raise AccountsError(f"accounts: {label} has no saved workers sign-in")
+
+    def codex_statuses(self, selected: CodexWorkersAccount) -> list[CodexStatus]:
+        if selected == self.workers:
+            return list(self.codex)
+        return [replace(status, role=CODEX_ROLE if status.label == selected.label else "spare")
+                if status.role in (CODEX_ROLE, "spare") else status for status in self.codex]
+
+    def legacy_workers_target(self, home: agent_accounts.ClaudeConfigHome | None,
+                              directories: Mapping[ClaudeGroup, Path]) -> str:
+        if home is None:
+            if self.default_claude_login:
+                return account.label_for("claude", self.default_claude_login)
+            directory = directories.get("showrunners")
+            return claude_config_label(directory) if directory is not None else ""
+        login = next((status.login for status in self.claude if status.config_dir == home.directory), "")
+        label = account.label_for("claude", login) if login else ""
+        return label if _label_is(label, "claude") else ""
+
+
+def _accounts_page_observation_path() -> Path:
+    return _accounts_state_dir() / "accounts_page_observation.json"
+
+
+def _default_claude_login() -> str:
+    identity = account.claude_account(main_config_dir())
+    return identity.login if identity is not None else ""
+
+
+def _encode_page_cause(cause: ObservedStateCause | NoObservedStateCause) -> dict[str, str] | None:
+    if isinstance(cause, NoObservedStateCause):
+        return None
+    key = cause.key
+    assert isinstance(key.account, CauseAccount) and isinstance(key.location, CauseFile)
+    return {"diagnostic": cause.diagnostic, "kind": key.kind, "account": key.account.label, "path": key.location.path}
+
+
+def _page_text(fields: Mapping[str, object], key: str) -> str:
+    value = fields[key]
+    if not isinstance(value, str):
+        raise ValueError(f"invalid Accounts observation field {key}")
+    return value
+
+
+def _page_flag(fields: Mapping[str, object], key: str) -> bool:
+    value = fields[key]
+    if not isinstance(value, bool):
+        raise ValueError(f"invalid Accounts observation field {key}")
+    return value
+
+
+def _page_list(value: object) -> list[object]:
+    if not isinstance(value, list):
+        raise ValueError("invalid Accounts observation list")
+    return cast(list[object], value)
+
+
+def _page_texts(value: object) -> tuple[str, ...]:
+    values = _page_list(value)
+    if not all(isinstance(item, str) for item in values):
+        raise ValueError("invalid Accounts observation text")
+    return tuple(cast(list[str], values))
+
+
+def _decode_page_cause(value: object) -> ObservedStateCause | NoObservedStateCause:
+    if value is None:
+        return NO_OBSERVED_STATE_CAUSE
+    fields = _model_fields(value)
+    kind = _page_text(fields, "kind")
+    if kind not in get_args(ProblemKind):
+        raise ValueError("invalid Accounts observation fault kind")
+    return ObservedStateCause(_page_text(fields, "diagnostic"), ProblemCauseKey(cast(ProblemKind, kind),
+        CauseAccount(_page_text(fields, "account")), CauseFile(_page_text(fields, "path"))))
+
+
+def _encode_page_status(status: AccountStatus | CodexStatus) -> dict[str, object]:
+    # Select the observed fields. MCP settings and credential contents stay in their source files.
+    fields: dict[str, object] = {
+        "folder": status.folder, "label": status.label, "login": status.login, "role": status.role,
+        "set_up": status.is_set_up, "safe": status.account_is_safe_to_inspect, "problems": status.problems,
+        "unclassified": status.unclassified, "state_source": _encode_page_cause(status.state_source),
+        "note_source": _encode_page_cause(status.note_source),
+    }
+    if isinstance(status, AccountStatus):
+        fields.update(directory=str(status.config_dir), named=status.is_named_account,
+            mcp=[asdict(entry) for entry in status.mcp_differences.entries],
+            mcp_problems=[{"path": str(problem.path), "reason": problem.reason} for problem in status.mcp_baseline_problems])
+    else:
+        fields.update(directory=str(status.home), same_login=[str(home) for home in status.homes_with_same_login])
+    return fields
+
+
+def _decode_page_status(value: object, *, claude: bool) -> AccountStatus | CodexStatus:
+    fields = _model_fields(value)
+    folder, directory = _page_text(fields, "folder"), Path(_page_text(fields, "directory"))
+    label, login, role = (_page_text(fields, key) for key in ("label", "login", "role"))
+    set_up, safe = _page_flag(fields, "set_up"), _page_flag(fields, "safe")
+    problems, unclassified = (_page_texts(fields[key]) for key in ("problems", "unclassified"))
+    state, note = (_decode_page_cause(fields[key]) for key in ("state_source", "note_source"))
+    if not claude:
+        return CodexStatus(folder, directory, set_up, safe, label, login, role, problems, unclassified,
+                           note_source=note, state_source=state,
+                           homes_with_same_login=tuple(map(Path, _page_texts(fields["same_login"]))))
+    differences: list[McpServerDifference] = []
+    for item in _page_list(fields["mcp"]):
+        scope = _model_fields(item)
+        direction = _page_text(scope, "direction")
+        if direction not in {"on", "off"}:
+            raise ValueError("invalid Accounts observation MCP direction")
+        differences.append(McpServerDifference(_page_text(scope, "server"), cast(McpDirection, direction),
+                                               _page_texts(scope["projects"])))
+    baseline = tuple(UnreadableMcpConfiguration(Path(_page_text(problem, "path")), _page_text(problem, "reason"))
+                     for item in _page_list(fields["mcp_problems"]) if (problem := _model_fields(item)))
+    return AccountStatus(folder, directory, _page_flag(fields, "named"), set_up, safe, label, login, role, problems,
+                         unclassified, McpServerDifferences(tuple(differences)), state, note, baseline)
+
+
+def _encode_page_sessions(observed: LocalRoleSessions) -> dict[str, object]:
+    entries: list[dict[str, object]] = []
+    for (home, role), states in observed.counts.items():
+        for identity, state in states.items():
+            key = home, identity
+            entry: dict[str, object] = {"home": str(home), "role": role, "id": identity, "state": state,
+                                       "name": observed.model_session_names.get(key, "")}
+            if model := observed.models.get(key):
+                entry.update(model=model.model, effort=model.effort)
+            if key in observed.live_code_mode_sessions:
+                entry["code_mode"] = True
+            if job := observed.document_workers.get(identity):
+                entry["job"] = asdict(job)
+            entries.append(entry)
+    return {
+        "entries": entries, "inputs": observed.inputs, "unreadable": observed.claude_registry_unreadable,
+        "running_homes": [str(home) for home in sorted(observed.running_claude_folders)],
+        "live": sorted(observed.live_claude_accounts), "problems": observed.native_account_problems,
+        "starts": {str(home): started.isoformat() for home, started in observed.running_since.items()},
+        "staff_unreadable": observed.staff_unreadable,
+    }
+
+
+def _decode_page_sessions(value: object) -> LocalRoleSessions:
+    fields = _model_fields(value)
+    counts: dict[tuple[Path, str], dict[str, session_state.SessionState]] = {}
+    models: dict[tuple[Path, str], ObservedSessionModel] = {}
+    names: dict[tuple[Path, str], str] = {}
+    jobs: dict[str, DocumentJobSession] = {}
+    code_mode: set[tuple[Path, str]] = set()
+    for item in _page_list(fields["entries"]):
+        entry = _model_fields(item)
+        home = Path(_page_text(entry, "home"))
+        identity, role, state, name = (_page_text(entry, key) for key in ("id", "role", "state", "name"))
+        if state not in get_args(session_state.SessionState) or role not in (*CLAUDE_GROUPS, CODEX_ROLE):
+            raise ValueError("invalid Accounts observation session state")
+        counts.setdefault((home, role), {})[identity] = cast(session_state.SessionState, state)
+        key = home, identity
+        if name:
+            names[key] = name
+        if "model" in entry:
+            model, effort = _page_text(entry, "model"), _page_text(entry, "effort")
+            if not _full_session_model(model) or effort not in MODEL_EFFORTS:
+                raise ValueError("invalid Accounts observation model")
+            models[key] = ObservedSessionModel(model, effort)
+        if entry.get("code_mode") is True:
+            code_mode.add(key)
+        if "job" in entry:
+            job = _model_fields(entry["job"])
+            job_role = _page_text(job, "role")
+            if job_role not in {"designer", "reviewer"}:
+                raise ValueError("invalid Accounts observation job")
+            jobs[identity] = DocumentJobSession(cast(Literal["designer", "reviewer"], job_role), _page_text(job, "name"))
+    live: set[tuple[str, str]] = set()
+    for item in _page_list(fields["live"]):
+        identity, label = _page_texts(item)
+        live.add((identity, label))
+    starts = {Path(home): started for home, value in _model_fields(fields["starts"]).items()
+              if isinstance(value, str) and (started := _stored_time(value)) is not None}
+    return LocalRoleSessions(counts, {}, _page_texts(fields["inputs"]), (), (), _page_flag(fields, "unreadable"),
+        frozenset(identity for identity, _ in live), models, names, frozenset(map(Path, _page_texts(fields["running_homes"]))),
+        frozenset(live), starts, native_account_problems=_page_texts(fields["problems"]),
+        staff_unreadable=_page_flag(fields, "staff_unreadable"), document_workers=jobs, live_code_mode_sessions=frozenset(code_mode))
+
+
+def _read_accounts_page_observation() -> AccountsPageObservation:
+    path = _accounts_page_observation_path()
+    try:
+        fields = read_json_object(path)
+        if fields["version"] != 1 or fields["boot"] != _worker_models_boot():
+            raise ValueError("obsolete Accounts observation")
+        claude = tuple(status for item in _page_list(fields["claude"])
+                       if isinstance(status := _decode_page_status(item, claude=True), AccountStatus))
+        codex = tuple(status for item in _page_list(fields["codex"])
+                      if isinstance(status := _decode_page_status(item, claude=False), CodexStatus))
+        workers = (CodexWorkersAccount(_page_text(fields, "workers_label"), Path(_page_text(fields, "workers_home")))
+                   if fields["workers_label"] else None)
+        return AccountsPageObservation(claude, codex, _decode_page_sessions(fields["sessions"]),
+            _page_text(fields, "default_claude_login"), _page_text(fields, "default_codex_login"),
+            workers, _page_text(fields, "workers_problem"), _decode_page_cause(fields["workers_cause"]))
+    except (KeyError, OSError, OverflowError, RecursionError, ValueError):
+        return AccountsPageObservation((), (), LocalRoleSessions({}, {}, (str(path),), (), (), True, frozenset()),
+                                       available=False)
 
 
 def _observed_document_jobs(membership: staff.StaffSnapshot, identities: set[str]) -> dict[str, DocumentJobSession]:
@@ -9776,21 +10036,24 @@ class SessionModelReader:
 
     def worker(self, home: Path, identity: str, kind: Literal["claude", "codex"], *,
                staff_pane: str = "", pid: int | None = None) -> SessionModel:
-        if self._recorder is None:
+        shown: SessionModel = SessionModelUnknown()
+        if self._recorder is None or self._recorder.read_footers:
             shown = (self.codex(home, identity, staff_pane=staff_pane) if kind == "codex"
                      else self.claude(identity, staff_pane=staff_pane))
-            if isinstance(shown, ObservedSessionModel):
+            if isinstance(shown, ObservedSessionModel) and self._recorder is None:
                 return shown
 
         pane = staff_pane or self._panes.get(identity, "")
         launch = self._worker_launch(identity, kind, pane, pid)
         if launch is None:
-            return SessionModelUnknown()
+            return shown
         key = WorkerModelKey(str(home), identity, kind, launch.pid, launch.started)
         if self._recorder is not None:
             self._recorder.observe(key)
-            return SessionModelUnknown()
-        if saved := self._saved_worker_models.get(key):
+            if isinstance(shown, ObservedSessionModel):
+                return shown
+        saved = (self._saved_worker_models if self._recorder is None else self._recorder.models).get(key)
+        if saved:
             return saved
         worker_panes = cast(AccountPaneReader, cast(object, import_module("scripts.herdr.worker_panes")))
         settings = worker_panes.kept_settings(models_registry.LaunchSettings(kind, "", "", ""), launch.arguments)
@@ -9826,8 +10089,9 @@ class SessionModelReader:
 class WorkerModelRecorder:
     """Collect confirmed pairs during Herdr upkeep."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, read_footers: bool = False) -> None:
         self.models: dict[WorkerModelKey, ObservedSessionModel] = {}
+        self.read_footers = read_footers
         self._codex_transcripts: dict[Path, list[tuple[str, Path]]] = {}
 
     def observe(self, key: WorkerModelKey) -> None:
@@ -10123,6 +10387,47 @@ def record_worker_models() -> None:
         atomic_file.write_text_atomic(path, json.dumps({"boot": boot, "models": rows}) + "\n", new_file_mode=0o600)
     except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
         print(f"accounts: worker models not saved: {error}", file=sys.stderr)
+
+
+def record_accounts_page_observation() -> None:
+    """Publish account and session facts during Herdr upkeep."""
+    _ = _start_session_counts_fetch()
+    warnings = LaunchWarningStream(sys.stderr)
+    try:
+        boot = _worker_models_boot()
+        recorder = WorkerModelRecorder(read_footers=True)
+        with role_map.stored_role_map(), redirect_stderr(warnings):
+            workers_problem = ""
+            workers_cause: ObservedStateCause | NoObservedStateCause = NO_OBSERVED_STATE_CAUSE
+            try:
+                workers = _status_workers_account()
+            except AccountsError as error:
+                workers = CodexWorkersAccount("", accounts_home() / ".codex")
+                workers_problem, workers_cause = str(error), error.source
+            try:
+                groups = group_accounts()
+            except AccountsError:
+                groups = GroupAccounts()
+            claude, codex = account_statuses(), codex_statuses(workers.home)
+            observed = _read_local_role_sessions(groups, include_models=True, include_session_starts=True,
+                                                 worker_models=recorder)
+            document = {
+                "version": 1, "boot": boot, "claude": [_encode_page_status(status) for status in claude],
+                "codex": [_encode_page_status(status) for status in codex], "sessions": _encode_page_sessions(observed),
+                "default_claude_login": _default_claude_login(), "default_codex_login": _codex_home_login(accounts_home() / ".codex"),
+                "workers_label": workers.label, "workers_home": str(workers.home), "workers_problem": workers_problem,
+                "workers_cause": _encode_page_cause(workers_cause),
+            }
+        path = _accounts_page_observation_path()
+        atomic_file.write_text_atomic(path, json.dumps(document) + "\n", new_file_mode=0o600,
+                                      before_replace=operation_deadline.check)
+        rows = [asdict(key) | asdict(model) for key, model in recorder.models.items()]
+        atomic_file.write_text_atomic(_worker_models_path(), json.dumps({"boot": boot, "models": rows}) + "\n",
+                                      new_file_mode=0o600, before_replace=operation_deadline.check)
+    except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+        print(f"accounts: page observation not saved: {type(error).__name__}", file=sys.stderr)
+    finally:
+        warnings.finish()
 
 
 def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, include_models: bool,
@@ -10843,7 +11148,8 @@ def _machine_role_counts(
     rows: tuple[StatusRow, ...], now: datetime,
  *, claude_registry_unreadable: bool = False,
  zone: tzinfo = timezone.utc,
- account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> MachineRoleCounts:
+ account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS,
+ refresh_peer: bool = True) -> MachineRoleCounts:
     account_config = read_account_settings(account_config)
     local, peer = _session_counts_machine(), remote.other_machine()
     peer_registry_unreadable = False
@@ -10864,7 +11170,7 @@ def _machine_role_counts(
         observed = None
         age_minutes = 0
         published_at_ns = 0
-    fetch_started = _start_session_counts_fetch()
+    fetch_started = _start_session_counts_fetch() if refresh_peer else True
     if peer == "mac" and observed is not None:
         if age_minutes or not fetch_started or _session_counts_failed_after(published_at_ns):
             time_format = "%H:%M %Z" if observed.date() == now.astimezone(zone).date() else "%Y-%m-%d %H:%M %Z"

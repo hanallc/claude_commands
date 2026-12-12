@@ -10240,12 +10240,13 @@ class SavedLayoutTests(unittest.TestCase):
         client.label_pane(tab["pane_id"], renamed.name)
         with (patch.object(herdr, "shared_session", return_value="fixture"),
               patch.object(herdr, "Herdr", return_value=client),
-              patch.object(herdr, "_record_worker_models") as record_models):
+              patch.object(herdr, "_record_accounts_page_observation") as record_accounts):
             herdr.save_shared_layout({"other"})
             self.assertEqual(herdr.saved_layout("fixture"), saved_before)
-            record_models.assert_not_called()
+            record_accounts.assert_called_once_with()
+            record_accounts.reset_mock()
             herdr.save_shared_layout({"fixture", "other"})
-            record_models.assert_called_once_with()
+            record_accounts.assert_called_once_with()
         saved = {space["name"]: [tab["staff_id"] for tab in space["tabs"]]
                  for space in herdr.saved_layout("fixture")["workspaces"]}
         self.assertEqual(saved["sdlc"], layout_row_ids(["sdlc", "design"]))

@@ -1779,6 +1779,7 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
               patch.object(time, "monotonic", return_value=100),
               patch.object(accounts_page, "render_with_facts", side_effect=render_fixture)):
             create_claude_account("claude4", login)
+            accounts.record_accounts_page_observation()
             self.assertTrue(usage_store.store_file().is_relative_to(home))
             stored_room(login, warning + 1, resets_at)
             self.assertFalse(marker in cache.get())
@@ -2418,7 +2419,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         stored = {claude_key: usage_store.StoredUsage(weekly=weekly_claude),
                   codex_key: usage_store.StoredUsage(weekly=weekly_codex)}
 
-        def refresh_store(reading: accounts.StatusReading) -> str:
+        def refresh_store(reading: accounts.StatusReading, **_settings: object) -> str:
             refreshed_at = (reading.checked_at + timedelta(seconds=1)).isoformat()
             updated = usage_store.StoredUsage(weekly={**weekly_codex, "at": refreshed_at})
             with usage_store.read_lock():
@@ -2441,6 +2442,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
               patch.object(accounts_page, "logins_board", side_effect=refresh_store) as refresh):
             with usage_store.read_lock():
                 usage_store.write(stored)
+            accounts.record_accounts_page_observation()
             page = accounts_page.page()
         refresh.assert_called_once()
         load.assert_called_once_with()
@@ -4474,11 +4476,19 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
               patch.object(accounts, "_codex_home_login", return_value=""),
               patch.object(role_map, "is_role_map_host", return_value=True),
               patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected SSH"))):
-            accounts.record_worker_models()
-            with patch.object(transcripts, "open_transcript", side_effect=AssertionError("render opened a transcript")):
+            accounts.record_accounts_page_observation()
+            with (patch.object(transcripts, "open_transcript", side_effect=AssertionError("render opened a transcript")),
+                  patch.object(accounts, "_read_local_role_sessions", side_effect=AssertionError("render read live sessions")),
+                  patch.object(accounts, "account_statuses", side_effect=AssertionError("render read Claude identity")),
+                  patch.object(accounts, "codex_statuses", side_effect=AssertionError("render read Codex identity")),
+                  patch.object(accounts, "_codex_home_login", side_effect=AssertionError("render read Codex sign-in")),
+                  patch.object(accounts, "_default_claude_login", side_effect=AssertionError("render read Claude sign-in")),
+                  patch.object(accounts, "_start_session_counts_fetch", side_effect=AssertionError("render started peer fetch"))):
                 page = accounts_page.page()
-                launched.return_value = replace(launch, started="new launch")
-                restarted = accounts_page.page()
+            launched.return_value = replace(launch, started="new launch")
+            source.unlink()
+            accounts.record_accounts_page_observation()
+            restarted = accounts_page.page()
 
         self.assertIn(b'id="model-count-gpt-6.2-astra-xhigh-workers" tabindex="0" aria-label="1: i1716-fixture-worker"', page)
         self.assertIn(b'id="model-count-unknown---workers" tabindex="0" aria-label="1: i1716-fixture-worker"', restarted)
@@ -7394,7 +7404,8 @@ window.fetch=async(path,options)=>{
                         page = accounts_page.page().decode()
                     source: object = status.call_args.kwargs["source"]  # pyright: ignore[reportAny]
                     self.assertIsInstance(source, accounts.StoredUsageOnly)
-                    status.assert_called_once_with(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
+                    status.assert_called_once_with(source=accounts.AccountsPageUsage(), include_models=True,
+                                                   include_upcoming_move_lines=False, account_config=ANY)
                     self.assertIn("<div data-accounts>", page)
                     self.assertIn(console_theme.CSS, page)
                     self.assertIn(page_frame.STYLE, page)
