@@ -11354,6 +11354,60 @@ def _run_one_queued_profile(argv: list[str]) -> int:
         return 1
 
 
+def _member_move_claim(argv: list[str]) -> int:
+    from scripts.production import staff
+
+    if not role_map.is_role_map_host():
+        return 2
+    match argv[1:]:
+        case ["finish", member, operation, generation] if generation.isdecimal() and moves.development_move_member(member):
+            if moves.finish_authority_member_move(staff.StaffId(member), operation, int(generation)):
+                print("finished")
+            return 0
+        case ["read", member, operation] if moves.development_move_member(member):
+            claim = moves.read_authority_group_claim(staff.StaffId(member), operation)
+            if claim is not None:
+                print(json.dumps({**asdict(claim.admission), "generation": claim.generation, "revision": claim.revision}))
+            return 0
+        case ["recover", member, identity] if moves.development_move_member(member):
+            print(json.dumps(_recovery_move_fields(staff.StaffId(member), identity)))
+            return 0
+        case _:
+            print("accounts: invalid member move claim request", file=sys.stderr)
+            return 2
+
+
+def _expire_test_group_pins(argv: list[str]) -> int:
+    from scripts.production import staff
+
+    match argv[1:]:
+        case ["units" | "showrunners" | "producers" as group, selection_id, *members]:
+            record_failure = members[:1] == ["--record-failure"]
+            if record_failure:
+                members = members[1:]
+            arguments = members
+            mode = moves.TestPinExpiryMode.CURRENT
+            if members[:1] == ["--stale"]:
+                mode = moves.TestPinExpiryMode.STALE
+                members = members[1:]
+            try:
+                before, members = _pin_expiry_arguments(members)
+                moves.expire_test_group_pins(group, selection_id,
+                    tuple(staff.StaffId(member) for member in members if moves.development_move_member(member)),
+                    mode=mode, before=before)
+                _test_pin_cleanup_log(selection_id).unlink(missing_ok=True)
+            except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as error:
+                message = (_test_pin_cleanup_failure(selection_id, [*argv[:3], *arguments], error) if record_failure
+                           else f"Test pin cleanup pending: {error}")
+                print(message, file=sys.stderr)
+                return 1
+            if mode is moves.TestPinExpiryMode.STALE:
+                print("Test pin cleanup complete.")
+            return 0
+        case _:
+            return 2
+
+
 @role_map.role_map_command
 def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS,
          move_initiator: moves.MoveInitiator = moves.MoveInitiator.HAND) -> int:
@@ -11366,55 +11420,9 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
     if argv[:1] in (["run-queued-profile"], ["next-profile-run"]):
         return _run_one_queued_profile(argv)
     if argv[:1] == ["member-move-claim"]:
-        from scripts.production import staff
-
-        if not role_map.is_role_map_host():
-            return 2
-        match argv[1:]:
-            case ["finish", member, operation, generation] if generation.isdecimal() and moves.development_move_member(member):
-                if moves.finish_authority_member_move(staff.StaffId(member), operation, int(generation)):
-                    print("finished")
-                return 0
-            case ["read", member, operation] if moves.development_move_member(member):
-                claim = moves.read_authority_group_claim(staff.StaffId(member), operation)
-                if claim is not None:
-                    print(json.dumps({**asdict(claim.admission), "generation": claim.generation, "revision": claim.revision}))
-                return 0
-            case ["recover", member, identity] if moves.development_move_member(member):
-                print(json.dumps(_recovery_move_fields(staff.StaffId(member), identity)))
-                return 0
-            case _:
-                print("accounts: invalid member move claim request", file=sys.stderr)
-                return 2
+        return _member_move_claim(argv)
     if argv[:1] == ["expire-test-group-pins"]:
-        from scripts.production import staff
-
-        match argv[1:]:
-            case ["units" | "showrunners" | "producers" as group, selection_id, *members]:
-                record_failure = members[:1] == ["--record-failure"]
-                if record_failure:
-                    members = members[1:]
-                arguments = members
-                mode = moves.TestPinExpiryMode.CURRENT
-                if members[:1] == ["--stale"]:
-                    mode = moves.TestPinExpiryMode.STALE
-                    members = members[1:]
-                try:
-                    before, members = _pin_expiry_arguments(members)
-                    moves.expire_test_group_pins(group, selection_id,
-                        tuple(staff.StaffId(member) for member in members if moves.development_move_member(member)),
-                        mode=mode, before=before)
-                    _test_pin_cleanup_log(selection_id).unlink(missing_ok=True)
-                except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as error:
-                    message = (_test_pin_cleanup_failure(selection_id, [*argv[:3], *arguments], error) if record_failure
-                               else f"Test pin cleanup pending: {error}")
-                    print(message, file=sys.stderr)
-                    return 1
-                if mode is moves.TestPinExpiryMode.STALE:
-                    print("Test pin cleanup complete.")
-                return 0
-            case _:
-                return 2
+        return _expire_test_group_pins(argv)
     if argv and argv[0] in {"member-pin-read", "member-pin-write", "member-pins-current"}:
         try:
             return _member_pin_command(argv)
