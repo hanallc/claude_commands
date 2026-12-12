@@ -2027,6 +2027,13 @@ def pushed_state(production: ProductionDocument, checkpoint: str) -> PushedTip |
     return PushedTip(good(git(checkout, "rev-parse", remote), "push"))
 
 
+def merge_on_branch(request: MergeRequest) -> bool:
+    try:
+        return isinstance(pushed_state(request.production, request.commit), PushedTip)
+    except checkpoint_gate.Stop:
+        return False
+
+
 def live_file_refusal(checkout: Path, tip: str) -> str:
     """Report conflicts with enrolled live files before publication."""
     from scripts.lib.main_sync import live_file_conflicts
@@ -6157,7 +6164,9 @@ def main() -> int:
                     if bump is None:
                         return run_single(request)
                     status = run_single(request, bump=bump)
-                    if status == 0:
+                    if status == 0 or merge_on_branch(request):
+                        # A refused promotion leaves the merge on its branch, and the next promotion carries it
+                        # to main. The claim closes, so take-bump runs the next bump (List 2467).
                         bump.finish()
                     return status
             except (Refusal, land_queue.Refusal, staff.StaffRefused, ValueError):
