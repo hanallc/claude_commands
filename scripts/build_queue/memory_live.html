@@ -224,9 +224,9 @@ __PAGE_FRAME_STYLE__
 .tip dt { text-align: left; overflow-wrap: break-word; }
 .tip dd { margin: 0; padding-left: 24px; text-align: right; font-variant-numeric: tabular-nums; }
 .tip .title { font-weight: 700; padding-bottom: 4px; }
-/* A title with no value spans the tip, so a long title does not wrap in the label column. */
-.tip dt.title:has(+ dd.title:empty) { grid-column: 1 / -1; max-width: none; }
-.tip dd.title:empty { display: none; }
+/* The merge group title spans the tip, so it does not wrap in the label column. */
+.tip dt.title.wide { grid-column: 1 / -1; max-width: none; }
+.tip dd.title.wide { display: none; }
 .tip .caption { grid-column: 1 / -1; margin-top: -4px; padding: 0 0 4px; text-align: left; white-space: normal; opacity: 0.7; }
 .tip .group { margin-top: 6px; padding-top: 6px; border-top: 1px solid color-mix(in srgb, currentColor 22%, transparent); }
 .tip .sum { font-weight: 700; }
@@ -2394,7 +2394,7 @@ function bisectingGroup(group) {
 }
 // nate via dwight, Dec 12 08:09 (List 2696): every merge hover has this one form, and each count has its noun.
 function mergeGroupFields(group, readAt) {
-  return [field(`Merge group for ${group.repository}, run by ${group.runner}`, '', 'title'),
+  return [{...field(`Merge group for ${group.repository}, run by ${group.runner}`, '', 'title'), wide: true},
     field('Changes', `${group.changes}, from ${group.units} ${group.units === 1 ? 'unit' : 'units'}`),
     field('Merged to main', String(group.merged)),
     field('Sent back to their owners', String(group.sent_back)),
@@ -2587,7 +2587,7 @@ function tipCellsHtml(rows) {
   return rows.map(row => {
     if (row.kind === "machine-waits") return machineWaitsTable(row.waits, row.placesPending, row.machineKinds);
     const classes=[row.kind === 'field' ? '' : row.kind, row.valueIsPath ? 'path' : '',
-      row.group ? 'group' : ''].filter(Boolean).join(' ');
+      row.group ? 'group' : '', row.wide ? 'wide' : ''].filter(Boolean).join(' ');
     const attr=classes ? ` class="${classes}"` : '';
     const value = row.kind === 'folder' || row.valueIsPath
       ? row.value.split(/(?<=\/)(?=.)/).map(segment => `<span>${esc(segment)}</span>`).join('<wbr/>')
