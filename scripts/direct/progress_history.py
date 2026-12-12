@@ -1386,7 +1386,7 @@ def _start_phase(args: argparse.Namespace) -> None:
         return
     # The phase count reads the plan's headings, so a phase the plan lacks makes
     # every later report disagree with its own phase number.
-    missing_from = _phase_missing_from_plan(state, phase_id)
+    missing_from = _phase_missing_from_plan(state, phase_id, pass_recorder.optional_arg(args, "plan_doc"))
     if missing_from is not None:
         raise SystemExit(
             f"Phase {phase_id} has no heading in {missing_from}. Add "
@@ -5820,15 +5820,23 @@ def _plan_lists_phase(plan: Path, phase_id: str) -> bool:
     return any(phase_id == phase["id"] for phase in phases)
 
 
-def _phase_missing_from_plan(state: dict[str, object], phase_id: str) -> Path | None:
-    """Return the run's plan when it lacks the requested numbered phase."""
-    if re.fullmatch(plan_history.PHASE_ID, phase_id) is None:
+def _phase_missing_from_plan(state: dict[str, object], phase_id: str, plan_doc: str) -> Path | None:
+    """Return the selected plan when it lacks the requested numbered phase."""
+    numbered_phase = re.fullmatch(plan_history.PHASE_ID, phase_id) is not None
+    if not plan_doc and not numbered_phase:
         return None
-    plan = _run_plan_path(state)
+    plan = Path(plan_doc).expanduser().resolve() if plan_doc else _run_plan_path(state)
     if plan is None:
         return None
-    listed = _count_plan_phases(plan).get("available") is not True or _plan_lists_phase(plan, phase_id)
-    return None if listed else plan
+    try:
+        phases, _ = plan_history.plan_phase_details(plan)
+    except OSError as error:
+        if plan_doc:
+            raise SystemExit(f"--plan-doc: cannot read plan file {plan}: {error.strerror}") from error
+        return None
+    if numbered_phase and (plan_doc or phases) and not any(phase_id == phase["id"] for phase in phases):
+        return plan
+    return None
 
 
 def _reported_window(
@@ -8483,6 +8491,8 @@ def _build_parser() -> argparse.ArgumentParser:
     _ = start_phase.add_argument("--session-dir", required=True)
     _ = start_phase.add_argument("--phase-id", "--phase", required=True)
     _ = start_phase.add_argument("--phase-title", required=True)
+    _ = start_phase.add_argument("--plan-doc", default="",
+                                 help="Read the phase heading from this plan in the phase worktree.")
     _ = start_phase.add_argument("--require-open-run", action="store_true")
     _ = start_phase.add_argument("--work-order-file", default="")
     _ = start_phase.add_argument("--started-at", default="")

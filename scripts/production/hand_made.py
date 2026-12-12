@@ -788,7 +788,7 @@ class PlacementLine:
 
 def placement_request(request: Request, local: wire.AdmitRequest) -> wire.PlacementRequest:
     """One placement request with a candidate for each named machine; the first free machine takes the run."""
-    constraints = build_targets.fixed_placement_constraints(request.repo, "", build_targets.HAND_MADE_KIND,
+    constraints = build_targets.fixed_placement_constraints(request.repo, "", placement.HAND_MADE_KIND,
         request.argv, owning_session(), execution_identity.SourceKeyUnavailable("a hand made run names no commit"))
     candidates = tuple(item for item in constraints.candidates if item.destination.target in request.machines)
     missing = [name for name in request.machines if all(item.destination.target != name for item in candidates)]
