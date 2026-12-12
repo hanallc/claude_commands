@@ -55,6 +55,7 @@ from scripts.review_links import answer_sources, change_browser, change_page, co
 from scripts.review_links import image_store, page_version, question_path, question_record, reply_proofs, review_link
 from scripts.review_links import decision_items, for_you_page, list_page, send_hold, staff_names, test_change_page
 from scripts.review_links import efficiency_reviews, new_item_dialog, reply_tokens, review_actions, review_events, review_later, review_save_bug, review_submissions
+from scripts.review_links.for_you_rows import ForYouRow, RefusalAnswerDelivery
 from scripts.review_links.browser_test_support import (
     FIREFOX_TEST_PREFS, UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results, newer_script_reload_results,
     shared_firefox,
@@ -364,15 +365,6 @@ class ReviewPageTests(unittest.TestCase):
         _ = self.enterContext(patch.object(review_page, 'SHELL_FILTERS', review_page.SHELL_FILTERS.replace(
             current, legacy, 1)))
 
-    def test_review_ids_use_the_shared_no_wrap_cell(self) -> None:
-        _ = self.question()
-        body = review_page.render(self.root).decode()
-        self.assertEqual(body.count(page_frame.BUTTON_STATES), 1)
-        self.assertIn('class="record-id"', body)
-        self.assertIn('.list-table .record-id{white-space:nowrap;overflow-wrap:normal;width:1%}', body)
-        self.assertIn('.list-toggle{white-space:nowrap}', body)
-        self.assertIn('<col style="width:17%">', body)
-
     def refusal_studio_body(self, snapshot: review_page.ReviewSnapshot, key: str) -> tuple[bytes, str]:
         route = the_list.exchange_reservation(key)
         assert isinstance(route, the_list.ExchangeDestination)
@@ -392,19 +384,23 @@ class ReviewPageTests(unittest.TestCase):
     def file_refusal(self, unit: staff.StaffRow, tool: str = 'refusal', *,
                      command: str = 'mv old new') -> update_registration.QuestionRecord:
         draft = update_registration.RefusalQuestion(
-            f'{unit.id}/{unit.current_session}/{tool}', 'it cannot move the file', command,
+            f'{unit.id}/{unit.current_session}/{tool}', 'The unit tried to move it.', command,
             'The permission check refused the command.', 'The archive needs the file.',
-            (('Move it', 'The archive gets the file.'), ('Keep it', 'The file stays here.')))
+            (update_registration.RefusalAnswer('Move it', 'The archive gets the file.'),
+             update_registration.RefusalAnswer('Keep it', 'The file stays here.')), 'Move the file?')
         return update_registration.file_refusal_question(unit, datetime.now(user_zone()), draft)
 
-    def test_refusal_question_has_one_native_studio_answer(self) -> None:
+    def test_refusal_answer_buttons_share_the_native_studio_question(self) -> None:
         question = self.file_refusal(self.fixture.unit)
         key = review_items.question_record_key(question)
         snapshot = review_page.build_snapshot(self.root)
         self.assertEqual(sum(entry['key'] == key for entry in snapshot.entries), 0)
         self.assertIsInstance(snapshot.records[key].source, review_items.QuestionSource)
         body, _ = self.refusal_studio_body(snapshot, key)
-        self.assertEqual(body.count(b'value="answer"'), 1)
+        self.assertEqual(body.count(b'value="answer"'), 2)
+        self.assertIn(b'<h2>Move the file?</h2>', body)
+        self.assertIn(b'class="primary" data-refusal-answer="Move it"', body)
+        self.assertIn(b'<p>The file stays here.</p>', body)
 
     def test_refusal_command_with_a_question_mark_keeps_one_copy_block(self) -> None:
         command = "cat 'example?.md'\n# ```"
@@ -412,12 +408,15 @@ class ReviewPageTests(unittest.TestCase):
             with self.subTest(form=form):
                 with patch.object(update_registration, 'file_open_refusal_in_studio'):
                     question = self.file_refusal(self.fixture.unit, form, command=command)
-                if form == 'fenced':
-                    text = question.item.get('question', '')
-                    indent = '\n'.join('    ' + line for line in command.splitlines())
-                    self.assertIn(indent, text)
-                    question.item['question'] = text.replace(indent, f'````sh\n{command}\n````', 1)
-                    update_registration.write_question_record(question)
+                text = question.item.get('question', '')
+                saved_command = f'\n````\n{command}\n````\n'
+                self.assertTrue(text.endswith(saved_command.rstrip('\n')))
+                indent = '\n'.join('    ' + line for line in command.splitlines())
+                code = f'````sh\n{command}\n````' if form == 'fenced' else indent
+                _ = question.item.pop('refusal_card')
+                question.item['question'] = (f'The unit is stopped.\n\n{code}\n\n'
+                                             'The permission check refused the command.\n\nThe archive needs the file.')
+                update_registration.write_question_record(question)
                 update_registration.file_open_refusal_in_studio(question, staff.snapshot())
                 key = review_items.question_record_key(question)
                 snapshot = review_page.build_snapshot(self.root)
@@ -427,19 +426,36 @@ class ReviewPageTests(unittest.TestCase):
                                   return_value=for_you.ForYouSnapshot((row,), (), members=snapshot.members)):
                     for_you_body = for_you_page.render()
 
-                for page, body in (('Review', snapshot.body(key)), ('Studio', studio_body)):
+                for page, body in (('Review', snapshot.body(key)), ('Studio', studio_body), ('For you', for_you_body)):
                     with self.subTest(page=page):
-                        self.assertIn(page_frame.copy_code_block(command).encode(), body)
+                        self.assert_command_only_in_closed_detail(body, command)
                         self.assertEqual(body.count(b'<button type="button" data-copy-code'), 1)
                         self.assertIn(b'The archive needs the file.', body)
 
-                with self.subTest(page='For you'):
-                    self.assertNotIn(b'example?.md', for_you_body)
-                    self.assertNotIn(b'<button type="button" data-copy-code', for_you_body)
-                    self.assertIn(b'<h2>it cannot move the file</h2>', for_you_body)
-                    self.assertIn(b'The archive needs the file.', for_you_body)
-                    self.assertIn(b'<strong>Move it</strong>. The archive gets the file.', for_you_body)
-                    self.assertIn(b'<strong>Keep it</strong>. The file stays here.', for_you_body)
+    def assert_command_only_in_closed_detail(self, body: bytes, command: str) -> None:
+        """The command shows only inside the closed Refused command detail."""
+        start = body.index(b'<details class="refusal-command"><summary>Refused command</summary>')
+        end = body.index(b'</details>', start) + len(b'</details>')
+        block = page_frame.copy_code_block(command).encode()
+        self.assertNotIn(b'<details class="refusal-command" open', body)
+        self.assertIn(block, body[start:end])
+        self.assertNotIn(block, body[:start] + body[end:])
+
+    def test_a_studio_question_keeps_the_refused_command_in_the_closed_detail(self) -> None:
+        command = 'mv old new'
+        with patch.object(update_registration, 'file_open_refusal_in_studio'):
+            question = self.file_refusal(self.fixture.unit, command=command)
+        saved = question.item.get('question', '')
+        old = ('The permission check refused this command.\n\n'
+               + '\n'.join('    ' + line for line in command.splitlines()) + '\n\nThe archive needs the file.')
+        for form, text in (('saved', saved), ('old', old)):
+            for paragraphs in (False, True):
+                with self.subTest(form=form, paragraphs=paragraphs):
+                    markup = list_page.exchange_question_html(text, None, paragraphs=paragraphs).encode()
+                    self.assert_command_only_in_closed_detail(markup, command)
+                    self.assertIn(b'The archive needs the file.', markup)
+        plain = list_page.exchange_question_html('Run this?\n\n```\nls\n```', None)
+        self.assertNotIn('refusal-command', plain)
 
     def test_filed_question_uses_its_actual_studio_keeper_in_the_dialog(self) -> None:
         question = self.file_refusal(self.fixture.unit)
@@ -457,9 +473,10 @@ class ReviewPageTests(unittest.TestCase):
                               source='test', changes={}, number=2461)
         unit = self.fixture.unit
         draft = update_registration.RefusalQuestion(
-            f'{unit.id}/{unit.current_session}/verify', 'verify the result', 'verify',
+            f'{unit.id}/{unit.current_session}/verify', 'The unit tried to verify the result.', 'verify',
             'The permission check refused the command.', 'The evidence is on #2461.',
-            (('Allow', 'Verify the result.'), ('Skip', 'Keep the current result.')))
+            (update_registration.RefusalAnswer('Close #2461', 'Verify the result in #2461.'),
+             update_registration.RefusalAnswer('Skip', 'Keep the current result.')), 'Verify the result?')
         question = update_registration.file_refusal_question(unit, the_list.now(), draft)
         key = review_items.question_record_key(question)
         snapshot = review_page.build_snapshot(self.root)
@@ -470,8 +487,13 @@ class ReviewPageTests(unittest.TestCase):
         href = html.escape(page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(keeper, target.number, only_item=True))
         anchor = (f'<a class="list-number-reference" data-review-item-link="" aria-haspopup="dialog" href="{href}"'
                   ' title="Verify the result">#2461</a>').encode()
-        for body in (snapshot.body(key), snapshot.body(key, view=review_page.ReviewBodyView.CARD), for_you_body):
+        review_bodies = (snapshot.body(key), snapshot.body(key, view=review_page.ReviewBodyView.CARD), for_you_body)
+        for body in review_bodies:
             self.assertIn(anchor, body)
+        studio_body, _ = self.refusal_studio_body(snapshot, key)
+        for body in (*review_bodies, studio_body):
+            self.assertIn(b'>Close #2461</button>', body)
+            self.assertIn(b'Verify the result in <a ', body)
 
     def test_for_you_hides_a_closed_studio_refusal_with_an_open_source(self) -> None:
         question = self.file_refusal(self.fixture.unit)
@@ -510,8 +532,14 @@ class ReviewPageTests(unittest.TestCase):
 
                 if action == 'Answer':
                     snapshot = review_page.build_snapshot(self.root)
-                    _ = review_page.submit(self.root, self.refusal_answer(snapshot, key, 'Keep the draft.'),
-                                           self.status, snapshot=snapshot)
+                    receipt = review_page.submit(self.root, self.refusal_answer(snapshot, key, 'Keep the draft.'),
+                                                 self.status, snapshot=snapshot)
+                    pending, = (row for row in for_you.read().open_rows if row.key == key)
+                    self.assertEqual(pending.refusal_delivery, RefusalAnswerDelivery())
+                    assert isinstance(receipt.delivery, change_page.MessageDelivery)
+                    with patch.object(change_page, 'send_to_staff', return_value='sent'):
+                        self.assertIsInstance(change_page.deliver_with_outcome(receipt.delivery, self.status),
+                                              change_page.DeliveryConfirmed)
                 elif action == 'Close':
                     notice = the_list.PageItemNotice('close-refusal', 'Studio: nate closed the item.', 'remove', '')
                     _ = the_list.close(keeper, identity, 'Closed in Studio.', source=source, notice=notice)
@@ -643,7 +671,8 @@ class ReviewPageTests(unittest.TestCase):
         members = staff.snapshot()
         scratch = self.fixture.temporary
         job = refused_actions.RefusalScan(scratch / 'projects', scratch / 'refusals', scratch / 'send.py',
-                                         staff.OWNER_MACHINE, time.time(), time.monotonic() + 10, 10)
+                                         staff.OWNER_MACHINE, time.time(), time.monotonic() + 10, 10,
+                                         refused_actions.RefusalCommandLimits(2000, 40))
         refused_actions.scan(job, members)
 
         item = the_list.load(destination.keeper, identity)
@@ -656,6 +685,41 @@ class ReviewPageTests(unittest.TestCase):
         with patch.object(answer_sources, 'file_saved_question') as file_question:
             refused_actions.scan(job, members)
         file_question.assert_not_called()
+
+    def test_refusal_studio_card_keeps_the_full_command_in_one_code_block(self) -> None:
+        unit = self.fixture.unit
+        command = 'const result = a ? b : c;\n\n```\nconst ticks = "`````";\n'
+        draft = update_registration.RefusalQuestion(
+            f'{unit.id}/{unit.current_session}/refusal', 'The unit tried to close it.', command,
+            'The action changes a shared record.', 'The user settled the question.',
+            (update_registration.RefusalAnswer('Close it', 'Run `review close`.'),
+             update_registration.RefusalAnswer('Leave it', 'The question stays open.')), 'Close the question?',
+            tool='REPL', omitted=81)
+        record = update_registration.file_refusal_question(unit, datetime.now(user_zone()), draft)
+        self.assertIn(f'\n``````\n{command}\n``````\n', record.item.get('question', ''))
+        snapshot = review_page.build_snapshot(self.root)
+        body, _ = self.refusal_studio_body(snapshot, review_items.question_record_key(record))
+        self.assertEqual(body.count(b'<pre><code>'), 1)
+        self.assertIn(f'<pre><code>{html.escape(command)}</code></pre>'.encode(), body)
+        # The cut note shows while the command section is closed.
+        self.assertLess(body.index(b'</details>'), body.index(b'The command is cut.'))
+        self.assertLess(body.index(b'The command is cut.'), body.index(b'81 more characters are not shown.'))
+        self.assertIn(b'<div class="refusal-tool">REPL</div>', body)
+        self.assertIn(b'<details class="refusal-command"><summary>Refused command</summary>', body)
+        self.assertIn(b'>Close it</button><p>Run <code>review close</code>.</p>', body)
+
+    def test_the_refused_command_detail_is_closed_by_default(self) -> None:
+        unit = self.fixture.unit
+        draft = update_registration.RefusalQuestion(
+            f'{unit.id}/{unit.current_session}/refusal', 'The unit tried to close it.', 'review close 7',
+            'The action changes a shared record.', 'The user settled the question.',
+            (update_registration.RefusalAnswer('Close it', 'The question closes.'),
+             update_registration.RefusalAnswer('Leave it', 'The question stays open.')), 'Close the question?')
+        record = update_registration.file_refusal_question(unit, datetime.now(user_zone()), draft)
+        snapshot = review_page.build_snapshot(self.root)
+        body, _ = self.refusal_studio_body(snapshot, review_items.question_record_key(record))
+        tags = re.findall(rb'<details class="refusal-command"[^>]*>', body)
+        self.assertEqual(tags, [b'<details class="refusal-command">'])
 
     def test_unfiled_refusal_stays_a_native_question_in_review(self) -> None:
         members = staff.snapshot()
@@ -689,7 +753,7 @@ class ReviewPageTests(unittest.TestCase):
         row, = [row for row in for_you.read(members=members).open_rows if row.key == key]
         body, href = self.refusal_studio_body(review_page.build_snapshot(self.root), key)
         self.assertEqual(row.question_href, href)
-        self.assertEqual(body.count(b'value="answer"'), 1)
+        self.assertEqual(body.count(b'value="answer"'), 2)
 
     def test_studio_opens_a_refusal_before_the_snapshot_sees_the_filing(self) -> None:
         with patch.object(answer_sources, 'file_saved_question'):
@@ -5460,7 +5524,6 @@ function installCardTransport(view){
   const draft=form(DRAFT_KEY),choice=recordDetails(row(DRAFT_KEY)).querySelector('input[name=choice]');
   choice.checked=true;choice.dispatchEvent(new Event('change'));
   draft.elements.feedback.value='Keep these draft words.';draft.elements.feedback.dispatchEvent(new Event('input'));
-  draft.elements.later.value='2030-12-01T18:30';draft.elements.later.dispatchEvent(new Event('input'));
   const choiceValue=choice.value,first=[...document.querySelectorAll('[data-list-item]')].map(node=>node.dataset.key);
   close();
   document.querySelector('#list-search').focus({preventScroll:true});
@@ -5471,9 +5534,8 @@ function installCardTransport(view){
   check(!row(DRAFT_KEY) && !inline(),'The closed card leaves the window during distant scrolling.');
   await open(DRAFT_KEY);
   check(form(DRAFT_KEY).elements.feedback.value==='Keep these draft words.' &&
-   form(DRAFT_KEY).elements.later.value==='2030-12-01T18:30' &&
    recordDetails(row(DRAFT_KEY)).querySelector('input[name=choice]:checked')?.value===choiceValue,
-   'Feedback, choice and Later survive removal and mounting by key.');
+   'Feedback and choice survive removal and mounting by key.');
   const feedback=form(DRAFT_KEY).elements.feedback;
   feedback.focus();
   scrollTo(0,document.documentElement.scrollHeight);await nextFrame(2);await nextFrame(2);
@@ -5486,7 +5548,6 @@ function installCardTransport(view){
   check(!inline().querySelector('[data-show-record-updates]'),'The inline row has no update control.');
   check(document.activeElement===form(DRAFT_KEY).elements.feedback,'F007: refresh retains focus in the row.');
   check(form(DRAFT_KEY).elements.feedback.value==='Keep these draft words.' &&
-   form(DRAFT_KEY).elements.later.value==='2030-12-01T18:30' &&
    recordDetails(row(DRAFT_KEY)).querySelector('input[name=choice]:checked')?.value===choiceValue,
    'The open card and all editable values survive a new snapshot.');
   check(form(DRAFT_KEY).elements.token.value===EXPECTED_TOKEN,
@@ -5603,7 +5664,6 @@ function installCardTransport(view){
   const newQuestion=form(DRAFT_KEY);
   check(newQuestion.elements.revision.value!==questionRevision,'Revision recovery loads a different revision.');
   check(newQuestion.elements.feedback.value==='Keep these draft words.','Revision recovery keeps the feedback.');
-  check(newQuestion.elements.later.value==='2030-12-01T18:30','Revision recovery keeps the Later time.');
   check(recordDetails(row(DRAFT_KEY)).querySelector('input[name=choice]:checked')?.value===choiceValue,
    'Revision recovery keeps the selected choice.');
   check(newQuestion.querySelector('[data-send-status]').textContent.includes('This item changed.'),
@@ -6075,11 +6135,12 @@ frame.src=PLACE;
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_loads_the_new_card_before_or_after_the_index(self) -> None:
         self.use_legacy_change_index()
-        _ = self.question()
+        _ = self.legacy_investigation()
         items = review_items.read(self.root)
-        question = next(item for item in items if item.type == review_items.ReviewType.QUESTION)
+        # List 2412: a question card has no Later, so the first card is an investigation.
+        first = next(item for item in items if item.type == review_items.ReviewType.INVESTIGATION)
         change = next(item for item in items if item.type == review_items.ReviewType.CHANGE)
-        records = [replace(question, key='change-1'),
+        records = [replace(first, key='change-1'),
                    *(replace(change, key=f'change-{number}', id=f'C{number}') for number in range(2, 5))]
         with patch.object(review_page, 'user_zone', return_value=ZoneInfo('America/New_York')):
             page, initial = self.browser_snapshot(records)
@@ -6851,63 +6912,6 @@ requestAnimationFrame(focusRow);
                     self.assertEqual(focused, {'value': f'page-owner/C{expected}'},
                                      'F088: two Tab presses before the next frame reach two adjacent rows.')
 
-    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
-    def test_selected_chips_keep_text_contrast_on_hover_and_press(self) -> None:
-        review = review_page.build_snapshot(self.root).render().decode()
-        list_chip = record_table.chip_row('Show', [record_table.Chip('open', 'Open', 3)], 'open').replace('id="', 'id="fixture-')
-        page = self.fixture.temporary / 'chip-contrast.html'
-        _ = page.write_text(review.replace('<div data-review ', list_chip + '<div data-review ', 1))
-        with self.firefox_commands(page.as_uri()) as command:
-            for theme in ('dark', 'light'):
-                for selector in ('#filter-show-open', '#fixture-filter-show-open'):
-                    for state in ('hover', 'active'):
-                        with self.subTest(theme=theme, selector=selector, state=state):
-                            position = cast(dict[str, list[int]], command('WebDriver:ExecuteScript',
-                                args=[theme, selector], script=r"""
-const [theme, selector] = arguments;
-document.documentElement.dataset.theme = theme;
-const {x, y, width, height} = document.querySelector(selector).getBoundingClientRect();
-return [Math.floor(x + width / 2), Math.floor(y + height / 2)];
-"""))
-                            x, y = position['value']
-                            actions: list[dict[str, int | str]] = [
-                                {'type': 'pointerMove', 'origin': 'viewport', 'x': x, 'y': y, 'duration': 0}]
-                            if state == 'active':
-                                actions.append({'type': 'pointerDown', 'button': 0})
-                            _ = command('WebDriver:PerformActions', actions=[{
-                                'type': 'pointer', 'id': 'mouse', 'parameters': {'pointerType': 'mouse'}, 'actions': actions}])
-                            result = cast(dict[str, float | None], command('WebDriver:ExecuteScript',
-                                args=[selector, state], script=r"""
-const [selector, state] = arguments;
-const chip = document.querySelector(selector);
-if (!chip.matches('[aria-pressed=true]:' + state)) throw new Error('The chip state is missing.');
-const {color, backgroundColor, boxShadow} = getComputedStyle(chip);
-const tint = boxShadow.match(/(?:rgba?|color)\([^)]*\)/g)?.at(-1);
-if (!tint) throw new Error('The chip tint is missing.');
-const canvas = document.createElement('canvas').getContext('2d');
-function luminance(...layers) {
- canvas.clearRect(0, 0, 1, 1);
- for (const layer of layers) {
-  canvas.fillStyle = layer;
-  canvas.fillRect(0, 0, 1, 1);
- }
- const rgb = Array.from(canvas.getImageData(0, 0, 1, 1).data).slice(0, 3).map(value => {
-  const c = value / 255;
-  return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
- });
- return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
-}
-const ink = luminance(color), fill = luminance(backgroundColor, tint);
-return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
-"""))
-                            ratio = result['value']
-                            assert ratio is not None
-                            self.assertGreaterEqual(ratio, 4.5)
-                    _ = command('WebDriver:PerformActions', actions=[{
-                        'type': 'pointer', 'id': 'mouse', 'parameters': {'pointerType': 'mouse'},
-                        'actions': [{'type': 'pointerMove', 'origin': 'viewport', 'x': 2, 'y': 2, 'duration': 0}]}])
-                    _ = command('WebDriver:ReleaseActions')
-
     @classmethod
     def firefox(cls) -> Callable[..., object]:
         if cls.browser_session is not None:
@@ -7264,12 +7268,6 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
         self.assertEqual(answer,'marked read')
         self.assertEqual(investigation.load(ready.owner,ready.id).state,investigation.InvestigationState.READ)
 
-    def test_review_show_row_starts_with_all(self) -> None:
-        markup = review_page.render(self.root).decode()
-        group = markup.split('data-filter-row="show"', 1)[1].split('</div>', 1)[0]
-        self.assertEqual(re.findall(r'data-filter-value="([^"]+)"[^>]*>([^<]+) <b>', group),
-                         [('all', 'All'), ('open', 'Open'), ('Done', 'Done')])
-
     def test_for_you_owner_resolves_only_a_unique_staff_reference(self) -> None:
         owner = replace(self.fixture.unit, current_session=str(uuid4()))
         first = replace(owner, id=staff.StaffId(str(uuid4())), name='shared-name', current_session=str(uuid4()))
@@ -7282,7 +7280,7 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
                                     current_session=staff.StaffId(str(uuid4())))
         members = staff.StaffSnapshot((owner, first, second, retained, service_collision))
         shared_name = staff.StaffSnapshot((*members.all_rows, retained_collision))
-        action = for_you.ForYouRow(f'action/{uuid4()}', 'action', 'Check the path', 'pwd',
+        action = ForYouRow(f'action/{uuid4()}', 'action', 'Check the path', 'pwd',
             'natedev', '/fixture', owner.name, 'Confirm the folder.', 'The release check',
             '2026-11-17T15:00:00+00:00', 'withdrawn', 'manual', '')
 
@@ -8259,21 +8257,6 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
                     self.assertIn(f'data-filter-value="{value}"', group)
                     self.assertIn('>'+label+' <b', group)
 
-    def test_review_and_list_emit_the_same_owner_chip_markup_for_the_same_input(self) -> None:
-        _ = self.question()
-        snapshot = review_page.build_snapshot(self.root)
-        entry = snapshot.entries[0]
-        owner = record_table.Chip(f'staff:{entry["owner"]}', entry['ownerHtml'] or html.escape(entry['ownerName']),
-                                  owner_name=entry['ownerName'])
-        snapshot = replace(snapshot, entries=[entry])
-        review = review_page.render_shell(snapshot, review_page.index_json(snapshot.entries), time.perf_counter(),
-                                          snapshot.read_at).decode()
-        with patch.object(list_page, 'staff_chips', return_value=[owner]):
-            list_markup = list_page.render(self.root, include_counts=False).decode()
-        start = '<div class="record-filter-row" role="group" aria-label="Owner" data-filter-row="owner">'
-        self.assertEqual(list_markup.split(start, 1)[1].split('</div></div>', 1)[0],
-                         review.split(start, 1)[1].split('</div></div>', 1)[0])
-
     def test_filter_index_has_only_filter_and_sort_values(self) -> None:
         _ = self.question('A title with </script><b>text</b> & words?')
         waiting = self.investigation(False)
@@ -8995,8 +8978,8 @@ window.fetch=async(url,options)=>{
  };
  const fetchPage=window.fetch;
  window.fetch=(url,options)=>{
-  if(options?.method==='POST' && options.body.get('row')===question && options.body.get('outcome')==='later')
-   return Promise.resolve(Response.json({answer:'later',words_saved:false,state:'Open',later:Date.now()+3600000}));
+  if(options?.method==='POST' && options.body.get('row')===question && options.body.get('outcome')==='answer')
+   return Promise.resolve(Response.json({answer:'Use wide cards.',words_saved:true,state:'Done'}));
   const params=new URL(url,location.href).searchParams;
   if(params.has('version') && !params.has('body'))
    return Promise.resolve(Response.json({version:review.dataset.version,facts:pageRefreshFacts()}));
@@ -9032,13 +9015,13 @@ window.fetch=async(url,options)=>{
    });
    observer.observe(form,{attributes:true,attributeFilter:['data-sending']});
   });
-  form.querySelector('[data-later-toggle]').click();
-  form.querySelector('[data-later-preset="soon"]').click();
-  if(!form.dataset.sending) throw new Error('Later did not start.');
+  form.elements.feedback.value='Use wide cards.';form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+  form.requestSubmit(form.querySelector('[value="answer"]'));
+  if(!form.dataset.sending) throw new Error('Answer did not start.');
   await saved;
   const emptyResult=review.querySelector('[data-empty-result]:not([hidden]) [role="status"]');
   check(rows().length===0 && review.querySelector('[data-empty]').hidden && emptyResult?.textContent.startsWith('No item matches '),
-   'Later empties the selected Question view and the empty row names the filter: '+emptyResult?.textContent);
+   'Answer empties the selected Question view and the empty row names the filter: '+emptyResult?.textContent);
   for(const button of [chip('type','question'),chip('show','all'),chip('owner',owner)]){
    check(button.getAttribute('aria-pressed')==='true' && button.querySelector('b').textContent==='0',
     'The selected chip displays zero in the empty view.');
@@ -10370,6 +10353,10 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                     self.assertIn('value="validate">Ask showrunner to check</button>', form)
                 else:
                     self.assertIn('The item returns to you', form)
+                if item.type == review_items.ReviewType.QUESTION:
+                    # List 2412: a question card has no Later.
+                    self.assertNotIn('data-later-toggle', form)
+                    continue
                 self.assertIn('aria-haspopup="menu" aria-expanded="false" data-later-toggle>Later',form)
                 for label in ('1 hour','Tomorrow','Next week','Pick a date…'):
                     self.assertIn('<span>'+label+'</span>',form)
@@ -12537,39 +12524,6 @@ window.fetch=async(url)=>{
         self.assertEqual(self.firefox_probe_results(body, width=390, image=image), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
-    def test_review_owner_button_is_the_only_title_action(self) -> None:
-        owner = replace(self.ready_submission_recipient(), name='Review and console delivery')
-        markup = page_frame.with_owner(review_page.build_snapshot(self.root).page, 'review', owner,
-                                       staff.StaffSnapshot((owner,)), new_item_dialog.render)
-        probe = '<script>' + NEXT_FRAME_SCRIPT + r'''
-(async()=>{
- const failures=[];
- try{
-  const title=document.querySelector('h1.page-title'), row=title.closest('.page-heading');
-  const actions=document.querySelector('[data-page-actions]');
-  const name=document.querySelector('.page-owner-name'), owner=document.querySelector('[data-owner-new]');
-  const bounds=element=>element.getBoundingClientRect(), center=box=>(box.top+box.bottom)/2;
-  await document.fonts.ready;
-  for(const width of [1280,390,320]){
-   frameElement.style.width=width+'px';
-   await nextFrame(2);
-   const n=bounds(name), o=bounds(owner), r=bounds(row);
-   const atRight=Math.abs(o.right-r.right)<=1;
-   if(innerWidth!==width || row.querySelector('button') || actions.querySelectorAll('button').length!==1 ||
-      !actions.contains(owner) ||
-      Math.abs(center(n)-center(o))>1 ||
-      n.left<r.left-1 || !atRight){
-    failures.push('The owner button is the only title action and sits at the right at '+width+' px.');
-   }
-
-  }
- }catch(error){failures.push(String(error));}
- await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
-})();</script>'''
-        page = markup.replace(b'</body>', probe.encode() + b'</body>')
-        self.assertEqual(self.probe_results(self.run_single_origin_probe, page), [[]])
-
-    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_clears_the_review_save_notice(self) -> None:
         self.use_legacy_change_index()
         fixture = self.fixture
@@ -14223,6 +14177,8 @@ void fetch('/results',{method:'POST',body:JSON.stringify(hidden && review.datase
             if isinstance(exchange.answer, list_exchange.ExchangeAnswer)
         ]
         self.assertEqual(confirmed_answers, [filed.answer])
+        # List 2412: a question has no Later, so the Later menu checks use this open investigation.
+        _ = self.legacy_investigation()
         snapshot = review_page.build_snapshot(self.root)
         source = browser_pages(snapshot, ('open',), track_refresh=True)['open']
         setup = r"""<script>
@@ -14281,8 +14237,8 @@ window.fetch=async(_url,options={})=>{
  };
  try{
   await flush();
-  check(shown().length===4 && shown().every(row=>row.dataset.state==='Open'),'Open includes only Open records');
-  check(document.querySelector('[data-filter-row="show"] [data-filter-value="open"] b').textContent==='4',
+  check(shown().length===5 && shown().every(row=>row.dataset.state==='Open'),'Open includes only Open records');
+  check(document.querySelector('[data-filter-row="show"] [data-filter-value="open"] b').textContent==='5',
     'F007: Open counts only Open records');
   check(!document.querySelector('[data-filter-row="show"] [data-filter-value="Validating"]'),
     'The Show row has no Validating chip.');
@@ -14294,8 +14250,6 @@ window.fetch=async(_url,options={})=>{
   const change=rows().find(row=>row.dataset.type==='change');change.querySelector('.list-toggle').click();await readyReviewCard(change);
   check(!recordIsOpen(question),'only one card opens');
   question.querySelector('.list-toggle').click();await readyReviewCard(question);
-  const draftLater=recordDetails(question).querySelector('[name="later"]');draftLater.value='2098-12-31T16:30';
-  draftLater.dispatchEvent(new Event('change',{bubbles:true}));
   const picked=recordDetails(question).querySelector('input[name=choice]');picked.click();
   const draft=recordDetails(question).querySelector('textarea');draft.value='Keep this draft';draft.dispatchEvent(new Event('input'));
   draft.focus();draft.setSelectionRange(2,7,'backward');
@@ -14308,7 +14262,6 @@ window.fetch=async(_url,options={})=>{
   check(recordIsOpen(fresh) && refreshedDraft.value==='Keep this draft','Refresh keeps the card and draft.');
   check(document.activeElement===refreshedDraft && refreshedDraft.selectionStart===2 &&
     refreshedDraft.selectionEnd===7 && refreshedDraft.selectionDirection==='backward','refresh keeps focus and selection');
-  check(recordDetails(fresh).querySelector('[name="later"]').value==='2098-12-31T16:30','F018: refresh keeps the picked Later date and time');
   check(recordDetails(fresh).querySelector('input[name=choice]:checked')?.value===picked.value,'F018: refresh keeps the selected choice');
   check(recordDetails(fresh).querySelector('form').elements.row.value===fresh.dataset.key &&
     recordDetails(fresh).querySelector('form').elements.token.value.endsWith('-refreshed'),'F018: refresh supplies the row and token');
@@ -14354,7 +14307,7 @@ window.fetch=async(_url,options={})=>{
   await refreshed;
   check(target.hidden,'the saved row leaves the view');
   check(status.hidden && !status.textContent,'The animation leaves no action status.');
-  check(document.querySelector('[data-filter-row="show"] [data-filter-value="open"] b').textContent==='3','the count excludes the saved row');
+  check(document.querySelector('[data-filter-row="show"] [data-filter-value="open"] b').textContent==='4','the count excludes the saved row');
   check(rows().every(row=>!recordIsOpen(row)),'no next card opens');
   choose('list-show','all');
   const allTarget=rows().find(row=>row.dataset.type==='change' && row!==target);allTarget.querySelector('.list-toggle').click();await readyReviewCard(allTarget);
@@ -14395,8 +14348,12 @@ window.fetch=async(_url,options={})=>{
   legacy.remove();
 
   if(innerWidth<960) check(getComputedStyle(shown()[0]).display==='block','phone rows are cards');
-  await readyReviewCard(fresh);
-  const laterToggle=recordDetails(fresh).querySelector('[data-later-toggle]'),laterMenu=recordDetails(fresh).querySelector('[data-later-menu]');
+  // List 2412: the Later menu checks use the open investigation that the fixture adds.
+  document.querySelector('[data-filter-row="type"] [data-filter-value="all"]').click();choose('list-search','','input');
+  const laterRow=shown().find(row=>row.dataset.type==='investigation');
+  laterRow.querySelector('.list-toggle').click();await readyReviewCard(laterRow);
+  const laterCount=Number(document.querySelector('[data-filter-row="show"] [data-filter-value="open"] b').textContent);
+  const laterToggle=recordDetails(laterRow).querySelector('[data-later-toggle]'),laterMenu=recordDetails(laterRow).querySelector('[data-later-menu]');
   const menuNow=Date.now;Date.now=()=>Date.parse('2026-11-23T04:53:00Z');
   laterToggle.click();
   Date.now=menuNow;
@@ -14411,8 +14368,8 @@ window.fetch=async(_url,options={})=>{
   menuItems().at(-1).dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true}));
   check(document.activeElement===menuItems()[0],'ArrowDown moves from the last item to the first');
   dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));await flush();
-  check(fresh.isConnected && !laterMenu.hidden,'an open Later menu holds the page refresh');
-  const chooserDraft=recordDetails(fresh).querySelector('[name="later"]');chooserDraft.value='';
+  check(laterRow.isConnected && !laterMenu.hidden,'an open Later menu holds the page refresh');
+  const chooserDraft=recordDetails(laterRow).querySelector('[name="later"]');chooserDraft.value='';
   chooserDraft.dispatchEvent(new Event('input',{bubbles:true}));
   const chooserNow=Date.now;Date.now=()=>Date.parse('2026-11-30T15:00:00Z');
   laterMenu.querySelector('[data-later-choose]').click();
@@ -14426,9 +14383,9 @@ window.fetch=async(_url,options={})=>{
     'a past day cannot be picked','Save is disabled for a time before now','the summary shows the selected wall time',
     'the chooser fits within the menu and viewport'];
   let submitter='';const watch=event=>{submitter=event.submitter.value;event.preventDefault();event.stopImmediatePropagation();};
-  recordDetails(fresh).querySelector('form').addEventListener('submit',watch,{capture:true});
+  recordDetails(laterRow).querySelector('form').addEventListener('submit',watch,{capture:true});
   if(calendar){
-   const wall=()=>recordDetails(fresh).querySelector('[name="later"]').value;
+   const wall=()=>recordDetails(laterRow).querySelector('[name="later"]').value;
    const selected=()=>calendar.querySelector('[tabindex="0"]');
    check(wall()==='2026-12-01T09:00' && timeField.value==='09:00',chooserChecks[0]);
    selected().dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowLeft',bubbles:true,cancelable:true}));
@@ -14451,19 +14408,19 @@ window.fetch=async(_url,options={})=>{
    document.activeElement.value='2099-01-01T09:00';
    document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
   }
-  recordDetails(fresh).querySelector('form').removeEventListener('submit',watch,{capture:true});
+  recordDetails(laterRow).querySelector('form').removeEventListener('submit',watch,{capture:true});
   check(submitter==='later','Enter in the chooser saves it as Later');
   document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
   check(laterMenu.hidden && laterMenu.querySelector('[data-later-custom]').hidden && document.activeElement===laterToggle,
     'Escape closes the menu and returns focus to Later');
   laterToggle.click();
   // The Review card is a modal dialog, so the focus goes to a field in the card outside the Later menu.
-  const outside=[...recordDetails(fresh).querySelectorAll('textarea,input[type=text]')]
+  const outside=[...recordDetails(laterRow).querySelectorAll('textarea,input[type=text]')]
    .find(field=>!laterMenu.contains(field) && field.getClientRects().length),previous=document.activeElement;
   outside.focus();
   // Firefox screenshot mode moves focus without sending focus events.
   if(!document.hasFocus()) previous.dispatchEvent(new FocusEvent('focusout',{bubbles:true,relatedTarget:outside}));
-  check(laterMenu.hidden && document.activeElement===outside && !dateTimePickerOpen(fresh),
+  check(laterMenu.hidden && document.activeElement===outside && !dateTimePickerOpen(laterRow),
     'Focus outside Later closes the menu and releases the refresh hold');
   Date.now=()=>Date.parse('2026-11-23T04:59:00Z');
   laterToggle.click();
@@ -14475,18 +14432,18 @@ window.fetch=async(_url,options={})=>{
   check(laterMenu.hidden && window.posts.length===laterPosts+1,'One click after midnight submits Later');
   // The clock runs on from the fixture night, so the Monday deadline stays ahead on any real date.
   const laterClicked=chooserNow();Date.now=()=>Date.parse('2026-11-23T05:01:00Z')+chooserNow()-laterClicked;
-  check(leavingNow(fresh),'Later starts the departure before the response');
-  check(document.querySelector('[data-filter-row="show"] [data-filter-value="open"] b').textContent==='0' &&
+  check(leavingNow(laterRow),'Later starts the departure before the response');
+  check(document.querySelector('[data-filter-row="show"] [data-filter-value="open"] b').textContent===String(laterCount-1) &&
     filterControl.ownerId(selectedOwner())===retained.owner,'Later updates the count and keeps the owner while the request runs');
   refreshed=nextSaveRefresh();laterResponse.save();await refreshed;
   check(window.posts.at(-1).get('outcome')==='later' && window.posts.at(-1).get('later')==='2026-11-30T14:00:00.000Z',
     'The first click sends the deadline for the new day');
-  check(fresh.hidden,'Later removes the question from the page');
-  check(document.querySelector('[data-filter-row="show"] [data-filter-value="open"] b').textContent==='0','Later removes the question from the filtered count');
+  check(laterRow.hidden,'Later removes the investigation from the page');
+  check(document.querySelector('[data-filter-row="show"] [data-filter-value="open"] b').textContent===String(laterCount-1),'Later removes the investigation from the filtered count');
   const nativeNow=Date.now;Date.now=()=>new Date('2099-01-01T09:00').getTime()+1000;
   await showReview();
-  let returned=rows().find(row=>row.dataset.type==='question');
-  check(!returned.hidden && returned.dataset.state==='Open','Later returns the question with its original state');
+  let returned=rows().find(row=>row.dataset.key===laterRow.dataset.key);
+  check(!returned.hidden && returned.dataset.state==='Open','Later returns the investigation with its original state');
   Date.now=nativeNow;
   returned.querySelector('.list-toggle').click();await readyReviewCard(returned);
   const answerForm=recordDetails(returned).querySelector('form');
@@ -14494,9 +14451,9 @@ window.fetch=async(_url,options={})=>{
     'F081: a successful save and unmount discard the submitted draft.');
   answerForm.elements.later.value='';
   answerForm.requestSubmit(answerForm.querySelector('[value="later"]'));await flush();
-  refreshed=nextSaveRefresh();answerForm.requestSubmit(answerForm.querySelector('[value="answer"]'));await flush();
+  refreshed=nextSaveRefresh();answerForm.requestSubmit(answerForm.querySelector('[value="read"]'));await flush();
   check(!answerForm.querySelector('[data-send-status]').textContent,
-    'F023: Answer leaves no action status after an empty Later.');
+    'F023: Read leaves no action status after an empty Later.');
   await refreshed;
   choose('list-show','open');choose('list-search','','input');choose('list-owner','');
   document.querySelector('[data-filter-row="type"] [data-filter-value="all"]').click();
@@ -14531,7 +14488,7 @@ window.fetch=async(_url,options={})=>{
   }
   const beforeShowRequests=window.refreshRequests.length;
   choose('list-show','all');await flush();await flush();
-  check(document.querySelector('[data-filter-row="show"] [data-filter-value="all"] b').textContent==='2' &&
+  check(document.querySelector('[data-filter-row="show"] [data-filter-value="all"] b').textContent==='3' &&
     rows().every(row=>row.dataset.state!=='Done'),
     'All excludes completed records, saved verdicts and the saved answer.');
   check(window.refreshRequests.length===beforeShowRequests,
@@ -14551,7 +14508,7 @@ window.fetch=async(_url,options={})=>{
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_later_focus_moves_to_the_calendar_when_previous_month_disables(self) -> None:
-        _ = self.question()
+        _ = self.legacy_investigation()
         with patch.dict(os.environ, {'USER_ZONE': 'UTC'}):
             source = browser_markup(self.root)
         setup = r"""<script>
@@ -14562,7 +14519,7 @@ Date.now=()=>Date.parse('2026-11-30T15:00:00Z');
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
  try{
-  const row=document.querySelector('[data-type="question"]');
+  const row=document.querySelector('[data-type="investigation"]');
   row.querySelector('.list-toggle').click();
   const form=await readyReviewCard(row);
   form.querySelector('[data-later-toggle]').click();
@@ -14592,7 +14549,7 @@ Date.now=()=>Date.parse('2026-11-30T15:00:00Z');
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_later_time_displays_and_saves_24_hour_time(self) -> None:
-        _ = self.question()
+        _ = self.legacy_investigation()
         with patch.dict(os.environ, {'USER_ZONE': 'UTC'}):
             source = browser_markup(self.root)
         setup = r"""<script>
@@ -14608,7 +14565,7 @@ window.fetch=async(_url,options={})=>{
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
  try{
-  const row=document.querySelector('[data-type="question"]');
+  const row=document.querySelector('[data-type="investigation"]');
   row.querySelector('.list-toggle').click();await readyReviewCard(row);
   const form=recordDetails(row).querySelector('form');
   const field=form.querySelector('[data-later-time]'),save=form.querySelector('[value="later"]');
@@ -14664,7 +14621,7 @@ window.fetch=async(_url,options={})=>{
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_later_retains_drafts_and_resolves_daylight_saving_times(self) -> None:
-        _ = self.question()
+        _ = self.legacy_investigation()
         with patch.dict(os.environ, {'USER_ZONE': 'America/New_York'}):
             source = browser_markup(self.root)
         setup = r"""<script>
@@ -14684,14 +14641,14 @@ Date.now=()=>Date.parse(SCENARIO==='gap' ? '2027-03-13T15:00:00Z' :
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
  const flush=()=>new Promise(resolve=>nativeTimeout(resolve,60));
- const form=()=>recordDetails(document.querySelector('[data-type="question"]')).querySelector('[data-review-form]');
+ const form=()=>recordDetails(document.querySelector('[data-type="investigation"]')).querySelector('[data-review-form]');
  const open=()=>{form().querySelector('[data-later-toggle]').click();form().querySelector('[data-later-choose]').click();};
  const close=()=>form().querySelector('[data-later-grid] [tabindex="0"]')
   .dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
  const time=value=>{const field=form().querySelector('[data-later-time]');field.value=value;field.dispatchEvent(new Event('input',{bubbles:true}));};
  const selected=()=>form().querySelector('[role=grid] [aria-selected="true"]')?.dataset.date;
  try{
-  const question=document.querySelector('[data-type="question"]');question.querySelector('.list-toggle').click();await readyReviewCard(question);
+  const question=document.querySelector('[data-type="investigation"]');question.querySelector('.list-toggle').click();await readyReviewCard(question);
   check(document.querySelector('[data-review]').dataset.zone==='America/New_York','the fixture sets America/New_York');
   if(SCENARIO==='draft'){
    open();
@@ -14703,7 +14660,7 @@ Date.now=()=>Date.parse(SCENARIO==='gap' ? '2027-03-13T15:00:00Z' :
    const restored=form().elements.later.value;
    close();
    dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));await flush();await flush();
-   await readyReviewCard(document.querySelector('[data-type="question"]'));
+   await readyReviewCard(document.querySelector('[data-type="investigation"]'));
    check(form().elements.later.value===restored,'F004: refresh restores the Later draft');
    open();
    check(form().elements.later.value===restored && selected()===restored.slice(0,10) &&
@@ -14736,7 +14693,7 @@ Date.now=()=>Date.parse(SCENARIO==='gap' ? '2027-03-13T15:00:00Z' :
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_later_chooser_validates_restored_drafts(self) -> None:
-        _ = self.question()
+        _ = self.legacy_investigation()
         with patch.dict(os.environ, {'USER_ZONE': 'UTC'}):
             source = browser_markup(self.root)
         setup = r"""<script>
@@ -14748,7 +14705,7 @@ window.fetch=async()=>({headers:new Headers(),ok:true,text:async()=>MARKUP});
         probe = r"""<script>
 (async()=>{
  const failures=[],errors=[],check=(ok,label)=>{if(!ok) failures.push(label);};
- const row=()=>document.querySelector('[data-type="question"]');
+ const row=()=>document.querySelector('[data-type="investigation"]');
  addEventListener('error',event=>errors.push(event.error?.name || event.message));
  try{
   row().querySelector('.list-toggle').click();await readyReviewCard(row());

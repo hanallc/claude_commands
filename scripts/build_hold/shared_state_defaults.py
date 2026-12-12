@@ -2,6 +2,9 @@
 
 import os
 import re
+from collections.abc import Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Literal
 
@@ -11,6 +14,7 @@ from scripts.lib.atomic_file import write_text_atomic
 DEFAULT_HOLDER_DIRECTORY = Path(".local/state/build-hold")
 DEFAULT_RELEASE_DIRECTORY = DEFAULT_HOLDER_DIRECTORY.with_name(DEFAULT_HOLDER_DIRECTORY.name + "-release")
 DEFAULT_ENFORCER_DIRECTORY = Path(".local/state/build-hold-enforcer")
+DEFAULT_TARGET_HOLD_DIRECTORY = Path(".local/state/build-hold-targets")
 DEFAULT_PROC_ROOT = Path("/proc")
 DEFAULT_ADMISSION_SOCKET = Path("/run/build-admission/build-admission.sock")
 
@@ -18,11 +22,38 @@ DEFAULT_ADMISSION_SOCKET = Path("/run/build-admission/build-admission.sock")
 StopStatus = Literal["stopped", "not_stopped"]
 
 
+_target: ContextVar[str] = ContextVar("ssh_hold_target", default="")
+
+
+@contextmanager
+def ssh_hold_target(name: str) -> Generator[None]:
+    if name and (name in (".", "..") or Path(name).name != name):
+        raise ValueError(f"invalid target name: {name}")
+    token = _target.set(name)
+    try:
+        yield
+    finally:
+        _target.reset(token)
+
+
+def hold_target() -> str:
+    return _target.get()
+
+
+def target_directory(name: str) -> Path:
+    base = Path(os.environ.get("BUILD_HOLD_DIR", str(Path.home() / DEFAULT_HOLDER_DIRECTORY)))
+    return base.with_name(base.name + "-targets") / name
+
+
 def holder_directory() -> Path:
+    if name := hold_target():
+        return target_directory(name) / "holders"
     return Path(os.environ.get("BUILD_HOLD_DIR", str(Path.home() / DEFAULT_HOLDER_DIRECTORY)))
 
 
 def release_directory() -> Path:
+    if name := hold_target():
+        return target_directory(name) / "release"
     explicit = os.environ.get("BUILD_HOLD_RELEASE_DIR")
     if explicit is not None:
         return Path(explicit)

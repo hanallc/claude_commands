@@ -21,7 +21,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
-from functools import lru_cache
+from functools import cache
 from pathlib import Path
 from importlib import import_module
 from stat import S_ISDIR
@@ -423,12 +423,6 @@ def held_by_session(root_override: str | Path | None = None, *,
     return found
 
 
-@lru_cache(maxsize=4096)
-def _real_path(folder: str) -> Path:
-    """Resolve a scanned run folder once per process; one board read compares each folder many times."""
-    return Path(folder).resolve()
-
-
 def held(session_id: str, root_override: str | Path | None = None,
          *,
          scanned: dict[str, list[str]] | None = None,
@@ -437,21 +431,50 @@ def held(session_id: str, root_override: str | Path | None = None,
     if not session_id:
         return []
     folders = held_by_session(root_override, record=record) if scanned is None else scanned
+    @cache
+    def resolve(path: str) -> Path:
+        return Path(path).resolve()
+    return _held(session_id, folders, record, resolve, lambda target: next(
+        (owner for owner, paths in folders.items() if any(resolve(path) == target for path in paths)), None))
+
+
+def held_lookup(folders: dict[str, list[str]], *,
+                record: staff.StaffSnapshot | RunStaffAtUse = RunStaffAtUse.LOCAL) -> Callable[[str], list[str]]:
+    """Index scanned paths once for a group of director lookups."""
+    @cache
+    def resolve(path: str) -> Path:
+        return Path(path).resolve()
+    owners: dict[Path, str] = {}
+    for session, paths in folders.items():
+        for path in paths:
+            _ = owners.setdefault(resolve(path), session)
+
+    def list_held(session_id: str) -> list[str]:
+        found = _held(session_id, folders, record, resolve, owners.get)
+        if found:
+            _ = owners.setdefault(resolve(found[0]), session_id)
+        return found
+
+    return list_held
+
+
+def _held(session_id: str, folders: dict[str, list[str]], record: staff.StaffSnapshot | RunStaffAtUse,
+          resolve: Callable[[str], Path], find_owner: Callable[[Path], str | None]) -> list[str]:
+    if not session_id:
+        return []
     target = open_run(session_id, record=record)
     runs: list[str] = []
     if target is not None:
-        resolved = target.resolve()
-        owner = next((session for session, paths in folders.items()
-                      if any(_real_path(path) == resolved for path in paths)), None)
+        owner = find_owner(resolve(str(target)))
         if owner is None:
             owner = director(target, record=record)
             if owner == session_id:
                 folders.setdefault(owner, []).append(str(target))
         if owner == session_id:
             runs.append(str(target))
-    seen = {_real_path(run) for run in runs}
+    seen = {resolve(run) for run in runs}
     for folder in folders.get(session_id, ()):
-        resolved = _real_path(folder)
+        resolved = resolve(folder)
         if resolved not in seen:
             seen.add(resolved)
             runs.append(folder)

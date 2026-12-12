@@ -348,12 +348,17 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   3. *conflicts*: `merge-tree --write-tree --name-only` exit 1 is held, asking the unit to merge the merge branch and send a new hash.
   4. *other units*: overlap of this change's paths with each other unit's branch diff and its worktree's `status --short`, printed as data, never a stop.
   5. *merge*: `<scratch>/merge_<short>.msg` (subject `Merge <unit> phase <N>[ shrink] (<short>) into <merge branch>`, body `--delivers` or `Phase plan shrink.`, then trailers), `merge --no-ff -q -F`.
-  6. *test*: `prepare_checkpoint` merges `origin/main` before test selection.
-     For a docs-only checkpoint, the merge skips the tests and reports the number of changed paths.
-     Git compares the exact checkpoint to its merge base with the destination before the checkpoint merge.
-     The docs-only rule requires every changed path to be a regular Markdown file under `docs/` or a `README.md`. No `*test*.py` file in the checkpoint or the destination may name the path. Any other file brings back the tests.
-     Git checks both paths in a rename. A batch skips tests when every checkpoint meets this rule.
-     Main changes that join the merge do not affect this decision. The push and promotion checks still apply.
+  6. *test*: The merge classifies each checkpoint before it checks for the gate executable.
+     Git compares the checkpoint with its merge base with the destination.
+     Each changed path must be a regular Markdown file under `docs/` or a `README.md`.
+     No `*test*.py` file in the checkpoint or destination can name the path.
+     Git checks both paths in a rename.
+     Child hand-off checkpoints use the same rule. Shrink and as-built checkpoints never run tests (nate: "i do not need test runs for document merges ever").
+     A docs-only row skips all checks in the merge test step.
+     In a mixed batch, only rows that require tests select gate checks.
+     If all rows are docs-only, the merge reports the number of changed Markdown files.
+     The full gate includes the role terms audit and the model name scan.
+     Main changes do not affect gate selection.
      When tests run, the merge selects every changed path from before the checkpoint merge through the prepared tip.
      Packages that can use the same Cargo workspace root share one Verify step list and one queue place.
      For example, the gate runs `verify.sh test alpha + test beta` from their workspace root.
@@ -382,7 +387,8 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      A remaining `$VAR` or an unavailable executable refuses the command by name.
      Output enters `<scratch>/merge_<short>_test.log` with `<name>_EXIT=<rc>` lines.
      A command that cannot start has exit 127.
-     A shrink runs no tests.
+     A shrink or as-built runs no tests.
+     If the gate executable is missing, the batch records a test failure for each row.
   7. *red*: run each failed command once alone.
      A gate rerun uses `copies.py run` with the same commit.
      If every nextest `FAIL` row names a Known flaky test, run only those tests again.
@@ -430,18 +436,15 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      Before it moves the checkout that the running code imports from, `code_pin.pin_before_move` pins later `scripts` imports to that checkout's start commit.
      So a step after the promotion never imports a new module beside old modules in memory. A checkout with local changes under `scripts` is not pinned.
      It pushes main only when main holds no foreign commits outside origin main and the production merge branch.
-     Mac promotion calls `pull_mac_checkout(mac, source)` with the first Promote checkout as source.
-     The Mac pulls through [`main_publish.mac_pull_command`](repair-rounds.md#mac-pulls-and-visible-change-ownership).
-     It reads the printed `rc=` line and uses `mac_pull_tries` and `mac_pull_retry_seconds` from `config/merge_checkpoint.conf`.
-     An unreachable Mac queues its target and source through `main_publish` and permits the merge to finish.
-     An answering Mac whose pull fails still fails promotion.
+     A merge does nothing for the Mac (nate, Dec 11). The Mac's own 15 minute `claude-sync` job (nixos `modules/common/claude-sync.nix`) pulls main from GitHub.
+     A `mac` entry in the Promote line is read and ignored.
   10. Record the code checkpoint's review ledger row and production log line.
      The merge command passes the checkpoint commit as the required `--checkpoint` argument to `review_regime.py add`.
      It also passes the configured plan, unit, phase, merge time, review numbers, and any exclusion.
      The review ledger matches rows by unit, plan, phase and checkpoint.
      The LOG line identifies the checkpoint, merge, tests, push, and promotion.
      An existing matching log line skips the write.
-- **Merge report.** Step 9 prints `into: <path> (<branch>) — <why>; unblocks: <what>` as it reaches each place: the merge-branch checkout (`the merge branch collects every unit's checkpoints`; unblocks `<gate id>: <Waiting cell>` for each Gates row whose **Waits on** is `<unit> phase <N>`, else `no gate`), then each Promote checkout and the Mac (`sessions on <machine> run the installed commands from it`; unblocks `the live gate of <unit> phase <N>`). Only a code checkpoint's first merge names a gate.
+- **Merge report.** Step 9 prints `into: <path> (<branch>) — <why>; unblocks: <what>` as it reaches each place: the merge-branch checkout (`the merge branch collects every unit's checkpoints`; unblocks `<gate id>: <Waiting cell>` for each Gates row whose **Waits on** is `<unit> phase <N>`, else `no gate`), then each Promote checkout (`sessions on <machine> run the installed commands from it`; unblocks `the live gate of <unit> phase <N>`). Only a code checkpoint's first merge names a gate.
 - **Rerun.** A published checkpoint resumes its completion steps.
   A published handoff retries the showrunner fast-forward even when the production has no promotion target.
   The gate can resume an unpublished push only when its exact tip has a matching green record.

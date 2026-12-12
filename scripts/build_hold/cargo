@@ -61,6 +61,17 @@ fi
 
 cargo_word_in "$subcommand" "${build_subcommands[@]}" || exec "$real_cargo" "$@"
 
+# The shared sccache server belongs in sccache.service, in builds.slice. A client that finds no server starts
+# one in its own cgroup, which can be an agent pane with a memory limit (List 890). So a build starts the
+# service first when its unit is loaded and not active. The service stops a stray server before it starts.
+# Cost: one systemctl call on each build command.
+if [[ "$OSTYPE" == linux* ]] && command -v systemctl >/dev/null; then
+    sccache_state=$(systemctl --user show --property=LoadState,ActiveState --value sccache.service 2>/dev/null)
+    if [[ "$sccache_state" == loaded$'\n'* && "$sccache_state" != *$'\n'active ]]; then
+        systemctl --user start sccache.service || printf 'cargo: sccache.service did not start\n' >&2
+    fi
+fi
+
 for arg in "${@:subcommand_index+1}"; do
     case "$arg" in
         --) break ;;

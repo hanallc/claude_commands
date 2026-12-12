@@ -607,9 +607,14 @@ def regional_spot_prices(region: str, reply: dict[str, object], sizes: Sequence[
 def read_spot_prices(directory: Path) -> tuple[RegionalSpotPrice, ...]:
     """Read the complete regional price snapshot, or return no rows when absent."""
     try:
-        document = mapping(cast(object, json.loads((directory / 'spot-prices.json').read_text())))
+        source = (directory / 'spot-prices.json').read_bytes()
     except FileNotFoundError:
         return ()
+    return _decode_spot_prices(source)
+
+
+def _decode_spot_prices(source: bytes) -> tuple[RegionalSpotPrice, ...]:
+    document = mapping(cast(object, json.loads(source)))
     prices = tuple(RegionalSpotPrice(text(row, 'region'), text(row, 'zone'), text(row, 'instance_type'),
         money(text(row, 'usd_per_hour')), instant(row, 'read_at')) for row in rows(document, 'prices'))
     if any(not row.region or not row.zone or not row.instance_type or row.usd_per_hour < 0 or row.read_at < 0 for row in prices):
@@ -1085,6 +1090,7 @@ class CompleteDayAmount:
     start: int
     end: int
     usd: Decimal
+    usage_types: tuple[UsageTypeCost, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -2243,6 +2249,13 @@ def _bill_is_complete(history: _ChargeReadHistory, settings: SpendingSettings, n
     return False
 
 
+def _complete_day_amounts(readings: Iterable[tuple[str, _ChargeReadHistory]], settings: SpendingSettings,
+                          now: int) -> tuple[CompleteDayAmount, ...]:
+    return tuple(CompleteDayAmount(history.latest.period_start, history.latest.period_end,
+                                   history.latest.actual_usd, history.latest.usage_types)
+                 for history in _bill_day_reads(readings, now) if _bill_is_complete(history, settings, now))
+
+
 def charge_record(reading: ChargeRead) -> dict[str, object]:
     return {'day': reading.day, 'at': reading.at, 'period_start': reading.period_start,
             'period_end': reading.period_end, 'actual_usd': str(reading.actual_usd),
@@ -2553,20 +2566,26 @@ def _bill_rates(readings: Sequence[ChargeRead], instance_type: str, now: int, re
     return _BillRates(days, tuple(rates[day] for day in days))
 
 
+_GATE_S3_USAGE = ('Requests-Tier1', 'Requests-Tier2', 'TimedStorage-ByteHrs', 'DataTransfer-Out-Bytes')
+
+
+def _gate_s3_usage(reading: ChargeRead) -> Iterator[UsageTypeCost]:
+    return (row for row in reading.usage_types if row.usage_type.endswith(_GATE_S3_USAGE))
+
+
 def _bill_allowances(readings: Sequence[ChargeRead], now: int, region: str, *, root_gib: int,
                      gate_counts: Mapping[str, int]) -> _BillRates:
     """Index the non-compute bill rates once for one region; they do not depend on the box type."""
     prefixes = REGION_USAGE_PREFIXES
     allowances: dict[str, _AllowanceRate | _AllowanceRatesUnavailable] = {}
     for reading in _billed_readings(readings, now):
-        def matches(row: UsageTypeCost, usage: str, *, regional: bool = True) -> bool:
-            return row.usage_type.endswith(usage) and (not regional or not region
+        def matches(row: UsageTypeCost, usage: str) -> bool:
+            return row.usage_type.endswith(usage) and (not region
                 or row.usage_type.removesuffix(usage).removesuffix('-') in prefixes.get(region, ()))
 
         ipv4 = [row for row in reading.usage_types if matches(row, 'PublicIPv4:InUseAddress')]
         root = [row for row in reading.usage_types if matches(row, 'EBS:VolumeUsage.gp3')]
-        s3 = [row for row in reading.usage_types if any(matches(row, usage, regional=False)
-              for usage in ('Requests-Tier1', 'Requests-Tier2', 'TimedStorage-ByteHrs', 'DataTransfer-Out-Bytes'))]
+        s3 = tuple(_gate_s3_usage(reading))
         ipv4_hours = sum((row.quantity for row in ipv4), Decimal(0))
         root_months = sum((row.quantity for row in root), Decimal(0))
         s3_usd = sum((row.usd for row in s3), Decimal(0))
@@ -2770,6 +2789,7 @@ def spending_periods(intervals: Sequence[ChargedInterval], zone: ZoneInfo) -> tu
 
 NO_ESTIMATE_DAYS: frozenset[str] = frozenset()
 """No bill day shows as an estimate."""
+_BILLED_OUTSIDE_LIMIT = 'AWS bill outside the daily limit'
 
 
 def _shown_bills(readings: Sequence[ChargeRead], now: int) -> dict[str, ChargeRead]:
@@ -2814,6 +2834,91 @@ def _bill_machine(bill: ChargeRead) -> Decimal:
     return sum((row.usd for row in bill.usage_types if _machine_usage(row.usage_type)), Decimal(0))
 
 
+def _counted_spot_exposures(state: LedgerEvidence, settings: SpendingSettings
+                            ) -> Iterator[tuple[str, str, RunExposure]]:
+    for run, exposure in state.gate_run_exposures():
+        if isinstance(run.daily_limit, CountedInDailyLimit):
+            yield run.instance_type, run.region, exposure
+    for exposure in state.builder_run_exposures(settings.observation_max_age_seconds):
+        yield settings.instance_type, '', exposure
+    for request in state.compute_requests:
+        yield settings.instance_type, request.region, request.run_exposure()
+    for run, exposure in state.hana_run_exposures():
+        yield run.instance_type, run.region, exposure
+
+
+def _counted_spot_seconds(state: LedgerEvidence, settings: SpendingSettings, now: int,
+                          bills: Iterable[ChargeRead]) -> dict[int, dict[tuple[str, str], Decimal]]:
+    seconds: dict[int, dict[tuple[str, str], Decimal]] = {bill.period_start: {} for bill in bills}
+    if not seconds:
+        return seconds
+    first, last = min(seconds), max(seconds) + 86400
+    utc = ZoneInfo('UTC')
+    for size, region, run in _counted_spot_exposures(state, settings):
+        end = run.priced_end(now, open_until=now)
+        if end < run.at or (end <= first and run.at < first) or run.at >= last:
+            continue
+        duration = max(1, end - run.at)
+        billable = Decimal(max(duration, settings.box_minimum_seconds))
+        spans = _days(max(first, run.at), min(end, last), utc) if end > run.at else ((run.at, run.at),)
+        for start, stop in spans:
+            day = seconds.get(start // 86400 * 86400)
+            if day is not None:
+                machine = (size, region)
+                day[machine] = day.get(machine, Decimal(0)) + billable * max(1, stop - start) / duration
+    return seconds
+
+
+def _billed_outside_compute(bill: ChargeRead, complete: CompleteDayAmount | None,
+                            charges: Sequence[tuple[GateReservation, ChargedInterval]],
+                            counted: Mapping[tuple[str, str], Decimal]) -> Decimal:
+    """Cap the outside estimate at its observed share of matching billed Spot hours."""
+    zero = Decimal(0)
+    if bill.period_start % 86400 or bill.period_end != bill.period_start + 86400:
+        return zero
+    outside_seconds: dict[tuple[str, str], int] = {}
+    outside_estimates: dict[tuple[str, str], Decimal] = {}
+    for run, charge in charges:
+        observed_start = run.running_started_at if run.running_started_at is not None else run.guest_boot_at
+        observed_end = run.termination_observed_at
+        if (not isinstance(run.daily_limit, OutsideDailyLimit) or not isinstance(run.state, GateTerminated)
+                or observed_start is None or observed_end is None):
+            continue
+        machine = (run.instance_type, run.region)
+        start, end = max(charge.start, bill.period_start), min(charge.end, bill.period_end)
+        seconds = min(end, observed_end) - max(start, observed_start)
+        if seconds > 0:
+            outside_seconds[machine] = outside_seconds.get(machine, 0) + seconds
+            outside_estimates[machine] = outside_estimates.get(machine, zero) + _overlap(charge, start, end)
+    if not outside_seconds:
+        return zero
+
+    usage_types = bill.usage_types if complete is None else complete.usage_types
+    billed: dict[tuple[str, str], tuple[Decimal, Decimal]] = {}
+    for usage in usage_types:
+        region = usage_region(usage.usage_type, 'SpotUsage:')
+        size = usage.usage_type.partition('SpotUsage:')[2]
+        if not size or region is None or usage.usd <= 0 or usage.quantity <= 0:
+            continue
+        machine = (size, region)
+        if machine in outside_seconds:
+            amount, seconds = billed.get(machine, (zero, zero))
+            billed[machine] = (amount + usage.usd, seconds + usage.quantity * 3600)
+
+    excluded = zero
+    for (size, region), (usd, seconds) in billed.items():
+        machine = (size, region)
+        # A missing type or region leaves the hours in every possible matching row.
+        counted_seconds = sum((counted.get(key, zero) for key in (machine, (size, ''), ('', region), ('', ''))), zero)
+        available = max(zero, seconds - counted_seconds)
+        attributable = min(available, Decimal(outside_seconds[machine]))
+        excluded += min(outside_estimates[machine], usd * attributable / seconds)
+    # If the rows exceed the bill total, keep the other rows in the count first.
+    other = sum((max(zero, row.usd) for row in usage_types), zero) - excluded
+    total = bill.actual_usd if complete is None else min(bill.actual_usd, complete.usd)
+    return max(zero, min(excluded, total - other))
+
+
 def gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings: Sequence[ChargeRead], now: int, *,
                     reserve: bool = False, estimate_days: frozenset[str] = NO_ESTIMATE_DAYS) -> tuple[DailySpend, ...]:
     """Use account bills for completed days and bill rates for unbilled days.
@@ -2825,7 +2930,8 @@ def gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings:
 
 def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings: Sequence[ChargeRead], now: int, *,
                      reserve: bool, memory: _GatePricing | None = None,
-                     estimate_days: frozenset[str] = NO_ESTIMATE_DAYS) -> tuple[DailySpend, ...]:
+                     estimate_days: frozenset[str] = NO_ESTIMATE_DAYS,
+                     complete_days: Sequence[CompleteDayAmount] = ()) -> tuple[DailySpend, ...]:
     zone = ZoneInfo('UTC')
     today = datetime.fromtimestamp(now, zone).date()
     local = datetime.fromtimestamp(now, settings.accounting_zone)
@@ -2835,6 +2941,9 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
                    if gate_is_open(r)), default=now) if reserve else now
     last = datetime.fromtimestamp(max(now, last_at - 1), zone).date()
     bills = _shown_bills(readings, now)
+    complete_by_start = {day.start: day for day in complete_days}
+    counted_spot = (_counted_spot_seconds(state, settings, now, bills.values()) if any(
+        isinstance(run.daily_limit, OutsideDailyLimit) for run in state.gate_reservations) else {})
     if bills:
         first = min(first, date.fromisoformat(min(bills)))
     latest = max(bills.values(), key=lambda row: row.day, default=None)
@@ -2922,8 +3031,9 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
         runs = sum(isinstance(row.state, (GateRunning, GateTerminated)) for row in reservations)
         outside = [row for row in reservations if isinstance(row.state, (GateRunning, GateTerminated))
                    and isinstance(row.daily_limit, OutsideDailyLimit)]
+        charges = compute_days.get(day_index, ())
         outside_daily_limit = OutsideDailyLimitSpend(len(outside), sum(
-            (_overlap(charge, start, end) for row, charge in compute_days.get(day_index, ())
+            (_overlap(charge, start, end) for row, charge in charges
              if isinstance(row.daily_limit, OutsideDailyLimit)), Decimal(0)),
             tuple(dict.fromkeys(row.daily_limit.words for row in outside if isinstance(row.daily_limit, OutsideDailyLimit))))
         if bill is not None:
@@ -2938,7 +3048,11 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
                     groups[spend_group(row.usage_type)] -= kept
                     groups['kept-machine compute'] += kept
             groups['other'] += bill.actual_usd - sum(groups.values(), Decimal(0))
-            include(ChargedInterval(start, end, bill.actual_usd, 'AWS bill', 'reconciliation'))
+            excluded = _billed_outside_compute(bill, complete_by_start.get(start), charges, counted_spot.get(start, {}))
+            outside_daily_limit = replace(outside_daily_limit, usd=excluded)
+            include(ChargedInterval(start, end, bill.actual_usd - excluded, 'AWS bill', 'reconciliation'))
+            if excluded:
+                include(ChargedInterval(start, end, excluded, _BILLED_OUTSIDE_LIMIT, 'reconciliation'))
             source = 'AWS bill'
         else:
             source = 'estimated from the newest bill' if newest is not None else 'estimated from configured prices'
@@ -2960,7 +3074,7 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
             groups[spend_group('SpotUsage:' + settings.instance_type)] += period_cost(builder, start, end)
             for charge in builder:
                 include(charge)
-            for reservation, charge in compute_days.get(day_index, ()):
+            for reservation, charge in charges:
                 if reservation.at <= stop:
                     groups[spend_group('SpotUsage:' + reservation.instance_type)] += _overlap(charge, start, end)
                     include(charge)
@@ -3086,12 +3200,12 @@ def _reservation_period_totals(state: LedgerEvidence, settings: SpendingSettings
                                daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
                                ) -> Iterator[tuple[Literal['daily', 'monthly'], str, _LimitAmount]]:
     """Calculate the spend and reserves for each period a gate can affect."""
-    days = _gate_spend_days(state, settings, readings, now, reserve=True, memory=memory)
+    days = _gate_spend_days(state, settings, readings, now, reserve=True, memory=memory, complete_days=complete_days)
     intervals = tuple(charge for day in days for charge in day.intervals)
     zone = settings.accounting_zone
     today = datetime.fromtimestamp(now, zone).date().isoformat()
     daily, monthly = spending_periods(intervals, zone)
-    outside = outside_daily_limit_sources(state.gate_reservations)
+    outside = outside_daily_limit_sources(state.gate_reservations) | {_BILLED_OUTSIDE_LIMIT}
     outside |= frozenset(row.source for row in state.gpu_closure_copies if isinstance(row.daily_limit, OutsideDailyLimit))
     counted, _ = spending_periods(tuple(charge for charge in intervals if charge.source not in outside), zone)
     for day in daily if isinstance(daily_limit, CountedInDailyLimit) else ():
@@ -3139,6 +3253,16 @@ class _GateStartBooking:
         return sha256(encoded.encode()).hexdigest()
 
 
+def _with_open_gate_facts(booking: GateReservation, current: GateReservation) -> GateReservation:
+    """Keep facts that do not affect the cost of an open booking."""
+    return replace(booking, state=current.state, owner=current.owner, cleanup=current.cleanup,
+                   client_token=current.client_token, running_started_at=current.running_started_at,
+                   termination_observed_at=current.termination_observed_at,
+                   termination_reason_code=current.termination_reason_code,
+                   instance_last_seen_at=current.instance_last_seen_at, guest_boot_at=current.guest_boot_at,
+                   spot_interruption_observed_at=current.spot_interruption_observed_at)
+
+
 @dataclass(frozen=True)
 class _GateStartRecord:
     epoch: str
@@ -3153,6 +3277,15 @@ class _GateStartRecord:
     quota_refusals: tuple[GateQuotaRefusal, ...] = ()
     shared: dict[str, object] | None = None
     account_revision: str = ''
+
+    def require_same_spending(self, previous: _GateStartRecord) -> None:
+        """Allow only changes to the revision and non-spending facts of open bookings."""
+        if self.revision >= previous.revision and len(self.bookings) == len(previous.bookings):
+            bookings = tuple(replace(row, reservation=_with_open_gate_facts(row.reservation, old.reservation))
+                             for row, old in zip(self.bookings, previous.bookings, strict=True))
+            if replace(self, revision=previous.revision, bookings=bookings) == previous:
+                return
+        raise SpendingInputsChanged('Cost files changed during the spending check')
 
     def open_evidence(self) -> LedgerEvidence:
         return LedgerEvidence(gate_reservations=[row.reservation for row in self.bookings],
@@ -3518,8 +3651,38 @@ def _require_instance_observation(state: LedgerEvidence) -> None:
         raise LedgerUnavailable('instance state evidence is missing')
 
 
+def _guard_outside_usage(state: LedgerEvidence, settings: SpendingSettings, costs: CostEstimate,
+                         readings: Sequence[ChargeRead], complete_days: Sequence[CompleteDayAmount],
+                         bounds: tuple[int, int]) -> Decimal:
+    outside = outside_daily_limit_sources(state.gate_reservations)
+    gate_costs = tuple(row for row in costs.intervals if row.source in outside)
+    copy_sources = {row.source for row in state.gpu_closure_copies if isinstance(row.daily_limit, OutsideDailyLimit)}
+    usage = period_cost(gate_costs, *bounds) + period_cost(
+        (row for row in costs.intervals if row.source in copy_sources), *bounds)
+    bills = tuple(bill for bill in _shown_bills(readings, costs.at).values()
+                  if bill.period_start % 86400 == 0 and bill.period_end == bill.period_start + 86400
+                  and bill.period_start < bounds[1] and bill.period_end > bounds[0]) if gate_costs else ()
+    if not bills:
+        return usage
+
+    complete_by_start = {day.start: day for day in complete_days}
+    counted = _counted_spot_seconds(state, settings, costs.at, bills)
+    charges = tuple((run, charge) for run in state.gate_reservations if isinstance(run.state, GateTerminated)
+                    and isinstance(run.daily_limit, OutsideDailyLimit)
+                    for charge in _gate_compute_charges(run, costs.at, settings.box_minimum_seconds, reserve=False))
+    for bill in bills:
+        start, end = max(bill.period_start, bounds[0]), min(bill.period_end, bounds[1])
+        estimate = period_cost(gate_costs, start, end)
+        capped = _billed_outside_compute(bill, complete_by_start.get(bill.period_start), charges,
+                                        counted[bill.period_start])
+        share = capped * Decimal(end - start) / Decimal(bill.period_end - bill.period_start)
+        usage -= max(Decimal(0), estimate - share)
+    return usage
+
+
 def _guard_limit_amounts(state: LedgerEvidence, settings: SpendingSettings, costs: CostEstimate,
-                         complete_days: Sequence[CompleteDayAmount]) -> tuple[_GuardAccrual, _GuardAccrual]:
+                         readings: Sequence[ChargeRead], complete_days: Sequence[CompleteDayAmount]
+                         ) -> tuple[_GuardAccrual, _GuardAccrual]:
     now = costs.at
     daily_fixed, monthly_fixed = _reserved_fixed_costs(state, settings, costs)
     gate_daily, gate_monthly = gate_future_costs(state, settings, now)
@@ -3542,10 +3705,7 @@ def _guard_limit_amounts(state: LedgerEvidence, settings: SpendingSettings, cost
 
     # The daily count leaves out the runs outside the daily limit; the monthly count keeps them.
     day_bounds = period_bounds(day, zone)
-    outside = outside_daily_limit_sources(state.gate_reservations)
-    outside |= frozenset(row.source for row in state.gpu_closure_copies if isinstance(row.daily_limit, OutsideDailyLimit))
-    outside_usage = sum((_overlap(charge, *day_bounds) for charge in costs.intervals if charge.source in outside),
-                        Decimal(0))
+    outside_usage = _guard_outside_usage(state, settings, costs, readings, complete_days, day_bounds)
     outside_future, _month = gate_future_costs(replace(state, gate_reservations=[
         row for row in state.gate_reservations if isinstance(row.daily_limit, OutsideDailyLimit)]), settings, now)
     for row in state.gpu_closure_copies:
@@ -3698,6 +3858,14 @@ class _LaunchIndex:
     rows: Mapping[str, _GateLaunch]
     counts: Mapping[str, int]
 
+    def booking_terms(self, booking: GateReservation) -> _GateLaunch:
+        launch = self.rows.get(booking.attempt)
+        if launch is None:
+            return _GateLaunch(booking.at, booking.instance_type)
+        if not launch.instance_type:
+            raise LedgerUnavailable('instance_type: expected nonempty text')
+        return launch
+
 
 _EMPTY_LAUNCH_INDEX = _LaunchIndex(MappingProxyType({}), MappingProxyType({}))
 
@@ -3716,10 +3884,12 @@ def _add_launch(launches: dict[str, _GateLaunch], counts: dict[str, int], row: M
 
 
 
-def _fixed_reserve(state: LedgerEvidence, settings: SpendingSettings, costs: CostEstimate,
-                   readings: Sequence[ChargeRead], now: int) -> tuple[Decimal, Decimal]:
+def _fixed_reserve(state: LedgerEvidence, settings: SpendingSettings, readings: Sequence[ChargeRead], now: int,
+                   costs: CostEstimate | None = None) -> tuple[Decimal, Decimal]:
     if any(is_billed_day(row) and row.period_end <= now for row in readings):
         return Decimal(0), Decimal(0)
+    if costs is None:
+        costs = _charges(state, settings, now, current_window=True, require_fresh=False)
     return _reserved_fixed_costs(state, settings, costs)
 
 
@@ -4262,8 +4432,9 @@ class CostLedger:
                           update: Callable[[LedgerEvidence], bool], *,
                           lock_wait: LedgerLockDeadline | Literal['until available'] = 'until available') -> None:
         saved = directory / self.path.name
-        version = _SpendingFileVersion.from_stat(saved.stat())
-        record = _GateStartRecord.decode(mapping(cast(object, json.loads(_read_spending_bytes(saved, version)))))
+        version = None if saved == self.path else _SpendingFileVersion.from_stat(saved.stat())
+        content = saved.read_bytes() if version is None else _read_spending_bytes(saved, version)
+        record = _GateStartRecord.decode(mapping(cast(object, json.loads(content))))
         booking = next((row for row in record.bookings if row.reservation.attempt == attempt), None)
         if booking is None:
             return
@@ -4290,8 +4461,12 @@ class CostLedger:
                           as_of=max(now, record.as_of),
                           bookings=tuple(row for row in record.bookings if row.number != booking.number),
                           quota_refusals=tuple(state.gate_quota_refusals))
-        updated = self._price_gate_start(updated, state, settings_path).with_shared_evidence(state)
-        self._publish_gate_start(saved, updated.encode(), inputs, settings_path, version, lock_wait=lock_wait)
+        if version is None:
+            updated, inputs = self._price_live_gate_start(updated, state, settings_path, inputs)
+            self.publish_gate_start(updated, record, inputs, settings_path, closing_booking=booking, lock_wait=lock_wait)
+        else:
+            updated = self._price_gate_start(updated, state, settings_path).with_shared_evidence(state)
+            self._publish_gate_start(saved, updated.encode(), inputs, settings_path, version, lock_wait=lock_wait)
 
     def _prepare_gate_start(self, settings_path: Path, now: int, *, keep_booking_facts: bool = False) -> _PreparedGateStart:
         """Prepare the compact record and ended bookings from a stable revision."""
@@ -4317,13 +4492,25 @@ class CostLedger:
         record = record.with_shared_evidence(state)
         return _PreparedGateStart(inputs, record, tuple(ended), account)
 
-    def _price_gate_start(self, record: _GateStartRecord, state: LedgerEvidence, settings_path: Path) -> _GateStartRecord:
+    def _price_live_gate_start(self, record: _GateStartRecord, state: LedgerEvidence, settings_path: Path,
+                               inputs: _GateStartInputs) -> tuple[_GateStartRecord, _GateStartInputs]:
+        launches = GateSpendingReader(self.directory)._read_launch_history()  # pyright: ignore[reportPrivateUsage]
+        readings = self.read_bills()
+        now = _gate_start_time(record.as_of, state.gate_reservations)
+        inputs = inputs.with_launch_pricing(launches, state.gate_reservations, readings, now)
+        priced = self._price_gate_start(record, state, settings_path, readings=readings,
+                                       launch_index=_spending_launch_index(launches))
+        return priced.with_shared_evidence(state), inputs
+
+    def _price_gate_start(self, record: _GateStartRecord, state: LedgerEvidence, settings_path: Path, *,
+                          readings: Sequence[ChargeRead] | None = None,
+                          launch_index: _LaunchIndex | None = None) -> _GateStartRecord:
         now = _gate_start_time(record.as_of, state.gate_reservations)
         policy = read_settings(settings_path)
         costs = _charges(state, policy, now, current_window=True, require_fresh=False)
-        readings = self.read_bills()
-        self.price_gates(state, readings, now)
-        fixed = _fixed_reserve(state, policy, costs, readings, now)
+        readings = self.read_bills() if readings is None else readings
+        self.price_gates(state, readings, now, launch_index=launch_index)
+        fixed = _fixed_reserve(state, policy, readings, now, costs)
         complete = self.read_complete_day_amounts(policy, now)
         daily, monthly = _gate_start_totals(state, policy, now, fixed, readings, complete)
         trials = _active_gate_trials(state, policy.box_minimum_seconds)
@@ -4336,16 +4523,38 @@ class CostLedger:
         versions = tuple((path, _spending_file_version(path)) for path in watched)
         charges = self.bill_paths()
         hana = sorted(watched[-1].glob('*.json'))
-        inputs = (*((path.name, version) for path, version in versions[1:]),
-                  *((path.name, _spending_file_version(path)) for path in (*charges, *hana)))
-        if not _spending_versions_match(versions):
+        files = tuple((path.name, _spending_file_version(path)) for path in (*charges, *hana))
+        pricing = tuple((path, version) for path, version in versions[1:] if path != self.launch_history_path)
+        if not _spending_versions_match(pricing):
             raise SpendingInputsChanged('Cost files changed during the spending check')
-        return _GateStartInputs(versions[0][1], sha256(repr(inputs).encode()).hexdigest(), versions)
+        inputs = (*((path.name, version) for path, version in versions[1:]), *files)
+        without_launches = (*((path.name, version) for path, version in pricing), *files)
+        return _GateStartInputs(versions[0][1], sha256(repr(inputs).encode()).hexdigest(), versions,
+                                self.launch_history_path, sha256(repr(without_launches).encode()).hexdigest())
 
-    def publish_gate_start(self, record: _GateStartRecord, inputs: _GateStartInputs, settings_path: Path) -> None:
-        """Commit the compact record if the ledger and the pricing inputs still match."""
-        with ledger_writer(self.directory):
-            self._publish_gate_start(self.path, record.encode(), inputs, settings_path, inputs.ledger)
+    def publish_gate_start(self, record: _GateStartRecord, previous: _GateStartRecord, inputs: _GateStartInputs,
+                           settings_path: Path, *, closing_booking: _GateStartBooking | None = None,
+                           lock_wait: LedgerLockDeadline | Literal['until available'] = 'until available') -> None:
+        """Publish the projection with the current open booking facts."""
+        inputs.require_same_pricing(self.gate_start_inputs(settings_path))
+        with ledger_writer(self.directory), self._gate_start_publication_locks(lock_wait):
+            version = _SpendingFileVersion.from_stat(self.path.stat())
+            current = _GateStartRecord.decode(mapping(cast(object, json.loads(_read_spending_bytes(self.path, version)))))
+            current.require_same_spending(previous)
+            if closing_booking is not None and closing_booking not in current.bookings:
+                # Cleanup uses the current owner, instance and runtime facts of this booking.
+                raise SpendingInputsChanged('Cost files changed during the spending check')
+            latest = {row.number: row for row in current.bookings}
+            record = replace(record, revision=current.revision + 1,
+                             bookings=tuple(latest.get(row.number, row) for row in record.bookings))
+
+            def verify_pricing() -> None:
+                if _spending_file_version(self.path) != version or not _spending_versions_match(inputs.pricing):
+                    raise SpendingInputsChanged('Cost files changed during the spending check')
+                inputs.require_current_journal()
+
+            write_text_atomic(self.path, json.dumps(record.encode(), separators=(',', ':')) + '\n',
+                              before_replace=verify_pricing)
 
     def _publish_gate_start(self, target: Path, document: dict[str, object], inputs: _GateStartInputs,
                             settings_path: Path, target_version: _SpendingFileVersion | _SpendingFileMissing, *,
@@ -4364,21 +4573,21 @@ class CostLedger:
     @contextmanager
     def _gate_start_publication_locks(self, lock_wait: LedgerLockDeadline | Literal['until available']
                                       ) -> Generator[None]:
+        journal_lock = self.directory / LAUNCH_JOURNAL_LOCK
         with (self.directory / 'cost-ledger.lock').open('a') as lock:
             while True:
-                with exclusive(self.directory / LAUNCH_JOURNAL_LOCK, wait=False) as publication:
-                    if publication is LockResult.BUSY:
-                        raise SpendingInputsChanged('Cost files changed during the spending check')
-                    try:
-                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except BlockingIOError:
-                        pass
-                    else:
+                with exclusive(journal_lock, wait=lock_wait == 'until available') as publication:
+                    if publication is LockResult.ACQUIRED:
                         try:
-                            yield
-                        finally:
-                            fcntl.flock(lock, fcntl.LOCK_UN)
-                        return
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            pass
+                        else:
+                            try:
+                                yield
+                            finally:
+                                fcntl.flock(lock, fcntl.LOCK_UN)
+                            return
                 if isinstance(lock_wait, LedgerLockDeadline):
                     lock_wait.wait_after_contention()
                 else:
@@ -4390,7 +4599,7 @@ class CostLedger:
         inputs = self.gate_start_inputs(settings_path)
         if not isinstance(inputs.ledger, _SpendingFileVersion):
             raise LedgerUnavailable('the gate start record is unavailable')
-        record = _GateStartRecord.decode(mapping(cast(object, json.loads(_read_spending_bytes(self.path, inputs.ledger)))))
+        record = _GateStartRecord.decode(mapping(cast(object, json.loads(self.path.read_text()))))
         now = max(now, record.as_of)
         policy = read_settings(settings_path)
         if record.totals_current(inputs.spending_revision, now, policy.accounting_zone):
@@ -4404,8 +4613,8 @@ class CostLedger:
         _read_hana_exclusions(state, self.directory)
         _ = self.reconcile_gpu_closure_copies(state, now)
         updated = replace(record, revision=record.revision + 1, spending_inputs=inputs.spending_revision, as_of=now)
-        updated = self._price_gate_start(updated, state, settings_path).with_shared_evidence(state)
-        self.publish_gate_start(updated, inputs, settings_path)
+        updated, inputs = self._price_live_gate_start(updated, state, settings_path, inputs)
+        self.publish_gate_start(updated, record, inputs, settings_path)
 
     def gate_claim_reservations(self, claim_id: str) -> tuple[GateReservation, ...]:
         """Read the reservations for a placement claim without the account lock."""
@@ -4487,7 +4696,7 @@ class CostLedger:
         _ = _decode(document)
         # A compact reader sees this revision only after the JSON replacement.
         source = inputs or self.gate_start_inputs(account_settings_path())
-        if not _spending_versions_match(source.publication):
+        if not _spending_versions_match(source.pricing):
             raise SpendingInputsChanged('Cost files changed during the account update')
         history = _GateBookingHistory(self.directory)
         revision = history.write_account(record.epoch, document)
@@ -4497,8 +4706,9 @@ class CostLedger:
             def verify() -> None:
                 # The account lock is held. A busy journal lock must not wait here.
                 access = publication.enter_context(exclusive(self.directory / LAUNCH_JOURNAL_LOCK, wait=False))
-                if access is LockResult.BUSY or not _spending_versions_match(source.publication):
+                if access is LockResult.BUSY or not _spending_versions_match(source.pricing):
                     raise SpendingInputsChanged('Cost files changed during the account update')
+                source.require_current_journal()
 
             write_text_atomic(self.path, json.dumps(compact.encode(), separators=(',', ':')) + '\n',
                               before_replace=verify)
@@ -4514,11 +4724,20 @@ class CostLedger:
                 return
             inputs = self.gate_start_inputs(settings_path)
             priced = self._read()
-            if not _spending_versions_match(inputs.publication):
+            previous = priced.gate_start_record
+            if previous is None or not _spending_versions_match(inputs.pricing):
                 raise SpendingInputsChanged('Cost files changed before account pricing')
 
             def publish() -> None:
-                with self._locked(gate_only=True):
+                with self._locked(gate_only=True) as state:
+                    current = state.gate_start_record
+                    if current is None:
+                        raise SpendingInputsChanged('Cost files changed during the account update')
+                    current.require_same_spending(previous)
+                    latest = {row.reservation.attempt: row.reservation for row in current.bookings}
+                    priced.gate_reservations = [_with_open_gate_facts(row, latest[row.attempt]) if gate_is_open(row) else row
+                                                for row in priced.gate_reservations]
+                    priced.gate_start_record = current
                     self._save(priced, inputs=inputs)
 
             yield priced, publish
@@ -4555,10 +4774,7 @@ class CostLedger:
 
     def read_complete_day_amounts(self, settings: SpendingSettings, now: int) -> tuple[CompleteDayAmount, ...]:
         """Read amounts that qualify to replace a full UTC day."""
-        readings = self._strict_charge_reads(invalid_files=InvalidChargeFilePolicy.SKIP)
-        return tuple(CompleteDayAmount(history.latest.period_start, history.latest.period_end, history.latest.actual_usd)
-                     for history in _bill_day_reads(readings, now)
-                     if _bill_is_complete(history, settings, now))
+        return _complete_day_amounts(self._strict_charge_reads(invalid_files=InvalidChargeFilePolicy.SKIP), settings, now)
 
     def read_charge_watch(self, settings: SpendingSettings, now: int) -> tuple[WatchedChargeDay, ...]:
         """Read the settlement status of every recorded account bill day."""
@@ -4597,12 +4813,12 @@ class CostLedger:
         root_gib = configuration.whole('root_gib') if configuration is not None and needs_root else 0
         if memory is not None:
             memory.select_pricing_inputs(readings, now, gate_counts, configured_regions, root_gib,
-                                         _spending_file_version(self.directory / 'spot-prices.json'))
+                                         self.directory / 'spot-prices.json')
         closed = memory.closed if memory is not None else {}
         indexes: dict[tuple[str, str], _BillRates] = {}
         allowance_indexes: dict[tuple[str, int], _BillRates] = {}
         priced: list[GateReservation] = []
-        saved_prices: dict[tuple[str, str], Decimal] | None = None
+        saved_prices = None if memory is None else memory.spot_prices
         for reservation in state.gate_reservations:
             launch = launches.get(reservation.attempt)
             end = reservation.state.at if isinstance(reservation.state, GateTerminated) else max(now, reservation.expires)
@@ -4614,10 +4830,8 @@ class CostLedger:
                         and saved.launch == launch and saved.end_day == end_day):
                     priced.append(saved.priced)
                     continue
-            if launch is not None and not launch.instance_type:
-                raise LedgerUnavailable('instance_type: expected nonempty text')
-            size = launch.instance_type if launch is not None else reservation.instance_type
-            at = launch.at if launch is not None else reservation.at
+            terms = launch_index.booking_terms(reservation)
+            size, at = terms.instance_type, terms.at
             days = tuple(datetime.fromtimestamp(left, ZoneInfo('UTC')).date().isoformat()
                          for left, _right in _days(at, max(at + 1, end), ZoneInfo('UTC')))
             regions = (reservation.region,) if reservation.region else configured_regions
@@ -4722,7 +4936,7 @@ class CostLedger:
             read = history.latest
             day = date.fromisoformat(read.day)
             if _bill_is_complete(history, settings, now):
-                complete_days.append(CompleteDayAmount(read.period_start, read.period_end, read.actual_usd))
+                complete_days.append(CompleteDayAmount(read.period_start, read.period_end, read.actual_usd, read.usage_types))
                 if read.day + '.json' in final_bill_names:
                     final_days.add(day)
             else:
@@ -4737,7 +4951,7 @@ class CostLedger:
             _require_instance_observation(state)
         except LedgerUnavailable as error:
             unavailable = unavailable or CostEvidenceUnavailable(str(error))
-        daily, monthly = _guard_limit_amounts(state, settings, estimates, complete_days)
+        daily, monthly = _guard_limit_amounts(state, settings, estimates, pricing_reads, complete_days)
         accrual = daily if window == 'day' else monthly
         amount = accrual.amount
         cost = amount.adjusted_usage
@@ -4755,11 +4969,15 @@ class CostLedger:
                 self.deliver_limit_notices(settings_path, request.at, notify)
         return result
 
-    def record_gate_limit(self, settings_path: Path, inputs: _GateStartInputs, breach: LimitBreach, now: int) -> None:
+    def record_gate_limit(self, settings_path: Path, previous_record: _GateStartRecord, inputs: _GateStartInputs,
+                          breach: LimitBreach, now: int) -> None:
         """Save a refusal only while its spending inputs match."""
         with self._locked() as state:
-            if self.gate_start_inputs(settings_path) != inputs:
+            current = state.gate_start_record
+            if current is None:
                 raise SpendingInputsChanged('Cost files changed during the spending check')
+            current.require_same_spending(previous_record)
+            inputs.require_same_pricing(self.gate_start_inputs(settings_path))
             previous = state.events.copy()
             record_limit_event(state, read_settings(settings_path), breach.period, breach.key, breach.count,
                                breach.limit, now)
@@ -4964,7 +5182,7 @@ class CostLedger:
             request = replace(request, trial=GateTrialBudget(request.trial.trial_id, limit))
             if total + trial_gate_cost(request, settings.box_minimum_seconds) > limit:
                 return GateCapReached('gpu_size_trial_limit_usd')
-        breach = self._book_gate(state, settings, request, publish_index=True)
+        breach = _book_gate(self, state, settings, request, publish_index=True)
         if isinstance(breach, LimitBreach):
             record_limit_event(state, settings, breach.period, breach.key, breach.count, breach.limit, request.at)
         self._save(state)
@@ -4975,18 +5193,7 @@ class CostLedger:
     def gate_booking_refusal(self, snapshot: LedgerEvidence, settings_path: Path, request: GateReservation) -> str:
         """Project the booking against local account evidence without changing the ledger."""
         _ = self.reconcile_gpu_closure_copies(snapshot, request.at)
-        return breach_reason(self._book_gate(snapshot, read_settings(settings_path), request))
-
-    def _book_gate(self, state: LedgerEvidence, settings: SpendingSettings, request: GateReservation, *,
-                   publish_index: bool = False,
-                   ) -> LimitBreach | WithinLimits:
-        costs = _charges(state, settings, request.at, current_window=True, require_fresh=False)
-        state.gate_reservations.append(request)
-        breach = self.reservation_breach(state, settings, request.at, costs, daily_limit=request.daily_limit,
-                                         publish_index=publish_index)
-        if isinstance(breach, LimitBreach):
-            _ = state.gate_reservations.pop()
-        return breach
+        return breach_reason(_book_gate(self, snapshot, read_settings(settings_path), request))
 
     def recheck_gate_booking(self, settings_path: Path, attempt: str, now: int) -> str:
         """Check the pending booking against the current account bill."""
@@ -5140,7 +5347,7 @@ class CostLedger:
         readings = self.read_bills()
         self.price_gates(state, readings, now, publish_index=publish_index)
         complete_days = self.read_complete_day_amounts(settings, now)
-        return self.priced_reservation_breach(state, settings, now, _fixed_reserve(state, settings, costs, readings, now),
+        return self.priced_reservation_breach(state, settings, now, _fixed_reserve(state, settings, readings, now, costs),
                                               readings, complete_days, daily_limit=daily_limit)
 
     @staticmethod
@@ -5661,7 +5868,7 @@ class CostLedger:
             if purpose != "deployment":
                 _require_instance_observation(state)
             complete_days = self.read_complete_day_amounts(settings, now)
-            daily_accrual, monthly_accrual = _guard_limit_amounts(state, settings, costs, complete_days)
+            daily_accrual, monthly_accrual = _guard_limit_amounts(state, settings, costs, readings, complete_days)
             daily, monthly = daily_accrual.amount, monthly_accrual.amount
             if daily.adjustment or monthly.adjustment:
                 costs = replace(costs, daily=replace(costs.daily, usd=daily.adjusted_usage),
@@ -5677,7 +5884,7 @@ class CostLedger:
                 reason = reason or f"{period}_limit"
                 record_limit_event(state, settings, period, key, amount.limit_count, limit, now)
             if not reason and placement_preview:
-                reason = self.priced_reservation_cap(state, settings, now, _fixed_reserve(state, settings, costs, readings, now),
+                reason = self.priced_reservation_cap(state, settings, now, _fixed_reserve(state, settings, readings, now, costs),
                                 readings, complete_days)
             return SpendingRefused(now, reason, evidence) if reason else SpendingAllowed(now, evidence)
         except SpendingConfigurationUnavailable as error:
@@ -5796,10 +6003,59 @@ class _SpendingFileMissing:
 
 
 @dataclass(frozen=True)
+class _GateLaunchPricing:
+    version: _SpendingFileVersion | _SpendingFileMissing
+    index: _LaunchIndex
+    bookings: tuple[GateReservation, ...]
+    count_days: tuple[str, ...]
+
+    def require_current(self, path: Path) -> None:
+        if _spending_file_version(path) == self.version:
+            return
+        launches = GateSpendingReader(path.parent)._read_launch_history()  # pyright: ignore[reportPrivateUsage]
+        current = _spending_launch_index(launches)
+        if (any(current.booking_terms(booking) != self.index.booking_terms(booking) for booking in self.bookings)
+                or any(current.counts.get(day, 0) != self.index.counts.get(day, 0) for day in self.count_days)):
+            raise SpendingInputsChanged('Cost files changed during the spending check')
+
+
+@dataclass(frozen=True)
 class _GateStartInputs:
     ledger: _SpendingFileVersion | _SpendingFileMissing
     spending_revision: str
     publication: tuple[tuple[Path, _SpendingFileVersion | _SpendingFileMissing], ...]
+    launch_path: Path
+    pricing_revision: str
+    launch_pricing: _GateLaunchPricing | None = None
+
+    @property
+    def pricing(self) -> tuple[tuple[Path, _SpendingFileVersion | _SpendingFileMissing], ...]:
+        return tuple(row for row in self.publication[1:] if self.launch_pricing is None or row[0] != self.launch_path)
+
+    def with_launch_pricing(self, launches: _SpendingFileRead[GateLaunchHistory] | _SpendingFileMissing,
+                            bookings: Sequence[GateReservation], readings: Sequence[ChargeRead],
+                            now: int) -> _GateStartInputs:
+        index = _spending_launch_index(launches)
+        bills = {reading.day: reading for reading in _billed_readings(readings, now)}
+        days = sorted(bills)
+        # Closed bookings use the launch day's S3 share. The bill rate can carry from another day.
+        priced_days = {days[max(0, bisect_right(days, datetime.fromtimestamp(
+            index.booking_terms(booking).at, UTC).date().isoformat()) - 1)]
+            for booking in bookings if days and isinstance(booking.state, GateTerminated)}
+        count_days = tuple(day for day in sorted(priced_days) if sum((row.usd for row in _gate_s3_usage(bills[day])), Decimal(0)))
+        version = launches.version if isinstance(launches, _SpendingFileRead) else launches
+        return replace(self, launch_pricing=_GateLaunchPricing(version, index, tuple(bookings), count_days))
+
+    def require_current_journal(self) -> None:
+        if self.launch_pricing is not None:
+            self.launch_pricing.require_current(self.launch_path)
+
+    def require_same_pricing(self, current: _GateStartInputs) -> None:
+        previous_revision = self.spending_revision if self.launch_pricing is None else self.pricing_revision
+        current_revision = current.spending_revision if self.launch_pricing is None else current.pricing_revision
+        if previous_revision != current_revision or self.pricing != replace(current, launch_pricing=self.launch_pricing).pricing:
+            raise SpendingInputsChanged('Cost files changed during the spending check')
+        self.require_current_journal()
 
 
 def _spending_file_version(path: Path) -> _SpendingFileVersion | _SpendingFileMissing:
@@ -5818,6 +6074,10 @@ class _SpendingFileRead[Value]:
     """The value read at one file version."""
     version: _SpendingFileVersion
     value: Value
+
+
+def _spending_launch_index(launches: _SpendingFileRead[GateLaunchHistory] | _SpendingFileMissing) -> _LaunchIndex:
+    return launches.value.index if isinstance(launches, _SpendingFileRead) else _EMPTY_LAUNCH_INDEX
 
 
 def _read_spending_bytes(path: Path, version: _SpendingFileVersion) -> bytes:
@@ -5855,18 +6115,33 @@ class _GatePricing:
         self.minimum_seconds: int = 0
         self.closed: dict[str, _ClosedGateCharge] = {}
         self.bill_key: tuple[tuple[ChargeRead, ...], dict[str, int], tuple[str, ...], int] = ((), {}, (), 0)
-        self.spot_prices: _SpendingFileVersion | _SpendingFileMissing = _SpendingFileMissing()
+        self.spot_version: _SpendingFileVersion | _SpendingFileMissing | None = None
+        self.spot_prices: dict[tuple[str, str], Decimal] = {}
         self.builder: tuple[_ClosedBuilderUsage, int, tuple[ChargedInterval, ...]] | None = None
 
     def select_pricing_inputs(self, readings: Sequence[ChargeRead], now: int, counts: Mapping[str, int],
-                              regions: tuple[str, ...], root_gib: int,
-                              spot_prices: _SpendingFileVersion | _SpendingFileMissing) -> None:
+                              regions: tuple[str, ...], root_gib: int, spot_path: Path) -> None:
         eligible = tuple(_billed_readings(readings, now))
         key = eligible, {row.day: counts.get(row.day, 0) for row in eligible}, regions, root_gib
+        spot_version = _spending_file_version(spot_path)
+        spot_prices = self.spot_prices
+        if spot_version != self.spot_version:
+            spot_prices = {}
+            if isinstance(spot_version, _SpendingFileVersion):
+                try:
+                    spot_prices = lowest_spot_prices(_decode_spot_prices(_read_spending_bytes(spot_path, spot_version)))
+                except FileNotFoundError as error:
+                    raise SpendingInputsChanged(f'{spot_path.name} changed during the spending check') from error
+                except SpendingInputsChanged:
+                    raise
+                except (OSError, ValueError):
+                    # The configured cap supplies the rate when prices are unavailable.
+                    pass
         if self.bill_key != key or self.spot_prices != spot_prices:
             self.closed.clear()
-            self.bill_key = key
-            self.spot_prices = spot_prices
+        self.bill_key = key
+        self.spot_prices = spot_prices
+        self.spot_version = spot_version
 
     def gate_charges(self, row: GateReservation, now: int) -> tuple[ChargedInterval, ...]:
         saved = self.closed.get(row.attempt)
@@ -6767,7 +7042,7 @@ class GateSpendingReader:
 
     def reserve_start_record(self, snapshot: GateSpendingSnapshot, settings_path: Path, request: GateReservation
                              ) -> GateReserved | GateCapReached | GateAttemptEnded:
-        """Prepare a booking outside the lock and publish it at the same revision."""
+        """Prepare a booking outside the lock and publish it if spending inputs match."""
         record = snapshot.start_record
         if record is None:
             raise LedgerUnavailable('the gate start record is unavailable')
@@ -6779,11 +7054,11 @@ class GateSpendingReader:
         projection = self._project_booking(snapshot, settings_path, request, save=True)
         if projection.reason:
             if projection.breach is not None and projection.inputs is not None:
-                self._book.record_gate_limit(settings_path, projection.inputs, projection.breach, request.at)
+                self._book.record_gate_limit(settings_path, record, projection.inputs, projection.breach, request.at)
             return GateCapReached(projection.reason)
         if projection.record is None or projection.inputs is None:
             raise LedgerUnavailable('the proposed gate booking is unavailable')
-        self._book.publish_gate_start(projection.record, projection.inputs, settings_path)
+        self._book.publish_gate_start(projection.record, record, projection.inputs, settings_path)
         return GateReserved(projection.record.bookings[-1].reservation)
 
     def _project_booking(self, snapshot: GateSpendingSnapshot, settings_path: Path, request: GateReservation, *,
@@ -6818,7 +7093,16 @@ class GateSpendingReader:
             pricing.closed.clear()
             pricing.minimum_seconds = settings.box_minimum_seconds
         index = snapshot.launch_history.index
-        if record is not None and checked_at is None and isinstance(request.trial, GateTrialBudget):
+        complete = _complete_day_amounts(histories, settings, now)
+        if record is None and checked_at is None:
+            breach = _book_gate(self._book, state, settings, request, readings=readings, complete_days=complete,
+                                launch_index=index, memory=pricing)
+            self._require_current_inputs(snapshot)
+            return _GateBookingProjection(breach_reason(breach))
+        if inputs is not None:
+            bookings = (*state.gate_reservations, request) if checked_at is None else state.gate_reservations
+            inputs = inputs.with_launch_pricing(snapshot.launches, bookings, readings, now)
+        if inputs is not None and checked_at is None and isinstance(request.trial, GateTrialBudget):
             trial = request.trial
             if request.mode != 'gpu-size-trial' or not trial.trial_id or trial.limit_usd <= 0:
                 raise LedgerUnavailable('The GPU trial budget is invalid')
@@ -6827,8 +7111,7 @@ class GateSpendingReader:
             limit, total = _gpu_trial_budget(state, trial, settings.box_minimum_seconds)
             if total + trial_gate_cost(request, settings.box_minimum_seconds) > limit:
                 self._require_current_inputs(snapshot)
-                if self._book.gate_start_inputs(settings_path) != inputs:
-                    raise SpendingInputsChanged('Cost files changed during the spending check')
+                inputs.require_same_pricing(self._book.gate_start_inputs(settings_path))
                 return _GateBookingProjection('gpu_size_trial_limit_usd')
             request = replace(request, trial=GateTrialBudget(trial.trial_id, limit))
 
@@ -6846,14 +7129,12 @@ class GateSpendingReader:
             proposed_index = next(index for index, row in enumerate(state.gate_reservations) if row.attempt == request.attempt)
 
         self._book.price_gates(state, readings, now, launch_index=index, memory=pricing if record is None else None)
-        complete = tuple(CompleteDayAmount(row.latest.period_start, row.latest.period_end, row.latest.actual_usd)
-                         for row in _bill_day_reads(histories, now) if _bill_is_complete(row, settings, now))
         breach = self._book.priced_reservation_breach(state, settings, now, fixed, readings, complete,
             pricing if record is None else None, daily_limit=request.daily_limit)
         reason = breach_reason(breach)
-        self._require_current_inputs(snapshot)
-        if inputs is not None and self._book.gate_start_inputs(settings_path) != inputs:
-            raise SpendingInputsChanged('Cost files changed during the spending check')
+        self._require_current_inputs(snapshot, checked_booking=request if checked_at is not None else None)
+        if inputs is not None:
+            inputs.require_same_pricing(self._book.gate_start_inputs(settings_path))
         if record is None and reason:
             _ = state.gate_reservations.pop(proposed_index)
         if reason and save and record is not None and isinstance(breach, LimitBreach):
@@ -6869,14 +7150,46 @@ class GateSpendingReader:
                           daily=daily, monthly=monthly, trials=trials)
         return _GateBookingProjection('', updated.with_shared_evidence(state), inputs)
 
-    def _require_current_inputs(self, snapshot: GateSpendingSnapshot) -> None:
-        launches = snapshot.launches
-        if (_spending_file_version(self._book.path) != snapshot.version
-                or _spending_file_version(self._book.launch_history_path) != (
+    def _require_current_inputs(self, snapshot: GateSpendingSnapshot, *, checked_booking: GateReservation | None = None
+                                ) -> None:
+        path = self._book.path
+        if _spending_file_version(path) != snapshot.version:
+            previous = snapshot.start_record
+            if previous is None:
+                raise SpendingInputsChanged('Cost files changed during the spending check')
+            current = _GateStartRecord.decode(mapping(cast(object, json.loads(path.read_text()))))
+            current.require_same_spending(previous)
+            if checked_booking is not None and all(row.reservation != checked_booking for row in current.bookings):
+                raise SpendingInputsChanged('Cost files changed during the spending check')
+        if snapshot.start_record is None:
+            launches = snapshot.launches
+            if (_spending_file_version(self._book.launch_history_path) != (
                     launches.version if isinstance(launches, _SpendingFileRead) else launches)
-                or self._book.bill_paths() != tuple(self._charge_files)
+                    or _spending_file_version(self._book.directory / 'spot-prices.json') != self._pricing.spot_version):
+                raise SpendingInputsChanged('Cost files changed during the spending check')
+        if (self._book.bill_paths() != tuple(self._charge_files)
                 or any(_spending_file_version(path) != saved.version for path, saved in self._charge_files.items())):
             raise SpendingInputsChanged('Cost files changed during the spending check')
+
+
+def _book_gate(book: CostLedger, state: LedgerEvidence, settings: SpendingSettings, request: GateReservation, *,
+               publish_index: bool = False, readings: Sequence[ChargeRead] | None = None,
+               complete_days: Sequence[CompleteDayAmount] | None = None,
+               launch_index: _LaunchIndex | None = None, memory: _GatePricing | None = None,
+               ) -> LimitBreach | WithinLimits:
+    """Add a booking to the supplied evidence if it fits the limits."""
+    now = request.at
+    costs = _charges(state, settings, now, current_window=True, require_fresh=False) if memory is None else None
+    readings = book.read_bills() if readings is None else readings
+    fixed = _fixed_reserve(state, settings, readings, now, costs)
+    state.gate_reservations.append(request)
+    book.price_gates(state, readings, now, launch_index=launch_index, memory=memory, publish_index=publish_index)
+    complete_days = book.read_complete_day_amounts(settings, now) if complete_days is None else complete_days
+    breach = book.priced_reservation_breach(state, settings, now, fixed, readings, complete_days, memory,
+                                           daily_limit=request.daily_limit)
+    if isinstance(breach, LimitBreach):
+        _ = state.gate_reservations.pop()
+    return breach
 
 
 def spending_guard(settings_path: Path, directory: Path, purpose: SpendingPurpose = "admission", *,

@@ -206,7 +206,11 @@ It passes when every region passes.
 
 `aws_target.py serve` supervises bounded `tick` child processes for the existing `aws-target.service`.
 Each child refreshes the account charges while an AWS target is on.
-`refresh_interval_s` sets the pause between ticks. `refresh_timeout_s` bounds each child.
+The service starts a tick at once.
+`account_refresh_interval_seconds` sets the pause between ticks.
+The service checks the AWS switches each second and ends the pause when AWS turns on.
+If AWS turns on during a tick, the service starts the next tick at once.
+`account_refresh_timeout_seconds` limits each child process.
 When AWS refuses the key itself (`KEY_REFUSED_CODES` in `aws_cli.py`, such as `AuthFailure`), the child writes `key_refused.json` in the account directory and stops.
 While that record exists, each child makes no AWS call.
 The hourly job also makes no AWS call while the record exists.
@@ -245,6 +249,13 @@ The row returns to green when all regions pass.
 
 Run `scripts/lib/py scripts/aws_target/aws_target.py cpu-gate-image-preview` to print the current result.
 The preview sends no message and saves no alert state.
+
+### AWS page read alert
+
+Alert 69 sends routine notices to the `aws-notices` duty holder.
+Each publication groups new AWS page read failures into one notice.
+It groups recovered reads into one recovery notice.
+A read stays failed until a good read clears it.
 
 Every AWS launch uses a one-time Spot request that terminates its box. `test_one_time_spot.py` checks the gate template and the launch calls.
 
@@ -484,8 +495,9 @@ It validates changed rows and checks all rules that use more than one row.
 It reuses the launch index when the journal version matches.
 The reader compares up to 4 KiB from the end of the cached journal with the same bytes in the file.
 It reads only new journal rows when that check passes.
-It checks the ledger stamp from the snapshot used for the decision.
-It refuses a booking if the cost files change during the check.
+It checks that the spending inputs still match the snapshot used for the decision.
+It refuses a booking when another booking starts or ends during the check.
+The legacy reader checks the file stamps for the ledger, launch journal, bills, and saved Spot prices.
 It reuses closed gate prices and compute intervals for the retired builder when their inputs match.
 It recalculates the current booking, open charges, and bill eligibility for each request.
 The worker reads launch history again before it checks a start or saves costs.
@@ -537,9 +549,12 @@ A closed journal prevents a late worker from reserving spend or starting a box.
 Queue recovery makes no AWS call.
 A booking without a saved launch request can close while the journal lock excludes workers.
 A request has one current AWS dispatch across worktrees.
-A repeat can start cleanup after the earlier caller ends if the queue grants a slot.
-An open booking can block the grant until the recovery fix lands.
-The repeat launches only after the ledger records the release and the journal confirms closure.
+A second caller waits in its own process and uses the current caller's verified result.
+The caller waits at `result_poll_s` intervals for up to the gate request lifetime.
+It releases the request lock and waits outside the checkout controller lock.
+`cloud_gate.py --check-request JOURNAL CLAIM_ID` checks the holder identity and result in the saved dispatch.
+The second caller can start cleanup after the current caller exits.
+It launches only if the current caller has no result and the journal confirms closure.
 The queue syncs the ledger directory before it records closure.
 If AWS might have accepted a launch, the worker keeps its first token until it confirms the result.
 An open reservation or an unconfirmed launch keeps the assignment current until local records confirm its end.
@@ -734,7 +749,13 @@ The backup stages the ledger before it takes an SQLite snapshot of the history.
 Backup and restore check that the snapshot contains the ledger's ended bookings.
 Other staged ledgers use grouped closed charges while the input revision and accounting day match.
 It reads the shared resource evidence from the start record when the evidence fits within the 32 KiB target.
-The worker prepares spending before it acquires `cost-ledger.lock` and checks the revision before it replaces the record.
+The worker prepares spending before it acquires `cost-ledger.lock`.
+Under the lock, it checks that bookings, spending totals, account evidence, and pricing inputs still match the projection.
+An open booking uses the same spending formula before and after launch.
+The worker accepts changes to the runtime facts of open bookings, including heartbeats and launch and cleanup details.
+It keeps the latest facts and increments the current revision.
+The worker accepts journal changes that preserve the launch times, instance types, and launch counts used for pricing.
+Launch counts affect pricing when a closed booking uses a share of billed S3 costs.
 The worker takes `cloud-gate-launches.lock` before it takes `cost-ledger.lock`.
 If the ledger lock is busy, the worker releases the launch journal lock before it waits.
 It holds both locks during the version check and replacement.
@@ -742,6 +763,9 @@ The launch journal lock protects launch appends and Spot snapshot replacements.
 The Spot refresh syncs the temporary file before it takes the launch journal lock.
 The check compares the bill and Hana provider directory versions without scanning their files under the ledger lock.
 Cleanup writes the confirmed outcome to history before it replaces the start record.
+Another open booking's heartbeat can advance the ledger revision during cleanup.
+Cleanup keeps that heartbeat and records the confirmed outcome and the controller receipt.
+Before cleanup publishes, it also checks that the booking it closes still has the same owner, instance, and runtime facts.
 A retry keeps the first outcome for an unchanged booking.
 A history row can change only if the booking ID matches, the open booking changed, and the close revision is newer.
 A crash can leave a provisional absence in history while the booking stays open.
@@ -924,6 +948,10 @@ The flag is `gate.py --outside-daily-limit "<his words>"`; the words must not be
 The marked run can start when the day is at its limit.
 The monthly limit still counts the run.
 `merge_checkpoint.py` takes the same flag for a merge run: a single run, a `--batch` run or a `--from-child` hand-off (List 1095).
+`land_queue.py run-group <id>` takes the same flag for a group run, and a code reload of the run keeps the words (List 2683).
+Only a production named in `outside_daily_limit_productions` of `config/merge_checkpoint.conf` can use it. With no key, no production can.
+Each use needs `--approved-by <production>`: the showrunner of the group's production approves it.
+The group record saves the words, the approver and the time of each use before the run starts.
 It adds the flag and the words to each Merge tests command, so each gate, rerun, base check, batch probe and bump gate of the run carries them.
 Each Merge tests entry must be gate.py; if one is not, the run stops before any merge.
 
@@ -931,13 +959,23 @@ Each Merge tests entry must be gate.py; if one is not, the run stops before any 
 2. Admission keeps one scaler reading and one spending answer for each scope type.
 3. `cloud_gate.run` writes the words in the worker request key `outside_daily_limit`.
 4. The worker books the run with the scope. The ledger saves `outside_daily_limit` on the reservation only for a marked run.
-5. The daily count of every check leaves out the charges of marked runs (source `gate:<attempt>`). The guard does the same for open runs.
+5. For estimated costs, the daily check excludes charges for marked runs, including open runs (source `gate:<attempt>`).
+
+On a billed day, the ledger matches Spot rows by region and machine type.
+It reserves matching billed hours for counted gates, builder compute, compute requests, and Hana compute first.
+The amount outside the daily limit uses the remaining hours.
+The ledger caps this amount at the billed cost of the observed runtime.
+The guard and the booking check use the same cap.
+The monthly count includes the full bill.
 
 The Builds page reads the words from the run owner's command line.
-A marked cloud row adds "outside the daily limit" to its status, and its tooltip gives the words.
-Each day tile on the AWS page shows the amounts inside and outside the daily limit and the day total.
+A marked cloud row adds "outside the daily limit" to its status.
+Its tooltip shows the words.
+Each AWS day tile shows the cost inside the daily limit, the cost outside it, and the day total.
+The tile shows a run count below each amount and uses the same type size for all three amounts.
 The tile uses the warning color for the amount and run count outside the daily limit, including zero.
-The tile shows the run count under each amount and gives the words for marked runs in its tooltip.
+The tooltip shows the words for marked runs.
+A billed day can show runs outside the daily limit with USD 0.00 outside when the bill supports no outside share.
 
 European deployment needs account and policy changes before the regional stacks can start.
 Enable `eu-south-1` and `eu-south-2` on the AWS Account page and wait until each status is `ENABLED`.
@@ -1151,6 +1189,8 @@ The hourly buildlog and image deployment commands start the publisher.
 Last read shows the time of the image read in the user's zone.
 Read now starts the same image read and refreshes the table.
 A failed read shows an error for that region. The next publish reads that region again.
+Read now saves the alert changes for the next regular publication.
+The regular publisher sends the grouped notices after it releases the page lock.
 Day, Week, Month and Year show costs by UTC period.
 The estimate divides the monthly snapshot price by the days in each month.
 The estimate counts the image's creation day through the current day.
@@ -1929,10 +1969,11 @@ The Hana route reads the kind and cap from `needs.hana-gpu.*` and `cap.hana-gpu.
 If the live file lacks either key, the route uses the tested checkout's value.
 Each route chooses the cheapest live Spot offer within the cap of its lane.
 
-Run `verify.sh` with `--target hana-gpu` from the Hana checkout.
+A producer pins the run to hana-gpu with `admission_client.py allow-machine <member> hana-gpu --until <HH:MM> "<reason>"`.
+Then the member runs `verify.sh` from the Hana checkout.
 
 ```sh
-~/.claude/scripts/direct/verify.sh test hana_mimesis_tools --test shader_variants --target hana-gpu
+~/.claude/scripts/direct/verify.sh test hana_mimesis_tools --test shader_variants
 ```
 
 The target accepts the repository in `hana_gpu_repository`.
@@ -1995,7 +2036,7 @@ The GPU guest uses the G and VT Spot quota.
 The worker uses the selected nextest profile.
 The test step also accepts features and `--run-ignored only`.
 The command selects the tests that the box runs.
-`verify.sh test --target hana-gpu` omits the implicit workspace dev features.
+`verify.sh test` on a hana-gpu pin omits the implicit workspace dev features.
 The box checks that nextest reports a pass for each selected test across all test binaries.
 Plain test calls can pass with a warning if nextest selects no tests.
 The request carries the configured test environment to the nextest command on the box.

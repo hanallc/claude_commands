@@ -20,6 +20,7 @@ except FileNotFoundError:
     pass
 
 import base64
+import errno
 import fcntl
 import secrets
 import struct
@@ -36,10 +37,8 @@ import subprocess
 import tempfile
 import math
 import sys
-import tempfile
 import time
 from contextlib import contextmanager, nullcontext, suppress
-from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from threading import Lock, RLock
 from functools import cache, cached_property
@@ -57,7 +56,7 @@ from scripts.herdr import message_proof as _message_proof
 from scripts.agents import member_launch, worker_lifecycle
 from scripts.lib import claude_flags, conf, installed_tools, models_registry, operation_deadline, script_prompts, session_folder
 from scripts.lib.agent_program import is_agent_process, is_claude_process as is_claude_process, is_codex_process as is_codex_process
-from scripts.lib.agent_scope import agents_slice, agent_scope_prefix
+from scripts.lib.agent_scope import agent_scope_command, agent_scope_prefix, agents_slice
 from scripts.lib import legacy_identity
 from scripts.lib import process_start
 from scripts.lib.atomic_file import write_text_atomic
@@ -1800,11 +1799,23 @@ class PaneObservations:
     @property
     def process_places(self) -> HerdrProcessPlacements:
         if self.bulk_placement is None:
-            self.bulk_placement = herdr_places()
+            pids = _placement_pids.get()
+            self.bulk_placement = herdr_places() if pids is None else herdr_places(pids, include_unplaced=True)
         return self.bulk_placement
 
 
 _pane_observations: ContextVar[PaneObservations | None] = ContextVar("pane_observations", default=None)
+_placement_pids: ContextVar[frozenset[int] | None] = ContextVar("placement_pids", default=None)
+
+
+@contextmanager
+def observed_process_candidates(pids: frozenset[int]) -> Generator[None]:
+    """Limit the shared placement scan to the processes this reader needs."""
+    token = _placement_pids.set(pids)
+    try:
+        yield
+    finally:
+        _placement_pids.reset(token)
 
 
 _reported_target_retentions: ContextVar[set[tuple[HerdrPlace | NotInHerdr, str | AgentProcessIdentity, str]]] = (
@@ -1950,7 +1961,25 @@ class Herdr:
             ("agent", "list"), ("pane", "process-info"))
         if (observed is not None and arguments[:2] == ("pane", "process-info")
                 and worker_lifecycle.effective_deadline(deadline) == math.inf):
-            self._process_info_batch(observed)
+            if _placement_pids.get() is None:
+                self._process_info_batch(observed)
+            elif (key not in observed.replies and arguments[2:3] == ("--pane",)
+                  and len(arguments) == 4 and not os.environ.get("HERDR_BIN")):
+                try:
+                    observed.replies[key] = self.socket_request("pane.process_info", pane_id=arguments[3])
+                except (OSError, HerdrFailure, ValueError):
+                    pass
+        if (observed is not None and key not in observed.replies and deadline == math.inf
+                and len(arguments) == 2 and arguments in (("pane", "list"), ("agent", "list"))
+                and not os.environ.get("HERDR_BIN")):
+            kind = arguments[0]
+            try:
+                reply = self.socket_request(f"{kind}.list")
+                _ = json_items(reply.get(f"{kind}s"), f"herdr {kind} list")
+            except (OSError, HerdrFailure, ValueError):
+                pass
+            else:
+                observed.replies[key] = reply
         if shared and observed is not None and key in observed.replies:
             reply = observed.replies[key]
         else:
@@ -1977,6 +2006,10 @@ class Herdr:
 
         return _PaneProcessInfo(info, read_again)
 
+    def read_shell_process_batch(self, observed: PaneObservations) -> None:
+        """Read process info when placement needs retained pane shells."""
+        self._process_info_batch(observed)
+
     def _process_info_batch(self, observed: PaneObservations) -> None:
         """Read all pane processes in one report batch without CLI subprocesses."""
         if self.session in observed.process_batches:
@@ -1987,15 +2020,15 @@ class Herdr:
         if isinstance(run, PaneEvidenceRun):
             with run.lock:
                 panes = [pane for pane in panes if self._pane_evidence_key(pane) not in run.sessions]
-        def read(pane: str) -> tuple[str, dict[str, object]]:
+        ids = [json_text(pane.get("pane_id"), "pane id") for pane in panes]
+        missing = [pane for pane in ids if (self.session, ("pane", "process-info", "--pane", pane)) not in observed.replies]
+        for pane in missing:
             try:
-                return pane, self.socket_request("pane.process_info", pane_id=pane)
+                reply = self.socket_request("pane.process_info", pane_id=pane)
             except (OSError, HerdrFailure):
-                return pane, {}
-        with ThreadPoolExecutor(max_workers=16) as pool:
-            for pane, reply in pool.map(read, [json_text(pane.get("pane_id"), "pane id") for pane in panes]):
-                if reply:
-                    observed.replies[self.session, ("pane", "process-info", "--pane", pane)] = reply
+                continue
+            if reply:
+                observed.replies[self.session, ("pane", "process-info", "--pane", pane)] = reply
 
     def socket_request(self, method: str, **params: object) -> dict[str, object]:
         """Send one request to this session's socket."""
@@ -3318,11 +3351,18 @@ class Herdr:
         processes = _foreground_processes(info)
         if foreground == shell:
             activity = PaneAtShell()
-        elif any(is_agent_process(_foreground_arguments(process), kind) for process in processes):
-            activity = AgentProcessPresent()
         else:
-            activity = PaneRunning(tuple(json_text(process.get("name"), "startup process name")
-                                         for process in processes if _foreground_arguments(process)))
+            names: list[object] = []
+            for process in processes:
+                arguments = _foreground_arguments(process)
+                if isinstance(arguments, _MissingForegroundArguments):
+                    continue
+                if is_agent_process(arguments, kind):
+                    activity = AgentProcessPresent()
+                    break
+                names.append(process.get("name"))
+            else:
+                activity = PaneRunning(tuple(json_text(name, "startup process name") for name in names))
         return PaneStartupObservation(PaneShell(shell), activity)
 
     def native_session(self, pane: str, kind: str, timeout: float, *,
@@ -3446,7 +3486,14 @@ class Herdr:
 
     def footer(self, pane: str, *, codex: bool) -> tuple[str, ...]:
         """Read the footer from the active terminal screen."""
-        screen = self.run("pane", "read", pane, "--source", "detection")
+        if _pane_observations.get() is not None and not os.environ.get("HERDR_BIN"):
+            try:
+                reply = self.socket_request("pane.read", pane_id=pane, source="detection")
+                screen = json_text(json_object(reply.get("read"), "pane read").get("text"), "pane read text")
+            except (OSError, HerdrFailure, ValueError):
+                screen = self.run("pane", "read", pane, "--source", "detection")
+        else:
+            screen = self.run("pane", "read", pane, "--source", "detection")
         composer = _composer_region(screen, codex=codex)
         return tuple(screen.splitlines()[composer.end:]) if isinstance(composer, ComposerRegion) else ()
 
@@ -4104,7 +4151,8 @@ def _linux_codex_fork_children(codex: Sequence[tuple[dict[str, object], list[str
 
 
 def _codex_foreground(foreground: list[dict[str, object]], process: dict[str, object],
-                      arguments: list[str], *, for_input: bool) -> ProvedCodexForeground | ForegroundWithoutArgv:
+                      arguments: list[str], missing_argv: list[_MissingForegroundArguments], *,
+                      for_input: bool) -> ProvedCodexForeground | ForegroundWithoutArgv:
     pid = _foreground_pid(process)
     darwin = _platform() == "darwin"
     proved = {pid}
@@ -4143,10 +4191,14 @@ def _codex_foreground(foreground: list[dict[str, object]], process: dict[str, ob
             raise HerdrFailure("foreground process is outside the Codex process tree")
         proved.update(path)
         exited = states[child_pid].exited
-        if not exited and program in ("node", "nodejs") and not _foreground_arguments(child):
-            if unreadable_node is not None or sum(row.get("pid") == child_pid for row in foreground) != 1:
-                raise HerdrFailure(unreadable_reason)
-            unreadable_node = child_pid
+        if not exited and program in ("node", "nodejs"):
+            for missing in missing_argv:
+                if missing.process is not child:
+                    continue
+                reason = missing.reason("a foreground Node process has no arguments")
+                if unreadable_node is not None or sum(row.get("pid") == child_pid for row in foreground) != 1:
+                    raise HerdrFailure(reason)
+                unreadable_node, unreadable_reason = child_pid, reason
         descendants.append(CodexForegroundDescendant(child_pid, program, exited))
     if unreadable_node is not None:
         programs = ", ".join(_foreground_program(row) for row in foreground)
@@ -4185,24 +4237,25 @@ def _prove_foreground_owner(info: dict[str, object], *, for_input: bool, message
     foreground = _foreground_processes(info)
     claude: list[tuple[dict[str, object], list[str]]] = []
     codex: list[tuple[dict[str, object], list[str]]] = []
-    claude_without_argv: list[dict[str, object]] = []
-    codex_without_argv: list[dict[str, object]] = []
+    claude_without_argv: list[_MissingForegroundArguments] = []
+    codex_without_argv: list[_MissingForegroundArguments] = []
     for process in foreground:
         arguments = _foreground_arguments(process)
-        if is_codex_process(arguments):
+        if isinstance(arguments, _MissingForegroundArguments):
+            program = _foreground_program(process)
+            if program == "claude":
+                claude_without_argv.append(arguments)
+            elif program in {"codex", "node", "nodejs"}:
+                codex_without_argv.append(arguments)
+        elif is_codex_process(arguments):
             codex.append((process, arguments))
         elif is_claude_process(arguments):
             claude.append((process, arguments))
-        elif not arguments:
-            program = _foreground_program(process)
-            if program == "claude":
-                claude_without_argv.append(process)
-            elif program in {"codex", "node", "nodejs"}:
-                codex_without_argv.append(process)
     if codex_without_argv and not codex:
         programs = ", ".join(_foreground_program(process) for process in foreground)
-        reason = f"agent argv is unavailable. Foreground programs are {programs}"
-        process = codex_without_argv[0]
+        missing = codex_without_argv[0]
+        reason = f"{missing.reason()}. Foreground programs are {programs}"
+        process = missing.process
         pid = process.get("pid")
         if (len(codex_without_argv) == 1 and isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
                 and sum(item.get("pid") == pid for item in foreground) == 1):
@@ -4221,16 +4274,16 @@ def _prove_foreground_owner(info: dict[str, object], *, for_input: bool, message
             if len(codex) != 1:
                 raise HerdrFailure(f"expected one foreground codex process, found {len(codex)}")
             process, arguments = codex[0]
-            unreadable = [row for row in codex_without_argv if _foreground_program(row) == "codex"]
+            unreadable = [missing for missing in codex_without_argv if _foreground_program(missing.process) == "codex"]
             if unreadable:
-                reason = "another foreground Codex process has no arguments"
-                missing_pid = _foreground_pid(unreadable[0])
+                reason = unreadable[0].reason("another foreground Codex process has no arguments")
+                missing_pid = _foreground_pid(unreadable[0].process)
                 if len(unreadable) == 1 and sum(row.get("pid") == missing_pid for row in foreground) == 1:
                     programs = ", ".join(_foreground_program(row) for row in foreground)
                     return ForegroundWithoutArgv("codex", f"{reason}. Foreground programs are {programs}",
                                                  missing_pid, agent_named=False, owner_pid=_foreground_pid(process))
                 raise HerdrFailure(reason)
-            owner = _codex_foreground(foreground, process, arguments, for_input=for_input)
+            owner = _codex_foreground(foreground, process, arguments, codex_without_argv, for_input=for_input)
         except _CodexForegroundProcessGone:
             raise
         except HerdrFailure as error:
@@ -4278,10 +4331,11 @@ def _prove_foreground_owner(info: dict[str, object], *, for_input: bool, message
             return UnprovedForegroundOwner("claude", str(error))
         return UnprovedForegroundOwner("claude", f"expected one foreground claude process, found {len(claude)}")
     if claude_without_argv:
-        reason = "agent argv is unavailable"
+        missing = claude_without_argv[0]
+        reason = missing.reason()
         if len(claude_without_argv) == 1:
             try:
-                pid = _foreground_pid(claude_without_argv[0])
+                pid = _foreground_pid(missing.process)
             except HerdrFailure:
                 return UnprovedForegroundOwner("claude", reason)
             if sum(process.get("pid") == pid for process in foreground) == 1:
@@ -4382,7 +4436,7 @@ def _foreground_program(process: dict[str, object]) -> str:
     name = process.get("name")
     if isinstance(name, str) and name:
         return Path(name).name or "unknown"
-    arguments = _foreground_arguments(process)
+    arguments = _reported_foreground_arguments(process)
     return Path(arguments[0]).name if arguments else "unknown"
 
 
@@ -5045,6 +5099,23 @@ def _pane_shell() -> str:
     return "/bin/sh"
 
 
+def refresh_pane_shell() -> str:
+    """Rewrite an existing pane shell wrapper when the agent scope settings changed (List 890).
+
+    New panes then take the new settings without a server restart. Open panes keep their scope.
+    Return the failure reason, or an empty string.
+    """
+    path = _pane_shell_path()
+    try:
+        current = path.read_text(encoding="utf-8")
+        expected = _PANE_SHELL_SCRIPT.replace("@SCOPE_PREFIX@", shlex.join(agent_scope_command()))
+    except FileNotFoundError:
+        return ""
+    except (OSError, conf.Unusable) as error:
+        return str(error)
+    return "" if current == expected else _pane_scopes_unavailable()
+
+
 def _pane_scopes_unavailable() -> str:
     """Probe a scope and write the wrapper. Return the failure reason, or an empty string."""
     prefix, unavailable = agent_scope_prefix()
@@ -5259,15 +5330,20 @@ def open_tab(name: str, space: str, title: str, cwd: str, environment: dict[str,
 
 
 def save_shared_layout(running: set[str]) -> None:
-    """Save the shared session's workspace and tab order, when that session is among the `running` ones.
-
-    A tab the user renamed in herdr reaches the saved layout here; launchers save after each change.
-    """
+    """Save the layout and refresh worker models during Herdr upkeep."""
     name = shared_session()
     if name in running:
         client = Herdr(name)
         with _LayoutLock(name):
             client.save_layout()
+        _record_worker_models()
+
+
+def _record_worker_models() -> None:
+    """Publish model pairs outside the page and the layout lock."""
+    record = cast(Callable[[], None], import_module("scripts.accounts.accounts").record_worker_models)
+    with operation_deadline.within(time.monotonic() + PROGRAM_TIMEOUT_SECONDS):
+        record()
 
 
 def reload_agent_rules(name: str) -> bool:
@@ -6026,12 +6102,48 @@ def _process_arguments(process: Path) -> list[str]:
     return [value for value in process.joinpath("cmdline").read_bytes().decode(errors="replace").split("\0") if value]
 
 
-def _foreground_arguments(process: dict[str, object]) -> list[str]:
-    """Read the supplied arguments. An empty list leaves the arguments unknown."""
+def _reported_foreground_arguments(process: dict[str, object]) -> list[str]:
     arguments = process.get("argv")
     if not isinstance(arguments, list):
         return []
     return [json_text(value, "foreground process argument") for value in cast(list[object], arguments)]
+
+
+@dataclass(frozen=True)
+class _MissingForegroundArguments:
+    process: dict[str, object]
+    proc_detail: str = ""
+
+    def reason(self, message: str = "agent argv is unavailable") -> str:
+        return f"{message}: herdr omitted it; {self.proc_detail}" if self.proc_detail else message
+
+
+def _foreground_arguments(process: dict[str, object]) -> list[str] | _MissingForegroundArguments:
+    """Read omitted Linux arguments only while the process start stays the same."""
+    arguments = _reported_foreground_arguments(process)
+    if arguments:
+        return arguments
+    if _platform() != "linux":
+        return _MissingForegroundArguments(process)
+    try:
+        pid = _foreground_pid(process)
+    except HerdrFailure:
+        return _MissingForegroundArguments(process)
+    try:
+        start = int(_linux_process_stat(pid)[19])
+        raw = (proc_root() / str(pid) / "cmdline").read_bytes()
+        end = int(_linux_process_stat(pid)[19])
+    except OSError as error:
+        name = errno.errorcode.get(error.errno or 0, "failed")
+        return _MissingForegroundArguments(process, f"/proc read {name}")
+    except (ValueError, IndexError):
+        return _MissingForegroundArguments(process, "/proc start time is unavailable")
+    if start != end:
+        return _MissingForegroundArguments(process, "/proc start time changed")
+    fields = raw.removesuffix(b"\0").split(b"\0")
+    if not fields[0]:
+        return _MissingForegroundArguments(process, "/proc cmdline is empty")
+    return [os.fsdecode(field) for field in fields]
 
 
 class _StartupProcessGone(Exception):
@@ -6540,9 +6652,14 @@ class _LivePanePlaces:
             return {}
         if not self.shells_read:
             self.shells_read = True
+            client = Herdr(self.session)
+            observed = _pane_observations.get()
+            if (observed is not None and _placement_pids.get() is not None
+                    and worker_lifecycle.effective_deadline(math.inf) == math.inf):
+                client.read_shell_process_batch(observed)
             for pane in self.panes:
                 try:
-                    info = json_object(Herdr(self.session).result("pane", "process-info", "--pane", pane)
+                    info = json_object(client.result("pane", "process-info", "--pane", pane)
                                        .get("process_info"), "herdr pane process info")
                 except HerdrFailure:
                     self.shells_complete = False
@@ -6684,12 +6801,27 @@ class HerdrProcessPlacements:
 
 
 @pane_snapshot()
-def herdr_places(pids: Set[int] | None = None) -> HerdrProcessPlacements:
+def herdr_places(pids: Set[int] | None = None, *, include_unplaced: bool = False) -> HerdrProcessPlacements:
     """Share one process scan and limit placement reads to the selected PIDs."""
     if pids is not None and not pids:
         return HerdrProcessPlacements({})
     failures: list[str] = []
     servers: dict[int, str] = {}
+    placements: dict[int, ProcessPlacement] = {}
+    environments: dict[int, dict[str, str]] = {}
+    if pids is not None and include_unplaced:
+        for pid in pids:
+            try:
+                environment = process_environment(pid)
+            except (OSError, HerdrFailure, ValueError, subprocess.SubprocessError):
+                continue
+            if not environment.get("HERDR_PANE_ID") or environment.get("TMUX_PANE"):
+                placements[pid] = _placement_in_session(pid, environment, "", linux_process_parent)
+            else:
+                environments[pid] = environment
+        pids = pids - placements.keys()
+        if not pids:
+            return HerdrProcessPlacements(placements)
     try:
         if _platform() == "darwin":
             processes = {process.pid: process for process in _darwin_processes()}
@@ -6703,13 +6835,14 @@ def herdr_places(pids: Set[int] | None = None) -> HerdrProcessPlacements:
             sessions = _process_sessions(candidates, servers, failures=failures, pids=pids)
             parent = linux_process_parent
     except (OSError, HerdrFailure, ValueError, subprocess.SubprocessError) as error:
-        return HerdrProcessPlacements({}, (str(error),))
-    placements: dict[int, ProcessPlacement] = {}
+        return HerdrProcessPlacements(placements, (str(error),))
     for pid, session in sessions.items():
         if pid in servers or (pids is not None and pid not in pids):
             continue
         try:
-            environment = process_environment(pid)
+            environment = environments.get(pid)
+            if environment is None:
+                environment = process_environment(pid)
         except (OSError, HerdrFailure, ValueError, subprocess.SubprocessError):
             placements[pid] = UnprovedHerdrPlacement(f"cannot read the placement of process {pid}")
             continue
@@ -6751,19 +6884,21 @@ def _live_server_processes(candidates: list[Path], *, failures: list[str] | None
     if not listeners:
         return {}
     holders: dict[str, set[int]] = {}
+    uid = os.getuid()
     for process in candidates:
         try:
-            if process.stat().st_uid != os.getuid():
+            if process.stat().st_uid != uid:
                 continue
-            for descriptor in process.joinpath("fd").iterdir():
-                try:
-                    link = os.readlink(descriptor)
-                except OSError:
-                    continue
-                if link.startswith("socket:[") and link.endswith("]"):
-                    inode = link[8:-1]
-                    if inode in listeners:
-                        holders.setdefault(inode, set()).add(int(process.name))
+            with os.scandir(process / "fd") as descriptors:
+                for descriptor in descriptors:
+                    try:
+                        link = os.readlink(descriptor.path)
+                    except OSError:
+                        continue
+                    if link.startswith("socket:[") and link.endswith("]"):
+                        inode = link[8:-1]
+                        if inode in listeners:
+                            holders.setdefault(inode, set()).add(int(process.name))
         except OSError:
             continue
     if failures is not None:
