@@ -23,6 +23,7 @@ from scripts.lib.helper_tree_test_support import COPY_HELPERS, copy_helpers
 
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.build_targets import target_config
 from scripts.mac_test import eligibility, linux_runner, offload
 from scripts.mac_test.offload_test_commands import WORKSPACE_SWEEP_SETTINGS
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
@@ -495,8 +496,10 @@ class LinuxProcessTests(unittest.TestCase):
         self.process(102, cwd=self.root)
         self.deny_reads(environ=(102,), cwd=(102,), cmdline=(102,))
         self.use_private_processes()
+        linux = target_config.SshTarget("linux", "linux", Path("linux.conf"))
         with mock.patch.object(offload, "mirror_selector_script",
-                               return_value=linux_runner.mirror_selector_script(str(self.mirror))):
+                               return_value=linux_runner.mirror_selector_script(str(self.mirror))), \
+                mock.patch.object(eligibility, "configured_ssh_target", return_value=linux):
             script = offload.leftover_check_script(
                 eligibility.KnownRepository("hana", "https://example.invalid/hana"), "linux",
                 mode=offload.LeftoverCheckMode.SIGNAL_MIRROR_PROCESSES)
