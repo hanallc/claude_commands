@@ -3625,7 +3625,8 @@ def notify_ready(ready_fd: int | None, *, systemd: bool, acknowledge: bool = Fal
 
 
 def _detach(arguments: list[str], task: str, *, program: Path = _STOP_RESUME_PROGRAM, log: Path | None = None,
-            log_fd: int | None = None, initiator: moves.MoveInitiator = moves.MoveInitiator.HAND) -> Path:
+            log_fd: int | None = None, initiator: moves.MoveInitiator = moves.MoveInitiator.HAND,
+            scheduled_group: accounts.ClaudeGroup | None = None) -> Path:
     """Run lifecycle work outside the caller's stop boundary."""
     from scripts.production import showrunners
 
@@ -3645,10 +3646,16 @@ def _detach(arguments: list[str], task: str, *, program: Path = _STOP_RESUME_PRO
         environment[_MOVE_INITIATOR_ENV] = initiator.value
         origin = (f"{_MOVE_INITIATOR_ENV}={initiator.value}",)
     log_options = ["--log", str(log)]
-    if log_fd is not None:
+    if log_fd is not None and scheduled_group is None:
         log_options.extend(("--log-fd", "1"))
     command = [sys.executable, str(program), arguments[0], *log_options, *arguments[1:]]
-    if log_fd is not None:
+    if scheduled_group is not None and sys.platform != "darwin":
+        _ = subprocess.run(["systemd-run", "--user", "--collect", "--quiet", "--no-block", "--service-type=exec",
+                            f"--unit=accounts-next-move-{scheduled_group}", "--property=RuntimeMaxSec=infinity",
+                            "--expand-environment=no", "--property=UnsetEnvironment=CLAUDE_CODE_SESSION_ID", *command],
+                           env=environment, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           check=True, timeout=_DETACHED_START_SECONDS)
+    elif log_fd is not None:
         if sys.platform == "darwin":
             _launch_mac_with_log(command, environment, log_fd)
         else:
@@ -3707,6 +3714,8 @@ def _handoff_batch(selected: list[str], target: str, why: str, warn_seconds: int
     group = ("--group", batch.intent.group) if isinstance(batch.intent, moves.FollowGroupAccount) else ()
     if isinstance(batch.intent, moves.SelectedGroupMove):
         group += ("--selection-id", batch.intent.selection_id)
+    scheduled_group = (batch.intent.group if cause == "auto" and isinstance(batch.intent, moves.SelectedGroupMove)
+                       and batch.intent.initial_batch and sys.platform != "darwin" else None)
     group_scope = ("--explicit-group-scope",) if batch.intent is moves.ExplicitMoveTarget.GROUP_ACCOUNT else ()
     user = ("--user-command", "--move-deadline", str(batch.deadline)) if batch.user_command else ()
     logs = shutdown_state_root() / "logs"
@@ -3717,11 +3726,14 @@ def _handoff_batch(selected: list[str], target: str, why: str, warn_seconds: int
         if isinstance(batch.progress, MoveBatchProgress):
             _publish_move_progress(batch.progress.record)
         try:
-            _ = _detach(["batch", "--target", target, *group, *group_scope, *user, "--why", why, "--cause", cause,
+            arguments = ["batch", "--target", target, *group, *group_scope, *user, "--why", why, "--cause", cause,
                          "--warn-seconds", str(warn_seconds), "--request-id", batch.request_id,
                          *(arg for session, identity in identities.items() if (label := source_accounts.get(session))
-                           for arg in ("--source-account", f"{identity}={label}")),
-                         "--", *identities.values()], "move", log=log, log_fd=stream.fileno())
+                           for arg in ("--source-account", f"{identity}={label}")), "--", *identities.values()]
+            if scheduled_group is None:
+                _ = _detach(arguments, "move", log=log, log_fd=stream.fileno())
+            else:
+                _ = _detach(arguments, "move", log=log, scheduled_group=scheduled_group)
         except DetachedStartupUnconfirmed:
             batch.progress = NoMoveProgress()
             raise

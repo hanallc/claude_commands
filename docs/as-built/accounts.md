@@ -558,6 +558,8 @@ A retry of the selected destination reuses the group transition ID.
 The refusal watcher skips members whose staff rows are busy.
 An automatic move does not wait for a busy row; that member's move fails at once.
 The next refusal pass after the row is free moves that member to the group account.
+The notes timer starts a systemd service for each scheduled Claude group move before it stops any members.
+The service has no runtime limit from the notes timer.
 The watcher uses one read of the move journal for all members.
 The watcher keeps a member on a different account when its latest individual move was by hand and newer than the group selection.
 Each new move request records a `scope` of `group` or `session`.
