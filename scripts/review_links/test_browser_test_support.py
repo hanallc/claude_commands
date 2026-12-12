@@ -65,6 +65,22 @@ class ChromeStartTests(unittest.TestCase):
 
 
 class MarionettePortTests(unittest.TestCase):
+    def test_firefox_launch_uses_a_private_folder_for_the_startup_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for browser in (browser_test_support.Firefox, browser_test_support.MarionetteFirefox):
+                with self.subTest(browser=browser.__name__):
+                    run = root / browser.__name__
+                    run.mkdir()
+                    with (patch.dict(os.environ, {"TMPDIR": temporary}),
+                          patch("subprocess.Popen", side_effect=StartRefused) as start):
+                        with self.assertRaises(StartRefused):
+                            _ = browser(run)
+                    environment = cast(dict[str, str], start.call_args.kwargs["env"])
+                    folder = Path(environment["TMPDIR"])
+                    self.assertEqual(folder.parent, run / "firefox")
+                    self.assertTrue(folder.is_dir())
+
     def test_the_port_wait_reads_the_port_that_firefox_writes_after_it_creates_the_empty_file(self) -> None:
         # Firefox creates the port file empty and then writes the port. An empty read is not the port.
         with tempfile.TemporaryDirectory() as temporary:
