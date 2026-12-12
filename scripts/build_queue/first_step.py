@@ -502,7 +502,7 @@ def _gate_request(command: Sequence[str], source: Path, targets: placement.GateT
     has_scaler = any(candidate.destination.provider == "scaler" for candidate in candidates)
     exclusions = tuple((machine, reason) for machine, reason in targets.exclusions if machine != "aws" or not has_scaler)
     identity = replace(local.identity, gate_targets=replace(targets, names=tuple(ordered_names), exclusions=exclusions),
-                       asked=asked_machines(targets), facts=("natedev-only",) if flag is not None else (),
+                       asked=asked_machines(targets), facts=("local-only",) if flag is not None else (),
                        reservation=parent_reservation(arguments))
     # The candidates hold the targets; the route names no machine (List 2760).
     route = target_config.ANY_ELIGIBLE_TARGET

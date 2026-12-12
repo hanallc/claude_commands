@@ -487,7 +487,7 @@ print("placement image", flush=True)
             destination = placement.PlacementDestination("local", "natedev", fixture.server.host, WHOLE_MAC)
             constraints = placement.PlacementConstraints(execution_identity.SourceKeyKnown("private-source"),
                 ("cargo", "check"), str(fixture.root), "sample", NoOwningSession(),
-                (placement.PlacementCandidate(destination),))
+                (placement.PlacementCandidate(destination),), command_kind="check")
             request = wire.PlacementRequest(local.episode, owner, local.since, local.profile, constraints,
                 identity=local.identity,
                 local=wire.LocalAdmissionContext(local.argv, local.cwd, local.sidecar, local.call,
@@ -1404,9 +1404,9 @@ print("placement image", flush=True)
                     (placement.PlacementCandidate(mac, eligibility), placement.PlacementCandidate(local)))
                 expected = (target_config.LocalRequired(eligibility.reason)
                     if isinstance(eligibility, placement.FixedExclusion) else target_config.ANY_ELIGIBLE_TARGET)
-                self.assertEqual(client.constrained_step_route(target_config.ANY_ELIGIBLE_TARGET, constraints), expected)
+                self.assertEqual(placement.constrained_step_route(target_config.ANY_ELIGIBLE_TARGET, constraints), expected)
                 for pinned in (target_config.MAC_ONLY, target_config.PinnedTarget("mac"), target_config.LOCAL_CALLER):
-                    self.assertEqual(client.constrained_step_route(pinned, constraints), pinned)
+                    self.assertEqual(placement.constrained_step_route(pinned, constraints), pinned)
 
     def test_final_waiter_records_its_fixed_local_route(self) -> None:
         from scripts.build_queue import placement

@@ -201,8 +201,8 @@ class NoAskedMachine:
 
 NO_ASKED_MACHINE = NoAskedMachine()
 
-# What a step needs, from the code of the step: --needs, --writes-tree, --gpu-targets and the gate.py natedev-only flags (List 2760).
-StepFactWord = Literal["macos", "linux-only", "gpu", "tree-write", "natedev-only"]
+# What a step needs, from the code of the step: --needs, --writes-tree, --gpu-targets and the gate.py local-machine flags (List 2760).
+StepFactWord = Literal["macos", "linux-only", "gpu", "tree-write", "local-only"]
 
 
 @dataclass(frozen=True)

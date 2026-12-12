@@ -3642,8 +3642,10 @@ select.select([], [], [], 2)
             claim.assert_called_once()
 
     def test_directory_outside_git_declines_as_unknown_repository(self) -> None:
-        result = self.command(repository=self.unknown_directory)
-        self.assert_declined(result, "repo")
+        # The queue reads the repository of the command kind and refuses a folder outside Git (List 2760).
+        reply = self.fixture_placement(self.unknown_directory, "nextest", eligibility.DEFAULT_MAC_SETTINGS, ())
+        assert isinstance(reply, wire.DispatchStatus), reply
+        self.assertEqual(reply.retry, placement.DoNotRetry("repo"))
         self.assertEqual(self.events(), [])
 
     def mac_probe_events(self) -> list[CommandEvent]:

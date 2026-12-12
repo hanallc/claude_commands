@@ -80,6 +80,19 @@ def placement_request(fixture: AdmissionFixture, *, session: placement.Submittin
                                  code_version=local.code_version)
 
 
+def with_route_fields(request: wire.PlacementRequest, route: target_config.StepRoute) -> wire.PlacementRequest:
+    """The request with the fields that give the route: a pin asks for its machine, a Mac-only route claims macOS.
+
+    The queue builds the route from the asked and facts fields, never from the route the caller sends (List 2760).
+    """
+    identity = request.identity
+    if isinstance(route, PinnedTarget):
+        identity = replace(identity, asked=wire.AskedMachines((route.target,)))
+    elif isinstance(route, target_config.MacOnly):
+        identity = replace(identity, facts=("macos",))
+    return replace(request, route=route, identity=identity)
+
+
 def mac_claim_request(fixture: AdmissionFixture) -> tuple[wire.PlacementRequest, Path]:
     """Give a provider claim a private checkout that matches its assignment."""
     worktree = fixture.root / "hana"

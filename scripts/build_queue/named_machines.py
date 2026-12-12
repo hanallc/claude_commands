@@ -164,7 +164,7 @@ def field_route(request: wire.PlacementRequest) -> target_config.StepRoute:
     if writes_tree(request):
         return target_config.WRITES_TREE
     names = asked.names if isinstance(asked, wire.AskedMachines) else ()
-    if len(names) == 1 and names[0] == local_machine():
+    if len(names) == 1 and names[0] in local_machines():
         # The caller's own reason (a producer's pin) is the text the Builds page shows.
         route = request.route
         return route if isinstance(route, target_config.LocalRequired) else target_config.LOCAL_CALLER
@@ -172,7 +172,8 @@ def field_route(request: wire.PlacementRequest) -> target_config.StepRoute:
         return target_config.MAC_ONLY
     if len(names) == 1:
         return target_config.PinnedTarget(names[0])
-    return target_config.ANY_ELIGIBLE_TARGET
+    # The page shows the fixed local reason when the configuration excludes every other machine.
+    return placement.constrained_step_route(target_config.ANY_ELIGIBLE_TARGET, request.constraints)
 
 
 def unreadable_step(request: wire.PlacementRequest) -> str:
@@ -278,6 +279,11 @@ def writes_tree(request: wire.PlacementRequest) -> bool:
 def local_machine() -> str:
     """The machine that runs the queue: a local route of the caller's own choice names it."""
     return target_config.local_target().name
+
+
+def local_machines() -> tuple[str, ...]:
+    """The configured local targets; a configuration with none has no local machine to ask for."""
+    return tuple(target.name for target in target_config.read_targets() if isinstance(target, target_config.LocalTarget))
 
 
 def pinned_request(request: wire.PlacementRequest, permission: wire.MachinePermission

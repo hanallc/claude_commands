@@ -10,6 +10,7 @@ from scripts.aws_target.gate_pin import NO_PIN, UNPINNED, GatePin, Pinned, Unpin
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_targets.target_config import CLOUD_GATE_OFF_REASON as CLOUD_GATE_OFF_REASON, MacSwitchCheck
+from scripts.build_targets.target_config import AnyEligibleTarget, LocalRequired, StepRoute
 from scripts.mac_test.claim_state import ClaimScope
 
 SubmittingSession = OwningSession | NoOwningSession
@@ -670,3 +671,15 @@ def retry_decision(destination: PlacementDestination, reason: str | execution_id
 
 def copy_order(purpose: SpeculativeCopy, episode: str) -> tuple[float, str]:
     return purpose.call_started, episode
+
+
+def constrained_step_route(route: StepRoute, constraints: PlacementConstraints) -> StepRoute:
+    """Show the fixed local reason when every remote candidate is excluded."""
+    if not isinstance(route, AnyEligibleTarget):
+        return route
+    remote = tuple(candidate for candidate in constraints.candidates if candidate.destination.provider != "local")
+    if not remote or any(not isinstance(candidate.eligibility, FixedExclusion) for candidate in remote):
+        return route
+    reasons = dict.fromkeys(candidate.eligibility.reason for candidate in remote
+                            if isinstance(candidate.eligibility, FixedExclusion))
+    return LocalRequired("; ".join(reasons))

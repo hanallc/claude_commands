@@ -2536,19 +2536,6 @@ def step_facts(args: ClientArguments) -> tuple[wire.StepFactWord, ...]:
     return tuple(facts)
 
 
-def constrained_step_route(route: target_config.StepRoute,
-                           constraints: placement.PlacementConstraints) -> target_config.StepRoute:
-    """Show the fixed local reason when every remote candidate is excluded."""
-    if not isinstance(route, target_config.AnyEligibleTarget):
-        return route
-    remote = tuple(candidate for candidate in constraints.candidates if candidate.destination.provider != "local")
-    if not remote or any(not isinstance(candidate.eligibility, placement.FixedExclusion) for candidate in remote):
-        return route
-    reasons = dict.fromkeys(candidate.eligibility.reason for candidate in remote
-                            if isinstance(candidate.eligibility, placement.FixedExclusion))
-    return target_config.LocalRequired("; ".join(reasons))
-
-
 def _print_placement_refusal(reason: str) -> int:
     print("refused\t" + " ".join(reason.splitlines()))
     return 2
@@ -2710,7 +2697,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
                 memory_kill_retry=args.memory_kill_retry), prerequisite=prerequisite,
             purpose=placement.SpeculativeCopy(args.parent_episode, args.call_started)
                 if args.parent_episode else placement.NormalStep(),
-            route=constrained_step_route(asked_route, constraints))
+            route=placement.constrained_step_route(asked_route, constraints))
         if args.request_file is not None:
             write_text_atomic(args.request_file, wire.encode_request(request), new_file_mode=0o600)
             return 0

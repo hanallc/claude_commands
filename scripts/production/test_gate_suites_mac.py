@@ -209,7 +209,9 @@ class GateRouteSuitesTests(GateSuitesFixture):
                 assert isinstance(request.profile, admission_records.StepProfile)
                 sidecar = str(queue.root / "placement.cgroup")
                 guest_target = placement.PlacementDestination("ssh", "mac-linux", "fixture-mac", claim_state.WHOLE_MAC)
-                request = replace(request, profile=replace(request.profile, step="gate"), local=replace(
+                # Only a gate request carries the gate_targets field (List 2760).
+                request = replace(request, identity=replace(request.identity, gate_targets=placement.GateTargets(
+                    ("mac-linux", "natedev"), ())), profile=replace(request.profile, step="gate"), local=replace(
                     request.local, argv=command, sidecar=sidecar),
                     constraints=replace(request.constraints, command=command,
                     source_key=self.checkout_source_key(),
