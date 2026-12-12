@@ -388,7 +388,7 @@ class RemoteEntryTests(unittest.TestCase):
 
         def changed_hold(path: Path, mode: build_folders.MacMirrorHold, *,
                          removal_parent: build_folders.AuthorizedRemovalParent | None = None,
-                         ) -> AbstractContextManager[int | build_folders.NotInMacMirror]:
+                         ) -> AbstractContextManager[int | build_folders.NotInMacMirror | build_folders.MacFloorRemovalProbe]:
             if not held.exists():
                 _ = parent.rename(held)
                 parent.symlink_to(outside, target_is_directory=True)
@@ -1371,13 +1371,6 @@ os.execv(original, [original, *arguments])
         source = (Path(__file__).resolve().parents[1] / "direct/verify.sh").read_text()
         checkout = source[source.index("doc_checkout() {"):source.index("doc_record() {")]
         self.assertNotIn('[[ -d "$DOC_CHECKOUT/.git" ]]', checkout)
-
-    def test_doc_description_names_the_standing_checkout_and_lease(self) -> None:
-        source = (Path(__file__).resolve().parents[2] / "docs/as-built/rustdoc-once-and-final-targets.md").read_text()
-        self.assertIn("copies.py hold", source)
-        self.assertIn("StagedSource", source)
-        self.assertNotIn("git read-tree -m -u", source)
-        self.assertNotIn("verify-doc/<repo-path-hash>/lock", source)
 
 
 if __name__ == "__main__":

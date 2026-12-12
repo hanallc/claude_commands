@@ -170,8 +170,10 @@ A route that returns to natedev releases its cloud reservation before it request
 
 Cloud reservations need zero local memory.
 They do not consume memory room, CI room, head protection, start spacing, or progress memory.
-Local waits and cloud waits have separate admission orders.
-Cloud gates wait in arrival order when all cloud slots are in use.
+Direct cloud requests and scaler placements use the same admission order.
+The order includes the move pins for placement requests.
+The Builds page reads this order from the service.
+The page shows reservations that wait for cloud launch before the waits for admission.
 The wait text includes the used slots and the slot limit.
 `lanes.claude-aws.claude_commands=8` sets the limit in `config/build_targets.conf`.
 The used slots count cloud reservations and current scaler assignments.
@@ -748,19 +750,28 @@ The Build limits card follows the pressure pill and precedes the Target availabi
 The card starts closed.
 The Build limits table shows a lane box for each repository and target.
 The box shows the lane limit beside marks for runs, kept places, and waits.
+The columns are `hana-gpu`, natedev, `mac`, `mac-linux` and `claude-aws`.
+The `hana-gpu` column shows when `build_targets.conf` has `enabled.hana-gpu`. It shows the Hana CPU route runs on that target.
+The `mac-linux` column shows when the feed reads Mac Linux work or `enabled.mac-linux` exists.
 The `hana GPU tests` row shows the GPU test limit on natedev and AWS.
+
+Each column heading has an On and Off switch for `enabled.<target>` of that target.
+A switch shows when the setting exists. It is editable when its live value is valid and has no host override.
 The card omits Money today, Places, and Memory for builds.
 
 `BuildLimits.lane_settings` maps cells to existing settings in `build_targets.conf`.
 The editable cells are:
 
 - natedev repository limits with a whole number in `lanes.natedev.<repo>`.
+- Mac and Mac Linux repository limits in `lanes.mac.<repo>` and `lanes.mac-linux.<repo>`, while that target is on.
 - Hana GPU tests with `lanes.natedev.hana.gpu_tests` on natedev and `lanes.hana-gpu.hana.gpu_tests` on AWS.
 - AWS repositories that use the shared `lanes.claude-aws.claude_commands` limit.
 
 The controls require a valid live whole number and a setting without host overrides.
 The box shows — when the feed cannot read the limit.
-The box shows 0 when the lane is off or the target has no rule for it.
+The box shows 0 when the target has no rule for the lane.
+When a target switch is off, its column shows the stored lane counts, dimmed, and its lane controls are disabled.
+The stored counts come from the `lanes.<target>.<repo>` settings, so they return when the switch is on again.
 The shared AWS gate limit covers scaler assignments and direct cloud reservations.
 The configured default scaler route serves `claude_commands`.
 The feed also marks repositories with eligible scaler candidates, scaler assignments, or cloud reservations.
@@ -769,8 +780,8 @@ A Save in one shared cell updates all shared cells.
 The AWS Hana row shows the CPU route limit.
 The AWS Hana GPU tests cell reads its limit from `lanes.hana-gpu.hana.gpu_tests`.
 The AWS GPU tests cell counts only the provider claims that use the GPU test lane.
-The AWS GPU tests cell shows zero when the target switch is off or the total Hana lane is zero.
-The shared AWS gate cells show zero when their target switch is off.
+The AWS GPU tests cell shows its stored count, dimmed, when the target switch is off. It shows zero when the total Hana lane is zero.
+The shared AWS gate cells show their stored count, dimmed, when their target switch is off.
 These closures disable the Save controls until the target switch or total lane permits new work.
 The total Hana lane and the GPU test lane each default to four across all regions.
 AWS also applies `hana_gpu_runs_per_region`, which defaults to one, in each region.
@@ -778,6 +789,8 @@ The natedev Hana GPU tests cell shows the local GPU slot waits.
 The feed rebuilds the cell map when the configuration file stamp changes.
 The minus button stops at zero or at a higher minimum in the setting's bounds.
 Builds and Settings use the same browser function to send requests to `/console/tune`.
+A Builds Save of a lane limit or a target switch uses the send hold: the page holds the request and shows Undo.
+Undo cancels the request before it is sent. The console refuses a held tune request that is not from the Builds page.
 Each Builds request includes the displayed limit and the requested value.
 The console checks the displayed limit under the settings journal lock before it writes the new value.
 If the limit changed, the console returns the current value and leaves it in place.
@@ -1071,6 +1084,7 @@ At 8 MiB, it retains the newest events from the last 14 days in less than 6 MiB.
 1. `admitted` records the original arrival, admission time, wait seconds, need, need source, `is_head`, and `passed`.
 2. `left` records a cancelled waiter or a waiter whose owner is gone.
 3. `ended` records the reservation's end time, outcome, end kind, and sampled peak state.
+4. `token_gap` records when the step left for tokens and when it returned to the queue.
 
 `is_head` is true when the step was the first queued row in queue order.
 A token-waiting row is not a queued row.
@@ -1798,6 +1812,9 @@ This includes `cargo mend`, which builds the workspace.
 The wrapper uses the first other cargo on PATH and keeps its arguments and exit status.
 Non-building commands such as `metadata`, `fmt` and `tree` run immediately in Bash, with no Python and no queue request.
 `test_cargo_wrapper.test_non_building_commands_start_with_no_python_and_no_queue_request` proves this.
+Before a building command, the wrapper reads `LoadState` and `ActiveState` of `sccache.service` with one `systemctl --user show` call.
+When the unit is loaded and not active, the wrapper runs `systemctl --user start sccache.service`. Its `ExecStartPre` stops a stray server first.
+Reason (List 890): a client that finds no server starts one in its own cgroup. That can be an agent pane with a memory limit, and a stop there ends the cache for all builds.
 A call already in `builds.slice` runs at once, unless it runs under `builds-detached.slice`.
 Such a call comes from a queued step or an editor scope, so it has no second queue place.
 A queued step or a reserved `queue_place` program of a detached run also runs its calls at once.
@@ -2106,11 +2123,16 @@ The command leaves the target held until release.
 `clear` and `drain` accept an optional positional target before their options.
 `release [target]` uses the same target form.
 The shared `default_target=natedev` key selects the target when the word is absent.
-Only natedev supports these commands.
-Mac, AWS, and `all` return exit 2 with `<command> <target> is not supported yet`.
-No unsupported command changes any target.
-Use `/build:mac block <why>` for a Mac hold.
-Use `/build:mac unblock` for its release.
+natedev and each configured SSH target (for example `mac` and `mac-linux`) support these commands.
+Each target keeps its own holder, release and enforcer records.
+An unknown name, AWS, or `all` returns exit 2 with `build_hold: unknown hold target <name>; valid targets: ...` and changes no target.
+A clear on an SSH target stops a Mac step that `verify.sh` runs through `offload.py` alone. The run and its steps on natedev and AWS go on.
+The run asks the queue for the stopped step again, and the step waits until the release.
+On `mac-linux`, the gate process holds the launch, so a clear stops the whole gate. A direct `offload.py` call also stops as a whole. Both get the restart notice.
+A runner that ignores TERM gets one KILL after `TERM_GRACE_SECONDS` plus `leftover_timeout_s`.
+A drain on an SSH target keeps the run of each started step there, by `BUILDLOG_RUN`. All steps and `verify.sh` calls of a kept run finish, as on natedev.
+The queue never waits for the release lock when it gives a launch permission. A busy lock answers `build hold changing`, and the runner asks again.
+Use `/build:mac block <why>` and `/build:mac unblock` for a Mac maintenance block.
 
 ### Step state publication
 
@@ -2324,9 +2346,9 @@ A run of a gone Claude session with no director has no route. It is recorded as 
 
 `release --resume` supports a file left by an old release. It refuses while any hold is in force. With no cycle, the holder broadcasts the release. `open_cycle`, `save_cycle` and `write_hold` write a complete temporary file before `os.replace`; holder temporary files stay outside the holder directory.
 
-**Release intent.** The last holder's release is saved atomically in `BUILD_HOLD_RELEASE_DIR/pending-release.json` before its holder file is removed. A new hold keeps an earlier pending record under `releases/<release-id>/`, so it cannot drop that release's notices. `release` and `release --resume` drain each pending record on its own when no hold is in force: a record whose notice or broadcast fails stays pending, and the drain goes on to the next. Under the release lock, a damaged pending record or referenced cycle is renamed with the same `.damaged-<UTC YYYYMMDDTHHMMSSZ>` suffix used for a damaged current cycle (`-2`, `-3` when taken). One line names its path, error and saved path, and the drain continues. A damaged or missing cycle is rebuilt from its pending intent's holder and recipients before sending; an uncertain delivery can repeat. A stop after the rename leaves the intent available for a rerun. A drained record becomes the one completed receipt for its holder key, at `receipts/<holder-key>/completed-release.json`, replaced in place, so receipts do not grow; older receipt folders are moved there on release lookup. A release without a usable cycle keeps its broadcast pending until the broadcast returns. Live holder files take precedence over receipts. A finished release prints `hold is already released.` even after another cycle opens, followed by the details of any record it drained, `Not reached, tell them yourself` lines included.
+**Release intent.** The last holder's release is saved atomically in `BUILD_HOLD_RELEASE_DIR/pending-release.json` before its holder file is removed. A new hold keeps an earlier pending record under `releases/<release-id>/`, so it cannot drop that release's notices. `release` and `release --resume` drain each pending record on its own when no hold is in force: a record whose notice or broadcast fails stays pending, and the drain goes on to the next. Under the release lock, a damaged pending record or referenced cycle is renamed with the same `.damaged-<UTC YYYYMMDDTHHMMSSZ>` suffix used for a damaged current cycle (`-2`, `-3` when taken). One line names its path, error and saved path, and the drain continues. A damaged or missing cycle is rebuilt from its pending intent's holder and recipients before sending; an uncertain delivery can repeat. A stop after the rename leaves the intent available for a rerun. A drained record becomes the completed receipt at `receipts/<holder-key>/completed-release.json`. Each new completion replaces that holder's receipt if it is as recent or more recent. Release lookup reads completed receipts in that directory. A release without a usable cycle keeps its broadcast pending until the broadcast returns. Live holder files take precedence over receipts. A finished release prints `hold is already released.` even after another cycle opens, followed by the details of any record it drained, `Not reached, tell them yourself` lines included.
 
-`status` reads current and retained pending releases without taking the release lock or changing files, including old receipts. Each `release pending:` line gives the holder, release time in the user's zone, each unsent recipient once and `/build:hold release` to finish it. Each recipient shows its staff name when a staff row matches its session. Otherwise it shows the recorded name, which is often the session ID. A recipient with stopped runs shows the count, for example `phases (160 stopped runs), 341b4683-5b89-4a73-a075-887be3211060 (9 stopped runs)`. Queued notices follow as `; queued: <names>`. Status and the drain call `release_notices` to validate the referenced cycle id and select the same first entry for each recorded recipient. A missing cycle entry, `NotAttempted`, `DeliveryFailed` or `WorkerClosed` means unsent. `RecipientGone` means unsent only for a Codex session, because its thread can open again. `QueuedUnconfirmed` is not unsent: the queued notice arrives when the session returns, so a release does not queue a second copy. A broadcast says `every session (broadcast)`. An unreadable record or cycle, including an id mismatch, is named by path with its error and the command that sets it aside. Completed receipts add no pending line.
+`status` reads current and retained pending releases without taking the release lock or changing files. Each `release pending:` line gives the holder, release time in the user's zone, each unsent recipient once and `/build:hold release` to finish it. Each recipient shows its staff name when a staff row matches its session. Otherwise it shows the recorded name, which is often the session ID. A recipient with stopped runs shows the count, for example `phases (160 stopped runs), 341b4683-5b89-4a73-a075-887be3211060 (9 stopped runs)`. Queued notices follow as `; queued: <names>`. Status and the drain call `release_notices` to validate the referenced cycle id and select the same first entry for each recorded recipient. A missing cycle entry, `NotAttempted`, `DeliveryFailed` or `WorkerClosed` means unsent. `RecipientGone` means unsent only for a Codex session, because its thread can open again. `QueuedUnconfirmed` is not unsent: the queued notice arrives when the session returns, so a release does not queue a second copy. A broadcast says `every session (broadcast)`. An unreadable record or cycle, including an id mismatch, is named by path with its error and the command that sets it aside. Completed receipts add no pending line.
 
 **Damaged record.** `read_cycle` validates the `HoldCycle` shape, session identities, and delivery outcomes.
 Each holder's `since` must have a time offset.
@@ -2343,11 +2365,10 @@ It changes nothing.
 
 **Target selection.** `clear`, `drain`, and `release` accept one optional positional target.
 The shared target reader supplies configured names and `default_target`.
-Only natedev acts in this delivery.
-Mac, AWS, and `all` print one unsupported-command line and return 2 without changing state.
+natedev and each configured SSH target act. `configured_hold_target` reads the name.
+An unknown name, AWS, and `all` print one unknown-target line and return 2 without changing state.
 The parser rejects `--target` and the trailing `target <name>` form.
-The retained remote helpers remain unreachable from these commands.
-`/build:mac block` and `/build:mac unblock` retain the Mac workflow.
+`/build:mac block` and `/build:mac unblock` retain the Mac maintenance workflow.
 
 **No-cycle release.** With no cycle, `release` calls `release_hold` under the lock; the last holder's line becomes `released, builds may resume. No hold cycle: broadcast this release to every session.`, and the command doc has the holder broadcast it with `/notify_top_level --here`. A cycle release's final line never carries that clause.
 
@@ -2952,7 +2973,7 @@ The drain check requires matching entry content and a matching recorded version;
 The service owns the durable admission state and the socket.
 `RankedWaiter` adds `PriorityUnit` or `NormalOrder` to a resolved row through `rank_waiter`.
 A durable waiter has no `priority_rank` or resolved `order` field.
-The order is priority, the step's original order time, then pid.
+The normal order uses unit priority, the step's original order time, and PID.
 Token waiters keep their clocks and places but cannot protect room as the head.
 `TokenWaitersOnly` distinguishes a token-only queue from an empty queue.
 
@@ -2967,6 +2988,37 @@ Retries retain the transition id and read only the saved log tail.
 The service imports old files once.
 A failed cleanup logs its path and retains its record.
 Each later finalization attempt uses the same guard, so other admissions continue.
+
+#### Pre-merge test mark
+
+A pre-merge test is a gate test of a change before the merge tool puts it on main.
+For a direct admission request, the service reads the PID from the socket credentials.
+For a placement request, it uses the verified coordinator process.
+The peer must be the request owner or one of its descendants.
+An ancestor of the peer must match a live land record by PID and process start time.
+The shared check reads the land process's session and checks its staff chain for the fixed staff ID of `natemerge`.
+A unit trial without a matching land record has the ordinary test mark.
+The service checks the land proof on each admission pass.
+A waiting gate returns to ordinary status when its land proof ends.
+
+Run `scripts/lib/py -m scripts.production.landing_waits --since <time>` for the memory wait report.
+Use Unix seconds or an ISO 8601 time with a UTC offset.
+The report counts steps that arrived at or after that time and have a complete memory wait.
+It prints count, median, and maximum in seconds for verified pre-merge tests and unit steps.
+For an unmarked `gate`, the report uses the staff chain of a matching current session.
+Inferred pre-merge tests appear in the row `Pre-merge tests before (by session)`.
+The report excludes older sessions because the staff record retains only current sessions.
+
+The pre-merge test mark changes only two records:
+1. The queue row has the job `pre-merge-test`. The Builds page shows it as `pre-merge test` (`names.pre_merge_test` and `about.pre_merge_test` in `config/build_steps.conf`).
+2. The `admitted`, `left`, `ended` and `token_gap` queue events have `landing_merge: true`.
+
+The mark gives no queue priority, no reservation and no target. A pre-merge test takes and gives a held place like each other test run.
+
+The check costs time in the service loop. Each new gate request reads its process lineage and the land records.
+On each pass, each waiting pre-merge test reads its land process again, and with a live land, the staff record.
+Measured on natedev on 2026-12-10: 10 waiting gates cost about 2.9 ms for the process and land reads, and about 1.8 ms more for 10 staff reads with a live land.
+A pre-merge test goes through placement like each other gate run.
 
 ### Mac disk floor
 
@@ -3675,7 +3727,7 @@ To use the keyboard, press Space on the handle, press an arrow key, then press E
 Press Escape to cancel.
 The numbers show queue positions.
 The policy still checks eligibility before each start.
-Cloud waits have their own order.
+Direct cloud waits have no move handle or queue number.
 
 The admission service gives each wait an ID when it enters the queue.
 The saved place binds the ID to the owner PID, process start time, original arrival time, and episode.
@@ -3732,3 +3784,37 @@ The move answer carries `answered_at`, the time the page server got the answer.
 The page applies each sent move to every new reading until a reading has `read_at` after its `answered_at`.
 A reading without the moved row ends that move. A refusal or a failed send ends it and shows the reason.
 The confirmation uses the table numbers, including the places of waits without handles.
+
+### Scheduled runs
+
+The Builds page shows one timeline row for each natedev user timer except `producer-batch-*` and `director-group-*`.
+It shows the last 24 hours by default. The second window shows the last seven days.
+Each green mark shows a passed invocation. Each red mark shows a failed invocation.
+The report combines overlapping marks at the display resolution and keeps exact run counts.
+Each row counts all invocations of the timer's service, including those from other triggers.
+A selected `Type=simple` service shows as running while systemd reports that invocation as active.
+Its start record does not count as a passed run. The timeline needs a completion record to count a result.
+The tooltip shows the job description, the systemd schedule, and the next run in the user’s time zone.
+The schedule also describes active path units that can start the same service.
+`scheduled_run_texts.py` holds the names and descriptions for the timers that the page shows.
+If a timer has no description, the page names that timer and shows the other jobs.
+
+The existing report refresh publishes the timeline in `report.json`.
+It uses three systemctl calls for timer inventory, timer and service properties, and active path units.
+The feed streams invocation boundaries from the journal and keeps seven days of results.
+It reads seven days of journal records for each new service. It reads retained services from the previous refresh time.
+`report_refresh_seconds` sets the refresh interval and the timeout for each systemctl and journalctl call.
+Its default is 300 seconds. A timed-out refresh shows an error in the card.
+The background task updates the marks for both time windows. The live memory refresh does not wait for it.
+
+A row selection requests the two newest excerpts from `/console/builds/scheduled-runs`.
+The route accepts same-origin GET requests on the Tailscale address.
+It rejects unknown timers and cursors outside the report's seven-day window.
+Each Load 10 more click requests up to ten older excerpts.
+When the timeline refreshes, the browser requests only the newest log for the selected timer.
+The browser keeps older excerpts it has already loaded.
+The log reader reads service output for each selected invocation.
+For a nightly invocation, the reader shows the test failure and result lines when available.
+It joins a failed nightly invocation to the main red result that finished during it.
+The reader gets the fixed time from a List item that records the exact nightly result ID.
+Time to fix starts at the failed invocation’s end. Missing assignment or closure data shows as `not recorded`.

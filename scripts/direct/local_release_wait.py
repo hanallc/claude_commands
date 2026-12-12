@@ -45,12 +45,12 @@ def wait_for_local_release(seconds: float, call_id: str, episode: str = "",
                            *, provider_evidence_pending: bool = False,
                            wait_for_assignment: bool = False) -> None:
     _ = call_id
-    from scripts.build_targets import build_targets
+    from scripts.build_targets import target_config
     from scripts.build_targets.targets import Held, target_state
     from scripts.build_hold import build_hold
     from scripts.buildlog import store
 
-    target = build_targets.local_target()
+    target = target_config.local_target()
     holders = build_hold.holder_directory()
     release = build_hold.release_directory()
     state_file = store.root() / "admission/state.json"

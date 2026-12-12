@@ -218,6 +218,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Read a progress log in fixed chunks.",
     ),
     InternalLiteral(
+        "scripts/build_queue/scheduled_runs.py", "MAX_LOG_LINE",
+        "Cap each displayed service log line at a fixed length.",
+    ),
+    InternalLiteral(
         "scripts/buildlog/index.py", "MARK_BYTES",
         "Use a fixed sample to identify an unchanged log prefix.",
     ),
