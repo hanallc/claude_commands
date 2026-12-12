@@ -758,11 +758,7 @@ def form_folder_use(path: Path, guard: removal_guard.RemovalGuard,
     if not process_paths_checked:
         root = path.resolve()
         paths = tmp_sweep.removal_process_paths(str(root))
-        if isinstance(paths, tmp_sweep.ProcessUsesKnown) and paths.kernel_hidden:
-            process = paths.kernel_hidden[0]
-            return removal_guard.single_line(
-                f"{tmp_sweep.PROCESS_SCAN_INCOMPLETE}: pid {process.pid} ({process.comm}): the kernel denies access")
-        if failure := _build_process_scan_failure(paths):
+        if failure := _build_process_scan_failure(paths, keep_kernel_hidden=True):
             return removal_guard.single_line(failure)
         assert isinstance(paths, tmp_sweep.ProcessUsesKnown)
         for name, pid, how in paths.paths:
@@ -1129,29 +1125,39 @@ def staff_home_output_use(path: Path, root: Path) -> str:
         return removal_guard.single_line(error)
 
 
-def _build_process_scan_failure(uses: tmp_sweep.ProcessUsesKnown | tmp_sweep.ProcessUsesUnavailable) -> str:
+def _build_process_scan_failure(uses: tmp_sweep.ProcessUsesKnown | tmp_sweep.ProcessUsesUnavailable, *,
+                                keep_kernel_hidden: bool = False) -> str:
     """Keep unreadable processes unless Linux confirms they exited."""
     from scripts.lint import tmp_sweep
 
     failure = tmp_sweep.removal_process_scan_failure(uses)
-    if not failure or sys.platform != "linux" or not isinstance(uses, tmp_sweep.ProcessUsesKnown):
+    if sys.platform != "linux" or not isinstance(uses, tmp_sweep.ProcessUsesKnown):
         return failure
+    unreadable = {
+        process.pid: f"{tmp_sweep.PROCESS_SCAN_INCOMPLETE}: pid {process.pid} ({process.comm}): the kernel denies access"
+        for process in (uses.kernel_hidden if keep_kernel_hidden else ())
+    }
+    if failure:
+        for pid in (*uses.unreadable_cwd_pids, *uses.unreadable_process_pids):
+            _ = unreadable.setdefault(pid, failure)
+    if not unreadable:
+        return ""
+
     # A PID from proc must name the same process in the caller's namespace.
     try:
         status = (Path(tmp_sweep.PROC_DIR) / "self/status").read_text(encoding="ascii", errors="replace").splitlines()
     except OSError:
-        return failure
+        status = []
     if not any(line.split() == ["NSpid:", str(os.getpid())] for line in status if line.startswith("NSpid:")):
-        return failure
-    unreadable = set(uses.unreadable_cwd_pids) | set(uses.unreadable_process_pids)
-    for pid in unreadable:
+        return next(iter(unreadable.values()))
+    for pid, reason in unreadable.items():
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
             continue
         except OSError:
             pass
-        return failure
+        return reason
     return ""
 
 
@@ -1259,7 +1265,7 @@ def unprotected_output_folders(paths: tuple[Path, ...], root: Path, *,
         return ()
 
     uses = tmp_sweep.removal_process_paths(str(root) + os.sep, read_runner_uses=read_runner_uses)
-    if failure := _build_process_scan_failure(uses):
+    if failure := _build_process_scan_failure(uses, keep_kernel_hidden=True):
         print(f"kept, not listed: {root} ({removal_guard.single_line(failure)})", file=sys.stderr)
         return ()
     assert isinstance(uses, tmp_sweep.ProcessUsesKnown)

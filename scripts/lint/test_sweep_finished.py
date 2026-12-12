@@ -194,20 +194,46 @@ class FinishedFolderTests(unittest.TestCase):
         self.assertIn("permission denied", reason)
         self.assertTrue(folder.is_dir())
 
+    def kernel_hidden_process(self, folder: Path) -> Path:
+        (self.proc / "self").mkdir()
+        _ = (self.proc / "self/status").write_text(f"CapPrm:\t0000000000000000\nNSpid:\t{os.getpid()}\n")
+        process = self.process(17, uid=os.geteuid(), cwd=folder, capabilities=1)
+        _ = (process / "comm").write_text("fixture-capable\n")
+        return process
+
     @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
     def test_a_kernel_hidden_process_of_the_current_user_keeps_the_finished_folder(self) -> None:
         folder = self.finished_output_for_removal()
-        (self.proc / "self").mkdir()
-        _ = (self.proc / "self/status").write_text("CapPrm:\t0000000000000000\n")
-        process = self.process(17, uid=os.geteuid(), cwd=folder, capabilities=1)
-        _ = (process / "comm").write_text("fixture-capable\n")
-        with self.unreadable_cwd(process):
+        process = self.kernel_hidden_process(folder)
+        with self.unreadable_cwd(process), mock.patch.object(os, "kill", return_value=None):
             scan = tmp_sweep.removal_process_paths(str(folder))
             assert isinstance(scan, tmp_sweep.ProcessUsesKnown)
             self.assertEqual(scan.kernel_hidden, (tmp_sweep.KernelHiddenProcess(17, "fixture-capable"),))
             reason = finished_worktrees.remove_output(folder)
         self.assertIn("process use scan is incomplete: pid 17 (fixture-capable)", reason)
         self.assertTrue(folder.is_dir())
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
+    def test_sweep_does_not_list_a_folder_while_a_hidden_process_exists(self) -> None:
+        folder = self.finished_output_for_removal()
+        process = self.kernel_hidden_process(folder)
+        with (self.unreadable_cwd(process), mock.patch.object(os, "kill", return_value=None),
+              redirect_stderr(errors := io.StringIO())):
+            _ = self.sweep()
+        self.assertEqual(self.assessed, [])
+        self.assertIn("process use scan is incomplete: pid 17 (fixture-capable)", errors.getvalue())
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
+    def test_sweep_and_removal_allow_a_folder_after_the_hidden_process_exits(self) -> None:
+        folder = self.finished_output_for_removal()
+        process = self.kernel_hidden_process(folder)
+        with (self.unreadable_cwd(process),
+              mock.patch.object(os, "kill", side_effect=ProcessLookupError("pid exited")) as probe):
+            _ = self.sweep()
+            self.assertEqual(self.assessed, [(folder, finished_output.FINISHED_REASON)])
+            self.assertEqual(finished_worktrees.remove_output(folder), "")
+        probe.assert_any_call(17, 0)
+        self.assertFalse(folder.exists())
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
     def test_removal_checks_for_a_process_that_starts_after_assessment(self) -> None:
