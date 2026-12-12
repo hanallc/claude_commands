@@ -9767,15 +9767,29 @@ class SessionModelReader:
             pass
         return SessionModelUnknown()
 
+    @staticmethod
+    def _codex_transcript_paths(root: Path) -> list[tuple[str, Path]]:
+        """Walk once and prefer plain transcripts over compressed copies."""
+        found: dict[str, str] = {}
+        for directory, folders, files in os.walk(root):
+            for name in (*folders, *files):
+                logical = name.removesuffix(".zst")
+                if logical.endswith(".jsonl"):
+                    path = os.path.join(directory, name)
+                    key = os.path.join(directory, logical)
+                    if name == logical:
+                        found[key] = path
+                    else:
+                        _ = found.setdefault(key, path)
+        return [(os.path.basename(key), Path(path)) for key, path in sorted(found.items(), key=lambda item: item[1])]
+
     def _codex_transcript_model(self, home: Path, identity: str, started: datetime) -> SessionModel:
         """Find a model pair that agrees with later records from this launch."""
-        from scripts.lib.transcripts import transcript_paths
-
         later_model, later_effort = "", ""
         try:
             if home not in self._codex_transcripts:
-                self._codex_transcripts[home] = [(path.name.removesuffix(".zst"), path)
-                    for folder in ("sessions", "archived_sessions") for path in transcript_paths(home / folder)]
+                self._codex_transcripts[home] = [entry for folder in ("sessions", "archived_sessions")
+                                                 for entry in self._codex_transcript_paths(home / folder)]
             suffix = f"{identity}.jsonl"
             sources = (path for name, path in self._codex_transcripts[home] if name.endswith(suffix))
             source = max(sources, key=lambda path: path.stat().st_mtime)

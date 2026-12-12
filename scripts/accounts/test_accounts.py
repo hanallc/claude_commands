@@ -2619,8 +2619,6 @@ class AccountsTests(unittest.TestCase):
             changes=((1, "gpt-6.2-sol", "medium"), (2, "gpt-6.2-astra", "xhigh")))
 
     def test_worker_models_share_the_transcript_search_during_one_status_read(self) -> None:
-        from scripts.lib import transcripts
-
         home = self.home / ".codex1"
         started = datetime(2026, 12, 4, tzinfo=timezone.utc)
         turns = {"worker-a": "gpt-6.2-astra", "worker-b": "gpt-6.2-sol"}
@@ -2633,13 +2631,18 @@ class AccountsTests(unittest.TestCase):
 
         for identity, model in turns.items():
             write_turn(identity, model, "sessions")
+        compressed = home / "sessions/rollout-worker-a.jsonl.zst"
+        compressed.touch()
+        os.utime(compressed, (started.timestamp(), started.timestamp() + 100))
+        plain = compressed.with_suffix("")
+        os.utime(plain, (started.timestamp(), started.timestamp()))
         reader = accounts.SessionModelReader()
         with (patch.object(accounts.SessionModelReader, "_footer", return_value=()),
               patch.object(accounts.SessionModelReader, "_worker_launch", return_value=(["codex"], started)),
-              patch.object(transcripts, "transcript_paths", wraps=transcripts.transcript_paths) as search):
+              patch.object(os, "walk", wraps=os.walk) as search):
             for identity, model in turns.items():
                 self.assertEqual(reader.worker(home, identity, "codex"), accounts.ObservedSessionModel(model, "high"))
-            self.assertEqual(search.call_count, 2)
+            self.assertEqual(search.call_args_list, [call(home / "sessions"), call(home / "archived_sessions")])
             write_turn("worker-c", "gpt-6.2-sol", "archived_sessions")
             self.assertEqual(accounts.SessionModelReader().worker(home, "worker-c", "codex"),
                              accounts.ObservedSessionModel("gpt-6.2-sol", "high"))
