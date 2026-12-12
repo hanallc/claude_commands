@@ -743,19 +743,28 @@ def form_folder_use(path: Path, guard: removal_guard.RemovalGuard,
         if path.relative_to(guard.root).parts[0] in claims.repositories or claims.holds(
                 target, floor_claims.mirror_local_path(MacMirrorRoot.read(settings).relative)):
             return "a Mac claim protects this folder"
-    elif check_hold(target):
-        return "a build hold protects this folder"
-    if not process_paths_checked and (use := tmp_sweep.live_entry_use(path)):
-        return use
-    if platform == "darwin":
         if process_paths_checked:
             return ""
+        if use := tmp_sweep.live_entry_use(path):
+            return use
         mac_use = read_mac_use(path)
         if isinstance(mac_use, BuildProcessScanUnavailable):
             return mac_use.reason
         if isinstance(mac_use, TargetUse):
             return f"pid {mac_use.pid} {mac_use.how}"
-    elif use := (read_linux_uses([target]) if uses is None else uses).get(target):
+        return ""
+    if check_hold(target):
+        return "a build hold protects this folder"
+    if not process_paths_checked:
+        root = path.resolve()
+        paths = tmp_sweep.removal_process_paths(str(root))
+        if failure := _build_process_scan_failure(paths):
+            return removal_guard.single_line(failure)
+        assert isinstance(paths, tmp_sweep.ProcessUsesKnown)
+        for name, pid, how in paths.paths:
+            if Path(name).is_relative_to(root) and (pid != os.getpid() or how == tmp_sweep.WORKS_IN):
+                return f"pid {pid} {how} {name}"
+    if use := (read_linux_uses([target]) if uses is None else uses).get(target):
         return f"pid {use.pid} {use.how}"
     return ""
 
