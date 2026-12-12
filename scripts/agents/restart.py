@@ -2061,6 +2061,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                 if kind == "codex":
                     arguments = member_launch.codex_command(arguments, trust_folder=folder).arguments
                 stop_resume.check_group_resume_owner()
+                launched_at = datetime.now(timezone.utc)
                 result = herdr.launch_prepared_agent(client.session, target, prepared, kind,
                     arguments,
                     opening if kind == "claude" else NO_RESTART_MESSAGE,
@@ -2069,6 +2070,16 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                                       live.reason if isinstance(live, herdr.UnknownConversation) else ""),
                     codex=observed.codex if observed is not None else herdr.CodexLaunchRead.CURRENT, client=client,
                     configured=configured)
+                if (kind == "claude" and isinstance(opening, herdr.OpeningPrompt)
+                        and isinstance(result.outcome, herdr.ClaudeStartupUnconfirmed)):
+                    # rca 261211-1: in a large restart, Claude can become ready after the launch deadline.
+                    # Wait for it one more time and send the resume prompt, so no hand step is needed.
+                    # A failed second wait keeps the first outcome, which names the hand step.
+                    with suppress(TimeoutError, OSError, herdr_types.HerdrFailure, subprocess.SubprocessError):
+                        retried = client.submit_opening_prompt(result.pane, opening, launched_at,
+                            int(operation_deadline.remaining(launch_seconds) * 1000))
+                        if retried.state == "confirmed":
+                            result = replace(result, outcome=retried)
             except Exception:
                 limit_stops.record_spent(launch_limit, launch_seconds, allowed, time.monotonic() - began, launch_work)
                 raise

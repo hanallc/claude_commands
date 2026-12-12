@@ -27,7 +27,7 @@ from scripts.aws_target import aws_trial, config, ledger, measurement, spend, te
 from scripts.aws_target.controller_lock import control_lock
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit
 from scripts.aws_target.ledger_test_support import (
-    AwsSettingsFixture, CostFixture, charge_readings, git_only, instant,
+    AwsSettingsFixture, CostFixture, charge_readings, git_only, instant, write_settled_bill,
 )
 from scripts.buildlog import aws_costs, store
 from scripts.lib import atomic_file, conf, process_stop
@@ -169,6 +169,46 @@ class LedgerTests(CostFixture):
                             self.assertEqual(memory.gate_booking_refusal(memory.read_snapshot(), self.settings, offered),
                                              expected)
         self.assertGreater(len(decisions), 1)
+
+    def closed_gate_spot_fixture(self) -> tuple[ledger.GateSpendingReader, ledger.GateReservation, ledger.RegionalSpotPrice]:
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        self.costs({'daily_limit_usd': '1.5'})
+        today = self.start + 86400
+        self.write_complete_bill_fixture(ledger.ChargeRead('2026-01-15', today, self.start, today,
+            Decimal('.1'), Decimal(0), Decimal(0)))
+        closed = ledger.GateReservation('closed', today, today + 3600, Decimal('3'), Decimal(0),
+            ledger.GateTerminated(today + 3600, 'fixture'), 'm7a.8xlarge', region='us-east-2')
+        with self.book.transaction() as state:
+            state.gate_reservations.append(closed)
+        now = today + 7200
+        offered = ledger.GateReservation('preview', now, now + 3600, Decimal('.25'), Decimal(0),
+                                         instance_type='m7a.8xlarge', region='us-east-2')
+        price = ledger.RegionalSpotPrice('us-east-2', 'us-east-2a', 'm7a.8xlarge', Decimal('.25'), now)
+        reader = ledger.GateSpendingReader(self.state)
+        ledger.write_spot_prices(self.state, (price,))
+        return reader, offered, price
+
+    def test_spending_memory_uses_the_new_saved_spot_price_for_a_closed_gate(self) -> None:
+        reader, offered, price = self.closed_gate_spot_fixture()
+        self.assertEqual(reader.gate_booking_refusal(reader.read_snapshot(), self.settings, offered), '')
+
+        ledger.write_spot_prices(self.state, (replace(price, usd_per_hour=Decimal('2')),))
+        self.assertEqual(self.book.gate_booking_refusal(self.book.read_snapshot(), self.settings, offered), 'daily_limit')
+        self.assertEqual(reader.gate_booking_refusal(reader.read_snapshot(), self.settings, offered), 'daily_limit')
+
+    def test_spending_memory_keeps_the_closed_gate_when_the_spot_file_has_the_same_prices(self) -> None:
+        reader, offered, price = self.closed_gate_spot_fixture()
+        path = self.state / 'spot-prices.json'
+        before = path.stat()
+        self.assertEqual(reader.gate_booking_refusal(reader.read_snapshot(), self.settings, offered), '')
+        ledger.write_spot_prices(self.state, (price,))
+        self.assertNotEqual(path.stat().st_ino, before.st_ino)
+        with mock.patch.object(ledger, 'day_compute_intervals', wraps=ledger.day_compute_intervals) as charges:
+            self.assertEqual(reader.gate_booking_refusal(reader.read_snapshot(), self.settings, offered), '')
+        sources = [call.kwargs.get('source') for call in charges.call_args_list]
+        self.assertIn('gate:preview', sources)
+        self.assertNotIn('gate:closed', sources)
 
     def test_spending_memory_follows_bill_changes_launch_appends_and_shorter_replacements(self) -> None:
         start = self.start
@@ -679,22 +719,25 @@ class LedgerTests(CostFixture):
         self.assertEqual(self.book.accrued_cost(self.settings, now, window='month').cost, Decimal(10))
 
     def test_month_keeps_an_unsettled_day_older_than_a_settled_day(self) -> None:
-        self.replace('cost_explorer_unchanged_reads', '1')
+        self.replace('cost_explorer_interval_seconds', '1')
+        self.replace('cost_explorer_lookback_days', '5')
+        self.replace('cost_explorer_watch_days', '5')
+        self.replace('cost_explorer_unchanged_reads', '2')
         november_bill = instant('2026-11-29T00:00:00+00:00')
         december_bill = instant('2026-12-02T00:00:00+00:00')
-        now = december_bill + 86400
+        now = december_bill + 86401
         self.inventory(november_bill)
         self.observe(november_bill, 'terminated')
-        self.write_complete_bill_fixture(ledger.ChargeRead(
-            '2026-11-29', now, november_bill, november_bill + 86400, Decimal(3), Decimal(0), Decimal(0)))
-        self.write_complete_bill_fixture(ledger.ChargeRead(
-            '2026-12-02', now, december_bill, now, Decimal(5), Decimal(0), Decimal(0), (
+        write_settled_bill(self.state, ledger.ChargeRead(
+            '2026-11-29', now, november_bill, november_bill + 86400, Decimal(3), Decimal(0), Decimal(0)), self.settings)
+        write_settled_bill(self.state, ledger.ChargeRead(
+            '2026-12-02', now, december_bill, december_bill + 86400, Decimal(5), Decimal(0), Decimal(0), (
                 ledger.UsageTypeCost('USE2-SpotUsage:m7a.8xlarge', Decimal(3), Decimal(1), 'Hrs'),
                 ledger.UsageTypeCost('USE2-EBS:VolumeUsage.gp3', Decimal(2)),
-            )))
+            )), self.settings)
 
         published = spend.read_spend(self.settings, self.state, now, '2026-12-02')
-        assert isinstance(published, spend.Spend)
+        assert isinstance(published, spend.Spend), published
         self.assertEqual([(day.day, day.source, day.usd) for day in published.days], [
             ('2026-12-02', 'AWS bill', Decimal(5)),
             ('2026-12-01', 'estimated from the newest bill', Decimal(2)),
@@ -703,7 +746,20 @@ class LedgerTests(CostFixture):
         month = spend.month_spend(published.days, date(2026, 12, 2), pace_days=7)
         assert month is not None
         self.assertEqual(month.to_date, Decimal(7))
-        self.assertEqual((month.pace, month.billed_days), (Decimal(4), 2))
+        self.assertEqual((month.pace, month.billed_days), (Decimal(3), 1))
+
+        read = ledger.ChargeRead('2026-12-01', now, december_bill - 86400, december_bill,
+                                 Decimal(17), Decimal(2), Decimal(0))
+        _ = (self.state / 'charges' / '2026-12-01.json').write_text(json.dumps(ledger.charge_record(read)))
+        for cutoff, expected in (
+            ('2026-11-29', [('2026-12-02', None), ('2026-11-29', None)]),
+            ('2026-12-01', [('2026-12-02', None), ('2026-12-01', ledger.BillSoFar(Decimal(17), Decimal(0))),
+                            ('2026-11-29', None)]),
+        ):
+            with self.subTest(cutoff=cutoff):
+                shown = spend.read_spend(self.settings, self.state, now, cutoff)
+                assert isinstance(shown, spend.Spend), shown
+                self.assertEqual([(day.day, day.bill_so_far) for day in shown.days], expected)
 
     def test_quota_refusal_without_saved_time_is_expired(self) -> None:
         pool = ledger.SpotQuotaPool('us-west-2', ledger.SpotQuotaClass.STANDARD)
@@ -1250,6 +1306,94 @@ class LedgerTests(CostFixture):
         self.assertGreater(outside.usd, Decimal(0))
         self.assertLess(outside.usd, day['2026-01-15'].usd)
 
+    def billed_day_with_outside_run(self, estimated_seconds: int, *, run_offset_seconds: int = 0) -> int:
+        start = self.start
+        end = start + 86400
+        now = end + 10
+        self.inventory(start)
+        self.observe(start, 'terminated')
+        self.text_setting('accounting_zone', 'Etc/GMT+6')
+        self.costs({'cost_explorer_interval_seconds': '1', 'cost_explorer_read_usd': '0',
+                    'monthly_limit_usd': '400'})
+        run_start = start + run_offset_seconds
+        outside = ledger.GateReservation(
+            'outside', run_start, run_start + estimated_seconds, Decimal(2), Decimal(0),
+            ledger.GateTerminated(run_start + estimated_seconds, 'i-outside'), 'm7a.8xlarge', region='us-east-2',
+            daily_limit=OutsideDailyLimit('run a fixture comparison'), running_started_at=run_start,
+            termination_observed_at=run_start + 3600)
+        counted = replace(outside, attempt='counted', expires=run_start + 10800,
+                          state=ledger.GateTerminated(run_start + 10800, 'i-counted'),
+                          daily_limit=COUNTED_IN_DAILY_LIMIT, termination_observed_at=run_start + 10800)
+        with self.book.transaction() as state:
+            state.gate_reservations.extend((outside, counted))
+        reading = ledger.ChargeRead('2026-01-15', now, start, end, Decimal(12), Decimal(0), Decimal(0), (
+            ledger.UsageTypeCost('USE2-SpotUsage:m7a.8xlarge', Decimal(8), Decimal(4), 'Hrs'),
+            ledger.UsageTypeCost('USW2-SpotUsage:m7a.8xlarge', Decimal(4), Decimal(1), 'Hrs')), False)
+        write_settled_bill(self.state, reading, self.settings)
+        return now
+
+    def test_billed_day_splits_counted_and_outside_spend(self) -> None:
+        now = self.billed_day_with_outside_run(3600)
+        settings = config.read_settings(self.settings)
+        day = next(row for row in self.book.spend_days(settings, now) if row.day == '2026-01-15')
+        self.assertEqual(day.source, 'AWS bill')
+        self.assertEqual(day.outside_daily_limit.usd, Decimal(2))
+        self.assertEqual(day.usd - day.outside_daily_limit.usd, Decimal(10))
+
+    def test_billed_day_caps_the_outside_estimate_to_its_billed_share(self) -> None:
+        now = self.billed_day_with_outside_run(14400)
+        settings = config.read_settings(self.settings)
+        day = next(row for row in self.book.spend_days(settings, now) if row.day == '2026-01-15')
+        self.assertEqual(day.outside_daily_limit.usd, Decimal(2))
+        self.assertEqual(day.usd - day.outside_daily_limit.usd, Decimal(10))
+
+        # The current accounting day includes 18 hours of the billed UTC day.
+        reader = ledger.GateSpendingReader(self.state)
+        offered = ledger.GateReservation('next', now, now + 60, Decimal(0), Decimal(0), region='us-east-2')
+        for limit, reason in (('7', 'daily_limit'), ('8', '')):
+            with self.subTest(limit=limit):
+                self.replace('daily_limit_usd', limit)
+                self.assertEqual(self.book.gate_booking_refusal(self.book.read_snapshot(), self.settings, offered), reason)
+                self.assertEqual(reader.gate_booking_refusal(reader.read_snapshot(), self.settings, offered), reason)
+
+    def test_incomplete_spot_hours_cover_counted_compute_before_outside_runs(self) -> None:
+        now = self.billed_day_with_outside_run(3600)
+        self.text_setting('instance_type', 'm7a.8xlarge')
+        self.replace('daily_limit_usd', '8.5')
+        settings = config.read_settings(self.settings)
+        evidence = self.book.read_snapshot()
+        readings = self.book.read_bills()
+        offered = ledger.GateReservation('next', now, now + 60, Decimal(0), Decimal(0), region='us-east-2')
+        start, end = self.start, self.start + 3600
+        builder = [ledger.InstanceObservation(start, 'running', 'fixture'),
+                   ledger.InstanceObservation(end, 'terminated', 'fixture')]
+        request = ledger.ComputeRequest(start, 'fixture', 'us-east-2', Decimal(2),
+                                        resolution=ledger.ComputeResourcesAbsent(end))
+        hana = ledger.HanaComputeExposure(start, end, 1, Decimal(2), ledger.HanaExposureClosed(end),
+                                         'm7a.8xlarge', region='us-east-2')
+        for name, state in (('builder', replace(evidence, observations=builder)),
+                            ('compute request', replace(evidence, compute_requests=[request])),
+                            ('Hana compute', replace(evidence, hana_compute=[hana]))):
+            with self.subTest(source=name):
+                self.book.price_gates(state, readings, now)
+                days = ledger.gate_spend_days(state, settings, readings, now)
+                day = next(row for row in days if row.day == '2026-01-15')
+                self.assertEqual(day.outside_daily_limit.runs, 1)
+                self.assertEqual(day.outside_daily_limit.usd, Decimal(0))
+                self.assertEqual(day.usd, Decimal(12))
+                self.assertEqual(self.book.gate_booking_refusal(state, self.settings, offered), 'daily_limit')
+
+    def test_guard_caps_the_outside_estimate_on_a_billed_part_of_its_day(self) -> None:
+        now = self.billed_day_with_outside_run(14400, run_offset_seconds=21600)
+        self.replace('daily_limit_usd', '8')
+        # The accounting day gets 18 hours of the USD 2 outside share.
+        accrued = self.book.accrued_cost(self.settings, now, window='day')
+        self.assertEqual(accrued.limit_count, Decimal('12.50'))
+        decision = self.guard(now)
+        self.assertIsInstance(decision, ledger.SpendingRefused)
+        assert isinstance(decision, ledger.SpendingRefused)
+        self.assertEqual(decision.reason, 'daily_limit')
+
     def test_reservation_rejects_closed_attempt_ids(self) -> None:
         request = self.allowance_gate()
         for outcome in (ledger.GateAbsent(request.expires), ledger.GateTerminated(request.expires, 'i-allowance')):
@@ -1673,16 +1817,23 @@ class LedgerTests(CostFixture):
                 ('running', self.start + 60, {'kind': 'running', 'instance_id': 'i-running'}),
                 ('unknown', self.start, {'kind': 'terminated', 'at': self.start + 10, 'instance_id': 'i-unknown'}))]
         _ = self.book.path.write_text(json.dumps(document))
-        _ = (self.state / 'cloud-gate-launches.jsonl').write_text(''.join(json.dumps(
-            {'attempt': attempt, 'time': start, 'instance_type': size, 'result': 'launched'}) + '\n'
-            for attempt, start, size in (('short', self.start, 'm7a.8xlarge'),
-                ('running', self.start + 60, 'm7a.4xlarge'), ('unknown', self.start, 'm7a.16xlarge'))))
-        days = {row.day: row for row in self.book.spend_days(config.read_settings(self.settings), now)}
-        self.assertEqual(days['2026-01-14'].usd, Decimal(1))
-        self.assertEqual(days['2026-01-14'].source, 'AWS bill')
-        self.assertEqual(days['2026-01-15'].usd, Decimal('.430'))
-        self.assertEqual(days['2026-01-15'].source, 'estimated from the newest bill')
-        self.assertEqual(days['2026-01-15'].runs, 3)
+        launches = (('short', self.start, 'm7a.8xlarge'), ('running', self.start + 60, 'm7a.4xlarge'),
+                    ('unknown', self.start, 'm7a.16xlarge'))
+        journal = self.state / 'cloud-gate-launches.jsonl'
+        recovered = (('billed', self.start - 86400, 'm7a.8xlarge'), ('billed', self.start, 'm7a.8xlarge'),
+                     ('short', self.start + 1, 'm7a.8xlarge'))
+        anonymous = (('', self.start, 'm7a.8xlarge'), ('', self.start + 1, 'm7a.8xlarge'))
+        # Leave the original journal for the cap checks below.
+        for label, extra, today_runs in (('anonymous', anonymous, 5), ('recovered', recovered, 3), ('original', (), 3)):
+            with self.subTest(journal=label):
+                _ = journal.write_text(''.join(json.dumps(
+                    {'attempt': attempt, 'time': start, 'instance_type': size, 'result': 'launched'}) + '\n'
+                    for attempt, start, size in (*launches, *extra)))
+                days = {row.day: row for row in self.book.spend_days(config.read_settings(self.settings), now)}
+                self.assertEqual((days['2026-01-14'].usd, days['2026-01-14'].source, days['2026-01-14'].runs),
+                                 (Decimal(1), 'AWS bill', 1))
+                self.assertEqual((days['2026-01-15'].usd, days['2026-01-15'].source, days['2026-01-15'].runs),
+                                 (Decimal('.430'), 'estimated from the newest bill', today_runs))
         request = ledger.GateReservation('next', now, now + 60, Decimal('.9'), Decimal('.02'), instance_type='m7a.8xlarge')
         # The passing daily cap includes both open allowances.
         for daily, monthly, reason in (('.445', '400', 'daily_limit'), ('.50', '6.745', 'monthly_limit')):

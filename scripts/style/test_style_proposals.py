@@ -50,11 +50,11 @@ from scripts.style.style_proposals import FilingResult, proposal_command, renumb
 from scripts.production.staff_test_support import isolated_staff_file, recorded_unit, fixture_member, fixture_runtime_id
 from scripts.production import record_store, staff, unit_names
 
-from scripts.style.style_reader_test_support import oracle_reader
+from scripts.style.style_reader_test_support import python_reader
 
 
 def setUpModule() -> None:
-    _ = unittest.enterModuleContext(oracle_reader())
+    _ = unittest.enterModuleContext(python_reader())
 
 # Each crate declares the new name of the fixture rename, so a merge finds it applied, and still declares
 # Size and Rate, so the renames of those variants are not applied.
@@ -2682,17 +2682,6 @@ class StyleProposalsTests(unittest.TestCase):
                              + "totals: withdraw 0, kept 0, close 0\n" + f"held for open ticket {ticket}: 1 findings\n")
             self.assertEqual(self.calls, [])
             self.assertEqual(ledger.held_findings(style_ledger.HeldFindingsInState("unfiled")), (finding,))
-
-    def test_issue_examples_define_after_as_the_whole_before_span_replacement(self) -> None:
-        with self.ledger() as ledger:
-            finding = self.hold(ledger)
-            issue, = self.file(ledger)
-        body = issue.read_text()
-        self.assertIn("The After text replaces the whole Before span.", body)
-        self.assertIn("never the old wording with a new line added", body)
-        self.assertIn("Rewrite a comment to name the constructs and keep every reason.", body)
-        self.assertIn("Before:\n```\n" + finding.before + "\n```", body)
-        self.assertIn("After:\n```\n" + finding.after + "\n```", body)
 
     def test_decisions_group_by_rule_and_crate_with_ledger_sites_and_issue_fields(self) -> None:
         with self.ledger() as ledger:

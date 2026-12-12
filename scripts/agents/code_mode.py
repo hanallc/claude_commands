@@ -149,13 +149,18 @@ def fresh_arguments(arguments: Sequence[str]) -> list[str]:
     return kept
 
 
+def live_mode(row: staff.StaffRow | None, environment: Mapping[str, str]) -> staff.CodeMode | staff.NoCodeMode:
+    """Use the staff setting or the launch environment of a live session, with no transcript read."""
+    if row is not None and isinstance(row.code_mode, staff.CodeMode):
+        return row.code_mode
+    return staff.CodeMode() if environment.get(CODE_MODE_ENV) == "1" else staff.NoCodeMode()
+
+
 def resume_mode(row: staff.StaffRow | None, session: str, saved: Mapping[str, str], *homes: Path
                 ) -> staff.CodeMode | staff.NoCodeMode:
     """Use the staff setting, the saved environment, or the transcript."""
-    if row is not None and isinstance(row.code_mode, staff.CodeMode):
-        return row.code_mode
-    if CODE_MODE_ENV in saved:
-        return staff.CodeMode() if saved[CODE_MODE_ENV] == "1" else staff.NoCodeMode()
+    if (row is not None and isinstance(row.code_mode, staff.CodeMode)) or CODE_MODE_ENV in saved:
+        return live_mode(row, saved)
     staff_home = (row.home.path,) if row is not None and isinstance(row.home, staff.SessionHome) else ()
     try:
         path = _saved_transcript(session, (*staff_home, *homes))

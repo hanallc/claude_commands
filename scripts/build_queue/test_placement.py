@@ -7344,11 +7344,12 @@ class MacOrderTests(unittest.TestCase):
         with MacProbeFixture() as fixture, mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker):
             order = self.probe_mac_order(fixture, "blocked", placement.ConfiguredOrder(), target_config.MAC_ONLY)
             self.assertEqual(self.assigned(fixture, order.older, order.younger), [])
-            prepare = cast(Callable[[service.PlacementEvidenceKeys, int], dict[str, float]],
+            prepare = cast(Callable[[service.PlacementEvidenceKeys, int, int], dict[str, float]],
                            getattr(fixture.server, "_prepare_placements"))
 
-            def finish_probe(keys: service.PlacementEvidenceKeys, hold_seconds: int) -> dict[str, float]:
-                mac_busy_refusals = prepare(keys, hold_seconds)
+            def finish_probe(keys: service.PlacementEvidenceKeys, hold_seconds: int,
+                             slots_used: int) -> dict[str, float]:
+                mac_busy_refusals = prepare(keys, hold_seconds, slots_used)
                 candidate, = fixture.server.placement_eligibility[order.older.episode]
                 self.assertEqual(candidate.eligibility, placement.TemporaryExclusion("blocked"))
                 fixture.answers[order.older.constraints.session] = "free"

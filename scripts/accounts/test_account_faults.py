@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import override
 
-from scripts.accounts import account_faults
+from scripts.accounts import account_faults, status_note
 from scripts.accounts.account_faults import ClosedBug, Fault, NoBug, OpenBug
 
 AT = datetime(2026, 11, 30, 14, 0, tzinfo=timezone.utc)
@@ -126,8 +126,8 @@ class AccountFaultsTest(unittest.TestCase):
         self.assertEqual(len(self.bugs.added), 1)
 
     def test_the_login_state_mark_controls_faults_independently_of_the_note_text(self) -> None:
-        unknown = account_faults.StatusNote("* claude3: the probe did not answer", login_state_unknown=True)
-        known = account_faults.StatusNote(
+        unknown = status_note.StatusNote("* claude3: the probe did not answer", login_state_unknown=True)
+        known = status_note.StatusNote(
             "* claude5: usage unavailable; a probe session at 01:50 failed; login state unknown", login_state_unknown=False)
         for minutes in (0, 10):
             _ = self.watch((unknown, known), minutes)

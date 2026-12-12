@@ -116,6 +116,9 @@ if [ "$1" = metadata ]; then
     exit 0
 fi
 printf "%s\n" "$*" >> "$CARGO_CALLS"
+if [ -n "${CARGO_ENV_PROBE:-}" ] && [ "$1 $2" = "nextest run" ]; then
+    eval "printf '%s\\n' \"\${$CARGO_ENV_PROBE-unset}\"" >> "$CARGO_CALLS.env"
+fi
 if [ "$1 $2" = "nextest run" ]; then
     case " $* " in
         *" --lib "*)

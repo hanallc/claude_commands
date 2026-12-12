@@ -26,7 +26,7 @@ from scripts.lib import conf
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
 from scripts.production import investigation, list_exchange, new_item_answer, record_store
-from scripts.production import change_review, delivery_state, footer_counts, repeat_rule, staff, the_list
+from scripts.production import change_review, delivery_state, footer_counts, repeat_rule, staff, the_list, update_registration
 from scripts.production.the_list import list_time
 from scripts.review_links import list_question_delivery
 from scripts.review_links import change_browser, change_page, console, console_theme, fuzzy_search, go_ledger
@@ -1677,6 +1677,19 @@ def question_text_html(text: str, links: AnswerLinks | None, *, paragraphs: bool
             if links is not None else markup)
 
 
+def exchange_question_html(text: str, links: AnswerLinks | None, *, paragraphs: bool = False) -> str:
+    """Show a filed question. A refused command stays in the closed Refused command detail."""
+    def words(part: str) -> str:
+        markup = question_text_html(part, links, paragraphs=paragraphs)
+        return markup if paragraphs else f'<p>{markup}</p>'
+
+    if (refused := update_registration.refused_command_text(text, refusal=False)) is None:
+        return words(text)
+    return ((words(refused.before) if refused.before.strip() else '')
+            + page_frame.refused_command_detail(refused.command, tool=refused.tool)
+            + (words(refused.after) if refused.after.strip() else ''))
+
+
 def answer_html(text: str, answer_links: AnswerLinks | None) -> str:
     """Show the answer, then each new item that it names as a link with its title."""
     numbers = new_item_answer.numbers(text)
@@ -1740,13 +1753,13 @@ def filed_exchange_cards(item: the_list.ListItem, today: datetime, names: staff_
             asker = change_page.command_filer_html(filing.filer, names)
         asked_at = exchange.asked_at if isinstance(exchange.asked_at, datetime) else None
         asked = time_html(asked_at, today) if asked_at is not None else ""
-        question = question_text_html(exchange.question, answer_links)
-        body = f'<h3>Question from {asker}{" · " + asked if asked else ""}</h3><p>{question}</p>'
+        body = (f'<h3>Question from {asker}{" · " + asked if asked else ""}</h3>'
+                + exchange_question_html(exchange.question, answer_links))
         row_key = html.escape(f"{exchange.source_key}-{exchange.exchange_id}", quote=True)
         rows: list[tuple[datetime, str]] = []
         if asked_at is not None:
             rows.append((asked_at, log_row(f"{row_key}-asked", asked_at, f" <small>— {asker}</small>"
-                                           + question_text_html(exchange.question, answer_links, paragraphs=True), today,
+                                           + exchange_question_html(exchange.question, answer_links, paragraphs=True), today,
                                            question="Question")))
         answer = exchange.answer
         if (item.state is not the_list.ItemState.CLOSED and answer is list_exchange.QuestionWithoutAnswer.OPEN
@@ -2889,13 +2902,14 @@ def _has_all_review_details(item: the_list.ListItem, reviews: ReviewRecords) -> 
 
 def read_linked_reviews(root: Path, *, members: staff.StaffSnapshot, sources: list[Path] | None = None,
                         history_scope: record_store.HistoryScope = record_store.HistoryScope.ALL,
-                        keys: frozenset[str] | None = None
+                        keys: frozenset[str] | None = None,
+                        kinds: tuple[review_items.ReviewType, ...] = review_items.REVIEW_TYPES
                         ) -> list[review_items.ReviewItem]:
     """Read the Review records without assigning IDs to legacy questions."""
     if keys is not None:
         stamps = sources if isinstance(sources, review_items.ReviewSourceStamps) else review_items.LinkedReviewSourceStamps()
         return review_page.read_requested_list_reviews(root, keys, members, user_zone(), stamps, history_scope)
-    return review_items.read(root, members=members, sources=sources, history_scope=history_scope)
+    return review_items.read(root, members=members, sources=sources, history_scope=history_scope, kinds=kinds)
 
 
 def review_sources_current(stamps: Mapping[Path, record_store.FileStamp]) -> bool:
@@ -2914,6 +2928,7 @@ class LinkedReviewProjection:
     keys: frozenset[str] | None
     stamps: Mapping[Path, record_store.FileStamp]
     records: tuple[review_items.ReviewItem, ...]
+    completed_questions: frozenset[str] = frozenset()
 
     def current(self, root: Path, members: staff.StaffSnapshot, zone: ZoneInfo, keys: frozenset[str] | None) -> bool:
         return (self.root == root and self.members == members and self.zone == zone and self.keys == keys
@@ -2923,8 +2938,10 @@ class LinkedReviewProjection:
 class LinkedReviewCache:
     """Reuse the checkout and full history reads while their sources match."""
 
-    def __init__(self) -> None:
+    def __init__(self, question_queue: review_items.QuestionQueueCache | review_items.QuestionQueueRead
+                 = review_items.QuestionQueueRead.FROM_DISK) -> None:
         self._lock: threading.Lock = threading.Lock()
+        self._question_queue: review_items.QuestionQueueCache | review_items.QuestionQueueRead = question_queue
         self.projection: LinkedReviewProjection | Literal[LinkedReviewRead.FROM_DISK] = LinkedReviewRead.FROM_DISK
         self._history: LinkedReviewProjection | Literal[LinkedReviewRead.FROM_DISK] = LinkedReviewRead.FROM_DISK
 
@@ -2937,16 +2954,17 @@ class LinkedReviewCache:
             zone = user_zone()
             if isinstance(projection, LinkedReviewProjection) and projection.current(root, members, zone, keys):
                 reviews = projection.records
+                completed = projection.completed_questions
             else:
                 self.projection = LinkedReviewRead.FROM_DISK
                 self._history = LinkedReviewRead.FROM_DISK
-                reviews, stamps = self._read_disk(root, members, record_store.HistoryScope.CHECKOUT, reads, keys)
+                reviews, stamps, completed = self._read_checkout(root, members, zone, reads, keys)
                 if stamps is not None:
-                    self.projection = LinkedReviewProjection(root, members, zone, keys, stamps, reviews)
+                    self.projection = LinkedReviewProjection(root, members, zone, keys, stamps, reviews, completed)
 
             found = {item.key for item in reviews
                      if item.state is not review_items.ReviewState.DONE or not item.key.startswith('question/')}
-            history_keys = frozenset(key for key in keys or () if key not in found
+            history_keys = frozenset(key for key in keys or () if key not in found and key not in completed
                                      and key.startswith(('question/', 'proposal/')))
             if not history_keys:
                 return reviews
@@ -2960,6 +2978,27 @@ class LinkedReviewCache:
                     self._history = LinkedReviewProjection(root, members, zone, history_keys, stamps, full)
             covered = {item.key for item in full}
             return (*(item for item in reviews if item.key not in covered), *full)
+
+    def _read_checkout(self, root: Path, members: staff.StaffSnapshot, zone: ZoneInfo,
+                       sources: review_items.LinkedReviewSourceStamps, keys: frozenset[str] | None
+                       ) -> tuple[tuple[review_items.ReviewItem, ...], Mapping[Path, record_store.FileStamp] | None,
+                                  frozenset[str]]:
+        queue = self._question_queue
+        if keys and isinstance(queue, review_items.QuestionQueueCache) and any(key.startswith('question/') for key in keys):
+            completed = queue.completed_links(members, zone, keys, sources)
+            if completed.keys:
+                order = review_items.ordered(
+                    review_items.with_later(list(completed.candidates), sources, zone=zone), sources, zone)
+                resolved = [item for item in order if item.key in completed.keys]
+                records = review_items.apply_list_handoffs(resolved, zone, sources=sources, members=members)
+                remaining = keys - completed.keys
+                if remaining:
+                    other, stamps = self._read_disk(root, members, record_store.HistoryScope.CHECKOUT, sources, remaining)
+                    return (*records, *other), stamps, completed.keys
+                stamps = dict(sources.before_read) if not sources.notices else None
+                return tuple(records), stamps, completed.keys
+        records, stamps = self._read_disk(root, members, record_store.HistoryScope.CHECKOUT, sources, keys)
+        return records, stamps, frozenset()
 
     @staticmethod
     def _read_disk(root: Path, members: staff.StaffSnapshot, history_scope: record_store.HistoryScope,
@@ -2978,9 +3017,15 @@ def linked_review_rows(root: Path, members: staff.StaffSnapshot, records: Immedi
     """Give each List item the Review copies it links to."""
     def read(keys: frozenset[str]) -> Iterable[review_items.ReviewItem]:
         if disk_cache is not None:
-            return disk_cache.read(root, members, keys=keys, sources=sources)
+            yield from disk_cache.read(root, members, keys=keys, sources=sources)
+            return
         reads = sources if sources is not None else review_items.LinkedReviewSourceStamps()
-        return read_linked_reviews(root, members=members, sources=reads)
+        question_keys = frozenset(key for key in keys if key.startswith('question/'))
+        if question_keys:
+            yield from read_linked_reviews(root, members=members, sources=reads, keys=question_keys)
+        if keys - question_keys:
+            kinds = tuple(kind for kind in review_items.REVIEW_TYPES if kind not in review_items.QUESTION_TYPES)
+            yield from read_linked_reviews(root, members=members, sources=reads, kinds=kinds)
 
     published: ReviewRecords = {} if records is LinkedReviewRead.FROM_DISK else records
     mode = review_page.ListReviewReadMode.FILL_MISSING
@@ -6558,6 +6603,31 @@ function decodeListKeys(list){
 }
 decodeListKeys(content);
 
+let studioRowPress=null;
+function clearStudioRowPress(press){
+ if(!press || studioRowPress!==press) return;
+ studioRowPress=null;
+ press.resolve();
+}
+document.addEventListener('pointerdown',event=>{
+ if(!event.isPrimary || event.button!==0) return;
+ clearStudioRowPress(studioRowPress);
+ if(event.target instanceof Element && event.target.closest('[data-list-item]'))
+  studioRowPress={id:event.pointerId,...Promise.withResolvers()};
+},true);
+function finishStudioRowPress(event){
+ const press=studioRowPress;
+ if(press?.id!==event.pointerId) return;
+ // Let the browser dispatch the click before any redraw moves the pressed control.
+ setTimeout(()=>clearStudioRowPress(press),0);
+}
+for(const event of ['pointerup','pointercancel']) document.addEventListener(event,finishStudioRowPress,true);
+document.documentElement.addEventListener('pointerleave',finishStudioRowPress);
+window.addEventListener('blur',()=>clearStudioRowPress(studioRowPress));
+async function waitForStudioRowPress(){
+ while(studioRowPress) await studioRowPress.promise;
+}
+
 const actionPath=content.dataset.listPath || location.pathname;
 const goPath=''' + json.dumps(go_ledger.GO_PATH) + r''';
 const closedFilterRows=list=>JSON.parse(list.dataset.closedRows || '[]');
@@ -6606,6 +6676,7 @@ function loadClosedRows(){
   const markup=await readClosedRows(readFrom);
   // Add the rows after the first contentful paint, so that paint never waits for them.
   await firstContentfulPaint();
+  await waitForStudioRowPress();
   // A refresh can replace the list without changing the Closed rows.
   const list=content;
   if(version!==list.dataset.closedVersion) return;
@@ -7278,6 +7349,7 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
      card.querySelector('[data-change-card]').innerHTML=await readLinkedChange(item,card);
     }));
   }
+  await waitForStudioRowPress();
   if(!current() || !view.currentItemRequest(request) || deferForPark()) return;
   const focused=document.activeElement;
   const readFocused=replaceDetails && focused===form?.querySelector('[value="read"]');
@@ -7332,6 +7404,7 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
  const {detail_html:text}=result;
  const revision=result.detail_closed ? 'action:closed' : result.detail_revision;
  if(typeof revision!=='string' || typeof text!=='string') throw new Error();
+ await waitForStudioRowPress();
  if(!view.currentItemRequest(request)) return;
  const detail=recordDetails(item);
  const active=document.activeElement;
@@ -9384,6 +9457,7 @@ async function refreshListCounts(source){
   versions.get(row.dataset.key)===row.dataset.listReviewVersion;
  try{
   const markup=await readListCounts(source);
+  await waitForStudioRowPress();
   // A failed read keeps the rows on Checking; the next page refresh reads them again.
   if(source!==listCountsSource() || markup===undefined) return;
   const rows=pendingRows().filter(wasRequested);
@@ -9516,7 +9590,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  let beforeApply=pauseForTyping();
  if(beforeApply) await beforeApply;
  if(!current()) return;
- const newer=reloadForNewScript(page ?? studioStatus.dataset.scriptVersion,()=>saving>0 || listEditorOpen());
+ const newer=reloadForNewScript(page ?? studioStatus.dataset.scriptVersion,()=>saving>0 || studioRowPress || listEditorOpen());
  if(newer || !saveAllowsApply()) return newer;
  const freshEtag=page?.querySelector('[data-page-status]')?.dataset.studioEtag;
  let rows;
@@ -9589,6 +9663,8 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
   if(!current() || held()) return newer;
  }
  const facts=pageRefreshFacts(page);
+ await waitForStudioRowPress();
+ if(!current() || held() || tableView.openItem!==open || activeListCard()?.item!==overlay) return newer;
  refreshNeeded=false;
  keepRowBelowHeader(()=>applyListSnapshot(fresh));
  shownVersion=studioVersion(freshEtag,facts,rows);
