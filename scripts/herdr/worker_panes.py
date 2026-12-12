@@ -917,6 +917,11 @@ def worker_run_directories(record: staff.StaffSnapshot, *, scanned: dict[str, li
     scanned = parent_run_index(record) if scanned is None else scanned
     linked = progress_history.recorded_dispatch_runs(row.id for row in workers)
     read = cache(run_state) if read is None else read
+
+    @cache
+    def newest_by_worker(run: Path) -> dict[StaffId, dict[str, object]]:
+        return _index_worker_passes(_run_state(run, read), record)
+
     parents: dict[StaffId, tuple[ParentRuns, tuple[Path, ...]]] = {}
     found: dict[StaffId, tuple[Path, ...]] = {}
     for row in workers:
@@ -929,7 +934,8 @@ def worker_run_directories(record: staff.StaffSnapshot, *, scanned: dict[str, li
         runs, shared = parents[parent.id]
         dispatched = linked[row.id].directory if row.id in linked else None
         try:
-            selected = (_worker_run_in(row, runs, dispatched, record=record, read=read) if parent is not row
+            selected = (_worker_run_in(runs, dispatched, lambda run: newest_by_worker(run).get(row.id, {}))
+                        if parent is not row
                         else worker_run(row, record=record, scanned=scanned))
         except recorder_state.OldRecorderState as error:
             print(error, file=sys.stderr)
@@ -1034,7 +1040,7 @@ def worker_run(member: staff.StaffRow, *,
 
     dispatched = progress_history.recorded_dispatch_run(member.id)
     linked = dispatched.directory if isinstance(dispatched, progress_history.RecordedDispatchRun) else None
-    return _worker_run_in(member, runs, linked, record=record, read=read)
+    return _worker_run_in(runs, linked, lambda run: _pass_in(member, _run_state(run, read), record))
 
 
 def _parent_runs(parent: staff.StaffRow, held: list[str], *, read: Callable[[Path], dict[str, object]]) -> ParentRuns:
@@ -1053,11 +1059,11 @@ def _parent_runs(parent: staff.StaffRow, held: list[str], *, read: Callable[[Pat
     return ParentRuns(tuple(runs), first)
 
 
-def _worker_run_in(member: staff.StaffRow, runs: ParentRuns, linked: Path | None, *,
-                   record: staff.StaffSnapshot, read: Callable[[Path], dict[str, object]]) -> Path:
+def _worker_run_in(runs: ParentRuns, linked: Path | None,
+                   newest_pass: Callable[[Path], dict[str, object]]) -> Path:
     """Select the parent run or linked run that holds the worker's newest pass."""
     candidates = dict.fromkeys((*runs.pass_candidates, *(() if linked is None else (linked,)), runs.default_run))
-    passes = [(run, passed) for run in candidates if (passed := _pass_in(member, _run_state(run, read), record))]
+    passes = [(run, passed) for run in candidates if (passed := newest_pass(run))]
     return max(passes, key=lambda item: _pass_started_at(item[1]))[0] if passes else runs.default_run
 
 
@@ -1077,6 +1083,26 @@ def _passes(state: dict[str, object]) -> list[dict[str, object]]:
 def _pass_started_at(item: dict[str, object]) -> float:
     value = item.get("started_at")
     return value if isinstance(value, (int, float)) else float("-inf")
+
+
+def _index_worker_passes(fields: dict[str, object], record: staff.StaffSnapshot) -> dict[StaffId, dict[str, object]]:
+    """Index the newest pass for each worker of the recorded owner."""
+    owner = unit_runs.run_owner(fields, record)
+    newest: dict[StaffId, dict[str, object]] = {}
+    if not isinstance(owner, staff.StaffRow):
+        return newest
+    parent = staff.ReportsTo(owner.id)
+    for item in reversed(_passes(fields)):
+        worker_id = item.get("worker_id")
+        if not isinstance(worker_id, str):
+            continue
+        worker = record.by_id(staff.StaffId(worker_id))
+        if worker is None or worker.kind != "worker" or worker.parent != parent:
+            continue
+        previous = newest.get(worker.id)
+        if previous is None or _pass_started_at(item) > _pass_started_at(previous):
+            newest[worker.id] = item
+    return newest
 
 
 def worker_pass(row: staff.StaffRow, run: Path, *,

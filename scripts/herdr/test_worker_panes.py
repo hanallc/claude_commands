@@ -1285,6 +1285,25 @@ class WorkerPaneTests(StaffTestCase):
         self.assertEqual(found[rows[1].id], (primary,))
         self.assertCountEqual(reads, set(reads))
 
+    def test_worker_directories_index_passes_once_and_keep_run_order_on_a_tie(self) -> None:
+        rows, primary, older = self.pass_run_workers()
+        record = staff.snapshot()
+        read_state = worker_panes.run_state
+
+        def read(run: Path) -> dict[str, object]:
+            fields = read_state(run)
+            if run == older:
+                fields["pass"] = {
+                    "first": {"worker_id": rows[0].id, "instance_id": "tie", "started_at": 20},
+                    "second": {"worker_id": rows[1].id, "instance_id": "newest", "started_at": 30},
+                }
+            return fields
+
+        with patch.object(worker_panes, "_passes", wraps=getattr(worker_panes, "_passes")) as passes:
+            found = worker_panes.worker_run_directories(record, read=read).by_worker
+        self.assertEqual([found[row.id][0] for row in rows], [primary, older, primary])
+        self.assertEqual(passes.call_count, 2)
+
     def test_dispatch_checks_of_many_workers_read_staff_and_each_run_state_once(self) -> None:
         rows, primary, older = self.pass_run_workers()
         record = staff.snapshot()
