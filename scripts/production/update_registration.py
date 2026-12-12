@@ -31,6 +31,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from enum import Enum, StrEnum
 from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, Protocol, TypedDict, cast, overload
+from types import ModuleType
 from zoneinfo import ZoneInfo
 
 if __name__ == "__main__":
@@ -317,14 +318,19 @@ def parse_outstanding_entries(entries: object, path: Path) -> list[Outstanding]:
                             "due", "marked", "follows", "asked_by", "followup", "followups", "review_id", "review_log", "waiting_why",
                             "review_submission", "reply_log_positions", "answered_at", "request_key", "list_withdrawal",
                             "closed_by", "permission_refusals", "permission_refusals_settled", "permission_refusal_reopened_by",
-                            "studio_filing_error"}, where)
+                            "permission_refusal_withdrawn",
+                            "studio_filing_error", "refusal_card"}, where)
         refusals = fields.get("permission_refusals", [])
         if not isinstance(refusals, list) or any(not isinstance(key, str) for key in cast(list[object], refusals)):
             raise InputError(f"{where}.permission_refusals: expected a list of refusal IDs")
         if "permission_refusal_reopened_by" in fields and fields["permission_refusal_reopened_by"] not in refusals:
             raise InputError(f"{where}.permission_refusal_reopened_by: expected a covered refusal ID")
+        if "permission_refusal_withdrawn" in fields and (not refusals or fields["permission_refusal_withdrawn"] is not True):
+            raise InputError(f"{where}.permission_refusal_withdrawn: expected true on a refusal question")
         if "studio_filing_error" in fields and (not refusals or not isinstance(fields["studio_filing_error"], str)):
             raise InputError(f"{where}.studio_filing_error: expected an error for a refusal question")
+        if "refusal_card" in fields and (not refusals or _read_refusal_card(fields["refusal_card"]) is None):
+            raise InputError(f"{where}.refusal_card: expected refusal card fields")
         settled = fields.get("permission_refusals_settled", [])
         if not isinstance(settled, list) or any(key not in refusals for key in cast(list[object], settled)):
             raise InputError(f"{where}.permission_refusals_settled: expected covered refusal IDs")
@@ -459,9 +465,11 @@ class ListQuestionWithdrawalFields(TypedDict):
 
 
 class OutstandingItem(TypedDict):
+    refusal_card: NotRequired[RefusalCardFields]
     permission_refusals: NotRequired[list[str]]
     permission_refusals_settled: NotRequired[list[str]]
     permission_refusal_reopened_by: NotRequired[str]
+    permission_refusal_withdrawn: NotRequired[Literal[True]]
     studio_filing_error: NotRequired[str]
     waiting_why: NotRequired[str]
     review_id: NotRequired[str]
@@ -1562,27 +1570,109 @@ def refusal_review_owner(asker: staff.StaffRow, members: staff.StaffSnapshot) ->
 
 
 @dataclass(frozen=True)
+class RefusalAnswer:
+    label: str
+    effect: str
+
+
+class RefusalCardFields(TypedDict):
+    context: str
+    reason: str
+    tool: str
+    command: str
+    omitted: int
+    answers: list[list[str]]
+
+
+@dataclass(frozen=True)
+class RefusalCard:
+    context: str
+    reason: str
+    tool: str
+    command: str
+    omitted: int
+    answers: tuple[RefusalAnswer, ...]
+
+    def fields(self) -> RefusalCardFields:
+        return RefusalCardFields(context=self.context, reason=self.reason, tool=self.tool, command=self.command,
+                                 omitted=self.omitted, answers=[[answer.label, answer.effect] for answer in self.answers])
+
+
+def _read_refusal_card(value: object) -> RefusalCard | None:
+    if not isinstance(value, dict):
+        return None
+    fields = cast(dict[str, object], value)
+    context, reason, tool, command = (fields.get(key) for key in ("context", "reason", "tool", "command"))
+    if not all(isinstance(field, str) for field in (context, reason, tool, command)):
+        return None
+    omitted, choices = fields.get("omitted"), fields.get("answers")
+    if type(omitted) is not int or omitted < 0 or not isinstance(choices, list):
+        return None
+    answers: list[RefusalAnswer] = []
+    for choice in cast(list[object], choices):
+        if not isinstance(choice, list):
+            return None
+        values = cast(list[object], choice)
+        if len(values) != 2:
+            return None
+        label, effect = values
+        if not isinstance(label, str) or not isinstance(effect, str) or not label.strip() or not effect.strip():
+            return None
+        answers.append(RefusalAnswer(label, effect))
+    if len(answers) < 2:
+        return None
+    return RefusalCard(cast(str, context), cast(str, reason), cast(str, tool), cast(str, command),
+                       omitted, tuple(answers))
+
+
+def refusal_card(item: OutstandingItem) -> RefusalCard | None:
+    return _read_refusal_card(item.get("refusal_card"))
+
+
+def check_refusal_question(question: str) -> str:
+    title = question.strip()
+    if not title.endswith("?") or title.count("?") != 1 or title == "?" or record_store.has_line_break(question):
+        raise ValueError("Give --question as one question on one line with a question mark at the end.")
+    return title
+
+
+@dataclass(frozen=True)
 class RefusalQuestion:
     identity: str
     action: str
     command: str
     reason: str
     why: str
-    answers: tuple[tuple[str, str], ...]
+    answers: tuple[RefusalAnswer, ...]
+    question: str
+    tool: str = ""
+    omitted: int = 0
 
 
-def file_refusal_question(asker: staff.StaffRow, now: datetime, draft: RefusalQuestion) -> QuestionRecord:
-    """Save one refusal card per refusal ID and file its Studio item."""
+class RefusalQuestionAlreadyFiled(ValueError):
+    """The saved question prevents a new filing."""
+
+
+def file_refusal_question(asker: staff.StaffRow, now: datetime, draft: RefusalQuestion, *,
+                          refuse_open: bool = False) -> QuestionRecord:
+    """Save a refusal card and file its Studio item."""
     with staff.slot_operation(asker.id, asker.name):
         members = staff.snapshot()
         current = members.by_id(asker.id)
         if current is None:
             raise ValueError(f"The staff row for {asker.name} is unavailable.")
-        record = _saved_refusal_question(current.id, draft.identity)
-        if record is None:
+        record, filename = _saved_refusal_question(current.id, draft.identity)
+        if record is not None:
+            if (refuse_open and not record.item.get("studio_filing_error")
+                    and not _refusal_needs_filing(record)):
+                identity = _numbered_question_id(record) or record.path.stem
+                raise RefusalQuestionAlreadyFiled(
+                    f"Question {identity} is open for this refusal. Withdraw it, then file again.")
+        else:
             owner = refusal_review_owner(current, members)
+            path = record_store.default_question_folder(owner.id) / filename
             with wrap_question_locks(owner.id, wait=False):
-                record = _save_refusal_question(owner, current, now, draft)
+                record = _save_refusal_question(path, owner.id, current, now, draft)
     file_open_refusal_in_studio(record, members)
     return record
 
@@ -1632,11 +1722,11 @@ def _covers_refusal(record: QuestionRecord, asker: staff.StaffId, identity: str 
             and (identity is None or identity in ids or identity.removeprefix(f"{asker}/") in ids))
 
 
-def _refusal_filename(asker: staff.StaffId, identity: str) -> str:
-    """Give each refusal a stable name."""
+def _refusal_file_stem(asker: staff.StaffId, identity: str) -> str:
+    """Give each refusal a stable file stem."""
     digest = hashlib.sha256(identity.removeprefix(f"{asker}/").encode()).hexdigest()
     # The digit at offset 12 separates these names from the old UUID4 names.
-    return f"question-{asker}-refusal-{digest[:12]}8{digest[12:31]}.md"
+    return f"question-{asker}-refusal-{digest[:12]}8{digest[12:31]}"
 
 
 class UnreadableRefusalQuestion(OSError):
@@ -1647,16 +1737,20 @@ class UnreadableRefusalQuestion(OSError):
         self.path: Path = path
 
 
-def _saved_refusal_question(asker: staff.StaffId, identity: str) -> QuestionRecord | None:
-    filename = _refusal_filename(asker, identity)
+def _saved_refusal_question(asker: staff.StaffId, identity: str) -> tuple[QuestionRecord | None, str]:
+    stem = _refusal_file_stem(asker, identity)
+    names = re.compile(rf"{re.escape(stem)}([a-f0-9]{{32}})?\.md")
+    next_number = 0
+    closed = ""
     unreadable_candidate: Path | None = None
     for owner, paths in _refusal_paths_by_owner(asker):
         for path in paths:
+            match = names.fullmatch(path.name)
             try:
                 record = _read_refusal_question(path, owner)
             except (OSError, ValueError, RegistrationFailure) as error:
                 print(f"refused-actions: cannot read a refusal question at {path}: {error}", file=sys.stderr)
-                if path.name == filename:
+                if match:
                     raise UnreadableRefusalQuestion(path, "The saved question for this refusal could not be read.") from None
                 if is_refusal_question_file(path.name):
                     # A legacy 64-digit hash can also have an 8 at offset 12.
@@ -1664,14 +1758,44 @@ def _saved_refusal_question(asker: staff.StaffId, identity: str) -> QuestionReco
                     if re.fullmatch(r"[a-f0-9]{12}8[a-f0-9]{19}", suffix) is None:
                         unreadable_candidate = unreadable_candidate or path
                 continue
-            if _covers_refusal(record, asker, identity):
-                return record
-            if path.name == filename:
+            covers = _covers_refusal(record, asker, identity)
+            if covers:
+                if record.status == "open":
+                    return record, path.name
+                closed = closed or _closed_refusal_filing_error(record, identity)
+            if match is None:
+                continue
+            if not covers:
                 raise OSError("The saved question has a different refusal ID.")
+            next_number = max(next_number, int(match[1] or "0", 16) + 1)
+    if closed:
+        raise RefusalQuestionAlreadyFiled(closed)
     if unreadable_candidate is not None:
         raise UnreadableRefusalQuestion(unreadable_candidate,
-                                       "An older question could not be read. It may already cover this refusal.")
-    return None
+                                        "An older question could not be read. It may already cover this refusal.")
+    # Use the 64-digit name format for cards filed after a withdrawal.
+    suffix = f"{next_number:032x}" if next_number else ""
+    return None, f"{stem}{suffix}.md"
+
+
+def _closed_refusal_filing_error(record: QuestionRecord, identity: str) -> str:
+    item = record.item
+    number = _numbered_question_id(record) or record.path.stem
+    events = review_events.decode(item.get("review_log", ""))
+    episode = item.get("permission_refusal_reopened_by", "")
+    answered = any(event.who == "nate" and event.feedback_request_id == episode
+                   and event.words.startswith(("answer: ", "feedback sent: ")) for event in events)
+    if answered or "answered_at" in item:
+        return f"Question {number} for this refusal has an answer. Act on it, then run resumed {identity}."
+    if closed_by_nate(item):
+        # A close by nate ends the card for this refusal.
+        return f"nate closed question {number} for this refusal. File no new question for it."
+    if "list_withdrawal" in item or "permission_refusal_withdrawn" in item:
+        return ""
+    # A legacy withdrawal named its closer. Bulk closure omitted the closer.
+    if "closed_by" in item and not (events and events[-1].words == "work resumed"):
+        return ""
+    return f"Question {number} for this refusal is closed. Run resumed {identity}."
 
 
 def staff_question_exchange_id(item: OutstandingItem) -> str:
@@ -1734,25 +1858,36 @@ def studio_filing_reason(error: Exception, *, reading: bool = False) -> StudioFi
     return StudioFilingReason.READ_LIST if reading else StudioFilingReason.SAVE_ITEM
 
 
+def _list_module() -> ModuleType:
+    # the_list imports this module, so it loads here when it is needed.
+    return import_module("scripts.production.the_list")
+
+
+def _refusal_needs_filing(record: QuestionRecord) -> bool:
+    needs_filing = cast(Callable[[QuestionRecord], bool], _list_module().refusal_needs_filing)
+    return needs_filing(record)
+
+
+def closed_by_nate(item: OutstandingItem) -> bool:
+    return item.get("closed_by") in (cast(str, _list_module().PAGE_SOURCE), "nate")
+
+
 def file_open_refusal_in_studio(record: QuestionRecord, members: staff.StaffSnapshot) -> None:
-    """File an open refusal or finish a saved Studio close."""
+    """File an open refusal or finish a saved close in Studio."""
     if "permission_refusals" not in record.item:
         return
-    list_module = import_module("scripts.production.the_list")
-    needs_filing = cast(Callable[[QuestionRecord], bool], list_module.refusal_needs_filing)
-    if record.status != "open":
-        if needs_filing(record):
-            _file_list_exchange(record, members, required=True)
-        elif record.status == "closed":
-            events = review_events.decode(record.item.get("review_log", ""))
-            if events and events[-1].words == "work resumed":
-                _finish_refusal_studio_close(record, required=True)
+    if record.status == "closed":
+        if closed_by_nate(record.item):
+            if _refusal_needs_filing(record):
+                _file_list_exchange(record, members, required=True)
+        else:
+            _finish_refusal_studio_close(record, required=True, members=members)
         return
     reading = True
     try:
-        if needs_filing(record):
+        if _refusal_needs_filing(record):
             # Check the pending exchange before filing can change the List.
-            read_pending = cast(Callable[[str], object], list_module.pending_exchanges)
+            read_pending = cast(Callable[[str], object], _list_module().pending_exchanges)
             _ = read_pending(staff_question_source_key(record))
             reading = False
             _file_list_exchange(record, members, required=True)
@@ -1786,19 +1921,73 @@ def _save_refusal_studio_error(record: QuestionRecord, reason: StudioFilingReaso
         print(f"refused-actions: cannot save the Studio filing error for {record.path}: {error}", file=sys.stderr)
 
 
-def _save_refusal_question(owner: staff.StaffRow, asker: staff.StaffRow, now: datetime,
-                          draft: RefusalQuestion) -> QuestionRecord:
-    title = f"{asker.name} is stopped: {draft.action}"
-    console_text.require(title, "list field")
-    body = "\n".join(("The permission check refused this command.", "",
-                       *(f"    {line}" for line in draft.command.splitlines()), "",
-                       draft.reason, "", "Why the unit ran the command", "", draft.why,
-                       "", "Answers", "",
-                       *(f"- **{answer}**. {effect}" for answer, effect in draft.answers)))
-    path = record_store.default_question_folder(owner.id) / _refusal_filename(asker.id, draft.identity)
+def refusal_command_cut_note(omitted: int) -> str:
+    if omitted <= 0:
+        return ""
+    return f"The command is cut. {omitted} more {'character is' if omitted == 1 else 'characters are'} not shown."
+
+
+REFUSED_COMMAND_MARK = "**Refused command**"
+REFUSED_COMMAND_FENCE = re.compile(r"(?m)^(?P<fence>`{3,})[^`\n]*\n(?P<command>[\s\S]*?)\n(?P=fence)$")
+OLD_REFUSAL_LEAD = "The permission check refused this "
+
+
+@dataclass(frozen=True)
+class RefusedCommandText:
+    """A saved refusal question body, split around the refused command."""
+
+    before: str
+    tool: str
+    command: str
+    after: str
+
+
+def refused_command_text(text: str, *, refusal: bool) -> RefusedCommandText | None:
+    """Find the refused command in a saved question body.
+
+    A body from this version has the Refused command mark. An older body has the command
+    in a fence or in indented lines. Without refusal, only an older body with the permission check lead counts.
+    """
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    head, mark, tail = text.partition(f"\n\n{REFUSED_COMMAND_MARK}\n\n")
+    if mark:
+        tool = ""
+        if tail.startswith("Tool: "):
+            line, _, tail = tail.partition("\n\n")
+            tool = line.removeprefix("Tool: ")
+        if (fence := REFUSED_COMMAND_FENCE.match(tail)) is None:
+            return None
+        return RefusedCommandText(head, tool, fence["command"], tail[fence.end():].strip("\n"))
+    if not refusal and not text.startswith(OLD_REFUSAL_LEAD):
+        return None
+    if (fence := REFUSED_COMMAND_FENCE.search(text)) is not None:
+        return RefusedCommandText(text[:fence.start()].strip("\n"), "", fence["command"], text[fence.end():].strip("\n"))
+    parts = text.split("\n\n")
+    for index, part in enumerate(parts):
+        lines = part.splitlines()
+        if index and lines and all(line.startswith("    ") for line in lines):
+            return RefusedCommandText("\n\n".join(parts[:index]), "", "\n".join(line[4:] for line in lines),
+                                      "\n\n".join(parts[index + 1:]))
+    return None
+
+
+def _save_refusal_question(path: Path, owner: staff.StaffId, asker: staff.StaffRow, now: datetime,
+                           draft: RefusalQuestion) -> QuestionRecord:
+    title = check_refusal_question(draft.question)
+    why = draft.why.strip()
+    context = f"{why}{'' if why.endswith(('.', '?', '!')) else '.'} {draft.action}"
+    console_text.require((title, context), "list field")
+    card = RefusalCard(context, draft.reason, draft.tool, draft.command, draft.omitted, draft.answers)
+    longest = max((len(match[0]) for match in re.finditer(r"`+", draft.command)), default=0)
+    fence = "`" * max(3, longest + 1)
+    tool = (f"Tool: {card.tool}", "") if card.tool else ()
+    cut = ("", note, "") if (note := refusal_command_cut_note(draft.omitted)) else ()
+    choices = tuple(f"- **{answer.label}**: {answer.effect}" for answer in draft.answers)
+    body = "\n".join((context, "", draft.reason, "", *choices, "", "**Refused command**", "",
+                       *tool, fence, draft.command, fence, *cut))
     item = OutstandingItem(since=now.strftime("%Y-%m-%dT%H:%M"), text=title, asked_by=asker.id,
-                           permission_refusals=[draft.identity], question=body)
-    record = QuestionRecord(path, owner.id, asker.id, item, "open")
+                           permission_refusals=[draft.identity], question=body, refusal_card=card.fields())
+    record = QuestionRecord(path, owner, asker.id, item, "open")
     _ = _publish_question(record, wait=False)
     return record
 
@@ -1855,13 +2044,14 @@ def close_refusal_questions(asker: staff.StaffRow, now: datetime,
     return outcome
 
 
-def _finish_refusal_studio_close(record: QuestionRecord, *, required: bool) -> None:
+def _finish_refusal_studio_close(record: QuestionRecord, *, required: bool,
+                                members: staff.StaffSnapshot | None = None) -> None:
     """Update a Studio item that still shows the resumed refusal as open."""
     has_open_prompt = cast(Callable[[QuestionRecord], bool],
                            import_module("scripts.production.the_list").refusal_still_open_in_studio)
     try:
         if has_open_prompt(record):
-            _file_list_exchange(record, staff.snapshot(), required=True)
+            _file_list_exchange(record, members if members is not None else staff.snapshot(), required=True)
     except (OSError, ValueError, RegistrationFailure) as error:
         if required:
             raise
@@ -3092,10 +3282,15 @@ def withdraw(production: QuestionScope, words: str | ByQuestionKey, *, identitie
 
 def _withdraw_selected_item(selected: OpenItemRecord, zone: ZoneInfo,
                             record_asker: Callable[[OutstandingItem], None], *, closed_by: str) -> None:
+    def withdraw_item(item: OutstandingItem, _now: datetime) -> None:
+        record_asker(item)
+        if "permission_refusals" in item:
+            item["permission_refusal_withdrawn"] = True
+
     def history(path: Path, item: OutstandingItem, now: datetime) -> None:
         record_question_history(path, [item], now, withdrawn=True)
 
-    _ = _write_selected_item(selected, zone, "withdraw", lambda item, now: record_asker(item),
+    _ = _write_selected_item(selected, zone, "withdraw", withdraw_item,
                              close=True, history=history, closed_by=closed_by, protect_followup=True)
 
 
@@ -3533,6 +3728,8 @@ def keep_layout_fields(entry: OutstandingItem, stored: OutstandingItem) -> None:
         entry["parts"] = stored["parts"]
     if "permission_refusals" in stored:
         entry["permission_refusals"] = stored["permission_refusals"]
+    if "refusal_card" in stored:
+        entry["refusal_card"] = stored["refusal_card"]
     if "followup" in stored:
         entry["followup"] = stored["followup"]
     if "followups" in stored:

@@ -303,6 +303,9 @@ if stage == os.environ.get("TEST_BLOCK_STAGE", "test"):''')
         self.assertEqual(len(list((self.board / "verify_cache").glob("*.pass"))), 1,
                          "lint rewrites prevented its final verdict from being recorded")
         self.assert_resources_released()
+        # Verify can report its status before its helpers exit.
+        for group in self.started_groups:
+            self.wait_for_group_exit(group)
 
     def test_edit_during_clippy_judgment_cancels_lint(self) -> None:
         process = self.start_verify("lint", TEST_BLOCK_STAGE="clippy")

@@ -930,7 +930,6 @@ done
                                   result.process.stdout)
                 else:
                     self.assertEqual(result.process.returncode, 0, result.process.stderr + result.process.stdout)
-                    # The main change is docs/main.md, so every changed path is a document.
                     self.assertIn("test: skipped — docs-only", result.process.stdout)
                     tree = self.git("ls-tree", "-r", "--name-only", "HEAD")
                     self.assertIn("docs/as-built/alpha.md", tree)
@@ -1973,7 +1972,7 @@ raise SystemExit(1)
 
     def test_docs_only_checkpoint_pushes_and_promotes_without_tests(self) -> None:
         self.promotions = str(self.promote)
-        self.production_doc()
+        self.production_doc(merge_tests_line="- **Merge tests:** `missing-checkpoint-gate`")
         _ = self.checkpoint("docs/plans/alpha.md", "# Plan\n")
         _ = self.checkpoint("docs/as-built/alpha.md", "# As built\n")
         checkpoint = self.checkpoint("docs/accounts.md", "# Accounts\n")
@@ -1983,7 +1982,7 @@ raise SystemExit(1)
 
         output = result.process.stdout
         self.assertEqual(result.process.returncode, 0, output + result.process.stderr)
-        self.assertEqual(output.count("test: skipped — docs-only (3 Markdown paths no test names)"), 1)
+        self.assertEqual(output.count("test: skipped — docs-only (3 Markdown files)"), 1)
         self.assertEqual(self.events("checkpoint-test"), [])
         self.assertEqual(self.events("verify.sh"), [])
         self.assertIn("tests skipped for docs-only checkpoint", self.log.read_text())
@@ -2001,6 +2000,33 @@ raise SystemExit(1)
         self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
         self.assertEqual(self.events("checkpoint-test"), [[]])
         self.assertNotIn("test: skipped", result.process.stdout)
+
+    def test_docs_only_handoff_pushes_with_a_missing_merge_test_program(self) -> None:
+        self.production_doc(merge_tests_line="- **Merge tests:** `missing-checkpoint-gate`")
+        _ = self.child_production()
+        checkpoint = self.checkpoint("docs/accounts.md", "# Accounts\n")
+
+        result = self.run_handoff(checkpoint)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("test: skipped — docs-only (1 Markdown file)", result.stdout)
+        self.assertEqual(self.git("rev-parse", "production^2", cwd=self.origin), checkpoint)
+
+    def add_plan_reader(self) -> None:
+        fixture = self.checkpoint("scripts/test_plan.py", 'PLAN = "docs/plans/sdlc-phases-design.md"\n', push=False)
+        _ = self.git("merge", "--ff-only", fixture)
+        _ = self.git("push", "origin", "production", "production:main")
+
+    def test_a_shrink_of_a_plan_that_a_test_reads_runs_no_tests(self) -> None:
+        self.add_plan_reader()
+        checkpoint = self.checkpoint("docs/plans/sdlc-phases-design.md", "# Updated design\n",
+                                     subject="shrink(sdlc-phases-design): phase 2 — Complete the phase")
+
+        result = self.run_checkpoint(checkpoint, "--shrink", review=False)
+
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        self.assertEqual(self.events("checkpoint-test"), [])
+        self.assertIn("test: ok — shrink has no package tests", result.process.stdout)
 
     def test_python_path_in_plan_folder_runs_merge_tests(self) -> None:
         _ = self.checkpoint("docs/as-built/alpha.md", "# As built\n")
