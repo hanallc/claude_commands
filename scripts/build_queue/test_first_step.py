@@ -160,6 +160,60 @@ class FirstStepTests(unittest.TestCase):
                     self.fail("The gate received admission without a live process identity")
                 process_start.assert_called_once_with(os.getpid())
 
+    def test_an_unplaced_named_module_run_goes_to_aws_while_the_natedev_lane_is_0(self) -> None:
+        # The py -c form of gate.run_named_modules has no place and no parent; the queue picks AWS (List 2602, 2754).
+        from scripts.aws_target import ledger as aws_ledger
+        from scripts.aws_target.ledger_test_support import account_fixture_path, install_aws_fixture_settings, install_cost_settings
+        from scripts.build_queue import admission_service as service
+        from scripts.build_queue.placement_test_support import ManualEvidenceWorker
+        from scripts.production import gate
+
+        real_run = subprocess.run
+        replies: list[tuple[wire.PlacementRequest, wire.Assignment]] = []
+        provider = mock.Mock(spec=service.CloudGateProvider, reconcile_dispatch=mock.Mock())
+        with (PlacementFixture(private_child_starts=True) as fixture,
+              mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker),
+              mock.patch.object(service, "scaler_provider", return_value=provider)):
+            source = gate_source(fixture, "claude_commands", enabled="off")
+            _ = write_config_fixture(fixture.root / "build_targets.conf", "lanes.natedev.claude_commands=0\n")
+            install_aws_fixture_settings(fixture.root)
+            install_cost_settings(account_fixture_path(fixture.root))
+            _ = register_scaler(fixture)
+            book = aws_ledger.CostLedger(target_config.ssh_target_state_directory("aws"))
+            book.record_inventory(aws_ledger.ResourceInventory(int(fixture.clock.now()), (), "fixture", builder_removed=True))
+
+            def grant(request: wire.PlacementRequest) -> wire.Assignment:
+                _ = publish_candidate(fixture, request)
+                reply, = fixture.server.handle_request(request)
+                assert isinstance(reply, wire.Assignment), reply
+                replies.append((request, reply))
+                return reply
+
+            def gate_step(argv: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+                if "gate-step" not in argv:
+                    return cast(subprocess.CompletedProcess[str], real_run(argv, **options))  # pyright: ignore[reportCallIssue, reportArgumentType]
+                with first_step.admitted_run(argv[argv.index("--") + 1:], source) as admitted:
+                    self.assertIsInstance(admitted.grant, first_step.GatePlacement)
+                return subprocess.CompletedProcess(argv, 0)
+
+            with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}),
+                  mock.patch.object(records, "process_start_time", return_value="123"),
+                  mock.patch.object(build_folders, "tool_folder", return_value=nullcontext(fixture.root)),
+                  mock.patch.object(first_step, "_placement_grant", side_effect=grant),
+                  mock.patch.object(queue_place, "request_place", side_effect=AssertionError("plain memory admission")),
+                  mock.patch.object(client, "cancel_placement", return_value=wire.Ok()),
+                  mock.patch.object(gate, "outer_reservation", return_value=client.NoOuterReservation()),
+                  mock.patch.object(subprocess, "run", side_effect=gate_step),
+                  forbid_admission_calls()):
+                _ = os.environ.pop("BUILDLOG_PLACEMENT_FILE", None)
+                run = gate.run_named_modules(source, ["fixture/test_ok.py"], gate.SuiteMode.GATE)
+            self.assertTrue(run.passed)
+            request, reply = replies[-1]
+            self.assertEqual(reply.assignment.destination.target, SCALER_TARGET_NAME)
+            # The natedev lane of 0 leaves natedev out of the request, so the run does not wait in its line.
+            self.assertEqual([candidate.destination.target for candidate in request.constraints.candidates],
+                             [SCALER_TARGET_NAME])
+
     def test_gate_modes_submit_one_default_request(self) -> None:
         self.check_gate_mode_candidates(register_aws=True)
 
