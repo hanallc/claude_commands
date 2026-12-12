@@ -42,6 +42,7 @@ from typing import BinaryIO, Literal, TextIO, cast, final, override
 from unittest import mock
 from uuid import uuid4
 
+from scripts.adhoc_review import migrate_legacy
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.test_models_registry import write_registry
 from scripts.herdr import herdr, herdr_types
@@ -1566,6 +1567,45 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(len(self.relayed), 3)
         self.assertIn("Saved producer report.", self.batch_text(self.relayed[-1]))
 
+    def test_continuation_recovers_a_legacy_transfer_named_for_the_session(self) -> None:
+        at = self.producer_batch()
+        row = replace(self.pause_producer(at), id=staff.StaffId("fixed-recipient"))
+        self.staff_rows["recipient"] = row
+        hold = review_hold.LegacyReviewHoldKey(row.current_session)
+        reports = write_legacy_hold(hold.state_path, at.timestamp())
+        key = review_hold.BatchRecipientKey(row.id)
+        with (mock.patch.object(review_hold.DirectorPauseHold, "keep_review", side_effect=OSError("fixture refusal")),
+              redirect_stderr(io.StringIO())):
+            _ = send.release_producer_batch(key)
+        self.assertTrue(review_hold.has_producer_batch(hold))
+        self.assertEqual(self.relayed, [])
+
+        resume = self.resume_recipient(row)
+        self.assertEqual(send.send(resume).outcome, "sent")
+        self.assertIn(review_hold.PAUSE_FILE_NOTICE, self.relayed[-1].text)
+        saved = self.continuation_file().read_text(encoding="utf-8")
+        for report in reports:
+            self.assertEqual(saved.count(report), 1)
+        self.assertFalse(review_hold.has_producer_batch(hold))
+        self.assertEqual(send.send(resume).outcome, "skipped")
+        self.assertEqual(len(self.relayed), 1)
+
+    def test_resume_report_names_an_unreadable_legacy_hold(self) -> None:
+        row = self.pause_recipient()
+        _ = self.paused_message("impl", "A readable report.")
+        broken = review_hold.LegacyReviewHoldKey(row.current_session).state_path
+        broken.parent.mkdir(parents=True)
+        _ = broken.write_text("{invalid", encoding="utf-8")
+        resume = self.resume_recipient(row)
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(send.send(resume).outcome, "sent")
+            self.assertEqual(send.send(resume).outcome, "skipped")
+
+        report = self.continuation_file().read_text(encoding="utf-8")
+        self.assertIn("A readable report.", report)
+        self.assertEqual(report.count(f"Could not read the legacy review hold {str(broken)!r}."), 1)
+        self.assertEqual(broken.read_text(encoding="utf-8"), "{invalid")
+
     def test_failed_continuation_keeps_messages_after_pause_is_restored(self) -> None:
         row = self.pause_recipient()
         path = self.paused_message("impl", "Report before resume.")
@@ -2974,10 +3014,10 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             with self.subTest(trigger=trigger):
                 session = f"legacy-{trigger}"
                 self.session(session, session)
-                reports = write_legacy_hold(self.root, session, send.now().timestamp() - 60)
+                path = review_hold.BatchRecipientKey(self.staff_rows[session].id).state_path
+                reports = write_legacy_hold(path, send.now().timestamp() - 60)
                 initial = len(self.relayed)
                 if trigger == "announcement":
-                    path = self.root / ".local/state/adhoc_review/.holds" / f"{session}.json"
                     held = path.read_bytes()
                     announcement = "Announcement during the review hold."
                     result = send.send(local_options(["--to", f"session:{session}", "--text", announcement,
@@ -2995,6 +3035,195 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 delivery = "\n".join(self.batch_text(message) for message in self.relayed[initial:])
                 for body in (*reports, "Update after upgrade.", "Next update."):
                     self.assertEqual(delivery.count(body), 1)
+
+    def test_unstaffed_review_releases_both_hold_files(self) -> None:
+        for state in ("empty", "message-free", "pending", "bad"):
+            with self.subTest(state=state):
+                session = f"unstaffed-{state}"
+                self.session(session, session)
+                del self.staff_rows[session]
+                membership = staff.local_snapshot()
+                self.assertIsNone(membership.by_current_session(session))
+                modern = review_hold.BatchRecipientKey(session).state_path
+                modern.parent.mkdir(parents=True, exist_ok=True)
+                at = send.now().timestamp()
+                recent = write_legacy_hold(modern, at, report_for=f"{session} batch") if state == "pending" else ()
+                if state != "pending":
+                    _ = modern.write_text({"empty": "", "message-free": "{}", "bad": "{invalid"}[state], encoding="utf-8")
+                older = write_legacy_hold(review_hold.LegacyReviewHoldKey(session).state_path, at,
+                                          report_for=f"{session} hold")
+                with redirect_stderr(io.StringIO()) as errors:
+                    result = send.release_legacy_review(session, membership)
+                self.assertEqual(result.outcome, "sent", result.detail)
+                if state == "bad":
+                    self.assertIn(f"saved review messages: {modern}:", errors.getvalue())
+                delivered = "\n".join(self.batch_text(message) for message in self.relayed)
+                for report in (*recent, *older):
+                    self.assertEqual(delivered.count(report), 1)
+                with redirect_stderr(io.StringIO()):
+                    self.assertEqual(send.release_legacy_review(session, membership).outcome, "skipped")
+
+    def test_migration_leaves_both_files_for_the_staff_batch_release(self) -> None:
+        at = self.producer_batch().timestamp()
+        member = replace(self.staff_rows.pop("recipient"), id=staff.StaffId("fixed-recipient"))
+        self.staff_rows[member.id] = member
+        batch = review_hold.BatchRecipientKey(member.id)
+        hold = review_hold.LegacyReviewHoldKey(member.current_session)
+        saved = write_legacy_hold(batch.state_path, at, report_for="staff batch")
+        held = write_legacy_hold(hold.state_path, at, report_for="legacy hold")
+        contents = batch.state_path.read_bytes(), hold.state_path.read_bytes()
+
+        with (mock.patch.object(sys, "argv", ["migrate_legacy.py"]),
+              redirect_stdout(io.StringIO()) as output):
+            migrate_legacy.main()
+
+        self.assertEqual(output.getvalue(), f"Skipped {hold.state_path}: {batch.state_path} exists\n")
+        self.assertEqual((batch.state_path.read_bytes(), hold.state_path.read_bytes()), contents)
+        result = send.release_producer_batch(batch)
+        self.assertEqual(result.outcome, "sent", result.detail)
+        self.assertEqual(len(self.relayed), 2)
+        delivered = "\n".join(self.batch_text(message) for message in self.relayed)
+        for report in (*saved, *held):
+            self.assertEqual(delivered.count(report), 1)
+
+    def test_migrated_reservations_release_with_both_receipts(self) -> None:
+        at = self.producer_batch()
+        for trigger in ("staff release", "old timer"):
+            with self.subTest(trigger=trigger):
+                session = f"reserved-{trigger.replace(' ', '-')}"
+                self.session(session, session)
+                identity = staff.StaffId(f"staff-{session}")
+                member = replace(self.staff_rows.pop(session), id=identity, kind="producer", unit_type=staff.NotUnit())
+                self.staff_rows[identity] = member
+                reservations: list[review_hold.ReservedMessageBatch] = []
+                for identity_key in (member.id, member.current_session):
+                    key = review_hold.BatchRecipientKey(identity_key)
+                    report = review_hold.ReviewMessage("fixture", at.timestamp(), f"Report for {identity_key}.")
+                    with review_hold.pause_lock(identity):
+                        _ = review_hold.keep_producer_message(key, report, urgent=False)
+                        reservation = review_hold.reserve_producer_batch(key, at.timestamp(), force=True)
+                    assert isinstance(reservation, review_hold.ReservedMessageBatch)
+                    reservations.append(reservation)
+                callback, = (timer for timer in FakeProducerTimers(self.root).active_callbacks()
+                             if timer.callback[1] == session)
+
+                with mock.patch.object(sys, "argv", ["migrate_legacy.py"]), redirect_stdout(io.StringIO()):
+                    migrate_legacy.main()
+
+                if trigger == "old timer":
+                    new_session = "reserved-after-clear"
+                    self.session(new_session, new_session)
+                    del self.staff_rows[new_session]
+                    self.staff_rows[identity] = replace(member, current_session=staff.StaffId(new_session))
+                command = ["release-producer-batch", member.id] if trigger == "staff release" else callback.callback
+                start = len(self.relayed)
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(send.main(command), send.EXIT["sent"], output.getvalue())
+                deliveries = self.relayed[start:]
+                self.assertCountEqual([message.key for message in deliveries], [item.receipt for item in reservations])
+                for message in deliveries:
+                    self.assertIsNotNone(message.key)
+                    assert message.key is not None
+                    self.assertTrue(send.once_accepted(message.key))
+                for item in reservations:
+                    report, = item.messages
+                    self.assertEqual(sum(self.batch_text(message).count(report.text) for message in deliveries), 1)
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(send.main(callback.callback), send.EXIT["skipped"], output.getvalue())
+                self.assertEqual(self.relayed[start:], deliveries)
+
+    def test_clear_retries_the_previous_sessions_legacy_hold_by_staff_id(self) -> None:
+        from scripts.hooks import staff_session_identity
+
+        at = self.producer_batch().timestamp()
+        row = replace(self.staff_rows["recipient"], id=staff.StaffId("fixed-recipient"))
+        self.staff_rows["recipient"] = row
+        previous = staff.StaffId("before-clear")
+        hold = review_hold.LegacyReviewHoldKey(previous)
+        reports = write_legacy_hold(hold.state_path, at)
+        proof = staff_session_identity.ClaudeIdentityHandoff(123, "fixture start", previous, row.current_session)
+        hook = Path(__file__).resolve().parents[1] / "hooks/session-start-review-hold.py"
+        main = cast(Callable[[], None], runpy.run_path(str(hook))["main"])
+        payload = json.dumps({"session_id": row.current_session, "source": "clear", "hook_event_name": "SessionStart"})
+        with (mock.patch("sys.stdin", io.StringIO(payload)),
+              mock.patch.object(staff_session_identity, "prove", return_value=proof),
+              mock.patch.object(review_hold, "_start_release") as launch,
+              redirect_stdout(io.StringIO()) as output):
+            main()
+            launch.assert_called_once()
+            command = cast(list[str], launch.call_args.args[0])[2:]
+            self.outcome = send.Result("failed", "fixture refused delivery")
+            self.assertEqual(send.main(command), send.EXIT["failed"], output.getvalue())
+            self.assertTrue(review_hold.has_producer_batch(hold))
+            self.relayed.clear()
+            self.outcome = send.Result("sent", "fixture accepted delivery")
+            retry = ["release-producer-batch", row.id]
+            self.assertEqual(send.main(retry), 0, output.getvalue())
+            self.assertEqual(send.main(retry), 0, output.getvalue())
+        self.assertEqual(len(self.relayed), 1)
+        delivered, = self.relayed
+        self.assertEqual(delivered.to, f"uds:{self.root / 'recipient.sock'}")
+        for report in reports:
+            self.assertEqual(self.batch_text(delivered).count(report), 1)
+        self.assertFalse(review_hold.has_producer_batch(hold))
+
+    def test_direct_review_releases_a_legacy_hold_named_for_the_current_session(self) -> None:
+        self.session("recipient", "Recipient")
+        row = replace(self.staff_rows["recipient"], id=staff.StaffId("fixed-recipient"))
+        self.staff_rows["recipient"] = row
+        hold = review_hold.LegacyReviewHoldKey(row.current_session)
+        reports = write_legacy_hold(hold.state_path, send.now().timestamp())
+
+        self.release_legacy_hold_from_hook(row.current_session, "session-start")
+
+        delivered, = self.relayed
+        self.assertEqual(delivered.to, f"uds:{self.root / 'recipient.sock'}")
+        for report in reports:
+            self.assertEqual(self.batch_text(delivered).count(report), 1)
+        self.assertFalse(review_hold.has_producer_batch(hold))
+
+    def test_bad_batch_does_not_hide_the_hold_for_the_same_key(self) -> None:
+        for fault in ("malformed", "unreadable", "timestamp", "format"):
+            with self.subTest(fault=fault):
+                session = f"review-{fault}"
+                self.session(session, session)
+                key = review_hold.BatchRecipientKey(session)
+                if fault == "malformed":
+                    self.staff_rows[session] = replace(self.staff_rows[session], kind="producer", unit_type=staff.NotUnit(),
+                                                       current_session=staff.StaffId("new-review-session"))
+                    self.session("new-review-session", "Review after clear")
+                    del self.staff_rows["new-review-session"]
+                else:
+                    del self.staff_rows[session]
+                at = send.now().timestamp() - 60
+                hold = review_hold.LegacyReviewHoldKey(key.value)
+                reports = write_legacy_hold(hold.state_path, at)
+                _ = write_legacy_hold(key.state_path, at)
+                if fault == "malformed":
+                    _ = key.state_path.write_text("{invalid", encoding="utf-8")
+                if fault in ("timestamp", "format"):
+                    sent = 253402300800 if fault == "timestamp" else at
+                    body = "\ud800" if fault == "format" else "Bad timestamp."
+                    _ = key.state_path.write_text(json.dumps({
+                        "typed_at": None,
+                        "messages": [{"sender": "impl", "sent": sent, "text": body}],
+                    }), encoding="utf-8")
+                stat_path = Path.stat
+
+                def stat_review(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+                    if fault == "unreadable" and path == key.state_path:
+                        raise PermissionError("cannot read the batch")
+                    return stat_path(path, follow_symlinks=follow_symlinks)
+
+                before = len(self.relayed)
+                with (mock.patch.object(Path, "stat", stat_review), redirect_stderr(io.StringIO()) as errors):
+                    result = (send.release_producer_batch(key) if fault == "malformed"
+                              else send.release_legacy_review(session, staff.local_snapshot()))
+                self.assertEqual(result.outcome, "sent", result.detail)
+                delivered, = self.relayed[before:]
+                for report in reports:
+                    self.assertIn(report, self.batch_text(delivered))
+                self.assertEqual(errors.getvalue().count(f"saved review messages: {key.state_path}:"), 1)
 
     def release_legacy_hold_from_hook(self, session: str, trigger: str) -> None:
         hooks = Path(__file__).resolve().parents[1] / "hooks"
@@ -5822,6 +6051,25 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertTrue(send.once_accepted(batch.receipt))
         self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY)
 
+    def test_unreadable_legacy_hold_does_not_block_a_director_receipt(self) -> None:
+        key = review_hold.BatchRecipientKey.director("recipient")
+        receipt = "producer-batch:director-group"
+        archive = key.state_path.with_suffix(".undeliverable") / send.file_name(receipt)
+        archive.parent.mkdir(parents=True)
+        record: dict[str, object] = {
+            "id": "director-group", "reason": "Fixture archive", "messages": [], "relay_limit_reached": False,
+        }
+        _ = archive.write_text(json.dumps(record), encoding="utf-8")
+        hold = review_hold.LegacyReviewHoldKey("unrelated").state_path
+        hold.parent.mkdir(parents=True)
+        _ = hold.write_text("{invalid", encoding="utf-8")
+        send.record_once(receipt)
+
+        self.assertTrue(send.recover_once(receipt))
+        record["relay_limit_reached"] = True
+        _ = archive.write_text(json.dumps(record), encoding="utf-8")
+        self.assertFalse(send.recover_once(receipt))
+
     def test_director_group_uses_the_scan_timeout_for_its_report(self) -> None:
         at = self.director_batch()
         key, batch, _ = self.pending_director_group(at)
@@ -7458,27 +7706,10 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         at = self.producer_batch()
         self.assertEqual(self.send_producer("Report saved before clear.").outcome, "kept")
         producer = self.staff_rows["recipient"]
-        with self.subTest(trigger="send to another producer"):
-            self.session("before-clear", producer.name)
-            del self.staff_rows["before-clear"]
-            self.staff_rows[producer.id] = replace(producer, current_session=staff.StaffId("before-clear"))
-            swept = write_legacy_hold(self.root, "before-clear", at.timestamp())
-            self.session("other-producer", "Other producer")
-            other = self.staff_rows["other-producer"]
-            self.staff_rows[other.id] = replace(other, kind="producer", unit_type=staff.NotUnit())
-            result = send.send(local_options(["--to", "session:other-producer", "--text", "Report for the other producer."]))
-            self.assertEqual(result.outcome, "kept", result.detail)
-            (self.root / "sessions/before-clear.json").unlink()
         (self.root / "sessions/recipient.json").unlink()
         self.session("after-clear", producer.name)
         del self.staff_rows["after-clear"]
         self.staff_rows[producer.id] = replace(producer, current_session=staff.StaffId("after-clear"))
-        with self.subTest(legacy_hold=True):
-            reports = write_legacy_hold(self.root, "after-clear", at.timestamp())
-            with mock.patch.object(send, "now", return_value=at + timedelta(seconds=30)):
-                result = send.send(local_options(["--to", "session:after-clear", "--text", "Report after upgrade."]))
-            self.assertEqual(result.outcome, "kept", result.detail)
-            self.assertEqual(self.relayed, [])
         hook = Path(__file__).resolve().parents[1] / "hooks/session-start-review-hold.py"
         main = cast(Callable[[], None], runpy.run_path(str(hook))["main"])
         payload = {"session_id": "after-clear", "source": "clear", "hook_event_name": "SessionStart"}
@@ -7494,8 +7725,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.run_producer_callback(at + timedelta(seconds=60), callback)
         delivered, = self.relayed
         self.assertEqual(delivered.to, f"uds:{self.root / 'after-clear.sock'}")
-        for body in ("Report saved before clear.", *swept, *reports, "Report after upgrade."):
-            self.assertEqual(self.batch_text(delivered).count(body), 1)
+        self.assertEqual(self.batch_text(delivered).count("Report saved before clear."), 1)
         self.run_producer_callback(at + timedelta(seconds=120), callback)
         self.assertEqual(self.relayed, [delivered])
 
@@ -7557,22 +7787,21 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             delivered, = self.relayed
             self.assertEqual(self.batch_text(delivered).count(report), 1)
 
-        with self.subTest(checkpoint="first migration save"):
-            at += timedelta(minutes=3)
-            reports = write_legacy_hold(self.root, "recipient", at.timestamp())
-            key = review_hold.BatchRecipientKey("recipient")
-            with mock.patch.object(send, "now", return_value=at):
-                stop_in_child(lambda: review_hold.import_legacy_review(key, "recipient", release_now=False),
-                              review_hold, "_write_state", argument=1,
-                              matches=lambda state: isinstance(state, review_hold.RecipientBatchState)
-                              and any(item.text in reports for item in state.messages))
-            callback, = FakeProducerTimers(self.root).active_callbacks()
-            self.relayed.clear()
-            self.run_producer_callback(at + timedelta(minutes=1), callback)
-            self.run_producer_callback(at + timedelta(minutes=2), callback)
-            delivered, = self.relayed
-            for report in reports:
-                self.assertEqual(self.batch_text(delivered).count(report), 1)
+    def test_a_bad_hold_does_not_block_a_ready_batch(self) -> None:
+        at = self.producer_batch()
+        ready = "Report in the ready batch."
+        self.assertEqual(self.send_producer(ready).outcome, "kept")
+        source = review_hold.BatchRecipientKey("damaged").state_path
+        bad = json.dumps({"messages": [{"sender": "impl", "sent": 10**400, "text": "Bad timestamp."}]})
+        _ = source.write_text(bad, encoding="utf-8")
+
+        with redirect_stderr(io.StringIO()) as errors:
+            self.release_producer_batch(at + timedelta(seconds=60))
+
+        delivered, = self.relayed
+        self.assertIn(ready, self.batch_text(delivered))
+        self.assertEqual(source.read_text(encoding="utf-8"), bad)
+        self.assertIn(f"saved review messages: {source}:", errors.getvalue())
 
     def test_producer_batch_recovers_keys_after_acceptance(self) -> None:
         at = self.producer_batch()
@@ -10139,7 +10368,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         batch_key = review_hold.BatchRecipientKey(recipient)
         if batch_fault:
             options = options._replace(review_delivery=True,
-                producer_release=send.LegacyReviewDelivery(review_hold.ReservedMessageBatch(fault, ())))
+                producer_release=send.LegacyReviewDelivery(review_hold.ReservedMessageBatch(fault, ()), batch_key))
             _ = transcript.write_text("", encoding="utf-8")
         if delayed_receipt:
             row = self.staff_rows[recipient]
@@ -15879,8 +16108,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
                                                 review_hold.NoDirectorPause(), legacy=True)
 
         at = send.now().timestamp()
-        reports = write_legacy_hold(Path.home(), thread, at)
-        self.assertTrue(review_hold.import_legacy_review(key, thread, release_now=True))
+        reports = write_legacy_hold(key.state_path, at)
         with (mock.patch.object(roster, "roster", return_value=observed),
               mock.patch.object(world, "run", side_effect=run)):
             if stop == "before pane input":
@@ -15890,15 +16118,14 @@ class PaneWorkerMessageTests(unittest.TestCase):
             else:
                 stop_in_child(release, world, "run", argument=1, matches=lambda verb: verb == "prompt")
                 result = release()
-                self.assertEqual(result.outcome, "pending")
+                self.assertIsInstance(result, send.CodexBatchPending)
                 reserved = review_hold.reserved_batch(key)
                 assert isinstance(reserved, review_hold.ReservedMessageBatch)
                 self.assertEqual(reserved.messages[0].text, reports[0])
                 submitted, = [cast(str, json.loads(line)) for line in inbox.read_text().splitlines()]
                 codex_batch_transcript(Path.home() / ".codex", thread, submitted)
                 self.assertEqual(release(), send.Result("skipped", send.ONCE_ACCEPTED))
-                _ = write_legacy_hold(Path.home(), thread, at + 1)
-                self.assertTrue(review_hold.import_legacy_review(key, thread, release_now=True))
+                _ = write_legacy_hold(key.state_path, at + 1)
                 world.locations["w2:p1"]["agent_status"] = "idle"
                 self.assertEqual(release().outcome, "sent")
                 expected = 2
@@ -16258,7 +16485,8 @@ class PaneWorkerMessageTests(unittest.TestCase):
         transcript = worker_admission.transcript_source(worker, backend)
         _ = transcript.write_text("", encoding="utf-8")
         at = send.now().timestamp() - 60
-        reports = write_legacy_hold(Path.home(), str(worker.current_session), at, report_for=stop)
+        key = review_hold.BatchRecipientKey(worker.id)
+        reports = write_legacy_hold(key.state_path, at, report_for=stop)
         inbox = self.state / "worker-inbox.jsonl"
         inbox.unlink(missing_ok=True)
         world = self.fixture.world
@@ -16285,9 +16513,8 @@ class PaneWorkerMessageTests(unittest.TestCase):
                 stop_in_child(release, world, "run", argument=1, matches=lambda verb: verb == "prompt")
                 self.assertIsInstance(release(), send.UncertainBatchDelivery)
                 (first,) = inbox.read_text().splitlines()
-                key = review_hold.BatchRecipientKey(str(worker.id))
                 self.assertIn(reports[0], review_hold.uncertain_batch_log(key.state_path).read_text())
-                _ = write_legacy_hold(Path.home(), str(worker.current_session), at + 1, report_for="the later batch")
+                _ = write_legacy_hold(key.state_path, at + 1, report_for="the later batch")
                 self.assertEqual(release().outcome, "sent")
                 self.assertEqual(release().detail, "no old review messages are due")
                 first_copy, next_copy = inbox.read_text().splitlines()
