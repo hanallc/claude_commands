@@ -7970,6 +7970,13 @@ done
             == (request.episode, request.owner, request.since, request.constraints.source_key, destination)
             for saved in self.assignments.values())
 
+    def _has_other_place(self, request: wire.PlacementRequest, destination: placement.PlacementDestination) -> bool:
+        """Tell whether a candidate other than this destination is not excluded for good."""
+        current = self._current_fixed_eligibility(request)
+        return any(candidate.destination != destination
+                   and not isinstance(current.get(candidate.destination.target, candidate.eligibility), placement.FixedExclusion)
+                   for candidate in request.constraints.candidates)
+
     def _lane_eligibility(self, request: wire.PlacementRequest, destination: placement.PlacementDestination
                           ) -> placement.AllowedHost | placement.FixedExclusion | placement.TemporaryExclusion:
         """Check the current lane and the switch for new work."""
@@ -8005,6 +8012,10 @@ done
             try:
                 if isinstance(target_config.lane_limit(registry, destination.target, name, required=True),
                               target_config.ClosedLane):
+                    if destination.provider == "local" and self._has_other_place(request, destination):
+                        # A local lane of 0 is not an available place, so the step does not stand in its line (nate, Dec 6).
+                        return placement.FixedExclusion(
+                            f"the {target_config.lane_repository_name(name)} lane on {destination.target} is 0")
                     return placement.TemporaryExclusion(closed)
             except conf.Unusable as error:
                 return placement.TemporaryExclusion(f"{closed}. {error}")
