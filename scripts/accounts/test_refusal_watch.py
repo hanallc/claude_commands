@@ -198,7 +198,8 @@ class QueuedProfileWatchTests(unittest.TestCase):
             which.assert_called_once_with("systemd-run")
             run.assert_not_called()
             child.assert_called_once_with(
-                [sys.executable, str(accounts.SCRIPTS / "accounts/accounts.py"), "run-queued-profiles", profile.id],
+                [sys.executable, str(accounts.SCRIPTS / "accounts/accounts.py"), "run-queued-profiles",
+                 profile.controller_request],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 start_new_session=True)
             command = cast(list[str], child.call_args.args[0])
@@ -215,12 +216,13 @@ class QueuedProfileWatchTests(unittest.TestCase):
 
         def pending(_entry: next_moves.ProfileNextMove) -> subprocess.CompletedProcess[str]:
             self.assertEqual(self.watch(settings), ["Account pass."])
-            self.assertEqual(accounts.main(["run-queued-profiles", profile.id]), 0)
+            self.assertEqual(accounts.main(["run-queued-profiles", profile.controller_request]), 0)
             return subprocess.CompletedProcess([], 1, "", "")
 
         unit = "accounts-queued-profile-moves"
         status = call(["systemctl", "--user", "is-active", "--quiet", unit], check=False)
-        command = [sys.executable, str(accounts.SCRIPTS / "accounts/accounts.py"), "run-queued-profiles", profile.id]
+        command = [sys.executable, str(accounts.SCRIPTS / "accounts/accounts.py"), "run-queued-profiles",
+                   profile.controller_request]
         start = call(["systemd-run", "--user", "--collect", "--quiet", f"--unit={unit}", *command],
                      capture_output=True, text=True, check=False)
         with (patch.object(shutil, "which", return_value="/fixture/systemd-run"),
