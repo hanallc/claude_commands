@@ -447,6 +447,29 @@ class FollowEffectTests(LedgerTestCase):
             self.assertEqual(tuple(args[0]), mutations)
         self.assertEqual(self.held_rows(ledger.database), self.held_rows(baseline))
 
+    def test_a_removed_rename_source_replays_without_a_declaration_anchor(self) -> None:
+        ledger = self.ledger()
+        path = "crates/alpha/src/rate_limit/quotas.rs"
+        parent = "crates/alpha/src/rate_limit.rs"
+        source = "pub fn check() {}"
+        _ = self.commit_tip(ledger, {path: source + "\n"})
+        _, (identity,) = self.hold_parent(ledger, ((1, source),), before="quotas.rs",
+                                         after="Rename quotas.rs to github.rs.", path=path)
+        tip = self.commit_tip(ledger, {path: None, parent: source + "\n"})
+        declaration = {"status": "declaration_removed", "declaration": path}
+        claim = {"finding_id": identity, "anchor": {"status": "needs_judgment"}, "declaration": declaration}
+        effect = {"kind": "follow_declarations", "tip": tip, "outcomes": [claim], "finding_ids": [identity]}
+        context = style_next_adapter.EffectContext(ledger, self.repo)
+        with ledger.selection_write():
+            style_next_adapter.apply_effects(context, [effect])
+        withdrawn, = ledger.named_held((identity,))
+        self.assertEqual((withdrawn.path, withdrawn.state),
+                         (path, style_ledger.Withdrawn(style_ledger.NoDecision(), style_ledger.DeclarationGone(tip))))
+        note_line = style_plan._note_line  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(note_line({"kind": "follow", "finding_id": identity, "rule": withdrawn.rule,
+                                    "path": path, "line": 1, "tip": tip, "outcome": {"declaration": declaration}}),
+                         f"withdraw {identity} {withdrawn.rule} {path}:1: {path} declaration gone at {tip[:7]}")
+
     def test_follow_refuses_a_stale_finding_without_writing(self) -> None:
         ledger, effect, (move_id, _, _, _) = self.mixed_follow()
         context = style_next_adapter.EffectContext(ledger, self.repo)
