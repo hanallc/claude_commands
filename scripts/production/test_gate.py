@@ -350,6 +350,7 @@ class GateFolderGuardTests(unittest.TestCase):
         }
         # Keep these mounts for sandbox isolation.
         guest_isolation = {
+            ("scripts/lib/test_container.py", f'_PRIVATE_TEMP_PATHS = ("/tmp", "/var/tmp", "{memory}")'),
             ("scripts/build_targets/mac_linux.py",
              f"'--proc', '/proc', '--bind', str(tmp), str(TEMP), '--tmpfs', '{memory}',"),
             ("scripts/build_targets/test_mac_linux.py",

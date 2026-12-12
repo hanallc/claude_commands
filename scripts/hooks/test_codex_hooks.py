@@ -801,10 +801,6 @@ raise SystemExit(codex_hooks.main())
         self.prepare_private_hooks(claude=True)
         configuration = Path(self.environment["CONF_DIR"])
         _ = (configuration / "compaction_marker.conf").write_text("# range: 0.001..\nretention_hours=24\n", encoding="utf-8")
-        _ = (configuration / "idle_update.conf").write_text(
-            "# whole: 1..120\nafter_minutes=5\n"
-            + "# whole: 1..240\nrenew_minutes=10\n"
-            + "# whole: 1..365\nretention_days=8\n", encoding="utf-8")
         _ = (configuration / "staff.conf").write_text("producer_workspace=producers\n", encoding="utf-8")
         _ = (configuration / "build_folders.conf").write_text(
             f"roots.session={self.root / 'sessions'}\n", encoding="utf-8")

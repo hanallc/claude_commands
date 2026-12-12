@@ -369,11 +369,12 @@ class AccountsConfigurationTests(unittest.TestCase):
 class LaunchWarningTests(unittest.TestCase):
     warnings = (
         "herdr agents:w16:p6BC: pane is starting",
-        "herdr agents:w16:p6BC tab w16:t4: pane evidence is unknown: two foreground processes; row placement retained",
+        "herdr agents:w16:p6BC tab w16:t4: pane evidence is unknown: agent argv is unavailable; row placement retained",
         "anomaly: worker-1: pane evidence is incomplete; absence is unproved; correct the evidence and retry",
     )
     account_notes = ("claude1: fixture account problem", "mac unavailable: counts are natedev only")
-    start = datetime(2026, 11, 26, 7, 56, tzinfo=timezone.utc)
+    start = datetime(2026, 11, 26, 23, 56, tzinfo=timezone.utc)
+    zone = ZoneInfo("America/Los_Angeles")
 
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
@@ -388,6 +389,7 @@ class LaunchWarningTests(unittest.TestCase):
     def setUp(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.record = root / "launch_warnings.json"
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"USER_ZONE": self.zone.key})))
         _ = self.enterContext(patch.object(accounts, "_launch_warning_record", return_value=self.record))
         _ = self.enterContext(patch.object(accounts, "_start_launch_warning_report", new=self.deliver))
         _ = self.enterContext(patch.object(accounts, "_send_launch_warning", new=self.send))
@@ -418,7 +420,7 @@ class LaunchWarningTests(unittest.TestCase):
         self.assertEqual(self.read(self.start, *self.warnings), self.account_notes)
         self.assertEqual(self.read(self.start + timedelta(hours=23), *self.warnings), self.account_notes)
 
-    def test_each_read_counts_a_kind_once_and_the_next_pst_day_resets_counts(self) -> None:
+    def test_each_read_counts_a_kind_once_and_the_next_day_resets_counts(self) -> None:
         first, unrelated = self.warnings[:2]
         second = first.replace("p6BC", "p6BD")
         later = self.start + timedelta(minutes=2)
@@ -426,16 +428,17 @@ class LaunchWarningTests(unittest.TestCase):
         _ = self.read(self.start, first, first, second, unrelated)
         _ = self.read(later, second, first)
         _ = self.read(later + timedelta(seconds=1))
-        self.assertEqual(cast(object, json.loads(self.record.read_text())), {"day": "2026-11-25", "warnings": {
+        self.assertEqual(cast(object, json.loads(self.record.read_text())), {"schema": 3, "day": "2026-11-26", "warnings": {
             "ROW_PANE_STARTING": {"first_line": first, "first_seen": self.start.isoformat(),
                                   "last_seen": later.isoformat(), "read_count": 2, "reported": True},
             "ROW_PANE_EVIDENCE_UNKNOWN": {
                                    "first_line": "herdr agents:w16:p6BC: pane evidence is unknown; row placement retained",
                                    "first_seen": self.start.isoformat(),
-                                    "last_seen": self.start.isoformat(), "read_count": 1, "reported": True},
+                                   "last_seen": self.start.isoformat(), "read_count": 1, "reported": True,
+                                   "reason": "agent argv is unavailable"},
         }})
         _ = self.read(midnight, second)
-        self.assertEqual(cast(object, json.loads(self.record.read_text())), {"day": "2026-11-26", "warnings": {
+        self.assertEqual(cast(object, json.loads(self.record.read_text())), {"schema": 3, "day": "2026-11-27", "warnings": {
             "ROW_PANE_STARTING": {"first_line": second, "first_seen": midnight.isoformat(),
                                   "last_seen": midnight.isoformat(), "read_count": 1, "reported": True},
         }})
@@ -453,23 +456,121 @@ class LaunchWarningTests(unittest.TestCase):
             "ROW_PANE_STARTING": {**entry, "first_line": self.warnings[0]},
         }}))
         self.assertEqual(self.read(self.start), self.account_notes)
-        self.assertEqual([report.kind for report in self.reports], [accounts.LaunchWarningKind.ROW_PANE_STARTING])
+        report, = self.reports
+        self.assertEqual(report.key, accounts.LaunchWarningReportKey(
+            "2026-11-25", accounts.LaunchWarningKind.ROW_PANE_STARTING, legacy=True))
         self.assertNotIn("CODEX_PANE_STARTING", self.record.read_text())
 
-    def test_brain_gets_the_first_line_of_each_kind_per_pst_day(self) -> None:
+    def test_brain_gets_the_first_line_of_each_kind_per_utc_day(self) -> None:
         other = self.warnings[0].replace("p6BC", "p6BD")
         _ = self.read(self.start, *self.warnings, other)
-        self.assertEqual([report.kind for report in self.reports], list(accounts.LaunchWarningKind))
+        self.assertEqual([report.key.kind for report in self.reports], list(accounts.LaunchWarningKind))
         self.assertEqual(self.reports[0].text,
             "accounts to brain: bug to track (Accounts page launch warning, item 483): "
-            + f"row pane starting seen; example: {self.warnings[0]}; first seen 2026-11-25 23:56:00 PST. "
-            + "The page shows no launch warning; the record ~/.local/state/accounts/launch_warnings.json "
+            + f"row pane starting seen; example: {self.warnings[0]}; first seen 2026-11-26 15:56:00 PST. "
+            + "Observed in 1 status read. The page shows no launch warning. "
+            + "The record ~/.local/state/accounts/launch_warnings.json "
             + "has the first time and the count for each kind.")
         _ = self.read(self.start + timedelta(minutes=1), other, *self.warnings)
         self.assertEqual(len(self.reports), len(self.warnings))
         _ = self.read(self.start + timedelta(minutes=4), other, *self.warnings)
-        self.assertEqual([report.kind for report in self.reports], list(accounts.LaunchWarningKind) * 2)
+        self.assertEqual([report.key.kind for report in self.reports], list(accounts.LaunchWarningKind) * 2)
         self.assertIn(f"example: {other};", self.reports[len(self.warnings)].text)
+
+    def test_report_includes_the_saved_read_count_for_each_kind(self) -> None:
+        row, unknown = self.warnings[:2]
+        with patch.object(accounts, "_start_launch_warning_report"):
+            _ = self.read(self.start, row, row, unknown)
+            _ = self.read(self.start + timedelta(seconds=1), row)
+        _ = self.read(self.start + timedelta(seconds=2))
+        reports = {report.key.kind: report.text for report in self.reports}
+        self.assertIn("Observed in 2 status reads.", reports[accounts.LaunchWarningKind.ROW_PANE_STARTING])
+        self.assertIn("Observed in 1 status read.", reports[accounts.LaunchWarningKind.ROW_PANE_EVIDENCE_UNKNOWN])
+
+    def test_report_uses_the_zone_at_delivery(self) -> None:
+        with patch.object(accounts, "_start_launch_warning_report"):
+            _ = self.read(self.start, self.warnings[0])
+        with patch.dict(os.environ, {"USER_ZONE": "Asia/Hong_Kong"}):
+            _ = self.read(self.start + timedelta(minutes=1))
+
+        report, = self.reports
+        self.assertIn("first seen 2026-11-27 07:56:00 HKT.", report.text)
+        self.assertEqual(report.key.day, "2026-11-26")
+
+    def test_zone_change_keeps_one_utc_day_and_its_count(self) -> None:
+        now = datetime.fromisoformat("2026-12-09T17:00:00+00:00")
+        with patch.dict(os.environ, {"USER_ZONE": "Asia/Hong_Kong"}):
+            _ = self.read(now, self.warnings[0])
+        with patch.dict(os.environ, {"USER_ZONE": "Pacific/Honolulu"}):
+            _ = self.read(now + timedelta(minutes=1), self.warnings[0])
+            _ = self.read(now + timedelta(minutes=2), self.warnings[0])
+
+        self.assertEqual(len(self.reports), 1)
+        self.assertIn('"day": "2026-12-09"', self.record.read_text())
+        self.assertIn('"read_count": 3', self.record.read_text())
+
+    def test_legacy_reported_flag_does_not_suppress_the_first_utc_report(self) -> None:
+        stamp = "2026-12-09T08:30:00+00:00"
+        _ = self.record.write_text(json.dumps({"day": "2026-12-09", "warnings": {"ROW_PANE_STARTING": {
+            "first_line": self.warnings[0], "first_seen": stamp, "last_seen": stamp,
+            "read_count": 2, "reported": True,
+        }}}))
+        now = datetime.fromisoformat("2026-12-09T20:00:00+00:00")
+        sent = subprocess.CompletedProcess(["send.py"], 0, stdout="SENT: fixture", stderr="")
+        with (patch.dict(os.environ, {"USER_ZONE": "Pacific/Honolulu"}),
+              patch.object(accounts, "_send_launch_warning", new=self.send_report),
+              patch.object(subprocess, "run", return_value=sent) as send):
+            _ = self.read(now, self.warnings[0])
+
+        send.assert_called_once()
+        args = cast(list[str], send.call_args.args[0])
+        self.assertIn("accounts-launch-warning-utc:ROW_PANE_STARTING:2026-12-09", args)
+        self.assertIn("Observed in 1 status read.", args[args.index("--text") + 1])
+
+    def test_pending_legacy_report_retries_with_its_saved_key(self) -> None:
+        now = datetime.fromisoformat("2026-11-26T00:01:00+00:00")
+        stamp = now.isoformat()
+        _ = self.record.write_text(json.dumps({"day": "2026-11-26", "warnings": {"ROW_PANE_STARTING": {
+            "first_line": self.warnings[0], "first_seen": stamp, "last_seen": stamp,
+            "read_count": 2, "reported": False,
+        }}}))
+        failed = subprocess.CompletedProcess(["send.py"], 1, stdout="", stderr="fixture offline")
+        sent = subprocess.CompletedProcess(["send.py"], 0, stdout="SENT: fixture", stderr="")
+        with (patch.object(accounts, "_send_launch_warning", new=self.send_report),
+              patch.object(subprocess, "run", side_effect=(failed, sent, sent)) as send,
+              redirect_stderr(io.StringIO())):
+            _ = self.read(now)
+            _ = self.read(now + timedelta(minutes=1), self.warnings[0])
+
+        calls = [cast(list[str], call.args[0]) for call in send.call_args_list]
+        legacy = "accounts-launch-warning:ROW_PANE_STARTING:2026-11-26"
+        current = "accounts-launch-warning-utc:ROW_PANE_STARTING:2026-11-26"
+        self.assertEqual([args[args.index("--key") + 1] for args in calls], [legacy, legacy, current])
+        self.assertIn("Observed in 2 status reads.", calls[1][calls[1].index("--text") + 1])
+        self.assertIn("Observed in 1 status read.", calls[2][calls[2].index("--text") + 1])
+
+    def test_a_report_with_an_unformattable_time_does_not_block_other_reports(self) -> None:
+        damaged = "9999-12-31T23:59:00+00:00"
+        valid = "9999-12-31T08:00:00+00:00"
+        _ = self.record.write_text(json.dumps({"day": "9999-12-31", "warnings": {
+            "ROW_PANE_STARTING": {"first_line": self.warnings[0], "first_seen": damaged, "last_seen": damaged,
+                                  "read_count": 1, "reported": False},
+            "ROW_PANE_EVIDENCE_UNKNOWN": {"first_line": self.warnings[1], "first_seen": valid, "last_seen": valid,
+                                          "read_count": 1, "reported": False},
+        }}))
+
+        with patch.dict(os.environ, {"USER_ZONE": "Asia/Hong_Kong"}), redirect_stderr(io.StringIO()) as errors:
+            _ = self.read(self.start)
+
+        report, = self.reports
+        self.assertEqual(report.key.kind, accounts.LaunchWarningKind.ROW_PANE_EVIDENCE_UNKNOWN)
+        self.assertIn("first seen 9999-12-31 16:00:00 HKT.", report.text)
+        self.assertIn("could not report to brain", errors.getvalue())
+        record = cast(dict[str, object], json.loads(self.record.read_text()))
+        legacy = cast(dict[str, dict[str, dict[str, object]]], record["legacy"])
+        warnings = legacy["9999-12-31"]
+        self.assertIs(warnings["ROW_PANE_STARTING"]["reported"], False)
+        self.assertIs(warnings["ROW_PANE_EVIDENCE_UNKNOWN"]["reported"], True)
 
     def test_failed_brain_report_retries_on_the_next_read(self) -> None:
         line = self.warnings[1]
@@ -482,7 +583,8 @@ class LaunchWarningTests(unittest.TestCase):
         _ = self.read(self.start + timedelta(seconds=1), line.replace("p6BC", "p6BD"))
         _ = self.read(self.start + timedelta(seconds=2), line)
         self.assertEqual(len(self.reports), 2)
-        self.assertEqual(self.reports[0], self.reports[1])
+        expected = self.reports[0].text.replace("Observed in 1 status read.", "Observed in 2 status reads.")
+        self.assertEqual(replace(self.reports[0], text=expected), self.reports[1])
 
     def test_a_pending_report_does_not_hold_the_record_lock(self) -> None:
         line = self.warnings[0]
@@ -523,7 +625,7 @@ class LaunchWarningTests(unittest.TestCase):
         self.assertEqual(errors.getvalue(), "")
         self.assertEqual(log.read_text(), "fixture output\nfixture error\n")
 
-    def test_quiet_reads_retry_a_report_across_pst_midnight(self) -> None:
+    def test_quiet_reads_retry_a_report_across_midnight(self) -> None:
         self.fail_report = True
         midnight = self.start + timedelta(minutes=4)
         with redirect_stderr(io.StringIO()):
@@ -531,16 +633,24 @@ class LaunchWarningTests(unittest.TestCase):
             _ = self.read(self.start + timedelta(seconds=1))
             _ = self.read(midnight)
         self.assertEqual(len(self.reports), 3)
-        self.assertIn('"pending": {"2026-11-25":', self.record.read_text())
+        self.assertIn('"pending": {"2026-11-26":', self.record.read_text())
         self.fail_report = False
         _ = self.read(midnight + timedelta(seconds=1))
         _ = self.read(midnight + timedelta(seconds=2))
         self.assertEqual(self.reports, [self.reports[0]] * 4)
-        self.assertEqual(cast(object, json.loads(self.record.read_text())), {"day": "2026-11-26", "warnings": {}})
+        self.assertEqual(cast(object, json.loads(self.record.read_text())), {"schema": 3, "day": "2026-11-27", "warnings": {}})
+
+    def test_record_keeps_the_fixed_reason_and_discards_the_dynamic_suffix(self) -> None:
+        line = self.warnings[1].replace("; row placement", ". Foreground programs are fixture-private; row placement")
+        _ = self.read(self.start, line)
+        record = self.record.read_text()
+        self.assertIn('"reason": "agent argv is unavailable"', record)
+        self.assertNotIn("fixture-private", record)
+        self.assertNotIn("agent argv is unavailable", self.reports[0].text)
 
     def test_example_drops_the_free_reason_and_unvalidated_location(self) -> None:
         email = "fixture@example.invalid"
-        line = self.warnings[1].replace("two foreground processes", f"unknown login {email}")
+        line = self.warnings[1].replace("agent argv is unavailable", f"unknown login {email}")
         _ = self.read(self.start, line)
         example = "herdr agents:w16:p6BC: pane evidence is unknown; row placement retained"
         self.assertIn(example, self.record.read_text())
@@ -582,7 +692,7 @@ class LaunchWarningTests(unittest.TestCase):
             (stamp, (self.start + timedelta(days=1)).isoformat()),
         ):
             with self.subTest(first=first, last=last):
-                contents = json.dumps({"day": "2026-11-25", "warnings": {"ROW_PANE_STARTING": {
+                contents = json.dumps({"schema": 3, "day": "2026-11-26", "warnings": {"ROW_PANE_STARTING": {
                     "first_line": self.warnings[0], "first_seen": first, "last_seen": last,
                     "read_count": 1, "reported": False,
                 }}})
@@ -592,7 +702,8 @@ class LaunchWarningTests(unittest.TestCase):
                 self.assertEqual(self.read(self.start, self.warnings[1]), self.account_notes)
                 saved, = set(self.record.parent.glob("launch_warnings.json.*.corrupt")) - previous
                 self.assertEqual(saved.read_text(), contents)
-                self.assertEqual([report.kind for report in self.reports], [accounts.LaunchWarningKind.ROW_PANE_EVIDENCE_UNKNOWN])
+                self.assertEqual([report.key.kind for report in self.reports],
+                                 [accounts.LaunchWarningKind.ROW_PANE_EVIDENCE_UNKNOWN])
 
     def test_capture_before_midnight_keeps_its_day_after_the_lock_wait(self) -> None:
         captured = self.start + timedelta(minutes=3, seconds=59)
@@ -611,20 +722,20 @@ class LaunchWarningTests(unittest.TestCase):
               patch.object(accounts, "_launch_warning_now", side_effect=lambda: now)):
             stream = accounts.LaunchWarningStream(io.StringIO())
             _ = stream.write(self.warnings[0] + "\n")
-            self.assertEqual(cast(object, json.loads(self.record.read_text())), {"day": "2026-11-25", "warnings": {
+            self.assertEqual(cast(object, json.loads(self.record.read_text())), {"schema": 3, "day": "2026-11-26", "warnings": {
                 "ROW_PANE_STARTING": {"first_line": self.warnings[0], "first_seen": captured.isoformat(),
                                       "last_seen": captured.isoformat(), "read_count": 1, "reported": False},
             }})
             stream.finish()
 
         self.assertEqual(len(self.reports), 1)
-        self.assertEqual(self.reports[0].day.isoformat(), "2026-11-25")
-        self.assertIn("first seen 2026-11-25 23:59:59 PST", self.reports[0].text)
+        self.assertEqual(self.reports[0].key.day, "2026-11-26")
+        self.assertIn("first seen 2026-11-26 15:59:59 PST", self.reports[0].text)
 
     def test_unknown_pane_warning_with_no_tab_is_hidden(self) -> None:
         line = self.warnings[1].replace("tab w16:t4:", "tab :")
         self.assertEqual(self.read(self.start, line), self.account_notes)
-        self.assertEqual(self.reports[0].kind, accounts.LaunchWarningKind.ROW_PANE_EVIDENCE_UNKNOWN)
+        self.assertEqual(self.reports[0].key.kind, accounts.LaunchWarningKind.ROW_PANE_EVIDENCE_UNKNOWN)
         self.assertIn("example: herdr agents:w16:p6BC: pane evidence is unknown; row placement retained;",
                       self.reports[0].text)
 
@@ -651,7 +762,7 @@ class LaunchWarningTests(unittest.TestCase):
                              self.account_notes)
         _ = self.read(later)
         self.assertEqual(len(self.reports), 1)
-        self.assertIn(f"example: {first}; first seen 2026-11-25 23:56:00 PST.", self.reports[0].text)
+        self.assertIn(f"example: {first}; first seen 2026-11-26 15:56:00 PST.", self.reports[0].text)
         self.assertIn(f'"last_seen": "{later.isoformat()}", "read_count": 2', self.record.read_text())
 
     def test_a_durably_queued_report_clears_the_pending_send(self) -> None:
@@ -676,7 +787,7 @@ class LaunchWarningTests(unittest.TestCase):
             self.assertEqual(self.reports, [])
             self.assertEqual(self.read(later, first.replace("p6BC", "p6BD")), self.account_notes)
             self.assertEqual(len(self.reports), 1)
-            self.assertIn(f"example: {first}; first seen 2026-11-25 23:56:00 PST.", self.reports[0].text)
+            self.assertIn(f"example: {first}; first seen 2026-11-26 15:56:00 PST.", self.reports[0].text)
             return reading
 
         with (patch.object(accounts, "_read_status", new=emit),
@@ -701,7 +812,7 @@ class LaunchWarningTests(unittest.TestCase):
     def test_unknown_pane_warning_with_no_pane_id_is_hidden(self) -> None:
         line = self.warnings[1].replace("agents:w16:p6BC tab", "agents: tab")
         self.assertEqual(self.read(self.start, line), self.account_notes)
-        self.assertEqual(self.reports[0].kind, accounts.LaunchWarningKind.ROW_PANE_EVIDENCE_UNKNOWN)
+        self.assertEqual(self.reports[0].key.kind, accounts.LaunchWarningKind.ROW_PANE_EVIDENCE_UNKNOWN)
         self.assertIn("example: pane evidence is unknown; row placement retained;", self.reports[0].text)
         self.assertIn('"first_line": "pane evidence is unknown; row placement retained"', self.record.read_text())
 
@@ -12436,6 +12547,138 @@ class PickerTests(unittest.TestCase):
         self.assertEqual(stored_group_labels(accounts.groups_file()), {"units": "claude1"})
         self.assertFalse(moved.called)
 
+    def test_console_group_move_rechecks_capacity_after_the_group_claim(self) -> None:
+        path = self.groups(units="claude1", showrunners="claude1")
+        before = path.read_bytes()
+        registry = conf.path("models")
+        _ = registry.write_text("[claude.families]\nfable=fable\n[claude.agents]\nfable=high\n[roles]\nunit=claude:fable:high\n")
+        self.store_fable("claude3", 60)
+        claim_group = accounts.claim_group_selection
+
+        @contextmanager
+        def claim_then_empty(group: accounts.ClaudeGroup, *, wait: moves.HandMoveWait
+                             ) -> Generator[accounts.GroupSelectionClaim]:
+            with claim_group(group, wait=wait) as claim:
+                self.store_fable("claude3", 0)
+                yield claim
+
+        with (patch.object(accounts, "datetime", PickerTime),
+              patch.object(accounts, "claim_group_selection", new=claim_then_empty),
+              patch.object(accounts, "move_sessions") as move):
+            self.assertIsNone(accounts.stored_hand_move_capacity_refusal("units", "claude3", accounts.account_dir("claude3")))
+            result = accounts.move_group("units", "claude3", initiator=moves.MoveInitiator.CONSOLE)
+        self.assertEqual(result, accounts.MoveRefused(
+            "claude3 has no Fable capacity left (0%). The units run on Fable and cannot move to it now."))
+        self.assertEqual(path.read_bytes(), before)
+        move.assert_not_called()
+
+    def test_detached_mac_console_move_checks_the_new_local_quota_before_ssh(self) -> None:
+        path = self.groups()
+        before = path.read_bytes()
+        self.reading("Claude", "third@example.invalid", 60, 1)
+        with (patch.object(accounts, "datetime", PickerTime),
+              patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(role_map, "ssh_role_map") as ssh,
+              patch.object(moves, "record_console_group_refusal") as record):
+            self.assertIsNone(accounts.stored_hand_move_capacity_refusal("units", "claude3", accounts.account_dir("claude3")))
+            self.reading("Claude", "third@example.invalid", 0, 1)
+            log = self.home / "move.log"
+            code, output, error = self.group_cli("console-group-move", "--log", str(log), "units", "claude3")
+        reason = "claude3 has 0% left this week. The units cannot move to it now."
+        self.assertEqual((code, output, error), (1, "", ""))
+        self.assertEqual(log.read_text(), f"{reason}\n")
+        self.assertEqual(path.read_bytes(), before)
+        ssh.assert_not_called()
+        record.assert_called_once_with("units", "claude3", reason)
+
+    def test_mac_console_move_checks_capacity_before_reusing_a_selection(self) -> None:
+        path = self.groups()
+        selected = accounts.set_group_account("units", "claude3", why="another move selected the target")
+        reading = accounts.read_role_map(fresh=True)
+        before = path.read_bytes()
+        self.reading("Claude", "third@example.invalid", 60, 1)
+        target = accounts.MoveTargetReady(accounts.NamedAccount("claude3", accounts.account_dir("claude3")))
+        requests: list[tuple[str, ...]] = []
+
+        def remote(arguments: tuple[str, ...]) -> str:
+            if arguments[0] in ("group-completion-paused", "member-pins-current"):
+                return "no"
+            self.assertEqual(arguments[0], "role-map-write")
+            requests.append(arguments)
+            self.reading("Claude", "third@example.invalid", 0, 1)
+            with patch.object(role_map, "is_role_map_host", return_value=True):
+                code, output, error = self.group_cli(*arguments)
+            self.assertEqual((code, error), (0, ""))
+            return output
+
+        with (patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(role_map, "ssh_role_map", side_effect=remote),
+              patch.object(accounts, "read_role_map", return_value=reading),
+              patch.object(accounts, "check_move_target", return_value=target),
+              patch.object(accounts, "group_move_members") as members,
+              patch.object(moves, "record_console_group_refusal") as record):
+            result = accounts.move_group("units", "claude3", initiator=moves.MoveInitiator.CONSOLE)
+        reason = "claude3 has 0% left this week. The units cannot move to it now."
+        self.assertEqual(result, accounts.MoveRefused(reason))
+        self.assertEqual([request[2:] for request in requests],
+                         [("--check-move-capacity", "--reuse-move-selection", selected.move_id)])
+        self.assertEqual(path.read_bytes(), before)
+        members.assert_not_called()
+        record.assert_called_once_with("units", "claude3", reason)
+
+    def test_mac_console_move_checks_the_selection_when_the_write_reply_times_out(self) -> None:
+        target = accounts.MoveTargetReady(accounts.NamedAccount("claude3", accounts.account_dir("claude3")))
+        for observed, detail in (
+            ("recorded", "natedev recorded the selection. Member moves did not start."),
+            ("different", "Check the current selection in Accounts before you retry."),
+            ("unavailable", "Could not read the selection on natedev."),
+        ):
+            with self.subTest(observed=observed):
+                _ = self.groups()
+                reading = accounts.read_role_map(fresh=True)
+                requests: list[tuple[str, ...]] = []
+
+                def remote_write(arguments: tuple[str, ...], *, record_timeout: bool = True) -> str:
+                    requests.append(arguments)
+                    with patch.object(role_map, "is_role_map_host", return_value=True):
+                        if arguments[0] == "role-map-write":
+                            self.assertEqual(arguments[2:], ("--check-move-capacity",))
+                            if observed == "recorded":
+                                self.assertEqual(self.group_cli(*arguments), (0, "", ""))
+                            elif observed == "different":
+                                role_map.write_role_map(role_map.RoleMapChange(
+                                    "units", "claude3", "A different move selected it.",
+                                    self.now.isoformat(), "different-move"))
+                            raise subprocess.TimeoutExpired("ssh", 20)
+                        self.assertEqual(arguments, ("role-map-read",))
+                        self.assertFalse(record_timeout)
+                        if observed == "unavailable":
+                            raise subprocess.TimeoutExpired("ssh", 20)
+                        return role_map.encode_role_map(role_map.read_role_map(fresh=True))
+
+                with (patch.object(role_map, "is_role_map_host", return_value=False),
+                      patch.object(role_map, "ssh_role_map", side_effect=remote_write),
+                      patch.object(accounts, "read_role_map", return_value=reading),
+                      patch.object(accounts, "check_move_target", return_value=target),
+                      patch.object(accounts, "register_group_batch"),
+                      patch.object(accounts, "finish_group_batch"),
+                      patch.object(accounts, "group_move_members") as members,
+                      patch.object(moves, "record_console_group_refusal") as record):
+                    result = accounts.move_group("units", "claude3", initiator=moves.MoveInitiator.CONSOLE)
+                self.assertEqual(result, accounts.GroupMoveStartFailed(
+                    (), "claude3", "", f"The units move to claude3 is unconfirmed. {detail}\n", 1))
+                self.assertEqual([request[0] for request in requests], ["role-map-write", "role-map-read"])
+                members.assert_not_called()
+                record.assert_not_called()
+
+    def test_console_move_matches_an_empty_meter_to_the_roles_model_family(self) -> None:
+        opus = refusals.ModelFamily("opus")
+        empty = frozenset({opus})
+        self.assertIsNone(accounts.hand_move_capacity_refusal("units", "claude3", False, empty,
+                                                             frozenset({refusals.FABLE_FAMILY})))
+        self.assertEqual(accounts.hand_move_capacity_refusal("units", "claude3", False, empty, empty),
+                         accounts.MoveRefused("claude3 has no Opus capacity left (0%). The units run on Opus and cannot move to it now."))
+
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
     def test_status_starts_with_the_table_and_keeps_groups_in_role_cells(self) -> None:
         _ = self.groups()
@@ -13200,22 +13443,30 @@ class StatusProblemCauseTests(unittest.TestCase):
             return accounts.read_status(source=accounts.StoredUsageOnly())
 
     def status_with(self, statuses: list[accounts.AccountStatus], codex: list[accounts.CodexStatus],
-                    usage: usage_store.StoredUsage, *, role_error: str = "", detail: bool = False) -> accounts.StatusReading:
+                    usage: usage_store.StoredUsage, *, role_error: str = "", detail: bool = False,
+                    selections: role_map.StoredGroupSelections | None = None) -> accounts.StatusReading:
         workers = accounts.CodexWorkersAccount("codex1", self.home / ".codex1")
         with (patch.object(accounts, "account_statuses", return_value=statuses),
               patch.object(accounts, "codex_statuses", return_value=codex),
               patch.object(accounts, "role_account", side_effect=accounts.AccountsError(role_error) if role_error else None,
                            return_value=workers),
-              patch.object(accounts, "read_role_map", return_value=role_map.RoleMap({}, "codex1")),
+              patch.object(accounts, "read_role_map", return_value=role_map.RoleMap(selections or {}, "codex1")),
               patch.object(agent_accounts, "codex_account_home", return_value=agent_accounts.CodexHomeHoldingLogin(
                   workers.label, workers.home, "fixture@notexample.com")),
-              patch.object(accounts, "group_accounts", return_value=accounts.GroupAccounts()),
               patch.object(accounts, "_stored_usage", return_value={
                   usage_store.key("Claude", status.login): usage for status in statuses} | {
                   usage_store.key("Codex", status.login): usage for status in codex}),
               patch.object(accounts, "_codex_home_login", return_value=""),
               patch.object(account, "claude_account", return_value=None)):
             return accounts.read_status(source=accounts.StoredUsageOnly(), detail=detail)
+
+    def test_status_retains_the_role_selection_of_an_unavailable_account(self) -> None:
+        selected = role_map.StoredGroupSelections(showrunners="claude2", producers="claude3")
+        with patch.object(accounts, "_claude_role_selection", side_effect=accounts.AccountsError("Account unavailable")):
+            reading = self.status_with([], [], usage_store.StoredUsage(), selections=selected)
+        self.assertEqual(reading.rows, ())
+        self.assertEqual(reading.explicit_role_assignments,
+                         {"showrunners": "claude2", "producers": "claude3", "workers": "codex1"})
 
     def codex_inventory(self, *, linked: tuple[str, ...] = (), duplicate: bool = False) -> list[accounts.CodexStatus]:
         notes = self.home / "notes"

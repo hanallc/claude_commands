@@ -206,7 +206,11 @@ It passes when every region passes.
 
 `aws_target.py serve` supervises bounded `tick` child processes for the existing `aws-target.service`.
 Each child refreshes the account charges while an AWS target is on.
-`refresh_interval_s` sets the pause between ticks. `refresh_timeout_s` bounds each child.
+The service starts a tick at once.
+`account_refresh_interval_seconds` sets the pause between ticks.
+The service checks the AWS switches each second and ends the pause when AWS turns on.
+If AWS turns on during a tick, the service starts the next tick at once.
+`account_refresh_timeout_seconds` limits each child process.
 When AWS refuses the key itself (`KEY_REFUSED_CODES` in `aws_cli.py`, such as `AuthFailure`), the child writes `key_refused.json` in the account directory and stops.
 While that record exists, each child makes no AWS call.
 The hourly job also makes no AWS call while the record exists.
@@ -245,6 +249,13 @@ The row returns to green when all regions pass.
 
 Run `scripts/lib/py scripts/aws_target/aws_target.py cpu-gate-image-preview` to print the current result.
 The preview sends no message and saves no alert state.
+
+### AWS page read alert
+
+Alert 69 sends routine notices to the `aws-notices` duty holder.
+Each publication groups new AWS page read failures into one notice.
+It groups recovered reads into one recovery notice.
+A read stays failed until a good read clears it.
 
 Every AWS launch uses a one-time Spot request that terminates its box. `test_one_time_spot.py` checks the gate template and the launch calls.
 
@@ -474,6 +485,7 @@ The live registry has no AWS scaler entry.
 
 The queue checks slot availability and daily spending room before it grants AWS.
 The availability and spending checks use `GateSpendingReader`.
+
 Each check runs in a child process of the admission service (`scripts/build_queue/scaler_reading.py`).
 A child without an answer within `api_timeout_s` ends, and the check shows "the AWS child process gave no answer in N s".
 The next check starts a new child.
@@ -483,8 +495,8 @@ It validates changed rows and checks all rules that use more than one row.
 It reuses the launch index when the journal version matches.
 The reader compares up to 4 KiB from the end of the cached journal with the same bytes in the file.
 It reads only new journal rows when that check passes.
-It checks the ledger stamp from the snapshot used for the decision.
-It refuses a booking if the cost files change during the check.
+It checks that the spending inputs still match the snapshot used for the decision.
+It refuses a booking when another booking starts or ends during the check.
 It reuses closed gate prices and compute intervals for the retired builder when their inputs match.
 It recalculates the current booking, open charges, and bill eligibility for each request.
 The worker reads launch history again before it checks a start or saves costs.
@@ -536,9 +548,12 @@ A closed journal prevents a late worker from reserving spend or starting a box.
 Queue recovery makes no AWS call.
 A booking without a saved launch request can close while the journal lock excludes workers.
 A request has one current AWS dispatch across worktrees.
-A repeat can start cleanup after the earlier caller ends if the queue grants a slot.
-An open booking can block the grant until the recovery fix lands.
-The repeat launches only after the ledger records the release and the journal confirms closure.
+A second caller waits in its own process and uses the current caller's verified result.
+The caller waits at `result_poll_s` intervals for up to the gate request lifetime.
+It releases the request lock and waits outside the checkout controller lock.
+`cloud_gate.py --check-request JOURNAL CLAIM_ID` checks the holder identity and result in the saved dispatch.
+The second caller can start cleanup after the current caller exits.
+It launches only if the current caller has no result and the journal confirms closure.
 The queue syncs the ledger directory before it records closure.
 If AWS might have accepted a launch, the worker keeps its first token until it confirms the result.
 An open reservation or an unconfirmed launch keeps the assignment current until local records confirm its end.
@@ -719,6 +734,65 @@ A guest result with verdict `error` for the current attempt ends the gate red an
 The controller launches no retry box for that result.
 It marks the result as consumed so a new gate run can launch.
 If the result is missing or names another attempt, the controller treats the box as lost.
+
+### Compact ledger staging
+
+The staged version 3 `cost-ledger.json` holds open bookings, quota refusals, and spending totals.
+`cost-ledger-history.sqlite` stores ended bookings by booking ID and the account evidence for each ledger epoch.
+`CostLedger.migrate_gate_start_copy` reads a legacy ledger and its pricing inputs from a source folder.
+It publishes both files together in a new scratch folder after it checks that the source revision still matches.
+It keeps the original booking facts and uses the saved pricing inputs to calculate the spending totals.
+For a migrated ledger, admission reads ended bookings before it takes the lock.
+It adds their charges in the version 2 order to preserve the same Decimal rounding.
+The backup stages the ledger before it takes an SQLite snapshot of the history.
+Backup and restore check that the snapshot contains the ledger's ended bookings.
+Other staged ledgers use grouped closed charges while the input revision and accounting day match.
+It reads the shared resource evidence from the start record when the evidence fits within the 32 KiB target.
+The worker prepares spending before it acquires `cost-ledger.lock`.
+Under the lock, it checks that bookings, spending totals, account evidence, and pricing inputs still match the projection.
+An open booking uses the same spending formula before and after launch.
+The worker accepts changes to the runtime facts of open bookings, including heartbeats and launch and cleanup details.
+It keeps the latest facts and increments the current revision.
+The worker accepts journal changes that preserve the launch times, instance types, and launch counts used for pricing.
+Launch counts affect pricing when a closed booking uses a share of billed S3 costs.
+The worker takes `cloud-gate-launches.lock` before it takes `cost-ledger.lock`.
+If the ledger lock is busy, the worker releases the launch journal lock before it waits.
+It holds both locks during the version check and replacement.
+The launch journal lock protects launch appends and Spot snapshot replacements.
+The Spot refresh syncs the temporary file before it takes the launch journal lock.
+The check compares the bill and Hana provider directory versions without scanning their files under the ledger lock.
+Cleanup writes the confirmed outcome to history before it replaces the start record.
+Another open booking's heartbeat can advance the ledger revision during cleanup.
+Cleanup keeps that heartbeat and records the confirmed outcome and the controller receipt.
+Before cleanup publishes, it also checks that the booking it closes still has the same owner, instance, and runtime facts.
+A retry keeps the first outcome for an unchanged booking.
+A history row can change only if the booking ID matches, the open booking changed, and the close revision is newer.
+A crash can leave a provisional absence in history while the booking stays open.
+The worker retries a conflicted close within the request or cleanup deadline.
+After the deadline, the worker leaves settlement pending for reconciliation.
+The worker keeps the launch decline if settlement remains pending.
+Confirmed termination retries use the same termination evidence.
+`aws_target.py migrate-ledger` compares versions 2 and 3 in a temporary folder outside the live ledger folder.
+It checks the source locks to settle abandoned GPU copies in the comparison.
+It releases the reserve for an abandoned copy with no parts at risk.
+It reports the exact spending totals, admission decisions, and installed writers that need version 3 support.
+Version 3 account writes save an immutable revision in SQLite.
+The JSON record selects the current revision and marks spending totals stale after an account change.
+The writer checks the spending inputs before it replaces JSON.
+An archive allowance update uses the booking number and preserves the confirmed end facts.
+Install the version 3 writers and stop any processes that loaded older writer code before using `--apply`.
+The migration fences new writers and drains writers that hold the shared account lock.
+It saves a checksummed backup of version 2 and the inputs used to price it.
+It restores that backup into scratch space and runs the same comparison as the dry run.
+It publishes and syncs SQLite before it replaces `cost-ledger.json`.
+The JSON replacement selects version 3.
+If the final sync fails, the fence stays until a later apply verifies the published pair.
+Keep the verified version 2 backup for recovery.
+An older request uses the record's spending time if that time is later.
+The start record stores the closed charges for trials with open bookings.
+The worker uses that subtotal while the spending inputs match.
+A booking for a trial without a subtotal reads that trial's ended bookings from history.
+The deployed ledger still uses version 2.
 
 ### Current files for a gate run
 
@@ -918,7 +992,9 @@ The hourly timer starts one hour after the last run ends, so two hourly reads ar
 A failed regional read can leave older values in the snapshot.
 It tries `deploy_price_fill_attempts=3` times, `deploy_price_fill_pause_s=10` seconds apart, while IAM shows the new policy.
 The deploy prints the reasons and sends no alert; a failed fill does not fail the deploy, and the hourly refresh sends the alert.
-The snapshot takes `spot-prices.lock` without blocking.
+The snapshot takes `spot-prices.lock` without blocking to prevent overlapping refreshes.
+It takes `cloud-gate-launches.lock` only when it publishes the snapshot.
+A refresh can read from AWS while the ledger commits a booking.
 It reads each distinct `spot_candidate_regions` region once.
 Each regional read requests Linux/UNIX prices for all standard and GPU types.
 The AWS CLI reads all pages, and the reader selects the latest price for each type and zone.
@@ -1065,6 +1141,10 @@ Yesterday shows the AWS bill so far when its bill has not settled, split by usag
 Yesterday names the highest daily limit of that day from the git history of `aws_target.conf` (List 1042).
 Month to date is the sum of the day cards of the month; the monthly limit counts the amounts inside and outside the daily limit.
 `spend.read_spend` and `spend.month_spend` give these numbers; the buildlog report reads the same functions, so both show the same values. Read the spend on the console AWS page; the `/aws_spend` command was removed on 2026-11-16.
+The Machine sizes table marks the first choice for the next gate with **gate now**.
+The publisher applies the gate placement rules to saved Spot prices.
+The gate uses fresh Spot prices when it launches.
+The mark is absent when the gate is disabled or the saved prices give no eligible offer.
 The day is the UTC day.
 The hourly buildlog run collects AWS readings and publishes the page.
 `/tune`, main synchronization, publish setup and promotion start the AWS page reader when they change its configuration.
@@ -1084,6 +1164,8 @@ The hourly buildlog and image deployment commands start the publisher.
 Last read shows the time of the image read in the user's zone.
 Read now starts the same image read and refreshes the table.
 A failed read shows an error for that region. The next publish reads that region again.
+Read now saves the alert changes for the next regular publication.
+The regular publisher sends the grouped notices after it releases the page lock.
 Day, Week, Month and Year show costs by UTC period.
 The estimate divides the monthly snapshot price by the days in each month.
 The estimate counts the image's creation day through the current day.
@@ -1098,8 +1180,9 @@ The card uses the regional snapshot's `requested_types` list to classify missing
 A requested type with no offer in a current regional snapshot shows `Not sold here`.
 If the current regional snapshot has no request record for a type, the card says `price not read yet`.
 The user approved the combined table on 2026-11-18.
-1. The sticky filter area shows Geography, Regions, Show, Types, Rows, and Runs in that order.
-   Geography shows one chip per configured geography. Regions includes the `all` and `none` chips.
+1. The first row of the sticky filter area shows Geography, Regions, and Types.
+   The second row shows Show, Rows, and Runs.
+   Geography shows one chip per configured geography.
    Show starts with Spot price, Cost per gate, and Quota on.
    Each Show chip toggles its columns.
    Types selects Standard or GPU, with Standard on the first view.
@@ -1157,10 +1240,15 @@ When the filters hide every price row, the table names the filters.
 It names Runs only when the price table has run-cost columns.
 **Show all items** restores all regions and the default Show, Types and Runs choices.
 It focuses the first geography chip.
-1. A chip for each region toggles it. `All` shows every region again.
-   The chips show the groups `us`, `eu`, `ap`, `ca` and `sa` in that order, each A to Z; a region outside them comes last.
-   `aws_page.region_filter_key` sets the order; the user asked for it on 2026-11-15 through sdlc and builds.
-   `None` at the end clears every region, so one click then shows only that region; the user asked for it on 2026-11-15 through builds.
+1. The Regions button shows the selection count and opens a popup with a chip for each region.
+   Each chip toggles its region.
+   Use Escape or click outside to close the popup.
+   The popup also closes when focus leaves the button and popup.
+   In a short window, scroll the chips to reach more regions.
+   The footer shows the selection count.
+   **All** selects every region. **None** clears the selection.
+   `aws_page.region_filter_key` sorts the chips by group in the order `us`, `eu`, `ap`, `ca`, and `sa`.
+   It sorts each group from A to Z and puts other groups last.
    With no region chosen, the empty price table names Regions when the snapshot has price rows.
    Other tables with rows can still say `No region chosen.`
    A reload with no region saved shows every region.
@@ -1244,6 +1332,15 @@ Failed or slow regions retain their hourly rows.
 The live read never writes `spot-prices.json`.
 `launch.json` saves `spot_price_reads`, with `region`, `seconds`, and `used` for each regional call.
 Launch and refusal rows copy this evidence into `cloud-gate-launches.jsonl`.
+Every fallback row includes `spot_price_reads` and `dropped_offers`.
+An empty list means the worker supplied no evidence for that field.
+Each dropped offer has one entry with its region, type, zone, and reason.
+The reason can come from the offer ranking, the launch deadline, or an EC2 refusal.
+A ranking entry records an active zone refusal cooldown when it applies.
+The worker saves offer refusals with the next offer index in `launch.json`.
+On restart, the worker skips saved offer records that lack a valid reason.
+The worker ignores invalid Spot price evidence when it resumes a box.
+A fallback records the offer in `launch_unknown` if an inconclusive EC2 reply prevents a retry before the deadline.
 Every launch, refusal, fallback, and finish row in this file includes `gate_job`.
 It uses the queue's tagged `StepJob` record with `step`, `unit`, `branch`, and `modules`.
 When the job is unknown, the field contains `{"kind":"GateJobNotRecorded"}`.
@@ -1254,14 +1351,27 @@ An attempt uses `GateJobNotRecorded` if its saved job is missing or unreadable.
 A resumed launch checks live offers before it sends a new request.
 An uncertain earlier send uses the saved token to find the instance.
 Placement skips a type and region when the median box time, including boot, exceeds `max_gate_minutes=20`.
+For the gate mode, the median uses `test-all` and `test-nightly` only. The affected mode uses `test-affected`.
+Rows without a recorded step supply no placement time evidence.
 The user, 2026-11-14: a slow type costs more gate time than its lower price saves.
 The median uses the type's runs in that region, or its runs in all regions when the region has none.
-Placement can try a type without run history.A box that expires without a final result writes an `expired` launch history row.
-Placement skips a type, region, and mode if its latest outcome in the history window is an expiry.
+Placement can try a type without run history.
+The live offer policy ranks eligible offers by price within the cap.
+A box that expires without a final result writes an `expired` launch history row.
+Placement skips a type and region if the latest outcome for the sampled step is an expiry.
 A later finish restores eligibility when the median box time meets the limit.
 Pricing and reports use measured box times from launch to finish or expiry.
 The run window includes a finish or expiry even when its launch is before the window.
-The break-even report and the run table use the same run history for each page.
+The Spend card lists finished runs by size for the last `run_cost_days` days.
+The table shows Test all, Test affected, Test named, and Total. Test all includes nightly runs.
+Each group shows its count, median box time, and the cost of that time at the cheapest deployed Spot price.
+The cell tooltips show the totals for the window. The Test all indicator turns green at `min_runs_per_instance_type`.
+The **gate now** mark identifies the first choice for the next gate.
+Runs without a recorded step supply no table data.
+Gate price estimates, the break-even report, and placement use the same full-run box times.
+Only `test-all` and `test-nightly` supply those times. The Both scope adds the targeted run times.
+Named runs and runs without a recorded step supply no full-run box time.
+The gate run table uses those same times for its median and count.
 The billed run list keeps only finished runs.
 The worker excludes regions with a recent quota refusal or insufficient quota room.
 The quota check adds the new box to known live gate vCPUs.
@@ -1317,7 +1427,7 @@ After the first run in a region, its own median box time replaces the borrowed t
 `gate_wait_usd_per_minute=0` disables the wait cost until the delay trial and builds review set it.
 It also includes the expected refusals: refused requests per launch for the type and region, times the median wait of one refusal, times `gate_wait_usd_per_minute`.
 Refusals count the zone and quota codes below over the last `run_cost_days` days; `UnauthorizedOperation` does not count.
-Expected box time is the median measured box time for the type, region, and mode over the last `run_cost_days` days.
+Expected box time is the median measured box time for the type, region, and selected runs over the last `run_cost_days` days.
 A region without its own runs uses the type's runs in all regions.
 A type without runs uses the runs of the types with its vCPU count, so m7a.8xlarge uses the c7a.8xlarge runs.
 The user, 2026-11-16: "it should be entirley based on who has the lowest price per run".

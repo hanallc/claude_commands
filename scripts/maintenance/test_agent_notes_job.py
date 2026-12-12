@@ -165,39 +165,49 @@ class JobTests(unittest.TestCase):
         self.assertEqual(output.getvalue(), "fixture sitting reminder\nfixture safety reminder\n")
 
     def test_notes_part_prints_a_role_activity_error_and_still_succeeds(self) -> None:
-        from scripts.accounts import account_faults, accounts, role_activity
+        from scripts.accounts import account_faults, accounts, forecast_log, role_activity
         from scripts.whoami import agent_notes
 
         reading = accounts.StatusReading((), (), (), timezone.utc, datetime.now(timezone.utc))
         with (patch.object(agent_notes, "update", return_value=["fixture note"]),
-              patch.object(accounts, "read_status", return_value=reading),
+              patch.object(accounts, "read_status", return_value=reading) as status,
               patch.object(role_activity, "sample", side_effect=OSError("disk\nfull")) as sample,
+              patch.object(forecast_log, "sample") as forecast,
               patch.object(account_faults, "run") as faults,
               redirect_stdout(io.StringIO()) as output):
             self.assertEqual(job._perform(Part.NOTES), 0)  # pyright: ignore[reportPrivateUsage]
         sample.assert_called_once_with(reading, ANY)
+        status.assert_called_once_with(source=accounts.StoredUsageOnly())
+        forecast.assert_called_once_with(reading)
         faults.assert_not_called()
         self.assertEqual(output.getvalue(), "fixture note\nrole activity: disk full\n")
 
     def test_notes_part_on_natedev_passes_the_same_reading_to_the_fault_watch(self) -> None:
-        from scripts.accounts import account_faults, accounts, role_activity
+        from scripts.accounts import account_faults, accounts, forecast_log, role_activity
         from scripts.agents import remote
         from scripts.whoami import agent_notes
 
         reading = accounts.StatusReading((), ("* fixture fault",), (), timezone.utc, datetime.now(timezone.utc),
                                          hand_steps=("* fixture login",))
-        with (patch.object(agent_notes, "update", return_value=[]),
-              patch.object(accounts, "read_status", return_value=reading),
-              patch.object(role_activity, "sample"),
-              patch.object(remote, "this_machine", return_value="natedev"),
-              patch.object(account_faults, "run", side_effect=ValueError("fixture\nList")) as faults,
-              redirect_stdout(io.StringIO()) as output):
-            self.assertEqual(job._perform(Part.NOTES), 0)  # pyright: ignore[reportPrivateUsage]
-        faults.assert_called_once_with(("* fixture fault",), ("* fixture login",), ANY, timezone.utc)
-        self.assertEqual(output.getvalue(), "account faults: fixture List\n")
+        failures = (OSError("log\nfull"), KeyError("accounts"), TypeError("invalid state"),
+                    UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid byte"))
+        for failure in failures:
+            with (self.subTest(failure=failure), patch.object(agent_notes, "update", return_value=[]),
+                  patch.object(accounts, "read_status", return_value=reading),
+                  patch.object(role_activity, "sample") as activity,
+                  patch.object(forecast_log, "sample", side_effect=failure) as forecast,
+                  patch.object(remote, "this_machine", return_value="natedev"),
+                  patch.object(account_faults, "run", side_effect=ValueError("fixture\nList")) as faults,
+                  redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(job._perform(Part.NOTES), 0)  # pyright: ignore[reportPrivateUsage]
+                activity.assert_called_once_with(reading, ANY)
+                faults.assert_called_once_with(("* fixture fault",), ("* fixture login",), ANY, timezone.utc)
+                forecast.assert_called_once_with(reading)
+                detail = " ".join(str(failure).split())
+                self.assertEqual(output.getvalue(), f"forecast log: {detail}\naccount faults: fixture List\n")
 
     def test_notes_part_on_the_mac_files_no_fault_bug(self) -> None:
-        from scripts.accounts import account_faults, accounts, role_activity
+        from scripts.accounts import account_faults, accounts, forecast_log, role_activity
         from scripts.agents import remote
         from scripts.whoami import agent_notes
 
@@ -205,10 +215,12 @@ class JobTests(unittest.TestCase):
         with (patch.object(agent_notes, "update", return_value=[]),
               patch.object(accounts, "read_status", return_value=reading),
               patch.object(role_activity, "sample"),
+              patch.object(forecast_log, "sample") as forecast,
               patch.object(remote, "this_machine", return_value="mac"),
               patch.object(account_faults, "run") as faults):
             self.assertEqual(job._perform(Part.NOTES), 0)  # pyright: ignore[reportPrivateUsage]
         faults.assert_not_called()
+        forecast.assert_called_once_with(reading)
 
     def test_logins_part_uses_its_configured_interval_and_deadline_in_the_job(self) -> None:
         self.assertEqual(settings().parts[Part.LOGINS], Schedule(120, 45))

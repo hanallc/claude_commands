@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, tzinfo
 from enum import Enum, StrEnum
@@ -210,8 +210,7 @@ CHIP_BY_STATE = {
     the_list.ItemState.QUEUED: ListChip.NEW,
     the_list.ItemState.WORKING: ListChip.WORKING,
     the_list.ItemState.ANSWERED: ListChip.DELIVERED,
-    # The scheduler sets Working at the start time; until then no one works on the item.
-    the_list.ItemState.SCHEDULED: ListChip.NEW,
+    the_list.ItemState.SCHEDULED: ListChip.SCHEDULED,
     the_list.ItemState.DELIVERED: ListChip.DELIVERED,
     the_list.ItemState.CLOSED: ListChip.CLOSED,
 }
@@ -234,8 +233,7 @@ QUESTION_PILLS = {ListChip.QUESTION: "state-needs-me", ListChip.ANSWERING: "stat
 # Old links can name a Show chip that the model removed.
 RETIRED_SHOWS = {"questions": ListChip.NEEDS_ME, "answers": ListChip.ANSWERED,
                  "producer-answering": ListChip.WORKING, "waiting-answer": ListChip.WORKING,
-                 "morty-answering": ListChip.WORKING, "scheduled": ListChip.NEW,
-                 "done": ListChip.CLOSED}
+                 "morty-answering": ListChip.WORKING, "done": ListChip.CLOSED}
 
 FILTER_FIELDS = {"type": "itemType", "show": "chip", "owner": "owner", "producer": "producer"}
 FILTER_FACETS = record_table.filter_facets(FILTER_FIELDS)
@@ -1628,9 +1626,17 @@ class AnswerLinks:
         item = self.links.read(number)
         return item_link_target(self.keeper, item) if item is not None else None
 
+    def tag_href(self, tag: str) -> str | None:
+        """List 2517: '#gpuhana' in item text shows the List filtered by that tag."""
+        return list_tag_fragment(tag) if tag in self.links.tags else None
 
-def prose_link_targets(entry: ListRecord, links: ListLinks) -> tuple[item_links.ItemLinkTarget, ...]:
-    """Give the targets that can change the links in a card's prose."""
+
+def list_tag_fragment(tag: str) -> str:
+    return "#" + urlencode({"tag": json.dumps([tag])})
+
+
+def prose_markups(entry: ListRecord) -> Iterator[str]:
+    """Give the HTML of each text in a card's prose that can contain links."""
     item = entry.item
     texts = [(the_list.item_description(item), True)]
     for question in item.questions:
@@ -1643,10 +1649,16 @@ def prose_link_targets(entry: ListRecord, links: ListLinks) -> tuple[item_links.
         texts.extend(((exchange.question, False), (exchange.question, True)))
         if isinstance(exchange.answer, list_exchange.ExchangeAnswer):
             texts.extend(((exchange.answer.text, False), (exchange.answer.text, True)))
-    numbers = {number for words, paragraphs in texts if words
-               for number in item_links.reference_numbers(item_text_html(words, paragraphs=paragraphs))}
+    return (item_text_html(words, paragraphs=paragraphs) for words, paragraphs in texts if words)
+
+
+def prose_link_targets(entry: ListRecord, links: ListLinks) -> tuple[item_links.ItemLinkTarget | str, ...]:
+    """Give the item targets and the linked tags that can change the links in a card's prose."""
+    markups = tuple(prose_markups(entry))
+    numbers = {number for markup in markups for number in item_links.reference_numbers(markup)}
+    tags = {tag for markup in markups for tag in item_links.reference_tags(markup) if tag in links.tags}
     targets = AnswerLinks(entry.keeper, links)
-    return tuple(target for number in sorted(numbers) if (target := targets.target(number)) is not None)
+    return (*(target for number in sorted(numbers) if (target := targets.target(number)) is not None), *sorted(tags))
 
 
 def inline_question_targets(entry: ListRecord, reviews: ReviewRecords | LinkedReviewRead) -> tuple[item_links.ItemLinkTarget, ...]:
@@ -1661,7 +1673,7 @@ def inline_question_targets(entry: ListRecord, reviews: ReviewRecords | LinkedRe
 
 def question_text_html(text: str, links: AnswerLinks | None, *, paragraphs: bool = False) -> str:
     markup = item_text_html(text, paragraphs=paragraphs)
-    return (item_links.link_html(markup, links.target, item_links.ItemLinkLocation.STUDIO_DIALOG)
+    return (item_links.link_html(markup, links.target, item_links.ItemLinkLocation.STUDIO_DIALOG, links.tag_href)
             if links is not None else markup)
 
 
@@ -2166,6 +2178,7 @@ class ListLinks:
     read: Callable[[int], the_list.ListItem | None]
     sources: Mapping[int, the_list.NewItemSource]
     held_unlinks: tuple[HeldSequenceUnlink, ...] = ()
+    tags: frozenset[str] = frozenset()
     _sequences: dict[int | tuple[the_list.SequenceLink, ...], SequenceGroup] = field(default_factory=dict, init=False)
 
     @cached_property
@@ -2212,7 +2225,8 @@ class ListLinks:
             sources.setdefault(folder, {}).update(the_list.new_item_sources(entry.keeper, entry.item))
         return {folder: ListLinks(the_list.SequenceLinkIndex(
                     link for item in items.values() for link in the_list.SequenceLink.of(item)), items.get, sources[folder],
-                    () if held_unlinks is None else held_unlinks.get(folder, ()))
+                    () if held_unlinks is None else held_unlinks.get(folder, ()),
+                    frozenset(tag.text for item in items.values() for tag in item.tags))
                 for folder, items in folders.items()}
 
     @staticmethod
@@ -2229,7 +2243,7 @@ class ListLinks:
             return read_items[number]
 
         sequence, sources = the_list.folder_sequence_links(keeper)
-        return ListLinks(sequence, read, sources, held_unlinks)
+        return ListLinks(sequence, read, sources, held_unlinks, the_list.folder_tags(keeper))
 
 
 NO_LINKS = ListLinks(the_list.SequenceLinkIndex(()), lambda _: None, {})
@@ -3104,7 +3118,7 @@ def waiting_feedback_form(entry: ListRecord, secret: str, parking_label: str, me
 
 
 def tag_label(value: str) -> str:
-    return value if value.startswith("#") else "#" + value
+    return "#" + value
 
 
 def value_pill(value: str, label: str) -> str:
@@ -4814,8 +4828,9 @@ def read_tag_query(value: str) -> tuple[str, ...]:
         return ()
     if not isinstance(tags, list):
         return ()
-    return tuple(dict.fromkeys(tag for tag in cast(list[object], tags)
-                               if isinstance(tag, str) and not the_list.tag_character_error(tag)))
+    # An old link can name '#gpuhana'; a tag name has no '#' now (List 2517).
+    return tuple(dict.fromkeys(tag.lstrip("#") for tag in cast(list[object], tags)
+                               if isinstance(tag, str) and tag.lstrip("#") and not the_list.tag_character_error(tag)))
 
 
 @dataclass(frozen=True)
@@ -5858,6 +5873,7 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .list-composer{border:1px solid #4a4944;border-radius:10px;background:var(--card);overflow:visible}
 [data-feedback-form] .list-composer textarea{display:block;width:100%;min-height:92px;margin:0;padding:12px 14px;border:0;
  border-radius:10px 10px 0 0;background:transparent;font-size:15px;line-height:23px;outline:0}
+.list-composer .paste-image-previews{margin:0 14px 8px}
 .list-composer-bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:8px;border-top:1px solid var(--line);
  border-radius:0 0 10px 10px;background:light-dark(#f4f3f0,#1f1f1d)}
 .list-composer-bar .list-actions{margin:0;gap:8px}
@@ -5914,8 +5930,9 @@ function listTagSelection(value){
  savedTagFilter=value;
  try{
   const tags=JSON.parse(value || '[]');
+  // An old link can name '#gpuhana'; a tag name has no '#' now (List 2517).
   savedTagSelection=Array.isArray(tags) ? [...new Set(tags.filter(tag=>typeof tag==='string' &&
-   !tagControlOrSurrogate.test(tag)))] : [];
+   !tagControlOrSurrogate.test(tag)).map(tag=>tag.replace(/^#+/,'')).filter(Boolean))] : [];
  }catch{savedTagSelection=[];}
  return savedTagSelection;
 }
@@ -5936,9 +5953,9 @@ function setListTagSelection(tags){
  control.dataset.tagChip=tags.length ? JSON.stringify(tags) : '';
  control.click();
 }
-function normalizeListTag(value){return value.trim().toLowerCase().replace(/\s+/g,' ');}
+function normalizeListTag(value){return value.trim().toLowerCase().replace(/\s+/g,' ').replace(/^#+ ?/,'');}
 const tagChoice=value=>({value,label:value});
-const tagPill=value=>({value,label:value.startsWith('#') ? value : '#'+value});
+const tagPill=value=>({value,label:'#'+value});
 const valuePickerTemplate=document.querySelector('#list-value-picker').content;
 const valueTextWidth=document.createElement('canvas').getContext('2d');
 let activeValueChoices=null;
@@ -7527,7 +7544,6 @@ async function loadStudioQuestion(item,card,view){
   if(card.dataset.loaded==='loading') delete card.dataset.loaded;
  }
 }
-const studioLaterRequests=new Map();
 function bindStudioQuestion(item,card,form,view){
  const questionKey=card.dataset.studioQuestionCard;
  const showNotice=text=>showActionFailure(card.querySelector('[data-send-status]'),text);
@@ -7535,26 +7551,9 @@ function bindStudioQuestion(item,card,form,view){
  const send=async(action,data,_label,button)=>{
   if(view.openItem!==item || cardSubmitBlocked(form,view.rowFading(item.dataset.key))) return;
   const key=item.dataset.key;
-  const draftKey=reviewFormKey(form),requestKey=JSON.stringify([key,draftKey]);
-  let laterRequest=studioLaterRequests.get(requestKey);
-  if(action==='later' && data.get('feedback').trim()){
-   const until=data.get('later'),preset=button?.dataset.laterPreset;
-   const fields=new URLSearchParams(data);
-   // Use the preset name to find its original deadline.
-   if(preset) fields.set('later',preset);
-   const intent=fields.toString();
-   if(laterRequest?.intent!==intent){
-    laterRequest={intent,id:heldFetch.newId(),until};
-    studioLaterRequests.set(requestKey,laterRequest);
-   }
-   data.set('later',laterRequest.until);
-   data.set('request',laterRequest.id);
-  }
-  const clearLaterRequest=()=>{
-   if(studioLaterRequests.get(requestKey)===laterRequest) studioLaterRequests.delete(requestKey);
-  };
+  const draftKey=reviewFormKey(form);
   const submittedDraft=rememberReviewDraft(form,true);
-  const closes=action==='answer' || action==='later';
+  const closes=action==='answer';
   const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();});
   const resultItem=view===tableView ? item : rowIn(content,key) ?? item;
   tableView.startAction(resultItem,{questionKey});
@@ -7574,15 +7573,13 @@ function bindStudioQuestion(item,card,form,view){
    sending:()=>setCardSubmitting(form,true),
    confirmedSave:result=>{
     saved=true;
-    if(closes) clearLaterRequest();
     confirmReviewDraft(draftKey,submittedDraft,confirmedReviewWords(data,result),form);
     if(action==='answer' && result.words_saved && parent!==window) parent.postMessage('for-you-completed',location.origin);
    },
    saved:()=>{},
-   refused:code=>{if(action==='later' && code==='parking-deadline-passed') clearLaterRequest();},
+   refused:()=>{},
    failed:refuse,unconfirmed:reason=>showNotice('Not saved: '+reason),
    undone:message=>{
-    if(action==='later') clearLaterRequest();
     showNotice(message);form.elements.feedback.focus({preventScroll:true});
    },
    displayFailed:()=>showNotice('Saved; the item could not refresh.'),
@@ -9485,6 +9482,12 @@ function finishListRefresh(){
  if(!reviewReadFailure || reviewRefreshError.textContent!==studioDetailFailure) showActionFailure(reviewRefreshError);
 }
 async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
+ const saveVersion=listSaveVersion,savingAtStart=saving;
+ const saveAllowsApply=()=>{
+  if(saveVersion===listSaveVersion && savingAtStart===saving) return !saving;
+  refreshAfterListSave(true);
+  return false;
+ };
  const signal=listRequestSignal();
  const delivery=tableView.deliveryRequest();
  const params=new URLSearchParams();
@@ -9514,7 +9517,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  if(beforeApply) await beforeApply;
  if(!current()) return;
  const newer=reloadForNewScript(page ?? studioStatus.dataset.scriptVersion,()=>saving>0 || listEditorOpen());
- if(newer || saving) return newer;
+ if(newer || !saveAllowsApply()) return newer;
  const freshEtag=page?.querySelector('[data-page-status]')?.dataset.studioEtag;
  let rows;
  try{
@@ -9525,7 +9528,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
   const {item,view}=activeListCard();
   if(!item) return;
   const revision=item.dataset.detailRevision;
-  const overlayCurrent=()=>current() && !saving && view.openItem===item &&
+  const overlayCurrent=()=>current() && saveAllowsApply() && view.openItem===item &&
    item.dataset.detailRevision===revision && !listEditorOpen(item);
   let snapshot=fresh && rowIn(fresh,item.dataset.key);
   if(!snapshot && fresh && hasClosedRow(fresh,item.dataset.key)){
@@ -9542,7 +9545,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
   await refreshListOverlay(item,view,{snapshot,current:overlayCurrent});
   return;
  }
- const held=()=>newer || saving || listEditorOpen() ||
+ const held=()=>!saveAllowsApply() || listEditorOpen() ||
   document.querySelector('.list-schedule-dialog[open]') ||
   parkPickerBlocksRefresh() || listOverlayBlocksRefresh() ||
   (!_supersede && document.activeElement?.closest('[data-studio-question-card]') &&
@@ -10734,6 +10737,8 @@ document.addEventListener('click',event=>{
  if(logFolds.handleClick(event)) return;
  const link=event.target instanceof Element && event.target.closest('a[href]');
  if(!link || event.defaultPrevented || event.button!==0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+ // A tag link filters the List behind the card, so close the card first.
+ if(link.hasAttribute('data-list-tag-link')){closeActiveDialogCard({resume:false});return;}
  const row=recordFromDetail(link);
  if(!row) return;
  if(link.hasAttribute('data-list-linked-card')){

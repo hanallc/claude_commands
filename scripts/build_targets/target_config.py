@@ -502,13 +502,12 @@ def read_execution_transport(target: SshTarget, *,
     return SshCommandTransport(target.settings)
 
 
-def command_target_name(given: str | None) -> str:
-    """Resolve a positional target for clear, drain, or release."""
+def configured_hold_target(given: str | None) -> Target:
+    """Select a configured machine that has a build queue."""
     configuration = conf.read_or_repository("build_targets")
     selected = given if given is not None else configuration.text("default_target")
-    configured = read_targets(selected="" if selected == "all" else selected, configuration=configuration)
-    names = {target.name for target in configured}
-    names.update(key.removeprefix("sync.hosts.") for key in configuration.values() if key.startswith("sync.hosts."))
-    if selected != "all" and selected not in names:
-        raise ConfigError(f"unknown target {selected}")
-    return selected
+    targets = read_targets(configuration=configuration)
+    for target in targets:
+        if target.name == selected:
+            return target
+    raise ConfigError(f"unknown hold target {selected}; valid targets: {', '.join(target.name for target in targets)}")

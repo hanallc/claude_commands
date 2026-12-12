@@ -1109,6 +1109,101 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
         self.check_studio_snapshot_order(save=True)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_studio_answer_keeps_its_state_after_a_delayed_refresh(self) -> None:
+        root = self.root / "reviews"
+        item = self.studio_team_question()
+        exchange, = item.filed_exchanges
+        before = self.render_card_fixture(root, include_counts=False).decode()
+        snapshot = review_page.build_snapshot(root)
+        card = complete_studio_detail(snapshot.body(exchange.source_key, view=review_page.ReviewBodyView.STUDIO_INLINE,
+                                                    studio_item=f"{MORTY.id}/{item.id}").decode())
+        fields = dict(re.findall(r'name="(row|token|revision)" value="([^"]+)"', card))
+        words = "Use the wide layout."
+        _ = review_page.submit(root, urlencode({**fields, "outcome": "answer", "feedback": words}),
+                               change_page.DeliveryStatus(root), snapshot=snapshot)
+        after = self.render_card_fixture(root, include_counts=False).decode()
+        self.check_studio_save_with_delayed_refresh(before, after, "answer",
+                                                   {"answer": words, "words_saved": True, "detail_closed": True},
+                                                   card=card)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_studio_mark_read_keeps_its_state_after_a_delayed_refresh(self) -> None:
+        root = self.root / "reviews"
+        item = self.add("Check the result")
+        with patch.object(change_page, "send_question", return_value=question_outcome()):
+            list_page.deliver(list_page.submit(root, urlencode(self.fields(item, "question", words="Does it fit?"))))
+        item = the_list.update(MORTY.id, item.id, {"latest_status": "The tests passed."}, source="morty")
+        before = self.render_card_fixture(root, include_counts=False).decode()
+        _, state = list_page.save_action(root, urlencode(self.fields(item, "read")), include_detail=True)
+        assert state is not None
+        self.assertEqual((state["waiting_for_answer"], state["unread"]), ("true", "false"))
+        after = self.render_card_fixture(root, include_counts=False).decode()
+        self.check_studio_save_with_delayed_refresh(before, after, "read", {"words_saved": True, **state})
+
+    def check_studio_save_with_delayed_refresh(self, before: str, after: str, action: str,
+                                               receipt: dict[str, object], *, card: str = "") -> None:
+        before = re.sub(r'data-refresh-seconds="[^"]+"', 'data-refresh-seconds="0"', before, count=1)
+        probe = r"""<script>
+(async()=>{
+ const {action,before,after,receipt,card}=FIXTURE;
+ const failures=[],nativeFetch=window.fetch.bind(window);
+ const save=Promise.withResolvers(),freshRead=Promise.withResolvers(),staleReads=[];
+ const row=()=>document.querySelector('[data-list-item][data-number="1"]');
+ const saved=()=>action==='answer' ? row()?.dataset.agentQuestion!=='true' : row()?.dataset.unread==='false';
+ let posted=false,saveConfirmed=false,freshReads=0;
+ window.fetch=(url,options)=>{
+  if(options?.method==='POST'){
+   posted=true;
+   return save.promise;
+  }
+  const target=new URL(url,location.href);
+  if(target.searchParams.has('body')) return Promise.resolve(new Response(card));
+  if(target.pathname!==location.pathname) return nativeFetch(url,options);
+  if(!saveConfirmed) return new Promise(resolve=>staleReads.push(resolve));
+  freshReads++;
+  if(action==='read') return freshRead.promise;
+  return Promise.resolve(new Response(after));
+ };
+ try{
+  if(saved()) throw new Error('The item must start in its earlier state.');
+  const original=row();
+  original.querySelector('.list-toggle').click();
+  const button=()=>recordDetails(original).querySelector('button[value="'+action+'"]');
+  await studioUntil(button,'The action must be available.');
+  const form=button().form;
+  if(action==='answer'){
+   form.elements.feedback.value=receipt.answer;
+   form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+  }
+  studioRefresh();
+  await studioUntil(()=>staleReads.length===1,'The refresh must start before the save.');
+  button().click();
+  await studioUntil(()=>posted,'The save must start.');
+  studioRefresh();
+  await studioUntil(()=>staleReads.length===2,'The refresh must start during the save.');
+  saveConfirmed=true;
+  save.resolve(Response.json(receipt));
+  const settled=()=>action==='answer' ? !recordIsOpen(original) : !form.dataset.sending;
+  await studioUntil(()=>saved() && settled(),'The save must change the item state.');
+  await Promise.all(staleReads.map(resolve=>{
+   const read=Promise.withResolvers();
+   resolve({ok:true,text:async()=>{read.resolve();return before;}});
+   return read.promise;
+  }));
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  if(!saved()) throw new Error('The delayed refresh restored the state before '+action+'.');
+  if(action==='read'){
+   await studioUntil(()=>freshReads===1,'The page must read again after the save.');
+   freshRead.resolve(new Response(after));
+  }
+ }catch(error){failures.push(String(error));}
+ await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        fixture = {"action": action, "before": before, "after": after, "receipt": receipt, "card": card}
+        self.check_studio_probe(before, probe.replace("FIXTURE", json.dumps(fixture).replace("<", r"\u003c")))
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_studio_make_after_reassignment_refreshes_the_band_and_flag(self) -> None:
         self.check_studio_make_snapshot()
 

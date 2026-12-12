@@ -21,7 +21,7 @@ import threading
 import uuid
 from collections import Counter
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, time as ClockTime, timezone
@@ -42,13 +42,15 @@ from scripts.build_hold.shared_state_defaults import (
     DEFAULT_RELEASE_DIRECTORY as DEFAULT_RELEASE_DIRECTORY,
     DEFAULT_PROC_ROOT,
     StopStatus as StopStatus,
+    hold_target,
     holder_directory as holder_directory,
+    ssh_hold_target,
     read_stop_confirmation,
     release_directory as release_directory,
     stop_confirmation_path as stop_confirmation_path,
     write_stop_confirmation,
 )
-from scripts.build_targets.target_config import ConfigError, SshTarget, command_target_name, read_targets
+from scripts.build_targets.target_config import ConfigError, SshTarget, configured_hold_target
 
 from scripts.message import session_send
 from scripts.message.send_result import SEND_ABSENT_EXIT, SEND_CLOSED_EXIT
@@ -280,74 +282,6 @@ ReleaseRequest = NoReleaseEta | ClockReleaseEta | DatedReleaseEta
 class HolderIdentity:
     key: str
     name: str
-
-
-@dataclass(frozen=True)
-class NatedevHoldTarget:
-    pass
-
-
-@dataclass(frozen=True)
-class MacHoldTarget:
-    pass
-
-
-@dataclass(frozen=True)
-class ConfiguredSshHoldTarget:
-    name: str
-
-
-@dataclass(frozen=True)
-class UnknownHoldTarget:
-    name: str
-    configured: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class UncheckedHoldTarget:
-    name: str
-    reason: str
-
-
-HoldTarget = NatedevHoldTarget | MacHoldTarget | ConfiguredSshHoldTarget | UnknownHoldTarget | UncheckedHoldTarget
-
-
-def parse_hold_target(name: str) -> HoldTarget:
-    if name == "natedev":
-        return NatedevHoldTarget()
-    if name == "mac":
-        return MacHoldTarget()
-    try:
-        configured = read_targets()
-    except (ConfigError, OSError, UnicodeError) as error:
-        return UncheckedHoldTarget(name, str(error))
-    for target in configured:
-        if target.name == name and isinstance(target, SshTarget):
-            return ConfiguredSshHoldTarget(name)
-    return UnknownHoldTarget(name, tuple(target.name for target in configured))
-
-
-@dataclass(frozen=True)
-class MacHoldResult:
-    status: int
-    stdout: str
-    stderr: str
-
-
-def run_mac_hold(arguments: Sequence[str], target: str = "mac") -> MacHoldResult:
-    script = Path(__file__).resolve().parent.parent / "mac_test" / "mac_test.py"
-    result = subprocess.run([str(Path(__file__).resolve().parents[1] / "lib/py"), str(script), *arguments, "--target", target], capture_output=True, text=True)
-    return MacHoldResult(result.returncode, result.stdout, result.stderr)
-
-
-def release_mac_hold(identity: HolderIdentity, target: str = "mac") -> MacHoldResult:
-    return run_mac_hold(["unblock", "--holder", identity.key], target)
-
-
-def print_mac_hold_result(result: MacHoldResult) -> int:
-    print(result.stdout, end="")
-    print(result.stderr, end="", file=sys.stderr)
-    return result.status
 
 
 @dataclass(frozen=True)
@@ -765,12 +699,13 @@ def audit_hold(directory: Path, proc_root: Path) -> tuple[AuditedBuild, ...]:
 
 
 def print_hold_audit(directory: Path, proc_root: Path, *, beginning: bool = False, drain: bool = False) -> None:
-    try:
-        builds = audit_hold(directory, proc_root)
-    except (OSError, ValueError) as error:
-        print(f"Build audit unavailable: {error}")
-        return
-    print("\n".join(audit_lines(builds, beginning=beginning)))
+    if not hold_target():
+        try:
+            builds = audit_hold(directory, proc_root)
+        except (OSError, ValueError) as error:
+            print(f"Build audit unavailable: {error}")
+            return
+        print("\n".join(audit_lines(builds, beginning=beginning)))
     try:
         for line in hold_enforcer().report(proc_root, directory, drain=drain):
             print(line)
@@ -1092,6 +1027,10 @@ def write_hold(directory: Path, identity: HolderIdentity, purpose: str, request:
     if before_publish is not None:
         before_publish()
     os.replace(temporary, path)
+    if target := hold_target():
+        return (f"{target} is held for {purpose.strip()}. "
+                "Existing work outside the allow rules stops. "
+                f"New {target} work waits until release. Kept runs continue.")
     return (f"natedev is held for {purpose.strip()}. "
             "Existing queued runs and running work outside the allow rules stop. "
             "New natedev work waits until release. "
@@ -1101,13 +1040,14 @@ def write_hold(directory: Path, identity: HolderIdentity, purpose: str, request:
 
 
 @dataclass(frozen=True)
-class NatedevHoldEvent:
+class HoldEvent:
+    target: str
     kind: Literal["began", "ended"]
     holder: Holder
     at: datetime
 
 
-pending_hold_events: ContextVar[tuple[NatedevHoldEvent, ...]] = ContextVar("pending_hold_events", default=())
+pending_hold_events: ContextVar[tuple[HoldEvent, ...]] = ContextVar("pending_hold_events", default=())
 coordination_depth: ContextVar[int] = ContextVar("coordination_depth", default=0)
 
 
@@ -1126,10 +1066,10 @@ def record_after_unlock() -> Generator[None, None, None]:
                 start_hold_recorder(event)
 
 
-def start_hold_recorder(event: NatedevHoldEvent) -> None:
+def start_hold_recorder(event: HoldEvent) -> None:
     until = event.holder.release.at.isoformat() if isinstance(event.holder.release, KnownReleaseEta) else ""
     command = [str(Path(__file__).resolve().parents[1] / "lib/py"), str(Path(__file__).resolve().parent.parent / "buildlog" / "record.py"),
-               "hold-event", event.kind, "natedev", event.holder.key, event.holder.name, event.holder.purpose,
+               "hold-event", event.kind, event.target, event.holder.key, event.holder.name, event.holder.purpose,
                event.at.astimezone(timezone.utc).isoformat(), until]
     start_recorder(command)
 
@@ -1144,7 +1084,7 @@ def start_recorder(command: list[str]) -> None:
 
 
 def record_hold_event(event: Literal["began", "ended"], holder: Holder, at: datetime) -> None:
-    record = NatedevHoldEvent(event, holder, at)
+    record = HoldEvent(hold_target() or "natedev", event, holder, at)
     if coordination_depth.get():
         _ = pending_hold_events.set((*pending_hold_events.get(), record))
     else:
@@ -1183,14 +1123,22 @@ class ReleaseLockHeld:
             raise ValueError("the release record is outside the locked release directory")
 
 
+class HoldStateChanging(Exception):
+    """Another process holds the release lock, so the hold state is changing."""
+
+
 @contextmanager
-def release_lock(*directories: Path) -> Generator[ReleaseLockHeld]:
+def release_lock(*directories: Path, wait: bool = True) -> Generator[ReleaseLockHeld]:
+    """Lock the hold records. With wait=False, raise HoldStateChanging instead of waiting for the lock."""
     require_hold_write(*directories)
     directory = release_directory()
     require_hold_write(directory / "release.lock")
     directory.mkdir(parents=True, exist_ok=True)
     with record_after_unlock(), (directory / "release.lock").open("a+") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise HoldStateChanging(str(error)) from error
         try:
             yield ReleaseLockHeld(holder_directory().resolve(), directory.resolve(), lock)
         finally:
@@ -1867,7 +1815,9 @@ def release_notice(holders: Mapping[str, Mapping[str, str]]) -> str:
         work = f" for {purpose}" if purpose else ""
         started = aware_instant(holder["since"]).astimezone(zone).strftime("%H:%M:%S %Z")
         descriptions.append(f"{name} hold{work}, from {started}")
-    return RELEASE_NOTICE + " Released holds: " + "; ".join(descriptions) + "."
+    target = hold_target()
+    notice = (f"/build:hold: the build hold on {target} has been released." if target else RELEASE_NOTICE)
+    return notice + " Released holds: " + "; ".join(descriptions) + "."
 
 
 ReleaseNoticeResult = ReleaseDelivered | ReleaseQueued | ReleaseWorkerClosed | RecipientGone | ReleaseSendFailed
@@ -2337,54 +2287,22 @@ def main(arguments: list[str]) -> int:
         audit = commands.add_parser(action)
         _ = audit.add_argument("--proc-root", type=Path, default=PROC_ROOT)
     options = parser.parse_args(arguments)
+    scope = ExitStack()
+    target_name = "natedev"
     try:
         action = cast(str, options.action)
         if action in {"clear", "drain", "release"}:
             try:
-                target_name = command_target_name(cast(str | None, options.target))
+                target = configured_hold_target(cast(str | None, options.target))
             except (ConfigError, OSError, UnicodeError) as error:
-                print(f"target configuration cannot be read: {error}")
+                print(f"build_hold: {error}")
                 return 2
-            if target_name != "natedev":
-                print(f"{action} {target_name} is not supported yet")
-                return 2
-            target = parse_hold_target(target_name)
-            if isinstance(target, UnknownHoldTarget):
-                print(f"unknown target {target.name}; configured targets: {', '.join(target.configured)}")
-                return 2
-            if isinstance(target, UncheckedHoldTarget):
-                print(f"unknown target {target.name}; the target config cannot be read: {target.reason}")
-                return 2
-            if isinstance(target, (MacHoldTarget, ConfiguredSshHoldTarget)):
-                target_name = "mac" if isinstance(target, MacHoldTarget) else target.name
-                if action == "drain":
-                    print(f"drain is not supported with --target {target_name}")
-                    return 2
-                refused: list[str] = []
-                if action == "clear":
-                    if cast(list[int], options.keep):
-                        refused.append("--keep")
-                    if cast(object, options.release_eta) is not None:
-                        refused.append("--release-eta")
-                    if cast(object, options.zone) is not None:
-                        refused.append("--zone")
-                elif cast(bool, options.resume):
-                    refused.append("--resume")
-                if refused:
-                    print(f"{refused[0]} is not supported with --target {target_name}")
-                    return 2
-                identity = holder_of(cast(str | None, options.holder))
-                if action == "clear":
-                    source = cast(Path, options.source).expanduser().absolute()
-                    block = ["block", "--holder", identity.key, "--for", cast(str, options.purpose),
-                             "--quote", cast(str, options.quote), "--source", str(source)]
-                    result = run_mac_hold(block, target_name)
-                else:
-                    result = release_mac_hold(identity, target_name)
-                return print_mac_hold_result(result)
+            target_name = target.name
+            if isinstance(target, SshTarget):
+                scope.enter_context(ssh_hold_target(target.name))
         if action in {"clear", "drain"}:
             if cast(str | None, options.release_eta) is None:
-                print("build_hold: give --release-eta HH:MM --zone <IANA zone> for a natedev hold")
+                print(f"build_hold: give --release-eta HH:MM --zone <IANA zone> for a {target_name} hold")
                 return 2
             source = cast(Path, options.source).expanduser().absolute()
             words = hold_words.typed_hold_words(source, cast(str, options.quote), datetime.now(timezone.utc))
@@ -2416,7 +2334,7 @@ def main(arguments: list[str]) -> int:
                         print("the hold was released; drain ends", flush=True)
                         return 0
                     _ = write_hold(holder_directory(), identity, purpose, request, now, keep, words=words)
-                print(f"natedev is draining for {purpose}. Existing runs finish; new natedev work waits until release.",
+                print(f"{target_name} is draining for {purpose}. Existing runs finish; new {target_name} work waits until release.",
                       flush=True)
                 hold_enforcer().start()
                 return hold_enforcer().wait_for_kept_runs(
@@ -2515,6 +2433,8 @@ def main(arguments: list[str]) -> int:
     except (ValueError, OSError) as error:
         print(f"build_hold: {error}", file=sys.stderr)
         return 1
+    finally:
+        scope.close()
     return 0
 
 

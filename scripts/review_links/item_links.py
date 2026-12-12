@@ -1,5 +1,6 @@
 """Link item numbers in HTML that the page already escaped."""
 
+import heapq
 import html
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -32,6 +33,8 @@ _ADDRESS_MARKER = re.compile(
     re.IGNORECASE | re.VERBOSE,
 )
 _DIGITS = re.compile(r"[0-9]+")
+# List 2517: '#' and a word that starts with a letter can name a tag. '&' keeps '&#x27;' out.
+_TAG_REFERENCE = re.compile(r"(?<![\w#&])#(?P<tag>[^\W\d_][\w-]*)")
 _INLINE_FORMAT = r"</?(?:b|em|i|mark|s|small|span|strong|u)(?=[\s>])" + _TAG_END
 _FORMATTED_SPACE = r"(?:[ \t*_~]++|" + _INLINE_FORMAT + r")++"
 _NON_ITEM_HASH = re.compile(
@@ -114,6 +117,8 @@ class ItemLinkTarget:
 
 
 type ItemLinkLookup = Callable[[int], ItemLinkTarget | None]
+# Give the href that filters the List by a tag, or None when no item has that tag.
+type TagLinkLookup = Callable[[str], str | None]
 NO_ITEM_TARGETS: Mapping[int, ItemLinkTarget] = MappingProxyType({})
 
 
@@ -151,6 +156,13 @@ class ItemReference:
 
 
 @dataclass(frozen=True)
+class TagReference:
+    start: int
+    end: int
+    tag: str
+
+
+@dataclass(frozen=True)
 class BacktickSpan:
     start: int
     closing_start: int
@@ -179,15 +191,19 @@ def code_closing_offsets(text: str) -> Iterator[int]:
         yield span.closing_start
 
 
-def _label_spans(text: str, start: int, end: int, starts_line: bool) -> Iterator[tuple[int, int]]:
+def _outside_addresses(pattern: re.Pattern[str], text: str, start: int, end: int) -> Iterator[re.Match[str]]:
     addresses = (token for token in _ADDRESS_TOKEN.finditer(text, start, end)
                  if _ADDRESS_MARKER.search(token[0]))
     address = next(addresses, None)
-    for match in _REFERENCE.finditer(text, start, end):
+    for match in pattern.finditer(text, start, end):
         while address is not None and address.end() <= match.start():
             address = next(addresses, None)
-        if address is not None and address.start() < match.end():
-            continue
+        if address is None or address.start() >= match.end():
+            yield match
+
+
+def _label_spans(text: str, start: int, end: int, starts_line: bool) -> Iterator[tuple[int, int]]:
+    for match in _outside_addresses(_REFERENCE, text, start, end):
         if match["sequence"] is not None:
             for number in _DIGITS.finditer(text, *match.span("sequence")):
                 yield number.span()
@@ -216,6 +232,11 @@ def _text_references(text: str, segment: TextSegment, start: int, end: int) -> I
             yield ItemReference(segment.start + first, segment.start + last, number)
 
 
+def _text_tags(text: str, segment: TextSegment, start: int, end: int) -> Iterator[TagReference]:
+    for match in _outside_addresses(_TAG_REFERENCE, text, start - segment.start, end - segment.start):
+        yield TagReference(segment.start + match.start(), segment.start + match.end(), match["tag"].lower())
+
+
 def _text_segments(markup: str) -> Iterator[TextSegment]:
     start, starts_line = 0, True
     for tag in _MARKUP.finditer(markup):
@@ -235,13 +256,7 @@ def _text_segments(markup: str) -> Iterator[TextSegment]:
         yield TextSegment(start, len(markup), starts_line)
 
 
-def _references(markup: str) -> Iterator[ItemReference]:
-    excluded: set[int] = set()
-    if "#" in markup:
-        excluded.update(match.start("hash") for match in _NON_ITEM_HASH.finditer(markup))
-        for declaration in _CSS_DECLARATION.finditer(markup):
-            if "\n" not in declaration[0] and "\r" not in declaration[0]:
-                excluded.update(match.start() for match in _CSS_HASH.finditer(markup, *declaration.span("values")))
+def _references[R](markup: str, find: Callable[[str, TextSegment, int, int], Iterator[R]]) -> Iterator[R]:
     segments = list(_text_segments(markup))
     spans = _code_spans([run for segment in segments
                          for run in _BACKTICK_RUN.finditer(markup, segment.start, segment.end)])
@@ -251,21 +266,35 @@ def _references(markup: str) -> Iterator[ItemReference]:
         start = segment.start
         while code is not None and code.start < segment.end:
             if start < code.start:
-                yield from (reference for reference in _text_references(text, segment, start, code.start)
-                            if reference.start not in excluded)
+                yield from find(text, segment, start, code.start)
             start = max(start, code.end)
             if code.end > segment.end:
                 break
             code = next(spans, None)
         if start < segment.end:
-            yield from (reference for reference in _text_references(text, segment, start, segment.end)
-                        if reference.start not in excluded)
+            yield from find(text, segment, start, segment.end)
+
+
+def _item_references(markup: str) -> Iterator[ItemReference]:
+    excluded: set[int] = set()
+    if "#" in markup:
+        excluded.update(match.start("hash") for match in _NON_ITEM_HASH.finditer(markup))
+        for declaration in _CSS_DECLARATION.finditer(markup):
+            if "\n" not in declaration[0] and "\r" not in declaration[0]:
+                excluded.update(match.start() for match in _CSS_HASH.finditer(markup, *declaration.span("values")))
+    return (reference for reference in _references(markup, _text_references) if reference.start not in excluded)
 
 
 def reference_numbers(markup: str) -> Iterator[int]:
     """Read item numbers from the same text nodes that can contain links."""
-    for reference in _references(markup):
+    for reference in _item_references(markup):
         yield reference.number
+
+
+def reference_tags(markup: str) -> Iterator[str]:
+    """Read the '#word' tag names from the same text nodes that can contain links."""
+    for reference in _references(markup, _text_tags):
+        yield reference.tag
 
 
 def studio_dialog_link(href: str, label: str, *, title: str = "", style: str = "", review_overlay: bool = False) -> str:
@@ -275,15 +304,25 @@ def studio_dialog_link(href: str, label: str, *, title: str = "", style: str = "
             + (f' title="{html.escape(title, quote=True)}"' if title else '') + f'>{label}</a>')
 
 
-def link_html(markup: str, lookup: ItemLinkLookup, location: ItemLinkLocation) -> str:
+def link_html(markup: str, lookup: ItemLinkLookup, location: ItemLinkLocation,
+              tag_lookup: TagLinkLookup | None = None) -> str:
     """Link references in text nodes. Keep tags, links and code as they are."""
     parts: list[str] = []
     end = 0
-    for reference in _references(markup):
+    tags = _references(markup, _text_tags) if tag_lookup is not None else iter(())
+    references = heapq.merge(_item_references(markup), tags, key=lambda reference: reference.start)
+    for reference in references:
+        label = markup[reference.start:reference.end]
+        if isinstance(reference, TagReference):
+            tag_href = tag_lookup(reference.tag) if tag_lookup is not None else None
+            if tag_href is not None:
+                parts.extend((markup[end:reference.start], '<a class="list-number-reference" data-list-tag-link'
+                              + f' href="{html.escape(tag_href, quote=True)}">{label}</a>'))
+                end = reference.end
+            continue
         target = lookup(reference.number)
         if target is None:
             continue
-        label = markup[reference.start:reference.end]
         href = target.fragment()
         parts.append(markup[end:reference.start])
         if location is ItemLinkLocation.STUDIO_DIALOG:

@@ -93,6 +93,55 @@ class SettledSpotHoursTests(ledger_test_support.CostFixture):
             (self.size, self.region, self.midnight.date().isoformat()): Decimal('0.25'),
         })
 
+    def test_first_hour_exemption_requires_an_aws_spot_stop(self) -> None:
+        start = int(self.midnight.timestamp()) - 1800
+        cases = (
+            ('Server.SpotInstanceTermination', 3599, False),
+            ('Server.SpotInstanceShutdown', 3599, False),
+            ('Server.SpotInstanceTermination', 3600, True),
+            ('Server.SpotInstanceTermination', 3601, True),
+            ('Client.UserInitiatedShutdown', 3599, True),
+            ('', 3599, True),
+        )
+        for reason, seconds, billable in cases:
+            with self.subTest(reason=reason, seconds=seconds):
+                end = start + seconds
+                reservation = ledger.GateReservation(
+                    'gate', start - 60, end, Decimal(1), Decimal(0), ledger.GateTerminated(end, 'i-fixture'),
+                    running_started_at=start).with_runtime_observation(
+                        ledger.GateRuntimeObservation(end, 'terminated', reason))
+                self.assertEqual(run_cost.counted_gate_running_interval(reservation), (start, end) if billable else None)
+
+    def test_saved_spot_stop_without_an_interruption_time_uses_the_termination_time(self) -> None:
+        start = int(self.day.timestamp())
+        end = start + 3599
+        book = ledger.CostLedger(self.state)
+        with book.transaction() as evidence:
+            prior, = evidence.gate_reservations
+            evidence.gate_reservations = [replace(
+                prior, state=ledger.GateTerminated(end, 'i-fixture'), running_started_at=start,
+                termination_observed_at=end, termination_reason_code='Server.SpotInstanceTermination')]
+
+        saved, = book.read_snapshot().gate_reservations
+        self.assertIsNone(saved.spot_interruption_observed_at)
+        self.assertIsNone(run_cost.counted_gate_running_interval(saved))
+
+    def test_controller_stop_counts_time_after_an_earlier_spot_stop_observation(self) -> None:
+        start = int(self.day.timestamp())
+        interrupted = start + 1800
+        end = start + 3599
+        reservation = ledger.GateReservation(
+            'gate', start - 60, end, Decimal(1), Decimal(0), ledger.GateTerminated(end, 'i-fixture'),
+            running_started_at=start)
+        reservation = reservation.with_runtime_observation(
+            ledger.GateRuntimeObservation(interrupted, 'shutting-down', 'Server.SpotInstanceTermination'))
+        reservation = reservation.with_runtime_observation(
+            ledger.GateRuntimeObservation(end, 'terminated', 'Client.UserInitiatedShutdown'))
+
+        self.assertEqual(reservation.spot_interruption_observed_at, interrupted)
+        self.assertEqual(reservation.termination_reason_code, 'Client.UserInitiatedShutdown')
+        self.assertEqual(run_cost.counted_gate_running_interval(reservation), (start, end))
+
 
 class GateRunPricingTests(ledger_test_support.CostFixture):
     def test_ranked_cost_includes_transfer_and_wait(self) -> None:

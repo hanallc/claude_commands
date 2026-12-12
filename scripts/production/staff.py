@@ -74,6 +74,7 @@ class Duty(StrEnum):
     SETTINGS_KEY_NOTICES = "settings-key-notices"
     AWS_SPENDING_GUARD_ALERTS = "aws-spending-guard-alerts"
     VAULT_SAVE_ALERTS = "vault-save-alerts"
+    BUILD_READING_ALERTS = "build-reading-alerts"
 
 
 @dataclass(frozen=True)

@@ -52,11 +52,13 @@ Run the following command from the staff session.
 
 ```sh
 ~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> \
-  --action "<action>" --why "<why>" \
-  --answer "<answer>: <effect>" --answer "<answer>: <effect>"
+  --stopped "<what stopped>" --cause "<why it stopped>" \
+  --answer "<choice>: <what changes>" --answer "<choice>: <what changes>"
 ```
 
-Each card gives the command, the permission check reason, the unit's reason, and the effects of the answers.
+Use plain sentences for the stopped work, the cause, and the effect of each choice.
+The question record keeps the command and the permission check reason.
+The For you card shows the sentences from the session.
 Each open card has an Open question link that opens its Studio item in a dialog.
 Escape closes the dialog and restores focus to the link.
 Studio sends the answer to the unit.
