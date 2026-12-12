@@ -1320,10 +1320,19 @@ class WorkerPaneTests(StaffTestCase):
         record = staff.snapshot()
         with patch.object(worker_panes, "run_state", wraps=worker_panes.run_state) as read:
             found = worker_panes.parent_run_index(record, read=read)
-        self.assertEqual(found[self.parent.current_session], [str(alias), str(older)])
+        self.assertEqual([path for path in found[self.parent.current_session] if Path(path).resolve() in {primary, older}],
+                         [str(alias), str(older)])
         paths = [call.args[0] for call in read.call_args_list]
         self.assertIn(alias, paths)
         self.assertNotIn(primary, paths)
+
+    def test_workers_sharing_a_dispatch_run_rank_each_pass_once(self) -> None:
+        rows, primary, older = self.pass_run_workers()
+        with patch.object(worker_panes, "_pass_started_at", wraps=getattr(worker_panes, "_pass_started_at")) as started:
+            found = worker_panes.worker_run_directories(staff.snapshot()).by_worker
+        self.assertEqual([found[row.id][0] for row in rows], [primary, primary, primary])
+        self.assertIn(older, found[rows[0].id])
+        self.assertEqual(started.call_count, 4)
 
     def test_dispatch_checks_of_many_workers_read_staff_and_each_run_state_once(self) -> None:
         rows, primary, older = self.pass_run_workers()

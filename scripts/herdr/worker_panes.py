@@ -963,6 +963,18 @@ def worker_run_directories(record: staff.StaffSnapshot, *, scanned: dict[str, li
     def newest_by_worker(run: Path) -> dict[StaffId, dict[str, object]]:
         return _index_worker_passes(_run_state(run, read), record)
 
+    @cache
+    def selected_runs(runs: ParentRuns, linked_run: Path | None) -> dict[StaffId, Path]:
+        candidates = dict.fromkeys((*runs.pass_candidates,
+                                    *(() if linked_run is None else (linked_run,)), runs.default_run))
+        latest: dict[StaffId, tuple[float, Path]] = {}
+        for run in candidates:
+            for worker, passed in newest_by_worker(run).items():
+                started = _pass_started_at(passed)
+                if worker not in latest or started > latest[worker][0]:
+                    latest[worker] = (started, run)
+        return {worker: run for worker, (_, run) in latest.items()}
+
     parents: dict[StaffId, tuple[ParentRuns, tuple[Path, ...]]] = {}
     found: dict[StaffId, tuple[Path, ...]] = {}
     for row in workers:
@@ -975,7 +987,7 @@ def worker_run_directories(record: staff.StaffSnapshot, *, scanned: dict[str, li
         runs, shared = parents[parent.id]
         dispatched = linked[row.id].directory if row.id in linked else None
         try:
-            selected = (_worker_run_in(runs, dispatched, lambda run: newest_by_worker(run).get(row.id, {}))
+            selected = (selected_runs(runs, dispatched).get(row.id, runs.default_run)
                         if parent is not row
                         else worker_run(row, record=record, scanned=scanned))
         except recorder_state.OldRecorderState as error:
