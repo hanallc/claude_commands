@@ -9690,7 +9690,7 @@ def _read_worker_models(path: Path) -> dict[WorkerModelKey, ObservedSessionModel
         pid, started = fields.get("pid"), fields.get("started")
         model, effort = fields.get("model"), fields.get("effort")
         if (isinstance(home, str) and isinstance(identity, str) and isinstance(family, str)
-                and family in ("claude", "codex")
+                and family in {"claude", "codex"}
                 and type(pid) is int and pid > 0 and isinstance(started, str) and started
                 and isinstance(model, str) and _full_session_model(model)
                 and isinstance(effort, str) and effort in MODEL_EFFORTS):
