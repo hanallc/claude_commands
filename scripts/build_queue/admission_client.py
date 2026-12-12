@@ -177,7 +177,7 @@ type DeadlineStop = AcquisitionDeadline | CheckerFailure
 type CheckDeadline = Callable[[], DeadlineStop | None]
 type AdmissionRequest = wire.AdmitRequest | wire.LaunchRequest | wire.ServiceEstimateRequest
 type AdmissionReply = wire.Admitted | wire.LaunchAdmitted | wire.Refused
-type CallReply = AdmissionReply | wire.Ok | wire.MachinePermissionGranted | wire.BuildHistoryReply | LeftQueue | wire.Assignment | wire.LocalPlacementGranted | wire.PlacementWait | wire.DispatchStatus | wire.FirstAuthorization | status_wire.PlacementStatusReply
+type CallReply = AdmissionReply | wire.Ok | wire.MachinePermissionGranted | wire.MachineRefused | wire.BuildHistoryReply | LeftQueue | wire.Assignment | wire.LocalPlacementGranted | wire.PlacementWait | wire.DispatchStatus | wire.FirstAuthorization | status_wire.PlacementStatusReply
 
 
 @dataclass
@@ -1203,6 +1203,10 @@ def _control_reply(request: wire.Request, retry: AcquisitionRetry,
                         if isinstance(reply, wire.MachinePermissionGranted):
                             return reply
                         raise CheckerFailure("invalid machine permission answer")
+                    if isinstance(request, wire.MachineRefusalRequest):
+                        if isinstance(reply, wire.MachineRefused):
+                            return reply
+                        raise CheckerFailure("invalid machine refusal answer")
                     if isinstance(reply, wire.Ok):
                         return reply
                     raise CheckerFailure("invalid admission answer")
@@ -1790,6 +1794,23 @@ def allow_machine(member: str, machine: str, until: float, words: str) -> wire.M
                       lambda waiting: None, report_refusal=False))
 
 
+def refuse_machine(member: str, words: str) -> wire.MachineRefused | wire.Refused:
+    """A producer ends the waiting machine asks of one staff member with its reason (List 2760)."""
+    return cast(wire.MachineRefused | wire.Refused,
+                _call(wire.MachineRefusalRequest(uuid.uuid4().hex, member, words),
+                      lambda waiting: None, report_refusal=False))
+
+
+def _print_machine_refusal(member: str, words: str) -> int:
+    answer = refuse_machine(member, words)
+    if isinstance(answer, wire.Refused):
+        print(f"Refused: {answer.reason}.", file=sys.stderr)
+        return 2
+    runs = "1 waiting run" if answer.runs == 1 else f"{answer.runs} waiting runs"
+    print(f"Refused the machine for {answer.member}: {runs} end with your reason.")
+    return 0
+
+
 def machine_pin() -> wire.MachinePin:
     """Ask once which machine a producer pinned this caller's next run to (List 2602).
 
@@ -2091,7 +2112,10 @@ class WaitOutput:
                 "holder": holder}, separators=(",", ":")))
             aws = aws_gate_state_text(reply.aws_gate_refusal)
             aws_changed = isinstance(previous, wire.PlacementResourceWait) and previous.aws_gate_refusal != reply.aws_gate_refusal
-            if (self.local_reason or aws or aws_changed
+            if reply.resource == status_wire.PRODUCER_RESOURCE:
+                # The ask line names the member, the machine and the producer (List 2760).
+                self.status(reply.reason)
+            elif (self.local_reason or aws or aws_changed
                   or reply.reason in (placement.MAC_OUTAGE_WAIT, placement.HANA_GPU_RUN_LIMIT_WAIT)
                   or (reply.resource, reply.reason) == ("mac", "busy")):
                 parts = (f"waiting for {reply.resource}: {reply.reason}", aws,
@@ -2878,6 +2902,10 @@ def main(argv: list[str] | None = None) -> int:
     _ = allow_parser.add_argument("machine", help="the machine name")
     _ = allow_parser.add_argument("--until", required=True, help="HH:MM today or YYYY-MM-DD HH:MM in the user's zone; an unused permission ends then")
     _ = allow_parser.add_argument("words", help="the reason in words")
+    refuse_parser = subcommands.add_parser(
+        "refuse-machine", help="a producer ends the waiting machine asks of one staff member with a reason (List 2760)")
+    _ = refuse_parser.add_argument("member", help="the staff member who asks: a staff id, a current session id or one exact name")
+    _ = refuse_parser.add_argument("words", help="the reason in words")
     _ = subcommands.add_parser(
         "machine-pin", help="print the machine a producer pinned this caller's next run to, then the producer and reason")
     args = parser.parse_args(argv, namespace=ClientArguments())
@@ -2939,6 +2967,8 @@ def main(argv: list[str] | None = None) -> int:
             if pin.machine:
                 print(f"{pin.machine}\t{pin.producer}\t{pin.words}")
             return 0
+        if args.command == "refuse-machine":
+            return _print_machine_refusal(args.member, "" if isinstance(args.words, wire.WordsNotGiven) else args.words)
         if args.command == "allow-machine":
             return _print_machine_permission(args.member, args.machine, args.until,
                                              "" if isinstance(args.words, wire.WordsNotGiven) else args.words)

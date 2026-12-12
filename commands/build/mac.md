@@ -66,5 +66,5 @@ The user's own Mac terminal needs no placement. The detector reports unplaced ru
 Use the checkout service to create the scratch folder before the probe.
 Do not run these commands through plain SSH.
 A hand Mac command needs a producer, or a producer's permission for the Mac (`allow-machine`, List 2602).
-The queue refuses it from any other caller.
+A run of any other staff member waits for the producer's answer. A caller with no staff row gets a refusal.
 Read the named placement and reason when the cargo gate refuses a command.

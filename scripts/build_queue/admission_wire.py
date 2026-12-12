@@ -473,6 +473,38 @@ class MachinePermissionRequest(CallerCode):
 
 
 @dataclass(frozen=True)
+class MachineRefusalRequest(CallerCode):
+    """A producer refuses the machine that the waiting runs of one staff member ask for (List 2760)."""
+    request_id: str
+    member: str
+    words: str
+
+
+# The resource of a run that waits for its producer's answer to a machine ask (List 2760).
+PRODUCER_RESOURCE = "producer"
+
+
+@dataclass(frozen=True)
+class MachineAsk:
+    """A run that asks for a machine waits for its producer's answer: allow-machine or refuse-machine (List 2760).
+
+    The queue sends the producer one urgent message per ask. A run that ends takes its ask away.
+    """
+    episode: str
+    member_id: str
+    member: str
+    producer: str
+    machines: tuple[str, ...]
+    command: tuple[str, ...]
+    owner: RunIdentity
+    asked_at: float
+
+    def line(self) -> str:
+        """The wait line in nate's words (bob's answer 5)."""
+        return f"{self.member} asks for a machine: {', '.join(self.machines)}. Waits for producer {self.producer}."
+
+
+@dataclass(frozen=True)
 class MachinePinRequest(CallerCode):
     """verify.sh asks which machine a producer pinned the caller's next run to (List 2602)."""
     request_id: str
@@ -655,6 +687,13 @@ NAMED_MACHINES_RULE = "You may not ask for a machine; only a producer can author
 @dataclass(frozen=True)
 class Ok:
     """The reply confirms that the request succeeded."""
+
+
+@dataclass(frozen=True)
+class MachineRefused:
+    """The reply names the member and the count of waiting runs that the refusal ends."""
+    member: str
+    runs: int
 
 
 @dataclass(frozen=True)
@@ -920,12 +959,12 @@ Request = (VerifyRunSlotRequest | ServiceEstimateRequest | AdmitRequest | Launch
            | ReleaseRequest | WidthRequest | ParentGateTargets | ViewRequest
            | BuildHistoryRequest | ExplainRequest | MineRequest | PrioritySetRequest | PriorityClearRequest
            | QueueMoveRequest | QueueUndoRequest | KeptPlaceEndRequest | ServiceReloadRequest | RunWithdrawRequest
-           | MachinePermissionRequest | MachinePinRequest | TokenWaitRequest | EndStepPlanRequest
+           | MachinePermissionRequest | MachineRefusalRequest | MachinePinRequest | TokenWaitRequest | EndStepPlanRequest
            | PlacementRequest | PlacementStatusRequest | ClaimFailure | ConsumePermission | ExecutionReport
            | SettlementRequest | PrerequisiteReport | CancelPlacement)
 
 Reply = (VerifyRunSlotWaiting
-         | Wait | RunnerAdmitted | Admitted | LaunchAdmitted | Refused | Ok | MachinePermissionGranted | MachinePin | BuildHistoryReply
+         | Wait | RunnerAdmitted | Admitted | LaunchAdmitted | Refused | Ok | MachinePermissionGranted | MachineRefused | MachinePin | BuildHistoryReply
          | PlacementWait | Assignment | LocalPlacementGranted | FirstAuthorization | DispatchStatus | PlacementStatusReply
          | QueueMoved | QueueMoveConflict)
 
@@ -938,7 +977,8 @@ _REQUESTS: dict[str, type] = {
     "build_history": BuildHistoryRequest, "mine": MineRequest,
     "queue_move": QueueMoveRequest, "queue_undo": QueueUndoRequest, "kept_place_end": KeptPlaceEndRequest,
     "service_reload": ServiceReloadRequest, "run_withdraw": RunWithdrawRequest,
-    "machine_permission": MachinePermissionRequest, "machine_pin": MachinePinRequest,
+    "machine_permission": MachinePermissionRequest, "machine_refusal": MachineRefusalRequest,
+    "machine_pin": MachinePinRequest,
     "end_step_plan": EndStepPlanRequest,
     "priority_set": PrioritySetRequest, "priority_clear": PriorityClearRequest, "token_wait": TokenWaitRequest,
     "placement": PlacementRequest, "placement_status": PlacementStatusRequest, "claim_failure": ClaimFailure,
@@ -951,7 +991,8 @@ REPLY_TYPES: dict[str, type] = {
     "wait": Wait, "runner_admitted": RunnerAdmitted, "admitted": Admitted, "launch_admitted": LaunchAdmitted,
     "queue_moved": QueueMoved, "queue_move_conflict": QueueMoveConflict,
     "build_history": BuildHistoryReply, "refused": Refused, "ok": Ok,
-    "machine_permission_granted": MachinePermissionGranted, "machine_pin": MachinePin,
+    "machine_permission_granted": MachinePermissionGranted, "machine_refused": MachineRefused,
+    "machine_pin": MachinePin,
     "placement_wait": PlacementWait, "assignment": Assignment,
     "first_authorization": FirstAuthorization, "dispatch_status": DispatchStatus,
     "local_placement_granted": LocalPlacementGranted, "placement_status": PlacementStatusReply,

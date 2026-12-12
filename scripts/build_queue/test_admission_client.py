@@ -41,6 +41,7 @@ from typing import cast, override
 from scripts.lib import conf, limit_stops
 from scripts.build_queue import admission_client as client, admission_protocol as wire
 from scripts.build_queue import queue_place as shell_place
+from scripts.build_queue.admission_wire import PRODUCER_RESOURCE
 from scripts.build_targets import target_config
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.mac_test import mac_test, claim_state
@@ -133,6 +134,15 @@ class ClientTests(unittest.TestCase):
             "waiting for natedev: blocked; AWS claude_commands: 9 of 8",
             "waiting for natedev: blocked",
         ])
+
+    def test_a_machine_ask_shows_its_line(self) -> None:
+        # List 2760: the run waits for its producer and shows who it waits for.
+        line = "verify asks for a machine: mac. Waits for producer bob."
+        with redirect_stderr(io.StringIO()) as terminal, mock.patch.object(terminal, "isatty", return_value=False):
+            output = client.WaitOutput(local_reason="")
+            output.resource_wait(wire.PlacementResourceWait(PRODUCER_RESOURCE, line))
+            output.resource_wait(wire.PlacementResourceWait(PRODUCER_RESOURCE, line))
+        self.assertEqual(terminal.getvalue(), line + "\n")
 
     def test_a_finished_mac_busy_wait_closes_its_terminal_line(self) -> None:
         for left in (False, True):

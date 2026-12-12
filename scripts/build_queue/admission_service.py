@@ -480,16 +480,18 @@ class SourceAlertJob:
 class AdmissionAlertSend:
     """Track the bounded sender without waiting for the ledger update."""
 
-    def __init__(self, launch_gate: offload.CaptureLaunchGate) -> None:
+    def __init__(self, launch_gate: offload.CaptureLaunchGate, *, urgent: bool = False) -> None:
         self.launch_gate: offload.CaptureLaunchGate = launch_gate
         self.active: threading.Lock = threading.Lock()
+        self.urgent: bool = urgent
 
     def send(self, recipient: str, message: str, once_key: str = "") -> bool:
         token = _ALERT_SEND.set(self)
         try:
-            if once_key:
-                return send_admission_alert(recipient, message, once_key=once_key)
-            return send_admission_alert(recipient, message)
+            if self.urgent:
+                return send_admission_alert(recipient, message, once_key=once_key, urgent=True)
+            # A plain alert keeps the call that the alert tests patch.
+            return send_admission_alert(recipient, message, once_key=once_key)
         finally:
             _ALERT_SEND.reset(token)
 
@@ -535,14 +537,14 @@ NO_CLIENT_ALERT = 67
 NO_CLIENT_REFRESH_TIMES = 2
 
 
-def send_admission_alert(recipient: str, message: str, *, once_key: str = "") -> bool:
-    """Send an alert outside the admission pass."""
+def send_admission_alert(recipient: str, message: str, *, once_key: str = "", urgent: bool = False) -> bool:
+    """Send an alert outside the admission pass; an urgent alert is a due-time send (List 2760)."""
     from scripts.message import send_budget, send_result
     from scripts.message.session_send import session_send_argv
 
     try:
         settings = conf.read("lint")
-        command = session_send_argv(recipient, sender="build-admission", lint_settings=settings, once_key=once_key, urgent=False)
+        command = session_send_argv(recipient, sender="build-admission", lint_settings=settings, once_key=once_key, urgent=urgent)
         result = run_admission_sender(command, message=message,
                                       timeout=send_budget.seconds(settings.number("sweep_sender_timeout_seconds")))
         if result.returncode in (send_result.EXIT["sent"], send_result.EXIT["queued"]):
@@ -1495,6 +1497,9 @@ class ServiceState:
     planned_slots: dict[str, records.BetweenStepsSlot] = field(default_factory=dict, kw_only=True)
     ended_step_plans: dict[str, wire.RunIdentity] = field(default_factory=dict, kw_only=True)
     machine_permissions: dict[str, wire.MachinePermission] = field(default_factory=dict, kw_only=True)
+    # The runs that ask for a machine and wait for the producer, and the producer refusals that they have not read (List 2760).
+    machine_asks: dict[str, wire.MachineAsk] = field(default_factory=dict, kw_only=True)
+    machine_refusals: dict[str, str] = field(default_factory=dict, kw_only=True)
     run_steps: dict[str, wire.RunSteps] = field(default_factory=dict, kw_only=True)
     # The hex digest of the bytes of each episode's first send; a reload keeps the repeat-send check (bob 00:54, point 3).
     placement_request_digests: dict[str, str] = field(default_factory=dict, kw_only=True)
@@ -3183,6 +3188,14 @@ def row_line_name(row: records.Waiter) -> str:
     return codec.wait_line_name(row.get("unit", ""), row.get("session_name", ""), row.get("folder", ""), what)
 
 
+def _member_producer(member_id: str) -> staff.StaffRow | None:
+    """The producer of a staff row's production: the producer map row or the producer on its owner chain (List 2760)."""
+    from scripts.production import producer_map
+
+    found = producer_map.producer_for(staff.StaffId(member_id), staff.local_snapshot())
+    return found.producer if isinstance(found, producer_map.MappedProducer) else None
+
+
 def _staff_member(reference: str) -> staff.StaffRow | None:
     """The staff row that a staff id, a current session id or one exact name gives (List 2602)."""
     row = staff.local_snapshot().resolve_member_reference(reference)
@@ -3266,6 +3279,7 @@ class AdmissionServer:
                  scaler_reader: ScalerReader | None = None,
                  caller_role: Callable[[int], named_machines.CallerRole] | None = None,
                  member_row: Callable[[str], staff.StaffRow | None] | None = None,
+                 member_producer: Callable[[str], staff.StaffRow | None] | None = None,
                  linux_only_after_mac: Callable[[str, placement.PlacementConstraints], bool] | None = None) -> None:
         from scripts.mac_test import offload
 
@@ -3286,6 +3300,9 @@ class AdmissionServer:
         # List 2602: the staff row that a producer names to hold a machine permission.
         self.member_row: Callable[[str], staff.StaffRow | None] = (member_row if member_row is not None
             else _staff_member)
+        # List 2760: the producer that a staff row's machine ask goes to.
+        self.member_producer: Callable[[str], staff.StaffRow | None] = (member_producer if member_producer is not None
+            else _member_producer)
         # List 2602: the queue's own natedev-coverage check, which proves a Linux-only step after a Mac step.
         self.linux_only_after_mac: Callable[[str, placement.PlacementConstraints], bool] = (
             linux_only_after_mac if linux_only_after_mac is not None else _linux_only_after_mac)
@@ -3377,6 +3394,8 @@ class AdmissionServer:
         self.no_client_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
         # List 2602: the producer hears when a pinned run stops at the permission's end.
         self.pin_end_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
+        # List 2760: the producer hears each machine ask at once.
+        self.machine_ask_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate, urgent=True)
         # The notices sent for runs whose clients are still stopped; send.py keeps each key across restarts.
         self.no_client_notices: set[str] = set()
         self.reading_alert_needs_clear: bool = True
@@ -3390,6 +3409,9 @@ class AdmissionServer:
         self.ended_step_plans: dict[str, wire.RunIdentity] = {}
         # List 2602: producer permissions to name machines, by the staff id that holds each one.
         self.machine_permissions: dict[str, wire.MachinePermission] = {}
+        # List 2760: the runs that ask for a machine, and the producer refusals that the runs have not read.
+        self.machine_asks: dict[str, wire.MachineAsk] = {}
+        self.machine_refusals: dict[str, str] = {}
         # List 2602: the completed steps of each live run, which prove a step fact.
         self.run_steps: dict[str, wire.RunSteps] = {}
         self.progress_history: progress.ProfileHistory = progress.ProfileHistory(state_dir / "progress_profiles")
@@ -3527,6 +3549,8 @@ class AdmissionServer:
             self.ended_step_plans = {key: run for key, run in state.ended_step_plans.items() if self._run_alive(run)}
             self.machine_permissions = {key: permission for key, permission in state.machine_permissions.items()
                                         if not isinstance(permission.run, wire.RunIdentity) or self._run_alive(permission.run)}
+            self.machine_asks = dict(state.machine_asks)
+            self.machine_refusals = dict(state.machine_refusals)
             self.run_steps = {key: steps for key, steps in state.run_steps.items() if self._run_alive(steps.run)}
             self.held_places = state.held_places
             self.verify_run_slots = saved_verify_run_slots(state)
@@ -3742,7 +3766,8 @@ class AdmissionServer:
             mac_outages=self.mac_outages, pending_guest_cleanup_actions=tuple(sorted(self.pending_guest_cleanup_actions)),
             remote_verify_slots=self.remote_verify_slots,
             planned_slots=self.planned_slots, ended_step_plans=self.ended_step_plans,
-            machine_permissions=self.machine_permissions, run_steps=self.run_steps,
+            machine_permissions=self.machine_permissions, machine_asks=self.machine_asks,
+            machine_refusals=self.machine_refusals, run_steps=self.run_steps,
             placement_request_digests=self.placement_request_digests)
         encodings: dict[tuple[str, str], DurableRecordEncoding] = {}
         changed = False
@@ -10117,11 +10142,12 @@ done
             self._publish_replies(self._project_replies(self._full_queue_order(self._ranked_waiters())))
         return [self._placement_status(assignment, check_lifetime=False)]
 
-    def _machine_rule(self, request: wire.Request, connection: Connection | NoConnection) -> wire.Request | wire.Refused:
+    def _machine_rule(self, request: wire.Request, connection: Connection | NoConnection
+                      ) -> wire.Request | wire.Refused | wire.PlacementWait:
         """Only a producer, or a producer's permission, puts a run on one machine (List 2602).
 
-        A run that asks for a machine is refused unless the peer's process chain proves a producer session,
-        or the caller's run holds a permission for that machine. A permitted run is pinned even when it asks for nothing.
+        A run that asks for a machine waits for its producer unless the peer's process chain proves a producer session,
+        or the caller's run holds a permission for that machine (List 2760). A permitted run is pinned even when it asks for nothing.
         """
         if isinstance(connection, NoConnection) or not isinstance(request, (wire.PlacementRequest, wire.AdmitRequest)):
             return request
@@ -10161,7 +10187,12 @@ done
         permitted = (permission is not None and set(machines) <= {permission.machine}
                      and (fact is None or named_machines.fact_machine(fact) == permission.machine))
         if machines and not permitted:
+            if isinstance(request, wire.PlacementRequest):
+                return self._ask_producer(request, machines, role)
             return wire.Refused(named_machines.refusal(machines, role))
+        if placing is not None and self.machine_asks.pop(placing.episode, None) is not None:
+            # The producer's permission answers the ask.
+            self.persist()
         if unreadable and permission is None:
             return wire.Refused(named_machines.unreadable_refusal(unreadable, role))
         if fact is not None and not permitted and isinstance(request, wire.PlacementRequest):
@@ -10180,6 +10211,89 @@ done
             # Only a request that the rule lets through takes the permission.
             self._take_permission(role.member_id, request.run, permission)
         return ruled
+
+    def _ask_producer(self, request: wire.PlacementRequest, machines: tuple[str, ...],
+                      role: named_machines.NotProducer) -> wire.PlacementWait | wire.Refused:
+        """The run waits for its producer's answer; the producer gets one urgent message per ask (List 2760).
+
+        allow-machine lets the next send of the run through. refuse-machine ends the run with the producer's reason.
+        """
+        self._prune_machine_asks()
+        refusal = self.machine_refusals.pop(request.episode, None)
+        if refusal is not None:
+            _ = self.machine_asks.pop(request.episode, None)
+            self.persist()
+            return wire.Refused(refusal)
+        ask = self.machine_asks.get(request.episode)
+        if ask is None or ask.machines != machines:
+            if not role.member_id:
+                # No staff row is proved for the caller, so the queue has no producer to ask.
+                return wire.Refused(named_machines.refusal(machines, role))
+            member, producer = self.member_row(role.member_id), self.member_producer(role.member_id)
+            if member is None or producer is None:
+                return wire.Refused(named_machines.refusal(machines, role) + " The queue finds no producer to ask.")
+            ask = wire.MachineAsk(request.episode, role.member_id, member.name, producer.name, machines,
+                                  request.constraints.command, wire.RunIdentity(request.owner.pid, request.owner.start_time),
+                                  self.clock.now())
+            self.machine_asks[request.episode] = ask
+            self.persist()
+            print(f"memory admission: {ask.line()}", file=sys.stderr, flush=True)
+            self._send_machine_ask(ask, request.run)
+        return wire.PlacementWait(request.episode, request.since, 0, (),
+                                  wait=wire.PlacementResourceWait(status_wire.PRODUCER_RESOURCE, ask.line()))
+
+    def _send_machine_ask(self, ask: wire.MachineAsk, run: wire.RunIdentity | wire.NoRun) -> None:
+        """One urgent message to the producer, outside the request; send.py keeps the once key across restarts."""
+        run_words = f"run {run.pid}" if isinstance(run, wire.RunIdentity) else "a step outside a run"
+        message = (f"Build queue: {ask.line()}\n"
+                   + f"Command: {shlex.join(ask.command)} ({run_words}).\n"
+                   + f"Allow: admission_client.py allow-machine {ask.member} {ask.machines[0]} --until <time> \"<reason>\"\n"
+                   + f"Refuse: admission_client.py refuse-machine {ask.member} \"<reason>\"")
+        try:
+            thread = threading.Thread(target=self.machine_ask_send.send,
+                                      args=(ask.producer, message, f"machine-ask-{ask.episode}"),
+                                      name="admission-machine-ask", daemon=True)
+            thread.start()
+        except RuntimeError as error:
+            print(f"memory admission: cannot send the machine ask: {error}", file=sys.stderr)
+
+    def _prune_machine_asks(self) -> None:
+        """A run that ends takes its ask and its unread refusal away."""
+        ended = [episode for episode, ask in self.machine_asks.items() if not self._run_alive(ask.owner)]
+        for episode in ended:
+            del self.machine_asks[episode]
+            _ = self.machine_refusals.pop(episode, None)
+        if ended:
+            self.persist()
+
+    def _refuse_machine(self, request: wire.MachineRefusalRequest,
+                        connection: Connection | NoConnection) -> wire.MachineRefused | wire.Refused:
+        """A producer ends the waiting asks of one staff member with its reason (List 2760)."""
+        words = request.words.strip()
+        if not words:
+            return wire.Refused("a machine refusal needs the staff member and the reason in words")
+        if isinstance(connection, NoConnection):
+            return wire.Refused("a machine refusal needs a local connection")
+        role = self.caller_role(_peer_pid(connection))
+        if isinstance(role, named_machines.NotProducer):
+            return wire.Refused(f"only a producer can refuse a machine; the caller is {role.reason}")
+        try:
+            row = self.member_row(request.member)
+        except staff.StaffUnreadable as error:
+            return wire.Refused(f"the staff record cannot be read, so nothing was refused: {error}")
+        if row is None:
+            return wire.Refused(f"no one staff member is named {request.member}")
+        self._prune_machine_asks()
+        holder = named_machines.permission_holder(row)
+        asks = [ask for ask in self.machine_asks.values() if ask.member_id == holder]
+        if not asks:
+            return wire.Refused(f"no waiting run of {row.name} asks for a machine")
+        for ask in asks:
+            self.machine_refusals[ask.episode] = f"producer {role.name} refused the machine for {ask.member}: {words}"
+        print(f"memory admission: producer {role.name} refuses the machine for {row.name}: {words}",
+              file=sys.stderr, flush=True)
+        self.persist()
+        return wire.MachineRefused(row.name, len(asks))
 
     def _repeat_send(self, request: wire.PlacementRequest, connection: Connection | NoConnection) -> bool:
         """True when the caller sends again the same bytes that the service kept at the episode's first send."""
@@ -10419,7 +10533,7 @@ done
             return "ending a kept place requires the service account"
         if isinstance(request, wire.ServiceReloadRequest):
             return "a service reload requires the service account"
-        if isinstance(request, wire.MachinePermissionRequest):
+        if isinstance(request, (wire.MachinePermissionRequest, wire.MachineRefusalRequest)):
             return "a machine permission requires the service account"
         if isinstance(request, wire.RunWithdrawRequest):
             return "a run withdraw requires the service account"
@@ -10621,7 +10735,7 @@ done
         if refusal:
             return [wire.Refused(refusal)]
         ruled = self._machine_rule(request, connection)
-        if isinstance(ruled, wire.Refused):
+        if isinstance(ruled, (wire.Refused, wire.PlacementWait)):
             return [ruled]
         request = ruled
         if isinstance(request, wire.MachinePinRequest):
@@ -10712,6 +10826,8 @@ done
             return [self._request_reload(request, connection)]
         if isinstance(request, wire.MachinePermissionRequest):
             return [self._grant_machine_permission(request, connection)]
+        if isinstance(request, wire.MachineRefusalRequest):
+            return [self._refuse_machine(request, connection)]
         if isinstance(request, wire.RunWithdrawRequest):
             return self._withdraw_run(request)
         if isinstance(request, wire.EndStepPlanRequest):

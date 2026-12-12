@@ -73,6 +73,15 @@ The record must be in the `detached_runs` folder of that staff row's open run. A
 A Codex process on the chain, a unit or showrunner session, no session, or an unreadable staff record or session registry gets one refusal line.
 A failed read refuses only that request; the service keeps serving.
 The refusal starts with "You may not ask for a machine; only a producer can authorize a named machine." and then names the machines and the caller.
+A placement request from a caller with a staff row gets no refusal: the run waits for the producer of that row (List 2760).
+- The client and the service log show the wait line "<member> asks for a machine: <machine>. Waits for producer <name>.".
+- The producer gets one `--urgent` message with the member, the machines, the command, the run and two answers.
+- `allow-machine` gives the permission. The next send of the waiting run takes it.
+- `admission_client.py refuse-machine <member> "<reason>"` ends each waiting run of that member with the producer's reason.
+- One ask covers all the machines of the run. A resend of the run sends no second message.
+- A run that ends takes its ask away. The asks and the refusals stay in the service state across a restart.
+- A caller with no staff row, or with no producer, keeps the refusal. The second refusal adds "The queue finds no producer to ask.".
+- The wait has no time limit.
 A producer can pin the next run of one staff member to one machine: `admission_client.py allow-machine <member> <machine> --until <time> "<reason>"` (List 2602).
 `<member>` is a staff name, staff id or session id.
 `--until` is `HH:MM` today or `YYYY-MM-DD HH:MM`, in the user's zone. A past time is refused. The reply prints the date.

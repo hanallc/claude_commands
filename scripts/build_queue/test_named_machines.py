@@ -24,7 +24,7 @@ from scripts.build_queue import admission_service as service
 from scripts.build_queue import admission_protocol as wire
 from scripts.build_queue import execution_identity, named_machines, placement
 from scripts.build_queue.admission_test_support import AdmissionFixture
-from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE
+from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE, PRODUCER_RESOURCE
 from scripts.build_queue.placement_test_support import (PlacementFixture, assignment_for, authorize_mac, placement_request,
                                                         publish_candidate)
 from scripts.build_queue.queue_fixture import write_process
@@ -896,7 +896,8 @@ class MachinePermissionTests(unittest.TestCase):
         with redirect_stderr(io.StringIO()):
             self.assertEqual(named_refusals(self.case.replies(self.case.request(caller_supplied=True, names=("mac",)))), [])
             self.assertEqual(named_refusals(self.case.replies(self.case.request(caller_supplied=True, names=("natedev",)))),
-                             [REFUSAL_HEAD + "This run asks for natedev, and the caller is the showrunner builds."])
+                             [REFUSAL_HEAD + "This run asks for natedev, and the caller is the showrunner builds."
+                              + " The queue finds no producer to ask."])
 
     def test_an_unused_permission_ends_at_its_time(self) -> None:
         _ = self.allow()
@@ -1096,6 +1097,127 @@ class FailedPinTests(unittest.TestCase):
                 placement.AttemptDeclined("the Mac is busy"), placement.DispatchPathSettled()))
         self.assertEqual(fixture.server.machine_permissions, {"unit-id": permission})
         self.assertEqual(sent, [])
+
+
+class MachineAskTests(unittest.TestCase):
+    """List 2760: a run that asks for a machine with no permission waits for its producer's answer."""
+
+    unit: staff.StaffRow = staff_row("unit", "verify", UNIT_SESSION)
+    producer: staff.StaffRow = staff_row("producer", "bob", PRODUCER_SESSION)
+    line: str = "verify asks for a machine: mac. Waits for producer bob."
+
+    @cached_property
+    def sent(self) -> list[tuple[str, str, str, bool]]:
+        return []
+
+    @cached_property
+    def delivered(self) -> threading.Event:
+        return threading.Event()
+
+    @cached_property
+    def case(self) -> ServiceCase:
+        case = ServiceCase(self.enterContext(AdmissionFixture()))
+        case.fixture.member_row = lambda reference: self.unit if reference in ("verify", str(self.unit.id)) else None
+        case.fixture.member_producer = lambda member_id: self.producer if member_id == str(self.unit.id) else None
+        # The steps ask for no machine through the configuration: the queue's reading is empty.
+        _ = self.enterContext(mock.patch.object(build_targets, "current_fixed_eligibility", return_value={}))
+
+        def send(recipient: str, message: str, *, once_key: str = "", urgent: bool = False) -> bool:
+            self.sent.append((recipient, message, once_key, urgent))
+            self.delivered.set()
+            return True
+
+        _ = self.enterContext(mock.patch.object(service, "send_admission_alert", send))
+        _ = self.enterContext(redirect_stderr(io.StringIO()))
+        return case
+
+    def as_unit(self) -> None:
+        self.case.role_for(named_machines.NotProducer("the unit verify", str(self.unit.id)))
+
+    def as_producer(self) -> None:
+        self.case.role_for(named_machines.ProducerCaller("bob"))
+
+    def ask(self) -> tuple[wire.PlacementRequest, list[wire.Reply]]:
+        self.as_unit()
+        request = self.case.request(names=None, asked=("mac",))
+        return request, self.case.replies(request)
+
+    def waits(self, request: wire.PlacementRequest) -> list[wire.Reply]:
+        return [wire.PlacementWait(request.episode, request.since, 0, (),
+                                   wait=wire.PlacementResourceWait(PRODUCER_RESOURCE, self.line))]
+
+    def call(self, request: wire.Request) -> list[wire.Reply]:
+        peer, other = socket.socketpair()
+        with peer, other:
+            return self.case.fixture.server.handle_request(request, service.Connection(peer))
+
+    def refuse(self, member: str = "verify", words: str = "the Mac holds the shots") -> list[wire.Reply]:
+        return self.call(wire.MachineRefusalRequest(uuid.uuid4().hex, member, words))
+
+    def test_the_run_waits_and_the_producer_gets_one_urgent_message(self) -> None:
+        request, replies = self.ask()
+        self.assertEqual(replies, self.waits(request))
+        self.assertTrue(self.delivered.wait(TEST_HANG_GUARD_SECS))
+        self.assertEqual(self.case.replies(request), self.waits(request), "a resend waits with no second message")
+        recipient, message, once_key, urgent = self.sent[0]
+        self.assertEqual((len(self.sent), recipient, once_key, urgent), (1, "bob", f"machine-ask-{request.episode}", True))
+        self.assertIn(self.line, message)
+        self.assertIn("Command: cargo nextest run", message)
+        self.assertIn('Allow: admission_client.py allow-machine verify mac --until <time> "<reason>"', message)
+        self.assertIn('Refuse: admission_client.py refuse-machine verify "<reason>"', message)
+
+    def test_the_ask_survives_a_service_restart(self) -> None:
+        request, _ = self.ask()
+        self.case.fixture.restart()
+        self.as_unit()
+        self.assertEqual(self.case.replies(request), self.waits(request))
+        self.assertEqual(list(self.case.fixture.server.machine_asks), [request.episode])
+
+    def test_a_permission_lets_the_next_send_through(self) -> None:
+        request, _ = self.ask()
+        self.as_producer()
+        until = self.case.fixture.clock.now() + 3600
+        self.assertEqual(self.call(wire.MachinePermissionRequest(uuid.uuid4().hex, "verify", "mac", until, "proof")),
+                         [wire.MachinePermissionGranted("verify", "mac", until)])
+        self.as_unit()
+        replies = self.case.replies(request)
+        self.assertEqual(named_refusals(replies), [])
+        self.assertNotIn(self.waits(request)[0], replies)
+        self.assertEqual(self.case.fixture.server.machine_asks, {})
+
+    def test_a_refusal_ends_the_waiting_run_with_the_producer_reason(self) -> None:
+        request, _ = self.ask()
+        self.as_producer()
+        self.assertEqual(self.refuse(), [wire.MachineRefused("verify", 1)])
+        self.as_unit()
+        self.assertEqual(self.case.replies(request), [wire.Refused(
+            "producer bob refused the machine for verify: the Mac holds the shots")])
+        self.assertEqual((self.case.fixture.server.machine_asks, self.case.fixture.server.machine_refusals), ({}, {}))
+
+    def test_only_a_producer_refuses_and_only_a_waiting_ask(self) -> None:
+        self.as_producer()
+        self.assertEqual(self.refuse(), [wire.Refused("no waiting run of verify asks for a machine")])
+        self.assertEqual(self.refuse(member="nobody"), [wire.Refused("no one staff member is named nobody")])
+        self.assertEqual(self.refuse(words=" "), [wire.Refused(
+            "a machine refusal needs the staff member and the reason in words")])
+        _ = self.ask()
+        self.assertEqual(self.refuse(), [wire.Refused(
+            "only a producer can refuse a machine; the caller is the unit verify")])
+
+    def test_a_run_that_ends_takes_its_ask_away(self) -> None:
+        request, _ = self.ask()
+        self.as_producer()
+        with mock.patch.object(self.case.fixture.server, "_live", return_value=False):
+            self.assertEqual(self.refuse(), [wire.Refused("no waiting run of verify asks for a machine")])
+        self.assertEqual(self.case.fixture.server.machine_asks, {})
+        self.assertNotIn(request.episode, self.case.fixture.server.machine_refusals)
+
+    def test_a_caller_with_no_producer_keeps_the_refusal(self) -> None:
+        self.case.fixture.member_producer = lambda member_id: None
+        _, replies = self.ask()
+        self.assertEqual(replies, [wire.Refused(REFUSAL_HEAD + "This run asks for mac, and the caller is the unit verify."
+                                                + " The queue finds no producer to ask.")])
+        self.assertEqual((self.sent, self.case.fixture.server.machine_asks), ([], {}))
 
 
 class PermissionEndTests(unittest.TestCase):
