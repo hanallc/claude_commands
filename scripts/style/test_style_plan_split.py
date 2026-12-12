@@ -700,11 +700,11 @@ class RefillRecordingTests(unittest.TestCase):
 from scripts.production.staff_test_support import StaffTestCase
 from scripts.style import unit_files
 
-from scripts.style.style_reader_test_support import oracle_reader
+from scripts.style.style_reader_test_support import python_reader
 
 
 def setUpModule() -> None:
-    _ = unittest.enterModuleContext(oracle_reader())
+    _ = unittest.enterModuleContext(python_reader())
 
 
 class BranchFileLocationTests(StaffTestCase):

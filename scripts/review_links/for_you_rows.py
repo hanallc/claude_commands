@@ -1,13 +1,16 @@
 """Describe For you cards and their displayed requests."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, tzinfo
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from scripts.for_you.action import ActionListItem, NoActionListItem, WordDecision
-from scripts.production import staff, update_registration
+from scripts.production import staff
 from scripts.rebuild import need
+
+if TYPE_CHECKING:
+    from scripts.production.update_registration import RefusalCard, StudioFilingReason
 
 
 @dataclass(frozen=True)
@@ -56,6 +59,13 @@ class ActionRequesterName:
 
 
 @dataclass(frozen=True)
+class RefusalAnswerDelivery:
+    """A saved answer with an active Studio delivery."""
+
+    error: str | None = None
+
+
+@dataclass(frozen=True)
 class ForYouRow:
     """One action card or one machine card with its open rebuild requests."""
 
@@ -83,9 +93,11 @@ class ForYouRow:
     item: ActionListItem | NoActionListItem = NoActionListItem.ABSENT
     requester_chain: tuple[ActionRequesterName, ...] = ()
     question_href: str = ""
-    studio_filing_error: update_registration.StudioFilingReason = update_registration.StudioFilingReason.NONE
     refusal_episode: str = ""
     filing_failures: int = 0
+    studio_filing_error: StudioFilingReason | None = field(default=None, kw_only=True)
+    refusal: RefusalCard | None = field(default=None, kw_only=True)
+    refusal_delivery: RefusalAnswerDelivery | None = field(default=None, kw_only=True)
 
     @property
     def is_question_card(self) -> bool:

@@ -638,6 +638,8 @@ Omit the inner `--repo` option or use `--repo .` or `--repo '{tree}'` to select 
 `gate-step` replaces `{tree}` with the prepared checkout path before validation and launch.
 The early check resolves only the named module paths in the snapshot.
 A standalone named run on natedev waits for the build hold to clear and takes one local admission reservation.
+The queue names a verified pre-merge test `pre-merge test`.
+The direct checkpoint command can still merge and push its branch.
 A named run on natedev uses the build hold exemption for the unit in `lanes.exempt_unit`.
 A named run on natedev uses a live ancestor's reservation when they share the admission queue or CPU pool.
 It reads the reservation from the state folder in the grant and checks that release has not started.
@@ -874,7 +876,7 @@ The gate caps each diagnostic line at 512 bytes.
 **Daily type check.** `copies.py basedpyright --repo DIR --production <showrunner> [--branch B]` type checks `origin/B` through the queue. The default branch is `main`.
 The `claude-nightly.service` job runs this command on `main` at 03:00.
 It fetches `origin/B` with no credential prompt.
-It runs `./scripts/lib/py scripts/production/gate.py --types-only --merge-branch B --production <showrunner>` in a copy of that commit.
+It runs `./scripts/lib/py scripts/production/gate.py --types-only --nightly-report --merge-branch B --production <showrunner>` in a copy of that commit.
 The copy's own gate script lets the queue place the run on AWS.
 The copy owner is the configured `owner.nightly`.
 `gate.py --types-only` runs basedpyright over `NIGHTLY_TYPE_DIRS` and starts no test module.
@@ -890,9 +892,9 @@ Other AWS gate runs check types on natedev, as before.
 When an AWS box returns no type check (no tools, a failed install, or an unread natedev version), natedev runs it after the box result.
 The Mac Linux guest refuses the run when it cannot install the type checker, for example when `type_checker_heap_mib` is not usable.
 A successful type check sends no result push.
-The gate sends type diagnostics to the author units and a failure notice to the production owner.
+With `--nightly-report`, the gate sends type diagnostics to the author units and a failure notice to the production owner.
 A type-only failure leaves the full-required marker as it is.
-A run with no result follows the `nightly.not_run` rules above.
+A run with `--nightly-report` that gives no result follows the `nightly.not_run` rules above.
 The owner notice names the job, the error line and the log place.
 The log place is `journalctl [--user] -u <service>` from `/proc/self/cgroup`, or the process id outside a service.
 These runs have no result: a failed fetch, a refused or failed copy, a refused placement, a gate failure before the check ends, and a placement exit.
@@ -901,7 +903,8 @@ The queue reads the gate job of the `copies.py basedpyright` owner as its gate c
 The notice names the files and gives a `basedpyright` command.
 When the file list exceeds 512 bytes, the notice shows part of the list and gives the command for all of `scripts`.
 The notice to the production owner also shows up to 20 lines from the list of author units and their diagnostics.
-Only a failed type check on `main` from `claude-nightly.service` creates a row in `${GATE_STATE_DIR:-~/.local/state/gate}/nightly-red/<id>.json`.
+The gate saves a nightly red row for a failed type check on `main` with `--nightly-report` in `claude-nightly.service`.
+It saves the row in `${GATE_STATE_DIR:-~/.local/state/gate}/nightly-red/<id>.json`.
 The record stores the branch, tree, finish time, failure lines, receipt time, assignment, push state, and last owner alert.
 The receipt time records successful delivery to the production owner.
 When all diagnostics reach their authors, the gate assigns the result to the unit with the most diagnostics.
@@ -911,8 +914,10 @@ The command accepts a unit director of any production.
 `UNIT` accepts the staff ID, a `<production>/<unit>` path, or the name of an sdlc unit.
 The command confirms receipt if the original notice has no delivery confirmation.
 An assignment prevents any future push for that result.
-`gate.py nightly-check` sends one `nightly.result` push for each failure that stays unassigned through the assignment window.
-The push shows the title `Nightly check failed`.
+`gate.py nightly-check` sends one `nightly.unassigned` push for each failure that stays unassigned through the assignment window.
+The push shows the title `Nightly check failed: no fix assigned`.
+The push gives the assignment window, the type result, and the tests result.
+The tests result says `not part of this check`.
 The check processes due pushes before it alerts the production owner about unassigned results.
 The alert repeats once in each later deadline window until the fix is assigned.
 `nightly_assign_minutes=30` sets that window in `config/gate.conf`.
@@ -1352,6 +1357,8 @@ The text entry uses the line of the commit, or "No visible change: <why>", or th
 The scan reads the merges of its own run first, then the older merges.
 The scan starts no new older merge after half the publication deadline.
 It reports the number of older merges that it left for the next merge run.
+After the merges of its own run, the scan commits the lists and saves its record, then tells the merge run so.
+A deadline after that point is a warning, not a failure: the merge run finishes, and the next merge run reads the older merges.
 A review list that was not written, a failed fetch of main or an item link that was not saved fails the publication. The merge run does not finish.
 Before the push, the group stops when a saved item has no delivery record.
 A row that main got through another delivery completes only after each of its saved items has a delivery record and an entry.
@@ -1386,6 +1393,7 @@ A main check has no rows, so it cannot find such a conflict.
 Then the planner checks the new main.
 A row that failed alone on any tree in the group is a candidate after the move.
 The planner confirms each such candidate on the new main before it tests the other rows.
+A candidate that never failed alone runs first, so it can publish before main moves again.
 The split parts of the other pending rows stay, so the bisect does not start again.
 The planner uses the saved ledger when it already has the necessary test evidence.
 The subset search limit is `merge_groups.subset_run_limit`. Its default is 30.
@@ -1405,6 +1413,8 @@ A checkpoint that passes on main but fails with published changes goes back for 
 The group checks that published history does not contain a checkpoint before it returns it.
 A checkpoint with a returned ancestor stays held on that ancestor.
 A red main, a missing verdict or a search limit holds the undecided checkpoints.
+`land_queue.py return-member "<label>"` asks the claiming group to return one claimed checkpoint.
+The group returns it after its current step and tests the other rows again.
 A filing failure holds the undecided checkpoints before publication.
 The group records a return separately from a delivery.
 
@@ -1482,6 +1492,8 @@ A failure that does not reproduce by itself leaves other merges eligible.
 A test that fails on main holds every pending row in the group.
 Release a held row only after every blocking item closes.
 A fix for an open blocking item goes ahead of ordinary rows, after fixes already in the line.
+`take-bump` takes such a red fix first, ahead of bump rows, as a bump. The row needs no `--bump` and no stop order (nate, Dec 11).
+`land_queue.py list` shows it as `red fix: next for take-bump`.
 If filing fails, hold the row and notify the merge unit.
 Retry filing on the next claim.
 

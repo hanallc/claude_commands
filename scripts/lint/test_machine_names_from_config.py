@@ -22,7 +22,7 @@ from functools import cache
 from pathlib import Path, PurePosixPath
 from typing import final
 
-from scripts.build_targets import build_targets
+from scripts.build_targets import target_config
 from scripts.lib import machines
 
 REPOSITORY = Path(__file__).resolve().parents[2]
@@ -167,7 +167,7 @@ class Place:
 
 def refused_names() -> tuple[str, ...]:
     """Read the names to refuse: the home machine, its host names, and each configured host name."""
-    home = build_targets.local_target().name
+    home = target_config.local_target().name
     names = [home]
     for workstation in machines.workstations():
         names.extend(workstation.host_names)

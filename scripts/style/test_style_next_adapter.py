@@ -30,6 +30,7 @@ from scripts.style import style_config, style_ledger, style_next_adapter, style_
 from scripts.style.ledger_test_support import LedgerTestCase, PARENT_FILE, ticket_owner_id
 from scripts.style.style_plan_test_support import StylePlanFixture
 from scripts.style.style_next_adapter import NoLedgerRevision, Observation, PresentLedgerRevision, StaleSelection
+from scripts.style.style_reader_test_support import fixed_reader
 from scripts.style.style_selection_compare_support import SelectionEffects, differences, effect_files, ledger_rows
 from scripts.style.unit_plans import AllCrates, PilotCrates
 
@@ -464,7 +465,10 @@ class FollowEffectTests(LedgerTestCase):
         assert isinstance(anchor, style_ledger.FindingAnchor)
         tip = style_reader.json_text(effect["tip"])
         expected = {self.git("rev-parse", f"{commit}:{finding.path}") for commit in (anchor.commit, tip)}
+        client = style_reader.ReaderClient(fixed_reader(self.root, "follow"))
         with (mock.patch.object(style_config, "refill_reader", return_value=style_config.ReaderSource.RUST),
+              mock.patch.dict(os.environ, {"LC_ALL": "C"}),
+              style_reader.use_client(client),
               mock.patch.object(style_reader, "read_blob_facts", wraps=style_reader.read_blob_facts) as facts,
               style_ledger.Ledger(self.repo, ledger.database) as cold):
             reading = cold.follow_declarations((rename_id,), tip, style_proposals.approved_decision)

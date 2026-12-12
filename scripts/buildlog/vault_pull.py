@@ -20,6 +20,7 @@ from scripts.buildlog.health import Machine
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib import file_lock, land_main, main_push_lock
 from scripts.lib.process_failure import failure_detail
+from scripts.lib.user_zone import shown_time
 from scripts.buildlog import store
 from scripts.buildlog import sync
 from scripts.lib import conf
@@ -131,6 +132,8 @@ class OpenOutage:
     asked: bool
     detail: str
     index_lock: ObservedIndexLock | NoIndexLockObservation = NoIndexLockObservation()
+    title: str | None = None
+    """The title of the asked question. The title shows a time in the user zone, so a zone change cannot change it."""
 
 
 @dataclass(frozen=True)
@@ -407,7 +410,7 @@ def read_state() -> VaultState:
             return VaultState(last_good, OpenOutage(
                 cause if isinstance(cause, str) and cause in STOP_CAUSES else "command_failed",
                 since, outage.get("asked") is True, detail if isinstance(detail, str) else "",
-                read_index_lock(outage.get("index_lock"))))
+                read_index_lock(outage.get("index_lock")), title if isinstance(title := outage.get("title"), str) else None))
     return VaultState(last_good, NoOutage())
 
 
@@ -418,6 +421,8 @@ def write_state(state: VaultState) -> None:
     stored_outage: dict[str, object] | None = None
     if isinstance(outage, OpenOutage):
         stored_outage = {"cause": outage.cause, "since": outage.since, "asked": outage.asked, "detail": outage.detail}
+        if outage.title is not None:
+            stored_outage["title"] = outage.title
         if isinstance(outage.index_lock, ObservedIndexLock):
             identity = outage.index_lock.identity
             stored_outage["index_lock"] = {"identity": identity.value if isinstance(identity, IndexLockIdentity) else None,
@@ -456,10 +461,10 @@ def stop_details(outcome: PullStop) -> tuple[StopCause, str, StopQuestion]:
                 "Switch to main: the sync starts again."))
         case MacUnreachable():
             return ("mac_unreachable", "natedev cannot reach the Mac for the hanadocs sync for at least 24 hours.",
-                    StopQuestion("In a terminal on the Mac, restore its network connection.", "",
+                    StopQuestion("Wake the Mac and connect it to the network.", "",
                                  ("Wake the Mac and connect it to the network. The next hourly sync retries.",
                                   "Keep the Mac offline. The Mac vault remains unchanged."),
-                                 "Wake the Mac: the sync starts again."))
+                                 "Wake the Mac: the next hourly sync starts again."))
         case VaultLocked(detail):
             return ("vault_locked", f"A Git index lock stops the hanadocs sync on the Mac. Detail: {detail}", StopQuestion(
                 "In a terminal on the Mac, examine ~/rust/hanadocs/.git/index.lock.", "",
@@ -475,9 +480,13 @@ def stop_details(outcome: PullStop) -> tuple[StopCause, str, StopQuestion]:
                                  "Repair the error: the sync starts again."))
 
 
+STOPPED_SYNC_LOSS = ("While the sync is stopped, edits in the Mac vault do not reach GitHub, "
+                     "and edits on GitHub do not reach the Mac vault.")
+
+
 def question_text(since: float) -> str:
-    opened = datetime.fromtimestamp(since, UTC)
-    return f"Hanadocs vault sync stopped, {opened.isoformat()}"
+    """The question title: the outage start in the user zone, with the zone label."""
+    return f"Hanadocs vault sync stopped, {shown_time(datetime.fromtimestamp(since, UTC), labeled=True)}"
 
 
 @dataclass(frozen=True)
@@ -540,20 +549,21 @@ def stop_message(cause: StopCause, reason: str, question: StopQuestion) -> str:
     return f"The hanadocs vault sync stopped ({cause}). {reason} Step: {question.ask}"
 
 
-def ask_question(reason: str, question: StopQuestion, since: float) -> Done | Refused:
+def ask_question(reason: str, question: StopQuestion, since: float, title: str) -> Done | Refused:
     opened = datetime.fromtimestamp(since, UTC)
-    context = f"{reason} {question.context}".strip()
+    context = " ".join(part for part in (reason, question.context, STOPPED_SYNC_LOSS) if part)
     choices = [part for choice in question.choices for part in ("--choice", choice)]
     return registration(
         "ask",
-        "--text", question_text(since), "--ask", question.ask, "--context", context, *choices,
+        "--text", title, "--ask", question.ask, "--context", context, *choices,
         "--recommend", question.recommend, "--urgency", "soon",
         "--due", (opened + timedelta(days=1)).date().isoformat(),
     )
 
 
-def withdraw_question(since: float) -> bool:
-    return isinstance(registration("withdraw", "--item", question_text(since)), Done)
+def withdraw_question(outage: OpenOutage) -> bool:
+    title = outage.title if outage.title is not None else question_text(outage.since)
+    return isinstance(registration("withdraw", "--item", title), Done)
 
 
 def vault() -> int:
@@ -591,7 +601,7 @@ def _vault_locked() -> int:
         if isinstance(outcome, (Pulled, Current)):
             write_state(VaultState(LastGoodPull(now), NoOutage()))
             description = f"buildlog vault: synced {outcome.commits} incoming commits" if isinstance(outcome, Pulled) else "buildlog vault: current"
-            if isinstance(state.outage, OpenOutage) and state.outage.asked and not withdraw_question(state.outage.since):
+            if isinstance(state.outage, OpenOutage) and state.outage.asked and not withdraw_question(state.outage):
                 description += "; the question was not withdrawn"
             print(description)
             return 0
@@ -610,11 +620,12 @@ def _vault_locked() -> int:
             if isinstance(told, Refused):
                 failures.append(f"the showrunner message failed: {told.detail}")
         if isinstance(previous, OpenOutage) and not outage.asked and not sleeping and not retrying_lock:
-            outage = replace(outage, asked=True)
+            title = question_text(outage.since)
+            outage = replace(outage, asked=True, title=title)
             write_state(replace(state, outage=outage))
-            asked = ask_question(reason, question, outage.since)
+            asked = ask_question(reason, question, outage.since, title)
             if isinstance(asked, Refused):
-                outage = replace(outage, asked=False)
+                outage = replace(outage, asked=False, title=None)
                 write_state(replace(state, outage=outage))
                 failures.append(f"the question was refused: {asked.detail}")
                 alerted = tell_owner(f"vault-ask-refused:{int(outage.since)}",
