@@ -389,6 +389,18 @@ class NativePaneSessionTests(StaffTestCase):
                     _ = herdr.native_process(998077, "codex")
                 birth.assert_not_called()
 
+    def test_observed_process_candidates_limit_one_scan_and_keep_the_pid_fallback(self) -> None:
+        placement = herdr.UnprovedHerdrPlacement("pane cannot be proved")
+        pids = frozenset({41, 42})
+        with (herdr.observation_snapshot(), herdr.observed_process_candidates(pids),
+              patch.object(herdr, "herdr_places", return_value=herdr.HerdrProcessPlacements({41: placement})) as scan,
+              patch.object(herdr, "herdr_place_of", return_value=placement) as fallback):
+            for pid in (41, 42, 42):
+                with self.assertRaisesRegex(ValueError, placement.reason):
+                    _ = herdr.native_process(pid, "codex")
+        scan.assert_called_once_with(pids)
+        fallback.assert_called_once_with(42)
+
     def test_codex_native_process_refuses_an_unheld_thread_from_environment(self) -> None:
         identity = fixture_runtime_id("unheld-thread")
         proc = self.root / "unheld-proc"

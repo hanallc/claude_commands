@@ -2054,10 +2054,12 @@ class AccountsTests(unittest.TestCase):
               patch.object(herdr.Herdr, "agents", return_value=agents) as activity,
               patch.object(process_table, "snapshot", return_value=processes) as table,
               patch.object(pane_record, "process_arguments", new=arguments),
+              patch.object(herdr, "observed_process_candidates", wraps=herdr.observed_process_candidates) as candidates,
               patch.object(herdr, "native_process", side_effect=conversations) as native):
             observed = local_codex_processes()
         activity.assert_called_once_with()
         table.assert_called_once_with()
+        candidates.assert_called_once_with(frozenset({990, 991, 992}))
         self.assertEqual(native.call_count, 3)
         self.assertEqual(observed, {"busy-thread": accounts.CodexRoleProcess(990, "busy", "start"),
                                     "idle-thread": accounts.CodexRoleProcess(991, "idle", "start"),

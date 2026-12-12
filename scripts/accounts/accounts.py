@@ -9840,6 +9840,7 @@ def _local_codex_processes() -> dict[str | int, CodexRoleProcess]:
     except (OSError, ValueError, subprocess.SubprocessError):
         observed.complete = False
         return observed
+    candidates: list[tuple[int, list[str], process_start.ProcessStart]] = []
     for process in processes.values():
         command = Path(process.command).name
         codex_candidate = command == "codex" or herdr.is_codex_process(process.arguments.split())
@@ -9856,32 +9857,35 @@ def _local_codex_processes() -> dict[str | int, CodexRoleProcess]:
             continue
         if not herdr.is_codex_process(arguments) or herdr.codex_managed_daemon(arguments):
             continue
-        observed.unreadable.add(process.pid)
-        try:
-            native = herdr.native_process(process.pid, "codex")
-            if not isinstance(native.identity, herdr.LaunchArgument):
-                observed.unreadable.remove(process.pid)
-                identity = native.current_identity
-                current = CodexRoleProcess(process.pid, activities.get(identity, "idle"), native.started)
-                if observed.setdefault(identity, current) != current:
-                    observed.duplicates.add(identity)
-                continue
-        except herdr.CodexPaneStarting:
-            pass
-        except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
+        candidates.append((process.pid, arguments, started))
+    with herdr.observed_process_candidates(frozenset(pid for pid, _, _ in candidates)):
+        for pid, arguments, started in candidates:
+            observed.unreadable.add(pid)
             try:
-                launch = herdr.codex_launch_identity(process.pid, "")
+                native = herdr.native_process(pid, "codex")
+                if not isinstance(native.identity, herdr.LaunchArgument):
+                    observed.unreadable.remove(pid)
+                    identity = native.current_identity
+                    current = CodexRoleProcess(pid, activities.get(identity, "idle"), native.started)
+                    if observed.setdefault(identity, current) != current:
+                        observed.duplicates.add(identity)
+                    continue
+            except herdr.CodexPaneStarting:
+                pass
             except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
-                continue
-            if isinstance(launch, herdr.CodexLaunchIdentityUnknown):
-                offset = 2 if Path(arguments[0]).name in {"node", "nodejs"} else 1
-                if (launch.reason.endswith(": unsupported subcommand")
-                        or arguments[offset:] in (["--help"], ["-h"], ["--version"], ["-V"])):
-                    observed.unreadable.remove(process.pid)
-            if not isinstance(launch, (herdr.LaunchArgument, herdr.StartingCodexPane)):
-                continue
-        if isinstance(started, process_start.Started):
-            observed[process.pid] = CodexRoleProcess(process.pid, "idle", started.start)
+                try:
+                    launch = herdr.codex_launch_identity(pid, "")
+                except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
+                    continue
+                if isinstance(launch, herdr.CodexLaunchIdentityUnknown):
+                    offset = 2 if Path(arguments[0]).name in {"node", "nodejs"} else 1
+                    if (launch.reason.endswith(": unsupported subcommand")
+                            or arguments[offset:] in (["--help"], ["-h"], ["--version"], ["-V"])):
+                        observed.unreadable.remove(pid)
+                if not isinstance(launch, (herdr.LaunchArgument, herdr.StartingCodexPane)):
+                    continue
+            if isinstance(started, process_start.Started):
+                observed[pid] = CodexRoleProcess(pid, "idle", started.start)
     return observed
 
 

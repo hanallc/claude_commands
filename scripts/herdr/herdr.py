@@ -1800,11 +1800,23 @@ class PaneObservations:
     @property
     def process_places(self) -> HerdrProcessPlacements:
         if self.bulk_placement is None:
-            self.bulk_placement = herdr_places()
+            pids = _placement_pids.get()
+            self.bulk_placement = herdr_places() if pids is None else herdr_places(pids)
         return self.bulk_placement
 
 
 _pane_observations: ContextVar[PaneObservations | None] = ContextVar("pane_observations", default=None)
+_placement_pids: ContextVar[frozenset[int] | None] = ContextVar("placement_pids", default=None)
+
+
+@contextmanager
+def observed_process_candidates(pids: frozenset[int]) -> Generator[None]:
+    """Limit the shared placement scan to the processes this reader needs."""
+    token = _placement_pids.set(pids)
+    try:
+        yield
+    finally:
+        _placement_pids.reset(token)
 
 
 _reported_target_retentions: ContextVar[set[tuple[HerdrPlace | NotInHerdr, str | AgentProcessIdentity, str]]] = (
