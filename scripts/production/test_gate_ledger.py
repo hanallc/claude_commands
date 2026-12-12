@@ -64,8 +64,6 @@ print("0 errors, 0 warnings, 0 notes")
 LEDGER_SETTINGS = {
     "buildlog": """# whole: 1..
 index_spill_pages=65536
-# range: 0..
-index_touch_minutes=60
 """,
     "codex_daemon": "# range: 0.001..\ntimeout_seconds=5\n",
     "gate": GATE_TEST_SETTINGS + """# one of: on, off
