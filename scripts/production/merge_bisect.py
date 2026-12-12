@@ -433,18 +433,6 @@ def _restart_round(plan: Plan) -> Plan:
                    search=Search(runs_used=plan.search.runs_used))
 
 
-def _red_alone_before(plan: Plan, history: _History, row: str, observation: _Observation) -> bool:
-    """The row is stable red alone on pinned main now and had the same stable failure alone on an earlier pinned main."""
-    run = observation.run
-    if run.base_commit != plan.main_commit or run.rows != (row,) or (plan.main_commit, (), plan.scope) not in history.complete:
-        return False
-    names = frozenset(name for _, name in _stable(history, observation.gate))
-    return bool(names) and any(
-        earlier.run.rows == (row,) and earlier.run.base_commit == earlier.main != plan.main_commit
-        and names <= frozenset(name for _, name in _stable(history, earlier.gate))
-        for earlier in plan.gates)
-
-
 def _failed_alone(plan: Plan) -> frozenset[str]:
     return frozenset(observation.run.rows[0] for observation in plan.gates
                      if len(observation.run.rows) == 1 and not observation.gate.green)
@@ -798,13 +786,6 @@ def _advance(plan: Plan) -> Plan:
                 if isinstance(gate, _Observation) and gate.gate.green and history.executed(gate):
                     return _offer(plan, run, gate)
                 plan = replace(plan, remaining=tuple(rest))
-                if isinstance(gate, _Observation) and _red_alone_before(plan, history, row, gate):
-                    # On pinned main this run is the row's confirm-main run. The same stable failure alone on an
-                    # earlier pinned main returns the row now, so a main that moves each round cannot keep it.
-                    decision = _decision(plan, history, row, run, gate.gate, gate.gate)
-                    if decision.outcome is Outcome.SENT_BACK:
-                        plan = _record_decision(replace(plan, candidates=tuple(
-                            candidate for candidate in plan.candidates if candidate != row)), decision)
             case _Stage.SUBSET:
                 if plan.search.size < 2:
                     plan = replace(plan, stage=_Stage.CONFIRM_MAIN, remaining=plan.candidates)

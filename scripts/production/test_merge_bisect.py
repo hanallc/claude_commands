@@ -798,27 +798,35 @@ class MergeBisectTests(unittest.TestCase):
         self._outcomes(plan, A=bisect.Outcome.SENT_BACK, B=bisect.Outcome.MERGED)
         self._no_extra_attempts(fixture)
 
-    def test_a_row_red_alone_on_two_pinned_mains_returns_before_the_round_ends(self) -> None:
-        # Group 8 (Dec 12): l2709-r6 failed the same tests alone on four pinned mains. Each main move started a new
-        # round, so the group never decided it. The same stable failure alone on a second pinned main returns it at once.
-        fixture = _GateTable(("A", "C"), bad={"A": "X", "C": "Y"})
+    def test_a_red_row_left_alone_decides_on_the_next_main_without_a_subset_search(self) -> None:
+        # Group 8 (Dec 12): after the green row publishes, main moves again before the red row is decided. The red row
+        # is then the only candidate, so its two runs on the new pinned main decide it.
+        fixture = _GateTable(("A", "B"), bad={"A": "X"})
         plan = fixture.start()
-        while not fixture.runs_for(bisect.Purpose.CONFIRM_TIP):
+        while not isinstance(bisect.next_action(plan), bisect.Publish):
             action = bisect.next_action(plan)
             assert isinstance(action, bisect.Run)
             plan = fixture.observe(plan, action)
-        self.assertEqual(fixture.runs_for(bisect.Purpose.CONFIRM_TIP), [bisect.Run(bisect.Purpose.CONFIRM_TIP, "M", ("A",))])
-        self.assertFalse(plan.decided, "one pinned main does not decide")
         fixture.in_base["N"] = frozenset()
+        plan = bisect.main_moved(plan, "N", _SCOPE)
+        while not fixture.publications:
+            match bisect.next_action(plan):
+                case bisect.Run() as run:
+                    plan = fixture.observe(plan, run)
+                case bisect.Publish() as publication:
+                    plan = fixture.publish(plan, publication)
+                case None:
+                    self.fail("The planner stopped before B published.")
+        self.assertEqual([action.rows for action in fixture.publications], [("B",)])
+        fixture.in_base["P"] = frozenset({"B"})
         boundary = len(fixture.runs)
-        plan = fixture.finish(bisect.main_moved(plan, "N", _SCOPE))
-        self.assertEqual([(record.run.purpose, record.run.rows) for record in fixture.runs[boundary:]],
-                         [(bisect.Purpose.MAIN, ()), (bisect.Purpose.CONFIRM_TIP, ("A",)),
-                          (bisect.Purpose.CONFIRM_TIP, ("A",)), (bisect.Purpose.CONFIRM_TIP, ("C",)),
-                          (bisect.Purpose.CONFIRM_TIP, ("C",))])
-        self.assertEqual([(decision.row, decision.outcome, decision.failures) for decision in plan.decided],
-                         [("A", bisect.Outcome.SENT_BACK, frozenset({"X"})),
-                          ("C", bisect.Outcome.SENT_BACK, frozenset({"Y"}))])
+        moved = bisect.main_moved(plan, "P", _SCOPE)
+        self.assertEqual(moved.candidates, ("A",))
+        plan = fixture.finish(moved)
+        self.assertEqual([(record.run.purpose, record.run.base_commit, record.run.rows) for record in fixture.runs[boundary:]],
+                         [(bisect.Purpose.MAIN, "P", ()), (bisect.Purpose.CONFIRM_TIP, "P", ("A",)),
+                          (bisect.Purpose.CONFIRM_TIP, "P", ("A",))])
+        self._outcomes(plan, A=bisect.Outcome.SENT_BACK, B=bisect.Outcome.MERGED)
         self._no_extra_attempts(fixture)
 
     def test_main_move_sends_back_a_row_that_does_not_merge_alone_before_any_gate(self) -> None:
