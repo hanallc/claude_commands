@@ -1969,6 +1969,17 @@ class Herdr:
                     observed.replies[key] = self.socket_request("pane.process_info", pane_id=arguments[3])
                 except (OSError, HerdrFailure, ValueError):
                     pass
+        if (observed is not None and key not in observed.replies and deadline == math.inf
+                and len(arguments) == 2 and arguments in (("pane", "list"), ("agent", "list"))
+                and not os.environ.get("HERDR_BIN")):
+            kind = arguments[0]
+            try:
+                reply = self.socket_request(f"{kind}.list")
+                _ = json_items(reply.get(f"{kind}s"), f"herdr {kind} list")
+            except (OSError, HerdrFailure, ValueError):
+                pass
+            else:
+                observed.replies[key] = reply
         if shared and observed is not None and key in observed.replies:
             reply = observed.replies[key]
         else:

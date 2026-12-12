@@ -4698,6 +4698,19 @@ class HerdrTests(unittest.TestCase):
         request.assert_called_with("pane.read", pane_id="w1:p1", source="detection")
         cli.assert_called_once_with("pane", "read", "w1:p1", "--source", "detection")
 
+    def test_report_lists_use_the_socket_and_keep_the_cli_fallback(self) -> None:
+        client = self.herdr
+        panes = {"panes": [{"pane_id": "w1:p1"}]}
+        agents = {"agents": [{"pane_id": "w1:p1", "agent": "codex"}]}
+        with (patch.dict(os.environ, {"HERDR_BIN": ""}), herdr.observation_snapshot(),
+              patch.object(client, "socket_request", side_effect=[panes, {"agents": None}]) as request,
+              patch.object(client, "run", return_value=json.dumps({"result": agents})) as cli):
+            for _ in range(2):
+                self.assertEqual(client.result("pane", "list"), panes)
+                self.assertEqual(client.result("agent", "list"), agents)
+        self.assertEqual(request.call_args_list, [call("pane.list"), call("agent.list")])
+        cli.assert_called_once_with("agent", "list")
+
     def test_codex_clone_reads_the_footer_below_a_short_draft(self) -> None:
         from scripts.agents import clone_session
         from scripts.lib import models_registry
