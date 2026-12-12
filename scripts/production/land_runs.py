@@ -10,18 +10,23 @@ from __future__ import annotations
 import json
 import os
 from datetime import datetime, timezone
-from collections.abc import Collection, Generator, Sequence
+from collections.abc import Collection, Generator, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import NotRequired, TypedDict, cast
 
-from scripts.lib import file_lock
+from scripts.build_queue.scope_activity import environment_values
+from scripts.lib import file_lock, process_lineage
+from scripts.lib.process_stat import PROC_ROOT
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.process_start import Started, Unreadable, process_start
+from scripts.production import staff
 
 # The results file keeps only this many newest rows.
 KEPT_RESULTS = 300
 DEFAULT_STATE_DIR = "~/.local/state/gate"
+NATEMERGE_STAFF_ID = staff.StaffId("506b6872-03cb-4a1a-9465-fbd9cf88975e")
 
 
 class LandRecord(TypedDict):
@@ -87,16 +92,71 @@ def landing(commits: Sequence[str], owners: Sequence[str] = (), *, group_id: str
 
 def _read_land(path: Path) -> LandRecord | None:
     try:
-        record = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
-        commits, owners = record["commits"], record.get("owners", [])
-        if (isinstance(record["pid"], int) and isinstance(record["start"], str)
-                and isinstance(record.get("group_id", ""), str)
-                and isinstance(commits, list) and all(isinstance(word, str) for word in cast(list[object], commits))
-                and isinstance(owners, list) and all(isinstance(word, str) for word in cast(list[object], owners))):
-            return cast(LandRecord, cast(object, record))
-    except (OSError, ValueError, KeyError, TypeError):
+        parsed = cast(object, json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError, RecursionError):
         return None
+    if not isinstance(parsed, dict):
+        return None
+    row = cast(dict[str, object], parsed)
+    pid, start = row.get("pid"), row.get("start")
+    commits, owners = row.get("commits"), row.get("owners", [])
+    if (type(pid) is not int or pid <= 0 or not isinstance(start, str) or not start
+            or not isinstance(row.get("group_id", ""), str)
+            or not isinstance(commits, list) or not isinstance(owners, list)):
+        return None
+    if (all(isinstance(commit, str) for commit in cast(list[object], commits))
+            and all(isinstance(owner, str) for owner in cast(list[object], owners))):
+        return cast(LandRecord, cast(object, row))
     return None
+
+
+@dataclass(frozen=True)
+class NoNatemergeLand:
+    """The lineage has no verified natemerge land."""
+
+
+def session_staff_chain(members: staff.StaffSnapshot, session: str) -> Iterator[staff.StaffRow]:
+    """Find a session and its staff parents."""
+    if not session:
+        return
+    member = members.by_current_session(session)
+    seen: set[staff.StaffId] = set()
+    while member is not None and member.id not in seen:
+        seen.add(member.id)
+        yield member
+        member = members.parent_of(member)
+
+
+def natemerge_land(proc: Path, lineage: frozenset[process_lineage.ProcessIdentity]
+                  ) -> process_lineage.ProcessIdentity | NoNatemergeLand:
+    """Find the live land in the caller lineage and check its session in staff."""
+    folder = lands_dir()
+    for ancestor in sorted(lineage, key=lambda item: (int(item.start_time), item.pid), reverse=True):
+        record = _read_land(folder / f"{ancestor.pid}.json")
+        if record is None or (record["pid"], record["start"]) != (ancestor.pid, ancestor.start_time):
+            continue
+        values = environment_values(proc / str(ancestor.pid) / "environ", ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"))
+        session = values.get("CLAUDE_CODE_SESSION_ID") or values.get("CODEX_THREAD_ID", "")
+        if not session or process_lineage.process_start_time(ancestor.pid, proc) != ancestor.start_time:
+            return NoNatemergeLand()
+        try:
+            members = staff.local_snapshot()
+        except staff.StaffUnreadable:
+            return NoNatemergeLand()
+        if any(member.id == NATEMERGE_STAFF_ID for member in session_staff_chain(members, session)):
+            return ancestor
+        return NoNatemergeLand()
+    return NoNatemergeLand()
+
+
+def current_natemerge_land() -> process_lineage.ProcessIdentity | NoNatemergeLand:
+    """Find a live natemerge land in this process's lineage."""
+    proc = PROC_ROOT
+    pid = os.getpid()
+    lineage = process_lineage.read_caller_lineage(proc, pid, process_lineage.process_start_time(pid, proc))
+    if isinstance(lineage, process_lineage.ConfirmedCallerLineage):
+        return natemerge_land(proc, lineage.processes)
+    return NoNatemergeLand()
 
 
 def running_land_records(*, clean: bool = False) -> tuple[LandRecord, ...]:
@@ -104,7 +164,7 @@ def running_land_records(*, clean: bool = False) -> tuple[LandRecord, ...]:
     records: list[LandRecord] = []
     try:
         paths = sorted(lands_dir().glob("*.json"))
-    except OSError:
+    except (OSError, RuntimeError, ValueError):
         return ()
     for path in paths:
         record = _read_land(path)

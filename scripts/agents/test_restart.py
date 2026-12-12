@@ -3685,6 +3685,32 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                             herdr.OpeningPrompt if kind == "claude" and isinstance(opening, herdr.OpeningPrompt)
                             else herdr.NoOpeningPrompt)
 
+    def test_start_row_sends_the_resume_prompt_when_claude_becomes_ready_late(self) -> None:
+        """rca 261211-1: in a 74-session restart, Claude became ready after the launch deadline."""
+        row = self.rows[0]
+        late = herdr.ClaudeStartupUnconfirmed("unit: Claude did not become ready; send the resume prompt by hand")
+        for retried in (herdr.PromptSubmitted(datetime.now(timezone.utc)),
+                        herdr.PromptNotSubmitted("destination never became ready for input")):
+            with self.subTest(retried=type(retried).__name__):
+                self.running.clear()
+                client = herdr.Herdr("agents")
+                outcome: str | Exception
+                with (patch.object(restart, "session_launch",
+                                   return_value=("claude", {}, ["--resume", str(row.current_session)])),
+                      patch.object(herdr, "launch_prepared_agent", return_value=herdr.AgentLaunched("w1:p0", late)),
+                      patch.object(client, "submit_opening_prompt", return_value=retried) as submit):
+                    try:
+                        outcome = restart.start_row(row, staff.StaffSnapshot(self.rows), client,
+                                                    opening=herdr.OpeningPrompt("Continue where you stopped."))
+                    except OSError as error:
+                        outcome = error
+                self.assertEqual(submit.call_args.args[0], "w1:p0")
+                if isinstance(retried, herdr.PromptSubmitted):
+                    self.assertEqual(outcome, "w1:p0")
+                else:
+                    self.assertIsInstance(outcome, OSError)
+                    self.assertIn("by hand", str(outcome))
+
     def test_start_row_selects_the_workers_account_unless_the_target_is_explicit(self) -> None:
         self.running.clear()
         unit = self.rows[0]

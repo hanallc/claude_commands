@@ -11924,7 +11924,9 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(cache.get().version, retained.version)
             response = self.request(path)
         self.assertEqual(response.status, 200, response.body[-1000:])
-        self.assertEqual(response.body.count(b'value="answer"'), 1)
+        self.assertEqual(len(re.findall(rb'<form\b[^>]*\sdata-review-form(?=[\s>])', response.body)), 1)
+        answers = re.findall(rb'<button\b[^>]*\svalue="answer"[^>]*\sdata-refusal-answer="([^"]+)"', response.body)
+        self.assertEqual(answers, [b"Move it", b"Keep it"])
         self.assertNotEqual(cache.get().version, retained.version)
         self.assertEqual(response.headers["x-review-version"], cache.get().version)
 
@@ -12353,6 +12355,38 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(retry.args[0], row.item.owner)
         self.assertIn(words, cast(str, retry.args[2]))
         self.assertEqual(case.status.slots(delivery.page, delivery.row).intents(), ())
+
+    def test_held_studio_answer_returns_its_save_receipt_before_delivery(self) -> None:
+        case, key, row = self.filed_studio_team_question()
+        data = self.server.review_cache.get().body(key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=row.key)
+        shown = re.search(rb'name="revision" value="([^"]+)"', data)
+        assert shown is not None
+        body = case.body(key, "answer", "Use the wide layout.") + "&" + urlencode({"revision": shown[1].decode()})
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
+        sending, release = threading.Event(), threading.Event()
+
+        def send_answer(*_args: object, **_kwargs: object) -> str:
+            sending.set()
+            return "sent" if release.wait(5) else "pending"
+
+        with patch.object(change_page, "send_to_staff", side_effect=send_answer) as send:
+            status, marker, held = self.held_http("POST", review_page.PAGE_PATH, body.encode(), headers={
+                "Content-Type": "application/x-www-form-urlencoded", send_hold.HOLD_HEADER: "1",
+                review_page.DELIVERY_RESULT_HEADER: "studio-answer"})
+            self.assertEqual((status, marker), (202, "held"), held)
+            send.assert_not_called()
+            endpoint = f"{send_hold.HOLD_PATH}/{held['hold']}"
+            try:
+                self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+                status, _, reply = self.held_http("GET", endpoint)
+                self.assertEqual(status, 200, reply)
+                self.assertIs(reply.get("words_saved"), True)
+                self.assertEqual(reply.get("words_delivery"), "pending")
+                self.assertTrue(sending.wait(2))
+                self.assertEqual(self.held_http("GET", endpoint)[2], reply)
+            finally:
+                release.set()
+        send.assert_called_once()
 
     def test_studio_answer_retries_when_the_team_record_write_fails(self) -> None:
         case, key, row = self.filed_studio_team_question()
@@ -13728,7 +13762,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual((name.get('data-color-text'), name.get('style')), ('role.showrunner', 'color:#a379fd'))
             self.assertIn(b'value="question">Ask a question</button>', body)
             self.assertNotIn(b'value="works"', body)
-            self.assertNotIn(b'data-later-toggle', body.split(b'</template>', 1)[0])
+            self.assertNotRegex(body, rb'<button\b[^>]*\sdata-later-toggle(?=[\s=>])')
         self.assertEqual(missing.status, 404)
         self.assertIn(b'role="alert"', missing.body)
 
@@ -21970,6 +22004,97 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
                     clear.assert_not_called()
         with patch.object(accounts_page, "render_with_facts", return_value=accounts_page.AccountsRender(b"new color", .5, 101)):
             self.assertEqual(self.request(accounts_page.PAGE_PATH).body, page_frame.complete_detail(b"new color"))
+
+    def test_accounts_move_now_refuses_the_latest_empty_quota_for_the_roles_model(self) -> None:
+        from scripts.accounts import accounts, next_moves, role_map
+        from scripts.agents import member_launch, pane_record, restart, stop_resume
+
+        _ = write_config_fixture(conf.path("machines"))
+        directory = self.root / ".claude2"
+        registry = self.root / "models.conf"
+        usage_file = self.root / "usage.json"
+        checked_at = datetime.now(timezone.utc)
+        weekly = usage_store.StoredWindow(left=60, at=checked_at.isoformat(),
+                                          resets=(checked_at + timedelta(days=1)).isoformat())
+        store_key = usage_store.key("Claude", "fixture-login")
+        origin = f"http://127.0.0.1:{self.port}"
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              patch.object(accounts, "claude_account_dir", return_value=directory),
+              patch.object(accounts, "account_identity",
+                           return_value=agent_accounts.NumberedAccount("claude2", directory, "fixture-login")),
+              patch.object(usage_store, "store_file", return_value=usage_file),
+              patch.object(moves, "read_move_progress", return_value=()),
+              patch.object(next_moves, "read_next_moves", return_value=()),
+              patch.object(stop_resume, "detach", return_value=self.root / "move.log") as detach,
+              redirect_stderr(StringIO())):
+            model_catalog = "[claude.families]\nfable=fable\nopus=opus\n[claude.agents]\nfable=high\nopus=high\n"
+            for model, left, reason in (
+                ("opus", 0, "claude2 has 0% left this week. The showrunners cannot move to it now."),
+                ("fable", 60, "claude2 has no Fable capacity left (0%). The showrunners run on Fable and cannot move to it now."),
+            ):
+                with self.subTest(group="showrunners", model=model, left=left):
+                    _ = registry.write_text(model_catalog + f"[roles]\nshowrunner=claude:{model}:high\n")
+                    usage_store.write({store_key: {"weekly": {**weekly, "left": left},
+                                                   "weekly_fable": {**weekly, "left": 0}}})
+                    status, body = self.post(accounts_page.PAGE_PATH, "group=showrunners&move_now=claude2", origin=origin)
+                    self.assertEqual((status, json.loads(body)), (400, {"state": "capacity-refused", "reason": reason}))
+            detach.assert_not_called()
+
+            usage_store.write({store_key: {"weekly": weekly, "weekly_fable": {**weekly, "left": 0}}})
+            producer = fixture_member("producer", name="active-producer")
+            entry = pane_record.launch("w1:p1", str(producer.current_session), str(self.root), {},
+                                       ["claude", "--model", "opus"])
+            fable_refusal = {"state": "capacity-refused", "reason":
+                "claude2 has no Fable capacity left (0%). The producers run on Fable and cannot move to it now."}
+            for model_rows, resumed_model, expected in (
+                ("[roles]\nproducer=claude:fable:high\nproducer.active-producer=claude:opus:high\n",
+                 "opus", (200, {"state": "saved"})),
+                ("[roles]\nproducer=claude:opus:high\nproducer.active-producer=claude:fable:high\n",
+                 "fable", (400, fable_refusal)),
+                ("[producer_defaults]\nmodel=claude:fable:high\n",
+                 "fable", (400, fable_refusal)),
+            ):
+                with self.subTest(group="producers", model_rows=model_rows):
+                    _ = registry.write_text(model_catalog + model_rows)
+                    _, _, arguments = restart.producer_resume(producer, entry, mode=pane_record.NORMAL_CLAUDE_RESUME)
+                    self.assertEqual(arguments[arguments.index("--model") + 1], resumed_model)
+                    detach.reset_mock()
+                    status, body = self.post(accounts_page.PAGE_PATH, "group=producers&move_now=claude2", origin=origin)
+                    self.assertEqual((status, json.loads(body)), expected)
+                    self.assertEqual(detach.call_count, int(status == 200))
+
+            _ = fixture_member("producer", name="default-producer")
+            _ = registry.write_text(model_catalog + "[roles]\nproducer=claude:fable:high\n"
+                                    + "producer.active-producer=claude:opus:high\n")
+            status, body = self.post(accounts_page.PAGE_PATH, "group=producers&move_now=claude2", origin=origin)
+            self.assertEqual((status, json.loads(body)), (400, fable_refusal))
+            detach.assert_not_called()
+
+            detach.reset_mock()
+            _ = registry.write_text(model_catalog + "[roles]\nshowrunner=claude:opus:high\n")
+            status, body = self.post(accounts_page.PAGE_PATH, "group=showrunners&move_now=claude2", origin=origin)
+            self.assertEqual((status, json.loads(body)), (200, {"state": "saved"}))
+            detach.assert_called_once()
+
+            _ = fixture_member("showrunner", name="active-runner")
+            routes = role_map.RoleMap(role_map.StoredGroupSelections(showrunners="claude1"), "codex1")
+            for model, override, expected_status in (("fable", "opus", 400), ("opus", "fable", 200)):
+                with self.subTest(model=model, override=override):
+                    _ = registry.write_text(
+                        model_catalog + f"[roles]\nshowrunner=claude:{model}:high\nshowrunner.active-runner=claude:{override}:high\n")
+                    with role_map.supplied_role_map(routes):
+                        self.assertEqual(member_launch.director_launch("showrunner").model, model)
+                    detach.reset_mock()
+                    status, body = self.post(accounts_page.PAGE_PATH, "group=showrunners&move_now=claude2", origin=origin)
+                    self.assertEqual(status, expected_status)
+                    if expected_status == 400:
+                        self.assertEqual(json.loads(body), {"state": "capacity-refused", "reason":
+                            "claude2 has no Fable capacity left (0%). The showrunners run on Fable and cannot move to it now."})
+                        detach.assert_not_called()
+                    else:
+                        self.assertEqual(json.loads(body), {"state": "saved"})
+                        detach.assert_called_once()
 
     def test_accounts_reuses_gzip_for_the_same_final_page(self) -> None:
         body = b"<p>Cached Accounts page</p>"

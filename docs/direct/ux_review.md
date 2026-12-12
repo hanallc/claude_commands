@@ -82,9 +82,11 @@ A launch that needs a built binary — a smoke or shot helper's, or a launcher
 that takes a path — builds it with this one line, then starts the
 `binary: <path>` it prints:
 
-`bash ~/.claude/scripts/direct/verify.sh --session-dir "${SESSION_DIR}" build [<package>] [--bin <name> | --example <name>] --local "the smoke test launches this binary on natedev"`
+`bash ~/.claude/scripts/direct/verify.sh --session-dir "${SESSION_DIR}" build [<package>] [--bin <name> | --example <name>]`
 
-It waits for a build hold, takes the cargo token and memory admission, and
+The build runs on natedev only under a producer's natedev pin. Ask the producer for the pin before the build.
+
+The build waits for a build hold, takes the cargo token and memory admission, and
 records the build, and its allow rule needs no approval. You and every helper
 never run raw cargo (`cargo build`, `cargo run`): a helper's raw `cargo build`
 needed the user's approval by hand (2026-10-23). Copy the line into every smoke

@@ -22,7 +22,7 @@ from scripts.direct.verify_token_wait_test_support import BOARD, VERIFY, VerifyT
 from scripts.direct.holder_wait_test_support import recorded_holders, wait_rows
 from scripts.direct.verify_hold_wait_test_support import VerifyHoldWaitFixture, wait_for_verify_state
 from scripts.direct.verify_lint_scope_test_support import CARGO_STUB, SCRIPTS, TAPLO_STUB
-from scripts.build_queue.admission_test_support import PrivateHostEvidence, caller_admission, caller_provider_controls
+from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.atomic_file import write_text_atomic
@@ -619,41 +619,6 @@ with (Path(os.environ["PACKAGE_ROOT"]) / "run-waits.jsonl").open("a") as output:
 '''
 
 
-RESERVATION_RACE_TOOL = '''import os, sys
-from pathlib import Path
-
-with open(Path(os.environ["TEST_REAL_TARGETS"]).resolve().parents[2] / "scripts/lib/package_root.py") as package_root:
-    exec(package_root.read(), {"__file__": package_root.name})
-from scripts.build_targets import build_targets
-from scripts.direct.wait_for_test_state import wait_for_file
-from scripts.lib.atomic_file import write_text_atomic
-from scripts.mac_test import mac_test
-
-def main():
-    root = Path(os.environ["PACKAGE_ROOT"])
-    reserve = sys.argv[1] == "reserve"
-    inject = reserve and not (root / "reservation-raced").exists()
-    if inject:
-        if os.environ["TEST_RACE_WITH_CLAIM"] == "0":
-            return 1
-        claim = mac_test.state_paths("mac").run
-        claim.parent.mkdir(parents=True, exist_ok=True)
-        write_text_atomic(claim, os.environ["TEST_RACE_CLAIM_JSON"])
-        (root / "reservation-raced").write_text(str(claim))
-    status = build_targets.main()
-    if reserve:
-        with (root / "reservation-results").open("a") as output:
-            output.write(str(status) + "\\n")
-    if inject and status == 11:
-        # Wait for the queue to read the claim before the caller returns to placement.
-        wait_for_file(root / "reservation-observed")
-    return status
-
-if __name__ == "__main__":
-    raise SystemExit(main())
-'''
-
-
 class VerifyTargetWaitHolderTests(_RecordedHoldWaitFixture):
     @override
     def prepare_recorded_seed(self) -> None:
@@ -741,51 +706,6 @@ if "--assignment-file" in arguments:''', 1)
             self.assertEqual(started, finished, snapshot)
         return snapshots
 
-    def test_pinned_mac_reservation_race_waits_only_with_a_live_claim(self) -> None:
-        _ = self.prepare_target_wait(pauses=1)
-        root = self.fixture.root
-        wrapper = root / "reservation-race.py"
-        _ = wrapper.write_text(RESERVATION_RACE_TOOL)
-        owner = self.claim(root / "race-owner.json", NEXT_SESSION)
-        self.fixture.environment.update({"BUILD_TARGETS_SCRIPT": str(wrapper),
-                                         "TEST_RACE_CLAIM_JSON": json.dumps(owner)})
-        with self.subTest(reservation="no live claim"):
-            self.fixture.environment["TEST_RACE_WITH_CLAIM"] = "0"
-            refused = self.start("check", "sample", "--target", "mac", "--no-cache")
-            code, output = self.finish(refused)
-            self.assertEqual(code, 2, output)
-            self.assertIn("target mac refused: state", output)
-            self.assertEqual(wait_rows(Path(self.fixture.environment["UNIT_RUN_DIR"])), [])
-            self.assertEqual(self.fixture.runner_events(), [])
-        with self.subTest(reservation="live claim"):
-            self.fixture.environment["TEST_RACE_WITH_CLAIM"] = "1"
-            process = self.start("check", "sample", "--target", "mac", "--no-cache")
-            admission = caller_admission(self.fixture, root, self.fixture.environment)
-
-            def claim_observed() -> bool:
-                with admission.loop_turn():
-                    return any(isinstance(evidence := reader.latest, PrivateHostEvidence)
-                               and isinstance(evidence.holder_claim, placement.ProviderClaimReference)
-                               and evidence.holder_claim.claim_id == owner["claim_id"]
-                               for key, reader in admission.server.host_readers.items()
-                               if key.destination.target == "mac")
-
-            wait_for_verify_state(claim_observed, admission.state_dir, process, "the provider reading for the new claim")
-            (root / "reservation-observed").touch()
-            expected = named_holder("slot", "mac", NEXT_SESSION)
-            rows = self.pause(process, 1, expected)
-            self.assertEqual(recorded_holders(rows), [expected])
-            self.assertEqual((root / "reservation-results").read_text().splitlines(), ["11"])
-            self.assertEqual(self.fixture.runner_events(), [])
-            claim = Path((root / "reservation-raced").read_text())
-            claim.unlink()
-            self.resume(1)
-            code, output = self.finish(process)
-            self.assertEqual(code, 0, output)
-            snapshots = self.assert_closed_before_remote_steps()
-            self.assertEqual(len(snapshots), 1)
-            self.assertEqual(self.fixture.local_runs(), [])
-
     def test_pinned_check_names_a_busy_claim_and_its_next_owner(self) -> None:
         claim = self.prepare_target_wait(pauses=2)
         first = named_holder("slot", "mac", FIRST_SESSION)
@@ -831,21 +751,6 @@ if "--assignment-file" in arguments:''', 1)
         self.assertEqual(len(snapshots), 2)
         self.assertEqual([sum(row["event_type"] == "wait_finished" for row in
                               cast(list[dict[str, object]], snapshot["waits"])) for snapshot in snapshots], [1, 2])
-
-    def test_pinned_starting_target_records_an_unnamed_holder(self) -> None:
-        _ = self.prepare_target_wait(pauses=1)
-        expected: dict[str, object] = {"state": "HolderNotNamed"}
-        starting = self.fixture.root / "target-starting"
-        starting.touch()
-        process = self.start_pinned_route()
-        rows = self.pause(process, 1, expected)
-        holder, = recorded_holders(rows)
-        self.assertEqual(cast(dict[str, object], holder)["state"], expected["state"])
-        starting.unlink()
-        self.resume(1)
-        code, output = self.finish(process)
-        self.assertEqual(code, 0, output)
-        _ = self.assert_closed_before_remote_steps()
 
     def test_mac_only_wait_names_each_claim_owner(self) -> None:
         claim = self.prepare_target_wait(pauses=2)

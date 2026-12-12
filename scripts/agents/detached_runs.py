@@ -1975,10 +1975,10 @@ def _user_run_slice_directory() -> Path:
             / "builds.slice" / "builds-detached.slice")
 
 
-def _run_candidates(runs: Path, *, scan_records: bool, slices: Path | None = None) -> set[Path]:
+def _run_candidates(runs: Path, *, scan_records: bool, slice_units: Collection[str] = ()) -> set[Path]:
     """Find records that the reader must check.
 
-    `slices` is the run slice folder; a record without an index is read when its slice unit is there.
+    Read a record without an index when the live slice list names its unit.
     """
     paths: set[Path] = set()
     try:
@@ -1988,8 +1988,8 @@ def _run_candidates(runs: Path, *, scan_records: bool, slices: Path | None = Non
                     cancellation.check()
                     if entry.name.endswith(_RUN_INDEX_SUFFIXES):
                         paths.add(Path(entry.path).with_suffix(".json"))
-                    elif entry.name.endswith(".json") and (scan_records or (slices is not None and os.path.lexists(
-                            slices / _command_slice_unit(entry.name.removesuffix(".json"))))):
+                    elif entry.name.endswith(".json") and (scan_records or (slice_units and
+                            _command_slice_unit(entry.name.removesuffix(".json")) in slice_units)):
                         paths.add(Path(entry.path))
     except FileNotFoundError:
         pass
@@ -2532,6 +2532,10 @@ def restore_result_evidence(
                 if same_input and (not has_pane or (receipt.pane, receipt.terminal) == (pane.pane, pane.terminal)):
                     confirmed = receipt
                     continue
+                # A receipt from a former pane of this pass: the worker got this input and ended its turn after it,
+                # so the delivery is settled (a long pass can outlive many panes).
+                if same_input and send.worker_result_turn_ended(worker, membership, receipt.cursor):
+                    continue
             except (OSError, ValueError, subprocess.SubprocessError, herdr_types.HerdrFailure):
                 pass
         ownership = result_pass_ownership(record, worker, run, passed)
@@ -2763,19 +2767,20 @@ def live_run_evidence_in_folders(folders: Mapping[Path, frozenset[staff.StaffId]
     named: dict[Path, set[Path]] = {}
     found: list[RunRecord] = []
     errors: list[LiveRunReadError] = []
-    slices: Path | None = None
+    slice_units: set[str] = set()
+    scan_records = isinstance(supervisors, detached_run_process.ProcessTableUnavailable)
     if not isinstance(supervisors, detached_run_process.ProcessTableUnavailable):
         for path in supervisors:
             if path.parent.name == DETACHED_RUNS_DIR and path.parent.parent in folders:
                 named.setdefault(path.parent.parent, set()).add(path)
     if sys.platform == "linux" and not isinstance(supervisors, detached_run_process.ProcessTableUnavailable):
         # Older launchers saved the slice identity before they wrote an index.
-        # A check of each unindexed record's unit costs less than a list of the folder: it can hold thousands.
         directory = _user_run_slice_directory()
         try:
-            if not stat.S_ISDIR(os.stat(directory).st_mode):
+            mode = os.stat(directory).st_mode
+            if not stat.S_ISDIR(mode):
                 raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(directory))
-            slices = directory
+            slice_units.update(os.listdir(directory))
         except FileNotFoundError:
             pass
         except OSError as error:
@@ -2785,8 +2790,7 @@ def live_run_evidence_in_folders(folders: Mapping[Path, frozenset[staff.StaffId]
         directory = folder / DETACHED_RUNS_DIR
         try:
             paths = named.get(folder, set()) | _run_candidates(
-                directory, scan_records=isinstance(supervisors, detached_run_process.ProcessTableUnavailable),
-                slices=slices)
+                directory, scan_records=scan_records, slice_units=slice_units)
             evidence = _read_live_runs(
                 sorted(paths), lambda raw: isinstance(identity := raw.get("staff_id"), str) and identity in identities,
                 detached_run_process.supervises if isinstance(supervisors, detached_run_process.ProcessTableUnavailable)
