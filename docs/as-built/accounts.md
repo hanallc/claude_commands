@@ -893,14 +893,18 @@ If the pane list has no session ID for a worker, the reader uses the pane that t
 `set_model` and `clone_session` use the same parser.
 A Claude footer shows the model name and the effort. The full model ID is `claude-` and the model key.
 A Codex footer shows the model ID or its display name. The Codex models cache of the account gives the model ID.
-If the footer is unavailable, the reader checks complete transcript records from the end of the file.
-For Claude, the reader uses the model and effort from the latest complete assistant turn from the current launch.
+Herdr upkeep saves confirmed worker model pairs in `worker_models.json` under the Accounts state folder.
+Upkeep reads complete transcript records from the end of the file.
+For Claude, upkeep uses the model and effort from the latest complete assistant turn from the current launch.
 For Codex, a later record with a missing value keeps the last confirmed pair if its other values agree.
-The reader uses a worker's launch arguments when neither the footer nor the transcript supplies the pair.
+When the footer is unavailable, the page uses the saved pair for the same account, conversation, and process start.
+The page uses the launch arguments if it has no matching saved pair.
+The page does not open transcripts.
 The Models table counts the pair in the same row regardless of its source (List 2408).
 The reader verifies the conversation before it uses either source.
 Each status read that includes models reads each footer again.
 A `/model` or `/effort` change shows at the next read with a readable footer.
+With a hidden footer, the change shows after the next successful upkeep read of the pair.
 The Accounts page reads at each refresh.
 `page_refresh_seconds` in `config/review_links.conf` sets the refresh to 15 seconds.
 One screen read takes 1 ms to 4 ms on natedev. 72 sessions take 0.1 s to 0.3 s.

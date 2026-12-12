@@ -5330,15 +5330,20 @@ def open_tab(name: str, space: str, title: str, cwd: str, environment: dict[str,
 
 
 def save_shared_layout(running: set[str]) -> None:
-    """Save the shared session's workspace and tab order, when that session is among the `running` ones.
-
-    A tab the user renamed in herdr reaches the saved layout here; launchers save after each change.
-    """
+    """Save the layout and refresh worker models during Herdr upkeep."""
     name = shared_session()
     if name in running:
         client = Herdr(name)
         with _LayoutLock(name):
             client.save_layout()
+        _record_worker_models()
+
+
+def _record_worker_models() -> None:
+    """Publish model pairs outside the page and the layout lock."""
+    record = cast(Callable[[], None], import_module("scripts.accounts.accounts").record_worker_models)
+    with operation_deadline.within(time.monotonic() + PROGRAM_TIMEOUT_SECONDS):
+        record()
 
 
 def reload_agent_rules(name: str) -> bool:

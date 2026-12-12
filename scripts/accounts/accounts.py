@@ -50,7 +50,7 @@ _ = sys.modules.setdefault("scripts.accounts.accounts", sys.modules[__name__])
 from scripts.whoami import account  # noqa: E402
 from scripts.herdr import herdr_types  # noqa: E402
 from scripts.whoami.account import ResolvedHistoryLabel as ResolvedHistoryLabel, HistoricalAccountUnresolved as HistoricalAccountUnresolved  # noqa: E402
-from scripts.lib import atomic_file, conf, file_lock, machines, models_registry, process_start, registry_rows, session_folder, session_footer  # noqa: E402
+from scripts.lib import atomic_file, boot_identity, conf, file_lock, machines, models_registry, operation_deadline, process_start, registry_rows, session_folder, session_footer  # noqa: E402
 from scripts.lib.agent_program import resolve_program as resolve_program
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
@@ -9648,13 +9648,66 @@ def _full_session_model(model: str) -> bool:
     return bool(re.fullmatch(r"(?:claude-[a-z][a-z0-9-]*-[0-9][a-z0-9-]*|gpt-[0-9][a-z0-9.-]*)", model))
 
 
+@dataclass(frozen=True)
+class WorkerModelLaunch:
+    arguments: list[str]
+    pid: int
+    started: str
+
+
+@dataclass(frozen=True)
+class WorkerModelKey:
+    home: str
+    identity: str
+    family: Literal["claude", "codex"]
+    pid: int
+    started: str
+
+
+def _worker_models_path() -> Path:
+    return _accounts_state_dir() / "worker_models.json"
+
+
+def _worker_models_boot() -> str:
+    return boot_identity.boot_identity() if sys.platform == "linux" else process_start.process_start_format()
+
+
+def _read_worker_models(path: Path) -> dict[WorkerModelKey, ObservedSessionModel]:
+    """Read the complete pairs that upkeep saved for current process generations."""
+    try:
+        document = _model_fields(cast(object, json.loads(path.read_text(encoding="utf-8"))))
+        if document.get("boot") != _worker_models_boot():
+            return {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+    values = document.get("models")
+    if not isinstance(values, list):
+        return {}
+    models: dict[WorkerModelKey, ObservedSessionModel] = {}
+    for value in cast(list[object], values):
+        fields = _model_fields(value)
+        home, identity, family = fields.get("home"), fields.get("identity"), fields.get("family")
+        pid, started = fields.get("pid"), fields.get("started")
+        model, effort = fields.get("model"), fields.get("effort")
+        if (isinstance(home, str) and isinstance(identity, str) and isinstance(family, str)
+                and family in ("claude", "codex")
+                and type(pid) is int and pid > 0 and isinstance(started, str) and started
+                and isinstance(model, str) and _full_session_model(model)
+                and isinstance(effort, str) and effort in MODEL_EFFORTS):
+            kind: Literal["claude", "codex"] = "claude" if family == "claude" else "codex"
+            models[WorkerModelKey(home, identity, kind, pid, started)] = ObservedSessionModel(model, effort)
+    return models
+
+
 def _worker_transcript_records(source: Path, started: datetime) -> Generator[tuple[datetime, dict[str, object]]]:
     """Read complete records from the end of this launch."""
     from scripts.herdr import herdr
     from scripts.lib.transcripts import open_transcript
 
-    with open_transcript(source) as stream:
+    timeout = operation_deadline.remaining()
+    with open_transcript(source, decode_timeout=timeout if math.isfinite(timeout) else None) as stream:
         for line in herdr.complete_transcript_lines_from_end(stream):
+            operation_deadline.check()
             try:
                 row = _model_fields(cast(object, json.loads(line)))
             except (ValueError, RecursionError):
@@ -9668,11 +9721,15 @@ def _worker_transcript_records(source: Path, started: datetime) -> Generator[tup
 
 
 class SessionModelReader:
-    """Read a live footer, a worker's session records, or its launch settings."""
+    """Read a live footer, a saved pair, or the launch arguments."""
 
-    def __init__(self) -> None:
+    def __init__(self, recorder: WorkerModelRecorder | None = None) -> None:
         self._codex_catalogs: dict[Path, dict[str, set[str]]] = {}
-        self._codex_transcripts: dict[Path, list[tuple[str, Path]]] = {}
+        self._recorder = recorder
+
+    @cached_property
+    def _saved_worker_models(self) -> dict[WorkerModelKey, ObservedSessionModel]:
+        return _read_worker_models(_worker_models_path())
 
     @cached_property
     def _panes(self) -> dict[str, str]:
@@ -9719,25 +9776,71 @@ class SessionModelReader:
 
     def worker(self, home: Path, identity: str, kind: Literal["claude", "codex"], *,
                staff_pane: str = "", pid: int | None = None) -> SessionModel:
-        if kind == "codex":
-            shown = self.codex(home, identity, staff_pane=staff_pane)
-        else:
-            shown = self.claude(identity, staff_pane=staff_pane)
-        if isinstance(shown, ObservedSessionModel):
-            return shown
+        if self._recorder is None:
+            shown = (self.codex(home, identity, staff_pane=staff_pane) if kind == "codex"
+                     else self.claude(identity, staff_pane=staff_pane))
+            if isinstance(shown, ObservedSessionModel):
+                return shown
 
         pane = staff_pane or self._panes.get(identity, "")
-        arguments, started = self._worker_launch(identity, kind, pane, pid)
-        if isinstance(started, datetime):
-            live = (self._codex_transcript_model(home, identity, started) if kind == "codex"
-                    else self._claude_transcript_model(home, identity, started))
-            if isinstance(live, ObservedSessionModel):
-                return live
+        launch = self._worker_launch(identity, kind, pane, pid)
+        if launch is None:
+            return SessionModelUnknown()
+        key = WorkerModelKey(str(home), identity, kind, launch.pid, launch.started)
+        if self._recorder is not None:
+            self._recorder.observe(key)
+            return SessionModelUnknown()
+        if saved := self._saved_worker_models.get(key):
+            return saved
         worker_panes = cast(AccountPaneReader, cast(object, import_module("scripts.herdr.worker_panes")))
-        settings = worker_panes.kept_settings(models_registry.LaunchSettings(kind, "", "", ""), arguments)
+        settings = worker_panes.kept_settings(models_registry.LaunchSettings(kind, "", "", ""), launch.arguments)
         if _full_session_model(settings.model) and settings.effort in MODEL_EFFORTS:
             return ObservedSessionModel(settings.model, settings.effort)
         return SessionModelUnknown()
+
+    @staticmethod
+    def _worker_launch(identity: str, kind: Literal["claude", "codex"], pane: str,
+                       pid: int | None) -> WorkerModelLaunch | None:
+        from scripts.agents import pane_record
+        from scripts.herdr import herdr
+
+        if pane:
+            try:
+                launch = herdr.Herdr(herdr.shared_session()).foreground_launch(pane, kind)
+                if launch.process.current_identity == identity:
+                    return WorkerModelLaunch(launch.arguments, launch.pid, launch.process.started)
+            except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
+                pass
+        if pid is not None:
+            try:
+                process = herdr.native_process(pid, kind)
+                if process.current_identity == identity:
+                    arguments = pane_record.process_arguments(pid)
+                    if process_start.process_start(pid) == process_start.Started(process.started):
+                        return WorkerModelLaunch(arguments, pid, process.started)
+            except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
+                pass
+        return None
+
+
+class WorkerModelRecorder:
+    """Collect confirmed pairs during Herdr upkeep."""
+
+    def __init__(self) -> None:
+        self.models: dict[WorkerModelKey, ObservedSessionModel] = {}
+        self._codex_transcripts: dict[Path, list[tuple[str, Path]]] = {}
+
+    def observe(self, key: WorkerModelKey) -> None:
+        operation_deadline.check()
+        started = _session_started_at(key.pid, key.started)
+        if isinstance(started, datetime):
+            home = Path(key.home)
+            model = (self._codex_transcript_model(home, key.identity, started) if key.family == "codex"
+                     else self._claude_transcript_model(home, key.identity, started))
+            if isinstance(model, ObservedSessionModel):
+                self.models[key] = model
+            else:
+                _ = self.models.pop(key, None)
 
     @staticmethod
     def _claude_transcript_model(home: Path, identity: str, started: datetime) -> SessionModel:
@@ -9763,6 +9866,8 @@ class SessionModelReader:
                 _, model, effort = latest
                 if isinstance(effort, str) and effort in MODEL_EFFORTS:
                     return ObservedSessionModel(model, effort)
+        except TimeoutError:
+            raise
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
         return SessionModelUnknown()
@@ -9772,6 +9877,7 @@ class SessionModelReader:
         """Walk once and prefer plain transcripts over compressed copies."""
         found: dict[str, str] = {}
         for directory, folders, files in os.walk(root):
+            operation_deadline.check()
             for name in (*folders, *files):
                 logical = name.removesuffix(".zst")
                 if logical.endswith(".jsonl"):
@@ -9816,33 +9922,11 @@ class SessionModelReader:
                         return ObservedSessionModel(model, effort)
                     later_model = later_model or model
                     later_effort = later_effort or effort
+        except TimeoutError:
+            raise
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
         return SessionModelUnknown()
-
-    @staticmethod
-    def _worker_launch(identity: str, kind: Literal["claude", "codex"], pane: str,
-                       pid: int | None) -> tuple[list[str], datetime | NoRunningSessionStart]:
-        from scripts.agents import pane_record
-        from scripts.herdr import herdr
-
-        if pane:
-            try:
-                launch = herdr.Herdr(herdr.shared_session()).foreground_launch(pane, kind)
-                if launch.process.current_identity == identity:
-                    return launch.arguments, _session_started_at(launch.pid, launch.process.started)
-            except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
-                pass
-        if pid is not None:
-            try:
-                process = herdr.native_process(pid, kind)
-                if process.current_identity == identity:
-                    arguments = pane_record.process_arguments(pid)
-                    if process_start.process_start(pid) == process_start.Started(process.started):
-                        return arguments, _session_started_at(pid, process.started)
-            except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
-                pass
-        return [], NoRunningSessionStart()
 
 
 @dataclass(frozen=True)
@@ -10014,7 +10098,8 @@ def _moving_role_suffix(role: str, label: str, groups: GroupAccounts) -> str:
 
 @settings_report_scope()
 def _read_local_role_sessions(groups: GroupAccounts, *, include_workers: bool = True,
-                              include_models: bool = False, include_session_starts: bool = False) -> LocalRoleSessions:
+                              include_models: bool = False, include_session_starts: bool = False,
+                              worker_models: WorkerModelRecorder | None = None) -> LocalRoleSessions:
     """Read local membership, processes, and activity for counts and moves."""
     from scripts.herdr import herdr
 
@@ -10022,7 +10107,22 @@ def _read_local_role_sessions(groups: GroupAccounts, *, include_workers: bool = 
     with herdr.observation_snapshot():
         return _observed_role_sessions(groups, include_workers=include_workers, include_models=include_models,
                                        include_session_starts=include_session_starts,
-                                       model_reader=SessionModelReader())
+                                       model_reader=SessionModelReader(worker_models))
+
+
+def record_worker_models() -> None:
+    """Save model pairs for the local Accounts page during Herdr upkeep."""
+    path = _worker_models_path()
+    try:
+        boot = _worker_models_boot()
+        recorder = WorkerModelRecorder()
+        with role_map.stored_role_map():
+            _ = _read_local_role_sessions(GroupAccounts(), include_models=True, worker_models=recorder)
+        operation_deadline.check()
+        rows = [asdict(key) | asdict(model) for key, model in recorder.models.items()]
+        atomic_file.write_text_atomic(path, json.dumps({"boot": boot, "models": rows}) + "\n", new_file_mode=0o600)
+    except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+        print(f"accounts: worker models not saved: {error}", file=sys.stderr)
 
 
 def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, include_models: bool,
@@ -10034,6 +10134,8 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
 
     checked_at = datetime.now(timezone.utc)
     inputs = {sessions.sessions_dir(), pane_launch.record_directory()}
+    if include_models:
+        inputs.add(_worker_models_path())
     counts: dict[tuple[Path, str], dict[str, session_state.SessionState]] = {}
     models: dict[tuple[Path, str], ObservedSessionModel] = {}
     names: dict[tuple[Path, str], str] = {}
