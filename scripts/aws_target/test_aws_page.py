@@ -156,6 +156,7 @@ class AwsImageStorageTests(PageCostFixture):
     def setUp(self) -> None:
         super().setUp()
         _ = self.enterContext(mock.patch.object(aws_reads, 'send_notice', return_value=True))
+        _ = self.enterContext(mock.patch.object(aws_reads, '_live_state_directory', return_value=self.state))
 
     def fixture_images(self, *, failing_regions: set[str] | None = None,
                        denied_snapshots: set[str] | None = None) -> tuple[int, AwsCli, list[tuple[str, ...]]]:
@@ -1671,7 +1672,8 @@ class AwsPagePlacementScoresTests(ledger_test_support.CostFixture):
             aws_reads.record(self.state, observed_reads)
             aws_reads.deliver(self.state, conf.read(self.settings))
 
-        with mock.patch.object(aws_reads, 'send_notice', side_effect=send):
+        with (mock.patch.object(aws_reads, '_live_state_directory', return_value=self.state),
+              mock.patch.object(aws_reads, 'send_notice', side_effect=send)):
             publish_reads((failed,))
             publish_reads((failed, other_sample))
             self.assertEqual(len(notices), 1)
