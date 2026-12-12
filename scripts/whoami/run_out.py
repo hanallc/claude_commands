@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import Enum, auto
+from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict, TypeGuard, cast
 
@@ -126,26 +127,31 @@ def read_account_history(path: Path) -> AccountReadingHistory:
         lines = path.read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeError):
         return AccountReadingHistory(weekly, credits)
+    account_label = cache(canonical_label)
+    reading_time = cache(datetime.fromisoformat)
+    fable_reset = cache(_fable_reset)
     for line in lines:
         try:
             item = cast(object, json.loads(line))
             if not isinstance(item, dict):
                 continue
             value = cast(dict[str, object], item)
-            if not isinstance(value.get("account"), str) or not isinstance(value.get("at"), str):
+            account_text, at_text = value.get("account"), value.get("at")
+            if not isinstance(account_text, str) or not isinstance(at_text, str):
                 continue
-            at = datetime.fromisoformat(cast(str, value["at"]))
+            at = reading_time(at_text)
             if at.tzinfo is None:
                 continue
-            account = canonical_label(cast(str, value["account"]))
+            account = account_label(account_text)
             remaining = value.get("remaining")
             fable_remaining = value.get("fable_remaining")
             balance = value.get("credits")
             if _numeric(remaining):
                 weekly.setdefault(account, []).append(Reading(at, 100 - remaining))
             if _numeric(fable_remaining) and 0 <= fable_remaining <= 100:
+                reset = value.get("fable_reset")
                 fable.setdefault(account, []).append(FableReading(Reading(at, 100 - fable_remaining),
-                                                                 _fable_reset(value.get("fable_reset"))))
+                    fable_reset(reset if isinstance(reset, str) else None)))
             if _numeric(balance) and balance >= 0:
                 credits.setdefault(account, []).append(CreditReading(at, balance))
             if "claude_spend" in value:
