@@ -2735,7 +2735,8 @@ class FinalSendFailure(RuntimeError):
 
 def send_message(recipient: str, sender: str, message: str, *, key: str = "",
                  recipient_key: str = "", review_ask: str = "", purpose: Literal["console words", "alert"] = "console words",
-                 staff_delivery: bool = False, on_handoff: Callable[[send_result.HandoffWait], None] | None = None
+                 staff_delivery: bool = False, on_handoff: Callable[[send_result.HandoffWait], None] | None = None,
+                 unread_handoff_pending: bool = False
                  ) -> Literal["skipped", "pending"] | None:
     if not key:
         unrouted_alert.send_message(recipient, sender, message)
@@ -2750,6 +2751,11 @@ def send_message(recipient: str, sender: str, message: str, *, key: str = "",
     # No result header can follow a delivery, and another sender of the key can still deliver it.
     if (isinstance(outcome, (UnprovedDelivery, send_result.UnconfirmedSendOutcome))
             or outcome.header.outcome == "retry"):
+        return "pending"
+    if unread_handoff_pending and outcome.header.detail == send_result.HANDOFF_UNREAD:
+        return "pending"
+    if on_handoff is not None and outcome.header.outcome == "held":
+        on_handoff(send_result.HandoffWait.HELD)
         return "pending"
     if on_handoff is not None and (wait := send_result.handoff_wait(outcome.header)) is not None:
         on_handoff(wait)

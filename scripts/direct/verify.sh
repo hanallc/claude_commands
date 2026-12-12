@@ -2019,8 +2019,8 @@ workspace_taplo() {
     (
         # Explicit paths retain Taplo's include/exclude rules and omit untracked files.
         cd "$(git rev-parse --show-toplevel)" || return
-        local listing file pattern character index
-        local -a files=()
+        local listing file pattern character index file_status
+        local -a files=() patterns=()
         listing="$(mktemp)" || return
         if ! git ls-files -z -- '*.toml' > "$listing"; then
             rm -f "$listing"
@@ -2036,7 +2036,8 @@ workspace_taplo() {
                     *) pattern+="$character" ;;
                 esac
             done
-            files+=("$pattern")
+            files+=("$file")
+            patterns+=("$pattern")
         done < "$listing"
         rm -f "$listing"
         # No paths means a repository scan to Taplo, so skip the empty set.
@@ -2045,8 +2046,22 @@ workspace_taplo() {
         if [[ -n "${LINT_COPY_TREE:-}" && "${1:-}" != --check ]]; then
             cd "$LINT_COPY_TREE" || return
         fi
-        run taplo fmt "$@" -- "${files[@]}" || status=$?
+        run taplo fmt "$@" -- "${patterns[@]}" || status=$?
         if [[ "$status" != 0 && "${1:-}" == --check ]]; then
+            if (( status == 1 )); then
+                # Keep the workspace verdict if a diagnostic check stops early.
+                (
+                    for index in "${!patterns[@]}"; do
+                        file_status=0
+                        run taplo fmt "$@" -- "${patterns[index]}" >/dev/null 2>&1 || file_status=$?
+                        if (( file_status == 1 )); then
+                            file=${files[index]}
+                            printf 'verify.sh: %s: TOML is invalid or not properly formatted.\n' \
+                                "${file//$'\n'/\\n}" >&2
+                        fi
+                    done
+                ) || :
+            fi
             echo 'verify.sh: TOML check failed; files can be invalid or not properly formatted.' >&2
         fi
         return "$status"
