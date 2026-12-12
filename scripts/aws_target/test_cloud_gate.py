@@ -6944,7 +6944,7 @@ class GateDispatchJournalTests(unittest.TestCase):
                 holder = dispatch.holder
                 with (mock.patch.dict(os.environ),
                       mock.patch.object(store, 'host_name', return_value=holder.host),
-                      mock.patch.object(cloud_gate_run, 'process_start',
+                      mock.patch.object(cloud_gate, 'process_start',
                                         return_value=Gone() if owner_ended else Started(holder.start_time)),
                       mock.patch.object(subprocess, 'run', side_effect=systemctl),
                       mock.patch.object(cloud_gate, 'start_reconcile_service') as start,

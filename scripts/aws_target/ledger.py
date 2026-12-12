@@ -3731,13 +3731,17 @@ class _LaunchIndex:
     rows: _FirstLaunches
     counts: Mapping[str, int]
 
-    def booking_terms(self, booking: GateReservation) -> _GateLaunch:
-        launch = self.rows.get(booking.attempt)
-        if launch is None:
-            return _GateLaunch(booking.at, booking.instance_type)
-        if not launch.instance_type:
-            raise LedgerUnavailable('instance_type: expected nonempty text')
-        return launch
+    def booking_terms(self, bookings: Sequence[GateReservation]) -> tuple[_GateLaunch, ...]:
+        launches = self.rows.select(booking.attempt for booking in bookings)
+        return tuple(_booking_launch_terms(booking, launches.get(booking.attempt)) for booking in bookings)
+
+
+def _booking_launch_terms(booking: GateReservation, launch: _GateLaunch | None) -> _GateLaunch:
+    if launch is None:
+        return _GateLaunch(booking.at, booking.instance_type)
+    if not launch.instance_type:
+        raise LedgerUnavailable('instance_type: expected nonempty text')
+    return launch
 
 
 def _fixed_reserve(state: LedgerEvidence, settings: SpendingSettings, costs: CostEstimate,
@@ -4688,7 +4692,7 @@ class CostLedger:
                         and saved.launch == launch and saved.end_day == end_day):
                     priced.append(saved.priced)
                     continue
-            terms = launch_index.booking_terms(reservation)
+            terms = _booking_launch_terms(reservation, launch)
             size, at = terms.instance_type, terms.at
             days = tuple(datetime.fromtimestamp(left, ZoneInfo('UTC')).date().isoformat()
                          for left, _right in _days(at, max(at + 1, end), ZoneInfo('UTC')))
@@ -5871,17 +5875,17 @@ class _SpendingFileMissing:
 @dataclass(frozen=True)
 class _GateLaunchPricing:
     version: _SpendingFileVersion | _SpendingFileMissing
-    index: _LaunchIndex
     bookings: tuple[GateReservation, ...]
-    count_days: tuple[str, ...]
+    terms: tuple[_GateLaunch, ...]
+    counts: Mapping[str, int]
 
     def require_current(self, path: Path) -> None:
         if _spending_file_version(path) == self.version:
             return
         launches = GateSpendingReader(path.parent)._read_launch_history()  # pyright: ignore[reportPrivateUsage]
         current = _spending_launch_index(launches)
-        if (any(current.booking_terms(booking) != self.index.booking_terms(booking) for booking in self.bookings)
-                or any(current.counts.get(day, 0) != self.index.counts.get(day, 0) for day in self.count_days)):
+        if (current.booking_terms(self.bookings) != self.terms
+                or any(current.counts.get(day, 0) != count for day, count in self.counts.items())):
             raise SpendingInputsChanged('Cost files changed during the spending check')
 
 
@@ -5902,15 +5906,17 @@ class _GateStartInputs:
                             bookings: Sequence[GateReservation], readings: Sequence[ChargeRead],
                             now: int) -> _GateStartInputs:
         index = _spending_launch_index(launches)
+        terms = index.booking_terms(bookings)
         bills = {reading.day: reading for reading in _billed_readings(readings, now)}
         days = sorted(bills)
         # Closed bookings use the launch day's S3 share. The bill rate can carry from another day.
         priced_days = {days[max(0, bisect_right(days, datetime.fromtimestamp(
-            index.booking_terms(booking).at, UTC).date().isoformat()) - 1)]
-            for booking in bookings if days and isinstance(booking.state, GateTerminated)}
-        count_days = tuple(day for day in sorted(priced_days) if sum((row.usd for row in _gate_s3_usage(bills[day])), Decimal(0)))
+            launch.at, UTC).date().isoformat()) - 1)]
+            for booking, launch in zip(bookings, terms, strict=True) if days and isinstance(booking.state, GateTerminated)}
+        counts = {day: index.counts.get(day, 0) for day in priced_days
+                  if sum((row.usd for row in _gate_s3_usage(bills[day])), Decimal(0))}
         version = launches.version if isinstance(launches, _SpendingFileRead) else launches
-        return replace(self, launch_pricing=_GateLaunchPricing(version, index, tuple(bookings), count_days))
+        return replace(self, launch_pricing=_GateLaunchPricing(version, tuple(bookings), terms, counts))
 
     def require_current_journal(self) -> None:
         if self.launch_pricing is not None:
@@ -6638,6 +6644,7 @@ class GateLaunchHistory:
 
 
 _EMPTY_GATE_HISTORY = GateLaunchHistory(_JournalRows(Path(), (0, 0), 0, _LaunchStore(None, None, 0)))
+_EMPTY_LAUNCH_INDEX = _EMPTY_GATE_HISTORY.index
 
 
 @dataclass(frozen=True)
