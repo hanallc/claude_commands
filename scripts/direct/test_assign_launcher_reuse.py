@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from scripts.agents import codex_test_support as codex_fixture
 from scripts.direct import assign_launcher_test_support as launcher_fixture
+from scripts.direct import pass_record
 from scripts.direct.assign_launcher_test_support import read_object
 from scripts.lib.test_models_registry import write_registry
 from scripts.herdr import herdr, worker_panes
@@ -13,6 +14,19 @@ setUpModule = codex_fixture.setUpModule
 
 
 class AssignReuseTests(launcher_fixture.FirstDispatchFixture):
+    def test_identical_assign_calls_deliver_two_passes(self) -> None:
+        self.first_assignment()
+        _ = self.successful()
+
+        self.assertEqual(self.turn_starts, 2)
+        first, second = (line for _, line in self.native.agent.submitted)
+        self.assertEqual(pass_record.assignment_delivery_prompt(first), pass_record.assignment_delivery_prompt(second))
+        first_pass, second_pass = (event["pass_instance_id"] for event in self.events()
+                                   if event.get("event_type") == "pass_started")
+        self.assertNotEqual(first_pass, second_pass)
+        self.assertIn(f"DONE {first_pass}\n", first)
+        self.assertIn(f"DONE {second_pass}\n", second)
+
     def test_a_stopped_native_worker_recovers_the_same_thread_for_named_dispatch(self) -> None:
         self.first_assignment()
         name, original = next(iter(self.assignment_records().items()))

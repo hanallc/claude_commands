@@ -45,6 +45,7 @@ from scripts.whoami.run_out import WEEK
 from scripts.whoami.quota_alert import (RefusedAt, _refusal_window, blocked_next_move_line, blocked_next_move_reason_key, notify_blocked_next_move,  # pyright: ignore[reportPrivateUsage]
                          BlockedHeadReason as BlockedHeadReason, NoTargetReading as NoTargetReading,
                          TargetReadingUnavailable as TargetReadingUnavailable,
+                         TargetLoginExpired,
                          TargetLoginRenewalFailed as TargetLoginRenewalFailed,
                          TargetAtOrBelowThreshold as TargetAtOrBelowThreshold,
                          TargetUnresolvedRefusal as TargetUnresolvedRefusal,
@@ -169,8 +170,8 @@ class HoldStartedDocument(TypedDict):
     group: NotRequired[accounts.ClaudeGroup]
     target: NotRequired[str]
     measure: NotRequired[str]
-    minutes: NotRequired[float]
-    source: NotRequired[dict[str, object]]
+    minutes: float
+    source: dict[str, object]
 
 
 class WatchStateDocument(TypedDict):
@@ -178,11 +179,6 @@ class WatchStateDocument(TypedDict):
     notices: dict[str, str]
     auto_move_notices: NotRequired[dict[str, str]]
     auto_move_holds: NotRequired[dict[str, HoldStartedDocument]]
-
-
-@dataclass(frozen=True)
-class LegacyHoldDuration:
-    """A pre-duration hold still uses its entry's fixed minutes."""
 
 
 @dataclass(frozen=True)
@@ -239,7 +235,7 @@ class HoldStarted:
     at: datetime
     move_id: str | accounts.NoGroupTransition
     percent: float
-    duration: next_moves.ResolvedHold | LegacyHoldDuration = LegacyHoldDuration()
+    duration: next_moves.ResolvedHold
     rule: HoldRuleScope | UnboundHoldRule = UnboundHoldRule()
 
     def __post_init__(self) -> None:
@@ -288,17 +284,12 @@ def _current_saved_hold(holds: Mapping[str, HoldStarted], rule: AutoMoveRule,
         return NoActiveAutoHold()
 
     mode = rule.when.hold_mode
-    duration = hold.duration
     if isinstance(mode, next_moves.FixedHold):
-        if mode.minutes == 0:
+        if mode.minutes == 0 or hold.duration.source != mode:
             return NoActiveAutoHold()
-        if isinstance(duration, LegacyHoldDuration):
-            duration = next_moves.ResolvedHold(mode.minutes, mode)
-        elif duration.source != mode:
-            return NoActiveAutoHold()
-    elif isinstance(duration, LegacyHoldDuration) or isinstance(duration.source, next_moves.FixedHold):
+    elif isinstance(hold.duration.source, next_moves.FixedHold):
         return NoActiveAutoHold()
-    return replace(hold, rule=scope, duration=duration)
+    return replace(hold, rule=scope)
 
 
 @dataclass(frozen=True)
@@ -386,9 +377,7 @@ def _decode_hold_rule(fields: dict[str, object]) -> HoldRuleScope | UnboundHoldR
     return HoldRuleScope(group, target, next_moves.parse_quota_measure(measure))
 
 
-def _decode_hold_duration(fields: dict[str, object]) -> next_moves.ResolvedHold | LegacyHoldDuration:
-    if "minutes" not in fields:
-        return LegacyHoldDuration()
+def _decode_hold_duration(fields: dict[str, object]) -> next_moves.ResolvedHold:
     minutes, source = fields.get("minutes"), fields.get("source")
     if (not isinstance(minutes, (int, float)) or isinstance(minutes, bool)
             or minutes < 0 or not math.isfinite(minutes) or not isinstance(source, dict)):
@@ -407,17 +396,18 @@ def _decode_hold_duration(fields: dict[str, object]) -> next_moves.ResolvedHold 
 
 
 def _hold_document(hold: HoldStarted) -> HoldStartedDocument:
-    document = HoldStartedDocument(account=hold.account, at=hold.at.isoformat(),
-                                   move_id=hold.move_id if isinstance(hold.move_id, str) else "", percent=hold.percent)
+    source = hold.duration.source
+    document = HoldStartedDocument(
+        account=hold.account, at=hold.at.isoformat(),
+        move_id=hold.move_id if isinstance(hold.move_id, str) else "", percent=hold.percent,
+        minutes=hold.duration.minutes,
+        source=({"kind": "pace", "points_per_hour": source.points_per_hour}
+                if isinstance(source, next_moves.PaceEstimate) else
+                {"kind": "no usable pace"} if isinstance(source, next_moves.NoUsablePace)
+                else {"kind": "fixed"}),
+    )
     if isinstance(hold.rule, HoldRuleScope):
         document.update(group=hold.rule.group, target=hold.rule.target, measure=hold.rule.measure.value)
-    if isinstance(hold.duration, next_moves.ResolvedHold):
-        document["minutes"] = hold.duration.minutes
-        source = hold.duration.source
-        document["source"] = ({"kind": "pace", "points_per_hour": source.points_per_hour}
-                              if isinstance(source, next_moves.PaceEstimate) else
-                              {"kind": "no usable pace"} if isinstance(source, next_moves.NoUsablePace)
-                              else {"kind": "fixed"})
     return document
 
 
@@ -459,7 +449,7 @@ def started_next_move_holds(entries: tuple[next_moves.NextMove, ...]) -> dict[st
         if entry.id not in holds:
             continue
         hold = _current_saved_hold(holds, AutoMoveRule.from_entry(entry), _group_selection(selected, entry.group))
-        if isinstance(hold, HoldStarted) and isinstance(hold.duration, next_moves.ResolvedHold):
+        if isinstance(hold, HoldStarted):
             started[entry.id] = next_moves.StartedHold(hold.at, hold.duration)
     return started
 
@@ -1772,8 +1762,10 @@ def _choose_auto_move_target(rule: AutoMoveRule, current_account: str, now: date
         if isinstance(sign_in, accounts.MoveRefused):
             blocked.append((candidate, TargetPreparationRefused(sign_in.reason)))
             continue
-        target_usage = usage_store.load().get(usage_store.key("Claude", sign_in.login), {})
+        login = sign_in.identity.login
+        target_usage = usage_store.load().get(usage_store.key("Claude", login), {})
         checked_at = max(checked_at, datetime.now(timezone.utc))
+        outcome = usage_store.latest_read_outcome(target_usage)
         target = refusals.usage_reading_with_age("claude", target_usage, checked_at, stale_after)
         weekly = target.weekly if not isinstance(target, refusals.NoReading) else refusals.NoWindow()
         last_read = weekly.at if isinstance(weekly, refusals.ReadingWindow) else NoTargetReading()
@@ -1786,18 +1778,25 @@ def _choose_auto_move_target(rule: AutoMoveRule, current_account: str, now: date
             if dry_run or _target_read_completed_in_pass(target_usage, now, checked_at):
                 blocked.append((candidate, TargetReadingUnavailable(last_read)))
                 continue
-            refreshed = _read_reset_target(sign_in, max(passed_resets), checked_at, stale_after)
+            refreshed = _read_reset_target(sign_in.identity, max(passed_resets), checked_at, stale_after)
             if isinstance(refreshed, refusals.NoReading):
                 blocked.append((candidate, TargetReadingUnavailable(last_read)))
                 continue
             target, checked_at = refreshed.reading, refreshed.checked_at
         reason: BlockedHeadReason
-        if not passed_resets and usage_store.latest_read_outcome(target_usage) in (agent_accounts.UsageReadOutcome.STALE_TOKEN,
-                                                          agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN):
+        if not passed_resets and outcome in accounts.CLAUDE_LOGIN_TOKEN_UNAVAILABLE:
             attempt = accounts.login_renewal_attempts().get(label)
-            reason = (TargetLoginRenewalFailed(attempt.result.detail)
-                      if attempt is not None and isinstance(attempt.result, accounts.LoginRenewalFailed)
-                      else TargetReadingUnavailable(last_read))
+            stored_end = agent_accounts.login_end_from_iso(target_usage.get("login_ends_at"))
+            login_end = (stored_end if isinstance(stored_end, agent_accounts.LoginEndKnown)
+                         and stored_end.at > sign_in.login_end.at else sign_in.login_end)
+            expiry = accounts.claude_login_expiry(label, login, login_end, outcome, attempt, checked_at)
+            if expiry is not accounts.ClaudeLoginExpiry.UNPROVEN:
+                reason = TargetLoginExpired()
+            elif (attempt is not None and isinstance(attempt.result, accounts.LoginRenewalFailed)
+                  and not isinstance(attempt.result, accounts.LoginProbeExpired)):
+                reason = TargetLoginRenewalFailed(attempt.result.detail)
+            else:
+                reason = TargetReadingUnavailable(last_read)
         elif not isinstance(target, refusals.FreshReading):
             reason = TargetReadingUnavailable(last_read)
         else:
@@ -1810,7 +1809,7 @@ def _choose_auto_move_target(rule: AutoMoveRule, current_account: str, now: date
                 reason = TargetAtOrBelowThreshold(window.left, rule.when.percent)
             elif target.weekly.left <= 0:
                 reason = TargetAtOrBelowThreshold(0, 0)
-            elif refusals.blocking(held_refusals, "claude", sign_in.login, family, target, checked_at) is not None:
+            elif refusals.blocking(held_refusals, "claude", login, family, target, checked_at) is not None:
                 reason = TargetUnresolvedRefusal()
             elif isinstance(usage := accounts.claude_move_usage_refusal(label, target, checked_at), accounts.MoveRefused):
                 reason = TargetPreparationRefused(usage.reason)
@@ -1913,8 +1912,7 @@ def _check_auto_move(rule: AutoMoveRule, selection: GroupSelection, observed_at:
             duration = next_moves.resolve_hold(mode, selection.account, now, account_config=account_config)
             hold_rule = HoldRuleScope(rule.group, rule.to, rule.when.measure)
             hold = HoldStarted(selection.account, observed_at, selection.move_id, rule.when.percent, duration, hold_rule)
-        if (isinstance(hold.duration, next_moves.ResolvedHold)
-                and (now - hold.at).total_seconds() / 60 < hold.duration.minutes):
+        if (now - hold.at).total_seconds() / 60 < hold.duration.minutes:
             return AutoMoveCheck(AutoMoveNotDue(), hold)
     return _chosen_auto_move(rule, selection.account, now, account_config, hold, dry_run=dry_run)
 
@@ -1959,9 +1957,9 @@ def _apply_auto_move_check(rule: AutoMoveRule, selection: GroupSelection, check:
         destination = accounts.NamedAccount(action.to, accounts.account_dir(action.to))
         checked_at = datetime.now(timezone.utc)
         admission = accounts.move_target_sign_in(destination, checked_at)
-        if isinstance(admission, agent_accounts.NumberedAccount):
+        if isinstance(admission, accounts.MoveTargetSignedIn):
             stale_after = timedelta(minutes=account_config.whole("usage_stale_minutes"))
-            reading = refusals.stored_reading_with_age("claude", admission.login, checked_at, stale_after)
+            reading = refusals.stored_reading_with_age("claude", admission.identity.login, checked_at, stale_after)
             admission = (accounts.claude_move_usage_refusal(action.to, reading, checked_at)
                          if isinstance(reading, refusals.FreshReading) else accounts.TargetCanWork())
         if isinstance(admission, accounts.MoveRefused):
@@ -2119,9 +2117,7 @@ def renew_expired_logins(now: datetime, dry_run: bool, *, account_config: conf.C
             lines.append(f"would renew {named.label}")
             continue
         result = accounts.renew_login(named.label, account_config=account_config)
-        attempts[named.label] = accounts.LoginRenewalAttempt(now, result)
-        _atomic_json(accounts.login_renewals_file(),
-                     {label: accounts.login_renewal_record(attempt) for label, attempt in attempts.items()})
+        accounts.save_login_renewal_attempt(named.label, accounts.LoginRenewalAttempt(now, result))
         lines.append(f"{named.label} login renewed" if isinstance(result, accounts.LoginRenewed)
                      else f"{named.label} login renewal failed: {result.detail}"
                      if isinstance(result, accounts.LoginRenewalFailed)

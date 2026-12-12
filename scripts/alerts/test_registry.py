@@ -68,6 +68,11 @@ class RegistryTests(unittest.TestCase):
             with self.subTest(unit=unit, value=value):
                 self.assertEqual(registry.shown_value(unit, value), shown)
 
+    def test_the_memory_stop_repeats_each_stop(self) -> None:
+        # memory_stop.py keys each message by its journal entry, so every stop sends one.
+        memory_stop, = (alert for alert in registry.alerts() if alert.number == 60)
+        self.assertEqual(memory_stop.repeats, (registry.Fixed("Each stop"),))
+
     def test_rows_are_numbered_once_and_name_programs_that_exist(self) -> None:
         # A number stays with its alert: the Alerts switch setting stores numbers, so a removed row leaves a gap.
         numbers = [alert.number for alert in registry.alerts()]

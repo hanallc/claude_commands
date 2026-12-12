@@ -22,6 +22,7 @@ import select
 from selectors import EVENT_READ, EVENT_WRITE
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -42,7 +43,7 @@ from scripts.build_queue import admission_records as records
 from scripts.build_queue import named_machines
 from scripts.build_queue import admission_service as service
 from scripts.build_queue import placement, queue_snapshot
-from scripts.production import staff
+from scripts.production import duty_alert, staff
 from scripts.mac_test import claim_state
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_queue.queue_fixture import blocking_slot, fixture_reservation, write_process, write_scope
@@ -51,6 +52,8 @@ from scripts.lib.socket_test_support import short_socket_directory
 
 NOW = datetime(2026, 10, 31, 12, tzinfo=UTC).timestamp()
 GIB = records.GIB
+# The fixture holder of the build reading alert duty.
+READING_ALERT_HOLDER = duty_alert.Recipient(staff.StaffId(str(uuid.UUID(int=303))))
 DEFAULT_WIDTH = records.RequestedTestWidth(8)
 DEFAULT_CALL = test_phase.CallRecord("call-1")
 FIXTURE_POLICY = admission_policy_fixture()
@@ -142,18 +145,35 @@ class ObservedAdmissionServer(service.AdmissionServer):
                  host_probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence] | None = None,
                  job_start_reader: Callable[[wire.Owner], records.CiJobStart] | None = None,
                  caller_role: Callable[[int], named_machines.CallerRole] | None = None,
-                 member_row: Callable[[str], staff.StaffRow | None] | None = None) -> None:
+                 member_row: Callable[[str], staff.StaffRow | None] | None = None,
+                 linux_only_after_mac: Callable[[str, placement.PlacementConstraints], bool] | None = None) -> None:
         self.check_access: Callable[[str], None] = check_access
         self.before_admission: Callable[[], None] = before_admission
         self.wake_lock: threading.Lock = threading.Lock()
         super().__init__(state_dir, clock, readings, proc, fault=fault, socket_path=socket_path, host_probe=host_probe,
                          job_start_reader=job_start_reader, caller_role=caller_role,
-                         member_row=member_row)
+                         member_row=member_row, linux_only_after_mac=linux_only_after_mac)
 
     @override
     def close(self) -> None:
         with self.wake_lock:
             super().close()
+
+    @override
+    def _machine_pin(self, connection: service.Connection | service.NoConnection) -> wire.MachinePin:
+        """A test's verify call gets the pin of its FIXTURE_MACHINE_PIN; verify.sh reads no pin variable (List 2602)."""
+        from scripts.direct.verify_machine_pin_test_support import PIN_ENVIRONMENT
+
+        if isinstance(connection, service.Connection):
+            pid = struct.unpack("3i", connection.socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+            prefix = f"{PIN_ENVIRONMENT}=".encode()
+            with suppress(OSError):
+                for entry in (Path("/proc") / str(pid) / "environ").read_bytes().split(b"\0"):
+                    if entry.startswith(prefix):
+                        machine, _, rest = entry[len(prefix):].decode().partition("\t")
+                        producer, _, words = rest.partition("\t")
+                        return wire.MachinePin(machine, producer, words)
+        return super()._machine_pin(connection)
 
     def wake_loop(self) -> None:
         with self.wake_lock:
@@ -470,6 +490,8 @@ class AdmissionFixture(ExitStack):
             # The server sends alerts from a background thread, so an alert can come after a test's own sender
             # patch ends. This patch lasts until the server closes; a test that checks an alert patches over it.
             _ = self.enter_context(mock.patch.object(service, "run_admission_sender", side_effect=refuse_real_sender))
+            # The reading alert goes to the duty holder; the fixture reads no live staff record.
+            _ = self.enter_context(mock.patch.object(service, "reading_alert_recipient", return_value=READING_ALERT_HOLDER))
             self.temporary: Path = self.root / "tmp"
             self.temporary.mkdir(parents=True, exist_ok=True)
             logs = log_dir if log_dir is not None else self.root / "log"
@@ -530,6 +552,9 @@ class AdmissionFixture(ExitStack):
                 lambda pid: named_machines.ProducerCaller("fixture producer"))
             # The test reads no live staff record; a test of a machine permission sets its own rows (List 2602).
             self.member_row: Callable[[str], staff.StaffRow | None] = lambda reference: None
+            # The test reads no live Mac settings; a test of a Linux-only proof sets its own answer (List 2602).
+            self.linux_only_after_mac: Callable[[str, placement.PlacementConstraints], bool] = (
+                lambda target, constraints: False)
             self.server: ObservedAdmissionServer = self.new_server()
         except BaseException:
             self.close()
@@ -542,7 +567,9 @@ class AdmissionFixture(ExitStack):
                                          before_admission=self.advance_idle_spacing, host_probe=self.read_provider,
                                          job_start_reader=self.read_job_start,
                                          caller_role=lambda pid: self.caller_role(pid),
-                                         member_row=lambda reference: self.member_row(reference))
+                                         member_row=lambda reference: self.member_row(reference),
+                                         linux_only_after_mac=lambda target, constraints: self.linux_only_after_mac(
+                                             target, constraints))
         if start:
             server.start()
         return server

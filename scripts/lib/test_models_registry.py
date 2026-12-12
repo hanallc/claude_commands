@@ -188,6 +188,23 @@ class RegistryPublicationTests(ScriptRepositoryTestCase):
             catalog = claude_catalog_environment(account_home, {model: model for model in models})
         return {**self.environment, **catalog}
 
+    def test_publication_adds_the_message_reviewer_after_unit(self) -> None:
+        _ = write_registry(self.repo / "config/models.conf", {
+            "producer_defaults": {"model": "claude:opus:high"},
+        })
+        environment = self.migration_claude_environment("opus")
+        self.seed()
+        with (patch.dict(os.environ, environment, clear=True),
+              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
+              patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account")):
+            pure = models_registry.preview_role_migration(self.repo)
+            published = models_registry.preview_role_migration(self.repo, publication=True)
+        key = "message_review.reviewer"
+        self.assertNotIn(key, registry_rows.parse_registry(pure.after.models)["roles"])
+        self.assertIn("\nunit=claude:opus:xhigh\n\n# text: family:model:effort for one or both families\n" +
+                      "message_review.reviewer=claude:opus:medium\n", published.after.models)
+        self.assertEqual(published.selections[key].profile.value(), "claude:opus:medium")
+
     def test_role_migration_rejects_a_missing_named_window_before_publication_edits(self) -> None:
         _ = write_registry(self.repo / "config/models.conf", {
             "producer_defaults": {"model": "claude:opus:high"},
@@ -1647,6 +1664,23 @@ class LaunchSettingsTests(unittest.TestCase):
             return models_registry.producer_launch_settings()
         return models_registry.launch_settings(section, key)
 
+    def test_missing_message_reviewer_keeps_the_legacy_lookup_result(self) -> None:
+        _ = self.path.write_text("[roles]\nunit=claude:opus:high\nmessage_review.reviewer=claude:opus:medium\n" +
+                                 "\n[claude.agents]\nopus=medium,high\n")
+        self.assertEqual(self.settings("message_review", "reviewer"), ("claude", "opus", "medium", ""))
+        for form in ("[roles]\nunit=claude:opus:high\n",
+                     "[assignments]\nproduction=claude\n\n[production.claude]\ndirector=opus:high\n"):
+            with self.subTest(form=form):
+                _ = self.path.write_text(form + "\n[claude.agents]\nopus=medium,high\n")
+                self.assertEqual(self.settings("production", "director"), ("claude", "opus", "high", ""))
+                with self.assertRaisesRegex(ValueError, r"no \[assignments\] entry for 'message_review'"):
+                    _ = self.settings("message_review", "reviewer")
+
+    def test_message_reviewer_role_accepts_a_service_tier(self) -> None:
+        rows = registry_rows.role_values("[roles]\nmessage_review.reviewer=claude:opus:medium\n"
+                                        + "[service_tiers]\nmessage_review.reviewer=flex\n")
+        self.assertEqual(rows["roles", "message_review.reviewer.service_tier"], "flex")
+
     def forced_worker_shell_settings(self) -> tuple[str, ...]:
         result = subprocess.run([
             "bash", "-c", 'source "$1"; _agents_resolve_task direct.test codex worker.staff-one.model worker.test.model ' +
@@ -2092,6 +2126,39 @@ class LaunchSettingsTests(unittest.TestCase):
         self.assertEqual(errors.getvalue(), "")
         _ = write_registry(self.path, {"roles": {}})
         self.assertEqual(models_registry.compact_window_arguments("producer"), [])
+
+    def test_save_automatic_compact_window_keeps_a_concurrent_role_edit(self) -> None:
+        before = "[compact_windows]\nproducer=400000\nunit=283800\n"
+        _ = self.path.write_text(before, encoding="utf-8")
+
+        def read_before_edit(path: Path) -> str:
+            _ = path.write_text(before.replace("283800", "308000"), encoding="utf-8")
+            return before
+
+        with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(self.path)}),
+              patch.object(models_registry, "registry_text", side_effect=read_before_edit)):
+            saved = models_registry.save_compact_window("producer", models_registry.AutomaticWindow.AUTO)
+
+        self.assertEqual(saved.text, self.path.read_text(encoding="utf-8"))
+        self.assertEqual(models_registry.checked_compact_windows(saved.text), {"producer": "auto", "unit": "308000"})
+
+    def test_save_automatic_compact_window_preserves_the_approved_role_format(self) -> None:
+        before = ("[roles]\nunit=claude:opus:high\n\n"
+                  "[compact_windows]\nunit=300000\nunit.east/duplicate=320000\n")
+        _ = self.path.write_text(before, encoding="utf-8")
+
+        with patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(self.path)}):
+            saved = models_registry.save_compact_window("unit", models_registry.AutomaticWindow.AUTO)
+            configuration = models_registry.current_launch_snapshot()
+
+        self.assertEqual(saved.text, self.path.read_text(encoding="utf-8"))
+        self.assertEqual(registry_rows.parse_registry(saved.text), {
+            "roles": {"unit": "claude:opus:high"},
+            "compact_windows": {"unit": "auto", "unit.east/duplicate": "320000"},
+        })
+        self.assertEqual(models_registry.compact_window_arguments("unit", configuration=configuration), [])
+        self.assertEqual(models_registry.compact_window_arguments("unit", instance=("east", "duplicate"),
+                         configuration=configuration), ["--autocompact", "320000"])
 
     def test_a_bad_compact_window_prints_one_anomaly_and_keeps_the_settings_json_window(self) -> None:
         from scripts.lib.test_names import fixture_names

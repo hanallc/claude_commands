@@ -431,12 +431,109 @@ class DefaultSubmissionNotice(StrEnum):
 
 
 @dataclass(frozen=True)
+class StaffFiler:
+    staff_id: staff.StaffId
+
+
+@dataclass(frozen=True)
+class SessionFiler:
+    session_id: str
+
+    @property
+    def label(self) -> str:
+        return self.session_id + NO_STAFF_ROW
+
+
+NO_STAFF_ROW = " (no staff row)"
+UNKNOWN_FILING_SESSION = "unknown session"
+COMMAND_SOURCE = " via /new_item"
+NATE_WORDS_SOURCE = " (nate's words)"
+
+
+class FilingWords(StrEnum):
+    NATE = "nate"
+    FILER = "filer"
+
+
+@dataclass(frozen=True)
+class CommandFiling:
+    filer: StaffFiler | SessionFiler
+    words: FilingWords
+
+    @property
+    def source(self) -> str:
+        filer = self.filer.staff_id if isinstance(self.filer, StaffFiler) else self.filer.label
+        return filer + COMMAND_SOURCE + (NATE_WORDS_SOURCE if self.words is FilingWords.NATE else "")
+
+
+class NoCommandFiling(StrEnum):
+    RECORDED = "no recorded command filer"
+
+
+def valid_filing_session(value: str) -> bool:
+    return value == UNKNOWN_FILING_SESSION or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value) is not None
+
+
+def read_command_filing(value: object) -> CommandFiling:
+    fields = _mapping(value, "Command filing")
+    words = fields.get("words")
+    if fields.keys() != {"filer", "words"} or not isinstance(words, str) or words not in FilingWords:
+        raise SubmissionError("Invalid command filing source.")
+    filer = _mapping(fields["filer"], "Command filer")
+    if filer.keys() == {"staff_id"} and isinstance(identity := filer["staff_id"], str):
+        try:
+            return CommandFiling(StaffFiler(staff.native_id(identity)), FilingWords(words))
+        except staff.StaffRefused:
+            pass
+    if filer.keys() == {"session_id"} and isinstance(session := filer["session_id"], str) and valid_filing_session(session):
+        return CommandFiling(SessionFiler(session), FilingWords(words))
+    raise SubmissionError("Invalid command filing source.")
+
+
+def command_filing_source(source: str) -> CommandFiling | NoCommandFiling:
+    """Recover the filer and words author from an Added source."""
+    reference = source.removesuffix(NATE_WORDS_SOURCE)
+    if not reference.endswith(COMMAND_SOURCE):
+        return NoCommandFiling.RECORDED
+    words = FilingWords.FILER if reference == source else FilingWords.NATE
+    filer = reference.removesuffix(COMMAND_SOURCE)
+    if filer.endswith(NO_STAFF_ROW):
+        session = filer.removesuffix(NO_STAFF_ROW)
+        if valid_filing_session(session):
+            return CommandFiling(SessionFiler(session), words)
+    try:
+        return CommandFiling(StaffFiler(staff.native_id(filer)), words)
+    except staff.StaffRefused:
+        return NoCommandFiling.RECORDED
+
+
+@dataclass(frozen=True)
 class SubmissionNotice:
     kind: SubmissionKind | Literal["feedback", "efficiency"] | ListKind
     from_command: bool = False
+    filing: CommandFiling | NoCommandFiling = NoCommandFiling.RECORDED
+
+    def fields(self) -> dict[str, object]:
+        fields: dict[str, object] = {"kind": self.kind, "from_command": self.from_command}
+        if isinstance(self.filing, CommandFiling):
+            fields["filing"] = asdict(self.filing)
+        return fields
 
 
 type Notice = SubmissionNotice | DefaultSubmissionNotice
+
+
+def command_filing(notice: Notice) -> CommandFiling | NoCommandFiling:
+    return notice.filing if isinstance(notice, SubmissionNotice) else NoCommandFiling.RECORDED
+
+
+def filing_source(notice: Notice, *, legacy_command: bool = False) -> str:
+    filing = command_filing(notice)
+    if isinstance(filing, CommandFiling):
+        return filing.source
+    if isinstance(notice, SubmissionNotice):
+        legacy_command = legacy_command or notice.from_command
+    return "nate via /new_item" if legacy_command else "nate via New item"
 
 
 @dataclass(frozen=True)
@@ -840,13 +937,20 @@ def _read_notice(value: object) -> Notice:
     from_command = fields.get("from_command", False)
     if not isinstance(from_command, bool):
         raise SubmissionError("Invalid submission notice source.")
+    filing = fields.get("filing", NoCommandFiling.RECORDED)
+    if "filing" in fields and filing != NoCommandFiling.RECORDED:
+        if not from_command:
+            raise SubmissionError("Invalid command filing source.")
+        filing = read_command_filing(filing)
+    else:
+        filing = NoCommandFiling.RECORDED
     if kind == "feedback":
-        return SubmissionNotice("feedback", from_command)
+        return SubmissionNotice("feedback", from_command, filing)
     if kind == "efficiency":
-        return SubmissionNotice("efficiency", from_command)
+        return SubmissionNotice("efficiency", from_command, filing)
     if (listed := list_kind(kind)) is not None:
-        return SubmissionNotice(listed, from_command)
-    return SubmissionNotice(read_kind(kind), from_command)
+        return SubmissionNotice(listed, from_command, filing)
+    return SubmissionNotice(read_kind(kind), from_command, filing)
 
 
 def read_request(value: object, *, has_capture: bool = False, limits: NewItemLimits | None = None) -> NewItemRequest:
@@ -925,6 +1029,8 @@ def stored_submission(details: ReviewSubmission) -> dict[str, object]:
         _ = fields.pop("image_digests")
     if isinstance(details.notice, DefaultSubmissionNotice):
         _ = fields.pop("notice")
+    else:
+        fields["notice"] = details.notice.fields()
     _ = fields.pop("assignment")
     if isinstance(details.assignment, ChosenAssignee):
         fields["assignee_id"] = details.assignment.id

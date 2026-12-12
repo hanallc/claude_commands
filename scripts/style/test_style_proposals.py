@@ -29,6 +29,7 @@ from typing import cast, final, override
 from unittest import mock
 
 
+from scripts.lib.python_startup.sitecustomize import STARTUP_FILES
 from scripts.prioritize import renumber as ranking
 from scripts.style import rules
 from scripts.style import coverage_report
@@ -2766,17 +2767,6 @@ class StyleProposalsTests(unittest.TestCase):
             self.assertEqual(self.calls, [])
             self.assertEqual(ledger.held_findings(style_ledger.HeldFindingsInState("unfiled")), (finding,))
 
-    def test_issue_examples_define_after_as_the_whole_before_span_replacement(self) -> None:
-        with self.ledger() as ledger:
-            finding = self.hold(ledger)
-            issue, = self.file(ledger)
-        body = issue.read_text()
-        self.assertIn("The After text replaces the whole Before span.", body)
-        self.assertIn("never the old wording with a new line added", body)
-        self.assertIn("Rewrite a comment to name the constructs and keep every reason.", body)
-        self.assertIn("Before:\n```\n" + finding.before + "\n```", body)
-        self.assertIn("After:\n```\n" + finding.after + "\n```", body)
-
     def test_decisions_group_by_rule_and_crate_with_ledger_sites_and_issue_fields(self) -> None:
         with self.ledger() as ledger:
             first = self.hold(ledger)
@@ -2939,6 +2929,28 @@ class StyleProposalsTests(unittest.TestCase):
                 self.assertEqual([call.args[0][-1] for call in run.call_args_list], ["--check"])
                 self.assertEqual(record_store.file_stamp(export), before)
                 self.assertEqual(export.read_bytes(), b"")
+
+    def test_each_startup_file_changes_the_ranking_stamp(self) -> None:
+        vault = self.proposals.parent
+        self.proposals.mkdir(parents=True, exist_ok=True)
+        goals = vault / "prioritization goals.md"
+        _ = goals.write_text("## Current goals\n")
+        with (mock.patch.object(ranking, "VAULT_PATH", vault),
+              mock.patch.object(ranking, "ISSUES_PATH", self.proposals),
+              mock.patch.object(ranking, "GOALS_PATH", goals),
+              mock.patch.object(style_proposals, "SCRIPTS", self.root / "scripts"),
+              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", ""))):
+            previous = renumber_issues(remember=True)
+            self.assertIsInstance(previous, str)
+            for path in STARTUP_FILES:
+                with self.subTest(path=path):
+                    startup_file = self.root / path
+                    startup_file.parent.mkdir(parents=True, exist_ok=True)
+                    _ = startup_file.write_text("startup change\n")
+                    current = renumber_issues(remember=True)
+                    self.assertIsInstance(current, str)
+                    self.assertNotEqual(current, previous)
+                    previous = current
 
     def test_complete_reuses_unchanged_issue_and_ranking_checks(self) -> None:
         vault = self.root / "rust/hanadocs"

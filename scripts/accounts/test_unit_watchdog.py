@@ -281,6 +281,8 @@ class QualifiedRecoveryTests(StaffTestCase):
             codex_hard_stop.AccountProcess(lifetime, "/bin/codex", ("codex", "resume")), lifetime)
         prepare = codex_hard_stop._owner_stop_signal  # pyright: ignore[reportPrivateUsage]
         account_home = self.root / ".codex1"
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "shutdown.conf")
+        write_claims = moves._write_member_move_claims  # pyright: ignore[reportPrivateUsage]
         send_signal = Mock()
         lock_checks: list[str] = []
         held: set[str] = set()
@@ -303,7 +305,8 @@ class QualifiedRecoveryTests(StaffTestCase):
             lock_checks.append("quota")
             return "codex1"
 
-        with (patch.object(remote, "local_machine", return_value="natedev"),
+        with (patch.object(moves, "store_file", return_value=self.root / "claim-fixture" / "moves.jsonl"),
+              patch.object(remote, "local_machine", return_value="natedev"),
               patch.object(codex_hard_stop, "leader_session",
                            return_value=codex_hard_stop.RecordedCodexSession(director.current_session)),
               patch.object(staff, "slot_operation", return_value=lock("staff row")),
@@ -317,11 +320,12 @@ class QualifiedRecoveryTests(StaffTestCase):
             with lock("quota state"), lock("workers move"):
                 for driver in (moves.PaneWorkerMove.PANE, moves.ProfileFamilyMove.SWITCH):
                     request = moves.MemberMoveRequest("fixture", "revision", "codex2", driver)
-                    claimed = moves.MemberMoveClaims(admitted=moves.MemberMoveClaim(request, 1, "codex1"))
+                    claimed = moves.MemberMoveClaims(1, admitted=moves.MemberMoveClaim(request, 1, "codex1"))
+                    write_claims(director.id, claimed)
                     with (self.subTest(driver=driver),
-                          patch.object(moves, "read_member_move_claims", return_value=claimed),
                           self.assertRaisesRegex(PermissionError, "account move owns")):
                         plan.signal(process)
+                write_claims(director.id, moves.MemberMoveClaims(1))
                 with self.assertRaisesRegex(PermissionError, "has capacity"):
                     has_capacity.signal(process)
                 send_signal.assert_not_called()

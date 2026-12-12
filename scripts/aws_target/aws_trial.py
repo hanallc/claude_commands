@@ -47,6 +47,10 @@ from scripts.build_queue.admission_wire import CloudGroup, Owner
 from scripts.build_targets import target_config
 from scripts.production.gate_modules import GateRefused
 
+from scripts.aws_target.controller_lock import ledger_writer
+
+LEDGER_WRITER_PROTOCOL = 3
+
 
 NIXOS_LOCK = Path('/etc/nixos/flake.lock')
 
@@ -74,11 +78,12 @@ def cpu_trial_scope(trial_id: str) -> str:
 
 
 def main(argv: Sequence[str], settings_path: Path, directory: Path) -> int:
-    if '--paired-cleanup' in argv:
-        return paired_cleanup_main(argv, settings_path, directory)
-    if '--paired-worker' in argv:
-        return paired_worker_main(argv, settings_path, directory)
-    return paired_main(argv, directory)
+    with ledger_writer(directory):
+        if '--paired-cleanup' in argv:
+            return paired_cleanup_main(argv, settings_path, directory)
+        if '--paired-worker' in argv:
+            return paired_worker_main(argv, settings_path, directory)
+        return paired_main(argv, directory)
 
 
 @dataclass(frozen=True)

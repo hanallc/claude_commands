@@ -16,6 +16,10 @@ from scripts.lib.atomic_file import create_text_atomic
 from scripts.lib import conf
 from scripts.mac_test.claim_state import read_json_object
 
+from scripts.aws_target.controller_lock import ledger_writer
+
+LEDGER_WRITER_PROTOCOL = 3
+
 
 @dataclass(frozen=True)
 class AwsStatusMeasurement:
@@ -101,7 +105,8 @@ def charge_period_day(_settings: SpendingSettings, now: int) -> date:
 def read_charges(settings_path: Path, directory: Path, now: int,
                  fetch: Callable[[int, int], Sequence[ChargeRead]]) -> ChargeRead | MeasurementUnavailable:
     """Read charges through the ledger's schedule and recovery lock."""
-    return ledger.CostLedger(directory).refresh_charges(settings_path, now, fetch)
+    with ledger_writer(directory):
+        return ledger.CostLedger(directory).refresh_charges(settings_path, now, fetch)
 
 
 def number(value: object) -> Decimal:

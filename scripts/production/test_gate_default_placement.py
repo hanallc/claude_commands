@@ -1113,7 +1113,6 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 # A gate run on a guest exports its own GATE_BASEDPYRIGHT; the test reads only the one it installs.
                 _ = os.environ.pop('GATE_BASEDPYRIGHT', None)
                 _ = write_config_fixture(Path(directory) / 'gate.conf', 'type_checker_heap_mib=7168\n')
-                heap_option = f'--max-old-space-size={conf.read("gate").whole("type_checker_heap_mib")}'
                 # The fixture node prints its arguments, so the launcher shows what it starts.
                 node = Path(directory) / 'node'
                 _ = node.write_text('#!/bin/sh\necho "$@"\n')
@@ -1135,9 +1134,8 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 launcher = Path(directory) / 'type-checker' / 'basedpyright'
                 self.assertEqual(installed, str(launcher))
                 self.assertIn('Type checker installed: basedpyright==1.39.10 in ', output.getvalue())
-                self.assertIn(heap_option, launcher.read_text())
                 shown = start([str(installed), '--version'], capture_output=True, text=True, check=True).stdout
-                self.assertEqual(shown, f'{heap_option} {packages / "basedpyright" / "index.js"} --version\n')
+                self.assertEqual(shown, f'{packages / "basedpyright" / "index.js"} --version\n')
 
     def test_box_with_an_unusable_heap_limit_leaves_the_type_check_to_natedev(self) -> None:
         reason = 'type_checker_heap_mib has no usable value'
@@ -1190,7 +1188,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
             with (mock.patch.object(gate, 'nightly_owner', return_value='fixture'),
                   mock.patch.object(gate, '_sweep_nightly_build_folders'),
                   mock.patch.object(gate, 'gate_state_dir', return_value=repo),
-                  mock.patch.object(gate, 'push_nightly_result') as publish,
+                  mock.patch.object(nightly_run, 'send_push') as publish,
                   mock.patch.object(first_step, 'gate_targets',
                                     return_value=placement.GateTargets(('mac-linux', 'natedev'), ())),
                   mock.patch.object(first_step, 'admitted_run', return_value=nullcontext(admitted)) as admit,

@@ -12,6 +12,7 @@ import sys
 import time
 from contextlib import suppress
 from dataclasses import dataclass
+from enum import Enum, auto
 from pathlib import Path
 from typing import TYPE_CHECKING, Generic, TypeVar, cast
 
@@ -205,7 +206,18 @@ class ActionFields:
     refresh_due: bool
 
 
+class FooterMode(Enum):
+    LOCAL_READ_ONLY = auto()
+    LOCAL_REFRESH = auto()
+    REMOTE_REFRESH = auto()
+
+
 def read_actions(*, remote: bool) -> RenderRead[ActionFields]:
+    """Read the action fields for the Claude refresh callers."""
+    return _read_actions(FooterMode.REMOTE_REFRESH if remote else FooterMode.LOCAL_REFRESH)
+
+
+def _read_actions(mode: FooterMode, *, members: staff.StaffSnapshot | None = None) -> RenderRead[ActionFields]:
     from scripts.lib import conf
     from scripts.statusline import rebuild_row
 
@@ -216,26 +228,31 @@ def read_actions(*, remote: bool) -> RenderRead[ActionFields]:
     try:
         from scripts.review_links import for_you
 
-        if remote:
+        if mode is FooterMode.REMOTE_REFRESH:
             actions = for_you.console_status_line_actions()
             sources.complete = isinstance(actions.other_count, int)
         else:
-            snapshot = for_you.read_for_status_line(config, include_reasons=True, watch=sources)
+            if mode is FooterMode.LOCAL_READ_ONLY:
+                snapshot = for_you.read_for_status_line(config, include_reasons=True, members=members, read_only=True)
+            else:
+                snapshot = for_you.read_for_status_line(config, include_reasons=True, watch=sources)
             actions = snapshot.status_line_actions()
             deadline = snapshot.comparison_deadline
-            sources.complete &= not snapshot.unavailable and deadline > 0
-            sources.deadline = deadline
             refresh_due = snapshot.comparison_refresh_due or 0 < deadline <= time.time()
+            if mode is FooterMode.LOCAL_REFRESH:
+                sources.complete &= not snapshot.unavailable and deadline > 0
+                sources.deadline = deadline
         waiting_rebuilds = actions.rebuild_text()
         actions_count = f"{actions.other_count}+" if actions.partial else str(actions.other_count)
     except Exception:
         sources.complete = False
-    if remote or not deadline:
+    if mode is not FooterMode.LOCAL_READ_ONLY and not deadline:
         refresh_due = refresh_due or rebuild_row._read_cache(config, time.time).refresh_due  # pyright: ignore[reportPrivateUsage]
-    if refresh_due and not remote:
+    if refresh_due and mode is not FooterMode.REMOTE_REFRESH:
         actions_count = "unavailable"
         sources.complete = False
-    return RenderRead(ActionFields(actions_count, waiting_rebuilds, refresh_due), sources)
+    return RenderRead(ActionFields(actions_count, waiting_rebuilds, refresh_due and mode is not FooterMode.LOCAL_READ_ONLY),
+                      sources)
 
 
 def watch_implementation(sources: RenderSources) -> None:
@@ -279,6 +296,28 @@ def publish_render(target: Path, key: str, fields: dict[str, str], sources: Rend
             _ = temporary.replace(target)
 
 
+@dataclass(frozen=True)
+class SessionFooter:
+    fields: dict[str, str]
+    sources: RenderSources
+    rebuild_refresh_due: bool
+
+
+def read_footer(payload: dict[str, object], pwd: str, file: Path, *, mode: FooterMode) -> SessionFooter:
+    session_id = str(payload.get("session_id", ""))
+    members = read_staff(file)
+    label, role = assignment(members.value, session_id)
+    branch = read_branch(payload, pwd, role)
+    adhoc = read_adhoc(session_id, members.value)
+    actions = _read_actions(mode, members=members.value)
+    fields = dict(assignment=label, role=role, branch=branch.value, adhoc=adhoc.value,
+                  for_you=actions.value.other_count, rebuild=actions.value.waiting_rebuilds)
+    sources = members.sources
+    for read_sources in (branch.sources, adhoc.sources, actions.sources):
+        sources.merge(read_sources)
+    return SessionFooter(fields, sources, actions.value.refresh_due)
+
+
 def render_cache_file(session_id: str) -> Path | None:
     """Give the cache file for a session ID that fits a file name."""
     safe_session = len(session_id) <= 128 and all(
@@ -287,27 +326,23 @@ def render_cache_file(session_id: str) -> Path | None:
     return state_directory() / "counts" / "statusline-render-v2" / f"s-{session_id}" if safe_session else None
 
 
-def render_status(*, remote: bool) -> None:
+def render_status(*, mode: FooterMode) -> None:
     payload = cast(dict[str, object], json.load(sys.stdin))
     file = Path(os.environ["STAFF_FILE"])
     session_id = str(payload.get("session_id", ""))
     key = os.environ.get("STATUSLINE_RENDER_KEY", "")
     sources = RenderSources()
-    target = render_cache_file(session_id) if key and not remote else None
+    target = render_cache_file(session_id) if key and mode is FooterMode.LOCAL_REFRESH else None
     if target is not None:
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             watch_implementation(sources)
         except OSError:
             sources.complete = False
-    members = read_staff(file)
-    label, role = assignment(members.value, session_id)
     pwd = next((value for option, name, value in zip(sys.argv, sys.argv[1:], sys.argv[2:])
                 if option == "--arg" and name == "pwd"), os.getcwd())
-    branch = read_branch(payload, pwd, role)
-    adhoc = read_adhoc(session_id, members.value)
-    actions = read_actions(remote=remote)
-    if actions.value.refresh_due:
+    footer = read_footer(payload, pwd, file, mode=mode)
+    if footer.rebuild_refresh_due:
         from scripts.lib import conf
         from scripts.statusline import rebuild_row
 
@@ -324,11 +359,9 @@ def render_status(*, remote: bool) -> None:
         from scripts.lib import conf
 
         sources.watch(conf.path("user_zone"))
-    fields = dict(assignment=label, role=role, branch=branch.value,
-                  adhoc=adhoc.value, for_you=actions.value.other_count, rebuild=actions.value.waiting_rebuilds)
+    fields = footer.fields
     if target is not None:
-        for read in (members, branch, adhoc, actions):
-            sources.merge(read.sources)
+        sources.merge(footer.sources)
         with suppress(OSError, ValueError, OverflowError):
             publish_render(target, key, fields, sources)
     arguments = [argument for name, value in fields.items() for argument in ("--arg", name, value)]
@@ -336,7 +369,8 @@ def render_status(*, remote: bool) -> None:
 
 
 def main() -> None:
-    render_status(remote=(os.environ.get("STATUSLINE_SYSTEM") or os.uname().sysname) == "Darwin")
+    system = os.environ.get("STATUSLINE_SYSTEM") or os.uname().sysname
+    render_status(mode=FooterMode.REMOTE_REFRESH if system == "Darwin" else FooterMode.LOCAL_REFRESH)
 
 
 if __name__ == "__main__":

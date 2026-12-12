@@ -19,13 +19,13 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, nullco
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from enum import StrEnum
+from enum import Enum, StrEnum
 from functools import partial
 from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, Protocol, TypedDict, cast, final
 
-from scripts.lib import conf, conf_reads, machines, registry_rows
+from scripts.lib import autocompact, conf, conf_reads, machines, registry_rows
 from scripts.production.development_roles import is_test_role
 from scripts.lib.registry_rows import COMPACT_ROLES as COMPACT_ROLES, CompactRole as CompactRole
 from scripts.lib.registry_rows import parse_registry as parse_registry
@@ -361,6 +361,9 @@ ROLE_LAUNCH_TASKS = {
     "reviewer.model": "design_roles.reviewer",
 }
 ROLE_DEFAULT_KEYS = tuple(ROLE_LAUNCH_TASKS)
+MESSAGE_REVIEW_TASK = "message_review.reviewer"
+MESSAGE_REVIEW_MODEL_KEY = f"{MESSAGE_REVIEW_TASK}.model"
+ROLE_READ_TASKS = {**ROLE_LAUNCH_TASKS, MESSAGE_REVIEW_MODEL_KEY: MESSAGE_REVIEW_TASK}
 _WORKER_TASKS = {
     "impl": "implement", "implement": "implement", "test": "test", "fix": "fix", "review": "review",
 }
@@ -775,19 +778,19 @@ def _shell_role_profile(configuration: LaunchModelConfiguration, arguments: Argu
     """Resolve the profile and tier for one shell launch from its snapshot."""
     task = arguments.task
     default_key = (arguments.role_default_key
-                   or next((key for key, name in ROLE_LAUNCH_TASKS.items() if name == task), ""))
+                   or next((key for key, name in ROLE_READ_TASKS.items() if name == task), ""))
     if arguments.role_key:
         selected = registry_rows.parse_role_key(arguments.role_key)
         selected_key = selected.encoded()
         if selected.setting != "model":
             raise ValueError(f"{arguments.role_key}: expected a model key")
-        if not task and selected_key in ROLE_LAUNCH_TASKS:
+        if not task and selected_key in ROLE_READ_TASKS:
             default_key = selected_key
         elif not default_key:
             default_key = registry_rows.RoleKey(selected.role, (), "model").encoded()
-        task = task or ROLE_LAUNCH_TASKS.get(default_key, "")
+        task = task or ROLE_READ_TASKS.get(default_key, "")
         default = registry_rows.parse_role_key(default_key)
-        if not task or selected.role != default.role or ROLE_LAUNCH_TASKS.get(default_key) != task:
+        if not task or selected.role != default.role or ROLE_READ_TASKS.get(default_key) != task:
             raise ValueError(f"{arguments.role_key}: profile does not match {default_key}")
         if selected_key in (default_key, "worker.model"):
             keys = (selected_key,)
@@ -1229,7 +1232,7 @@ def launch_settings(section: str, key: str, family: Literal["claude", "codex", "
     if section == "cli":
         return _cli_launch_settings(key, family, configuration)
     task = f"{section}.{key}"
-    role_key = next((role for role, legacy_task in ROLE_LAUNCH_TASKS.items() if legacy_task == task), "")
+    role_key = next((role for role, read_task in ROLE_READ_TASKS.items() if read_task == task), "")
     if role_key and roles_configured(configuration):
         keys = (role_key,)
         saved = _role_settings(configuration)
@@ -1399,6 +1402,15 @@ def _role_pin_correction(key: registry_rows.RoleKey) -> str:
 
 
 COMPACT_WINDOWS = "compact_windows"
+
+
+class AutomaticWindow(Enum):
+    AUTO = autocompact.AUTO
+
+
+CompactWindow = int | AutomaticWindow
+
+
 def _compact_role_choices() -> str:
     """List registry keys with the configured display names."""
     from scripts.lib import names
@@ -1429,7 +1441,6 @@ def compact_window_arguments(role: registry_rows.RoleKind, *, session_id: str = 
     if role == "unit" and unit_window:
         return ["--autocompact", unit_window]
     if role == "unit" and session_id:
-        from scripts.lib import autocompact
         try:
             recorded = autocompact.recorded(session_id)
         except (autocompact.BadAutocompact, OSError, UnicodeError) as error:
@@ -1470,7 +1481,6 @@ def compact_window_arguments(role: registry_rows.RoleKind, *, session_id: str = 
     setting = _setting_at_profile_keys(configuration, keys, "compact_window")
     if isinstance(setting, RoleSettingAbsent):
         return []
-    from scripts.lib import autocompact
     try:
         value = autocompact.checked(setting.value)
     except autocompact.BadAutocompact as error:
@@ -1488,8 +1498,6 @@ def compact_window_arguments(role: registry_rows.RoleKind, *, session_id: str = 
 
 def checked_compact_windows(text: str) -> dict[CompactRole, str]:
     """Read all role windows and reject invalid section headers and rows."""
-    from scripts.lib import autocompact
-
     seen: set[tuple[str, str]] = set()
     section_seen = False
     approved = registry_rows.approved_role_form(text)
@@ -1541,18 +1549,18 @@ def checked_compact_windows(text: str) -> dict[CompactRole, str]:
     return windows
 
 
-def save_compact_window(role: CompactRole, window: int) -> SavedRegistry:
+def save_compact_window(role: CompactRole, window: CompactWindow) -> SavedRegistry:
     """Validate the section and save one role through the shared registry writer."""
-    from scripts.lib import autocompact
-
-    value = autocompact.checked(str(window))
+    value = autocompact.AUTO if window is AutomaticWindow.AUTO else autocompact.checked(str(window))
     path = registry_path()
     before = registry_text(path)
     key = registry_rows.RoleKey(role, (), "compact_window").encoded()
     changes = [registry_rows.RowChange("roles", key, f"{key}={value}")]
 
     def edit(text: str) -> str:
-        _ = checked_compact_windows(text)
+        windows = checked_compact_windows(text)
+        if window is AutomaticWindow.AUTO and windows.get(role, autocompact.AUTO) == autocompact.AUTO:
+            return text
         if not roles_configured(text) or registry_rows.approved_role_form(text):
             return registry_rows.replay(text, [registry_rows.RowChange(COMPACT_WINDOWS, role, f"{role}={value}")], False)
         return registry_rows.replay_role_edits(text, changes)
@@ -1672,10 +1680,10 @@ def configuration_shell(configuration: LaunchModelConfiguration | RegistryEditBa
     rows = list(configuration.rows)
     if approved:
         old_model_sections = {f"{task.partition('.')[0]}.{family}"
-                              for task in ROLE_LAUNCH_TASKS.values() for family in ("claude", "codex")}
+                              for task in ROLE_READ_TASKS.values() for family in ("claude", "codex")}
         rows = [row for row in rows if row.section not in old_model_sections]
         sections: set[str] = set()
-        for key, task in ROLE_LAUNCH_TASKS.items() if project_roles else ():
+        for key, task in ROLE_READ_TASKS.items() if project_roles else ():
             setting = _profile_setting((key,), configuration)
             if isinstance(setting, RoleSettingAbsent):
                 continue
@@ -1690,11 +1698,15 @@ def configuration_shell(configuration: LaunchModelConfiguration | RegistryEditBa
                     rows.append(registry_rows.RegistryRow(section, "", "", ""))
                     sections.add(section)
                 rows.append(registry_rows.RegistryRow(section, name, profile.model_pair(), ""))
+    message_review_task = (MESSAGE_REVIEW_TASK if approved
+                           and isinstance(_profile_setting((MESSAGE_REVIEW_MODEL_KEY,), configuration), RoleSettingValue)
+                           else "")
     return (f"MODELS_REGISTRY_PATH={shlex.quote(str(configuration.path))}\n"
             + f"MODELS_REGISTRY_BASE={shlex.quote(configuration.text)}\n"
             + f"{OPERATION_ENVIRONMENT[0]}={shlex.quote(_encoded(configuration))}\n"
             + f"_models_frozen_catalog={int(frozen_catalog)}\n"
             + f"_models_approved_role_form={int(approved)}\n"
+            + f"_models_message_review_task={shlex.quote(message_review_task)}\n"
             + "_models_legacy_tasks=(" + " ".join(ROLE_LAUNCH_TASKS.values()) + ")\n"
             + "_models_role_keys=(" + " ".join(ROLE_LAUNCH_TASKS) + ")\n"
             + _shell_rows(tuple(rows)))
@@ -1968,6 +1980,10 @@ def _migration_role_selections(configuration: LaunchModelConfiguration, *,
             selections[label] = _migration_selection(configuration, selected, tier, claude_home, profile_keys=(key,))
             if alternate == "claude":
                 member_launches[label] = _MigrationRoleLaunch(role, selected, tier)
+    if canonical and isinstance(_profile_setting((MESSAGE_REVIEW_MODEL_KEY,), configuration), RoleSettingValue):
+        reviewer = launch_settings("message_review", "reviewer", configuration=configuration)
+        selections[MESSAGE_REVIEW_TASK] = _migration_selection(configuration, reviewer, "",
+            partial(_migration_role_claude_home, "message_review"))
     return selections, unavailable, member_launches
 
 
@@ -2131,7 +2147,7 @@ def _migration_role_claude_home(
             return accounts.claude_workers_account(target.label)
         if role in ("designer", "reviewer"):
             return accounts.account_for_group_launch("showrunner", resume=False, prepare=False)
-        group = "producers" if role == "producer" else "units" if role == "unit" else "showrunners"
+        group = "producers" if role == "producer" else "units" if role in ("unit", "message_review") else "showrunners"
         if role_map.effective_claude_group(routes.groups, group) in routes.groups:
             return _migration_group_claude_home(accounts, group)
         if configured := os.environ.get("CLAUDE_CONFIG_DIR"):
@@ -2231,6 +2247,9 @@ def _role_window_comments(text: str) -> str:
     return "".join(lines)
 
 
+MIGRATION_ROLE_PROFILE_FORMAT = "family:model:effort for one or both families"
+
+
 def _role_migration_candidate(before: ConfigurationPair) -> ConfigurationPair:
     """Convert either installed form without changing its settings."""
     rows = registry_rows.values(before.models)
@@ -2268,7 +2287,7 @@ def _role_migration_candidate(before: ConfigurationPair) -> ConfigurationPair:
     headers = {"roles": "# Set the active model first. Add the other family after a comma.\n",
                "compact_windows": "# Use auto or a token count from 100k to 1M.\n",
                "service_tiers": "# Apply these settings to Codex profiles.\n"}
-    limits = {"roles": "family:model:effort for one or both families", COMPACT_WINDOWS: "auto or a token count"}
+    limits = {"roles": MIGRATION_ROLE_PROFILE_FORMAT, COMPACT_WINDOWS: "auto or a token count"}
     for key, value in settings.items():
         address = registry_rows.parse_role_key(key)
         section, name = registry_rows.role_write_address(address, role_first=True, approved=True)
@@ -2340,7 +2359,7 @@ def _verify_role_migration(repo: Path, before: ConfigurationPair, after: Configu
         return {address: row.value for row in configuration.rows
                 if row.section == "roles" and row.key and (address := registry_rows.parse_role_key(row.key)).components
                 and address.setting in registry_rows.ROLE_SECTIONS
-                and address._replace(setting="model").encoded() not in ROLE_DEFAULT_KEYS}
+                and address._replace(setting="model").encoded() not in ROLE_READ_TASKS}
 
     current_named, proposed_named = named_settings(current), named_settings(proposed)
     if differences := sorted(key.encoded() for key in current_named.keys() | proposed_named.keys()
@@ -2390,10 +2409,11 @@ MIGRATION_APPROVED_PROFILES = (
     ("showrunner", role_profile("codex", "sol", "high")),
     ("worker.review", role_profile("claude", "", "")),
 )
+MIGRATION_MESSAGE_REVIEW_PROFILE = role_profile("claude", "opus", "medium")
 
 
 def _migration_publication_edits(pure: ConfigurationPair) -> ConfigurationPair:
-    """Add the approved alternate profiles and remove the Claude review effort."""
+    """Apply the approved edits to the converted role profiles."""
     roles = registry_rows.parse_registry(pure.models)["roles"]
     edits: list[registry_rows.RowChange] = []
     for key, replacement in MIGRATION_APPROVED_PROFILES:
@@ -2408,7 +2428,12 @@ def _migration_publication_edits(pure: ConfigurationPair) -> ConfigurationPair:
                             and profile.effort == ConfiguredEffort("xhigh") else profile for profile in profiles)
         if updated != profiles:
             edits.append(registry_rows.RowChange("roles", key, f"{key}={_profile_entries(updated)}"))
-    return pure._replace(models=registry_rows.replay(pure.models, edits, False)) if edits else pure
+    models = registry_rows.replay(pure.models, edits, False) if edits else pure.models
+    if MESSAGE_REVIEW_TASK not in roles:
+        unit_line = f"\nunit={roles['unit']}\n"
+        reviewer_line = f"{MESSAGE_REVIEW_TASK}={MIGRATION_MESSAGE_REVIEW_PROFILE.value()}\n"
+        models = models.replace(unit_line, f"{unit_line}\n# text: {MIGRATION_ROLE_PROFILE_FORMAT}\n{reviewer_line}", 1)
+    return pure._replace(models=models)
 
 
 def _verified_migration(repo: Path, before: ConfigurationPair, *,
@@ -3296,7 +3321,7 @@ def main() -> int:
                 environment, variable, arguments.registry, synchronize=arguments.launch))
             resolve_role = arguments.command == "role-profile" or (
                 roles_configured(configuration)
-                and (bool(arguments.role_key) or arguments.task in ROLE_LAUNCH_TASKS.values()))
+                and (bool(arguments.role_key) or arguments.task in ROLE_READ_TASKS.values()))
             profile = _shell_role_profile(configuration, arguments) if resolve_role else ""
             if arguments.launch:
                 print(configuration_shell(configuration,

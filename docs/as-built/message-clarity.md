@@ -185,7 +185,19 @@ A submission whose owner process is still alive stays pending.
 An urgent message joins a saved group only when the group can go at once.
 Otherwise the urgent message goes alone at once, and the group stays for its next release.
 The conversation lock for a staff recipient waits at most the delivery timeout.
-Then the message goes to the recipient's queue with the result "queued", and the recipient reads it at its next turn.
+Then the message goes to the queue of the recipient's address as a kept message, with the result "queued". The kept message names the recipient's staff ID.
+The send then writes a mark beside the lock file and starts `send.py deliver-kept STAFF_ID`.
+Each holder of the conversation lock reads the mark after it frees the lock, and starts `deliver-kept` when the mark is there.
+The mark is written before the try for the lock, so one of the two starts finds the lock free. No polling timer runs.
+`deliver-kept` takes the lock without a wait. With the lock, it removes the mark first, then claims each kept message for that staff ID, in each queue, with a receipt.
+It sends each message again with the receipt as its once key, and removes the message from the queue after the send.
+The second send keeps the urgent mark and has one sender header. The once key is removed with the message.
+After a failed send, the message stays in the queue for the next kept message or `send.py pending`. The failure line goes only to the stderr of the `deliver-kept` process.
+A busy lock ends the run; the holder starts the next run when it frees the lock.
+An idle or busy Claude session gets the message as a normal message at once.
+A paused director gets it with the pause continuation, which takes the queue.
+After a crash before the send, the claimed message stays in the queue: the next run or `send.py pending` gives it.
+After a crash after the send, the once key stops a second send, and `send.py pending` drops the message.
 A group release or a pause message has its own store, so its send fails with the reason.
 An early timer schedules the current release time when necessary.
 An early director callback returns after it schedules the later release.
@@ -259,8 +271,10 @@ A queue entry stores the native conversation or staff ID and the process generat
 The queue reader checks the current native owner before it prints the message.
 An explicit staff queue request reads the queue for that staff ID.
 The reader preserves the original bytes of entries with invalid, ambiguous, or conflicting recipient fields.
-An unknown owner or a peer mismatch fails the send.
-An offline staff queue requires proof of absence.
+An ordinary staff send uses the staff queue whenever routing cannot prove a live owner.
+An unreadable Claude registry or an unavailable messaging socket can send the message to this queue.
+A failure to read the staff record still stops the lookup.
+The restarted session reads the message from the staff queue after its registry record is current.
 SSH forwards native session addresses as conversations and staff addresses as staff IDs.
 
 Registered Claude delivery uses the checked relay. The Python postmaster records include the recipient PID and process start.
@@ -344,7 +358,7 @@ The gate permits only an exact match. A missing template id or failed gate check
 - Each review runs `claude -p` once, through `_review()`:
   - **Binary:** `reviewer_binary()` runs `agent_program.resolve_program("claude")` over PATH, then `~/.local/bin/claude`, `/etc/profiles/per-user/$USER/bin/claude` and `/run/current-system/sw/bin/claude`. It never returns a launcher from `scripts/accounts/bin`. If none is found, the result is `Unreviewed("no claude binary: <paths tried>")`. The `review.jsonl` line records the resolved path or the paths tried.
   - **Account:** `reviewer_environment()` removes the caller's `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` and `CLAUDE_CONFIG_DIR`, then applies `accounts.prepared_account(accounts.role_account("unit").label)`.
-  - **Model:** `agents_resolve_print message_review.reviewer` sets the model, with a 2 s cap on that lookup. When it resolves nothing, the reviewer uses opus at medium effort. `config/models.conf` has no `message_review` entry today, so the fallback is what runs.
+  - **Model**. The reviewer has 2 seconds to resolve the Claude profile in `message_review.reviewer`. An empty effort uses the Claude client default. Without a Claude profile, the reviewer uses Opus at medium effort.
   - **System prompt:** the guide filtered by tag, followed by an instruction. Pushes use `push,all` and `reviewer_prompt.md`. Replies use `reply,all` and an inline prompt. Questions use `question,all` and an inline prompt.
   - **Zone:** the draft prompt of each review (push, reply and question) starts with `zone_line()`: `User zone: AST (America/Curacao). Today: 2026-10-25.`, from `scripts/lib/user_zone.py`. Each system prompt says times are in that zone. The reviewer never assumes a zone (2026-10-25: a reviewer refused AST times as not EDT).
   - **Flags:** `--json-schema SCHEMA --output-format json --tools "" --no-session-persistence --setting-sources ""`.
@@ -583,16 +597,16 @@ New escalate holds retain their registered template and values.
   At silence release, Pushover reads the session and account from the old saved text and renders the current push.
   Pushover drops an old push with one log entry if the saved text lacks either value.
 - `nixos.gpu_stopped`: sender `gpu`, need `decision` (priority 0 without an in-window `--due`), values `xid`, `meaning`, and `time` as `HH:MM <zone>` in the user's zone; wording lives in `push_catalog.py`. `scripts/notify/gpu_xid.py` owns the code-to-meaning table and CLI: `gpu_xid.py <code>` prints the meaning and exits 0; an unknown code exits 2.
-- `nightly.result` reports the branch, finish time, type result and full test result.
-  `nightly.not_run` shows `Nightly check did not run`, the reason, and the next scheduled run in the user's time zone.
-  Both texts use sender `nightly`, need `note`, and key `nightly-result`.
-  The gate sends `nightly.not_run` with an empty action.
-  `ActionTemplate(omit_when_empty=True)` omits the action line when its value is empty.
-  The timer keeps the `github-warmup` action line when GitHub credentials are cold.
-  Silence keeps only the newest push and delivers it when silence ends.
-  The gate reads `nightly_result_push=on` and `nightly_result_modules=8` from `gate.conf` at use.
-  `off` disables both pushes. The module limit controls how many failed modules the result names.
-  The timer script handles notifications for failures before `gate.py` starts.
+- `nightly.unassigned` shows `Nightly check failed: no fix assigned` when a daily type check failure on `main` stays unassigned through the assignment window.
+  The check must run in `claude-nightly.service` with `--nightly-report`.
+  The text gives the assignment window, the type result, and the tests result.
+  The tests result says `not part of this check`.
+  Each failed result has its own key, `nightly-result:<id>`.
+- `nightly.not_run` shows `Nightly check did not run`, the reason, and the next scheduled run in the user's time zone.
+  It uses the key `nightly-result`. Silence keeps the newest push for each key.
+  The gate omits the action line. The timer sends its own push with the `github-warmup` action when GitHub credentials are cold.
+  Both push texts use sender `nightly` and need `note`.
+  The gate reads `nightly_result_push` from `gate.conf` before it sends either push. Use `off` to disable the gate's pushes.
 - `auto_mode.refused` has need `decision`. Auto mode refuses commands; the session continues its other work.
   Title: `{sender}: {session} {noun} refused`. The first body line is `Session: {session}`.
   Action: `On {machine}, in the {session} pane, type: Go: run the refused {noun}`.

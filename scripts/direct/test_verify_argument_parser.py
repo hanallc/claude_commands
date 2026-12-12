@@ -12,6 +12,10 @@ from scripts.direct import test_verify_mac_arguments
 from scripts.lib.helper_tree_test_support import verify_test_environment
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE
+from scripts.direct.verify_machine_pin_test_support import FIXTURE_PIN_READER, PARSER_FUNCTIONS, PIN_ENVIRONMENT, machine_pin
+
+# parse_routing_arguments reads the producer's pin through these functions (List 2602).
 
 
 class VerifyArgumentParserTests(unittest.TestCase):
@@ -66,9 +70,8 @@ class VerifyArgumentParserTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                     self.assertIn("has no Cargo.toml", result.stderr)
 
-    def test_parser_accepts_routing_flags_and_refuses_a_missing_reason(self) -> None:
-        script = shell_functions(Path(__file__).with_name("verify.sh"),
-                                 "verify_option_takes_value", "parse_routing_arguments") + '''
+    def test_parser_takes_the_producer_pin_and_refuses_each_machine_flag(self) -> None:
+        script = shell_functions(Path(__file__).with_name("verify.sh"), *PARSER_FUNCTIONS) + FIXTURE_PIN_READER + '''
 CMD=test
 VERIFY_CALL_ENVIRONMENT=()
 parse_routing_arguments "$@"
@@ -76,43 +79,43 @@ set -- "${ARGS[@]}"
 printf '%s\\n' "$MAC_ONLY" "$MAC_REASON" "$LOCAL_ONLY" "$NO_CACHE" "$PINNED_TARGET" "$@"
 '''
         with tempfile.TemporaryDirectory() as directory:
+            _, pinned = machine_pin(("--mac", "macOS graphics"))
             accepted = subprocess.run(
-                ["bash", "--noprofile", "--norc", "-c", script, "parser-test",
-                 "--mac", "macOS graphics", "--no-cache", "sample", "exact test"],
-                env=verify_test_environment(),
+                ["bash", "--noprofile", "--norc", "-c", script, "parser-test", "--no-cache", "sample", "exact test"],
+                env={**verify_test_environment(), **pinned},
                 cwd=directory, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS,
             )
             self.assertEqual(accepted.returncode, 0, accepted.stderr)
             self.assertEqual(accepted.stdout.splitlines(),
-                             ["1", "macOS graphics", "0", "1", "", "sample", "exact test"])
+                             ["1", "producer fixture producer: macOS graphics", "0", "1", "", "sample", "exact test"])
             self.assertEqual(accepted.stderr, "")
-            refused = subprocess.run(
-                ["bash", "--noprofile", "--norc", "-c", script, "parser-test", "sample", "--mac"],
-                env=verify_test_environment(),
-                cwd=directory, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS,
-            )
-            self.assertEqual(refused.returncode, 2)
-            self.assertEqual(refused.stdout, "")
-            self.assertEqual(refused.stderr,
-                             'verify.sh: --mac needs a reason: --mac "<why this command must run on macOS>".\n')
+            # List 2602 (nate, Dec 9 09:05): each removed flag is refused with the approved line.
+            for flag in ("--mac", "--local", "--target"):
+                with self.subTest(flag=flag):
+                    refused = subprocess.run(
+                        ["bash", "--noprofile", "--norc", "-c", script, "parser-test", "sample", flag, "value"],
+                        env={**verify_test_environment(), **pinned},
+                        cwd=directory, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS,
+                    )
+                    self.assertEqual(refused.returncode, 2)
+                    self.assertEqual(refused.stdout, "")
+                    self.assertEqual(refused.stderr, f"verify.sh: {flag} refused: {NAMED_MACHINES_RULE}\n")
 
     def test_routing_parser_uses_the_shared_value_declaration(self) -> None:
-        parser = shell_functions(Path(__file__).with_name("verify.sh"),
-                                 "verify_option_takes_value", "parse_routing_arguments")
+        parser = shell_functions(Path(__file__).with_name("verify.sh"), *PARSER_FUNCTIONS) + FIXTURE_PIN_READER
+        # The removed machine flags still take a value, so a saved command parses; verify.sh refuses them.
+        refused_options = {"--target", "--mac", "--local"}
         routing_options = {
-            "--target": ("natedev", ()),
-            "--mac": ("macOS graphics", ()),
-            "--local": ("Linux API", ()),
-            "--env": ("COLOR", ("--mac", "macOS graphics")),
-            "--fetch": ("target/shots", ("--mac", "macOS graphics")),
-            "--outside-daily-limit": ("Nate approved this run", ("--target", "hana-gpu")),
-            "--gpu-tests": ("only", ()),
+            "--env": ("COLOR", "mac"),
+            "--fetch": ("target/shots", "mac"),
+            "--outside-daily-limit": ("Nate approved this run", "hana-gpu"),
+            "--gpu-tests": ("only", ""),
         }
         command_options = {
             "--tree", "--test", "--name", "--run-ignored", "--features", "--filter", "--bin", "--example",
             "--box-type", "--region",
         }
-        self.assertEqual(verify_value_options(), routing_options.keys() | command_options)
+        self.assertEqual(verify_value_options(), routing_options.keys() | command_options | refused_options)
         script = parser + r'''
 set -eu
 CMD=test
@@ -128,13 +131,14 @@ printf '%s\n' "${ARGS[@]}"
             _ = subprocess.run(["git", "init", "-q", directory], env=environment,
                                check=True, timeout=TEST_HANG_GUARD_SECS)
             _ = (Path(directory) / ".gitignore").write_text("target/\n")
-            for flag in sorted(verify_value_options()):
+            for flag in sorted(verify_value_options() - refused_options):
                 with self.subTest(flag=flag):
-                    value, other_flags = routing_options.get(flag, ("value", ()))
-                    words = (flag, value, *other_flags)
+                    value, machine = routing_options.get(flag, ("value", ""))
+                    words = (flag, value)
+                    pin = f"{machine}\tfixture producer\tproof" if machine else ""
                     result = subprocess.run(
                         ["bash", "--noprofile", "--norc", "-c", script, "verify-parser", *words],
-                        env=environment, cwd=directory, capture_output=True, text=True,
+                        env={**environment, PIN_ENVIRONMENT: pin}, cwd=directory, capture_output=True, text=True,
                         check=False, timeout=TEST_HANG_GUARD_SECS,
                     )
                     self.assertEqual(result.returncode, 0, result.stderr)
@@ -159,7 +163,7 @@ printf '%s\n' "${ARGS[@]}"
                 "gpu_test_filter=group(=gpu) | group(/^gpu-/)\ngpu_test_targets=mac natedev hana-gpu\n")
             script = test_verify_mac_arguments.NextestArgumentTests.compose_script(root,
                 "verify_option_takes_value", "read_gpu_test_options", "read_gpu_test_config",
-                "parse_command_arguments") + r'''
+                "parse_command_arguments") + FIXTURE_PIN_READER + r'''
 VERIFY_START_DIR=$1
 CMD=$2
 shift 2

@@ -139,7 +139,7 @@ A failed validation shows the validator's words under **Validation result** on t
 The item with the report shows its reply regardless of the review link location.
 
 The Studio shows a **Changes** section after **Done when** on an open item with linked changes.
-The section counts the changes with a **Works** verdict.
+The section counts **Works** verdicts and changes closed by the backfill.
 Both verdicts stay available while a change waits for a reply.
 A verdict ends a pending showrunner check.
 An open question can still receive its reply after either verdict.

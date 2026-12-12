@@ -95,16 +95,19 @@ If notice delivery fails, the assign returns uncertain and reports the pending n
 A replacement for a failed pass starts after the hook delivers the pending notice.
 The recorder gives the replacement a new pass id even when the assignment inputs match.
 
-A dispatch retry matches the slot, phase, role, prompt path, launcher arguments, and saved prompt content digest.
+Each assign call takes a new pass id before submission, so a repeat of a completed dispatch submits its prompt again.
+A dispatch match uses the slot, phase, role, prompt path, launcher arguments, and saved prompt content digest.
 The pass records the digest before submission.
 Changed content at the same prompt path starts a new pass after completion.
 With an active pass, changed content returns busy and names that pass without printing `submitted`.
 This refusal applies when the launcher arguments change.
 The recorder repeats the content check under its lock before it changes the pass.
 The intentional second review stage keeps its existing pass across its separate prompt path.
-An identical rerun of a completed dispatch uses the saved pass notice.
+Only `worker.py restore` retries a recorded assign pass.
+When the pane has no receipt of the prompt, restore reruns the saved `assign.sh` command with `--retry-pass <pass id>`.
+The retry submits the saved prompt once, and refuses when the recorded assignment or prompt changed.
+An identical rerun of a completed managed Astra review uses the saved pass notice.
 It saves the reply without typing another prompt.
-This rule also applies to a completed managed Astra review.
 The saved completion includes the reason and pane for a close anomaly.
 A completed rerun sets its status file to `done` before it checks the notice.
 A replay of a settled hook event sends no second message.
@@ -1091,6 +1094,10 @@ A repeated `finish-pass --status canceled` can retry closure for the same pass.
 The stop report names each pane that stays open.
 `worker.py end` recovers a matching DONE before it retires the worker.
 It also retries a saved unfinished completion.
+If the slot is interrupted or empty, `worker.py end` can use a newer retained canceled pass for the same worker session.
+It uses the saved STOPPED receipt to recover that pass.
+An unfinished saved completion in the interrupted slot blocks the switch.
+`end` keeps the worker and names the interrupted pass and its run.
 It keeps the staff row if the notice or role release remains pending.
 `worker.py end` and `worker.py answer` read the same receipt, `dispatch_receipt`, for the active pass.
 A detached run result that arrives after the DONE needs a new matching DONE.

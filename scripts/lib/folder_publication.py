@@ -66,23 +66,8 @@ def gate_root_for(path: Path) -> Path | None:
     return root
 
 
-_host_folder_settings: ContextVar[tuple[ConfigRead, str | None] | None] = ContextVar(
-    "host_folder_settings", default=None)
-
-
 def folder_settings() -> ConfigRead:
-    host = _host_folder_settings.get()
-    return host[0] if host is not None else conf.read_or_repository("build_folders")
-
-
-@contextmanager
-def keep_host_folder_settings() -> Generator[None]:
-    """Keep the host folder policy while the queue reads command settings."""
-    token = _host_folder_settings.set((folder_settings(), os.environ.get("CONF_DIR")))
-    try:
-        yield
-    finally:
-        _host_folder_settings.reset(token)
+    return conf.read_or_repository("build_folders")
 
 
 @final
@@ -567,8 +552,8 @@ def publication_digest(parts: Sequence[str]) -> str:
 
 @final
 class PublicationNameHeld(BlockingIOError):
-    def __init__(self, key: PublicationKey) -> None:
-        super().__init__(f"{key.root.joinpath(*key.components)}: the staff publication name is held")
+    def __init__(self, key: PublicationKey, *, reason: str = "the staff publication name is held") -> None:
+        super().__init__(f"{key.root.joinpath(*key.components)}: {reason}")
         self.key = key
 
 
@@ -880,10 +865,13 @@ def publication_lock_path(state: Path, key: PublicationKey) -> Path:
     return state / "prefixes" / publication_digest((str(key.root), *key.components))
 
 
+def changed_publication_name(names: Mapping[PublicationName, VerifiedPublicationName]) -> PublicationName | None:
+    return next((name for name, previous in names.items() if verify_publication_name(name) != previous), None)
+
+
 def recheck_publication_names(names: Mapping[PublicationName, VerifiedPublicationName]) -> None:
-    for name, previous in names.items():
-        if verify_publication_name(name) != previous:
-            raise ValueError(f"{name.path}: the publication name changed during lock acquisition")
+    if (name := changed_publication_name(names)) is not None:
+        raise ValueError(f"{name.path}: the publication name changed during lock acquisition")
 
 
 @contextmanager
@@ -938,7 +926,9 @@ def hold_publication_names(names: Collection[PublicationName], *, wait: bool = F
             lock = publication_lock_path(state, key)
             descriptors.append(held.enter_context(publication_lock(
                 state, lock, exclusive=key in exclusive, wait=wait, busy=PublicationNameHeld(key))))
-        recheck_publication_names(verified)
+        if (changed := changed_publication_name(verified)) is not None:
+            # Another run made or removed the name after the check: the name is taken, as a held name is.
+            raise PublicationNameHeld(verified[changed].key, reason="the publication name changed during lock acquisition")
         held_keys = exclusive | retained.keys if retained is not None else exclusive
         locked = LockedPublicationHold(held_keys, state, tuple(descriptors))
         token = publication_hold.set(locked)

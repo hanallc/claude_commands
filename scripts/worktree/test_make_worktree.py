@@ -17,12 +17,14 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from scripts.agents.remote import local_machine
+from scripts.lib import checkout_safety
 from scripts.lib import build_folders_test_support
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.worktree import finished_worktrees, worktree_records, worktrees
 
 
 MAKE_WORKTREE = Path(__file__).with_name("make_worktree.sh").resolve()
+WORKTREES = Path(__file__).with_name("worktrees.py").resolve()
 
 
 class MakeWorktreeTests(unittest.TestCase):
@@ -71,13 +73,19 @@ class MakeWorktreeTests(unittest.TestCase):
             _ = git(source, "worktree", "add", "--detach", str(path), base)
 
         home_checkout = workspace / "claude/home/held"
-        runner_id, unit_id = str(uuid4()), str(uuid4())
+        caller = root / "caller"
+        caller.mkdir()
+        runner_id, unit_id, finished_id, caller_id = (str(uuid4()) for _ in range(4))
         _ = staff_path.write_text(json.dumps({"schema": 2, "rows": [
             {"id": runner_id, "current_session": runner_id, "kind": "showrunner", "name": "fixture",
              "parent": None, "doc": {"machine": local_machine(), "path": str(source / "tracked.txt"),
                                      "state": "live"}},
             {"id": unit_id, "current_session": unit_id, "kind": "unit", "name": "home", "parent": runner_id,
              "worktree": {"machine": local_machine(), "path": str(home_checkout), "state": "present"}},
+            {"id": finished_id, "current_session": finished_id, "kind": "unit", "name": "finished", "parent": runner_id,
+             "worktree": {"machine": local_machine(), "path": str(source), "state": "present"}},
+            {"id": caller_id, "current_session": caller_id, "kind": "unit", "name": "caller", "parent": runner_id,
+             "worktree": {"machine": local_machine(), "path": str(caller), "state": "present"}},
         ]}))
 
         with patch.dict(os.environ, environment, clear=True):
@@ -93,7 +101,7 @@ class MakeWorktreeTests(unittest.TestCase):
                         held = workspace / "claude/another" / unit
                     add_tree(held)
                     recorded = root / "legacy checkout"
-                    directories = finished_worktrees.ProcessDirectoriesRead((root,))
+                    directories = checkout_safety.ProcessDirectoriesRead((root,))
                     destination = unit_folder / "new"
                     expected: tuple[Path, ...] = ()
                     match unit:
@@ -110,9 +118,9 @@ class MakeWorktreeTests(unittest.TestCase):
                         case "untracked":
                             _ = (held / "untracked.txt").write_text("keep\n")
                         case "occupied":
-                            directories = finished_worktrees.ProcessDirectoriesRead((held / "subdirectory",))
+                            directories = checkout_safety.ProcessDirectoriesRead((held / "subdirectory",))
                         case "unreadable":
-                            directories = finished_worktrees.ProcessDirectoriesUnreadable()
+                            directories = checkout_safety.ProcessDirectoriesUnreadable()
                         case "linux-thread" | "linux-foreign-process" | "linux-permission-denied":
                             proc = root / f"{unit}-proc"
                             normal = proc / "10"
@@ -129,7 +137,7 @@ class MakeWorktreeTests(unittest.TestCase):
                                 thread = process / "task/21"
                                 thread.mkdir()
                                 (thread / "cwd").symlink_to(held)
-                                directories = finished_worktrees.linux_process_directories(proc)
+                                directories = checkout_safety.linux_process_directories(proc)
                             elif unit == "linux-foreign-process":
                                 foreign = proc / "30"
                                 foreign_thread = foreign / "task/30"
@@ -144,7 +152,7 @@ class MakeWorktreeTests(unittest.TestCase):
                                     return reading
 
                                 with patch.object(Path, "stat", new=process_owner):
-                                    directories = finished_worktrees.linux_process_directories(proc)
+                                    directories = checkout_safety.linux_process_directories(proc)
                                 expected = (held,)
                             else:
                                 process = proc / "40"
@@ -160,13 +168,13 @@ class MakeWorktreeTests(unittest.TestCase):
                                     return readlink(path)
 
                                 with patch.object(Path, "readlink", new=read_cwd):
-                                    directories = finished_worktrees.linux_process_directories(proc)
+                                    directories = checkout_safety.linux_process_directories(proc)
                                 expected = (held,)
                         case "mac-omitted-pid":
                             process_tools = self.mac_process_environment(
                                 root / "omitted-pid-tools", root, environment, omit_pid=True)
                             with patch.dict(os.environ, process_tools):
-                                directories = finished_worktrees.mac_process_directories()
+                                directories = checkout_safety.mac_process_directories()
                             expected = (held,)
                         case "other-unreadable-record":
                             worktree_records.record_file(held).mkdir(parents=True)
@@ -192,6 +200,25 @@ class MakeWorktreeTests(unittest.TestCase):
                         self.check_refusal(source, unit, environment, expected)
                         self.assertEqual(git(source, "worktree", "list", "--porcelain"), registration)
                         self.assertEqual(git(source, "for-each-ref"), refs)
+                        # The caller session's row decides the unit.
+                        as_caller = {**environment, "CODEX_THREAD_ID": caller_id}
+                        for entry in ("cli", "shell"):
+                            with self.subTest(entry=entry):
+                                if entry == "cli":
+                                    result = subprocess.run(
+                                        [sys.executable, str(WORKTREES), "make", "claude", unit, "new"],
+                                        cwd=caller, env=as_caller, text=True, capture_output=True,
+                                        check=False, timeout=15)
+                                else:
+                                    result = self.shell_make(caller, unit, as_caller)
+                                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                                self.assertEqual(result.stdout, "")
+                                self.assertEqual(result.stderr.splitlines(), [
+                                    "make: unit 'finished' differs from the caller's current name 'caller'",
+                                ])
+                                self.assertFalse(destination.exists())
+                                self.assertEqual(git(source, "worktree", "list", "--porcelain"), registration)
+                                self.assertEqual(git(source, "for-each-ref"), refs)
 
     def mac_process_environment(self, tools: Path, cwd: Path, environment: dict[str, str], *,
                                 omit_pid: bool = False) -> dict[str, str]:
@@ -206,8 +233,7 @@ class MakeWorktreeTests(unittest.TestCase):
             entry.chmod(0o755)
         return {**environment, "PATH": str(tools) + os.pathsep + environment["PATH"]}
 
-    def check_refusal(self, source: Path, unit: str, environment: dict[str, str],
-                      paths: tuple[Path, ...]) -> None:
+    def shell_make(self, caller: Path, unit: str, environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
         command = ["bash", str(MAKE_WORKTREE), "claude", unit, "new"]
         if platform.system() == "Linux":
             # Use a process table that the fixture user can read.
@@ -217,9 +243,13 @@ class MakeWorktreeTests(unittest.TestCase):
             command = [bubblewrap, "--unshare-pid", "--ro-bind", "/", "/", "--proc", "/proc",
                        "--dev-bind", "/dev/null", "/dev/null", "--", *command]
         elif platform.system() == "Darwin":
-            environment = self.mac_process_environment(source.parent / "process-tools", source, environment)
-        result = subprocess.run(command, cwd=source, env=environment, text=True,
-                                capture_output=True, check=False, timeout=15)
+            environment = self.mac_process_environment(caller.parent / "process-tools", caller, environment)
+        return subprocess.run(command, cwd=caller, env=environment, text=True,
+                              capture_output=True, check=False, timeout=15)
+
+    def check_refusal(self, source: Path, unit: str, environment: dict[str, str],
+                      paths: tuple[Path, ...]) -> None:
+        result = self.shell_make(source, unit, environment)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout, "")
         heading, *commands = result.stderr.splitlines()
@@ -250,7 +280,7 @@ class ExitingThreadScanTests(unittest.TestCase):
                 return readlink(path)
 
             with patch.object(Path, "readlink", new=read_cwd):
-                return finished_worktrees.linux_process_directories(proc)
+                return checkout_safety.linux_process_directories(proc)
 
     @staticmethod
     def stat(state: str, flags: int) -> str:
@@ -258,16 +288,16 @@ class ExitingThreadScanTests(unittest.TestCase):
 
     def test_a_proved_exit_skips_the_thread(self) -> None:
         for name, stat in (("gone", None), ("zombie", self.stat("Z", 0)), ("dead", self.stat("X", 0)),
-                           ("exiting flag", self.stat("R", finished_worktrees.PF_EXITING | 0x400040))):
+                           ("exiting flag", self.stat("R", checkout_safety.PF_EXITING | 0x400040))):
             with self.subTest(name):
                 reading = self.scan(stat)
-                self.assertIsInstance(reading, finished_worktrees.ProcessDirectoriesRead)
-                assert isinstance(reading, finished_worktrees.ProcessDirectoriesRead)
+                self.assertIsInstance(reading, checkout_safety.ProcessDirectoriesRead)
+                assert isinstance(reading, checkout_safety.ProcessDirectoriesRead)
                 self.assertEqual(len(reading.paths), 1)
 
     def test_no_proof_keeps_the_scan_unreadable(self) -> None:
         for name, stat, error in (("live state", self.stat("R", 0x400040), errno.ENOENT),
                                   ("unreadable stat", "51 (exiting) R", errno.ENOENT),
-                                  ("other error", self.stat("R", finished_worktrees.PF_EXITING), errno.EIO)):
+                                  ("other error", self.stat("R", checkout_safety.PF_EXITING), errno.EIO)):
             with self.subTest(name):
-                self.assertIsInstance(self.scan(stat, error=error), finished_worktrees.ProcessDirectoriesUnreadable)
+                self.assertIsInstance(self.scan(stat, error=error), checkout_safety.ProcessDirectoriesUnreadable)

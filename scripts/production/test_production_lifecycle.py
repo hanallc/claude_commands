@@ -1218,7 +1218,8 @@ esac
         self.assertIn("has main commits outside the merge branch", result.stdout)
         self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), old_main)
 
-    def test_promote_main_pulls_mac_with_and_without_ci(self) -> None:
+    def test_promote_main_does_nothing_for_the_mac_with_and_without_ci(self) -> None:
+        # nate, Dec 11: the Mac's own 15 minute claude-sync job pulls main, so promotion runs no Mac step.
         self.running()
         _ = self.merge_tip()
         destination = self.promotion_checkout("installed")
@@ -1228,19 +1229,13 @@ esac
         _ = self.git("commit", "-m", "declare promotion")
         _ = self.git("push", "origin", "production")
         tip = self.git("rev-parse", "HEAD")
+        _ = (self.state / "mac-rc").write_text("255\n")
         for options in (("--ci-green", tip, "--smoke-passed", tip), ("--no-ci",)):
             _ = (self.state / "calls").write_text("")
             result = self.run_lifecycle("promote-main", *options)
             self.assert_step(result, "ok")
-            self.assertIn(f"mac {mac} main pulled", result.stdout)
-            calls = [line for line in self.calls().splitlines() if line.startswith("ssh ")]
-            self.assertEqual(len(calls), 1)
-            self.assertIn("ssh mac", calls[0])
-            self.assertIn(f"git fetch -q --no-write-fetch-head natedev:{destination} {tip}", calls[0])
-        _ = (self.state / "mac-rc").write_text("1\n")
-        failed = self.run_lifecycle("promote-main", "--no-ci")
-        self.assert_step(failed, "failed")
-        self.assertIn("promote: failed", failed.stdout)
+            self.assertNotIn(str(mac), result.stdout)
+            self.assertEqual([line for line in self.calls().splitlines() if line.startswith("ssh ")], [])
 
     def test_promote_main_skips_ci_smoke_mac_and_repairs_behind_destination(self) -> None:
         self.running()

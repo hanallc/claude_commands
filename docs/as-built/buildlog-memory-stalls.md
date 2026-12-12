@@ -51,7 +51,7 @@ Launches skip memory admission by design. Their `mem_wait_s` is null and the rep
 
 ### Test-phase memory peak
 
-The one admission sampler `buildlog_sample_anon` in `scripts/lint/invoke.sh` opens a test-phase window on the first tick when a running executable in the step's scope has a direct parent folder named `deps` (`/deps/[^/]+$`), under any target folder name. Build scripts run from `<profile>/build/<pkg>-<hash>/` and do not open it. The peak is the scope's `memory.stat` `anon`, so it counts all parallel tests. The sampler writes the anon peak, the start time and the context from `record.py test-phase-context RESERVATION ARGV...` to `$BUILDLOG_PEAK.test-phase.json` (temp + `mv`). The same loop still writes admission's `.max` and `.wave` files.
+The one admission sampler `buildlog_sample_anon` in `scripts/lint/invoke.sh` opens a test-phase window on the first tick when a running executable in the step's scope has a direct parent folder named `deps` (`/deps/[^/]+$`), under any target folder name. Build scripts run from `<profile>/build/<pkg>-<hash>/` and do not open it. For `cargo nextest run`, the sampler also opens the window on the first tick after the step's progress log (`$BUILDLOG_PEAK.progress.log`) shows a `Starting N tests` line. Thus a short run whose tests end between two ticks still opens it. The sampler reads only the new log bytes, from 256 bytes back for a split line. The peak is the scope's `memory.stat` `anon`, so it counts all parallel tests. The sampler writes the anon peak, the start time and the context from `record.py test-phase-context RESERVATION ARGV...` to `$BUILDLOG_PEAK.test-phase.json` (temp + `mv`). The same loop still writes admission's `.max` and `.wave` files.
 
 The sampler waits up to one second on a pipe between readings.
 Step cleanup closes the pipe and waits for the sampler before it releases memory.
@@ -62,7 +62,7 @@ The stop pipe also closes if the step shell exits before cleanup.
 
 The row keeps the sidecar's `reservation_id` when the sampler records one.
 
-`test_phase_charge` copies the charge that admission used for this reservation. The object contains `bytes`, `selected_at`, `reservation_id`, and `need`. The sampler saves the reservation identity before admission selects the charge. Admission release saves the evidence in `admission/anon_peaks.jsonl` before the recorder starts. The recorder finds that reservation's completed history row and copies `test_phase_charge_use` without a new estimate. Terminal and tee steps use the same path. A step without recorded charge evidence retains null. Admission publishes history only for a scoped step with a positive sampled peak, and never for a first-step handoff; other steps record a null charge. The `steps.test_phase_charge_bytes` index column contains the charge bytes. Older rows and rows without a charge have SQL NULL. The other test-phase fields remain in the JSON rows.
+`test_phase_charge` copies the charge that admission used for this reservation. The object contains `bytes`, `selected_at`, `reservation_id`, and `need`. The sampler saves the reservation identity before admission selects the charge. Each service pass that uses a test-phase charge keeps it on the reservation. A changed charge replaces the kept one with a new `selected_at`. Admission release saves the evidence in `admission/anon_peaks.jsonl` before the recorder starts. The recorder finds that reservation's completed history row and copies `test_phase_charge_use` without a new estimate. Terminal and tee steps use the same path. A step without recorded charge evidence retains null. Admission publishes history only for a scoped step with a positive sampled peak, and never for a first-step handoff; other steps record a null charge. The `steps.test_phase_charge_bytes` index column contains the charge bytes. Older rows and rows without a charge have SQL NULL. The other test-phase fields remain in the JSON rows.
 
 ### Old field names
 
@@ -116,7 +116,7 @@ A failed write prints `buildlog sample: machine facts not saved: <error>` and th
 ### Memory stop notices
 
 The natedev minute sample reads the journal after the machine checks. The first sample saves the journal tail cursor and sends no notices.
-Each later sample reads through the sample time. The journal record must show an earlyoom kill, a kernel `global_oom` kill, or a kernel OOM at the `builds.slice` limit.
+Each later sample reads through the sample time. The journal record must show an earlyoom kill, a kernel `global_oom` kill, a kernel OOM at the `builds.slice` limit, or a kernel OOM at the limit of an agent pane scope.
 The kernel limit must give the full path of the queue slice in `oom_memcg`.
 The watch gets the queue slice path from `cgroup_capture.builds_path()`.
 The watch skips journal records that have no boot ID.
@@ -128,6 +128,12 @@ The next sample reads again. Reports and `loan_starts.py` use their existing res
 Each stop sends a session message to bob and builds. The message gives the stop time, the process name, and its PID.
 The key contains the host, boot ID, journal cursor, and recipient. The sender accepts each key once.
 The cursor advances after both recipients accept all notices from that read. A failed send retries with the same key on the next sample.
+
+A stop at an agent pane limit (List 890) goes to the pane owner, not to bob and builds. The `oom_memcg` path is a scope in the `agents_slice` of `codex_daemon.conf`.
+`pane_owner` reads the processes still in that scope. The first one with `CODEX_THREAD_ID` or `CLAUDE_CODE_SESSION_ID` gives the address `codex:<thread>` or `session:<id>`.
+When no process in the scope has a session, the message goes to the `unrouted-alerts` duty holder through `duty_alert.recipient`.
+The message gives the stop time, the limit, the process name, its PID and the scope. It says that the pane used more memory than the limit, and that the other processes continue.
+The key ends in `:pane`. The Memory stop switch on the Alerts page also turns this message off.
 
 On a stop, the watch names each queue step that ran at the stop time: admitted before the stop and not ended at it.
 `loan_starts.queue_starts` reads these steps from the queue lifecycle log, `admission/queue_times.jsonl`, over `DEFAULT_LOOKBACK_HOURS`.

@@ -19,7 +19,7 @@ from glob import escape as glob_escape
 from itertools import takewhile
 from pathlib import Path
 from threading import Thread
-from typing import Literal, NamedTuple, TypedDict, cast, overload
+from typing import Literal, NamedTuple, NotRequired, TypedDict, cast, overload
 
 from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG
 from scripts.buildlog.parse import PASSED as NEXTEST_PASSED, TEST_LINE as NEXTEST_RESULT, TIMED_OUT as NEXTEST_TIMED_OUT
@@ -251,7 +251,7 @@ def checkpoint_gate_targets(command: Sequence[str], folder: Path) -> tuple[str, 
     from scripts.build_queue.first_step import FirstStepRefused, gate_targets
     try:
         start = copies.gate_program_start(command)
-        with copies.gate_target_environment(copies.gate_assignments(command[:start]), folder):
+        with copies.gate_target_environment(copies.gate_assignments(command[:start])):
             return gate_targets(command[start:], folder).names
     except FirstStepRefused as error:
         reason = str(error)
@@ -435,10 +435,9 @@ def verify_retry_names(output: str) -> frozenset[str]:
     return frozenset(names)
 
 
-# A failed module in the gate output: `--- accounts/test_accounts.py exit=1 ---`.
-GATE_RED = re.compile(r"^--- (\S+) (?:rerun alone )?exit=(-?\d+) ---$", re.MULTILINE)
-# A module that passed when the gate ran it again alone.
-GATE_GREEN_ALONE = re.compile(r"^--- (\S+) passed on rerun alone; first run exit=", re.MULTILINE)
+# The gate starts its headings at column 0 and indents module output.
+GATE_RED = re.compile(r"^--- (\S+) (?:rerun alone )?exit=(?P<status>-?\d+) ---$", re.MULTILINE)
+GATE_GREEN_ALONE = re.compile(r"^--- (\S+) passed on rerun alone; first run exit=-?\d+ ---$", re.MULTILINE)
 
 
 def runs_gate(command: Sequence[str]) -> bool:
@@ -450,7 +449,7 @@ def red_names(command: Sequence[str], output: str) -> frozenset[str]:
     if not runs_gate(command):
         return failed_tests(output)
     green = frozenset(GATE_GREEN_ALONE.findall(output))
-    return frozenset(match[1] for match in GATE_RED.finditer(output) if match[2] != "0") - green
+    return frozenset(match[1] for match in GATE_RED.finditer(output) if match["status"] != "0") - green
 
 
 def mac_gate_red(step: CheckpointTestStep, result: subprocess.CompletedProcess[str],
@@ -463,7 +462,7 @@ def mac_gate_red(step: CheckpointTestStep, result: subprocess.CompletedProcess[s
     if "Mac Linux guest gate failed" not in lines or any(line.startswith("REFUSED: ") for line in lines):
         return False
     guest_jobs = "\n".join(lines[lines.index("Mac Linux guest gate failed") + 1:])
-    failures = [(match[1], match[2]) for match in GATE_RED.finditer(guest_jobs) if match[2] != "0"]
+    failures = [(match[1], match["status"]) for match in GATE_RED.finditer(guest_jobs) if match["status"] != "0"]
     return (names == frozenset(name for name, _ in failures)
             and all(name.endswith(".py") and status == "1" for name, status in failures))
 
@@ -516,7 +515,7 @@ def batch_module_command(red: RedStep, checkout: Path, probe: Path) -> list[str]
 def batch_probe_reproduced(command: Sequence[str], output: str, modules: frozenset[str]) -> bool:
     """Require an ordinary test failure for each selected module."""
     return (red_names(command, output) == modules
-            and all(match[2] == "1" for match in GATE_RED.finditer(output) if match[1] in modules))
+            and all(match["status"] == "1" for match in GATE_RED.finditer(output) if match[1] in modules))
 
 
 def only_tests(command: list[str], names: frozenset[str]) -> list[str]:
@@ -646,18 +645,24 @@ def package_test_folder(folder: Path) -> Path:
         return folder
 
 
+def test_group_call(steps: Sequence[CheckpointTestStep], folder: Path) -> CheckpointTestStep:
+    first = steps[0]
+    if len(steps) == 1:
+        return first._replace(folder=folder)
+    names = [step.command[-1] for step in steps]
+    command = [*first.command, *(word for name in names[1:] for word in ("+", "test", name))]
+    return CheckpointTestStep(f"packages {', '.join(names)}", command, folder)
+
+
 def package_test_results(packages: Sequence[CheckpointTestStep], folder: Path, log: Path
                          ) -> Generator[tuple[CheckpointTestStep, subprocess.CompletedProcess[str]]]:
     """Run packages from one folder. Report a red as its own package step."""
     while len(packages) > 1:
-        first = packages[0]
-        names = [step.command[-1] for step in packages]
-        command = [*first.command, *(word for name in names[1:] for word in ("+", "test", name))]
-        joined = CheckpointTestStep(f"packages {', '.join(names)}", command, folder)
+        joined = test_group_call(packages, folder)
         result = run_logged_step(joined, log)
         lines = set(result.stderr.splitlines())
-        failed = next((index for index, name in enumerate(names)
-                       if f"verify.sh: step result: test {name} exit={result.returncode}" in lines), None)
+        failed = next((index for index, step in enumerate(packages)
+                       if f"verify.sh: step result: test {step.command[-1]} exit={result.returncode}" in lines), None)
         if test_passed(result) or failed is None:
             yield joined, result
             return
@@ -668,17 +673,34 @@ def package_test_results(packages: Sequence[CheckpointTestStep], folder: Path, l
         yield step, run_logged_step(step._replace(folder=folder), log)
 
 
-def initial_test_results(steps: Sequence[CheckpointTestStep], log: Path, *, merge_head: str
-                         ) -> Generator[tuple[CheckpointTestStep, subprocess.CompletedProcess[str]]]:
-    """Group package tests that can run from the same Cargo workspace root."""
+def test_call_groups(steps: Sequence[CheckpointTestStep]
+                     ) -> Generator[tuple[Path, Sequence[CheckpointTestStep]]]:
+    """Group package tests by the folder where Verify can run them."""
     packages = tuple(takewhile(lambda step: step.label.startswith("package "), steps))
     by_folder: dict[Path, list[CheckpointTestStep]] = {}
     for step in packages:
         by_folder.setdefault(package_test_folder(step.folder), []).append(step)
-    for folder, group in by_folder.items():
-        yield from package_test_results(group, folder, log)
+    yield from by_folder.items()
     for step in steps[len(packages):]:
-        yield step, run_logged_step(step, log, merge_head=merge_head)
+        yield step.folder, (step,)
+
+
+def first_test_call(steps: Sequence[CheckpointTestStep]) -> CheckpointTestStep | None:
+    """Return the first command that the checkpoint will run."""
+    for folder, group in test_call_groups(steps):
+        return test_group_call(group, folder)
+    return None
+
+
+def initial_test_results(steps: Sequence[CheckpointTestStep], log: Path, *, merge_head: str
+                         ) -> Generator[tuple[CheckpointTestStep, subprocess.CompletedProcess[str]]]:
+    """Group package tests that can run from the same Cargo workspace root."""
+    for folder, group in test_call_groups(steps):
+        if len(group) > 1:
+            yield from package_test_results(group, folder, log)
+        else:
+            step = group[0]
+            yield step, run_logged_step(step._replace(folder=folder), log, merge_head=merge_head)
 
 
 class CommandRun(NamedTuple):
@@ -776,9 +798,11 @@ def _gate_failure(step: CheckpointTestStep, result: subprocess.CompletedProcess[
         gate_output.append(preamble)
         for heading, body in zip(sections[::2], sections[1::2], strict=True):
             if match := GATE_RED.fullmatch(heading):
-                if match[2] != "0" and match[1] not in retried:
-                    modules[match[1]] = heading + body
+                if match["status"] != "0" and match[1] not in retried:
+                    modules[match[1]] = heading + re.sub(r"^  ", "", body, flags=re.MULTILINE)
             elif not heading.startswith("--- ") or heading == "--- end module failure ---":
+                if heading.startswith("basedpyright: "):
+                    body = re.sub(r"^  ", "", body, flags=re.MULTILINE)
                 gate_output.append(heading + body)
     summary = "\n".join(gate_output)
     if GATE_DID_NOT_START.search(summary) or any(GATE_DID_NOT_START.match(output) for output in modules.values()):
@@ -799,6 +823,13 @@ def _gate_failure(step: CheckpointTestStep, result: subprocess.CompletedProcess[
     ):
         return merge_bisect.Failed(frozenset({command}))
     return merge_bisect.NoVerdict(failure_detail(result))
+
+
+def _only_load_reds(output: str, retried: frozenset[str]) -> bool:
+    """Tell if the red modules of a gate all passed again alone, with no other red step (List 2467 Phase 10)."""
+    red = {match[1] for match in GATE_RED.finditer(output) if match[2] != "0"}
+    return (bool(retried) and red <= retried and "basedpyright: RED" not in output
+            and not GATE_IMPORT_ERROR.search(output) and not GATE_DID_NOT_START.search(output))
 
 
 def _run_full_step(step: CheckpointTestStep, log: Path, merge_head: str, checkout: Path) -> CommandRun:
@@ -823,6 +854,9 @@ def _run_full_step(step: CheckpointTestStep, log: Path, merge_head: str, checkou
     if (status in (GATE_MACHINE_FAILURE_STATUS, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS)
             or not 0 < status < 125 or status == TREE_CHANGED_STATUS):
         return CommandRun(step, merge_bisect.NoVerdict(failure_detail(result)), retried)
+    if gate and _only_load_reds(output, retried):
+        # Each red module passed when it ran again alone. The group merges whole and files each module at once.
+        return CommandRun(step, merge_bisect.PASSED, retried)
     if gate:
         return CommandRun(step, _gate_failure(step, result, checkout, merge_head, retried), retried)
     names = _nextest_failures(output) - retried
@@ -936,6 +970,8 @@ class BumpGateRecord(TypedDict):
     started: str
     pid: int
     proc_start: str
+    # The transient unit under builds.slice that holds the gate; older records have none.
+    scope: NotRequired[str]
     result: Literal["pending", "green", "red", "blocked"]
     detail: str
     log: str

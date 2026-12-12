@@ -369,6 +369,8 @@ TEST_CONFIG_DEFAULTS = {
         "git_network_timeout_s=30\n"
         "api_timeout_s=30\n"
         "termination_timeout_s=30\n"
+        "fork_server_memory_max_mib=256\n"
+        "fork_server_restart_to=unit-anomalies\n"
         "expiry_timeout_s=30\n"
         "module_time_limit_s=60\n"
         "gpu_size_trial_result_poll_s=10\n"
@@ -404,6 +406,9 @@ TEST_CONFIG_DEFAULTS = {
         "timeout_seconds=5.0\n"
         "queue_timeout_seconds=30\n"
         "agents_slice=app-agents.slice\n"
+        "# range: 0.5..\nagent_memory.high_gib=6\n"
+        "# range: 0.5..\nagent_memory.max_gib=10\n"
+        "# range: 0..\nagent_memory.swap_max_gib=2\n"
     ),
     "console.conf": (
         "page.accounts.label=Accounts\n"
