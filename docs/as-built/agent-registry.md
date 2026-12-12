@@ -56,6 +56,7 @@ An invalid role value leaves the window to Claude.
 producer=claude:fable:medium, codex:astra:medium
 showrunner=claude:opus:high, codex:sol:high
 unit=claude:opus:medium
+message_review.reviewer=claude:opus:medium
 worker=codex:sol:high, claude:opus:high
 designer=codex:astra:xhigh
 design_reviewer=codex:astra:xhigh
@@ -68,6 +69,9 @@ unit=283800
 [service_tiers]
 worker.test=flex
 ```
+
+`message_review.reviewer` sets the model and effort for message review.
+Without the row, the message reviewer uses Opus at medium effort.
 
 In `cli.conf`, `<tool>.family` selects the active family for each tool with model rows.
 

@@ -94,14 +94,15 @@ def document_job_launch_options(job: astra_work.DocumentJob, folder: Path) -> tu
             options.extend(("-c", f"model_instructions_file={json.dumps(str(context_path))}"))
         arguments = member_launch.codex_command(options, settings=settings, sandbox=sandbox,
                                                   trust_folder=checkout).arguments
-    return {key: str(home), astra_work.JOB_ENV: str(folder)}, arguments
+    return {key: str(home), member_launch.DOCUMENT_JOB_ENV: str(folder)}, arguments
 
 
 def verify_document_job_policy(job: astra_work.DocumentJob, folder: Path, account_home: str, environment: dict[str, str],
                                arguments: list[str]) -> None:
+    from scripts.agents import member_launch
     profile = job.profile
     key = "CLAUDE_CONFIG_DIR" if profile.family == "claude" else "CODEX_HOME"
-    if environment.get(key) != account_home or environment.get(astra_work.JOB_ENV) != str(folder):
+    if environment.get(key) != account_home or environment.get(member_launch.DOCUMENT_JOB_ENV) != str(folder):
         raise ValueError("The native client did not select the saved account home.")
     required = {"--model": profile.model}
     if profile.family == "codex":

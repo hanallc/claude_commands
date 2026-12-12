@@ -237,7 +237,8 @@ def kern_procargs2(pid: int) -> bytes:
         raise OSError("kernel process reader unavailable") from error
     if sysctl(query, 3, buffer, ctypes.byref(size), None, 0) != 0:
         raise OSError(ctypes.get_errno(), "kernel process record unavailable")
-    if size.value > ctypes.sizeof(buffer):
+    # A reply that fills the buffer can be cut, so its environment is not complete.
+    if size.value >= ctypes.sizeof(buffer):
         raise OSError("kernel process record exceeds buffer")
     return buffer.raw[:size.value]
 

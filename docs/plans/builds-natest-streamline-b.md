@@ -977,8 +977,8 @@ Retain these calls and assertions for each row: `assertEqual`, `build_targets.fo
 | Candidate | Class | Covering test or reason |
 | --- | --- | --- |
 | `StatusTests.test_hold_without_end_line` | Table | B031: the proposed keeper retains this complete case |
-| `StatusTests.test_hold_reason_whitespace_collapses_to_one_line` | Table | B031: the proposed keeper retains this complete case |
-| `StatusTests.test_holder_whitespace_collapses_to_one_line` | Table | B031: the proposed keeper retains this complete case |
+| `StatusTests.test_hold_reason_whitespace_collapses_to_one_line` | Table | B031: removed by the List 643 small cut (format test); the keeper does not retain this case |
+| `StatusTests.test_holder_whitespace_collapses_to_one_line` | Table | B031: removed by the List 643 small cut (format test); the keeper does not retain this case |
 
 #### B032: 2 methods become one table
 
@@ -989,7 +989,7 @@ Retain these calls and assertions for each row: `assertEqual`, `build_targets.fo
 | Candidate | Class | Covering test or reason |
 | --- | --- | --- |
 | `StatusTests.test_unreachable_line` | Table | B032: the proposed keeper retains this complete case |
-| `StatusTests.test_unreachable_reason_whitespace_collapses_to_one_line` | Table | B032: the proposed keeper retains this complete case |
+| `StatusTests.test_unreachable_reason_whitespace_collapses_to_one_line` | Table | B032: removed by the List 643 small cut (format test); the keeper does not retain this case |
 
 ### build_targets/test_targets.py
 
@@ -1321,6 +1321,7 @@ Owner: owner unknown. Declared methods: 29. After active actions: 29, estimate.
 #### Documentation wording
 
 Candidate: `RemoteEntryTests.test_doc_description_names_the_standing_checkout_and_lease`. Class: Wording.
+The List 643 small cut removed this test.
 Reason: it checks four documentation terms. It does not execute the documented commands.
 It requires `copies.py hold` and `StagedSource`. It excludes two old command or lock-path strings.
 The user decides whether this documentation wording belongs in the gate. No runtime keeper is required for those literal checks.
@@ -2725,14 +2726,14 @@ Retain these calls and assertions for each row: `assert_report`.
 
 #### B157: 2 methods become one table
 
-Proposed keeper: `UsageReportTests.test_rate_format_prints_two_decimals_without_a_denominator`. Class: Table.
+Proposed keeper: none. The List 643 small cut removed both methods (format tests). Class: Table.
 Reason: the method bodies have the same structure after literal inputs change.
 Retain these calls and assertions for each row: `assertEqual`, `self.report_script`, `self.expected_report`.
 
 | Candidate | Class | Covering test or reason |
 | --- | --- | --- |
-| `UsageReportTests.test_rate_format_prints_two_decimals_without_a_denominator` | Table | B157: the proposed keeper retains this complete case |
-| `UsageReportTests.test_number_format_rounds_a_ratio_without_decimals` | Table | B157: the proposed keeper retains this complete case |
+| `UsageReportTests.test_rate_format_prints_two_decimals_without_a_denominator` | Table | B157: removed by the List 643 small cut (format test) |
+| `UsageReportTests.test_number_format_rounds_a_ratio_without_decimals` | Table | B157: removed by the List 643 small cut (format test) |
 
 ### whoami/test_account.py
 

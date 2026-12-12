@@ -26,7 +26,7 @@ from scripts.lib import conf
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
 from scripts.production import investigation, list_exchange, new_item_answer, record_store
-from scripts.production import change_review, delivery_state, footer_counts, repeat_rule, staff, the_list
+from scripts.production import change_review, delivery_state, footer_counts, repeat_rule, staff, the_list, update_registration
 from scripts.production.the_list import list_time
 from scripts.review_links import list_question_delivery
 from scripts.review_links import change_browser, change_page, console, console_theme, fuzzy_search, go_ledger
@@ -1677,6 +1677,19 @@ def question_text_html(text: str, links: AnswerLinks | None, *, paragraphs: bool
             if links is not None else markup)
 
 
+def exchange_question_html(text: str, links: AnswerLinks | None, *, paragraphs: bool = False) -> str:
+    """Show a filed question. A refused command stays in the closed Refused command detail."""
+    def words(part: str) -> str:
+        markup = question_text_html(part, links, paragraphs=paragraphs)
+        return markup if paragraphs else f'<p>{markup}</p>'
+
+    if (refused := update_registration.refused_command_text(text, refusal=False)) is None:
+        return words(text)
+    return ((words(refused.before) if refused.before.strip() else '')
+            + page_frame.refused_command_detail(refused.command, tool=refused.tool)
+            + (words(refused.after) if refused.after.strip() else ''))
+
+
 def answer_html(text: str, answer_links: AnswerLinks | None) -> str:
     """Show the answer, then each new item that it names as a link with its title."""
     numbers = new_item_answer.numbers(text)
@@ -1740,13 +1753,13 @@ def filed_exchange_cards(item: the_list.ListItem, today: datetime, names: staff_
             asker = change_page.command_filer_html(filing.filer, names)
         asked_at = exchange.asked_at if isinstance(exchange.asked_at, datetime) else None
         asked = time_html(asked_at, today) if asked_at is not None else ""
-        question = question_text_html(exchange.question, answer_links)
-        body = f'<h3>Question from {asker}{" · " + asked if asked else ""}</h3><p>{question}</p>'
+        body = (f'<h3>Question from {asker}{" · " + asked if asked else ""}</h3>'
+                + exchange_question_html(exchange.question, answer_links))
         row_key = html.escape(f"{exchange.source_key}-{exchange.exchange_id}", quote=True)
         rows: list[tuple[datetime, str]] = []
         if asked_at is not None:
             rows.append((asked_at, log_row(f"{row_key}-asked", asked_at, f" <small>— {asker}</small>"
-                                           + question_text_html(exchange.question, answer_links, paragraphs=True), today,
+                                           + exchange_question_html(exchange.question, answer_links, paragraphs=True), today,
                                            question="Question")))
         answer = exchange.answer
         if (item.state is not the_list.ItemState.CLOSED and answer is list_exchange.QuestionWithoutAnswer.OPEN
@@ -6558,6 +6571,31 @@ function decodeListKeys(list){
 }
 decodeListKeys(content);
 
+let studioRowPress=null;
+function clearStudioRowPress(press){
+ if(!press || studioRowPress!==press) return;
+ studioRowPress=null;
+ press.resolve();
+}
+document.addEventListener('pointerdown',event=>{
+ if(!event.isPrimary || event.button!==0) return;
+ clearStudioRowPress(studioRowPress);
+ if(event.target instanceof Element && event.target.closest('[data-list-item]'))
+  studioRowPress={id:event.pointerId,...Promise.withResolvers()};
+},true);
+function finishStudioRowPress(event){
+ const press=studioRowPress;
+ if(press?.id!==event.pointerId) return;
+ // Let the browser dispatch the click before any redraw moves the pressed control.
+ setTimeout(()=>clearStudioRowPress(press),0);
+}
+for(const event of ['pointerup','pointercancel']) document.addEventListener(event,finishStudioRowPress,true);
+document.documentElement.addEventListener('pointerleave',finishStudioRowPress);
+window.addEventListener('blur',()=>clearStudioRowPress(studioRowPress));
+async function waitForStudioRowPress(){
+ while(studioRowPress) await studioRowPress.promise;
+}
+
 const actionPath=content.dataset.listPath || location.pathname;
 const goPath=''' + json.dumps(go_ledger.GO_PATH) + r''';
 const closedFilterRows=list=>JSON.parse(list.dataset.closedRows || '[]');
@@ -6606,6 +6644,7 @@ function loadClosedRows(){
   const markup=await readClosedRows(readFrom);
   // Add the rows after the first contentful paint, so that paint never waits for them.
   await firstContentfulPaint();
+  await waitForStudioRowPress();
   // A refresh can replace the list without changing the Closed rows.
   const list=content;
   if(version!==list.dataset.closedVersion) return;
@@ -7278,6 +7317,7 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
      card.querySelector('[data-change-card]').innerHTML=await readLinkedChange(item,card);
     }));
   }
+  await waitForStudioRowPress();
   if(!current() || !view.currentItemRequest(request) || deferForPark()) return;
   const focused=document.activeElement;
   const readFocused=replaceDetails && focused===form?.querySelector('[value="read"]');
@@ -7332,6 +7372,7 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
  const {detail_html:text}=result;
  const revision=result.detail_closed ? 'action:closed' : result.detail_revision;
  if(typeof revision!=='string' || typeof text!=='string') throw new Error();
+ await waitForStudioRowPress();
  if(!view.currentItemRequest(request)) return;
  const detail=recordDetails(item);
  const active=document.activeElement;
@@ -7544,7 +7585,6 @@ async function loadStudioQuestion(item,card,view){
   if(card.dataset.loaded==='loading') delete card.dataset.loaded;
  }
 }
-const studioLaterRequests=new Map();
 function bindStudioQuestion(item,card,form,view){
  const questionKey=card.dataset.studioQuestionCard;
  const showNotice=text=>showActionFailure(card.querySelector('[data-send-status]'),text);
@@ -7552,26 +7592,9 @@ function bindStudioQuestion(item,card,form,view){
  const send=async(action,data,_label,button)=>{
   if(view.openItem!==item || cardSubmitBlocked(form,view.rowFading(item.dataset.key))) return;
   const key=item.dataset.key;
-  const draftKey=reviewFormKey(form),requestKey=JSON.stringify([key,draftKey]);
-  let laterRequest=studioLaterRequests.get(requestKey);
-  if(action==='later' && data.get('feedback').trim()){
-   const until=data.get('later'),preset=button?.dataset.laterPreset;
-   const fields=new URLSearchParams(data);
-   // Use the preset name to find its original deadline.
-   if(preset) fields.set('later',preset);
-   const intent=fields.toString();
-   if(laterRequest?.intent!==intent){
-    laterRequest={intent,id:heldFetch.newId(),until};
-    studioLaterRequests.set(requestKey,laterRequest);
-   }
-   data.set('later',laterRequest.until);
-   data.set('request',laterRequest.id);
-  }
-  const clearLaterRequest=()=>{
-   if(studioLaterRequests.get(requestKey)===laterRequest) studioLaterRequests.delete(requestKey);
-  };
+  const draftKey=reviewFormKey(form);
   const submittedDraft=rememberReviewDraft(form,true);
-  const closes=action==='answer' || action==='later';
+  const closes=action==='answer';
   const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();});
   const resultItem=view===tableView ? item : rowIn(content,key) ?? item;
   tableView.startAction(resultItem,{questionKey});
@@ -7591,15 +7614,13 @@ function bindStudioQuestion(item,card,form,view){
    sending:()=>setCardSubmitting(form,true),
    confirmedSave:result=>{
     saved=true;
-    if(closes) clearLaterRequest();
     confirmReviewDraft(draftKey,submittedDraft,confirmedReviewWords(data,result),form);
     if(action==='answer' && result.words_saved && parent!==window) parent.postMessage('for-you-completed',location.origin);
    },
    saved:()=>{},
-   refused:code=>{if(action==='later' && code==='parking-deadline-passed') clearLaterRequest();},
+   refused:()=>{},
    failed:refuse,unconfirmed:reason=>showNotice('Not saved: '+reason),
    undone:message=>{
-    if(action==='later') clearLaterRequest();
     showNotice(message);form.elements.feedback.focus({preventScroll:true});
    },
    displayFailed:()=>showNotice('Saved; the item could not refresh.'),
@@ -9404,6 +9425,7 @@ async function refreshListCounts(source){
   versions.get(row.dataset.key)===row.dataset.listReviewVersion;
  try{
   const markup=await readListCounts(source);
+  await waitForStudioRowPress();
   // A failed read keeps the rows on Checking; the next page refresh reads them again.
   if(source!==listCountsSource() || markup===undefined) return;
   const rows=pendingRows().filter(wasRequested);
@@ -9536,7 +9558,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  let beforeApply=pauseForTyping();
  if(beforeApply) await beforeApply;
  if(!current()) return;
- const newer=reloadForNewScript(page ?? studioStatus.dataset.scriptVersion,()=>saving>0 || listEditorOpen());
+ const newer=reloadForNewScript(page ?? studioStatus.dataset.scriptVersion,()=>saving>0 || studioRowPress || listEditorOpen());
  if(newer || !saveAllowsApply()) return newer;
  const freshEtag=page?.querySelector('[data-page-status]')?.dataset.studioEtag;
  let rows;
@@ -9609,6 +9631,8 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
   if(!current() || held()) return newer;
  }
  const facts=pageRefreshFacts(page);
+ await waitForStudioRowPress();
+ if(!current() || held() || tableView.openItem!==open || activeListCard()?.item!==overlay) return newer;
  refreshNeeded=false;
  keepRowBelowHeader(()=>applyListSnapshot(fresh));
  shownVersion=studioVersion(freshEtag,facts,rows);

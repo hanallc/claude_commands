@@ -16,7 +16,7 @@ from scripts.production.fake_unit_host import labeled as labeled_host
 from scripts.copies.copies_test_support import copies_environment
 from scripts.lint.memory_test_support import config_environment
 from collections.abc import Generator, Mapping, Sequence
-from contextlib import closing, contextmanager, suppress
+from contextlib import AbstractContextManager, closing, contextmanager, nullcontext, suppress
 import fcntl
 import json
 import os
@@ -72,6 +72,9 @@ def child_directory(cwd: Path | str | None) -> Path:
     return Path.cwd() if cwd is None else Path(cwd)
 
 
+REAL_GROUP_RELOAD = merge_checkpoint._exec_next_group_part  # pyright: ignore[reportPrivateUsage]
+
+
 def invoke_checkpoint(arguments: list[str], environment: dict[str, str], cwd: Path,
                       root: Path) -> subprocess.CompletedProcess[str]:
     """Run the real CLI and current fake scripts, keeping Git as real processes."""
@@ -119,7 +122,14 @@ def invoke_checkpoint(arguments: list[str], environment: dict[str, str], cwd: Pa
                         timeout=timeout, env=env, cwd=cwd, stdin=stdin, stdout=stdout, stderr=stderr, input=input,
                         pass_fds=pass_fds)
 
-    with mock.patch.object(merge_checkpoint, "promote", side_effect=promote_after_ci), \
+    def continue_in_process(_group_id: str) -> None:
+        # The real reload loads the same code with exec. That would replace the test process and end the
+        # test run with no result, so the group continues in this process, as after a reload.
+        return None
+
+    reload: AbstractContextManager[object] = (mock.patch.object(merge_checkpoint, "_exec_next_group_part", continue_in_process)
+              if merge_checkpoint._exec_next_group_part is REAL_GROUP_RELOAD else nullcontext())  # pyright: ignore[reportPrivateUsage]
+    with reload, mock.patch.object(merge_checkpoint, "promote", side_effect=promote_after_ci), \
         mock.patch.object(subprocess, "run", run), mock.patch.object(
         change_review, "lists_directory", return_value=Path(environment["HOME"]) / "rust/hanadocs/change-review",
     ):

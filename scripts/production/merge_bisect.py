@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from math import comb
@@ -450,15 +450,34 @@ def _closed_rows(plan: Plan) -> frozenset[str]:
                      if decision.outcome in (Outcome.SENT_BACK, Outcome.HELD_WITH_ANCESTOR))
 
 
-def main_moved(plan: Plan, main_commit: str, scope: frozenset[str], *, base_commit: str | None = None) -> Plan:
-    """Keep past gate evidence and check the new pinned main first."""
+def return_unmerged(plan: Plan, base_commit: str, unmerged: Collection[str]) -> Plan:
+    """Send back each pending row whose commit is in unmerged: it does not merge on base_commit by itself."""
+    for row in plan.rows:
+        if row in _pending(plan) and plan.row_commits[row] in unmerged:
+            conflict = MergeConflict(base_commit, (plan.row_commits[row],), row, alone=True)
+            plan = _record_decision(replace(plan, conflicts=(*plan.conflicts, conflict)),
+                                    RowResult(row, Outcome.NEEDS_REBASE, conflict=conflict))
+    return plan
+
+
+def main_moved(plan: Plan, main_commit: str, scope: frozenset[str], *, base_commit: str | None = None,
+               unmerged: Collection[str] = ()) -> Plan:
+    """Keep past gate evidence and check the new pinned main first.
+
+    unmerged names the commits of pending rows that do not merge on the new base by themselves. Each such row
+    goes back at once, before any gate runs (List 2467: a main check has no rows, so it finds no conflict).
+    """
     if base_commit is None:
         base_commit = plan.base_commit if main_commit == plan.main_commit else main_commit
     base = base_commit
-    pending = tuple(row for row in plan.rows if row in _pending(plan))
-    moved = (base, main_commit) != (plan.base_commit, plan.main_commit)
+    plan = return_unmerged(plan, base, unmerged)
     pinned_rows = (frozenset(decision.row for decision in plan.decided if decision.outcome is Outcome.MERGED)
                    if main_commit != plan.main_commit else plan.pinned_rows)
+    if not _pending(plan):
+        return replace(plan, main_commit=main_commit, base_commit=base, scope=scope, hold=None, action=None,
+                       pinned_rows=pinned_rows, recheck_tree=None)
+    pending = tuple(row for row in plan.rows if row in _pending(plan))
+    moved = (base, main_commit) != (plan.base_commit, plan.main_commit)
     if moved:
         # A row that failed alone on any tree is a candidate, and the split parts stay, so a main that moves often
         # cannot hold a row in the group for ever (group 7, Dec 11).
