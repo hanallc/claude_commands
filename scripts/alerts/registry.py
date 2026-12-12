@@ -75,6 +75,9 @@ class Missing:
 
 
 BUILT = Built()
+DISKS_REPORT_ALERT = 70
+DISKS_REPORT_GRACE_KEY = "report.start_grace_seconds"
+DISKS_REPORT_CLEARS = "A fresh, valid size report arrives."
 
 
 @dataclass(frozen=True)
@@ -249,6 +252,9 @@ SECTIONS: tuple[Section, ...] = (
                       "Add a battery check with a phone notice to the Mac setup check."), Switch.LOCKED),
     )),
     Section("Disk", (
+        Alert(DISKS_REPORT_ALERT, "Disks size report missing", "No valid report arrives after the wait",
+              (_seconds("disks", DISKS_REPORT_GRACE_KEY),), "Alerts", _fixed("Once per outage"),
+              DISKS_REPORT_CLEARS, "cargo-tonnage", switch=Switch.ALWAYS),
         Alert(10, "Disk floor", "Free space is below the phone line after a sweep",
               (Setting("lint", "sweep_phone_floor_gib", Unit.GIB), Setting("lint", "sweep_free_floor_percent", Unit.PERCENT)),
               LinuxAlias(after=" · Phone"), _fixed("Once per crossing"), "Space above floor", SWEEP),

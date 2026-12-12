@@ -41,7 +41,7 @@ from urllib.parse import SplitResult, parse_qs, parse_qsl, unquote, urlencode, u
 STARTED_NS = time.time_ns()
 
 from scripts.accounts import accounts, moves, next_moves
-from scripts.disks import capacity, disks_page, measure, sessions
+from scripts.disks import capacity, disks_page, measure, report_health, sessions
 from scripts.aws_target import aws_page, machines_page, quota_amounts
 from scripts.build_queue import admission_client, admission_protocol as admission, kill_action, memory_feed, memory_files
 from scripts.build_queue import scheduled_runs
@@ -5383,7 +5383,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
             fields = parse_qs(self.rfile.read(length).decode("utf-8"))
             settings = conf.read("disks")
-            report = cast(ReviewLinksServer, self.server).disks_samples.read(settings)
+            report = cast(ReviewLinksServer, self.server).disks_report.read(settings)
+            if isinstance(report, report_health.UnavailableSizeReport):
+                self.json_response(503, {"reason": "The measure could not start."})
+                return
             request: measure.RewalkRequest
             if fields.get("force") == ["1"] or time.time() - report["updated_at"] >= settings.whole("cache_seconds"):
                 request = measure.rewalk(report, settings.whole("measure.timeout_seconds"))
@@ -5406,11 +5409,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def disks_sizes(self) -> None:
         """Return one size report and the session rows that use its samples."""
         started = time.perf_counter()
+        server = cast(ReviewLinksServer, self.server)
         try:
-            report = cast(ReviewLinksServer, self.server).disks_samples.read(conf.read("disks"))
-        except FileNotFoundError:
-            self.json_response(404, {"reason": "The size report is not available."})
-            return
+            settings = conf.read("disks")
+            report = server.disks_report.read(settings)
+            if isinstance(report, report_health.UnavailableSizeReport):
+                saved = server.disks_samples.last_complete(settings)
+                self.json_response(report.status, {"reason": report.reason, "size_report_fault": report.fault,
+                                                   "last_report": saved if isinstance(saved, dict) else None})
+                return
         except (OSError, ValueError) as error:
             self.browser_failure(503, "The size report could not be read.", error)
             return
@@ -5972,6 +5979,9 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 print(f"review-links move recovery: {error}", file=sys.stderr)
         self.accounts_cache: AccountsPageCache = AccountsPageCache()
         self.disks_samples: measure.ReportSamples = measure.ReportSamples(self.root / measure.COMPLETE_SAMPLES_FILE)
+        self.disks_report: report_health.SizeReportWatch = report_health.SizeReportWatch(self.disks_samples)
+        self.watch_disks: bool = initialize_review and mode is ServerMode.LIVE
+        self.next_disks_check: float = time.monotonic()
         self.review_cache: review_page.ReviewSnapshotCache = ConsoleReviewSnapshotCache(
             self.root, start_worker=False, initialize_on_start=initialize_review and mode is ServerMode.LIVE,
             staff_scope=self.staff_read_scope, report=journal_line if initialize_review and mode is ServerMode.LIVE
@@ -6510,6 +6520,15 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 raise FixtureStoreRemoved()
             return
         now = time.monotonic()
+        if self.watch_disks and now >= self.next_disks_check:
+            self.next_disks_check = now + PAGE_ATTACHMENT_RETRY_SECONDS
+            try:
+                disks_settings = conf.read("disks")
+                self.next_disks_check = now + disks_settings.whole("page.poll_seconds")
+                if report_health.grace_seconds(disks_settings):
+                    _ = self.disks_report.read(disks_settings)
+            except (OSError, ValueError) as error:
+                print(f"review-links Disks check: {error}", file=sys.stderr)
         if now >= self.next_attachment_retry:
             self.next_attachment_retry = now + PAGE_ATTACHMENT_RETRY_SECONDS
             self.retry_page_attachments()

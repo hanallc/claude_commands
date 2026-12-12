@@ -8,6 +8,7 @@ import os
 from collections.abc import Sequence
 from pathlib import Path
 from typing import NamedTuple, TypedDict
+from urllib.parse import urlencode
 
 from scripts.build_queue import memory_files
 from scripts.lib import conf, session_folder
@@ -95,7 +96,7 @@ def publish(folder: Path, settings: PageSettings) -> Path:
     tip = shared_step_tip(memory_files.PAGE_SOURCE.read_text(encoding="utf-8"))
     source = source.replace("__PAGE_FRAME_STYLE__", console_theme.TOKENS + "__PAGE_FRAME_STYLE__")
     button = ('<button type="button" id="measure-now" aria-label="Measure now" title="Measure now">'
-              + page_frame.icon_svg("refresh-cw") + 'Measure now</button>')
+              + page_frame.icon_svg("refresh-cw") + '<span data-measure-label>Measure now</span></button>')
     title = page_frame.title("Disks", "disks").replace('<span class="page-status-state">',
                                                     '<span class="page-status-state">' + button)
     source = source.replace("__PAGE_TITLE__", title)
@@ -126,6 +127,12 @@ def page_url() -> str:
 def data_path(root: Path, name: str) -> str:
     """Return the server path of a Disks endpoint."""
     return "/" + (output_folder().resolve() / name).relative_to(root.resolve()).as_posix()
+
+
+def repair_url() -> str:
+    """Open Disks in the Console at the repair steps."""
+    path = data_path(review_link.review_root(), PAGE_NAME) + "#disks-repair"
+    return "/console/?" + urlencode({"page": "disks", "at.disks": path})
 
 
 def main(argv: Sequence[str] | None = None) -> int:

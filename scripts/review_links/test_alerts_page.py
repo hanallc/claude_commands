@@ -93,6 +93,21 @@ class AlertsPageTests(unittest.TestCase):
         body = alerts_page.render(10_000.0).decode()
         self.assertIn('data-state="green"', self.row(body, 21))
 
+    def test_active_disks_report_alert_opens_the_disks_repair_steps(self) -> None:
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "disks.conf",
+                                 f"output_folder={self.root / 'reviews' / 'disks'}\n")
+        number = registry.DISKS_REPORT_ALERT
+        active.record(number, active.ActiveAlert("The size report is missing.", 1_000.0, "Open the Disks repair steps",
+                                                "The size report is missing.", "Alerts", registry.DISKS_REPORT_CLEARS))
+        body = alerts_page.render(5_000.0).decode()
+        self.assertIn('data-state="red"', self.row(body, number))
+        self.assertIn('<a href="/console/?page=disks&amp;at.disks=%2Fdisks%2Fdisks.html%23disks-repair" '
+                      'target="_top">Open the Disks repair steps</a>', body)
+        active.clear(number)
+        body = alerts_page.render(5_000.0).decode()
+        self.assertIn('data-state="green"', self.row(body, number))
+        self.assertNotIn("Open the Disks repair steps", body)
+
     def test_each_working_row_has_a_switch_and_the_rest_show_locked(self) -> None:
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / f"{switch.FILE}.conf", f"{switch.KEY}=4\n")
         page = alerts_page.render()

@@ -253,6 +253,12 @@ window.fetch = async (url, options) => {
     button.click();
     await measureStarted;
     check(button.disabled && postCount === 1, "Measure now makes one request.");
+    check(button.textContent.trim() === "Measuring", "The button shows the measure state.");
+    const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    check(getComputedStyle(button.querySelector("svg")).animationName === (reduced ? "none" : "measure-spin"),
+          "The button icon respects reduced motion.");
+    check(!document.querySelector("[data-page-status] [data-status-reason]").textContent.includes("Measuring"),
+          "The status line has no measure text.");
     const original = cells("/build/cargo");
     const slider = document.querySelector("#drives input");
     slider.value = "0";
@@ -270,6 +276,8 @@ window.fetch = async (url, options) => {
           "A new attempt ID completes the failed root while the other root walks.");
     await showReport("completed");
     check(state() === "ready" && !button.disabled && cells("/build/cargo")[1] === "265 GiB", "A later walk finishes the request.");
+    check(button.textContent.trim() === "Measure now" && getComputedStyle(button.querySelector("svg")).animationName === "none",
+          "The button stops when the walk ends.");
     check(!document.querySelector('td[title="/build/removed"]'), "A folder absent from the report loses its row.");
     check([...document.querySelectorAll(".root-state")].some(node =>
           node.textContent === "error · The filesystem does not support file handles."), "The bad root shows its cause.");
@@ -354,15 +362,26 @@ window.fetch = async (url, options) => {
             "large": ["≈1.0 TiB", 1024 * GIB, "1.0 TiB", "0.98 TiB", "≈0.98 TiB", 99.9 * GIB, "99.9 GiB"],
         })
 
-    def test_the_status_line_finishes_a_read_when_the_size_report_is_missing(self) -> None:
+    def test_the_fault_waits_for_the_grace_period_and_keeps_the_last_sizes(self) -> None:
         self.assert_status_scenario(r"""
+let fault=false, available=false, free=40;
+const saved={version:2,updated_at:now/1000,roots:[{path:'/',folders:{'/':{bytes:20,measured_at:1}}}]};
 function render(){}
-const fetch=async(url)=>url===DATA_FILE ? jsonReply({drives:[]}) : new Response(null,{status:404});
+const fetch=async(url)=>url===DATA_FILE ? jsonReply({drives:[{mount:'/',free}]})
+ : available ? jsonReply(saved) : jsonReply({size_report_fault:fault,last_report:saved},404);
 START
 (async()=>{
  await pageRefresh.refresh();
  if(parts.word.textContent!=='Live') throw new Error(`Expected Live, got ${parts.word.textContent}.`);
- if(elements['sizes-missing'].hidden!==false) throw new Error('The missing report message must be visible.');
+ if(!repair.hidden || data.drives[0].tree.size!==20) throw new Error('The last sizes show during the grace period.');
+ fault=true;
+ free=41;
+ await pageRefresh.refresh();
+ if(repair.hidden || data.drives[0].tree.size!==20 || data.drives[0].free!==41)
+  throw new Error('The fault shows with the last sizes and the current capacity.');
+ available=true;
+ await pageRefresh.refresh();
+ if(!repair.hidden) throw new Error('The fault clears when the report arrives.');
  console.log('PASS');
 })().catch(error=>{console.error(error);process.exitCode=1;});
 """)
@@ -388,13 +407,15 @@ START
 (async()=>{
  await pageRefresh.refresh();
  check(posts.length===1 && posts[0]==='', 'Stale data requests a walk.');
- check(line.dataset.state==='Paused' && parts.age.textContent.includes('70 min ago'), 'The old data age stays visible.');
+ check(line.dataset.state==='Live' && parts.age.textContent.includes('70 min ago'), 'The old data age stays visible.');
  fileAt=now/1000;
  walkedAt=fileAt;
  await pageRefresh.refresh();
  check(line.dataset.state==='Live' && !measureButton.disabled,'A new walk restores Live and enables the button.');
  await measureButton.press();
  check(measureButton.disabled && posts[1]==='force=1','The button requests a walk even with fresh data.');
+ check(measureLabel.textContent==='Measuring' && measureButton['aria-busy']==='true' && !parts.reason.textContent,
+       'The button shows Measuring and the status line has no measure text.');
  await measureButton.press();
  check(posts.length===2,'A pending walk prevents another request.');
  readsFail=true;
@@ -403,6 +424,7 @@ START
  advanceTime((settings.wait_seconds+1)*1000);
  check(!measureButton.disabled && !measureIssue.hidden && measureIssue.textContent==='The measure did not finish.',
        'A timeout restores the button and gives its reason.');
+ check(measureLabel.textContent==='Measure now' && measureButton['aria-busy']==='false','A timeout stops the icon.');
  readsFail=false;
  fileAt=now/1000;
  await pageRefresh.refresh();
@@ -663,11 +685,13 @@ START
         assert match is not None
         environment = test_page_frame.PageStatusTests.environment(html.unescape(match[1])) + """
 const settingsText=SETTINGS;
-const measureButton={disabled:false,addEventListener:(key,run)=>{
+const measureLabel={textContent:'Measure now'};
+const measureButton={disabled:false,setAttribute(key,value){this[key]=value;},querySelector:()=>measureLabel,addEventListener:(key,run)=>{
  measureButton.press=()=>measureButton.disabled ? undefined : run({currentTarget:measureButton});
 }};
 const measureIssue={hidden:true,textContent:''};
-const elements={'measure-now':measureButton,'measure-failure':measureIssue,'sizes-missing':{}};
+const repair={hidden:true};
+const elements={'measure-now':measureButton,'measure-failure':measureIssue,'disks-repair':repair};
 document.getElementById=key=>elements[key] || {textContent:JSON.stringify(settingsText)};
 const localStorage={getItem:()=>null};
 const jsonReply=(value,status=200)=>new Response(JSON.stringify(value),{status});

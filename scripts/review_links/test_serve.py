@@ -14805,6 +14805,37 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(root["folders"], ready)
         self.assertEqual(self.head(f"/{measure.COMPLETE_SAMPLES_FILE}")[0], 404)
 
+    def test_disks_sizes_reports_a_fault_and_returns_the_last_complete_sizes(self) -> None:
+        from scripts.alerts import active, registry
+        from scripts.disks import measure, report_health
+        from scripts.disks.test_measure import FIXTURES
+
+        path = self.root.parent / "tonnage.json"
+        _ = write_config_fixture(conf.path("disks"),
+                                 f"output_folder={self.root / 'disks'}\ntonnage_file={path}\n"
+                                 f"{registry.DISKS_REPORT_GRACE_KEY}=60\n")
+        report = measure.read_report(FIXTURES / "ready.json")
+        _ = path.write_text(json.dumps(report))
+        url = "/disks/sizes.json"
+        self.assertEqual(self.head(url)[0], 200)
+        path.unlink()
+        with patch.object(report_health, "monotonic", return_value=100.0) as clock:
+            status, _, body = self.head(url)
+            self.assertEqual(status, 404)
+            self.assertIs(cast(dict[str, object], json.loads(body))["size_report_fault"], False)
+            clock.return_value = 160.0
+            status, _, body = self.head(url)
+        self.assertEqual(status, 404)
+        reply = cast(dict[str, object], json.loads(body))
+        self.assertIs(reply["size_report_fault"], True)
+        saved = cast(measure.SizeReport, reply["last_report"])
+        self.assertEqual(saved["roots"][0]["folders"], report["roots"][0]["folders"])
+        self.assertIn(registry.DISKS_REPORT_ALERT, active.active())
+        report["updated_at"] = int(time.time())
+        _ = path.write_text(json.dumps(report))
+        self.assertEqual(self.head(url)[0], 200)
+        self.assertNotIn(registry.DISKS_REPORT_ALERT, active.active())
+
     def test_the_disks_refresh_returns_the_role_color_for_a_new_session_folder(self) -> None:
         from scripts.disks import measure, sessions
         from scripts.disks.test_measure import FIXTURES

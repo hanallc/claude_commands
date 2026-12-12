@@ -71,6 +71,14 @@ class SizeReport(ReportTime):
     roots: list[RootReport]
 
 
+class NoCompleteSamples:
+    """There are no saved folder sizes for this report."""
+
+
+class StaleSizeReport(ValueError):
+    """The report is older than the active fault."""
+
+
 class RewalkRequest(ReportTime):
     roots: list[Walk]
     failures: list[str]
@@ -136,22 +144,26 @@ class ReportSamples:
         self._complete: dict[str, RootReport] = {}
         self._saved: dict[str, RootReport] = {}
 
-    def _read_cache(self, source: Path, updated_at: int) -> dict[str, RootReport]:
+    def _read_cache(self, source: Path) -> SizeReport | NoCompleteSamples:
         if self._cache is None:
-            return {}
+            return NoCompleteSamples()
         try:
             data = _object(cast(object, json.loads(self._cache.read_bytes())))
             if data.get("source") != str(source):
-                return {}
+                return NoCompleteSamples()
             report = _parse_report(data, samples_only=True)
         except FileNotFoundError:
-            return {}
+            return NoCompleteSamples()
         except (OSError, ValueError) as error:
             print(f"disks complete samples: {error}", file=sys.stderr)
-            return {}
-        if report["updated_at"] > updated_at:
-            return {}
-        return {root["path"]: root for root in report["roots"] if root["state"] == "ready"}
+            return NoCompleteSamples()
+        return {"version": 2, "updated_at": report["updated_at"],
+                "roots": [root for root in report["roots"] if root["state"] == "ready"]}
+
+    def last_complete(self, settings: conf.ConfigRead) -> SizeReport | NoCompleteSamples:
+        """Read the saved sizes when a live report is absent."""
+        with self._lock:
+            return self._read_cache(_report_path(settings))
 
     def _save_cache(self, source: Path, updated_at: int, complete: dict[str, RootReport]) -> None:
         if self._cache is None or complete == self._saved:
@@ -164,15 +176,20 @@ class ReportSamples:
         else:
             self._saved = complete
 
-    def read(self, settings: conf.ConfigRead) -> SizeReport:
-        path = Path(os.path.expanduser(settings.text("tonnage_file")))
+    def read(self, settings: conf.ConfigRead, *, updated_since: int = 0) -> SizeReport:
+        path = _report_path(settings)
         with self._lock:
             with path.open("rb") as stream:
                 report = _parse_report(_object(cast(object, json.load(stream))))
                 report["publication_ns"] = str(os.fstat(stream.fileno()).st_mtime_ns)
+            if report["updated_at"] < updated_since:
+                raise StaleSizeReport("The size report has not been updated.")
             if path != self._path:
                 self._path = path
-                self._complete = self._saved = self._read_cache(path, report["updated_at"])
+                cached = self._read_cache(path)
+                self._complete = self._saved = (
+                    {root["path"]: root for root in cached["roots"]}
+                    if isinstance(cached, dict) and cached["updated_at"] <= report["updated_at"] else {})
             complete: dict[str, RootReport] = {}
             for root in report["roots"]:
                 name = root["path"]
@@ -189,6 +206,10 @@ class ReportSamples:
             self._complete = complete
             self._save_cache(path, report["updated_at"], complete)
         return report
+
+
+def _report_path(settings: conf.ConfigRead) -> Path:
+    return Path(os.path.expanduser(settings.text("tonnage_file")))
 
 
 def rewalk(report: SizeReport, timeout_seconds: int) -> RewalkRequest:

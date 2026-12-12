@@ -53,6 +53,14 @@ __STEP_TIP_STYLE__
 #measure-now:focus-visible { color: var(--accent); }
 #measure-now:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 #measure-now:disabled { color: var(--ink-3); cursor: default; }
+@keyframes measure-spin { to { transform: rotate(1turn); } }
+@media (prefers-reduced-motion: no-preference) {
+  #measure-now[aria-busy="true"] svg { animation: measure-spin 1.2s linear infinite; }
+}
+.report-fault { margin: 0 0 16px; border-inline-start: 3px solid var(--error); padding: 13px 16px; }
+.report-fault h2 { color: var(--error); }
+.report-fault p { margin: 4px 0; color: var(--ink-2); }
+.report-fault ol { margin: 8px 0 0; padding-inline-start: 1.4em; }
 h2 { font-size: 1.05rem; margin: 0; }
 h2 .path { font-size: 0.86rem; font-weight: 400; color: var(--ink-3); margin-left: 6px; }
 /* A card title with a definition: the info mark shows that a hover tells what the card holds. */
@@ -146,7 +154,15 @@ tr[aria-expanded="true"] .twist svg { transform: rotate(90deg); }
 <main>
   __PAGE_TITLE__
   <p class="action-failure" id="measure-failure" role="alert" hidden></p>
-  <p class="problem" id="sizes-missing" hidden>The size report is not available.</p>
+  <section class="card report-fault" id="disks-repair" aria-labelledby="report-fault-title" hidden>
+    <h2 id="report-fault-title">Size report missing on natedev</h2>
+    <p>The report did not arrive in time. Disks keeps the last folder sizes when available.</p>
+    <ol>
+      <li>Check cargo-tonnage.service and its journal on natedev.</li>
+      <li>Correct the error in the journal and restart the service.</li>
+      <li>Check that the service writes a fresh version 2 report.</li>
+    </ol>
+  </section>
   <div class="grid" id="drives"></div>
   <div class="grid" id="cards">
     <section class="card" id="sessions" hidden></section>
@@ -739,15 +755,19 @@ function show(report) {
   data = {...report, drives};
   if (report?.staff_names) globalThis.staffNames?.set(report.staff_names);
   sessionReport = report?.sessions || null;
-  document.getElementById("sizes-missing").hidden = Boolean(report);
   render();
 }
 
 function setMeasuring(value) {
   clearTimeout(measureTimer);
   measuring = value;
-  document.getElementById("measure-now").disabled = Boolean(measuring);
-  pageRefresh.setBusy(measuring ? "Measuring…" : "");
+  const button = document.getElementById("measure-now");
+  const label = measuring ? "Measuring" : "Measure now";
+  button.disabled = Boolean(measuring);
+  button.setAttribute("aria-busy", String(Boolean(measuring)));
+  button.setAttribute("aria-label", label);
+  button.title = label;
+  button.querySelector("[data-measure-label]").textContent = label;
   if (measuring) measureTimer = setTimeout(() => {
     const pending = measuring?.request?.pending;
     const unconfirmed = pending?.size && [...pending.values()].every(target => target.legacyTerminal);
@@ -826,13 +846,20 @@ async function loadDisks(supersede = false, current = () => true) {
     fetch(SIZES_FILE, {cache: "no-store"}),
     readCapacity().catch(() => capacity),
   ]);
-  const report = response.status === 404 ? null : response.ok ? await readSizeReply(response) : undefined;
+  const reply = response.ok ? await readSizeReply(response) :
+    [404, 503].includes(response.status) ? await readSizeReply(response).catch(() => null) : null;
   if (!current()) return;
-  if (report === undefined) throw new Error(`HTTP ${response.status}`);
-  if (report && report.version !== 2) throw new Error("Expected a version 2 size report.");
-  if (!report && data?.version === 2) throw new Error("The size report is not available.");
+  if (!response.ok && response.status !== 404 && typeof reply?.size_report_fault !== "boolean")
+    throw new Error(`HTTP ${response.status}`);
+  if (response.ok && reply?.version !== 2) throw new Error("Expected a version 2 size report.");
+  const report = response.ok ? reply : null;
+  const shown = report ?? (data?.version === 2 ? data : reply?.last_report);
   capacity = drives;
-  show(report);
+  show(shown);
+  const fault = document.getElementById("disks-repair");
+  const reveal = fault.hidden && reply?.size_report_fault === true;
+  fault.hidden = reply?.size_report_fault !== true;
+  if (reveal && location.hash === "#disks-repair") fault.scrollIntoView();
   finishMeasure(report);
   if (report && !measuring && Date.now() / 1000 - report.updated_at >= settings.cache_seconds) {
     try {
@@ -843,8 +870,7 @@ async function loadDisks(supersede = false, current = () => true) {
   }
   if (!current()) return;
   const answeredAt = Date.now() / 1000;
-  return {readAt: report ? report.updated_at : answeredAt, renderSeconds: report ? report.render_seconds : 0,
-    answeredAt, busy: measuring ? "Measuring…" : ""};
+  return {readAt: shown?.updated_at ?? answeredAt, renderSeconds: report?.render_seconds ?? 0, answeredAt};
 }
 const updateSessions = sessionsView(document.getElementById("sessions"));
 stepTip.hoverTips(document.getElementById("tip"), tipFor, fitSessionTip);

@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import tempfile
 import unittest
 from collections.abc import Iterator
 from pathlib import Path, PurePath
+from typing import cast
 from unittest import mock
 
-from scripts.disks import measure
+from scripts.alerts import active, registry
+from scripts.disks import measure, report_health
 from scripts.lib import conf
 from scripts.lint.memory_test_support import write_config_fixture
 
@@ -47,6 +50,48 @@ class MountTests(unittest.TestCase):
 
 
 class MeasureTests(unittest.TestCase):
+    def test_report_gap_opens_one_alert_and_only_a_fresh_valid_report_clears_it(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(folder / "state")})))
+        path, config, cache = folder / "sizes.json", folder / "disks.conf", folder / "last.json"
+        _ = write_config_fixture(config, f"tonnage_file={path}\n{registry.DISKS_REPORT_GRACE_KEY}=60\n")
+        settings = conf.read(config)
+        saved = measure.read_report(FIXTURES / "ready.json")
+        start = saved["updated_at"]
+        samples = measure.ReportSamples(cache)
+        watch = report_health.SizeReportWatch(samples)
+        number = registry.DISKS_REPORT_ALERT
+        _ = path.write_text(json.dumps(saved))
+        with (mock.patch.object(report_health, "monotonic", return_value=100.0) as elapsed,
+              mock.patch.object(report_health, "time", return_value=start + 100.0) as clock):
+            self.assertIsInstance(watch.read(settings), dict)
+            path.unlink()
+            self.assertEqual(watch.read(settings),
+                             report_health.UnavailableSizeReport(404, "The size report is not available.", False))
+            self.assertEqual(active.active(), {})
+            elapsed.return_value = 159.0
+            _ = path.write_text("{")
+            self.assertEqual(watch.read(settings),
+                             report_health.UnavailableSizeReport(503, "The size report could not be read.", False))
+            elapsed.return_value = 160.0
+            self.assertEqual(watch.read(settings),
+                             report_health.UnavailableSizeReport(503, "The size report could not be read.", True))
+            first_alert = active.active()[number]
+            clock.return_value = start + 101.0
+            restarted_samples = measure.ReportSamples(cache)
+            restarted = report_health.SizeReportWatch(restarted_samples)
+            _ = path.write_text(json.dumps(saved))
+            self.assertEqual(restarted.read(settings),
+                             report_health.UnavailableSizeReport(503, "The size report has not been updated.", True))
+            self.assertEqual(active.active(), {number: first_alert})
+            fallback = restarted_samples.last_complete(settings)
+            assert isinstance(fallback, dict)
+            self.assertEqual(fallback["roots"][0]["folders"], saved["roots"][0]["folders"])
+            saved["updated_at"] = start + 101
+            _ = path.write_text(json.dumps(saved))
+            self.assertIsInstance(restarted.read(settings), dict)
+            self.assertEqual(active.active(), {})
+
     def test_the_report_keeps_samples_from_the_previous_walk(self) -> None:
         names = ("first-walk", "ready", "rewalk", "completed")
         with tempfile.TemporaryDirectory() as directory:
