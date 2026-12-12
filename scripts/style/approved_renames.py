@@ -115,15 +115,18 @@ REFERENCE_NAME = r"[A-Za-z_][A-Za-z0-9_]*"
 RUST_ITEM_TARGET = re.compile(rf"(?:::)?(?:{REFERENCE_NAME}::)*(?:r#)?{REFERENCE_NAME}")
 FILE_INSTRUCTION_VERB = re.compile(r"(?:rename|move|relocate)\s+", re.IGNORECASE)
 REFERENCE_TARGET = (
-    rf"(?:the\s+|all\s+)?(?:"
-    + r"module declarations?|mod(?: declarations?| lines?)?|use/pub use paths?|pub use(?: lines?)?|"
-    + r"imports?|path attributes?|tests?|documentation references?|"
+    rf"(?:the\s+|all\s+|any\s+|its\s+|both\s+)?(?:"
+    + r"(?:parent\s+)?(?:module declarations?|mod(?: declarations?| lines?)?|declarations?)|use/pub use paths?|"
+    + r"pub use(?: lines?| paths?)?|(?:caller\s+)?imports?|"
+    + rf"(?:(?:two|three|four|five)\s+)?(?:{REFERENCE_NAME}\s+)?re-?export paths?|re-?exports?|"
+    + r"path attributes?|tests?|matching test paths?|"
+    + r"documentation references?|(?:module\s+)?path references?|"
     + rf"`{RUST_FILE}`|{RUST_FILE}|(?:{REFERENCE_NAME}::)+{REFERENCE_NAME}\s+paths?)(?=$|[\s;,]|\.(?:\s|$))"
 )
 REFERENCE_UPDATE = re.compile(
     rf"(?:{SENTENCE_SEPARATOR}|{PAIR_SEPARATOR})(?:keep the\s+{REFERENCE_NAME}\s+cluster together and\s+)?"
     + rf"update\s+{REFERENCE_TARGET}(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+){REFERENCE_TARGET})*"
-    + r"(?:\s+crate-wide)?",
+    + rf"(?:\s+in\s+(?:`{RUST_FILE}`|{RUST_FILE}))?(?:\s+crate-wide)?",
     re.IGNORECASE,
 )
 RENAME_DESCRIPTION = re.compile(
