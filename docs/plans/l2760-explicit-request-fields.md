@@ -50,7 +50,7 @@ The caller role (`named_machines.caller_role`, the process chain and the run rec
 
 1. The queue finds the producer from the caller's staff row: a worker's unit (`permission_holder`), then the producer of that production.
 2. A matching `allow-machine` permission (List 2602) admits the run at once, as now.
-3. With no permission, the run waits in the queue. It gets no refusal. The Builds page and the client wait line show: "waits for producer <name> to allow <machine> for <member>".
+3. With no permission, the run waits in the queue. It gets no refusal. The Builds page and the client wait line show: "<member> asks for a machine: <machine>. Waits for producer <name>.".
 4. The queue sends the producer one `--urgent` message. It names the member, the machine, the command and the run, and gives two answers:
    - `admission_client.py allow-machine <member> <machine> --until <time> "<reason>"` (exists). The waiting run takes it at the next pass.
    - `admission_client.py refuse-machine <member> "<reason>"` (new). The waiting run ends with the producer's reason.
@@ -61,11 +61,13 @@ The caller role (`named_machines.caller_role`, the process chain and the run rec
 
 No new config key. A time limit on the producer wait would need a key and a name item for nate, so the design has none.
 
-## Questions for bob
+## bob's answers (Dec 12, 12:20 HKT)
 
-1. `asked` is a list because `--targets` can name several machines. One ask covers the list. Yes?
-2. `refuse-machine` is new. The other choice: the run waits until the caller stops it.
-3. A request from an old client has no fields. The queue reads it as `NoAskedMachine()` and assigns it. Yes?
+1. One ask covers the whole asked list.
+2. `refuse-machine` is built. An ask has two answers. A refusal ends the wait with the producer's reason.
+3. A request with no fields reads as `NoAskedMachine()`, and the queue assigns it. Old clients get no guard.
+4. Nothing is built for a producer who does not answer: no time limit, no repeat, no key (point 681 goes to nate).
+5. The wait line and the urgent ask use nate's words: "asks for a machine". They use no internal names.
 
 ## Phases (tip times HKT, Dec 12)
 
