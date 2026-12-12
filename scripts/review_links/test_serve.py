@@ -8399,31 +8399,42 @@ addEventListener('DOMContentLoaded', async () => {
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         self.addCleanup(cache.close)
         options = new_item.Options(self.server.new_item_token, ())
-        body = new_item.request_body(
-            options, new_item.ItemType.PROPOSAL, recipient.id, "Show the frame time graph.",
-            unit.id, "r6-" + uuid4().hex, new_item_dialog.PageRecipient.PRODUCER,
-            caller=new_item.filing_identity(author),
-        )
+        read_chain = investigation.owner_chain
+
+        def selected_chain(owner: staff.StaffId, members: staff.StaffSnapshot) -> tuple[staff.StaffId, ...]:
+            chain = read_chain(owner, members)
+            # The selected route requires the recipient in the assignee's owner chain.
+            return (*chain, recipient.id) if owner == unit.id else chain
 
         with (patch.object(self.server, "review_cache", cache),
               patch.object(self.server, "delivery_status", case.status),
+              patch.object(investigation, "owner_chain", side_effect=selected_chain),
               patch.object(change_page, "send_to_staff") as send):
-            response = self.new_item_http(body, finished=True)
-            self.assertEqual(response.status, 200, response.body)
-            saved = cast(dict[str, object], json.loads(response.body))
-            deliveries = send.call_count
-            retry = self.new_item_http(body, finished=True)
-            self.assertEqual(retry.status, 200, retry.body)
-            self.assertEqual(json.loads(retry.body)["list_number"], saved["list_number"])
-            self.assertGreater(deliveries, 0)
-            self.assertEqual(send.call_count, deliveries)
-        item, = the_list.records(keeper.id)
-        self.assertEqual(item.number, saved["list_number"])
-        self.assertEqual(item.requested_by, caller.id)
-        self.assertEqual((item.owner, item.producer, item.unit), (unit.id, recipient.id, unit.name))
-        assert isinstance(item.report, the_list.ListReport)
-        self.assertEqual((item.report.kind, item.report.evidence_key),
-                         (the_list.ReportKind.PROPOSAL, saved["key"]))
+            for routing, owner, words in (
+                (new_item_dialog.PageRecipient.PRODUCER, unit.id, "Show the frame time graph."),
+                (new_item_dialog.PageRecipient.SELECTED, recipient.id, "Show the memory use graph."),
+            ):
+                with self.subTest(routing=routing):
+                    send.reset_mock()
+                    body = new_item.request_body(options, new_item.ItemType.PROPOSAL, recipient.id, words,
+                                                 unit.id, "r6-" + uuid4().hex, routing,
+                                                 caller=new_item.filing_identity(author))
+                    response = self.new_item_http(body, finished=True)
+                    self.assertEqual(response.status, 200, response.body)
+                    saved = cast(dict[str, object], json.loads(response.body))
+                    deliveries = send.call_count
+                    retry = self.new_item_http(body, finished=True)
+                    self.assertEqual(retry.status, 200, retry.body)
+                    self.assertEqual(json.loads(retry.body)["list_number"], saved["list_number"])
+                    self.assertGreater(deliveries, 0)
+                    self.assertEqual(send.call_count, deliveries)
+                    item = the_list.load(keeper.id, f"L{saved['list_number']}")
+                    self.assertEqual(item.requested_by, caller.id)
+                    self.assertEqual((item.owner, item.producer, item.unit), (owner, recipient.id, unit.name))
+                    assert isinstance(item.report, the_list.ListReport)
+                    self.assertEqual((item.report.kind, item.report.evidence_key),
+                                     (the_list.ReportKind.PROPOSAL, saved["key"]))
+        self.assertEqual(len(the_list.records(keeper.id)), 2)
 
     def test_new_item_proposal_requires_a_list_keeper_before_delivery(self) -> None:
         case = self.review_fixture(list_keeper=False)

@@ -490,7 +490,8 @@ class DecisionWriter:
                              "--rule", key.rule, "--crate", key.crate, "--rule-blob", key.blob,
                              "--count", str(len(findings)), "--body-file", str(body),
                              "--proposed-ranking", ranking, "--initial-fields", json.dumps({**inherited, **approval}),
-                             "--rules", ",".join(self.linker.urls(findings)), "--filed-path-file", str(filed_path))
+                             "--rules", ",".join(self.linker.urls(findings)), "--filed-path-file", str(filed_path),
+                             "--report-after-style-update")
             issue = Path(filed_path.read_text(encoding="utf-8"))
         if approval:
             print(f"approved {issue}: rule {key.rule} is always approved")
@@ -809,18 +810,28 @@ class DecisionFiling:
     action: JoinAction
 
 
+def confirm_list_report(issue: Path, folder: Path, *, owner: staff.StaffId | None) -> None:
+    """Confirm the List report before any finding changes its state or destination."""
+    try:
+        proposal_issue.ensure_decision_list_report(issue, folder, owner=owner)
+    except (ValueError, OSError, UnicodeError) as error:
+        raise style_ledger.LedgerError(str(error)) from error
+
+
 def file_decision(writer: DecisionWriter, key: DecisionKey, items: tuple[style_ledger.HeldFinding, ...]) -> DecisionFiling:
     """File the findings or waive them when their decision is declined."""
     existing = find_decision(writer.proposals, key, owner=writer.owner)
     issue = writer.create(key, items, {}) if isinstance(existing, DecisionNotFiled) else existing
     action = join_action(writer.ledger, issue)
-    if isinstance(existing, Path):
-        try:
-            proposal_issue.ensure_decision_list_report(existing, writer.proposals, owner=writer.owner)
-        except (ValueError, OSError, UnicodeError) as error:
-            raise style_ledger.LedgerError(str(error)) from error
-    apply_answer(writer.ledger, issue, action, tuple(finding.finding_id for finding in items))
-    if not isinstance(action, WaiveWithAnswer):
+    finding_ids = tuple(finding.finding_id for finding in items)
+    if isinstance(action, ReopenBuiltDecision):
+        apply_answer(writer.ledger, issue, action, finding_ids)
+    elif isinstance(action, JoinOpenDecision) and isinstance(existing, Path):
+        writer.approve_by_rule(Issue(issue, frontmatter(issue)))
+    confirm_list_report(issue, writer.proposals, owner=writer.owner)
+    if isinstance(action, WaiveWithAnswer):
+        apply_answer(writer.ledger, issue, action, finding_ids)
+    else:
         for finding in items:
             writer.ledger.file_held(finding.finding_id, issue)
     return DecisionFiling(issue, action)
@@ -1376,6 +1387,10 @@ def run_moves(ledger: style_ledger.Ledger, proposals: Path, parent: str, plan: M
     for duplicate in plan.duplicates:
         say(duplicate_line(duplicate))
     if not dry_run:
+        destinations = dict.fromkeys([*(move.issue for move in plan.moves),
+                                      *(duplicate.decision for duplicate in plan.duplicates)])
+        for issue in destinations:
+            confirm_list_report(issue, proposals, owner=writer.owner)
         if plan.refile:
             ledger.return_to_filed(plan.refile)
         for source in plan.sources:
@@ -1634,6 +1649,7 @@ def file_again(ledger: style_ledger.Ledger, source: Issue, parent: str, unbuilt:
             # Open the decision first: a stop before the findings are filed again leaves it built, so complete closes it.
             if source.value("status") != "open":
                 proposal_command("reopen", str(issue))
+            confirm_list_report(issue, issue.parent, owner=_configured_style_owner(ledger.repo))
             ledger.return_to_filed(built)
     else:
         listed = set(source.fields.get("style_findings", []))

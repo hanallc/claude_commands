@@ -23,6 +23,7 @@ from collections.abc import Callable, Collection, Generator, Iterable, Iterator,
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
+from enum import Enum
 from functools import cached_property
 from importlib import import_module
 from itertools import chain
@@ -1208,15 +1209,21 @@ def ensure_decision_list_report(path: Path, folder: Path, *, owner: staff.StaffI
     """Confirm the List row for a decision found in the production's folders."""
     members = staff.snapshot()
     if owner is None:
-        owner = _proposal_owner(folder, "", members)
+        owner = staff.StaffId(Issue(path, frontmatter(path)).value("production_id")) or _proposal_owner(folder, "", members)
     _file_list_report(path, members, owner)
+
+
+class DecisionReportTiming(Enum):
+    ON_CREATION = "file the List report during creation"
+    AFTER_STYLE_UPDATE = "let the style command file the List report after the state update"
 
 
 def create(path: Path, project: str, short: str, proposed_by: str, tags: list[str],
            rule: str, crate: str, rule_blob: str, count: int, body: str, template: Path,
            today: date, proposed_ranking: str = "", rule_urls: tuple[str, ...] = (), *,
            initial_fields: Mapping[str, str], filed_at: Callable[[Path], None] = lambda _path: None,
-           result_file: Path | None = None, owner: staff.StaffId | None = None) -> bool:
+           result_file: Path | None = None, owner: staff.StaffId | None = None,
+           report_timing: DecisionReportTiming = DecisionReportTiming.ON_CREATION) -> bool:
     """Create a decision once, identified by its rule, crate and rule text."""
     keys = {"style_rule": rule, "style_crate": crate, "style_rule_blob": rule_blob}
     if not all(keys.values()) or count < 1:
@@ -1233,39 +1240,45 @@ def create(path: Path, project: str, short: str, proposed_by: str, tags: list[st
     with _folder_lock(path.parent), ExitStack() as allocation:
         numbers = allocation.enter_context(proposal_numbers())
         members = staff.snapshot()
-        if owner is None:
-            owner = _proposal_owner(path.parent, proposed_by, members, strict=True)
-        else:
+        decision_owner = _proposal_owner(path.parent, proposed_by, members, strict=True) if owner is None else owner
+        if owner is not None:
             production = members.by_id(owner)
             if production is None or production.kind not in ("showrunner", "producer"):
                 raise Refusal(f"{owner}: no production staff row")
-        folders = _proposal_folders(path.parent, owner, strict=True, members=members, require_existing_document=True)
+
+        @contextmanager
+        def publish_result(destination: Path) -> Generator[None]:
+            with _creation_result(result_file, destination):
+                yield
+                if report_timing is DecisionReportTiming.ON_CREATION:
+                    _file_list_report(destination, members, decision_owner)
+
+        folders = _proposal_folders(path.parent, decision_owner, strict=True, members=members, require_existing_document=True)
         records = tuple(record_store.stored_paths(folders, strict=True))
-        stores = DecisionStores(owner, members, strict=True)
+        stores = DecisionStores(decision_owner, members, strict=True)
         if (existing := _existing_decision(path, keys, records, folders, stores, strict=True)) is not None:
             allocation.close()
-            with _creation_result(result_file, existing):
-                _file_list_report(existing, members, owner)
+            with publish_result(existing):
+                pass
             filed_at(existing)
             return False
         draft = _decision_text(path, template, project, short, proposed_by, tags, keys, count, body, today,
                                proposed_ranking, rule_urls, inherited)
         names = {record.name for record in records}
-        identity = numbers.next_id(*folders, covered_owner=owner)
+        identity = numbers.next_id(*folders, covered_owner=decision_owner)
         while True:
             destination = _free_proposal_path(path, identity, names)
-            text, _ = set_fields(draft, {NUMBER_FIELD: identity, "production_id": owner}, destination)
+            text, _ = set_fields(draft, {NUMBER_FIELD: identity, "production_id": decision_owner}, destination)
             try:
-                with _creation_result(result_file, destination):
-                    with numbers.write(destination, identity, owner, new_record=True):
+                with publish_result(destination):
+                    with numbers.write(destination, identity, decision_owner, new_record=True):
                         record_store.create_record_text(destination, text)
                     allocation.close()
-                    _file_list_report(destination, members, owner)
             except record_store.OccupiedRecordPath:
                 if _same_decision(destination, keys, stores, strict=True):
                     allocation.close()
-                    with _creation_result(result_file, destination):
-                        _file_list_report(destination, members, owner)
+                    with publish_result(destination):
+                        pass
                     filed_at(destination)
                     return False
                 names.add(destination.name)
@@ -1381,6 +1394,7 @@ def main(argv: list[str]) -> int:
     _ = creation.add_argument("--initial-fields", default="{}")
     _ = creation.add_argument("--body-file", type=Path, required=True)
     _ = creation.add_argument("--filed-path-file", type=Path, help="write the actual proposal path to this file")
+    _ = creation.add_argument("--report-after-style-update", action="store_true", help=argparse.SUPPRESS)
     _ = creation.add_argument("--template", type=Path, default=Path.home() / "rust/hanadocs/.claude/templates/issue.yaml")
     reopening = verbs.add_parser("reopen", help="reopen a built decision, keeping its answer")
     moving = verbs.add_parser("move-approved", help="move each open approved proposal at backlog to stage active")
@@ -1438,6 +1452,8 @@ def main(argv: list[str]) -> int:
     try:
         if verb == "create":
             locations: list[Path] = []
+            report_timing = (DecisionReportTiming.AFTER_STYLE_UPDATE if cast(bool, args.report_after_style_update)
+                             else DecisionReportTiming.ON_CREATION)
             created = create(path, cast(str, args.project), cast(str, args.short), cast(str, args.proposed_by),
                              cast(list[str], args.extra_tags), cast(str, args.rule), cast(str, args.crate),
                              cast(str, args.rule_blob), cast(int, args.count),
@@ -1445,7 +1461,8 @@ def main(argv: list[str]) -> int:
                              cast(str, args.proposed_ranking),
                              tuple(url for url in cast(str, args.rules).split(",") if url),
                              initial_fields=_initial_fields(cast(str, args.initial_fields)), filed_at=locations.append,
-                             result_file=cast(Path | None, args.filed_path_file), owner=cast(staff.StaffId | None, args.production))
+                             result_file=cast(Path | None, args.filed_path_file), owner=cast(staff.StaffId | None, args.production),
+                             report_timing=report_timing)
             actual, = locations
             print(f"create {actual.name}: {'created' if created else 'unchanged'}")
             return 0
