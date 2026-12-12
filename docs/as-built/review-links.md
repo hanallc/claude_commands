@@ -3880,7 +3880,7 @@ The card leaves the page when the shared Undo toast appears.
 **Undo** restores the card and focuses the feedback field with the typed words.
 The server saves no answer for an undone send.
 While a send runs, a refresh checks only the script version.
-An image leaves the page while each open question has a live sender or confirmed acceptance.
+An image leaves the page while each open question has a live sender or confirmed acceptance and no feedback needs delivery.
 The page also hides an image while the server recovers its verified delivery on startup.
 A failed or unconfirmed delivery returns the card.
 Only a confirmed failure shows the shared question failure line.
@@ -3918,12 +3918,19 @@ For a removed picture it gives the picture id.
 The message includes the List id for a linked picture.
 
 A private answer record outside the picture folder saves the words, delivery key and recipients whose messages the transport accepted.
-A retry uses the saved delivery key. It sends only to recipients whose messages the transport has yet to accept.
-An accepted pause hold completes the handoff for that recipient.
-A retry uses Send's saved acceptance result for the same delivery key.
-If Send cannot confirm acceptance, Mockups keeps the draft and returns HTTP 202.
-Mockups shows any wait that Send reports.
+The server checks saved feedback during its maintenance pass.
+It uses the saved delivery key to send the words again.
+The server doubles the delay after each recovery attempt that still needs delivery.
+The recovery delay starts at 5 seconds and stops increasing at 300 seconds.
+If the picture owner is unavailable, the server sends the feedback and the reason to the item's producer or the Mockups unit.
+If delivery fails after the save, Mockups returns HTTP 503 with a receipt for the saved words.
+The page clears the submitted draft and shows the saved words with their delivery status.
+Send uses the shared staff receipt to confirm acceptance if it cannot read the handoff on the recipient's machine.
+Mockups shows that picture's wait through refresh and reload.
+The wait clears when Send confirms delivery to the recipient.
+A repeat guard hold keeps the feedback pending until Send can retry it after the guard window.
 The message system releases the original words with the resume continuation.
+If a picture returns, the server uses its registration for new feedback and keeps the saved route for earlier feedback.
 The live picture gets `feedback_at` after the transport accepts the answer for every recipient.
 The page then hides the card unless a new question answer needs review.
 Delete creates the empty `removed_from_mockups` file in the picture folder while it holds `images/.review-link-images.lock`.
@@ -3948,16 +3955,17 @@ An open List overlay refreshes the Links box when its rows change.
 The Links box omits removed pictures. Picture links in item text still open the kept files.
 Recovery closes unsent questions for removed pictures.
 An open card can still send an answer after deletion.
-The page shows only the fading Undo message, which names the recipients.
+The toast shows **Sending.** during the send.
+The send receipt shows **Sent to** with the recipient names.
+If the picture record is unreadable, Mockups shows it as unreadable.
 If a save or delivery fails, the server answers 503 and names the step or recipient.
 On reload, one card groups the saved attempts for a removed picture under one title and set of look-for points.
-Each attempt shows its saved words, **Not sent yet**, and a **Retry** button.
+Each pending attempt shows its saved words and status.
 The same card shows a different draft when the draft can still be sent.
 The card folds earlier questions when the picture record remains.
 An image link opens the picture on that card with its saved attempts and draft.
 Older records without a saved title show the picture id.
-The page also shows Retry if the picture folder remains after its record is removed.
-When a send succeeds, the card keeps any other saved attempt and its Retry button.
+The page also shows the pending attempt if the picture folder remains after its record is removed.
 The browser keeps editable drafts separate from saved answer attempts.
 Each edit saves the draft in the tab.
 Before each submit, the browser saves the draft and the action and round for an unchanged answer.

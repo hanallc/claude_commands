@@ -692,6 +692,11 @@ def is_closed_worker(entry: RosterEntry) -> bool:
     return entry.role == "worker" and entry.worker_closure is WorkerClosure.CONFIRMED
 
 
+def is_closed_or_stopped_worker(entry: RosterEntry) -> bool:
+    return (entry.role == "worker" and isinstance(entry.reach, CannotReceiveMessages)
+            and (entry.status == "closed" or entry.status.startswith("stopped; pane ")))
+
+
 def cannot_receive_message_text(entry: RosterEntry) -> str:
     """The same refusal and next step for send and broadcast."""
     if not isinstance(entry.reach, CannotReceiveMessages):
