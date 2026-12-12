@@ -7,15 +7,17 @@ import re
 import subprocess
 import shutil
 import tempfile
+import threading
 import unittest
 from contextlib import closing
 from dataclasses import replace
 from errno import EACCES, EAGAIN
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPResponse
 from pathlib import Path
 from unittest.mock import patch
 from typing import cast
 from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.request import urlopen
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -365,18 +367,19 @@ class ForYouStudioTests(ListPageFixture):
         members = tuple(owner if row.id == owner.id else row for row in staff.snapshot().rows) + (unit,)
         _ = (self.root / "staff.json").write_text(json.dumps({"schema": 1, "rows": [row.to_json() for row in members]}))
         draft = update_registration.RefusalQuestion(
-            f"{unit.id}/{unit.current_session}/held-merges", "Familyplan merges are on hold.",
-            "python3 - <<'PY'\n\nWhy the unit ran the command\n\nPY", "[Destructive or Unwanted Actions]",
+            f"{unit.id}/{unit.current_session}/held-merges", "The unit tried to release the merge hold.",
+            "python3 - <<'PY'\n\nWhy the unit ran the command\n\nPY",
             "The permission check blocked the request to release the hold.",
-            (("Release the hold", "The queued merges can continue."),
-             ("Keep the hold", "The queued merges stay paused.")))
+            "The queued merges wait for the hold.",
+            (update_registration.RefusalAnswer("Release the hold", "The queued merges can continue."),
+             update_registration.RefusalAnswer("Keep the hold", "The queued merges stay paused.")),
+            "Release the merge hold?", tool="Bash")
         return update_registration.file_refusal_question(unit, NOW, draft)
 
-    def test_filed_familyplan_refusal_shows_the_cause_and_effects_without_the_command(self) -> None:
+    def test_filed_refusal_shows_plain_sentences_and_keeps_the_command_in_a_closed_detail(self) -> None:
         record = self.file_familyplan_refusal()
         saved = update_registration.read_question_record(record.path, record.owner).item.get("question", "")
         self.assertIn("python3 - <<'PY'", saved)
-        self.assertIn("[Destructive or Unwanted Actions]", saved)
         with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
                                       "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
               patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
@@ -388,14 +391,22 @@ class ForYouStudioTests(ListPageFixture):
             self.assertEqual(response.status, 200)
             markup = response.read().decode()
 
-        self.assertIn("<h2>Familyplan merges are on hold.</h2>", markup)
-        self.assertIn("<p>The permission check blocked the request to release the hold.</p>", markup)
-        self.assertIn("<strong>Release the hold</strong>. The queued merges can continue.", markup)
-        self.assertIn("<strong>Keep the hold</strong>. The queued merges stay paused.", markup)
-        self.assertIn(">Open question</a>", markup)
-        self.assertNotIn("python3 -", markup)
-        self.assertNotIn("Destructive or Unwanted Actions", markup)
-        self.assertNotIn("Why the unit ran the command", markup)
+        self.assertIn("<h2>Release the merge hold?</h2>", markup)
+        self.assertIn("<p>The queued merges wait for the hold. The unit tried to release the merge hold.</p>", markup)
+        self.assertIn(">Release the hold</button><p>The queued merges can continue.</p>", markup)
+        self.assertIn(">Keep the hold</button><p>The queued merges stay paused.</p>", markup)
+        start = markup.index('<details class="refusal-command"><summary>Refused command</summary>')
+        end = markup.index("</details>", start) + len("</details>")
+        detail, outside = markup[start:end], markup[:start] + markup[end:]
+        self.assertNotIn('<details class="refusal-command" open', markup)
+        self.assertIn("python3 -", detail)
+        self.assertIn("Why the unit ran the command", detail)
+        self.assertIn('<div class="refusal-tool">Bash</div>', detail)
+        # The raw permission check reason is not card content.
+        self.assertIn("The permission check blocked the request to release the hold.", detail)
+        self.assertNotIn("The permission check blocked", outside)
+        self.assertNotIn("python3 -", outside)
+        self.assertNotIn("Why the unit ran the command", outside)
 
     def test_clear_accepts_the_card_with_an_unknown_creation_time(self) -> None:
         store = ActionStore(self.root / "actions")
@@ -489,13 +500,161 @@ class ForYouStudioTests(ListPageFixture):
         members = staff.StaffSnapshot(tuple(owner if row.id == owner.id else row for row in staff.snapshot().rows) + (unit,))
         _ = (self.root / "staff.json").write_text(json.dumps({"schema": 1, "rows": [row.to_json() for row in members.rows]}))
         return unit, update_registration.RefusalQuestion(
-            f"{unit.id}/{unit.current_session}/refusal", "it cannot move the file", "mv old new",
+            f"{unit.id}/{unit.current_session}/refusal", "The unit tried to move it.", "mv old new",
             "The permission check refused the command.", "The archive needs the file.",
-            (("Move it", "The archive gets the file."), ("Keep it", "The file stays here.")))
+            (update_registration.RefusalAnswer("Move it", "The archive gets the file."),
+             update_registration.RefusalAnswer("Keep it", "The file stays here.")), "Move the file?")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the delivery status test.")
+    def test_sending_answer_loads_from_the_server_before_delivery_finishes(self) -> None:
+        unit, draft = self.refusal_draft()
+        question = update_registration.file_refusal_question(unit, NOW, draft)
+        started, release = threading.Event(), threading.Event()
+
+        def send(*_args: object, **_kwargs: object) -> str:
+            started.set()
+            if not release.wait(8):
+                raise AssertionError("The browser waited for delivery.")
+            return "sent"
+
+        with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
+                                      "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
+              patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
+              patch.object(change_page, "send_to_staff", side_effect=send),
+              patch.object(review_submissions, "move_reply_proofs"), self.studio_review_server() as origin):
+            browser = self.firefox()
+            url = origin + for_you_page.PAGE_PATH
+            try:
+                with browser.single_origin_page(url, 1440, 900, dark=True, reduced_motion=True):
+                    browser.wait_for_load(url)
+                    probe = r"""
+const done=arguments[0], fetchPage=window.fetch.bind(window);
+const timer=setTimeout(()=>done(null),3000);
+window.fetch=async(url,options)=>{
+ const response=await fetchPage(url,options);
+ if(options?.method==='POST'){
+  clearTimeout(timer);done((await response.clone().json()).words_saved);
+ }
+ return response;
+};
+document.querySelector('[data-refusal-answer="Keep it"]').click();
+"""
+                    result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
+                                                                    {"args": [], "script": probe}))
+                    self.assertIs(result["value"], True)
+                    self.assertTrue(started.wait(2))
+                    self.assertEqual(update_registration.read_question_record(question.path, question.owner).status, "closed")
+                    with cast(HTTPResponse, urlopen(url, timeout=2)) as response:
+                        page = response.read()
+                    self.assertIn(b'data-refusal-status role="status">Sending answer.</p>', page)
+                    self.assertIn(b'data-refusal-answer="Keep it" disabled', page)
+                    self.assertIn(b'data-count="1"', page)
+            finally:
+                release.set()
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the delivery status test.")
+    def test_answer_with_undo_shows_confirmed_delivery(self) -> None:
+        unit, draft = self.refusal_draft()
+        _ = update_registration.file_refusal_question(unit, NOW, draft)
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\npage_refresh_seconds=5\n")
+        with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
+                                      "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
+              patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
+              patch.object(change_page, "send_to_staff", return_value="sent") as send,
+              patch.object(review_submissions, "move_reply_proofs"), self.studio_review_server() as origin):
+            browser = self.firefox()
+            url = origin + for_you_page.PAGE_PATH
+            with browser.single_origin_page(url, 1440, 900, dark=True, reduced_motion=True):
+                browser.wait_for_load(url)
+                probe = r"""
+const done=arguments[0], card=document.querySelector('.for-you-refusal');
+const status=document.querySelector('[data-for-you-answer-sent]');
+const fetchPage=window.fetch.bind(window);
+let held=false;
+window.fetch=async(url,options)=>{
+ const response=await fetchPage(url,options);
+ if(options?.method==='POST' && response.headers.get('X-Send-Hold')==='held') held=true;
+ return response;
+};
+const observer=new MutationObserver(()=>{
+ if(!status.hidden) finish();
+});
+const timer=setTimeout(finish,19000);
+function finish(){clearTimeout(timer);observer.disconnect();done({held,status:status.hidden ? null : status.textContent});}
+observer.observe(status,{attributes:true});
+card.querySelector('[data-refusal-answer="Keep it"]').click();
+"""
+                result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
+                                                                {"args": [], "script": probe}))
+                self.assertEqual(result["value"], {"held": True, "status": "Answer sent."})
+        send.assert_called_once()
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the delivery status test.")
+    def test_saved_answer_warning_stays_visible_until_delivery_retry_succeeds(self) -> None:
+        unit, draft = self.refusal_draft()
+        question = update_registration.file_refusal_question(unit, NOW, draft)
+        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\npage_refresh_seconds=5\n")
+        with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
+                                      "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
+              patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
+              patch.object(change_page, "send_to_staff", side_effect=OSError("The owner is offline.")) as send,
+              patch.object(change_page, "defer_studio_review", wraps=change_page.defer_studio_review) as defer,
+              patch.object(review_submissions, "move_reply_proofs"), self.studio_review_server() as origin):
+            browser = self.firefox()
+            url = origin + for_you_page.PAGE_PATH
+            with browser.single_origin_page(url, 1440, 900, dark=True, reduced_motion=True):
+                browser.wait_for_load(url)
+                probe = r"""
+const done=arguments[0], cards=document.querySelector('[data-for-you-cards]');
+const snapshot=()=>{
+ const card=cards.querySelector('[data-action^="question/"]');
+ return {status:card?.querySelector('[data-refusal-status]')?.textContent,
+  disabled:card?.querySelector('[data-refusal-answer="Keep it"]').disabled,count:cards.dataset.count};
+};
+const timer=setTimeout(finish,10000);
+const observer=new MutationObserver(()=>{
+ if(snapshot().status?.includes('Delivery failed')) finish();
+});
+function finish(){clearTimeout(timer);observer.disconnect();done(snapshot());}
+observer.observe(cards,{attributes:true,childList:true,subtree:true});
+cards.querySelector('[data-refusal-answer="Keep it"]').click();
+"""
+                result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
+                                                                {"args": [], "script": probe}))
+                self.assertEqual(result["value"], {
+                    "status": "Answer saved. Delivery failed: The owner is offline.",
+                    "disabled": True, "count": "1",
+                })
+                _ = browser.command("WebDriver:Navigate", {"url": url})
+                browser.wait_for_load(url)
+                self.assertEqual(browser.script(
+                    "return document.querySelector('[data-refusal-status]')?.textContent ?? null;", []),
+                    "Answer saved. Delivery failed: The owner is offline.")
+                send.side_effect = None
+                send.return_value = "sent"
+                change_page.recover_deferred_questions(cast(change_page.DeliveryStatus, defer.call_args.args[0]))
+                after_retry = r"""
+const done=arguments[0], cards=document.querySelector('[data-for-you-cards]');
+const removed=()=>!cards.querySelector('[data-action^="question/"]');
+const observer=new MutationObserver(()=>{if(removed()) finish();});
+const timer=setTimeout(finish,5000);
+function finish(){clearTimeout(timer);observer.disconnect();done(removed());}
+observer.observe(cards,{childList:true,subtree:true});
+document.dispatchEvent(new Event('visibilitychange'));
+"""
+                result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
+                                                                {"args": [], "script": after_retry}))
+                self.assertIs(result["value"], True)
+        closed = update_registration.read_question_record(question.path, question.owner)
+        self.assertEqual(closed.status, "closed")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Studio fault test.")
     def test_studio_filing_fault_shows_the_latest_reason_until_retry(self) -> None:
         unit, draft = self.refusal_draft()
+        notifier = self.root / "notifier/refused-actions"
+        notifier.mkdir(parents=True)
+        _ = (notifier / "state").write_text("ENABLED=1\n")
+        _ = (notifier / "conf").write_text("EVERY=1\n")
         path = self.root / "private-list.md"
         locked = BlockingIOError(EAGAIN, "The lock is busy", str(self.root / "question-numbers.lock"))
         permission = PermissionError(EACCES, "Permission denied", str(path))
@@ -510,7 +669,8 @@ class ForYouStudioTests(ListPageFixture):
             saved, = update_registration.question_records_for_owner(OWNER.id, strict=True)
             self.assertEqual(saved.item.get("studio_filing_error"), reason)
         with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
-                                      "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
+                                      "REBUILD_NEEDS_DIR": str(self.root / "needs"),
+                                      "NOTIFIER_STATE_DIR": str(notifier.parent)}),
               patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
               patch.object(refused_actions, "retry_minutes", return_value=1),
               patch.object(review_submissions, "move_reply_proofs"),
@@ -527,7 +687,7 @@ return {
             with browser.single_origin_page(url, 1440, 900, dark=True, reduced_motion=True):
                 browser.wait_for_load(url)
                 self.assertEqual(browser.script(probe, []), {
-                    "fault": ("This question is not ready to answer yet. The List file could not be read. "
+                    "fault": ("Studio could not add this question. The List file could not be read. "
                               "It is tried again each minute."),
                     "links": [],
                 })
@@ -536,13 +696,15 @@ return {
                 _ = browser.command("WebDriver:Navigate", {"url": url})
                 browser.wait_for_load(url)
                 self.assertEqual(browser.script(probe, []), {
-                    "fault": "", "links": [["Open question", page_frame.STUDIO_PAGE_PATH]],
+                    "fault": "", "links": [["Ask question", page_frame.STUDIO_PAGE_PATH],
+                                           ["Later", page_frame.STUDIO_PAGE_PATH]],
                 })
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Studio overlay test.")
     def test_escape_returns_from_the_studio_item_to_for_you(self) -> None:
         unit, draft = self.refusal_draft()
         question = update_registration.file_refusal_question(unit, NOW, draft)
+        _ = write_config_fixture(conf.path("review_links"), "page_refresh_seconds=5\n")
         snapshot = for_you.read(self.root / "config/statusline.conf", include_running_revision=False)
         row, = [row for row in snapshot.open_rows if row.is_question_card]
         self.assertTrue(row.question_href)
@@ -573,12 +735,12 @@ function loaded(){
  const observer=new MutationObserver(check);
  function check(){
   const form=child.querySelector('[data-studio-question-card] [data-review-form]');
-  if(!form || !form.querySelector('[value="answer"]')) return;
+  if(!form || !form.querySelector('[value="answer"]') || form.querySelector('[data-refusal-editor]')?.hidden!==false) return;
   clearTimeout(timer);observer.disconnect();frame.removeEventListener('load',loaded);
   done({open:dialog.open,path:frame.contentWindow.location.pathname,item:new URLSearchParams(
    new URL(frame.src).hash.slice(1)).get('item'),editor:!!form.querySelector('textarea')});
  }
- observer.observe(child.body,{subtree:true,childList:true});check();
+ observer.observe(child.body,{subtree:true,childList:true,attributes:true});check();
 }
 frame.addEventListener('load',loaded);
 link.focus();
@@ -612,17 +774,16 @@ editor.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,canc
                 submit = r"""
 const done=arguments[0], frame=document.querySelector('#review-bug-dialog iframe');
 const form=frame.contentDocument.querySelector('[data-studio-question-card] [data-review-form]');
-const fetch=frame.contentWindow.fetch.bind(frame.contentWindow);
+const fetchPage=frame.contentWindow.fetch.bind(frame.contentWindow);
 const timer=setTimeout(()=>done(-1),10000);
 frame.contentWindow.fetch=async(url,options)=>{
- const result=await fetch(url,options);
+ const result=await fetchPage(url,options);
  if(options?.method==='POST' && new URL(url,frame.contentWindow.location.href).pathname==='/console/studio/card'){
   clearTimeout(timer);done(result.status);
  }
  return result;
 };
-form.querySelector('textarea').value='Keep the draft beside the source.';
-form.querySelector('[value="answer"]').click();
+form.querySelector('[data-refusal-answer="Keep it"]').click();
 """
                 self.assertEqual(run(submit), 200)
                 removed = r"""
@@ -633,9 +794,11 @@ function check(){
  if(cards.querySelector('[data-action^="question/"]') || cards.dataset.count!=='0') return;
  clearTimeout(timer);observer.disconnect();done(true);
 }
-observer.observe(cards,{childList:true,attributes:true});check();
+observer.observe(cards,{childList:true,attributes:true});
+document.dispatchEvent(new Event('visibilitychange'));
+check();
 """
                 self.assertIs(run(removed), True)
         closed = update_registration.read_question_record(question.path, question.owner)
         self.assertEqual(closed.status, "closed")
-        self.assertIn("Keep the draft beside the source.", closed.item.get("review_log", ""))
+        self.assertIn("Keep it", closed.item.get("review_log", ""))
