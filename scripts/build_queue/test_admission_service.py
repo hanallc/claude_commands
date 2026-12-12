@@ -15272,6 +15272,17 @@ class VerifyRunSlotTests(unittest.TestCase):
                 "The lane is missing. Set lanes.natedev.fixture in build_targets.conf."))
             self.assertNotIn(request.episode, fixture.server.reservations)
 
+    def test_placement_with_only_a_zero_local_lane_refuses_at_once(self) -> None:
+        with AdmissionFixture() as fixture:
+            _ = (fixture.root / "build_targets.conf").write_text(
+                "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+                + "enabled.natedev=on\nlanes.natedev.fixture=0\n")
+            request = self.verify_step(fixture)
+            reply, = fixture.connect(request).replies()
+            assert isinstance(reply, wire.DispatchStatus), reply
+            self.assertEqual(reply.retry, placement.DoNotRetry("the fixture lane on natedev is 0"))
+            self.assertNotIn(request.episode, fixture.server.reservations)
+
     def grant(self, fixture: AdmissionFixture, request: wire.PlacementRequest) -> wire.LocalPlacementGranted:
         fixture.allow_next_start()
         reply, = fixture.connect(request).replies()
@@ -15312,6 +15323,20 @@ class VerifyRunSlotTests(unittest.TestCase):
             self.assertEqual(slot.owner, wire.Owner(peer.owner.pid, peer.owner.start_time))
             self.assertEqual(slot.repository, "fixture")
             self.assertEqual(slot.use, service.PendingVerifyGrants(frozenset({local.grant.reservation})))
+
+    def test_a_zero_local_lane_sends_the_run_to_another_place(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, placement_request, publish_candidate
+
+        with PlacementFixture() as fixture:
+            self.configure(fixture, 0)
+            peer = self.verify_step(fixture)
+            mac, = placement_request(fixture).constraints.candidates
+            _ = publish_candidate(fixture, replace(peer, constraints=replace(peer.constraints, candidates=(mac,))))
+            peer = replace(peer, constraints=replace(peer.constraints, candidates=(*peer.constraints.candidates, mac)))
+            reply, = fixture.connect(peer).replies()
+            assert isinstance(reply, wire.Assignment), reply
+            self.assertEqual(reply.assignment.destination, mac.destination)
+            self.assertNotIn(peer.episode, fixture.server.reservations)
 
     def test_mac_can_take_a_run_held_by_its_natedev_limit(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, placement_request, publish_candidate
