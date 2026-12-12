@@ -3765,10 +3765,14 @@ The console lists it as **Mockups**, with the Lucide `image` icon.
 A showrunner or unit uses one command to register an image, a pair or a sequence.
 
 ```sh
-~/.claude/scripts/lib/py ~/.claude/scripts/review_links/images.py register (--image PATH [--two-halves] | --before PATH --after PATH | (--image PATH --name "NAME")...) --title "TITLE" [--look-for "POINT"]... --owner STAFF_ID (--change ID | --phase ID) [--list-item L<n>]
+~/.claude/scripts/lib/py ~/.claude/scripts/review_links/images.py register (--image PATH [--two-halves] | --before PATH --after PATH | (--image PATH --name "NAME")...) --title "TITLE" [--purpose "PURPOSE"] [--changes "CHANGES"] [--decision "DECISION"] [--look-for "POINT"]... --owner STAFF_ID (--change ID | --phase ID) [--list-item L<n>]
 ```
 
-- The title says what the image shows. Give one `--look-for` for each point the user needs to check.
+- Name the action and its result in the title. Give one `--look-for` for each additional point the user needs to check.
+- Supply the answers to **What is this for?**, **What changes?**, and **What do you decide?**.
+  The record stores these answers as `purpose`, `changes`, and `decision` in `review_brief`.
+  The card shows the answers above the picture. The card skips blank and missing answers.
+  A card with answers and a List link shows the List number and title below the picture title.
 - `max_chars.image_title` in `config/review_links.conf` sets the title limit. The default is 80 characters.
 - `scripts/review_links/reply_shot.py <markdown> <columns> <png>` renders a Markdown reply in the Claude Code terminal.
   It resumes a placeholder transcript in Xvfb and xterm, so no model call happens.

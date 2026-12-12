@@ -995,6 +995,50 @@ class ImagesTests(ImagesFixture):
         probe = probe.replace("RELEASED_PAGE", json.dumps(released).replace("</", "<\\/"))
         self.assertEqual(firefox_probe_results(initial.replace("</body>", probe + "</body>").encode()), [[]])
 
+    def test_register_command_saves_and_shows_the_brief_above_the_picture(self) -> None:
+        _, _, item = self.list_item()
+        title = "Group the pictures so the latest review is easier to find"
+        with redirect_stdout(StringIO()):
+            self.assertEqual(images.main([
+                "register", "--image", str(self.shot), "--title", title, "--owner", self.owner_id(),
+                "--phase", "console-images", "--list-item", item.id, "--purpose", " Find the latest review. ",
+                "--changes", "Group <pictures> by phase.", "--decision", "Approve the group names.",
+            ]), 0)
+        record, = images.records(self.root)
+        self.assertEqual(record.get("review_brief"), {
+            "purpose": "Find the latest review.",
+            "changes": "Group <pictures> by phase.",
+            "decision": "Approve the group names.",
+        })
+        card = images.card(record, "token", staff.snapshot(), 3)
+        before_picture = card.split("<img", 1)[0]
+        self.assertIn(
+            f'<h2 class="image-title image-title-with-brief">{title}</h2>'
+            + f'<p class="image-list-item">List {item.number} · {item.title}</p>'
+            + '<dl class="image-review-brief">'
+            + '<div><dt>What is this for?</dt><dd>Find the latest review.</dd></div>'
+            + '<div><dt>What changes?</dt><dd>Group &lt;pictures&gt; by phase.</dd></div>'
+            + '<div><dt>What do you decide?</dt><dd>Approve the group names.</dd></div></dl>',
+            before_picture,
+        )
+
+    def test_card_skips_each_blank_or_missing_answer(self) -> None:
+        _, _, item = self.list_item()
+        legacy = images.register(self.shot, "Earlier picture", self.owner_id(), "Phase console-images",
+                                 list_item=item.id)
+        partial = images.register(self.shot, "Group the pictures to show the latest review", self.owner_id(),
+                                  "Phase console-images", list_item=item.id,
+                                  review_brief={"purpose": "Find the latest review.", "changes": " "})
+        self.assertNotIn("review_brief", legacy)
+        self.assertEqual(partial.get("review_brief"), {"purpose": "Find the latest review."})
+        old_card = images.card(legacy, "token", staff.snapshot(), 3)
+        self.assertNotIn('class="image-review-brief"', old_card)
+        self.assertNotIn('class="image-list-item"', old_card)
+        partial_card = images.card(partial, "token", staff.snapshot(), 3)
+        self.assertIn("What is this for?", partial_card)
+        self.assertNotIn("What changes?", partial_card)
+        self.assertNotIn("What do you decide?", partial_card)
+
     def test_card_shows_the_title_look_for_details_image_and_actions(self) -> None:
         record = self.register("Look at <the> cards", look_for=("Check <the> count.", "Look for a gap."))
         record["registered_at"] = "2026-11-15T03:09:00+00:00"
