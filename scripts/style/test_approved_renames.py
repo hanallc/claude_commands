@@ -488,6 +488,24 @@ class AppliedCheckTests(unittest.TestCase):
         self.assertEqual(check("paths::old_fn", "paths::new_fn", "src/paths.rs", "pub fn old_fn() {}\n"),
                          RenameNotApplied("src/paths.rs"))
 
+    def test_inline_module_rename_uses_the_recorded_declaration_and_all_references(self) -> None:
+        path = "src/crates_io.rs"
+        source = ("#[cfg(test)]\nmod crates_io_tests { pub fn run() {} }\n"
+                  "fn run() { self::crates_io_tests::run(); }\n")
+        rename = BindingRename(2, "The inline test module is named crates_io_tests.", "crates_io_tests", "tests")
+        edited = source.replace("crates_io_tests", "tests")
+        cases = (
+            (edited, approved_renames.AppliedInlineModuleRename(
+                ApprovedRename((), "crates_io", "crates_io_tests", "tests"))),
+            (source, RenameNotApplied(path)),
+            (source.replace("mod crates_io_tests", "mod tests"), NoAppliedCheck("rename")),
+            (source.replace("self::crates_io_tests", "self::tests"), RenameNotApplied(path)),
+        )
+        for current, expected in cases:
+            with self.subTest(current=current):
+                proof = binding_rename_check(path, source, current, (rename,))
+                self.assertEqual(proof.checks[rename], expected)
+
     def test_a_top_level_item_of_a_crate_root_is_under_crate(self) -> None:
         self.assertEqual(check("crate::OldType", "crate::NewType", "src/lib.rs", "pub struct NewType;\nmod inner;\n"),
                          AppliedInCode())

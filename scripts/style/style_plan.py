@@ -44,7 +44,7 @@ from scripts.lib.process_failure import failure_detail
 from scripts.style import declarations, finding_sites
 from scripts.style.git_process import GitBlob, GitReadFailed, read_batch_blob, run_git
 from scripts.style import mechanical_classes
-from scripts.style.approved_renames import (BindingProof, AppliedInCode, AppliedCheck, ApprovedRename, BindingRename, Declarations,
+from scripts.style.approved_renames import (BindingProof, AppliedInCode, AppliedCheck, AppliedInlineModuleRename, ApprovedRename, BindingRename, Declarations,
                               DefaultModulePath, FileRename, Folder, InlineModule, LiteralModulePath, MissingFile, ModuleDeclaration,
                               ModuleDeclarations, NoAppliedCheck, OuterBindingBlocked, OuterBindingUnproved, RenameNotApplied,
                               UncertainDeclarationPath, UncertainScan, UnreadableDeclarationText, applied_check, approved_rename,
@@ -415,8 +415,9 @@ def busy_files(repo: Path, doc: Path, ledger: style_ledger.Ledger, unit: str, bo
     return BusyFiles(board, frozenset(busy), frozenset(roots))
 
 
-def approved_rename_pairs(findings: tuple[style_ledger.HeldFinding, ...]) -> tuple[ApprovedRename, ...]:
-    pairs: list[ApprovedRename] = []
+def approved_rename_pairs(findings: tuple[style_ledger.HeldFinding, ...], *,
+                          inline_pairs: tuple[ApprovedRename, ...] = ()) -> tuple[ApprovedRename, ...]:
+    pairs = list(inline_pairs)
     for finding in findings:
         # A file rename's edits in other files are judged by approved_module_file.
         if approved_renames.stated_file_renames(finding.kind, finding.path, finding.after, before=finding.before):
@@ -1183,6 +1184,22 @@ def worktree_check(repo: Path, finding: style_ledger.HeldFinding, moves: Mapping
                          lambda path: worktree_file(repo, paths.get(path, path)))
 
 
+def remaining_inline_module_reference(repo: Path, name: str) -> str | None:
+    """Return a Rust file that still uses the old identifier."""
+    result = subprocess.run(["git", "-C", str(repo), "grep", "--untracked", "-F", "-l", "-z", "-w",
+                             "-e", name, "--", "*.rs"], capture_output=True, text=True, check=False)
+    if result.returncode not in {0, 1}:
+        raise style_ledger.CheckCouldNotRun(f"cannot check references to {name}: {result.stderr.strip()}")
+    for path in filter(None, result.stdout.split("\0")):
+        source = worktree_file(repo, path)
+        if not isinstance(source, bytes):
+            raise style_ledger.CheckCouldNotRun(f"cannot read {path} to check references to {name}")
+        if any(token.kind == "identifier" and token.value.removeprefix("r#") == name
+               for token in style_footprint.tokens(source.decode(errors="replace"))):
+            return path
+    return None
+
+
 def binding_pairs(findings: tuple[style_ledger.HeldFinding, ...]) -> Mapping[str, tuple[BindingRename, ...]]:
     """The approved local name pairs grouped by their original file."""
     paths: dict[str, list[BindingRename]] = defaultdict(list)
@@ -1615,8 +1632,11 @@ def gate_source(ledger: style_ledger.Ledger, repo: Path, ticket_id: str, source_
     findings, moves, allowed = approved.findings, approved.moves, set(approved.allowed)
     # Widened paths and recorded needs permit edits without the reference checks for outside files.
     outside = changed_files(repo) - allowed - set(origin.widened)
-    pairs = approved_rename_pairs(findings)
     bindings = binding_pairs(findings)
+    binding_checks = binding_worktree_checks(repo, bindings, origin.base)
+    inline_pairs = tuple(check.pair for checks in binding_checks.values()
+                         for check in checks.values() if isinstance(check, AppliedInlineModuleRename))
+    pairs = approved_rename_pairs(findings, inline_pairs=inline_pairs)
     if outside:
         outside -= mechanical_files(repo, frozenset(PurePosixPath(finding.rule.partition(":")[2]).stem
                                                     for finding in findings), bindings)
@@ -1645,7 +1665,6 @@ def gate_source(ledger: style_ledger.Ledger, repo: Path, ticket_id: str, source_
             raise style_ledger.LedgerError(f"file rename not applied in {move.old}: expected {move.new}")
         if isinstance(check, NoAppliedCheck):
             raise style_ledger.LedgerError(f"cannot verify file rename from {move.old} to {move.new}")
-    binding_checks = binding_worktree_checks(repo, bindings, origin.base)
     admission_failures: list[tuple[style_ledger.HeldFinding, OuterBindingBlocked | OuterBindingUnproved]] = []
     for finding in findings:
         current = worktree_file(repo, finding.path)
@@ -1672,6 +1691,9 @@ def gate_source(ledger: style_ledger.Ledger, repo: Path, ticket_id: str, source_
         if not isinstance(check, AppliedInCode):
             reason = "not applied" if isinstance(check, RenameNotApplied) else "has no applied proof"
             refusals.append((finding.finding_id, f"{finding.before} -> {finding.after} {reason} in {finding.path}"))
+        elif isinstance(check, AppliedInlineModuleRename):
+            if reference := remaining_inline_module_reference(repo, check.pair.old):
+                refusals.append((finding.finding_id, f"{check.pair.old} still occurs in {reference}"))
     ledger.record_gate_rename_refusals(ticket_id, refusals)
     if refusals:
         for finding, reason in refusals:
