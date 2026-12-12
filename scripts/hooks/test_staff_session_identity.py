@@ -18,9 +18,9 @@ from uuid import uuid4
 
 from scripts.hooks import staff_session_identity
 from scripts.message import review_hold, sessions
-from scripts.message.test_review_hold import write_legacy_hold
 from scripts.production import staff
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
+from scripts.statusline import adhoc_items
 from scripts.herdr import herdr, pane_launch
 from scripts.herdr.test_herdr import ClaudeForegroundSocket
 from scripts.agents import pane_record, remote
@@ -126,41 +126,6 @@ class StaffSessionIdentityTests(StaffTestCase):
                 ownership=staff.RecordedOwnership(2, "claude", host)))
             self.assertEqual(self.fixture.panes.read_bytes(), before)
 
-        with self.subTest(first_event="clear with an old review hold"):
-            case = StaffSessionIdentityTests()
-            case.setUp()
-            try:
-                row = case.fixture.worker
-                reports = write_legacy_hold(Path.home(), str(row.current_session), 10.0)
-                case.record_start()
-                current = staff.by_id(row.id)
-                assert current is not None
-                self.assertEqual(current.current_session, case.fixture.new_id)
-                key = review_hold.BatchRecipientKey(str(row.id))
-                self.assertTrue(review_hold.import_legacy_review(key, str(current.current_session), release_now=True))
-                with review_hold.pause_lock(row.id):
-                    batch = review_hold.reserve_producer_batch(key, 15.0)
-                assert isinstance(batch, review_hold.ReservedMessageBatch)
-                self.assertEqual(tuple(item.text for item in batch.messages), reports)
-            finally:
-                case.doCleanups()
-
-        with self.subTest(first_event="clear with an unreadable old review hold"):
-            case = StaffSessionIdentityTests()
-            case.setUp()
-            try:
-                row = case.fixture.worker
-                hold = Path.home() / ".local/state/adhoc_review/.holds" / f"{row.current_session}.json"
-                hold.parent.mkdir(parents=True, exist_ok=True)
-                _ = hold.write_text("{not json", encoding="utf-8")
-                case.record_start()
-                current = staff.by_id(row.id)
-                assert current is not None
-                self.assertEqual(current.current_session, case.fixture.new_id)
-                self.assertEqual(hold.read_text(encoding="utf-8"), "{not json")
-            finally:
-                case.doCleanups()
-
         with self.subTest(pane_key="another process"):
             case = StaffSessionIdentityTests()
             case.setUp()
@@ -252,6 +217,34 @@ class StaffSessionIdentityTests(StaffTestCase):
         write.assert_not_called()
         self.assertEqual((self.staff_file.read_bytes(), self.fixture.panes.read_bytes()), before)
 
+    def test_clear_releases_the_old_hold_even_if_its_marker_cannot_be_written(self) -> None:
+        owner = self.fixture.worker.id
+        previous = staff.native_id(fixture_runtime_id("clear-without-hold-marker"))
+        _ = staff.update_current_session(owner, previous)
+        hold = review_hold.LegacyReviewHoldKey(previous).state_path
+        hold.parent.mkdir(parents=True)
+        saved = json.dumps({"messages": [{"sender": "impl", "sent": 10, "text": "Report before clear."}]})
+        _ = hold.write_text(saved, encoding="utf-8")
+        with (mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": previous}),
+              mock.patch("sys.argv", ["adhoc_items.py", "67"])):
+            adhoc_items.main()
+
+        with (mock.patch.object(review_hold, "write_text_atomic", side_effect=PermissionError("marker denied")),
+              mock.patch.object(review_hold, "_start_release") as release,
+              redirect_stderr(io.StringIO()) as errors):
+            self.record_start()
+
+        current = staff.local_by_current_session(self.fixture.new_id)
+        assert current is not None
+        self.assertEqual(current.id, owner)
+        self.assertEqual(adhoc_items.row(current.current_session), "67 adhoc items")
+        release.assert_called_once()
+        command = cast(list[str], release.call_args.args[0])
+        self.assertEqual(command[2:], ["release-legacy-review", current.current_session,
+                                      "--previous-session", previous])
+        self.assertIn("marker denied", errors.getvalue())
+        self.assertEqual(hold.read_text(encoding="utf-8"), saved)
+
     def test_clear_row_removed_during_publication_records_new_launch_without_adopting_another_row(self) -> None:
         remaining: list[bytes] = []
 
@@ -303,6 +296,30 @@ class StaffSessionIdentityTests(StaffTestCase):
                 self.assertEqual(staff_session_identity.main(), 0)
             self.assertEqual(errors.getvalue(), "")
             self.assertEqual((self.staff_file.read_bytes(), self.fixture.panes.read_bytes()), before)
+
+    def test_clear_keeps_the_review_count_and_hold_under_the_staff_id(self) -> None:
+        owner = self.fixture.worker.id
+        previous = staff.native_id(fixture_runtime_id("before-review-clear"))
+        _ = staff.update_current_session(owner, previous)
+        with (mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": previous}),
+              mock.patch("sys.argv", ["adhoc_items.py", "67"])):
+            adhoc_items.main()
+        key = review_hold.BatchRecipientKey(owner)
+        report = review_hold.ReviewMessage("test", 10.0, "Report before clear.")
+        with mock.patch.object(review_hold, "_run_timer", return_value=False):
+            _ = review_hold.keep_producer_message(key, report, urgent=False)
+
+        self.record_start()
+
+        current = staff.local_by_current_session(self.fixture.new_id)
+        assert current is not None
+        self.assertEqual(current.id, owner)
+        self.assertEqual(adhoc_items.row(current.current_session), "67 adhoc items")
+        with review_hold.pause_lock(current.id):
+            batch = review_hold.reserve_producer_batch(
+                review_hold.BatchRecipientKey(current.id), 15.0, force=True, schedule=False)
+        assert isinstance(batch, review_hold.ReservedMessageBatch)
+        self.assertEqual(batch.messages, (report,))
 
     def test_clearing_a_worker_keeps_its_unit_and_same_folder_siblings_and_other_stores(self) -> None:
         staff_before = self.staff_file.read_bytes()

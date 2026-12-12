@@ -18,6 +18,7 @@ from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, TypedDict, cast
 
+from scripts.accounts.status_note import StatusNote
 from scripts.lib import atomic_file, conf, file_lock
 
 if TYPE_CHECKING:
@@ -42,17 +43,6 @@ class _EntryDocument(TypedDict):
 class Fault:
     key: str
     note: str
-
-
-class StatusNote(str):
-    """A rendered note with its login state mark."""
-
-    login_state_unknown: bool
-
-    def __new__(cls, text: str, *, login_state_unknown: bool) -> StatusNote:
-        note = super().__new__(cls, text)
-        note.login_state_unknown = login_state_unknown
-        return note
 
 
 @dataclass(frozen=True)

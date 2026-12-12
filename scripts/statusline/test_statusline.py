@@ -825,7 +825,19 @@ class ForYouStatusTests(unittest.TestCase):
 
 
 class AdhocItemsTests(unittest.TestCase):
-    def test_command_writes_the_session_count_and_zero_removes_it(self) -> None:
+    def test_staff_count_read_leaves_the_session_file_untouched(self) -> None:
+        member = replace(UNIT, current_session=staff.StaffId("legacy-review-session"))
+        record = staff.StaffSnapshot((member,))
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"HOME": directory}):
+            legacy = adhoc_items.count_file(member.current_session)
+            legacy.parent.mkdir(parents=True)
+            _ = legacy.write_text("67", encoding="utf-8")
+            path = adhoc_items.count_file(member.id)
+            self.assertEqual(assignment.read_adhoc(member.current_session, record).value, "")
+            self.assertFalse(path.exists())
+            self.assertEqual(legacy.read_text(encoding="utf-8"), "67")
+
+    def test_command_writes_the_session_count_and_zero_hides_it(self) -> None:
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"HOME": directory}):
             path = Path(directory) / ".local/state/adhoc_review/review-session"
             self.assertEqual(adhoc_items.row("review-session"), "")
@@ -839,10 +851,7 @@ class AdhocItemsTests(unittest.TestCase):
                     )
                     self.assertEqual(result.stdout + result.stderr, "")
                     self.assertEqual(adhoc_items.row("review-session"), expected)
-                    if remaining:
-                        self.assertEqual(path.read_text(encoding="utf-8"), str(remaining))
-                    else:
-                        self.assertFalse(path.exists())
+                    self.assertEqual(path.read_text(encoding="utf-8"), str(remaining))
 
     def test_row_omits_invalid_or_nonpositive_counts_and_an_empty_session(self) -> None:
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"HOME": directory}):

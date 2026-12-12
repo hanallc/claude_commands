@@ -24,9 +24,10 @@ from scripts.lib.land_main import land
 from scripts.buildlog import sync
 from scripts.buildlog import vault_pull
 from scripts.buildlog.health import Machine
+from scripts.console_text import check
 from scripts.buildlog.test_index import point_root_at
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
-from scripts.production import staff
+from scripts.production import staff, update_registration
 
 
 QUESTION_STAND_IN = '''import json, pathlib, sys
@@ -146,6 +147,7 @@ class VaultPullTests(unittest.TestCase):
         self.mac.parent.mkdir(parents=True)
         self.enterContext(mock.patch.dict(os.environ, {
             **vault_fixture_environment(self.folder), "HOME": str(self.folder), "BUILDLOG_PEER": "fixture-mac",
+            "USER_ZONE": "America/Los_Angeles",
         }, clear=True))
         for name, destination in (("github.git", self.github), ("natedev", self.local), ("mac", self.mac)):
             _ = shutil.copytree(self.template / name, destination)
@@ -640,13 +642,15 @@ class VaultPullTests(unittest.TestCase):
             "Choose one copy for each file and commit the result. This replaces the other copy's content."])
         self.assertEqual(option(args, "--recommend"), "Combine the edits: the next hourly sync retries the merge.")
         self.assertNotIn("--question", args)
-        self.assertEqual(option(args, "--text"), "Hanadocs vault sync stopped, 2027-01-15T08:00:00+00:00")
+        self.assertEqual(option(args, "--text"), "Hanadocs vault sync stopped, Jan 15, 2027, 00:00 PST")
         self.assertEqual(option(args, "--urgency"), "soon")
         self.assertEqual(option(args, "--due"), "2027-01-16")
         self.owner = staff.StaffId("fixture-renamed")
+        os.environ["USER_ZONE"] = "Asia/Hong_Kong"
         _ = self.git(self.mac, "merge", "-s", "ours", "--no-edit", "origin/main")
         self.assertEqual(self.hour()[0], 0)
         self.assertEqual(option(self.withdrawals()[0], "--production"), "fixture-renamed")
+        self.assertEqual(option(self.withdrawals()[0], "--item"), option(args, "--text"))
 
     def test_cold_credentials_defer_without_a_question_or_an_origin_fetch(self) -> None:
         self.warm = False
@@ -746,6 +750,22 @@ class VaultPullTests(unittest.TestCase):
                 question = vault_pull.stop_details(outcome)[2]
                 self.assertLessEqual(len(question.ask), limit)
                 self.assertLessEqual(len(vault_pull.question_text(self.now)), limit)
+
+    def test_the_mac_unreachable_question_passes_the_question_review_checks(self) -> None:
+        _, reason, question = vault_pull.stop_details(vault_pull.MacUnreachable())
+        with mock.patch.object(vault_pull, "registration", return_value=vault_pull.Done()) as registration:
+            _ = vault_pull.ask_question(reason, question, self.now, vault_pull.question_text(self.now))
+        args = list(cast(tuple[str, ...], registration.call_args.args))
+        title = option(args, "--text")
+        parts = update_registration.QuestionParts(
+            ask=option(args, "--ask"), context=option(args, "--context"), items=[], recommend=option(args, "--recommend"),
+            choices=[args[index + 1] for index, value in enumerate(args) if value == "--choice"])
+        self.assertEqual(check.fast_check(title + "\n\n" + update_registration.question_text(parts), "question"), ())
+        self.assertEqual(title, "Hanadocs vault sync stopped, Jan 15, 2027, 00:00 PST")
+        self.assertEqual(parts["ask"], "Wake the Mac and connect it to the network.")
+        self.assertTrue(parts["recommend"].startswith("Wake the Mac"), parts["recommend"])
+        self.assertTrue(parts["choices"][0].startswith(parts["ask"]), parts["choices"][0])
+        self.assertIn(vault_pull.STOPPED_SYNC_LOSS, parts["context"])
 
     def locked_hour(self, operation: str, failures: int) -> tuple[int, str]:
         self.lock_operation = operation
@@ -859,7 +879,8 @@ class VaultPullTests(unittest.TestCase):
         with mock.patch.object(vault_pull, "write_state", side_effect=fail_after_question):
             self.assertEqual(self.hour()[0], 0)
         self.assertEqual(vault_pull.read_state().outage, vault_pull.OpenOutage(
-            "conflict", self.now, True, vault_pull.stop_details(vault_pull.VaultConflict(("shared.md",)))[1]))
+            "conflict", self.now, True, vault_pull.stop_details(vault_pull.VaultConflict(("shared.md",)))[1],
+            title=vault_pull.question_text(self.now)))
         self.now += 3600
         _ = self.git(self.mac, "switch", "-c", "feature")
         self.assertEqual(self.hour()[0], 0)
@@ -993,7 +1014,8 @@ class VaultPullTests(unittest.TestCase):
         self.assertIn("[remote rejected]", self.question())
         self.assertEqual(vault_pull.read_state().outage, vault_pull.OpenOutage(
             "command_failed", self.now, True,
-            "The hanadocs sync has an unknown command error on natedev. Detail: stdout: !\tmain:main\t[remote rejected] (fetch first)"))
+            "The hanadocs sync has an unknown command error on natedev. Detail: stdout: !\tmain:main\t[remote rejected] (fetch first)",
+            title=vault_pull.question_text(self.now)))
 
     def test_rejection_text_without_a_porcelain_rejected_line_is_a_command_failure(self) -> None:
         _ = (self.mac / "note.md").write_text("Mac\n")
