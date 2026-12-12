@@ -101,8 +101,12 @@ class MarionettePortTests(unittest.TestCase):
 
 class BrowserCleanupTests(unittest.TestCase):
     def test_interrupt_ends_ownership_before_the_socket_folder_is_removed(self) -> None:
-        with tempfile.TemporaryDirectory(dir="/tmp") as temporary:
-            sockets = ShortSocketDirectory(BROWSER_PREFIX, system_root=Path(temporary))
+        with tempfile.TemporaryDirectory(dir="/tmp") as temporary, ExitStack() as fixture:
+            root = Path(temporary)
+            config = root / "config"
+            _ = write_config_fixture(config / "build_folders.conf")
+            fixture.enter_context(patch.dict(os.environ, {"CONF_DIR": str(config)}))
+            sockets = ShortSocketDirectory(BROWSER_PREFIX, system_root=root)
             folder = Path(sockets.name)
             with launch([sys.executable, "-c", "import sys; sys.stdin.read()"],
                         stdin=subprocess.PIPE) as process:
@@ -191,12 +195,15 @@ class SharedChromeLifetimeTests(unittest.TestCase):
     def test_chrome_keeps_its_temporary_folder_when_the_first_fixture_ends(self) -> None:
         with tempfile.TemporaryDirectory() as temporary, ExitStack() as cleanup:
             root = Path(temporary)
+            # Chrome closes after the first fixture ends. Keep the removal rules available until then.
+            config = root / "config"
+            _ = write_config_fixture(config / "build_folders.conf")
+            cleanup.enter_context(patch.dict(os.environ, {"CONF_DIR": str(config)}))
             with tempfile.TemporaryDirectory(dir="/tmp", prefix="move-") as fixture:
                 source = Path(fixture)
-                config = source / "config"
-                config.mkdir()
-                _ = write_config_fixture(config / "build_folders.conf", f"roots.system={source}\n")
-                with (patch.dict(os.environ, {"CONF_DIR": str(config), "XDG_CONFIG_HOME": str(config)}),
+                first_config = source / "config"
+                _ = write_config_fixture(first_config / "build_folders.conf", f"roots.system={source}\n")
+                with (patch.dict(os.environ, {"CONF_DIR": str(first_config), "XDG_CONFIG_HOME": str(first_config)}),
                       patch.object(browser_test_support, "launch", wraps=launch) as start):
                     chrome = browser_test_support.Chrome(root)
                     _ = cleanup.callback(chrome.close)
