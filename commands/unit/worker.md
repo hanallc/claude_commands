@@ -52,6 +52,11 @@ If only a finished run result blocks DONE, `end` saves the result in the reply f
 It then cancels the pass, closes an idle pane and retires the worker.
 `end` keeps a worker in a turn or with a live run, and prints the reason.
 
+After a capacity stop, `end` can use a newer retained canceled pass for the same worker session.
+An unfinished saved completion on the interrupted pass blocks the switch.
+If the STOPPED notice remains pending, `end` keeps the worker.
+Run `end <name>` again after the completion or notice settles.
+
 For assignment, exit 0 means submitted or accepted for detached compaction.
 The pass and any held role stay active.
 The launcher returns at once. End the director turn after any assigned synchronous review.
