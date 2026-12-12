@@ -578,7 +578,6 @@ buildlog_sample_anon "$1" "$2" "$$"
                     self.assertTrue(step_unit.ran_command(cast(step_unit.UnitExit, reading), step))
                 finally:
                     step_unit.remove(unit)
-        _ = subprocess.run(["systemctl", "--user", "stop", "build-step-test.slice"], capture_output=True, check=False)
 
 
 @dataclass(frozen=True)
