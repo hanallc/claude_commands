@@ -128,7 +128,10 @@ def requested_machines(request: wire.Request, reading: FixedReading | None = Non
     if explicit and request.identity.gate_targets is None:
         return explicit
     route = request.route
-    if isinstance(route, target_config.PinnedTarget):
+    # A gate whose configuration leaves one target gets it as its route (first_step._gate_request): the code chose it.
+    configured_gate = request.identity.gate_targets
+    if isinstance(route, target_config.PinnedTarget) and not (
+            configured_gate is not None and route.target in configured_gate.names):
         return (route.target,)
     if isinstance(route, target_config.LocalRequired) and not _local_by_code(request, reading):
         return (local_machine(),)
