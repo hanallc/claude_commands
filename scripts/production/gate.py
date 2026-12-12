@@ -5156,6 +5156,9 @@ def run_named_modules(repo: Path, names: Sequence[str], mode: SuiteMode, *,
     The unit identity is not proof against a session that claims to be that unit.
     It is the same trust that the run limit exemption uses, and builds accepts it.
     """
+    if (isinstance(local_grant, NoLocalGateGrant) and "BUILDLOG_PLACEMENT_FILE" not in os.environ
+            and not isinstance(outer_reservation(match_cpu_pool=True), OuterReservation)):
+        return run_named_modules_in_queue_place(repo, names, mode)
     try:
         exempt_unit = admission_records.read_memory_config().policy.repository_runs.exempt_unit
     except conf.Unusable as error:
@@ -5171,6 +5174,23 @@ def run_named_modules(repo: Path, names: Sequence[str], mode: SuiteMode, *,
     return run_suites(repo, mode=mode, machine=machine, local_grant=local_grant,
                       selected=NamedModules(tuple(f"scripts/{name}" for name in names)),
                       time_limit=gate_record.NoGateTimeLimit("named modules"))
+
+
+def named_modules_gate_step(repo: Path, names: Sequence[str], mode: SuiteMode) -> list[str]:
+    """Name the gate-step command that asks the queue for a place for the named modules (List 2754)."""
+    selection = "--affected" if mode is SuiteMode.TARGETED else "--tests-only"
+    modules = [word for name in names for word in ("--module", name)]
+    return [str(repo / "scripts/lib/py"), str(repo / "scripts/copies/copies.py"), "gate-step", "--repo", str(repo), "--",
+            "./scripts/lib/py", "scripts/production/gate.py", selection, "--repo", "{tree}", *modules]
+
+
+def run_named_modules_in_queue_place(repo: Path, names: Sequence[str], mode: SuiteMode) -> GateRun:
+    """Run named modules with no queue place where the queue puts them, through the one start path (List 2602)."""
+    started = time.monotonic()
+    returncode = subprocess.run(named_modules_gate_step(repo, names, mode), cwd=repo, check=False).returncode
+    job = GateJobResult("queue place", ", ".join(names), returncode, time.monotonic() - started,
+                        "" if returncode == 0 else f"copies.py gate-step exit={returncode}")
+    return GateRun((job,), job.seconds, 0.0, coverage=ModuleCoverage.SUBSET)
 
 
 def run_tests_only(args: GateArguments, mode: SuiteMode, target: GateTarget) -> int:
@@ -5366,6 +5386,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 elif args.modules and isinstance(parent := outer_reservation(match_cpu_pool=True), OuterReservation):
                     scope.enter_context(first_step.report_parent_gate_targets(parent))
                     target = "natedev"
+                elif args.modules and args.tests_only and not args.nightly:
+                    # Named modules with no queue place ask the queue for one; the queue picks the machine (List 2754).
+                    repo = Path(args.repo).expanduser().resolve()
+                    return subprocess.run(named_modules_gate_step(repo, args.modules, SuiteMode.GATE),
+                                          cwd=repo, check=False).returncode
             checkpoint = not (args.affected or args.tests_only or args.nightly or args.promote_only)
             with unwind_gate_on_sigterm(settle_sigint=args.nightly) if not checkpoint else nullcontext():
                 return run_gate_command(args, target)
