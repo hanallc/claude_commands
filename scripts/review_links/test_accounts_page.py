@@ -3125,6 +3125,7 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
 
     def test_roles_count_live_code_mode_sessions_by_role_and_in_total(self) -> None:
         from scripts.herdr import herdr, pane_launch
+        from scripts.lib import transcripts
         from scripts.message import sessions
 
         def member(index: int, name: str, kind: staff.Kind) -> staff.StaffRow:
@@ -3155,7 +3156,10 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
               patch.object(accounts, "_session_config_dir", return_value=account.ConfiguredClaudeFolder(directory)),
               patch.object(herdr, "process_environment",
                            side_effect=[{code_mode.CODE_MODE_ENV: value} for value in ("0", "1", "0")]),
-              patch.object(accounts.SessionModelReader, "claude", return_value=accounts.SessionModelUnknown())):
+              patch.object(accounts.SessionModelReader, "claude", return_value=accounts.SessionModelUnknown()),
+              patch.object(transcripts, "open_transcript", side_effect=AssertionError("status opened a transcript")),
+              patch.object(transcripts, "transcript_paths", side_effect=AssertionError("status searched transcripts")),
+              patch.object(code_mode, "transcript_paths", side_effect=AssertionError("Code Mode searched transcripts"))):
             observed = scan(accounts.GroupAccounts(units="claude1", showrunners="claude1"),
                             include_workers=False, include_models=True, model_reader=accounts.SessionModelReader())
         rows, _ = count((replace(status_row("claude1"), folder=str(directory)),), observed)

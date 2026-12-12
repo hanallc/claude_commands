@@ -9643,6 +9643,7 @@ class SessionModelReader:
 
     def __init__(self) -> None:
         self._codex_catalogs: dict[Path, dict[str, set[str]]] = {}
+        self._codex_transcripts: dict[Path, list[Path]] = {}
 
     @cached_property
     def _panes(self) -> dict[str, str]:
@@ -9737,14 +9738,18 @@ class SessionModelReader:
             pass
         return SessionModelUnknown()
 
-    @staticmethod
-    def _codex_transcript_model(home: Path, identity: str, started: datetime) -> SessionModel:
+    def _codex_transcript_model(self, home: Path, identity: str, started: datetime) -> SessionModel:
         """Find a model pair that agrees with later records from this launch."""
-        from scripts.production import worker_admission
+        from scripts.lib.transcripts import transcript_paths, uncompressed_path
 
         later_model, later_effort = "", ""
         try:
-            source = worker_admission.codex_transcript_source(identity, home)
+            if home not in self._codex_transcripts:
+                self._codex_transcripts[home] = [path for folder in ("sessions", "archived_sessions")
+                                                for path in transcript_paths(home / folder)]
+            sources = (path for path in self._codex_transcripts[home]
+                       if uncompressed_path(path).name.endswith(f"{identity}.jsonl"))
+            source = max(sources, key=lambda path: path.stat().st_mtime)
             with closing(_worker_transcript_records(source, started)) as records:
                 for _, row in records:
                     payload = _model_fields(row.get("payload"))

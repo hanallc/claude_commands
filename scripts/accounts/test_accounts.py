@@ -2618,6 +2618,32 @@ class AccountsTests(unittest.TestCase):
             flags=["--model", "gpt-6.2-sol", "-c", 'model_reasoning_effort="medium"'],
             changes=((1, "gpt-6.2-sol", "medium"), (2, "gpt-6.2-astra", "xhigh")))
 
+    def test_worker_models_share_the_transcript_search_during_one_status_read(self) -> None:
+        from scripts.lib import transcripts
+
+        home = self.home / ".codex1"
+        started = datetime(2026, 12, 4, tzinfo=timezone.utc)
+        turns = {"worker-a": "gpt-6.2-astra", "worker-b": "gpt-6.2-sol"}
+
+        def write_turn(identity: str, model: str, folder: str) -> None:
+            path = home / folder / f"rollout-{identity}.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _ = path.write_text(json.dumps({"timestamp": started.isoformat(), "type": "turn_context",
+                                            "payload": {"model": model, "effort": "high"}}) + "\n")
+
+        for identity, model in turns.items():
+            write_turn(identity, model, "sessions")
+        reader = accounts.SessionModelReader()
+        with (patch.object(accounts.SessionModelReader, "_footer", return_value=()),
+              patch.object(accounts.SessionModelReader, "_worker_launch", return_value=(["codex"], started)),
+              patch.object(transcripts, "transcript_paths", wraps=transcripts.transcript_paths) as search):
+            for identity, model in turns.items():
+                self.assertEqual(reader.worker(home, identity, "codex"), accounts.ObservedSessionModel(model, "high"))
+            self.assertEqual(search.call_count, 2)
+            write_turn("worker-c", "gpt-6.2-sol", "archived_sessions")
+            self.assertEqual(accounts.SessionModelReader().worker(home, "worker-c", "codex"),
+                             accounts.ObservedSessionModel("gpt-6.2-sol", "high"))
+
     def test_worker_model_keeps_a_confirmed_codex_pair_after_a_turn_without_effort(self) -> None:
         self._check_worker_model(
             screen="› A draft covers the footer",
