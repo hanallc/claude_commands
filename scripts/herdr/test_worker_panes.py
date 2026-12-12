@@ -25,7 +25,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 from typing import Literal, cast, final, override
-from unittest.mock import ANY, MagicMock, patch
+from unittest.mock import ANY, MagicMock, call, patch
 from weakref import finalize
 
 from scripts.lint.memory_test_support import write_config_fixture
@@ -1312,6 +1312,22 @@ class WorkerPaneTests(StaffTestCase):
         paths = [call.args[0] for call in read.call_args_list]
         self.assertEqual(paths.count(primary), 1)
         self.assertEqual(paths.count(older), 1)
+
+    def test_detached_directories_keep_older_runs_and_links_without_ranking_passes(self) -> None:
+        rows, primary, older = self.pass_run_workers()
+        (older / worker_lifecycle.DETACHED_RUNS_DIR).mkdir()
+        linked = self.root / "linked"
+        linked.mkdir()
+        self.write_json(linked / unit_runs.STATE_FILE, {unit_runs.OWNER_FIELD: self.parent.id})
+        link = staff.record_path().parent / "dispatches" / rows[0].id
+        link.unlink()
+        link.symlink_to(linked / unit_runs.STATE_FILE)
+        with (patch.object(worker_panes, "run_state", wraps=worker_panes.run_state) as read,
+              patch.object(worker_panes, "_passes", side_effect=AssertionError("a pass was read"))):
+            found = worker_panes.worker_detached_directories(staff.snapshot()).by_worker
+        self.assertEqual(set(found[rows[0].id]), {primary, older, linked, unit_runs.staff_run_folder(self.parent.id)})
+        self.assertEqual(set(found[rows[1].id]), {primary, older, unit_runs.staff_run_folder(self.parent.id)})
+        self.assertNotIn(call(linked), read.call_args_list)
 
     def test_run_index_keeps_root_order_and_reads_a_linked_run_once(self) -> None:
         _, primary, older = self.pass_run_workers()

@@ -892,12 +892,14 @@ def parent_run_roots() -> tuple[Path, ...]:
 
 
 def parent_run_index(record: staff.StaffSnapshot, *,
-                     read: Callable[[Path], dict[str, object]] | None = None) -> dict[str, list[str]]:
+                     read: Callable[[Path], dict[str, object]] | None = None,
+                     includes: Callable[[Path], bool] | None = None) -> dict[str, list[str]]:
     """Read the launcher's run roots once for all parent sessions."""
     root_override = os.environ.get("ROSTER_RUN_ROOT")
     roots = parent_run_roots()
-    if read is None:
+    if read is None and includes is None:
         return unit_runs.held_by_session(root_override, record=record, additional_roots=roots)
+    read = run_state if read is None else read
     seen: set[str] = set()
     folders: list[Path] = []
     for root in (root_override, *roots):
@@ -917,7 +919,7 @@ def parent_run_index(record: staff.StaffSnapshot, *,
                     folders.append(directory / name)
     found: dict[str, list[str]] = {}
     for folder in folders:
-        if not (folder / unit_runs.STATE_FILE).is_file():
+        if (includes is not None and not includes(folder)) or not (folder / unit_runs.STATE_FILE).is_file():
             continue
         try:
             fields = read(folder)
@@ -948,13 +950,35 @@ class ParentRuns:
 def worker_run_directories(record: staff.StaffSnapshot, *, scanned: dict[str, list[str]] | None = None,
                            read: Callable[[Path], dict[str, object]] | None = None) -> unit_runs.LauncherRunDirectories:
     """Resolve each worker through the launcher and retain its candidate directories."""
+    return _worker_run_directories(record, scanned=scanned, read=read)
+
+
+def worker_detached_directories(record: staff.StaffSnapshot) -> unit_runs.LauncherRunDirectories:
+    """Find where detached work can run without selecting a worker's primary pass."""
+    def has_detached_directory(run: Path) -> bool:
+        try:
+            _ = (run / worker_lifecycle.DETACHED_RUNS_DIR).lstat()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            # Let the detached reader report errors in this directory.
+            pass
+        return True
+
+    return _worker_run_directories(record, detached_only=has_detached_directory)
+
+
+def _worker_run_directories(record: staff.StaffSnapshot, *, scanned: dict[str, list[str]] | None = None,
+                            read: Callable[[Path], dict[str, object]] | None = None,
+                            detached_only: Callable[[Path], bool] | None = None) -> unit_runs.LauncherRunDirectories:
     workers = record.find(kind="worker")
     if not workers:
         return unit_runs.LauncherRunDirectories({}, {})
 
     if read is None:
         read = cache(run_state)
-        scanned = parent_run_index(record, read=read) if scanned is None else scanned
+        if scanned is None:
+            scanned = parent_run_index(record, read=read, includes=detached_only)
     elif scanned is None:
         scanned = parent_run_index(record)
     linked = progress_history.recorded_dispatch_runs(row.id for row in workers)
@@ -987,6 +1011,10 @@ def worker_run_directories(record: staff.StaffSnapshot, *, scanned: dict[str, li
             parents[parent.id] = (runs, (*runs.pass_candidates, fallback))
         runs, shared = parents[parent.id]
         dispatched = linked[row.id].directory if row.id in linked else None
+        candidates = (*shared, *((dispatched,) if dispatched is not None else ()))
+        if detached_only is not None:
+            found[row.id] = tuple(dict.fromkeys(candidates))
+            continue
         try:
             selected = (selected_runs(runs, dispatched).get(row.id, runs.default_run)
                         if parent is not row
@@ -995,7 +1023,7 @@ def worker_run_directories(record: staff.StaffSnapshot, *, scanned: dict[str, li
             print(error, file=sys.stderr)
             # Detached records prove their worker by staff id.
             selected = runs.default_run
-        found[row.id] = tuple(dict.fromkeys((selected, *shared, *((dispatched,) if dispatched is not None else ()))))
+        found[row.id] = tuple(dict.fromkeys((selected, *candidates)))
     return unit_runs.LauncherRunDirectories(found, scanned)
 
 

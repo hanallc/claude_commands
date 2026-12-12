@@ -77,7 +77,7 @@ def running_detached_work(record: staff.StaffSnapshot, *, additional_runs: Seque
     live_evidence = cast(Callable[..., RunEvidence],
                          import_module("scripts.agents.detached_runs").live_run_evidence_in_folders)
     worker_directories = cast(Callable[[staff.StaffSnapshot], LauncherRunDirectories],
-                              import_module("scripts.herdr.worker_panes").worker_run_directories)
+                              import_module("scripts.herdr.worker_panes").worker_detached_directories)
 
     # Workers of one parent share folders; resolve each folder once.
     resolved: dict[Path, Path] = {}

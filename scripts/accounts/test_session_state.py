@@ -23,7 +23,7 @@ class SessionStateTests(unittest.TestCase):
             common.mkdir()
             linked.symlink_to(common, target_is_directory=True)
             runs = LauncherRunDirectories({first: (common, other), second: (common, other), third: (linked,)}, {})
-            with (patch.object(worker_panes, "worker_run_directories", return_value=runs),
+            with (patch.object(worker_panes, "worker_detached_directories", return_value=runs),
                   patch.object(detached_runs, "live_runs_in_folders", return_value=[]) as read):
                 observed = session_state.running_detached_work(staff.StaffSnapshot(()))
         read.assert_called_once_with({common: frozenset({first, second, third}), other: frozenset({first, second})})
