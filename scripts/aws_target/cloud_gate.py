@@ -2499,6 +2499,34 @@ def start_reconcile_service(command: Sequence[str], timeout: float, *, existing_
         raise OSError(detail or f'systemd-run exited with status {result.returncode}')
 
 
+def dispatch_holder_ended(holder: placement.ClaimHolderIdentity) -> bool:
+    if holder.host != store.host_name():
+        return False
+    current = process_start(holder.pid)
+    return not (isinstance(current, Unreadable)
+                or isinstance(current, Started) and current.start == holder.start_time)
+
+
+def check_aws_gate_request(claim_id: str, record_path: Path) -> tuple[
+        gate_dispatch.GateDispatchRecord, gate_routes.GateRun | Literal['still live', 'ended with no result']]:
+    """Read the state of the holder and its saved verdict."""
+    journal = gate_dispatch.GateDispatchJournal(record_path)
+    record = journal.read()
+    ended = record.state != 'prelaunch' or dispatch_holder_ended(record.holder)
+    if ended and record.state == 'prelaunch':
+        # Read the final folder list after the caller exits.
+        record = journal.read()
+    if record.binding.claim.claim_id != claim_id:
+        raise ledger.LedgerUnavailable('The saved AWS request names a different dispatch')
+    if record.folders:
+        current = record.folders[0].parent / f'{claim_id}.json'
+        with suppress(FileNotFoundError):
+            result = read(current).get('result')
+            if result is not None:
+                return record, gate_box.decode_run(result)
+    return record, 'ended with no result' if ended else 'still live'
+
+
 def controller_stop_timeout(values: conf.ConfigRead) -> float:
     return values.number('termination_timeout_s') + 2 * values.number('api_timeout_s')
 
@@ -2543,14 +2571,27 @@ def main() -> int:
     _ = group.add_argument('--worker', type=Path)
     _ = group.add_argument('--cleanup', type=Path)
     _ = group.add_argument('--reconcile', action='store_true')
-    _ = parser.add_argument('--directory', required=True, type=Path)
+    _ = group.add_argument('--check-request', nargs=2, metavar=('JOURNAL', 'CLAIM_ID'),
+                           help='print the state of the saved request holder')
+    _ = parser.add_argument('--directory', type=Path)
     _ = parser.add_argument('--sidecar', type=Path, help='required with --worker and --cleanup')
-    _ = parser.add_argument('--settings', type=Path, default=account_settings_path())
+    _ = parser.add_argument('--settings', type=Path)
     _ = parser.add_argument('--placement-journal', type=Path)
     _ = parser.add_argument('--cleanup-submission', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
-    directory = cast(Path, args.directory)
-    settings_path = cast(Path, args.settings)
+    check = cast(list[str] | None, args.check_request)
+    if check is not None:
+        record_path, claim_id = check
+        try:
+            _, outcome = check_aws_gate_request(claim_id, Path(record_path))
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            parser.error(str(error))
+        print('result ready' if isinstance(outcome, gate_routes.GateRun) else outcome)
+        return 0
+    directory = cast(Path | None, args.directory)
+    if directory is None:
+        parser.error('the following arguments are required: --directory')
+    settings_path = cast(Path | None, args.settings) or account_settings_path()
     sidecar = cast(Path | None, args.sidecar)
     reconcile = cast(bool, args.reconcile)
     if sidecar is None and not reconcile:

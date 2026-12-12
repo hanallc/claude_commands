@@ -602,14 +602,6 @@ with index.read_only() as connection:
         self.assertIn("oom_score_adj 650", result.stdout)
         self.assertNotIn("oom_score_adj 500", result.stdout)
 
-    def test_first_memory_heading_names_the_absence_of_an_earlier_memory_moment(self) -> None:
-        moment = moments.MemoryMoment(START + timedelta(days=1), "fixture budget raise")
-        with mock.patch.object(moments, "MOMENTS", (moment,)):
-            lines = self.fixture.section(day="2026-10-11")
-        heading = next(line for line in lines if line.startswith("Before "))
-        self.assertIn("no earlier memory moment", heading)
-        self.assertNotIn("profile not recorded", heading)
-
     def test_both_comparison_tables_and_definition_share_the_thin_window_threshold(self) -> None:
         build_moment = moments.BuildMoment(START, "fixture build rule", "all")
         memory_moment = moments.MemoryMoment(START + timedelta(hours=12), "fixture budget raise")

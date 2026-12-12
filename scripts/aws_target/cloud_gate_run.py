@@ -40,7 +40,7 @@ from scripts.build_targets import target_config
 from scripts.buildlog import store
 from scripts.lib import conf
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
-from scripts.lib.process_start import process_start, Started, Unreadable
+from scripts.lib.process_start import process_start, Started
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.build_queue import admission_records
 from scripts.production import affected_modules
@@ -649,14 +649,6 @@ def reconcile_expired(episode: str, attempt: int) -> None:
         warn_reconcile_start_once((episode, attempt), error)
 
 
-def _dispatch_holder_ended(holder: placement.ClaimHolderIdentity) -> bool:
-    if holder.host != store.host_name():
-        return False
-    current = process_start(holder.pid)
-    return not (isinstance(current, Unreadable)
-                or isinstance(current, Started) and current.start == holder.start_time)
-
-
 def recover_attempt_controllers(folder: Path) -> None:
     """Stop pending controllers when the submission lock is free."""
     try:
@@ -677,7 +669,7 @@ def reconcile_dispatch(binding: gate_dispatch.GateDispatchBinding) -> None:
         record = gate_dispatch.GateDispatchJournal(binding.journal).read()
         if record.binding != binding or record.state != 'prelaunch':
             return
-        if _dispatch_holder_ended(record.holder):
+        if cloud_gate.dispatch_holder_ended(record.holder):
             for folder in record.folders:
                 recover_attempt_controllers(folder)
         attempts = {folder.name for folder in record.folders}
@@ -783,6 +775,8 @@ def run(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: fl
     try:
         outcome = run_cloud(repo, mode=mode, full=full, module_time_limit_s=module_time_limit_s,
                             selected=selected, service=service, attempt=attempt, type_dirs=type_dirs)
+    except gate.AwsGateLaunchPending:
+        raise
     except (OSError, ValueError, KeyError, TypeError, AwsUnavailable, subprocess.SubprocessError,
             GateRefused, affected_modules.GraphError) as error:
         if isinstance(dispatch, AssignedCloudGate) and isinstance(dispatch.outcome, CloudCompleted):
@@ -823,17 +817,12 @@ def cloud_attempt_slot(repo: Path, sidecar: Path, attempt: CloudAttempt,
     return cloud_reservation(repo, sidecar, attempt.mode, gate_job=gate_job)
 
 
-def reconcile_previous_dispatch(binding: gate_dispatch.GateDispatchBinding, service: Callable[[Sequence[str]], int]) -> bool:
+def reconcile_previous_dispatch(record: gate_dispatch.GateDispatchRecord,
+                                service: Callable[[Sequence[str]], int]) -> bool:
     """Use the saved journal to reconcile an ended caller's bookings."""
+    binding = record.binding
     journal = gate_dispatch.GateDispatchJournal(binding.journal)
-    record = journal.read()
-    if record.binding != binding:
-        raise ledger.LedgerUnavailable('The saved AWS request names a different dispatch')
-    if journal.previous_dispatch_closed(binding):
-        return True
     holder = record.holder
-    if not _dispatch_holder_ended(holder):
-        return False
     for folder in record.folders:
         recover_attempt_controllers(folder)
     if not isinstance(journal.settle(binding.claim, holder), placement.DispatchPathPending):
@@ -852,23 +841,50 @@ def reconcile_previous_dispatch(binding: gate_dispatch.GateDispatchBinding, serv
     return not isinstance(journal.settle(binding.claim, holder), placement.DispatchPathPending)
 
 
+def wait_for_aws_gate_result(binding: gate_dispatch.GateDispatchBinding, service: Callable[[Sequence[str]], int],
+                             deadline: float, poll_s: float) -> CloudCompleted | None:
+    """Wait for a verdict or for the prior dispatch to close."""
+    while True:
+        record, outcome = cloud_gate.check_aws_gate_request(binding.claim.claim_id, binding.journal)
+        if record.binding != binding:
+            raise ledger.LedgerUnavailable('The saved AWS request names a different dispatch')
+        if isinstance(outcome, gate.GateRun):
+            return CloudCompleted(outcome)
+        if outcome == 'ended with no result' and (record.state != 'prelaunch' or reconcile_previous_dispatch(record, service)):
+            return None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise gate.AwsGateLaunchPending('The gate request expired while the earlier AWS dispatch was open')
+        time.sleep(min(poll_s, remaining))
+
+
 def claim_aws_gate_request(dispatch: AssignedCloudGate, identity: dict[str, object],
-                           service: Callable[[Sequence[str]], int]) -> bool:
-    """Keep one current dispatch for this request across checkouts."""
+                           service: Callable[[Sequence[str]], int]) -> CloudCompleted | None:
+    """Claim the request or receive the current holder's verdict."""
     key = sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     path = dispatch.journal.path.parent / f'aws-gate-request-{key}.json'
-    with exclusive(path.with_suffix('.lock'), wait=False) as access:
-        if access is LockResult.BUSY:
-            return False
-        try:
-            prior = gate_dispatch.GateDispatchBinding.read(path)
-        except FileNotFoundError:
-            pass
-        else:
-            if prior.claim != dispatch.binding.claim and not reconcile_previous_dispatch(prior, service):
-                return False
-        cloud_gate.save(path, ledger.mapping(snapshot_codec.snapshot_value(dispatch.binding)))
-    return True
+    values = gate_availability.settings()
+    deadline = time.monotonic() + values.whole('lifetime_minutes') * 60
+    poll_s = values.number('result_poll_s')
+    while True:
+        with exclusive(path.with_suffix('.lock')):
+            try:
+                prior = gate_dispatch.GateDispatchBinding.read(path)
+            except FileNotFoundError:
+                prior = None
+            if (prior is None or prior.claim == dispatch.binding.claim
+                    or gate_dispatch.GateDispatchJournal(prior.journal).previous_dispatch_closed(prior)):
+                cloud_gate.save(path, ledger.mapping(snapshot_codec.snapshot_value(dispatch.binding)))
+                return None
+        outcome = wait_for_aws_gate_result(prior, service, deadline, poll_s)
+        if outcome is not None:
+            return outcome
+
+
+def save_aws_gate_result(current: Path, dispatch: AssignedCloudGate) -> None:
+    # The caller can verify a result before the buildlog import fails.
+    if isinstance(dispatch.outcome, CloudCompleted):
+        cloud_gate.save(current, {**gate_availability.read(current), 'result': gate_box.encode_run(dispatch.outcome.run)})
 
 
 def read_split(folder: Path, outcome: dict[str, object]) -> cloud_gate.CloudSplitRequired:
@@ -952,7 +968,9 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
         return cloud_gate.CloudDeclined(key_refusal.REFUSED_REASON, 'aws_closed')
     dispatch = attempt.dispatch
     root = Path(gate.checked_git(repo, 'rev-parse', '--path-format=absolute', '--git-path', 'cloud-gates'))
-    with control_lock(root):
+    with ExitStack() as locks:
+        if not isinstance(dispatch, AssignedCloudGate):
+            _ = locks.enter_context(control_lock(root))
         current = root / 'current.json'
         if not (attempt.directory / 'gate-deployment.json').exists() and (
                 isinstance(dispatch, AssignedCloudGate) or not current.exists()):
@@ -965,9 +983,13 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                                       'modules': list(selected.paths) if isinstance(selected, gate.TreeSelection) else 'all',
                                       'selection_tree': selected.tree if isinstance(selected, gate.TreeSelection) else 'all'}
         if isinstance(dispatch, AssignedCloudGate):
-            if not claim_aws_gate_request(dispatch, identity, service):
-                return cloud_gate.CloudDeclined('The previous AWS dispatch for this gate remains current')
+            shared = claim_aws_gate_request(dispatch, identity, service)
+            if shared is not None:
+                dispatch.outcome = shared
+                return shared
+            _ = locks.enter_context(control_lock(root))
             current = root / f'{dispatch.binding.claim.claim_id}.json'
+            _ = locks.callback(save_aws_gate_result, current, dispatch)
         submit = partial(run_cloud_request, repo, root, mode=mode, full=full,
                          module_time_limit_s=module_time_limit_s, service=service, attempt=attempt)
         outcome = submit(current, identity, selected=selected, type_dirs=type_dirs)
