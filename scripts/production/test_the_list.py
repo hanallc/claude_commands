@@ -7116,7 +7116,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
             _ = the_list.update(MORTY.id, item.id, {"state": the_list.ItemState.DELIVERED,
                                                     "latest_status": "Ready for you"}, source="morty")
         with patch.object(the_list, "now", return_value=first + timedelta(hours=5)):
-            _ = the_list.update(MORTY.id, item.id, {"title": "Deliver the page again"}, source="morty")
+            _ = the_list.update(MORTY.id, item.id, {"title": "Show the page again"}, source="morty")
         for change in (("--latest-status", "Shipped."), ("--next-step", "Watch it.")):
             with self.subTest(change=change):
                 self.assertEqual(self.command("update", "--id", item.id, *change, "--source", "morty"),
