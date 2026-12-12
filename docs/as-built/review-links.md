@@ -1790,8 +1790,12 @@ It shows **No login request.** when no requested date remains.
 
 The Accounts table has two swatch columns without a heading.
 The account swatch column is between **account** and **left**.
-Hover over an account name to see the email from its login record.
-When the record has no usable email, the title says **No email in the login record**.
+Hover over an account name or give it keyboard focus to open the Console tooltip.
+The tooltip shows the email from the login record.
+Select **Copy** to copy the email. The button shows a check and **Copied** after a successful copy.
+The tooltip stays open when it has focus and the pointer moves to a different account.
+A refresh keeps the open tooltip and the Copy result when the account and login stay the same.
+When the record has no usable email, the tooltip shows **No email in the login record** without a **Copy** button.
 **left** shows the weekly percent left with one decimal place (List 605).
 The readings are whole numbers. Between two readings, **left** estimates usage from the calculated rate and the time since the last change.
 **left** uses the calculated rate even when **used / hour** shows a dash.
@@ -1904,6 +1908,7 @@ The page uses the first queued entry for each group from the status read.
 The arrow opens the **Next move of <group>** dialog.
 The **Move to** radio group lists the other Claude accounts in board order.
 Each account shows its weekly percent left in an **all models** column and a **Fable** column.
+The columns show positive balances below 1% with a decimal or as less than 0.1%.
 An unknown Fable percent shows `—`.
 The **When** radio group has three choices:
 1. **now**;
@@ -1934,8 +1939,17 @@ An invalid percent keeps the dialog open and shows **The settings were not saved
 A reset time that has passed gets **The reset time has passed. Reload the page.**
 **Save** with **No next move** removes the first entry and keeps later entries.
 **Save** with **now** starts the CLI hand move in a detached process with the selected account as its target.
+The dialog disables **Save** for **now** when the target has 0% left for all models or for a model family the role uses.
+The red note names the target, the role, and the quota window that has 0% left.
+The check uses the director launch resolver for the showrunners and units.
+The check uses the producer restart resolver for the producers.
+The server checks the current stored quota and model registry before it accepts **now**.
+If that check refuses the request, the hint shows the refusal and **Save** stays disabled for that target and timing.
+The reset and percent choices stay available under their usual rules.
 The POST returns when the launcher accepts the request.
 The detached command claims the move before it changes the selected account.
+On the Mac, the detached command checks the local quota before it requests approval.
+After it claims the group, the authority checks quota again before it writes or reuses the selection.
 The Moves card shows the console origin and reports a refusal if another move is active.
 When a short task such as the quota check holds the claim, the card shows **Now: Waits for the quota check to end.** until the move starts.
 The **now** choice leaves the next-move log unchanged.
@@ -3866,7 +3880,7 @@ The card leaves the page when the shared Undo toast appears.
 **Undo** restores the card and focuses the feedback field with the typed words.
 The server saves no answer for an undone send.
 While a send runs, a refresh checks only the script version.
-An image leaves the page while each open question has a live sender or confirmed acceptance.
+An image leaves the page while each open question has a live sender or confirmed acceptance and no feedback needs delivery.
 The page also hides an image while the server recovers its verified delivery on startup.
 A failed or unconfirmed delivery returns the card.
 Only a confirmed failure shows the shared question failure line.
@@ -3904,12 +3918,19 @@ For a removed picture it gives the picture id.
 The message includes the List id for a linked picture.
 
 A private answer record outside the picture folder saves the words, delivery key and recipients whose messages the transport accepted.
-A retry uses the saved delivery key. It sends only to recipients whose messages the transport has yet to accept.
-An accepted pause hold completes the handoff for that recipient.
-A retry uses Send's saved acceptance result for the same delivery key.
-If Send cannot confirm acceptance, Mockups keeps the draft and returns HTTP 202.
-Mockups shows any wait that Send reports.
+The server checks saved feedback during its maintenance pass.
+It uses the saved delivery key to send the words again.
+The server doubles the delay after each recovery attempt that still needs delivery.
+The recovery delay starts at 5 seconds and stops increasing at 300 seconds.
+If the picture owner is unavailable, the server sends the feedback and the reason to the item's producer or the Mockups unit.
+If delivery fails after the save, Mockups returns HTTP 503 with a receipt for the saved words.
+The page clears the submitted draft and shows the saved words with their delivery status.
+Send uses the shared staff receipt to confirm acceptance if it cannot read the handoff on the recipient's machine.
+Mockups shows that picture's wait through refresh and reload.
+The wait clears when Send confirms delivery to the recipient.
+A repeat guard hold keeps the feedback pending until Send can retry it after the guard window.
 The message system releases the original words with the resume continuation.
+If a picture returns, the server uses its registration for new feedback and keeps the saved route for earlier feedback.
 The live picture gets `feedback_at` after the transport accepts the answer for every recipient.
 The page then hides the card unless a new question answer needs review.
 Delete creates the empty `removed_from_mockups` file in the picture folder while it holds `images/.review-link-images.lock`.
@@ -3934,16 +3955,17 @@ An open List overlay refreshes the Links box when its rows change.
 The Links box omits removed pictures. Picture links in item text still open the kept files.
 Recovery closes unsent questions for removed pictures.
 An open card can still send an answer after deletion.
-The page shows only the fading Undo message, which names the recipients.
+The toast shows **Sending.** during the send.
+The send receipt shows **Sent to** with the recipient names.
+If the picture record is unreadable, Mockups shows it as unreadable.
 If a save or delivery fails, the server answers 503 and names the step or recipient.
 On reload, one card groups the saved attempts for a removed picture under one title and set of look-for points.
-Each attempt shows its saved words, **Not sent yet**, and a **Retry** button.
+Each pending attempt shows its saved words and status.
 The same card shows a different draft when the draft can still be sent.
 The card folds earlier questions when the picture record remains.
 An image link opens the picture on that card with its saved attempts and draft.
 Older records without a saved title show the picture id.
-The page also shows Retry if the picture folder remains after its record is removed.
-When a send succeeds, the card keeps any other saved attempt and its Retry button.
+The page also shows the pending attempt if the picture folder remains after its record is removed.
 The browser keeps editable drafts separate from saved answer attempts.
 Each edit saves the draft in the tab.
 Before each submit, the browser saves the draft and the action and round for an unchanged answer.

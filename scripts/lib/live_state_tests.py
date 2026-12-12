@@ -133,6 +133,9 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
         ("test_value_origin_uses_repository_for_an_absent_file",
          'origin = conf.read(file).origin("usage_stale_minutes", int)'),
     )),
+    KeptPlace("scripts/lib/test_container.py", "test_gate_parent_through_bwrap", Access.SERVICE,
+              "Check the AWS gate fixture’s user manager before the test starts a private scope.", Effect.READ,
+              'manager = subprocess.run(["systemctl", "--user", "show", "--property=Version", "--value"],'),
     *kept_sites("scripts/notify/test_pushover.py", Access.PROCESS, Effect.READ,
                 "Expect the runner's parent PID that cancel names as its default source.", (
         ("test_cancel_posts_cancel_by_tag_with_the_token_and_logs",

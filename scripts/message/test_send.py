@@ -8452,9 +8452,30 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         outcomes = [send.send(local_options(plain)).outcome for _ in range(2)]
         outcomes += [send.send(local_options(keyed)).outcome for _ in range(2)]
         self.assertEqual(outcomes, ["sent", "sent", "held", "skipped"])
+        review = send.send(local_options([*keyed, "--review-delivery"]))
+        self.assertEqual(review.outcome, "held", review.detail)
         self.assertEqual(len(self.relayed), 2)
         result = send.send(local_options([*keyed, "--announcement"]))
         self.assertEqual(result.outcome, "sent", result.detail)
+        self.assertEqual(len(self.relayed), 3)
+
+    def test_review_send_retries_a_guard_hold_when_the_guard_window_ends(self) -> None:
+        _ = write_config_fixture(self.root / "config/send_repeat_guard.conf", "repeat_count=3\nwindow_seconds=1800\n")
+        self.session("recipient", "Recipient")
+        plain = ["--to", "session:recipient", "--from", "images", "--text", "Keep the border."]
+        keyed = local_options([*plain, "--key", "review:guarded-picture", "--recipient-key", "fixture-owner",
+                               "--repeat-minutes", "52560000", "--review-delivery"])
+        start = send.now()
+        with mock.patch.object(send, "now", return_value=start):
+            for _ in range(2):
+                self.assertEqual(send.send(local_options(plain)).outcome, "sent")
+            self.assertIsInstance(send.send(keyed), send.RepeatGuardHeld)
+        with mock.patch.object(send, "now", return_value=start + timedelta(minutes=29)):
+            self.assertIsInstance(send.send(keyed), send.RepeatGuardHeld)
+        self.assertEqual(len(self.relayed), 2)
+        with mock.patch.object(send, "now", return_value=start + timedelta(minutes=31)):
+            self.assertEqual(send.send(keyed).outcome, "sent")
+            self.assertEqual(send.send(keyed).outcome, "skipped")
         self.assertEqual(len(self.relayed), 3)
 
     def test_announcement_passes_the_repeat_guard(self) -> None:
@@ -11360,6 +11381,96 @@ with open(sys.argv[1], "a") as lock:
         self.assertEqual(send.pending("session:recipient").count("The unit is back."), 1)
         self.assertEqual(send.pending("session:recipient"), "")
         self.assertEqual(self.claims("result"), {"session:recipient": started.isoformat()})
+
+    def test_review_send_replays_the_saved_queue_wait(self) -> None:
+        self.session("recipient", "Recipient")
+        args = ["--here", "--to", "session:recipient", "--from", "images",
+                "--key", "review:picture", "--recipient-key", "fixture-owner",
+                "--repeat-minutes", "30", "--review-delivery", "--text", "Use a darker border."]
+        self.outcome = send.Result("queued", "Relay unavailable.")
+        for expected in ("queued", "skipped"):
+            with redirect_stdout(io.StringIO()) as output:
+                code = send.main(args)
+            reply = send_result.send_outcome(code, output.getvalue())
+            assert isinstance(reply, send_result.ConfirmedSendOutcome)
+            self.assertEqual(reply.header.outcome, expected)
+            self.assertIs(send_result.handoff_wait(reply.header), send_result.HandoffWait.QUEUED)
+        self.assertEqual(len(self.relayed), 1)
+        self.assertIn("Use a darker border.", send.pending("session:recipient"))
+        with redirect_stdout(io.StringIO()) as output:
+            code = send.main(args)
+        reply = send_result.send_outcome(code, output.getvalue())
+        assert isinstance(reply, send_result.ConfirmedSendOutcome)
+        self.assertEqual(reply.header.outcome, "skipped")
+        self.assertIsNone(send_result.handoff_wait(reply.header))
+        self.assertEqual(len(self.relayed), 1)
+
+    def test_managed_review_retry_reads_the_peer_handoff_after_a_lost_reply(self) -> None:
+        _ = write_config_fixture(self.root / "config/staff.conf", "# range: 1..\ndelivery_receipt_days=7\n")
+        _ = write_config_fixture(self.root / "config/machines.conf",
+                                 "aliases=natedev mac\nnatedev.platform=linux\nmac.platform=darwin\n")
+        staff_path = self.root / "staff.json"
+        peer_state = self.root / "peer"
+        peer_state.mkdir()
+        name = "i1716-8874be62-1-producer"
+        native = staff.native_id(fixture_runtime_id(name))
+        identity = staff.StaffId(fixture_runtime_id(f"{name}-staff"))
+        self.session(native, name)
+        row = staff.StaffRow(identity, "producer", name, staff.StaffRoot(), current_session=native)
+        write_text_atomic(staff_path, json.dumps({"schema": 2, "rows": [row.to_json()]}))
+        key = "review:peer-picture"
+        args = ["--to", f"staff:{identity}", "--from", "images", "--text", "Keep the border.",
+                "--key", key, "--delivery-id", key, "--recipient-key", identity, "--review-delivery",
+                "--repeat-minutes", "52560000"]
+        requests: list[str] = []
+        original_run = send.run
+
+        def ssh(command: list[str], stdin: str, timeout: float, env: dict[str, str] | None = None,
+                cwd: Path | None = None) -> tuple[int | None, str, str]:
+            if command[0] != "ssh":
+                return original_run(command, stdin, timeout, env, cwd)
+            forwarded = shlex.split(command[-1])[2:]
+            requests.append(forwarded[0])
+            output, errors = io.StringIO(), io.StringIO()
+            with (mock.patch.object(send, "machine", return_value="mac"),
+                  mock.patch.object(send, "STATE", peer_state), mock.patch.object(sys, "stdin", io.StringIO(stdin)),
+                  mock.patch.dict(os.environ, {"SSH_CONNECTION": "192.0.2.1 12345 192.0.2.2 22"}),
+                  redirect_stdout(output), redirect_stderr(errors)):
+                code = send.main(forwarded)
+            if forwarded[0] != "review-handoff":
+                outcome = send_result.send_outcome(code, output.getvalue())
+                assert isinstance(outcome, send_result.ConfirmedSendOutcome), errors.getvalue()
+                self.assertEqual(outcome.header.outcome, "kept", outcome.header.detail)
+                return None, "", "The fixture lost the reply."
+            return code, output.getvalue(), errors.getvalue()
+
+        with (isolated_staff_file(staff_path, {"NOTIFIER_SESSIONS_DIR": str(self.root / "sessions")}),
+              mock.patch.object(staff, "snapshot", staff.mirror_authority_snapshot),
+              mock.patch.object(staff, "local_snapshot", staff.mirror_authority_snapshot),
+              mock.patch.object(staff, "authority_snapshot", staff.mirror_authority_snapshot),
+              mock.patch.object(send, "machine", return_value="natedev"),
+              mock.patch.object(send, "run", side_effect=ssh)):
+            _ = staff.publish_owner(row, native, "claude", "mac", started_at=datetime.now(timezone.utc))
+            self.assertEqual(send.send(send.parse(args)).outcome, "failed")
+            self.assertTrue(staff.delivery_recorded(identity, key))
+            self.assertNotIn(key, send.read_key_states())
+            with redirect_stdout(io.StringIO()) as output:
+                code = send.main(args)
+            with mock.patch.object(send, "run", return_value=(None, "", "The peer did not answer.")):
+                no_peer = send.send(send.parse(args))
+            local_only = send.send(send.parse([*args, "--here"]))
+        reply = send_result.send_outcome(code, output.getvalue())
+        assert isinstance(reply, send_result.ConfirmedSendOutcome)
+        self.assertEqual(reply.header.outcome, "skipped")
+        self.assertIs(send_result.handoff_wait(reply.header), send_result.HandoffWait.BATCH)
+        self.assertEqual(no_peer.outcome, "skipped")
+        self.assertEqual(local_only.outcome, "skipped")
+        self.assertEqual(no_peer.detail, send_result.HANDOFF_UNREAD)
+        self.assertEqual(local_only.detail, send_result.HANDOFF_UNREAD)
+        self.assertIsNone(send.result_wait(no_peer))
+        self.assertIsNone(send.result_wait(local_only))
+        self.assertEqual(requests, ["--no-accounting", "review-handoff"])
+        self.assertEqual(self.relayed, [])
 
     def test_staff_successor_can_retry_after_a_definite_failure(self) -> None:
         self.session("bogus", "bogus")
@@ -15987,6 +16098,30 @@ class PaneWorkerMessageTests(unittest.TestCase):
         self.assertEqual((first.outcome, retry.outcome), ("sent", "skipped"))
         prompt, = [command for command in self.fixture.world.commands if command[:2] == ("agent", "prompt")]
         self.assertIn("Read the report.", prompt[3])
+
+    def test_review_send_checks_a_codex_pane_hold_without_renewing_it(self) -> None:
+        _ = write_config_fixture(self.fixture.root / "conf/send_repeat_guard.conf",
+                                 "repeat_count=3\nwindow_seconds=1800\n")
+        row, observed = self.codex_agent()
+        arguments = ["--to", row.name, "--from", "images", "--text", "Keep the border.", "--urgent"]
+        plain = local_options(arguments)
+        keyed = local_options([*arguments, "--key", "review:pane-picture", "--recipient-key", "fixture-owner",
+                               "--repeat-minutes", "52560000", "--review-delivery"])
+        start = send.now()
+        with (mock.patch.object(roster, "roster", return_value=observed),
+              mock.patch.object(send, "now", return_value=start) as clock,
+              mock.patch.object(repeat_guard, "check", wraps=repeat_guard.check) as guard):
+            for _ in range(2):
+                self.assertEqual(send.send(plain).outcome, "sent")
+            self.assertIsInstance(send.send(keyed), send.RepeatGuardHeld)
+            clock.return_value = start + timedelta(minutes=29)
+            self.assertIsInstance(send.send(keyed), send.RepeatGuardHeld)
+            self.assertEqual(guard.call_count, 3)
+            clock.return_value = start + timedelta(minutes=31)
+            self.assertEqual(send.send(keyed).outcome, "sent")
+            self.assertEqual(send.send(keyed).outcome, "skipped")
+        prompts = [command for command in self.fixture.world.commands if command[:2] == ("agent", "prompt")]
+        self.assertEqual(len(prompts), 3)
 
     def test_codex_pane_sends_the_same_text_with_a_different_key(self) -> None:
         row, observed = self.codex_agent()

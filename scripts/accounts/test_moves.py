@@ -2685,11 +2685,19 @@ class ProfileWorkerGroupTests(unittest.TestCase):
             capacity.assert_not_called()
             read.return_value = replace(reading, rows=(replace(row, read_at=now, resets_at=now + timedelta(days=7)),))
             with redirect_stderr(io.StringIO()) as errors:
-                self.assertEqual(accounts.main(["run-queued-profile", entry.id]), 3)
+                self.assertEqual(accounts.main(["run-queued-profile", entry.id]), 1)
             self.assertIn("no capacity", errors.getvalue())
             self.assertIsNone(moves.profile_submission_for_request(entry.controller_request))
             self.assertEqual(next_moves.read_profile_next_moves(), (entry,))
-            capacity.return_value = accounts.ProfileAccountCapacity("codex2", (choice,))
+            ready = accounts.ProfileAccountCapacity("codex2", (choice,))
+            unavailable = accounts.ProfileAccountCapacity("", ())
+            for readings in ([ready, unavailable], [ready, ready, unavailable]):
+                capacity.side_effect = readings
+                with redirect_stderr(io.StringIO()) as errors:
+                    self.assertEqual(accounts.main(["run-queued-profile", entry.id]), 1, errors.getvalue())
+                self.assertIsNone(moves.profile_submission_for_request(entry.controller_request))
+            capacity.side_effect = None
+            capacity.return_value = ready
             read.return_value = replace(reading, rows=(
                 replace(row, read_at=now, weekly_left_percent=65, resets_at=accounts.StatusUnavailable()),))
             self.assertEqual(accounts.main(["run-queued-profile", entry.id]), 0)
