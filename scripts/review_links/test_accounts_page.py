@@ -16,6 +16,7 @@ from io import StringIO
 import json
 import os
 import re
+import runpy
 from pathlib import Path
 import platform
 import shutil
@@ -7456,6 +7457,19 @@ window.fetch=async(path,options)=>{
         with (patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired((), 30)),
               self.assertRaisesRegex(OSError, "took longer than 30 s")):
             _ = accounts_page.render()
+
+    def test_render_entry_point_keeps_console_actions_out_of_the_child(self) -> None:
+        import sys
+
+        output = io.BytesIO()
+        reading = accounts.StatusReading((status_row("claude1"),), (), (), timezone.utc, AT)
+        with (patch.dict(sys.modules, {"scripts.review_links.console_tune": None, "scripts.review_links.change_page": None}),
+              patch.object(sys, "stdout", SimpleNamespace(buffer=output)),
+              patch.object(accounts, "read_status", return_value=reading),
+              self.assertRaises(SystemExit) as result):
+            _ = runpy.run_path(accounts_page.__file__, run_name="__main__")
+        self.assertEqual(result.exception.code, 0)
+        self.assertIn(b'data-account-row="claude1"', output.getvalue())
 
     def test_new_item_opens_above_the_color_picker_and_its_screenshot_shows_the_picker(self) -> None:
         from scripts.review_links.test_page_frame import PAGE_OWNER, WINDOW_BROWSERS, WINDOW_PROBE, window_probe_results
