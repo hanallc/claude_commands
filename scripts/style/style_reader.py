@@ -241,6 +241,8 @@ class SourceFactCache:
         _ = connection.execute("CREATE TABLE blob_facts (blob TEXT PRIMARY KEY, words BLOB, kinds BLOB, starts BLOB, "
                                + "lines BLOB, declarations BLOB, names BLOB, modules, code) WITHOUT ROWID")
         _ = connection.execute("CREATE TABLE declaration_facts (blob TEXT PRIMARY KEY, value) WITHOUT ROWID")
+        _ = connection.execute("CREATE TABLE item_bodies (blob TEXT, item INTEGER, value BLOB, "
+                               + "PRIMARY KEY (blob, item)) WITHOUT ROWID")
 
     def blob(self, blob: str) -> BlobFacts | None:
         row = cast(tuple[bytes, bytes, bytes, bytes, bytes, bytes, bytes | str, bytes | str] | None,
@@ -276,6 +278,23 @@ class SourceFactCache:
             return
         value = reading.reason.value if isinstance(reading, UnreadableFact) else reading
         _ = self.connection.execute("INSERT OR IGNORE INTO declaration_facts VALUES (?,?)", (blob, value))
+
+    def body(self, key: tuple[str, int]) -> declarations.ReadableBody | declarations.UnreadableBody | None:
+        from scripts.style import declarations
+
+        row = cast(tuple[bytes | None] | None, self.connection.execute(
+            "SELECT value FROM item_bodies WHERE blob=? AND item=?", key).fetchone())
+        if row is None:
+            return None
+        if row[0] is None:
+            return declarations.UnreadableBody()
+        return declarations.ReadableBody(tuple(cast(list[str], json.loads(zlib.decompress(row[0])))))
+
+    def store_body(self, key: tuple[str, int], body: declarations.ReadableBody | declarations.UnreadableBody) -> None:
+        from scripts.style import declarations
+
+        value = _archive(body.lines) if isinstance(body, declarations.ReadableBody) else None
+        _ = self.connection.execute("INSERT OR IGNORE INTO item_bodies VALUES (?,?,?)", (*key, value))
 
 
 def decode_declaration_archive(reading: bytes | UnreadableFact) -> tuple[declarations.DeclaredItem, ...] | UnreadableFact:

@@ -103,6 +103,12 @@ class ReaderClientTests(unittest.TestCase):
                 assert isinstance(archived, bytes)
                 self.assertEqual(style_reader.decode_declaration_archive(archived),
                                  declarations.read_declarations(sources["one.rs"]).declared_items)
+                body = declarations.ReadableBody(("    work();",))
+                saved.store_body((blobs["one.rs"], 1), body)
+                saved.store_body((blobs["one.rs"], 0), declarations.UnreadableBody())
+                self.assertEqual(saved.body((blobs["one.rs"], 1)), body)
+                self.assertEqual(saved.body((blobs["one.rs"], 0)), declarations.UnreadableBody())
+                self.assertIsNone(saved.body((blobs["one.rs"], 2)))
             query = style_reader.ModuleQuery(blobs["one.rs"], "src/lib.rs", (style_reader.ModuleMove(
                 "src/child.rs", "src/renamed.rs", (), (), style_reader.NoCrateLibrary()),))
             missing_query = style_reader.ModuleQuery(missing, "src/lib.rs", query.moves)

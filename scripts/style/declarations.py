@@ -387,7 +387,8 @@ class DeclaredFile:
 
     def release_source(self) -> None:
         """Keep compact declaration facts after the current source work ends."""
-        for name in ("source_lines", "source_token_spans", "normalized_token_spans", "body_readings", "binding_readings"):
+        for name in ("source_lines", "_body_source", "source_token_spans", "normalized_token_spans", "body_readings",
+                     "binding_readings"):
             if name in self.__dict__:
                 del self.__dict__[name]
 
@@ -433,20 +434,23 @@ class DeclaredFile:
             return style_footprint.UnreadableTokenSpans(str(error))
         return array("I", (span.start for span in spans)), array("I", (span.end for span in spans))
 
+    @cached_property
+    def _body_source(self) -> str:
+        return "\n".join(self.source_lines)
+
     def item_body(self: DeclaredFile, item: DeclaredItem) -> ReadableBody | UnreadableBody:
         """Read only source inside this item's braces, including comments and header-line fragments."""
         index = self.declared_items.index(item)
         body = self._spans[index].body
         if not isinstance(body, _Body):
             return UnreadableBody()
-        text = "\n".join(self.source_lines)
         offsets = self._body_offsets
         if isinstance(offsets, style_footprint.UnreadableTokenSpans):
             return UnreadableBody()
         starts, ends = offsets
         if body.close >= len(starts):
             return UnreadableBody()
-        source = text[ends[body.open]:starts[body.close]]
+        source = self._body_source[ends[body.open]:starts[body.close]]
         return ReadableBody(tuple(line for line in source.splitlines() if line.strip()))
 
     def site_kind(self, item: DeclaredItem, line: int) -> DeclarationSite:

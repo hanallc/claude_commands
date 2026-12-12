@@ -98,6 +98,8 @@ BUSY_TIMEOUT_SECONDS = 30
 FOLLOW_BATCH_SIZE = 64
 FOLLOW_SOURCE_FILES = 8
 FOLLOW_ITEM_FILES = 128
+FOLLOW_BODY_BYTES = 2 * 1024 * 1024
+FOLLOW_BODY_CHECKS = 4096
 FOLLOW_BUILT_TREES = 4
 # Beside the ledger: one line per membership=rust refill that compares the Rust and Python sites.
 MEMBERSHIP_COMPARE = "membership_compare.log"
@@ -3306,6 +3308,8 @@ class Ledger:
         self._reader_blob_facts: dict[str, style_reader.BlobFacts | style_reader.UnreadableFact] = {}
         self._follow_source_facts: style_reader.SourceFactCache | None = None
         self._follow_names_by_blob: dict[str, frozenset[str]] = {}
+        self._follow_bodies: OrderedDict[tuple[str, int], tuple[declarations.ReadableBody | declarations.UnreadableBody, int]] = OrderedDict()
+        self._follow_body_bytes: int = 0
         self._quiet_follow_read: QuietFollowRead | None = None
         self._quiet_follow_inputs: dict[tuple[str, tuple[str, ...], tuple[CellInputScope, str] | None], str] = {}
         self.reader_module_declarations: dict[str, approved_renames.ModuleDeclarations | approved_renames.UnreadableDeclarationText] = {}
@@ -8238,33 +8242,27 @@ class Ledger:
         return self._follow_names_by_blob[blob]
 
     def _outside_body_check(self, read: str, old_path: str, old: DeclaredItem, commit: str, path: str,
-                            item: DeclaredItem, immutable: tuple[str, int, str, int] | None
+                            item: DeclaredItem, immutable: tuple[str, int, str, int] | None = None
                             ) -> tuple[int, int, tuple[OutsideFailure, ...]]:
-        index = self._follow_words
-        if index is not None and immutable is not None:
-            source, _, destination, _ = immutable
-            if self._maintaining_findings:
-                self._finding_objects.update((source, destination))
-                self._finding_metadata.update(((read, old_path), (commit, path)))
-            row = cast(tuple[int, int, str] | None, index.execute(
-                "SELECT unchanged, lines, reason FROM bodies WHERE source=? AND old_item=? "
-                + "AND destination=? AND new_item=?", immutable).fetchone())
-            if row is not None:
-                return row[0], row[1], (OutsideFailure(row[2]),) if row[2] else ()
-            result = self._compare_outside_bodies(read, old_path, old, commit, path, item)
-            unchanged, count, failures = result
-            _ = index.execute("INSERT INTO bodies VALUES (?,?,?,?,?,?,?)",
-                              (*immutable, unchanged, count, failures[0].value if failures else ""))
-            return result
+        if self._maintaining_findings and immutable is not None:
+            self._finding_objects.update((immutable[0], immutable[2]))
+            self._finding_metadata.update(((read, old_path), (commit, path)))
         key = (read, old_path, commit, old, path, item)
         if key not in self._outside_bodies:
-            self._outside_bodies[key] = self._compare_outside_bodies(read, old_path, old, commit, path, item)
+            if self._follow_outcomes_only and len(self._outside_bodies) >= FOLLOW_BODY_CHECKS:
+                self._outside_bodies.clear()
+            self._outside_bodies[key] = self._compare_outside_bodies(read, old_path, old, commit, path, item, immutable)
         return self._outside_bodies[key]
 
     def _compare_outside_bodies(self, read: str, old_path: str, old: DeclaredItem, commit: str, path: str,
-                                item: DeclaredItem) -> tuple[int, int, tuple[OutsideFailure, ...]]:
-        old_body = self._item_body(read, old_path, old)
-        body = self._item_body(commit, path, item)
+                                item: DeclaredItem, immutable: tuple[str, int, str, int] | None
+                                ) -> tuple[int, int, tuple[OutsideFailure, ...]]:
+        if immutable is None:
+            old_body = self._item_body(read, old_path, old)
+            body = self._item_body(commit, path, item)
+        else:
+            old_body = self._follow_item_body((immutable[0], immutable[1]), read, old_path, old)
+            body = self._follow_item_body((immutable[2], immutable[3]), commit, path, item)
         count = len(old_body.lines) if isinstance(old_body, declarations.ReadableBody) else 0
         if (not count or not isinstance(old_body, declarations.ReadableBody)
                 or not isinstance(body, declarations.ReadableBody) or not body.lines):
@@ -8299,6 +8297,28 @@ class Ledger:
         if key not in self._item_bodies:
             self._item_bodies[key] = declarations.item_body(self._declared_file(commit, path), item)
         return self._item_bodies[key]
+
+    def _follow_item_body(self, key: tuple[str, int], commit: str, path: str,
+                          item: DeclaredItem) -> declarations.ReadableBody | declarations.UnreadableBody:
+        if key in self._follow_bodies:
+            self._follow_bodies.move_to_end(key)
+            return self._follow_bodies[key][0]
+        cached = self._follow_source_facts
+        assert cached is not None
+        body = cached.body(key)
+        if body is None:
+            body = self._item_body(commit, path, item)
+            cached.store_body(key, body)
+        size = sys.getsizeof(body) + 256
+        if isinstance(body, declarations.ReadableBody):
+            size += sys.getsizeof(body.lines) + sum(map(sys.getsizeof, body.lines))
+        if size <= FOLLOW_BODY_BYTES:
+            while self._follow_body_bytes + size > FOLLOW_BODY_BYTES:
+                _, (_, removed) = self._follow_bodies.popitem(last=False)
+                self._follow_body_bytes -= removed
+            self._follow_bodies[key] = (body, size)
+            self._follow_body_bytes += size
+        return body
 
     def _file_extern_names(self, commit: str, path: str) -> frozenset[str] | UnresolvedTypeArguments:
         """Keep each file's extern names for every argument comparison in the step."""
@@ -9836,9 +9856,6 @@ class Ledger:
             _ = index.execute("PRAGMA journal_mode=OFF")
             _ = index.execute("CREATE TABLE names (word_class TEXT, word TEXT, blob TEXT, "
                               + "PRIMARY KEY (word_class, word, blob)) WITHOUT ROWID")
-            _ = index.execute("CREATE TABLE bodies (source TEXT, old_item INTEGER, destination TEXT, new_item INTEGER, "
-                              + "unchanged INTEGER, lines INTEGER, reason TEXT, "
-                              + "PRIMARY KEY (source, old_item, destination, new_item)) WITHOUT ROWID")
             self._follow_words = index
             self._follow_source_facts = style_reader.SourceFactCache(index)
             self._follow_outcomes_only = True
@@ -9852,6 +9869,8 @@ class Ledger:
                 self._follow_words = None
                 self._follow_source_facts = None
                 self._follow_names_by_blob.clear()
+                self._follow_bodies.clear()
+                self._follow_body_bytes = 0
                 self._quiet_follow_inputs.clear()
                 self._clear_site_proofs()
                 self._built_rename_evidence = {commit: evidence for commit, evidence in self._built_rename_evidence.items()
