@@ -497,6 +497,7 @@ The reader compares up to 4 KiB from the end of the cached journal with the same
 It reads only new journal rows when that check passes.
 It checks that the spending inputs still match the snapshot used for the decision.
 It refuses a booking when another booking starts or ends during the check.
+The legacy reader checks the file stamps for the ledger, launch journal, bills, and saved Spot prices.
 It reuses closed gate prices and compute intervals for the retired builder when their inputs match.
 It recalculates the current booking, open charges, and bill eligibility for each request.
 The worker reads launch history again before it checks a start or saves costs.
@@ -739,6 +740,45 @@ The controller launches no retry box for that result.
 It marks the result as consumed so a new gate run can launch.
 If the result is missing or names another attempt, the controller treats the box as lost.
 
+### AWS launch problems
+
+The minute `buildlog sample` submits the AWS launch watch to the user service manager on natedev with `systemd-run --no-block`.
+The watch reads complete rows of `cloud-gate-launches.jsonl` in the AWS build-targets state folder.
+On the first run, the watch saves the end of the last complete row and skips the rows already in the journal.
+It skips `launched`, `finished` and `expired` rows.
+It skips cloud gate capacity errors, capacity fallbacks, `daily_limit` and `Spot capacity unavailable`.
+The result, error code and reason identify a cause.
+The cloud gate saves error codes from brackets or known AWS code words.
+For AWS CLI errors, the watch uses the operation as the reason and omits details such as request IDs and encoded messages.
+The watch replaces quoted values in the reason with `<word>`.
+
+`aws-launch-problems.json` saves the journal position, open causes, clear times and pending notices.
+The watch removes all pending notices from state that lacks `replay_after`.
+The first run and the upgrade save the current time in `replay_after`.
+The watch checks the journal inode and size.
+It hashes up to 4096 bytes before the saved position.
+If the inode changes, the size decreases, or the bytes differ, the watch reads from the start and counts unseen row occurrences.
+On this read, the watch skips rows at or before `replay_after`.
+The journal is append-only. The watch assumes that older rows stay fixed.
+Each open cause holds the count, first and last time, steps, a sample row, its unit when available and any mark.
+The watch removes AWS identifiers before it saves the cause and its sample.
+When Alert 70 is on, the first row of a new cause queues one notice for the duty in `aws_target.notification_recipient`.
+The default duty is `aws-notices`.
+If the duty has no holder, the watch sends the notice to the console owner when available.
+The notice omits the sample row.
+The service sends pending notices in order and uses the default delivery budget from `send.delivery_timeout`.
+The service checks that the cause is open and the notice token still matches before each send.
+The service releases the state lock before it sends the notice.
+The next watch retries failed sends.
+Repeats increase the count.
+
+1. Run `scripts/lib/py scripts/aws_target/launch_problems.py mark <key> --bug L<N>` to record a bug.
+2. Run `scripts/lib/py scripts/aws_target/launch_problems.py mark <key> --duplicate L<N>` to mark a duplicate.
+3. Run `scripts/lib/py scripts/aws_target/launch_problems.py clear <key>` to remove the cause.
+
+Only rows with a time later than the clear time can open a cleared cause.
+Causes stay open until someone clears them.
+
 ### Compact ledger staging
 
 The staged version 3 `cost-ledger.json` holds open bookings, quota refusals, and spending totals.
@@ -951,6 +991,10 @@ The flag is `gate.py --outside-daily-limit "<his words>"`; the words must not be
 The marked run can start when the day is at its limit.
 The monthly limit still counts the run.
 `merge_checkpoint.py` takes the same flag for a merge run: a single run, a `--batch` run or a `--from-child` hand-off (List 1095).
+`land_queue.py run-group <id>` takes the same flag for a group run, and a code reload of the run keeps the words (List 2683).
+Only a production named in `outside_daily_limit_productions` of `config/merge_checkpoint.conf` can use it. With no key, no production can.
+Each use needs `--approved-by <production>`: the showrunner of the group's production approves it.
+The group record saves the words, the approver and the time of each use before the run starts.
 It adds the flag and the words to each Merge tests command, so each gate, rerun, base check, batch probe and bump gate of the run carries them.
 Each Merge tests entry must be gate.py; if one is not, the run stops before any merge.
 
@@ -960,11 +1004,18 @@ Each Merge tests entry must be gate.py; if one is not, the run stops before any 
 4. The worker books the run with the scope. The ledger saves `outside_daily_limit` on the reservation only for a marked run.
 5. The daily count of every check leaves out the charges of marked runs (source `gate:<attempt>`). The guard does the same for open runs.
 
+On a billed day, only matching Spot rows can supply the outside amount.
+The ledger matches the region and machine type. It caps the outside share at the billed cost of the observed runtime.
+It sets aside hours for counted gates, builder compute, compute requests, and Hana compute before it allocates the outside share.
+When the bill lacks enough matching hours, the daily count can exclude only the outside share that the remaining hours support.
+The guard and the booking check use this cap. The monthly count uses the full bill.
+
 The Builds page reads the words from the run owner's command line.
 A marked cloud row adds "outside the daily limit" to its status, and its tooltip gives the words.
 Each AWS page spend card shows two amounts side by side, at the same size, also at zero.
 The first is the cost inside the daily limit, and the second, in the warning color, is the machine time outside it.
 On a day with marked runs, its note gives the count of runs inside and outside, and its tooltip gives the words.
+A billed day can show runs outside the daily limit and USD 0.00 outside when the bill supports no outside share.
 
 European deployment needs account and policy changes before the regional stacks can start.
 Enable `eu-south-1` and `eu-south-2` on the AWS Account page and wait until each status is `ENABLED`.

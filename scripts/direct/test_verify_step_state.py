@@ -157,6 +157,8 @@ HOLD_LINT=0 CHECK_LINT=0 METADATA_READY=0
 FEATURE_FLAGS=()
 VERIFY_METADATA_SCRIPT=$TEST_REAL_DIRECT/verify_metadata.py
 FIX_RETURN_SCRIPT=$TEST_REAL_DIRECT/../mac_test/fix_return.py
+GATE_METADATA_FILE="$PWD/cargo-metadata"
+printf '%s\n' "$TEST_METADATA" > "$GATE_METADATA_FILE"
 source "$LINT_CONFIG_READER"
 run_once() { "$@"; }
 ''' + (verify_helper_harness(VERIFY, exit_trap="finish_tree_watch; finish_hold_wait; release_token") if helper else "") + r'''

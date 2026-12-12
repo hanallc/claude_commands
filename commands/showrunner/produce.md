@@ -622,6 +622,7 @@ notice to the unit director before any merge command runs:
    Run `list` to get the split labels and record approval for each exact commit.
    Use `add --replace` for a free row with a new checkpoint.
    Use `withdraw` to remove a free row. Wait for a claimed group to finish before adding its replacement.
+   Use `return-member "<label>"` to take one claimed row out. Its group returns it after the current step.
 5. **No producer go.** No row waits for a producer go. The line claims, tests and merges each row without one.
    nate, Dec 11 (List 2467): "the code fix needs to be put out to production now without waiting".
 6. **Run the checkpoint.**
@@ -1023,7 +1024,10 @@ Use `cargo-berth sequence` for merge order.
    Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions resumed <refusal-id>` when work continues.
    Use `resumed --all` when all work continues.
    File a For you question when a refusal stops work and you need Nate.
-   Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> --action "<action>" --why "<why>" --answer "<answer>: <effect>" --answer "<answer>: <effect>"`.
+   Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> --question "<question?>" --action "<action>" --why "<why>" --answer "<answer>: <effect>" --answer "<answer>: <effect>"`.
+   Use `--question` for the decision Nate must make. End it with a question mark.
+   Use `--action` for what the unit tried and `--why` for why it tried it.
+   Put the exact command in backticks in an answer that asks Nate to run it.
    For a unit's refusal, have that unit run the command.
    1. **Find the real cause** in the unit director's transcript, not in its
       one-line `blocked:`. Name the exact action that was refused and the

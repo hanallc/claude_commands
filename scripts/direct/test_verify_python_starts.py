@@ -258,13 +258,13 @@ class VerifyOutputRootsTests(unittest.TestCase):
                 + shell_function(VERIFY.read_text(), "set_gate_metadata") + "\n"
                 + shell_function(VERIFY.read_text(), "load_metadata") + "\n"
                 + "cargo() { [[ ${CARGO_FAIL:-0} == 0 ]] || return 1; cat metadata.json; }\n"
-                + 'set_gate_metadata\nprintf "%s\\n" "$BUILDLOG_OUTPUT_ROOTS"\n'
+                + 'GATE_METADATA_FILE=cargo-metadata\nset_gate_metadata\nprintf "%s\\n" "$BUILDLOG_OUTPUT_ROOTS"\n'
                 + 'mkdir .cargo\nprintf \'[build]\\nbuild-dir = "changed-build"\\n\' > .cargo/config.toml\n'
                 + 'METADATA_READY=0; CMD=doc; ARGS=(); load_metadata\n'
                 + 'printf "reused:%s\\n" "$BUILDLOG_OUTPUT_ROOTS"\n'
                 + 'export BUILDLOG_OUTPUT_ROOTS=stale; CARGO_FAIL=1\n'
                 + 'set_gate_metadata || true\n'
-                + 'printf "failed:%s:%s\\n" "$GATE_METADATA" "$BUILDLOG_OUTPUT_ROOTS"\n')
+                + 'test ! -e "$GATE_METADATA_FILE"\nprintf "failed::%s\\n" "$BUILDLOG_OUTPUT_ROOTS"\n')
             _ = (workspace / "metadata.json").write_text(metadata)
             environment = verify_test_environment()
             environment.update({"PY": sys.executable, "VERIFY_START_DIR": str(VERIFY.parent),
@@ -301,7 +301,8 @@ class PairedTreeKeyTests(TreeWatchFixture):
         _ = write_config_fixture(session / "direct.conf")
         harness = session / "keys.sh"
         _ = harness.write_text('set -euo pipefail\nCMD=$1; shift; ARGS=("$@")\n'
-                               + 'GATE_METADATA=$TEST_METADATA\n'
+                               + 'GATE_METADATA_FILE="$HOLD_WAIT_DIR/cargo-metadata"\n'
+                               + 'printf "%s\\n" "$TEST_METADATA" > "$GATE_METADATA_FILE"\n'
                                + "\n".join(shell_function(VERIFY.read_text(), name) for name in ("verify_helper", "lint_code_files", "tree_key", "set_verdict_keys")) + '''
 tree_key
 tree_key --tree-content

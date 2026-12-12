@@ -23,6 +23,7 @@ from scripts.direct import phase_reservation  # noqa: E402
 from scripts.direct.test_phase_reservation import isolate_fixture_git, make_fixture_worktree, model_worktree_environment
 from scripts.astra import design_roles  # noqa: E402
 from scripts.production import staff  # noqa: E402
+from scripts.agents import member_launch  # noqa: E402
 from scripts.astra import astra_work  # noqa: E402
 from scripts.production.staff_test_support import (  # noqa: E402
     fixture_runtime_id, fixture_worker, fixture_unit_location, isolated_staff_file, showrunner_relationship, unit_membership,
@@ -169,7 +170,7 @@ class BerthHookTests(unittest.TestCase):
                                         "Edit the plan.", (), (str(allowed),))
         profile = astra_work.JobProfile("codex", "gpt-test", "high", "", "codex1")
         _ = astra_work.reserve_document_job(folder, brief, profile)
-        self.environment[astra_work.JOB_ENV] = str(folder)
+        self.environment[member_launch.DOCUMENT_JOB_ENV] = str(folder)
         accepted = self.hook("*** Begin Patch\n*** Add File: plan.md\n+# Plan\n*** End Patch", cwd=repo)
         self.assertEqual((accepted.returncode, accepted.stdout, accepted.stderr), (0, "", ""))
         refused = self.hook("*** Begin Patch\n*** Add File: outside.md\n+# Outside\n*** End Patch", cwd=repo)

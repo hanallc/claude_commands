@@ -1548,10 +1548,13 @@ def run_with_descendant_cleanup(
     watch_fds = [watch.descriptor] if isinstance(watch, ChildReadWatch) else []
     usage = resource.getrusage(resource.RUSAGE_SELF)
     supervisor = os.getpid()
+    # The test process writes one byte when its run returns or raises. A process that ends without the byte
+    # stopped inside a test, for example at an exec or an os._exit, so its exit status is not a test result.
+    finished_read, finished_write = os.pipe()
     start_collection()
     test_pid = os.fork()
     if test_pid == 0:
-        for descriptor in [signal_fd, *parent_fds, *watch_fds]:
+        for descriptor in [signal_fd, *parent_fds, *watch_fds, finished_read]:
             os.close(descriptor)
         if cast(int, libc.prctl(1, signal.SIGKILL, 0, 0, 0)) != 0:
             raise OSError(ctypes.get_errno(), "cannot set the test parent death signal")
@@ -1560,8 +1563,12 @@ def run_with_descendant_cleanup(
         startup_cpu_s = usage.ru_utime + usage.ru_stime
         _ = signal.signal(signal.SIGCHLD, previous_sigchld)
         _ = signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
-        run(owner, run_root)
+        try:
+            run(owner, run_root)
+        finally:
+            _ = os.write(finished_write, b"1")
         return
+    os.close(finished_write)
     status = 0
     received = 0
     test_fd = os.pidfd_open(test_pid)
@@ -1605,7 +1612,13 @@ def run_with_descendant_cleanup(
                 status = child_status
         for descriptor in [signal_fd, test_fd, *parent_fds]:
             os.close(descriptor)
+    # Every descendant is reaped, so no process holds the write end and the read cannot wait.
+    finished = os.read(finished_read, 1) == b"1"
+    os.close(finished_read)
     exit_code = os.waitstatus_to_exitcode(status)
+    if exit_code == 0 and not received and not finished:
+        print("module_run.py: the test process ended before its tests finished", file=sys.stderr, flush=True)
+        exit_code = 1
     if isinstance(watch, ChildReadWatch):
         add_used_reads(Path(os.environ["TEST_TIMES_OUT"]), run_root / "used-reads.log", watch,
                        Path(__file__).absolute().parents[2], watch.root / "config-reads" / "reads")

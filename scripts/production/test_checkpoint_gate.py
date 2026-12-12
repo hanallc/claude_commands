@@ -43,7 +43,7 @@ from scripts.lib.process_group import signal_descendant
 from scripts.lint.memory_test_support import config_environment, write_config_fixture, write_private_build_roots
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.mac_test.claim_state import RepositoryScope
-from scripts.production import checkpoint_gate, merge_checkpoint
+from scripts.production import checkpoint_gate, gate, merge_checkpoint
 from scripts.production.gate_suites_test_support import GateSuitesFixture
 from scripts.production.production_doc import ProductionDocument
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
@@ -733,6 +733,35 @@ RED_OUTPUT = "  FAIL [  0.1s] (1/1) check known_flake\n--- lib/test_infrastructu
 
 
 class BatchProbeTests(GateSuitesFixture):
+    def test_red_names_ignores_gate_headings_in_module_output(self) -> None:
+        module = "hooks/test_first.py"
+        transcript = dedent(f"""\
+            --- fixture/test_first.py exit=1 ---
+              fixture first failure
+            --- end module failure ---
+            fixture: RED 0.01s
+            --- fixture/test_first.py rerun alone exit=1 ---
+              fixture first failure
+            --- {module} passed on rerun alone; first run exit=1 ---
+            """)
+        self.write(self.checkout / "scripts" / module, dedent(f"""\
+            import unittest
+
+            class Red(unittest.TestCase):
+                def test_red(self):
+                    print({transcript!r}, end="")
+                    self.fail("fixture failure")
+            """))
+
+        with mock.patch.dict(os.environ, self.environment), redirect_stdout(io.StringIO()) as output:
+            run = gate.run_suites(self.checkout, machine=gate.WholeMachine())
+
+        self.assertFalse(run.passed, output.getvalue())
+        names = frozenset({module})
+        self.assertEqual(checkpoint_gate.red_names(GATE, output.getvalue()), names)
+        self.assertEqual(checkpoint_gate.gate_rerun_red(GATE, output.getvalue()), frozenset())
+        self.assertTrue(checkpoint_gate.batch_probe_reproduced(GATE, output.getvalue(), names))
+
     def test_configured_merge_commands_probe_on_the_gate_targets(self) -> None:
         self.check_configured_merge_commands(under_parent=False)
 
