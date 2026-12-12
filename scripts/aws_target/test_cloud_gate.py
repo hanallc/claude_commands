@@ -38,7 +38,7 @@ from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
-from scripts.aws_target import aws_trial, cloud_gate, cloud_gate_run, gate_availability, gate_box, gate_dispatch, gate_source, ledger, run_cost, s3_presign
+from scripts.aws_target import aws_trial, cloud_gate, cloud_gate_run, gate_availability, gate_box, gate_dispatch, gate_request, gate_source, ledger, run_cost, s3_presign
 from scripts.aws_target.aws_target import USAGE_ONLY, AwsCli, AwsUnavailable, fetch_account_charges
 from scripts.aws_target.cloud_gate_test_support import FakeGateAws
 from scripts.aws_target.config import AwsOn, CloudGateDisabled, SpotPolicy, gate_spot_policy, read_settings
@@ -6944,7 +6944,7 @@ class GateDispatchJournalTests(unittest.TestCase):
                 holder = dispatch.holder
                 with (mock.patch.dict(os.environ),
                       mock.patch.object(store, 'host_name', return_value=holder.host),
-                      mock.patch.object(cloud_gate_run, 'process_start',
+                      mock.patch.object(gate_request, 'process_start',
                                         return_value=Gone() if owner_ended else Started(holder.start_time)),
                       mock.patch.object(subprocess, 'run', side_effect=systemctl),
                       mock.patch.object(cloud_gate, 'start_reconcile_service') as start,
@@ -7452,7 +7452,7 @@ print('200', end='')
             try:
                 self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
                 sleep = mock.Mock(side_effect=pause)
-                with mock.patch.object(cloud_gate, 'time', wraps=time, sleep=sleep):
+                with mock.patch.object(cloud_gate_run, 'time', wraps=time, sleep=sleep):
                     second = run(other, dispatches['second'])
                 sleep.assert_called_once()
             finally:
@@ -7543,7 +7543,7 @@ print('200', end='')
             self.assertEqual(calls, ['cleanup', 'second cleanup'])
 
         sleep = mock.Mock(side_effect=pause)
-        with redirect_stderr(errors), mock.patch.object(cloud_gate, 'time', wraps=time, sleep=sleep):
+        with redirect_stderr(errors), mock.patch.object(cloud_gate_run, 'time', wraps=time, sleep=sleep):
             self.assertIsInstance(run(begin('after-cleanup'), reconcile), cloud_gate.CloudDeclined)
         sleep.assert_called_once()
         self.assertIn(f'{cloud_gate_run.gate_unit(folder)}: AWS cleanup is not confirmed. No cleanup receipt for {invocation}.',
