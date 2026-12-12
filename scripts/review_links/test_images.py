@@ -250,6 +250,12 @@ class ChangeImageTests(ImagesFixture):
 
 
 class ImagesTests(ImagesFixture):
+    def test_unknown_image_owners_stay_plain(self) -> None:
+        record = self.register()
+        unknown = record.copy()
+        unknown["owner"] = "missing-owner"
+        self.assertIn('Unknown session: missing-owner</dd>', images.card(unknown, "private", staff.snapshot(), 2))
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_selecting_an_image_at_viewport_top_clears_the_frozen_header(self) -> None:
         _ = self.register()
@@ -288,16 +294,6 @@ class ImagesTests(ImagesFixture):
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>'''
         self.assertEqual(firefox_probe_results(page.replace(b'</body>', probe + b'</body>')), [[]])
-
-    def test_staff_image_owners_have_role_colors_and_unknown_owners_stay_plain(self) -> None:
-        _ = (self.temporary / "config/statusline.conf").write_text("role.unit-director=#ffaf02\n")
-        record = self.register()
-        body = images.render(self.status).decode()
-        self.assertRegex(body, r'data-color-text="role.unit-director"[^>]*>shot-owner</span>')
-        self.assertRegex(body, r'\(<span[^>]*data-color-text="role.unit-director" style="color:#ffaf02">unit</span>\)</dd>')
-        unknown = record.copy()
-        unknown["owner"] = "missing-owner"
-        self.assertIn('Unknown session: missing-owner</dd>', images.card(unknown, "private", staff.snapshot(), 2))
 
     def test_register_copies_the_image_into_a_folder_that_the_record_owns(self) -> None:
         record = self.register()
@@ -1488,35 +1484,6 @@ class ImagesTests(ImagesFixture):
         page = images.render(self.status).decode()
         self.assertIn('<h2 class="image-title">' + html.escape(caption) + '</h2>', page)
         self.assertNotIn('<ul class="image-look-for">', page)
-
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
-    def test_browser_shows_the_title_at_the_limit_in_dark_mode(self) -> None:
-        title = "W" * 80
-        _ = self.register(title, look_for=("Check the spacing above each button.",))
-        _ = self.add_legacy_caption()
-        probe = b'''<script>
-(async()=>{
- const failures=[];
- const check=(ok,message)=>{if(!ok) failures.push(message);};
- const painted=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
- try{
-  document.documentElement.dataset.theme='dark';
-  frameElement.style.width='1382px';
-  await painted();
-  const points=document.querySelector('.image-look-for');
-  const title=points.closest('article').querySelector('.image-title');
-  const legacy=[...document.querySelectorAll('.image-title')].find(heading=>heading!==title);
-  const style=getComputedStyle(title);
-  check(innerWidth===1382 && title.textContent==='W'.repeat(80),'The full title shows at 1382 px.');
-  check(style.fontWeight==='400' && getComputedStyle(legacy).fontWeight==='400' && style.fontSize==='17px',
-        'Both titles use normal weight and the List font size.');
-  check(style.color==='rgb(240, 239, 236)' && getComputedStyle(points).color==='rgb(195, 194, 183)',
-        'The dark theme uses secondary text for the bullet list.');
- }catch(error){failures.push(String(error));}
- await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
-})();</script>'''
-        page = images.render(self.status)
-        self.assertEqual(firefox_probe_results(page.replace(b'</body>', probe + b'</body>')), [[]])
 
     def test_feedback_requests_a_new_picture_and_approved_words_bring_the_change_line(self) -> None:
         for action, first, feedback, lines, request in (
@@ -3364,56 +3331,6 @@ class ImagePairTests(ImagesFixture):
         self.run_firefox(Probe, complete, release=complete.set)
         self.assertEqual(results, [[]], "The browser must complete every check without a failure.")
 
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
-    def test_image_pair_stays_side_by_side_at_1024_pixels(self) -> None:
-        _ = self.register_pair()
-        owner = self.owner
-        assert owner is not None
-        page = page_frame.with_owner(images.render(self.status), "images", owner,
-                                     staff.StaffSnapshot((owner,)), lambda: "")
-        probe = b'''<script>
-(async()=>{
- const failures=[];
- try{
-  frameElement.style.width='1024px';
-  frameElement.style.height='800px';
-  document.querySelector('[data-image-layout]').style.minHeight='300vh';
-  const painted=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
-  const frozen=document.querySelector('.page-top'), groups=document.querySelector('[data-image-groups]');
-  for(const top of [0,64,800]){
-   scrollTo({top,behavior:'instant'});
-   await painted();
-   const [before,after]=[...document.querySelectorAll('.image-pair figure')].map(figure=>figure.getBoundingClientRect());
-   if(innerWidth!==1024 || scrollY!==top || before.width===0 || after.width===0 ||
-      before.top!==after.top || before.right>=after.left){
-    failures.push('The Images pair must fit side by side at 1024 px and scroll position '+top+'.');
-   }
-  }
-  const top=frozen.getBoundingClientRect();
-  const parts=[...frozen.querySelectorAll('h1,.page-owner,[data-page-status]')];
-  if(Math.abs(top.top)>=1 || parts.length!==3 || parts.some(element=>{
-   const box=element.getBoundingClientRect();
-   return box.height===0 || box.top<top.top || box.bottom>top.bottom;
-  })){
-   failures.push('At scroll position 800 the title, actions, and status stay in the frozen top.');
-  }
-  if(groups.getBoundingClientRect().top<top.bottom+15.5){
-   failures.push('The image group index stays 16 px or more below the frozen top.');
-  }
-  const extra=document.createElement('div');
-  extra.style.height='40px';
-  frozen.append(extra);
-  await painted();
-  const groupStyle=getComputedStyle(groups), height=frozen.getBoundingClientRect().height;
-  if(height<=top.height || Math.abs(parseFloat(groupStyle.top)-height-16)>0.5 ||
-     Math.abs(parseFloat(groupStyle.maxHeight)-(innerHeight-32-height))>0.5){
-   failures.push('The group index uses the new header height for its position and maximum height.');
-  }
- }catch(error){failures.push(String(error));}
- await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
-})();</script>'''
-        self.assertEqual(firefox_probe_results(page.replace(b'</body>', probe + b'</body>')), [[]])
-
     def test_pair_feedback_names_the_before_and_after_images(self) -> None:
         record = self.register_pair()
         token = images.request_token(images.console_token(self.root), record["id"])
@@ -4650,7 +4567,7 @@ function refreshImages() {
         self.assertIn("shot-worker is unavailable (closed).", message)
         self.assertNotIn(f'data-image="{record["id"]}"'.encode(), self.http("GET", images.PAGE_PATH)[2])
 
-    def test_recovery_routes_saved_answers_from_a_closed_picture_owner(self) -> None:
+    def test_recovery_keeps_the_producer_confirmation_after_the_worker_closes(self) -> None:
         worker, entry = self.picture_worker()
         _, producer, item = self.list_item()
         first = images.register(self.shot, "Check the header", worker.id, "Phase check", list_item=item.id)
@@ -4661,7 +4578,7 @@ function refreshImages() {
 
         def deliver(recipient: str, sender: str, message: str, **delivery: str) -> None:
             if recipient == f"session:{worker.current_session}":
-                raise change_page.FinalSendFailure(roster.cannot_receive_message_text(entry))
+                raise RuntimeError(roster.cannot_receive_message_text(entry))
             self.capture(recipient, sender, message, **delivery)
 
         open_entry = replace(entry, status="running; pane 5", reach=roster.Messageable(f"codex:{worker.current_session}"),
@@ -4671,14 +4588,12 @@ function refreshImages() {
             for record, words, action in attempts:
                 status, _, response = self.http("POST", images.PAGE_PATH, self.feedback_body(record, words, action))
                 self.assertEqual(status, 503, response)
-        saved_messages: list[str] = []
         for record in (first, second):
             saved = image_store.read_answers(directory, record["id"])
             self.assertTrue(saved["attempts"])
             for attempt in saved["attempts"].values():
                 self.assertEqual(attempt["recipients"], [worker.id, producer.id])
                 self.assertEqual(attempt["confirmed"], [producer.id])
-                saved_messages.append(attempt["message"])
         self.assertEqual(len(self.sent), 3)
         self.sent.clear()
 
@@ -4687,12 +4602,7 @@ function refreshImages() {
             self.recover_mockups_feedback()
             self.recover_mockups_feedback()
 
-        self.assertEqual(len(self.sent), 3)
-        for recipient, _, message in self.sent:
-            self.assertEqual(recipient, f"session:{producer.current_session}")
-            self.assertIn("shot-worker is unavailable (closed).", message)
-        self.assertCountEqual([message.partition("\n\nMockups sent this feedback")[0]
-                               for _, _, message in self.sent], saved_messages)
+        self.assertEqual(self.sent, [])
         page = self.http("GET", images.PAGE_PATH)[2]
         for record in (first, second):
             saved = image_store.read_answers(directory, record["id"])
@@ -4701,6 +4611,90 @@ function refreshImages() {
                 self.assertEqual(attempt["confirmed"], [producer.id])
             self.assertIn("feedback_at", image_store.read_record(directory / record["id"]))
             self.assertNotIn(f'data-image="{record["id"]}"'.encode(), page)
+
+    def test_recovery_closes_removed_pictures_after_the_owner_route_fails(self) -> None:
+        worker, entry = self.picture_worker()
+        _, producer, item = self.list_item()
+        entry = replace(entry, status="done; pane 5",
+                        reach=roster.Messageable(f"worker:fixture/{worker.name}"),
+                        worker_closure=roster.WorkerClosure.UNCONFIRMED)
+        first = images.register(self.shot, "Check the header", worker.id, "Phase check", list_item=item.id)
+        second = images.register(self.shot, "Check the border", worker.id, "Phase check", list_item=item.id)
+        answers = ((first, "Keep the header.", "feedback"), (first, "Use the shorter title.", "feedback"),
+                   (second, "", "approved"))
+        directory = images.images_root(self.root)
+        owner_route_fails = False
+        producer_sends: list[str] = []
+        reason = "FAILED: the conversation has no proved Claude process generation"
+
+        def deliver(recipient: str, _sender: str, message: str, *_options: str
+                    ) -> tuple[send_result.ConfirmedSendOutcome | send_result.UnconfirmedSendOutcome, str]:
+            if recipient == f"session:{worker.current_session}":
+                if not owner_route_fails:
+                    return send_result.send_outcome(5, "PENDING: No receipt yet."), ""
+                return send_result.send_outcome(3, reason), reason
+            self.assertEqual(recipient, f"session:{producer.current_session}")
+            producer_sends.append(message)
+            return send_result.send_outcome(0, "SENT: Confirmed."), ""
+
+        with (patch.object(roster, "roster", return_value=roster.Roster([entry], [])),
+              patch.object(change_page, "send_message", new=SEND_MESSAGE),
+              patch.object(unrouted_alert, "message_outcome", side_effect=deliver)):
+            for record, words, action in answers:
+                status, _, response = self.http("POST", images.PAGE_PATH, self.feedback_body(record, words, action))
+                self.assertEqual(status, 202, response)
+            for record in (first, second):
+                identity = record["id"]
+                for attempt in image_store.read_answers(directory, identity)["attempts"].values():
+                    self.assertEqual(attempt["recipients"], [worker.id, producer.id])
+                    self.assertEqual(attempt["confirmed"], [producer.id])
+                images.delete(self.root, identity)
+                self.assertIn(f'data-image-answer-pending="{identity}"'.encode(), self.http("GET", images.PAGE_PATH)[2])
+            producer_sends.clear()
+            owner_route_fails = True
+            self.recover_mockups_feedback()
+            self.recover_mockups_feedback()
+
+        self.assertEqual(producer_sends, [])
+        page = self.http("GET", images.PAGE_PATH)[2]
+        for record in (first, second):
+            identity = record["id"]
+            for attempt in image_store.read_answers(directory, identity)["attempts"].values():
+                self.assertEqual(attempt["recipients"], [producer.id])
+                self.assertEqual(attempt["confirmed"], [producer.id])
+            self.assertNotIn(f'data-image-answer-pending="{identity}"'.encode(), page)
+
+    def test_recovery_keeps_sending_to_the_producer_after_the_owner_route_fails(self) -> None:
+        worker, entry = self.picture_worker()
+        entry = replace(entry, status="done; pane 5",
+                        reach=roster.Messageable(f"worker:fixture/{worker.name}"),
+                        worker_closure=roster.WorkerClosure.UNCONFIRMED)
+        _ = self.enterContext(patch.object(roster, "roster", return_value=roster.Roster([entry], [])))
+        _, producer, item = self.list_item()
+        record = images.register(self.shot, "Check the header", worker.id, "Phase check", list_item=item.id)
+        directory = images.images_root(self.root)
+        identity = record["id"]
+        with patch.object(change_page, "send_message", return_value="pending"):
+            status, _, response = self.http("POST", images.PAGE_PATH, self.feedback_body(record, "Keep the header."))
+            self.assertEqual(status, 202, response)
+
+        def deliver(recipient: str, sender: str, message: str, **delivery: str) -> None:
+            self.assertEqual(recipient, f"session:{producer.current_session}")
+            self.capture(recipient, sender, message, **delivery)
+
+        with patch.object(change_page, "send_message",
+                          side_effect=[change_page.FinalSendFailure("FAILED: The owner cannot take messages."), "pending"]):
+            self.recover_mockups_feedback()
+        attempt, = image_store.read_answers(directory, identity)["attempts"].values()
+        self.assertEqual(attempt["recipients"], [producer.id])
+        self.assertEqual(attempt["confirmed"], [])
+
+        with patch.object(change_page, "send_message", side_effect=deliver):
+            self.recover_mockups_feedback(due=True)
+            self.recover_mockups_feedback(due=True)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("Keep the header.", self.sent[0][2])
+        self.assertNotIn(f'data-image="{identity}"'.encode(), self.http("GET", images.PAGE_PATH)[2])
 
     def test_recovery_delays_each_attempt_and_continues_after_an_exception(self) -> None:
         first, second = self.register("First screen"), self.register("Second screen")

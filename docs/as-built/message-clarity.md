@@ -185,7 +185,11 @@ A submission whose owner process is still alive stays pending.
 An urgent message joins a saved group only when the group can go at once.
 Otherwise the urgent message goes alone at once, and the group stays for its next release.
 The conversation lock for a staff recipient waits at most the delivery timeout.
-Then the message goes to the recipient's queue with the result "queued", and the recipient reads it at its next turn.
+Then the message goes to the recipient's staff queue with the result "queued".
+Nothing sends a queued message to an idle Claude session, and a later send does not carry it.
+A Claude session reads its queue only when it runs `send.py pending`, for example after a restart or a compaction.
+The unit director Stop hook refuses the stop while a queued message waits, but its reason does not name the queue.
+A Codex session reads its queue in the `codex-queue-drain.py` hook at session start and after each tool.
 A group release or a pause message has its own store, so its send fails with the reason.
 An early timer schedules the current release time when necessary.
 An early director callback returns after it schedules the later release.

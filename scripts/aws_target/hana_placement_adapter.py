@@ -410,7 +410,7 @@ def read_gpu_evidence(transport: HanaGpuNextestTransport, key: placement.HostEvi
         policy = placement.FixedExclusion(GPU_COMMAND_REQUIRED)
     if (not isinstance(request.constraints.selection, placement.PinnedHost)
             or request.constraints.selection.target != destination.target):
-        policy = placement.FixedExclusion('This target requires --target hana-gpu')
+        policy = placement.FixedExclusion("This target requires a producer's hana-gpu permission")
     generation = gpu_command_generation(key.command)
     paths = claim_state.state_paths(destination.target)
     adopted: list[placement.AdoptedProviderClaim] = []
