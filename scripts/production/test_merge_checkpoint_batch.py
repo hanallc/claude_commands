@@ -383,6 +383,22 @@ print("still waiting for memory: src/alpha.txt", file=sys.stderr, flush=True)
                     self.assertIn(f"{beta_review} has no `## To review` section", result.stdout)
                     self.assertEqual(result.stdout.count("main did not move"), 2, result.stdout)
                     continue
+                if outcome == "second directory sync fails":
+                    # List 2467 rule 1 (astra P1-6): rows of an unconfirmed list write can lack their item links,
+                    # so the run fails. The merges are on main, and the next merge run binds the rows.
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    _ = self.assert_landed(start, [first, second])
+                    self.assertIn(f"change review: failed — {beta_review}: durability unconfirmed", result.stdout)
+                    self.assertIn("fixture directory sync failed", result.stdout)
+                    self.assertNotIn(f"{beta_review} not written", result.stdout)
+                    lines = [line for line in result.stdout.splitlines() if "row(s) added to" in line]
+                    self.assertEqual(len(lines), 2, result.stdout)
+                    for path, change in ((review, "Alpha changes"), (beta_review, "Beta changes")):
+                        self.assertTrue(any(f"1 row(s) added to {path}; | C1 | {change} |" in line for line in lines), lines)
+                    for unit in ("alpha", "beta"):
+                        self.assertIn(f"send {unit}: phase 2 (", result.stdout)
+                    self.assertEqual(result.stdout.count("nothing to resend: the merge is on main"), 2, result.stdout)
+                    continue
                 if push_failed:
                     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                     self.assertEqual(self.showrunner_state(), showrunner)
@@ -434,11 +450,7 @@ print("still waiting for memory: src/alpha.txt", file=sys.stderr, flush=True)
                         self.assertIn(f" · {merges[1][:9]} |", beta_review.read_text(), result.stdout + result.stderr)
                     self.assertIn("alpha phase 2", self.log.read_text())
                     self.assertIn("beta phase 2", beta_log.read_text())
-                    if outcome == "second directory sync fails":
-                        self.assertIn(f"change review: warning — {beta_review}: durability unconfirmed", result.stdout)
-                        self.assertIn("fixture directory sync failed", result.stdout)
-                        self.assertNotIn(f"{beta_review} not written", result.stdout)
-                    if outcome in ("separate lists", "second directory sync fails"):
+                    if outcome == "separate lists":
                         lines = [line for line in result.stdout.splitlines() if "row(s) added to" in line]
                         self.assertEqual(len(lines), 2, result.stdout)
                         for path, change in ((review, "Alpha changes"), (beta_review, "Beta changes")):
