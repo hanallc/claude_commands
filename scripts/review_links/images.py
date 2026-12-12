@@ -199,7 +199,8 @@ def _prepare_caption_rewrite(draft: ConsoleDraft, limit: int) -> ConsoleDraft:
 def register(image: Path, title: str, owner: staff.StaffId, subject: str,
              *, look_for: tuple[str, ...] = (), before: Path | None = None,
              list_item: str | None = None, two_halves: bool = False,
-             sequence: tuple[tuple[Path, str], ...] = ()) -> image_store.ImageRecord:
+             sequence: tuple[tuple[Path, str], ...] = (),
+             review_brief: image_store.ImageReviewBrief | None = None) -> image_store.ImageRecord:
     """Register one image, a before and after pair, or a named sequence for its staff owner.
 
     A sequence names every image in order, and image is its first image.
@@ -234,7 +235,7 @@ def register(image: Path, title: str, owner: staff.StaffId, subject: str,
     with record_store.list_destination_lock() if list_item is not None else nullcontext():
         keeper = the_list.image_list_keeper(list_item) if list_item is not None else None
         record = image_store.register_file(image, directory, caption.title, str(owner), subject, look_for=caption.look_for, before=before,
-                                           list_item=list_item, list_keeper=keeper, sequence=sequence)
+                                           list_item=list_item, list_keeper=keeper, sequence=sequence, review_brief=review_brief)
     console_text.clear_refusal(key)
     return record
 
@@ -493,11 +494,30 @@ def _answer_form(identity: str, token: str, round_id: str, feedback_rows: int, *
             + routes + '<span role="status" data-image-status hidden></span></form>')
 
 
-def _card_heading(record: image_store.ImageHeading) -> str:
+def _card_heading(record: image_store.ImageHeading, brief: str = "") -> str:
     title = html.escape(record["title"])
     lines = "".join(f"<li>{html.escape(line)}</li>" for line in record["look_for"])
     look_for = f'<ul class="image-look-for">{lines}</ul>' if lines else ""
-    return f'<h2 class="image-title">{title}</h2>{look_for}'
+    style = " image-title-with-brief" if brief else ""
+    return f'<h2 class="image-title{style}">{title}</h2>{brief}{look_for}'
+
+
+def _card_brief(record: image_store.ImageRecord, item: ImageListEntry) -> str:
+    brief = record.get("review_brief", {})
+    answers = "".join(
+        f"<div><dt>{label}</dt><dd>{html.escape(answer)}</dd></div>"
+        for label, answer in (("What is this for?", brief.get("purpose")),
+                              ("What changes?", brief.get("changes")),
+                              ("What do you decide?", brief.get("decision")))
+        if answer
+    )
+    if not answers:
+        return ""
+    item_line = ""
+    if "list_item" in record:
+        title = f" · {html.escape(item.title)}" if isinstance(item, the_list.ListItem) else ""
+        item_line = f'<p class="image-list-item">List {html.escape(record["list_item"][1:])}{title}</p>'
+    return f'{item_line}<dl class="image-review-brief">{answers}</dl>'
 
 
 def card(record: image_store.ImageRecord, token: str, members: staff.StaffSnapshot, feedback_rows: int,
@@ -517,11 +537,14 @@ def card(record: image_store.ImageRecord, token: str, members: staff.StaffSnapsh
     member = members.by_id(staff.StaffId(record["owner"]))
     shown_owner = (names.html(record["owner"], name) + f" ({names.role_label(member.kind, member.kind)})"
                    if member is not None else html.escape(owner))
+    item: ImageListEntry = ImageListReading.UNLINKED
+    if "list_item" in record and (not linked_picture or record.get("review_brief")):
+        item = (list_records or ImageListRecords()).read(record, record["list_item"])
     actions = ""
     if not linked_picture:
         receiver = change_browser.receiver_names(members, (staff.StaffId(record["owner"]),))
         image_token = request_token(token, record["id"])
-        answer_receiver, routes = image_answer_controls(record, members, directory, list_records,
+        answer_receiver, routes = image_answer_controls(record, members, directory, item,
                                                        image_token, confirmed)
         actions = _answer_form(record["id"], image_token, feedback_round(answered_question_ids(record)), feedback_rows,
                                receiver=answer_receiver, question_receiver=receiver, routes=routes,
@@ -539,7 +562,8 @@ def card(record: image_store.ImageRecord, token: str, members: staff.StaffSnapsh
         details = '<div data-linked-picture-details>' + details + '</div>'
     return (f'<article id="image-{record["id"]}"{' class="pair"' if pair else ''} data-image="{record["id"]}" '
             + f'data-owner="{html.escape(record["owner"], quote=True)}" data-owner-name="{html.escape(name, quote=True)}"'
-            + f'{linked}{removed}>' + _card_heading(record) + details + actions + removed_attempts + '</article>')
+            + f'{linked}{removed}>' + _card_heading(record, _card_brief(record, item))
+            + details + actions + removed_attempts + '</article>')
 
 
 def _linked_image_keeper(record: image_store.ImageReference, identity: str) -> staff.StaffId:
@@ -549,6 +573,9 @@ def _linked_image_keeper(record: image_store.ImageReference, identity: str) -> s
 class ImageListReading(Enum):
     UNLINKED = "the picture has no List link"
     UNAVAILABLE = "the linked List record is unreadable"
+
+
+type ImageListEntry = the_list.ListItem | ImageListReading
 
 
 class ImageListRecords:
@@ -612,13 +639,11 @@ class ImageAnswerRoute:
 
 
 def image_answer_controls(record: image_store.ImageRecord, members: staff.StaffSnapshot,
-                          directory: Path | None, list_records: ImageListRecords | None,
+                          directory: Path | None, item: ImageListEntry,
                           image_token: str, confirmed: ConfirmedDrafts | None
                           ) -> tuple[page_frame.SendReceiver, str]:
     """Render the current route and the pending recipients of saved answers."""
     owner = staff.StaffId(record["owner"])
-    item = ((list_records or ImageListRecords()).read(record, record["list_item"]) if "list_item" in record
-            else ImageListReading.UNLINKED)
     producer = item.producer if isinstance(item, the_list.ListItem) else owner
     if directory is None and item is ImageListReading.UNLINKED:
         return change_browser.receiver_names(members, (owner,)), ""
@@ -794,7 +819,8 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
                     waiting.append(identity)
                 else:
                     if identity == linked_destination:
-                        cards.append(card(record, token, members, rows, names, linked_picture=True))
+                        cards.append(card(record, token, members, rows, names, linked_picture=True,
+                                          list_records=list_records))
                     try:
                         saved = _image_answers(directory, record)
                     except (OSError, ValueError) as error:
@@ -812,7 +838,7 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
             if image_store.is_removed(folder):
                 record = image_store.read_record(folder)
                 pending = pending_answers.get(linked_destination)
-                cards.append(card(record, token, members, rows, names, linked_picture=True,
+                cards.append(card(record, token, members, rows, names, linked_picture=True, list_records=list_records,
                                   removed_attempts=pending.attempts if pending is not None else ""))
                 _ = pending_answers.pop(linked_destination, None)
         except (OSError, ValueError, TypeError, KeyError, RecursionError):
@@ -1274,6 +1300,14 @@ STYLE = "<style>" + page_frame.COUNTED_FOLD_STYLE + """[hidden]{display:none!imp
 .image-pair figure{margin:0}.image-pair figcaption{margin:0 0 6px;font-weight:600}
 @container (max-width:599px){.image-pair{grid-template-columns:minmax(0,1fr)}}
 .image-title{margin:0 0 8px;font:inherit;white-space:pre-line;overflow-wrap:anywhere}
+.image-title-with-brief{font-size:20px;line-height:1.3;font-weight:650}
+.image-list-item{margin:0 0 11px;color:var(--ink-2);font-size:14px;overflow-wrap:anywhere}
+.image-review-brief{display:grid;gap:5px;margin:0 0 14px;padding:10px 12px;border:1px solid var(--line);
+border-radius:6px;background:var(--card);font-size:14px;line-height:1.4;overflow-wrap:anywhere}
+.image-review-brief>div{display:grid;grid-template-columns:152px minmax(0,1fr);gap:8px}
+.image-review-brief dt{font-weight:600}
+.image-review-brief dd{margin:0;color:var(--ink-2);white-space:pre-line}
+@container (max-width:525px){.image-review-brief>div{grid-template-columns:1fr;gap:0}}
 .image-look-for{margin:0 0 12px;padding-inline-start:1.4em;color:var(--ink-2);font-size:.9rem}
 .image-details{display:grid;grid-template-columns:max-content 1fr;column-gap:1ch;margin:0 0 12px;font:14px/1.45 ui-monospace,monospace;opacity:.8}
 .image-details dt{white-space:pre}.image-details dd{margin:0}
@@ -1882,7 +1916,10 @@ def main(arguments: list[str]) -> int:
     _ = add.add_argument("--two-halves", action="store_true", help="the image shows two halves in one file")
     _ = add.add_argument("--before", type=Path, help="the before image of a pair; give --after with it")
     _ = add.add_argument("--after", type=Path, help="the after image of a pair; give --before with it")
-    _ = add.add_argument("--title", required=True, help="a short title on one line")
+    _ = add.add_argument("--title", required=True, help="the action and its result on one line")
+    _ = add.add_argument("--purpose", default="", help="answer to What is this for?")
+    _ = add.add_argument("--changes", default="", help="answer to What changes?")
+    _ = add.add_argument("--decision", default="", help="answer to What do you decide?")
     _ = add.add_argument("--look-for", action="append", default=[], help="one point to check; repeat for each point")
     _ = add.add_argument("--owner", required=True, help="the staff id that owns the image")
     subject = add.add_mutually_exclusive_group(required=True)
@@ -1917,7 +1954,9 @@ def main(arguments: list[str]) -> int:
                               f"Change {change}" if change is not None else f"Phase {phase}",
                               look_for=tuple(cast(list[str], args.look_for)), before=before,
                               list_item=cast(str | None, args.list_item), two_halves=cast(bool, args.two_halves),
-                              sequence=sequence)
+                              sequence=sequence, review_brief={"purpose": cast(str, args.purpose),
+                                                               "changes": cast(str, args.changes),
+                                                               "decision": cast(str, args.decision)})
             replaced = replace_older_copies(review_link.review_root().resolve(), record)
             origin = f"http://{review_link.link_host()}:{conf.read('review_links').whole('server_port')}"
             print(f"registered {record['id']}: "

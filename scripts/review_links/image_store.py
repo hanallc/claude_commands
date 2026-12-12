@@ -54,6 +54,12 @@ class ImageHeading(TypedDict):
     look_for: list[str]
 
 
+class ImageReviewBrief(TypedDict, total=False):
+    purpose: str
+    changes: str
+    decision: str
+
+
 class SequenceImage(TypedDict):
     file: str
     name: str
@@ -62,6 +68,7 @@ class SequenceImage(TypedDict):
 class ImageRecord(ImageReference, ImageHeading):
     file: str
     subject: str
+    review_brief: NotRequired[ImageReviewBrief]
     # A pair keeps its second image in file and its first image here.
     before: NotRequired[str]
     # A sequence keeps each image and its name in order; file names the first image for older services.
@@ -166,6 +173,17 @@ def _image_heading(title: object, lines: object, identity: str) -> ImageHeading:
             or not all(isinstance(line, str) for line in cast(list[object], lines))):
         raise ValueError(f"{identity}: invalid image title or look-for points")
     return {"title": title, "look_for": cast(list[str], lines)}
+
+
+def _review_brief(value: object) -> ImageReviewBrief:
+    brief: ImageReviewBrief = {}
+    if isinstance(value, dict):
+        fields = cast(dict[str, object], value)
+        for key in ("purpose", "changes", "decision"):
+            answer = fields.get(key)
+            if isinstance(answer, str) and (answer := answer.strip()):
+                brief[key] = answer
+    return brief
 
 
 def read_answers(directory: Path, identity: str) -> ImageAnswers:
@@ -303,6 +321,8 @@ def read_record(folder: Path) -> ImageRecord:
         raise ValueError(f"{folder.name}: invalid image record")
     record: ImageRecord = {**image_reference(fields, folder.name), "file": file, "subject": subject,
                            **_image_heading(title, fields.get("look_for", []), folder.name)}
+    if brief := _review_brief(fields.get("review_brief")):
+        record["review_brief"] = brief
     for key in ("before", "feedback_at"):
         value = fields.get(key)
         if value is not None and not isinstance(value, str):
@@ -381,7 +401,8 @@ class ImageQuestionStore:
 def register_file(image: Path, folder: Path, title: str = "", owner: str = "", subject: str = "",
                   *, look_for: tuple[str, ...] = (), before: Path | None = None, identity: str = "",
                   private: bool = False, list_item: str | None = None, list_keeper: str | None = None,
-                  sequence: tuple[tuple[Path, str], ...] = ()) -> ImageRecord:
+                  sequence: tuple[tuple[Path, str], ...] = (),
+                  review_brief: ImageReviewBrief | None = None) -> ImageRecord:
     """Publish one image, a pair or a sequence with one record and one atomic folder rename.
 
     A sequence names every image and its name in order, and image is its first image.
@@ -413,6 +434,8 @@ def register_file(image: Path, folder: Path, title: str = "", owner: str = "", s
         record: ImageRecord = {"id": identity, "file": files[sources[0 if sequence else -1][0]],
                                "title": title.strip(), "look_for": list(look_for), "owner": owner, "subject": subject,
                                "registered_at": datetime.now(UTC).isoformat(timespec="seconds")}
+        if brief := _review_brief(review_brief):
+            record["review_brief"] = brief
         if "before" in files:
             record["before"] = files["before"]
         if sequence:

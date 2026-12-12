@@ -15,21 +15,27 @@ Check the light mode and phone width yourself when the change needs them.
 
 ## Steps
 
-1. Write a short, single-line title that says what the image shows.
-   Add one `--look-for` for each point the user needs to check.
-   File the before and after shots of a change as one pair.
-   File the shots of a workflow as one sequence, in order.
-2. Set `staff_id` to the `id` in your staff row.
+1. Write one short title that names the action and its result.
+2. Answer **What is this for?** with `--purpose`.
+3. Answer **What changes?** with `--changes`.
+4. Answer **What do you decide?** with `--decision`.
+5. Set `staff_id` to the `id` in your staff row.
    `~/.claude/scripts/lib/py ~/.claude/scripts/production/staff.py get <your worktree path>` prints the row.
-3. Register the image, pair or sequence.
+6. Register the image, pair or sequence.
    ```sh
    ~/.claude/scripts/lib/py ~/.claude/scripts/review_links/images.py register \
-     --before before.png --after after.png --title "Review filter layout" \
-     --look-for "The owner filter is below State." --owner "$staff_id" --change sdlc/C12
+     --before before.png --after after.png \
+     --title "Filter Review by owner to find the cards you need" \
+     --purpose "Find the cards for one owner." \
+     --changes "The Owner filter appears below State." \
+     --decision "Approve the position of the Owner filter." \
+     --owner "$staff_id" --change sdlc/C12
    ```
    - Use `--image PATH` for a single image.
+   - Use `--before PATH --after PATH` to show the same view before and after a change.
    - Add `--two-halves` when one file contains two halves other than a before and after pair.
    - For a sequence, give `--image PATH --name "NAME"` for each image, in order. The user moves between them with the arrow keys.
+   - Add one `--look-for` for each additional point the user needs to check.
    - The command checks the title and look-for points before it copies the image.
    - On a narrow window, a pair shows the before image above the after image.
    - Use `--list-item L<n>` to link the picture to a List item.
@@ -39,7 +45,7 @@ Check the light mode and phone width yourself when the change needs them.
    - Use `--change` for a change review row. Use `--phase` for phase work.
    - The command accepts `.png`, `.jpg`, `.jpeg`, `.gif` and `.webp` files.
    - It copies the images, so you can delete the source files after it prints `registered`.
-4. Give the user the `Image link:` that the command prints for each image, pair or sequence. Write it as the full URL in plain text, never as a Markdown link or a wikilink.
+7. Give the user the full URL that the command prints as `Image link:`.
    It opens the Mockups page at that image.
    In a notice to a showrunner, give the same links and the image ids.
 
