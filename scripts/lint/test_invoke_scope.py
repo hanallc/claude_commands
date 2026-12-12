@@ -518,6 +518,27 @@ buildlog_sample_anon "$1" "$2" "$$"
             self.assertEqual(list(root.glob("*.peak.cgroup")), [])
 
 
+    def test_a_step_with_a_unit_runs_as_that_transient_unit(self) -> None:
+        # List 2681: the queue reads the status of a lint step from this unit, not from the caller.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shell = (
+                'BUILDLOG_UNIT_SH=wrapper; BUILDLOG_PEAK="$TMPDIR/step.peak"; '
+                'BUILDLOG_STEP_UNIT=build-step-fixture.service; export STEP_FIXTURE_VALUE=imported; '
+                'systemd-run() { printf "%s\\n" "$@" > "$TMPDIR/unit-argv"; '
+                'while [[ "$1" != -- ]]; do shift; done; shift 5; : > "$BUILDLOG_PEAK"; "$@"; }; '
+                'buildlog_exec sh -c \'exit 7\''
+            )
+            result = BuildAdmissionTests(methodName="runTest").run_invoke(root, shell, [])
+            self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
+            argv = (root / "unit-argv").read_text().splitlines()
+            options, command = argv[:argv.index("--")], argv[argv.index("--") + 1:]
+            for option in ("--user", "--pipe", "--wait", "--unit=build-step-fixture.service", "RemainAfterExit=yes"):
+                self.assertIn(option, options)
+            self.assertIn("STEP_FIXTURE_VALUE", options, "the unit takes the caller's environment")
+            self.assertEqual(command, ["/bin/sh", "-c", "wrapper", str(root / "step.peak"), "sh", "-c", "exit 7"])
+
+
 @dataclass(frozen=True)
 class SweepRun:
     events: str
