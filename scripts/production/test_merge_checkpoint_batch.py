@@ -1790,7 +1790,9 @@ if "--validate-only" in args:
 
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), green)
         self.assertEqual(self.git("rev-parse", "HEAD"), start)
-        result = self.invoke(["--production", "example", "--batch", str(batch)])
+        # The recovered group reloads its code with exec, so it runs in its own process.
+        result = subprocess.run(command, cwd=self.checkout, env=self.env, capture_output=True, text=True,
+                                check=False, timeout=TEST_HANG_GUARD_SECS)
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
