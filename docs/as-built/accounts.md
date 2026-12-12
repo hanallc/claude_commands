@@ -1160,8 +1160,10 @@ After it, the target must have more than 0% left of all models; a group with Fab
 The watcher reads the target again after a passed reset, as for a percent entry.
 A blocked reset entry stays queued, and each pass tries it again with no limit.
 The move gives `<target> reset` as its reason.
+If Claude reports `hit your weekly limit` on the selected account, the first percent entry is due immediately.
+The watcher skips the source reading and its hold, keeps the target checks, and records no wait for that session.
 For a Fable threshold, the watcher checks the Fable weekly percent left on both accounts.
-If the source reading is unavailable, it reports `cannot read the Fable weekly window` and leaves the entry queued.
+Without the weekly limit, an unavailable Fable source reading leaves the entry queued and reports `cannot read the Fable weekly window`.
 The **now** choice starts the hand group move and leaves the next-move log unchanged.
 The page checks active moves before launch.
 The role-map authority takes the same group claim for console, terminal, and watcher selections.
