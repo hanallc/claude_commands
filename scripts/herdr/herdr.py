@@ -39,7 +39,6 @@ import math
 import sys
 import time
 from contextlib import contextmanager, nullcontext, suppress
-from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from threading import Lock, RLock
 from functools import cache, cached_property
@@ -2012,18 +2011,13 @@ class Herdr:
                 panes = [pane for pane in panes if self._pane_evidence_key(pane) not in run.sessions]
         ids = [json_text(pane.get("pane_id"), "pane id") for pane in panes]
         missing = [pane for pane in ids if (self.session, ("pane", "process-info", "--pane", pane)) not in observed.replies]
-        if not missing:
-            return
-
-        def read(pane: str) -> tuple[str, dict[str, object]]:
+        for pane in missing:
             try:
-                return pane, self.socket_request("pane.process_info", pane_id=pane)
+                reply = self.socket_request("pane.process_info", pane_id=pane)
             except (OSError, HerdrFailure):
-                return pane, {}
-        with ThreadPoolExecutor(max_workers=min(16, len(missing))) as pool:
-            for pane, reply in pool.map(read, missing):
-                if reply:
-                    observed.replies[self.session, ("pane", "process-info", "--pane", pane)] = reply
+                continue
+            if reply:
+                observed.replies[self.session, ("pane", "process-info", "--pane", pane)] = reply
 
     def socket_request(self, method: str, **params: object) -> dict[str, object]:
         """Send one request to this session's socket."""
