@@ -3157,15 +3157,20 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         """Refuse a fresh title or let a pending draft recover its saved item."""
         if "page_capture" in fields or "discard_capture" in fields:
             return None
+        notice = fields.get("notice")
+        if not isinstance(notice, dict):
+            return None
+        notice_fields = cast(dict[str, object], notice)
+        if notice_fields.get("from_command") is not True:
+            return None
         kind = fields.get("kind")
         list_title = (new_item_dialog.is_list_submission_page(fields.get("page"))
                       or fields.get("page_recipient") == new_item_dialog.PageRecipient.PRODUCER
                       or kind in (new_item_dialog.SubmissionKind.BUG, new_item_dialog.SubmissionKind.INVESTIGATION,
                                   *new_item_dialog.LIST_KINDS))
         if list_title and isinstance(words := fields.get("words"), str):
-            notice = fields.get("notice")
-            if (kind == new_item_dialog.SubmissionKind.INVESTIGATION and isinstance(notice, dict)
-                    and cast(dict[str, object], notice).get("kind") == new_item.ItemType.EFFICIENCY):
+            if (kind == new_item_dialog.SubmissionKind.INVESTIGATION
+                    and notice_fields.get("kind") == new_item.ItemType.EFFICIENCY):
                 kind = new_item.ItemType.EFFICIENCY
             try:
                 new_item.require_submitted_title(words, kind)
@@ -3384,10 +3389,18 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                                       or isinstance(details.capture_intent, new_item_dialog.DeferredCaptureIntent))
                 evidence_page = site if has_saved_evidence else ""
                 status = server.delivery_status
+                record = saved.record
+                list_filing = ((isinstance(record, investigation.Investigation) and record.belongs_on_list) or on_list
+                               or isinstance(request, new_item_dialog.NewItemRequest)
+                               and request.page_recipient == new_item_dialog.PageRecipient.PRODUCER)
+                notice = details.notice
+                delivery_words = saved.words
+                if list_filing and not (isinstance(notice, new_item_dialog.SubmissionNotice) and notice.from_command):
+                    delivery_words += "\n\n" + the_list.title_update_instruction()
                 with exclusive(review_submissions.image_folder(saved).parent / ".lock"):
                     try:
                         deliveries = review_actions.prepare_submission_deliveries(
-                            saved, saved.words, status, evidence_page=evidence_page, members=created.members,
+                            saved, delivery_words, status, evidence_page=evidence_page, members=created.members,
                             claims=claims)
                     except review_actions.SubmissionDeliveryPending:
                         deliveries = review_actions.SubmissionDeliveries()
@@ -3395,10 +3408,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     response["reply_owner"] = (
                         primary.page.saved["owner"] if isinstance(primary, change_page.MessageDelivery)
                         and isinstance(primary.page, change_page.ReviewMessagePage) else saved.owner)
-                    record = saved.record
-                    if ((isinstance(record, investigation.Investigation) and record.belongs_on_list) or on_list
-                            or isinstance(request, new_item_dialog.NewItemRequest)
-                            and request.page_recipient == new_item_dialog.PageRecipient.PRODUCER):
+                    if list_filing:
                         response.update(review_actions.submission_list_receipt(saved, created.members))
                 if pending or (main_request is not None and list_page_request
                                and isinstance(screenshot, new_item_dialog.PageScreenshot)):

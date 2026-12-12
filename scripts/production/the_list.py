@@ -2345,9 +2345,7 @@ def _validate_item_text(item: ListItem) -> None:
         _ = _field_text(value, name)
 
 
-def require_title(title: str) -> None:
-    """Check a title supplied for a new or changed item."""
-    settings = conf.read_or_repository("the_list", missing_keys_from_repository=True)
+def _require_title_length(title: str, settings: conf.ConfigRead) -> None:
     try:
         limit = settings.value("max_chars.title", conf.positive_whole, recover_invalid=False)
     except conf.Unusable as error:
@@ -2356,6 +2354,12 @@ def require_title(title: str) -> None:
         raise ListError(f"A title has {len(title)} characters. The limit is {limit}. "
                         + "A title states the work to do. A Bug title states the fix. "
                         + "An Enhancement title states the new ability. Put results and details in the status.")
+
+
+def require_title(title: str) -> None:
+    """Check a title supplied for a new or changed item."""
+    settings = conf.read_or_repository("the_list", missing_keys_from_repository=True)
+    _require_title_length(title, settings)
     verbs = {verb.strip().casefold() for verb in _title_setting(settings, "title.verbs").split(",") if verb.strip()}
     if not verbs:
         raise ListError(f"A title needs a valid title.verbs in {settings.source}.")
@@ -2378,6 +2382,18 @@ def _title_setting(settings: conf.ConfigRead, key: str) -> str:
     if not value:
         raise ListError(refusal)
     return value
+
+
+def title_update_instruction() -> str:
+    """Tell the recipient how to set the List title."""
+    instruction = ("Set the List title with `the_list.py update --title`. "
+                   + "Use a verb from `title.verbs` in `config/the_list.conf`.")
+    settings = conf.read_or_repository("the_list", missing_keys_from_repository=True)
+    try:
+        example = _title_setting(settings, "title.example")
+    except ListError:
+        return instruction + " Follow `title.example` in that file."
+    return instruction + f' Follow `title.example` ("{example}").'
 
 
 def _validate(item: ListItem) -> None:
@@ -8237,7 +8253,11 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
                 isinstance(entry.what, PageRequest) and entry.what.action == "edit-description" for entry in item.log):
             raise ListError("Nate saved this description in Studio. Only Nate can change it there.")
         if "title" in changes and changes["title"] != item.title:
-            require_title(changes["title"])
+            if isinstance(page_edit, PageRequest) and page_edit.action == "edit-title":
+                _require_title_length(changes["title"], conf.read_or_repository(
+                    "the_list", missing_keys_from_repository=True))
+            else:
+                require_title(changes["title"])
         state = changes.get("state", item.state)
         if state is ItemState.CLOSED and not type_only:
             raise ListError("use close to record closing words and a time")

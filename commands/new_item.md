@@ -19,7 +19,13 @@ If Send loses its reply, reopen New item in the same tab. Select Retry to recove
 
 ## Title
 
-A Bug or Enhancement has no title line. The List builds its title from the first line of the description.
+In the console New item dialog, enter your description in **Your words**.
+The List uses the first line with words for the title. The description stays in the item.
+For a Scheduled item, the List uses the first line of the instruction.
+The delivery notice tells the receiving producer to set the List title with `the_list.py update --title`.
+Use a verb from `title.verbs` and follow `title.example` in `config/the_list.conf`.
+
+In the CLI, a Bug or Enhancement has no title line. The List builds its title from the first line of the description.
 The List adds `Enhancement:` for an Enhancement. It cuts a long title at a word boundary when possible and adds an ellipsis within 120 characters.
 
 For the other types, start the title with an action verb that states the work to do.

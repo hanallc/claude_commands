@@ -29,7 +29,7 @@ The model can refuse each CLI List field once. The next save of that field can u
 The List keeps its character limits and fixed text checks.
 After model feedback, repeat `/new_item`, List `add`, or Change `add` with the same or revised words.
 For Change `add` with an explicit `--request-id`, keep that ID on the repeat.
-The model sees the first line as a title once. The saved item keeps nate's words.
+For CLI New item types that need a title, the model sees the first line as a title once.
 The shared Console text check allows one model refusal per draft. Use the feedback to edit the draft.
 The fixed text rules and length limits apply on each call. A successful save clears the refusal.
 Review answers use the saved item and exchange as the draft identity.
@@ -159,18 +159,14 @@ An unparked item appears under **Answers** until the user selects **Mark read** 
 Reading a linked change answer keeps the item state and saves no next-step notice.
 When a save fails with a refusal, the linked item dialog refreshes in place and keeps the draft.
 After a title conflict, the next save uses the current title as its starting value.
-A title states the work to do. A Bug title states the fix.
-An Enhancement title states the new ability. Put results and details in the status.
-The List checks new and changed titles against `max_chars.title`. The default limit is 200 characters.
-The first word of a new or changed title must be an action verb from `title.verbs` in `config/the_list.conf` (List 2761). The refusal names the rule and gives `title.example`. Stored titles are not rewritten. New item Bug and Enhancement titles come from nate's words and skip this check (List 2493).
-New item checks the first line with words before it creates a Review record.
-A List item from Review uses at most 120 characters from that line.
-A Scheduled item uses the instruction as its title.
-
-| Type | Bad title | Good title |
-| --- | --- | --- |
-| Bug | Bug: more than one start route exists for a Codex worker | Bug: allow only one start route for a Codex worker |
-| Enhancement | Enhancement: the List shows only open items | Enhancement: add a filter for closed List items |
+A title states the work to do. A Bug title states the fix. An Enhancement title states the new ability.
+CLI title checks use `title.verbs`, `title.example`, and `max_chars.title` in `config/the_list.conf` (List 2761).
+The first word must be a verb from `title.verbs`. The default limit is 200 characters.
+Nate can edit a title in Studio with any first word. Studio keeps the character limit.
+In the console New item dialog, **Your words** becomes the description for every type.
+The List uses at most 120 characters from the first line with words. A Scheduled item uses the instruction.
+The browser title has no verb check. CLI Bug and Enhancement descriptions also skip the title check (List 2493).
+The delivery notice tells the receiving producer to set a title with `the_list.py update --title`.
 
 A Question that waits for nate offers **Mark read** when either source has an unread answer.
 On an open item, the latest answer to a Studio question shows above **Latest status**, with its author, time, and text.

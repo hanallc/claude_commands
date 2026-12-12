@@ -212,6 +212,10 @@ class NewItemTests(ServerFixture):
         status = "Check " + "the display and " * 40 + "the settings."
         cases = (
             ("task", title + "x", ("201 characters. The limit is 200.", "A title states the work to do.")),
+            ("task", "Queue guesses if a run asked for a machine", (
+                "A title starts with an action verb that says what the work does",
+                example,
+            )),
             ("investigation", "Efficiency: Check why a run waits for a machine", (
                 "A title starts with an action verb that says what the work does",
                 example,
@@ -1207,73 +1211,63 @@ class NewItemServerTests(unittest.TestCase):
                             expected += "\n\n" + new_item_dialog.MOCKUP_FIRST
                         self.assertEqual(the_list.item_description(added), expected)
 
-    def test_new_item_send_checks_the_title_before_filing(self) -> None:
+    def test_new_item_send_files_the_words_and_asks_the_recipient_to_set_the_title(self) -> None:
         server = test_serve.ReviewLinksServerTests()
         self.addCleanup(server.doCleanups)
         server.setUp()
         case = server.review_fixture()
         keeper = fixture_member("producer", name="morty")
+        example = "Show the reason for a wait"
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
-        _ = write_config_fixture(conf.path("the_list"), "max_chars.title=200\n")
+        _ = write_config_fixture(conf.path("the_list"), f"max_chars.title=200\ntitle.example={example}\n")
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         self.addCleanup(cache.close)
-        title = "Show the next check ".ljust(200, "x")
-        cases: tuple[tuple[new_item_dialog.SubmissionKind | new_item_dialog.ListKind, str, tuple[bytes, ...]], ...] = (
-            ("task", title + "x", (b"201 characters. The limit is 200.", b"A Bug title states the fix.",
-                                   b"Put results and details in the status.")),
-            ("task", "Queue guesses if a run asked for a machine", (
-                b"A title starts with an action verb that says what the work does",
-                b"Fix it so that the queue says why a run waits for a machine",
-            )),
-            (new_item_dialog.SubmissionKind.INVESTIGATION, "Efficiency: Check why a run waits for a machine", (
-                b"A title starts with an action verb that says what the work does",
-                b"Fix it so that the queue says why a run waits for a machine",
-            )),
-            ("task", title, ()),
-            ("task", "Show why a run waits for a machine", ()),
+        long_line = "Show the next check ".ljust(200, "x")
+        cases: tuple[tuple[new_item_dialog.SubmissionKind | new_item_dialog.ListKind, str, str], ...] = (
+            ("task", long_line + "x", "Show the next check " + "x" * 100),
+            ("task", "Queue guesses if a run asked for a machine", "Queue guesses if a run asked for a machine"),
+            (new_item_dialog.SubmissionKind.INVESTIGATION, "Efficiency: Check why a run waits for a machine",
+             "Efficiency: Check why a run waits for a machine"),
+            ("task", long_line, "Show the next check " + "x" * 100),
+            ("task", "Show why a run waits for a machine", "Show why a run waits for a machine"),
         )
         with (mock.patch.object(server.server, "review_cache", cache),
               mock.patch.object(server.server, "delivery_status", case.status),
               mock.patch.object(change_page, "send_to_staff") as send):
-            for kind, candidate, messages in cases:
-                with self.subTest(kind=kind, title=candidate):
-                    request_id = "r6-" + uuid4().hex
+            for kind, first_line, title in cases:
+                with self.subTest(kind=kind, first_line=first_line):
+                    send.reset_mock()
+                    words = first_line + "\n" + ("Status. " * 40).rstrip()
                     request = new_item_dialog.NewItemRequest(
-                        request_id, kind, keeper.id, candidate + "\n" + "Status. " * 40,
-                        new_item_dialog.NoEvidence(), page="list", page_recipient=new_item_dialog.PageRecipient.PRODUCER)
+                        "r6-" + uuid4().hex, kind, keeper.id, words,
+                        new_item_dialog.NoEvidence(), page="review", page_recipient=new_item_dialog.PageRecipient.PRODUCER)
                     body = server.new_item_body(request)
                     hold_id = send_hold.new_hold_id()
                     hold_headers = {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: hold_id}
-                    if messages:
-                        before = the_list.records(keeper.id)
-                        send.reset_mock()
-                        response = server.new_item_http(body, finished=True)
-                        self.assertEqual(response.status, 400, response.body)
-                        for message in messages:
-                            self.assertIn(message, response.body)
-                        status, _, refused = server.held_http("POST", review_page.NEW_ITEM_PATH, body, headers=hold_headers)
-                        self.assertEqual(status, 400, refused)
-                        self.assertEqual(refused["reason"], json.loads(response.body)["error"])
-                        self.assertFalse(server.server.send_holds.has_hold(hold_id))
-                        self.assertEqual(the_list.records(keeper.id), before)
-                        self.assertFalse(new_item.has_filing_record(request_id, receipt_only=False))
-                        send.assert_not_called()
-                    else:
-                        status, _, held = server.held_http("POST", review_page.NEW_ITEM_PATH, body, headers=hold_headers)
-                        self.assertEqual(status, 202, held)
-                        hold_path = f"{send_hold.HOLD_PATH}/{held['hold']}"
-                        self.assertEqual(server.held_http("POST", hold_path + "/send")[0], 200)
-                        status, _, filed = server.held_http("GET", hold_path)
-                        self.assertEqual(status, 200, filed)
-                        number = filed["list_number"]
-                        item = the_list.load(keeper.id, f"L{number}")
-                        self.assertEqual(item.title, review_submissions.submission_title(candidate))
-                        _ = write_config_fixture(conf.path("the_list"), "max_chars.title=199\n")
-                        replay = server.new_item_http(body, finished=True)
-                        self.assertEqual(replay.status, 200, replay.body)
-                        self.assertEqual(json.loads(replay.body)["list_number"], number)
-                        _ = write_config_fixture(conf.path("the_list"), "max_chars.title=200\n")
+                    status, _, held = server.held_http("POST", review_page.NEW_ITEM_PATH, body, headers=hold_headers)
+                    self.assertEqual(status, 202, held)
+                    hold_path = f"{send_hold.HOLD_PATH}/{held['hold']}"
+                    self.assertEqual(server.held_http("POST", hold_path + "/send")[0], 200)
+                    status, _, filed = server.held_http("GET", hold_path)
+                    self.assertEqual(status, 200, filed)
+                    server.finish_new_item_posts()
+                    number = filed["list_number"]
+                    item = the_list.load(keeper.id, f"L{number}")
+                    self.assertEqual(item.title, title)
+                    self.assertEqual(the_list.item_description(item), words)
+                    send.assert_called_once()
+                    self.assertEqual(send.call_args.args[0], keeper.id)
+                    delivery = cast(str, send.call_args.args[2])
+                    self.assertIn(words, delivery)
+                    self.assertIn("the_list.py update --title", delivery)
+                    self.assertIn(example, delivery)
+                    _ = write_config_fixture(conf.path("the_list"), f"max_chars.title=199\ntitle.example={example}\n")
+                    replay = server.new_item_http(body, finished=True)
+                    self.assertEqual(replay.status, 200, replay.body)
+                    self.assertEqual(json.loads(replay.body)["list_number"], number)
+                    send.assert_called_once()
+                    _ = write_config_fixture(conf.path("the_list"), f"max_chars.title=200\ntitle.example={example}\n")
 
     def test_submission_title_cuts_a_long_line_at_its_last_full_word(self) -> None:
         # morty, List 2495: a cut Bug or Enhancement title never ends in a part of a word.
@@ -1323,46 +1317,51 @@ class NewItemServerTests(unittest.TestCase):
                     self.assertEqual(item.title, prefix + "Show the next check…")
                     self.assertIn(first_line, the_list.item_description(item))
 
-    def test_scheduled_send_checks_instruction_title_before_filing(self) -> None:
+    def test_scheduled_send_files_the_instruction_and_asks_the_producer_to_set_the_title(self) -> None:
         server = test_serve.ReviewLinksServerTests()
         self.addCleanup(server.doCleanups)
         server.setUp()
         _ = server.review_fixture()
         keeper = fixture_member("producer", name="morty")
+        producer = fixture_member("producer", name="scheduled-producer")
+        example = "Show the reason for a wait"
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
-        _ = write_config_fixture(conf.path("the_list"), "max_chars.title=200\n")
-        title = "Check the schedule ".ljust(199, "x") + "."
+        _ = write_config_fixture(conf.path("the_list"), f"max_chars.title=200\ntitle.example={example}\n")
+        long_line = "Check the schedule ".ljust(199, "x") + "."
         cases = (
-            (title[:-1] + "x.", (b"201 characters. The limit is 200.", b"A title states the work to do.")),
-            ("Queue guesses if a run asked for a machine.", (
-                b"A title starts with an action verb that says what the work does",
-                b"Fix it so that the queue says why a run waits for a machine",
-            )),
-            (title, ()),
-            ("Show why a run waits for a machine.", ()),
+            (long_line[:-1] + "x.", "Check the schedule…"),
+            ("Queue guesses if a run asked for a machine.", "Queue guesses if a run asked for a machine."),
+            (long_line, "Check the schedule…"),
+            ("Show why a run waits for a machine.", "Show why a run waits for a machine."),
         )
-        for candidate, messages in cases:
-            with self.subTest(title=candidate):
-                request_id = "s1-" + uuid4().hex
-                request = {"token": server.server.new_item_token, "kind": new_item_dialog.SCHEDULED_KIND,
-                           "page": "list", "page_recipient": "producer", "recipient_id": keeper.id,
-                           "request_id": request_id, "words": f"{candidate} Start 2099-11-30T09:00Z."}
-                body = json.dumps(request).encode()
-                response = server.new_item_http(body, finished=True)
-                if messages:
-                    self.assertEqual(response.status, 400, response.body)
-                    for message in messages:
-                        self.assertIn(message, response.body)
-                    self.assertEqual(the_list.records(keeper.id), [])
-                    self.assertFalse(new_item.has_filing_record(request_id, receipt_only=False))
-                else:
+        with mock.patch.object(new_item, "_deliver_scheduled_notice", return_value=True) as send:
+            for instruction, title in cases:
+                with self.subTest(instruction=instruction):
+                    send.reset_mock()
+                    words = f"{instruction} Start 2099-11-30T09:00Z."
+                    request = {"token": server.server.new_item_token, "kind": new_item_dialog.SCHEDULED_KIND,
+                               "page": "review", "page_recipient": "producer", "recipient_id": producer.id,
+                               "request_id": "s1-" + uuid4().hex, "words": words}
+                    body = json.dumps(request).encode()
+                    response = server.new_item_http(body, finished=True)
                     self.assertEqual(response.status, 200, response.body)
                     identity = cast(dict[str, str], json.loads(response.body))["id"]
-                    self.assertEqual(the_list.load(keeper.id, identity).title, candidate)
-                    _ = write_config_fixture(conf.path("the_list"), "max_chars.title=199\n")
+                    item = the_list.load(keeper.id, identity)
+                    self.assertEqual(item.title, title)
+                    self.assertEqual(the_list.item_description(item), words)
+                    self.assertIsInstance(item.schedule, the_list.ScheduledRun)
+                    assert isinstance(item.schedule, the_list.ScheduledRun)
+                    self.assertEqual(item.schedule.words, instruction)
+                    send.assert_called_once()
+                    notice = cast(review_submissions.ListAssignmentNotice, send.call_args.args[0])
+                    self.assertEqual(notice.recipient, producer.id)
+                    self.assertIn("the_list.py update --title", notice.text)
+                    self.assertIn(example, notice.text)
+                    _ = write_config_fixture(conf.path("the_list"), f"max_chars.title=199\ntitle.example={example}\n")
                     replay = server.new_item_http(body, finished=True)
                     self.assertEqual((replay.status, replay.body), (200, response.body))
-                    _ = write_config_fixture(conf.path("the_list"), "max_chars.title=200\n")
+                    send.assert_called_once()
+                    _ = write_config_fixture(conf.path("the_list"), f"max_chars.title=200\ntitle.example={example}\n")
 
     def test_scheduled_send_checks_the_live_words_limit_only_on_first_filing(self) -> None:
         server = test_serve.ReviewLinksServerTests()

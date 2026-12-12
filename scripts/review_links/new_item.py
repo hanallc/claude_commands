@@ -834,11 +834,15 @@ def file_bug(assignee: staff.StaffId, words: str, *, request_key: str) -> str:
     raise record_store.SubmissionError(_server_error(reply))
 
 
-def _checked_schedule(words: str) -> Scheduled:
+def _schedule_for_filing(words: str) -> Scheduled:
     try:
-        schedule = read_schedule(words, now=the_list.now(), zone=user_zone())
+        return read_schedule(words, now=the_list.now(), zone=user_zone())
     except (ValueError, OverflowError) as error:
         raise FilingRefused(FilingRefusal.INVALID_SCHEDULE, str(error)) from error
+
+
+def _checked_schedule(words: str) -> Scheduled:
+    schedule = _schedule_for_filing(words)
     try:
         the_list.require_title(scheduled_title(schedule))
     except the_list.ListError as error:
@@ -850,6 +854,11 @@ def scheduled_title(schedule: Scheduled) -> str:
     """Use the proposed instruction as the title."""
     run = schedule.first if isinstance(schedule, the_list.ScheduledSeries) else schedule
     return " ".join(run.words.split())
+
+
+def _scheduled_page_title(schedule: Scheduled) -> str:
+    run = schedule.first if isinstance(schedule, the_list.ScheduledSeries) else schedule
+    return review_submissions.submission_title(run.words, word_cut=True)
 
 
 @dataclass(frozen=True)
@@ -869,12 +878,17 @@ class ScheduledFiling:
              new_item_draft_id: review_submissions.ListDraftOrigin = review_submissions.NoNewItemDraft.ABSENT,
              assignee_copy: the_list.ScheduledAssigneeCopy | the_list.NoScheduledAssigneeCopy = the_list.NoScheduledAssigneeCopy.ABSENT,
              before_save: Callable[[int], None] | None = None, source: str = SOURCE,
-             requested_by: the_list.ListRequester = the_list.RequestedBy.NATE) -> the_list.ListItem:
+             requested_by: the_list.ListRequester = the_list.RequestedBy.NATE,
+             page_description: str = "") -> the_list.ListItem:
         changes: the_list.ItemChanges = {
             "state": the_list.ItemState.SCHEDULED, "schedule": self.schedule, "producer": self.producer,
             "unit": self.member.name if self.member.kind == "unit" else "", "item_type": the_list.ItemType.TASK,
         }
-        return the_list.add(self.keeper, self.title, owner=self.member.id, source=source, changes=changes,
+        title = self.title
+        if page_description:
+            title = _scheduled_page_title(self.schedule)
+            changes["description"] = page_description
+        return the_list.add(self.keeper, title, owner=self.member.id, source=source, changes=changes,
                             new_item_draft_id=new_item_draft_id, assignee_copy=assignee_copy, before_save=before_save,
                             requested_by=requested_by)
 
@@ -984,7 +998,7 @@ def submit_scheduled(request: new_item_dialog.ScheduledSubmission, *,
     schedule: Scheduled | record_store.SubmissionError
     try:
         words = new_item_dialog.read_words(request.words, "Your words", live_words_limit)
-        schedule = _checked_schedule(words)
+        schedule = _schedule_for_filing(words)
     except record_store.SubmissionError as error:
         if not has_filing_record(request.request_id.value, receipt_only=False):
             raise
@@ -1003,8 +1017,10 @@ def submit_scheduled(request: new_item_dialog.ScheduledSubmission, *,
             owner = review_submissions.assigned_member(request.assignment, recipient, members)
             filing = prepare_scheduled(owner, schedule, members, producer=producer)
             notices, warning = _assignment_notices(
-                filing.title, filing.producer, filing.keeper, owner, members,
+                _scheduled_page_title(schedule), filing.producer, filing.keeper, owner, members,
                 producer_assigns=request.producer_route and isinstance(request.assignment, new_item_dialog.ProducerAssigns))
+            notices = tuple(replace(notice, text=notice.text + "\n" + the_list.title_update_instruction())
+                            if notice.role == "producer" else notice for notice in notices)
             claim = review_submissions.ListDraftClaim(digest, filing.keeper, filing.assignment, filing.readback, notices, warning)
             draft = review_submissions.NewItemDraft(request.request_id, claim)
             copy = (the_list.ScheduledAssigneeCopy(request.request_id, owner.id, request.words)
@@ -1013,7 +1029,8 @@ def submit_scheduled(request: new_item_dialog.ScheduledSubmission, *,
 
             def save(claim_number: Callable[[int], None]) -> str:
                 new_item_dialog.log_page_send(request.page, request.request_id.value)
-                return filing.save(new_item_draft_id=draft, assignee_copy=copy, before_save=claim_number).id
+                return filing.save(new_item_draft_id=draft, assignee_copy=copy, before_save=claim_number,
+                                   page_description=request.words).id
 
             yield claim, save
 

@@ -2869,11 +2869,10 @@ the_list.fire_scheduled(timedelta(minutes=2))
 
     def test_studio_checks_changed_title_length_before_saving(self) -> None:
         item = self.add()
-        title = "Check the source ".ljust(200, "x")
+        title = "Queue guesses if a run asked for a machine ".ljust(200, "x")
         cases = (
             (title + "x", "201 characters.*limit is 200.*work to do"),
-            ("Queue guesses if a run asked for a machine",
-             "A title starts with an action verb.*Fix it so that the queue says why a run waits for a machine"),
+            ("Queue guesses if a run asked for a machine", ""),
             (title, ""),
             ("Show why a run waits for a machine", ""),
         )
