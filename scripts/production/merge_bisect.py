@@ -424,8 +424,30 @@ def _finish_run(plan: Plan, run: Run, *, ran_gate: bool) -> Plan:
 def _restart_round(plan: Plan) -> Plan:
     pending = _pending(plan)
     candidates = tuple(row for row in plan.rows if row in pending and row in plan.candidates)
-    return replace(plan, candidates=candidates, remaining=candidates, stage=_Stage.CONFIRM_TIP,
+    # A row that never failed alone goes first, so a main that moves during the round lets it publish first and the
+    # round ends sooner. Each red row then runs on that tip (group 8, Dec 12).
+    failed_alone = _failed_alone(plan)
+    remaining = (*(row for row in candidates if row not in failed_alone),
+                 *(row for row in candidates if row in failed_alone))
+    return replace(plan, candidates=candidates, remaining=remaining, stage=_Stage.CONFIRM_TIP,
                    search=Search(runs_used=plan.search.runs_used))
+
+
+def _red_alone_before(plan: Plan, history: _History, row: str, observation: _Observation) -> bool:
+    """The row is stable red alone on pinned main now and had the same stable failure alone on an earlier pinned main."""
+    run = observation.run
+    if run.base_commit != plan.main_commit or run.rows != (row,) or (plan.main_commit, (), plan.scope) not in history.complete:
+        return False
+    names = frozenset(name for _, name in _stable(history, observation.gate))
+    return bool(names) and any(
+        earlier.run.rows == (row,) and earlier.run.base_commit == earlier.main != plan.main_commit
+        and names <= frozenset(name for _, name in _stable(history, earlier.gate))
+        for earlier in plan.gates)
+
+
+def _failed_alone(plan: Plan) -> frozenset[str]:
+    return frozenset(observation.run.rows[0] for observation in plan.gates
+                     if len(observation.run.rows) == 1 and not observation.gate.green)
 
 
 def published(plan: Plan, publish: Publish, tip: str) -> Plan:
@@ -481,8 +503,7 @@ def main_moved(plan: Plan, main_commit: str, scope: frozenset[str], *, base_comm
     if moved:
         # A row that failed alone on any tree is a candidate, and the split parts stay, so a main that moves often
         # cannot hold a row in the group for ever (group 7, Dec 11).
-        failed_alone = {observation.run.rows[0] for observation in plan.gates
-                        if len(observation.run.rows) == 1 and not observation.gate.green}
+        failed_alone = _failed_alone(plan)
         candidates = _with(tuple(row for row in plan.candidates if row in pending),
                            tuple(row for row in pending if row in failed_alone))
         rest = tuple(row for row in pending if row not in candidates)
@@ -777,6 +798,13 @@ def _advance(plan: Plan) -> Plan:
                 if isinstance(gate, _Observation) and gate.gate.green and history.executed(gate):
                     return _offer(plan, run, gate)
                 plan = replace(plan, remaining=tuple(rest))
+                if isinstance(gate, _Observation) and _red_alone_before(plan, history, row, gate):
+                    # On pinned main this run is the row's confirm-main run. The same stable failure alone on an
+                    # earlier pinned main returns the row now, so a main that moves each round cannot keep it.
+                    decision = _decision(plan, history, row, run, gate.gate, gate.gate)
+                    if decision.outcome is Outcome.SENT_BACK:
+                        plan = _record_decision(replace(plan, candidates=tuple(
+                            candidate for candidate in plan.candidates if candidate != row)), decision)
             case _Stage.SUBSET:
                 if plan.search.size < 2:
                     plan = replace(plan, stage=_Stage.CONFIRM_MAIN, remaining=plan.candidates)

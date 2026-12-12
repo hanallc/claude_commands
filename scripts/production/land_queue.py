@@ -59,6 +59,8 @@ class LineItem(TypedDict):
     bump: NotRequired[bool]
     approval: NotRequired[Approval | None]
     claimed_by: NotRequired[str]
+    # The time a return-member request asked the claiming group to return this row.
+    return_requested: NotRequired[str]
     request_id: NotRequired[str]
     # The List items of the checkpoint, resolved once at add (List 2467 one source).
     items: NotRequired[list[str]]
@@ -533,6 +535,24 @@ def withdraw(label: str) -> None:
 
 def remove(label: str) -> None:
     withdraw(label)
+
+
+def return_member(label: str) -> str:
+    """Ask the group that claims the row to return it at its next step, and give the group ID (group 8, Dec 12)."""
+    with _reconciled() as (items, _groups):
+        row = items[position(items, label)]
+        if not (group_id := row.get("claimed_by")):
+            raise Refusal(f"No group claims {label}. Use withdraw.")
+        row["return_requested"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        return group_id
+
+
+def return_requests(group: merge_group_record.GroupRecord) -> frozenset[BatchCommit]:
+    """The members of the group that the line asks it to return."""
+    items = read_items()
+    if isinstance(items, NoLine):
+        return frozenset()
+    return frozenset(member for member, row in _group_line_rows(items, group).items() if row.get("return_requested"))
 
 
 def _row_commits(row: LineItem, *, require_all: bool = True) -> set[str]:
@@ -1397,6 +1417,8 @@ def listing() -> str:
             reason = ""
             if group_id := item.get("claimed_by"):
                 reason = f"claimed by group {group_id}"
+                if item.get("return_requested"):
+                    reason += ", return requested"
             elif not item.get("invocation"):
                 reason = "old row: no invocation, run migrate"
             elif isinstance(problem := _checked_claim_request(item), str):
@@ -1446,6 +1468,8 @@ def parser() -> argparse.ArgumentParser:
         _ = where.add_argument("--before")
     removed = commands.add_parser("withdraw", aliases=["remove"], help="withdraw a free row")
     _ = removed.add_argument("label")
+    returned = commands.add_parser("return-member", help="return one claimed row at its group's next step")
+    _ = returned.add_argument("label")
     _ = commands.add_parser("take-bump", help="claim or recover a bump and print its merge arguments")
     _ = commands.add_parser("recover-group", help="print the ID of a group to resume")
     _ = commands.add_parser("claim-group", aliases=["next"], help="claim approved rows and print the group ID")
@@ -1500,6 +1524,8 @@ def main(argv: list[str] | None = None) -> int:
                 move(args.label, first=args.first, before=args.before)
             case "withdraw" | "remove":
                 withdraw(args.label)
+            case "return-member":
+                print(f"Group {return_member(args.label)} returns {args.label} at its next step.")
             case "take-bump":
                 if output := take_bump():
                     print(output)

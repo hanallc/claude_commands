@@ -776,6 +776,51 @@ class MergeBisectTests(unittest.TestCase):
         self._outcomes(plan, A=bisect.Outcome.SENT_BACK, B=bisect.Outcome.MERGED, C=bisect.Outcome.MERGED,
                        D=bisect.Outcome.MERGED)
 
+    def test_a_confirm_round_runs_a_row_that_never_failed_alone_first(self) -> None:
+        # Group 8 (Dec 12): main moved before each confirm round ended. The green row ran after the red row's two
+        # runs, so it did not publish before the next move. It now runs first and publishes.
+        fixture = _GateTable(("A", "B"), bad={"A": "X"})
+        plan = fixture.start()
+        while not isinstance(bisect.next_action(plan), bisect.Publish):
+            action = bisect.next_action(plan)
+            assert isinstance(action, bisect.Run)
+            plan = fixture.observe(plan, action)
+        fixture.in_base["N"] = frozenset()
+        boundary = len(fixture.runs)
+        moved = bisect.main_moved(plan, "N", _SCOPE)
+        self.assertEqual(moved.candidates, ("A", "B"))
+        plan = fixture.finish(moved)
+        self.assertEqual([(record.run.purpose, record.run.rows) for record in fixture.runs[boundary:]],
+                         [(bisect.Purpose.MAIN, ()), (bisect.Purpose.CONFIRM_TIP, ("B",)),
+                          (bisect.Purpose.CONFIRM_TIP, ("A",)), (bisect.Purpose.CONFIRM_TIP, ("A",)),
+                          (bisect.Purpose.CONFIRM_MAIN, ("A",)), (bisect.Purpose.CONFIRM_MAIN, ("A",))])
+        self.assertEqual([action.rows for action in fixture.publications], [("B",)])
+        self._outcomes(plan, A=bisect.Outcome.SENT_BACK, B=bisect.Outcome.MERGED)
+        self._no_extra_attempts(fixture)
+
+    def test_a_row_red_alone_on_two_pinned_mains_returns_before_the_round_ends(self) -> None:
+        # Group 8 (Dec 12): l2709-r6 failed the same tests alone on four pinned mains. Each main move started a new
+        # round, so the group never decided it. The same stable failure alone on a second pinned main returns it at once.
+        fixture = _GateTable(("A", "C"), bad={"A": "X", "C": "Y"})
+        plan = fixture.start()
+        while not fixture.runs_for(bisect.Purpose.CONFIRM_TIP):
+            action = bisect.next_action(plan)
+            assert isinstance(action, bisect.Run)
+            plan = fixture.observe(plan, action)
+        self.assertEqual(fixture.runs_for(bisect.Purpose.CONFIRM_TIP), [bisect.Run(bisect.Purpose.CONFIRM_TIP, "M", ("A",))])
+        self.assertFalse(plan.decided, "one pinned main does not decide")
+        fixture.in_base["N"] = frozenset()
+        boundary = len(fixture.runs)
+        plan = fixture.finish(bisect.main_moved(plan, "N", _SCOPE))
+        self.assertEqual([(record.run.purpose, record.run.rows) for record in fixture.runs[boundary:]],
+                         [(bisect.Purpose.MAIN, ()), (bisect.Purpose.CONFIRM_TIP, ("A",)),
+                          (bisect.Purpose.CONFIRM_TIP, ("A",)), (bisect.Purpose.CONFIRM_TIP, ("C",)),
+                          (bisect.Purpose.CONFIRM_TIP, ("C",))])
+        self.assertEqual([(decision.row, decision.outcome, decision.failures) for decision in plan.decided],
+                         [("A", bisect.Outcome.SENT_BACK, frozenset({"X"})),
+                          ("C", bisect.Outcome.SENT_BACK, frozenset({"Y"}))])
+        self._no_extra_attempts(fixture)
+
     def test_main_move_sends_back_a_row_that_does_not_merge_alone_before_any_gate(self) -> None:
         # List 2467 (group 7, Dec 11): a main check has no rows, so it finds no conflict. Each bump moved main and the
         # group ran only main checks, so a row that no longer merged never went back. The move sends it back at once.
