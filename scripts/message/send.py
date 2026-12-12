@@ -8553,7 +8553,9 @@ def queue_director_batch(mailbox: StaffClaudeRecipient, batch: review_hold.Reser
         if staff.authority_snapshot().by_id(row.id) != row:
             return Result("retry", "the director changed during group release")
         reason = f"the group is queued for {address}"
-        enqueue(message, reason, started, mailbox=mailbox, director_group=True)
+        # The group is kept like a message after a busy lock: the next unlock for the director sends it.
+        review_hold.mark_kept(row.id)
+        enqueue(message, reason, started, mailbox=mailbox, director_group=True, kept_after_busy=True)
         receipt = director_batch_receipt(batch, session, row.id, director_kind=row.kind)
         if isinstance(receipt, RepeatAccepted):
             return Result("queued", reason, receiver=address)
@@ -9165,17 +9167,27 @@ def deliver_kept(identity: staff.StaffId) -> int:
             # The mark goes before the claim loop. A keeper after this point writes a new mark,
             # and this run starts the next run when it frees the lock.
             review_hold.clear_kept_mark(identity)
-            return _deliver_kept_locked(identity)
+            code = _deliver_kept_locked(identity)
     except TimeoutError:
         return 0
+    if code != 0:
+        # The mark goes after the unlock, so this run starts no new run. The next holder's unlock
+        # starts one, so a message kept for a director that cannot take it now is not left behind.
+        review_hold.mark_kept(identity)
+    return code
 
 
 def _deliver_kept_locked(identity: staff.StaffId) -> int:
-    if staff.authority_snapshot().by_id(identity) is None:
+    member = staff.authority_snapshot().by_id(identity)
+    if member is None:
         return 0
     if isinstance(current_director_hold(identity), review_hold.DirectorPauseHold):
         # The pause transfer takes the queued messages with the continuation.
         return 0
+    if not isinstance(sessions.session_liveness(str(member.current_session)), sessions.LiveSessionProcess):
+        # A send now would only queue the message again; the next unlock tries again.
+        print(f"deliver-kept: {member.name}: the director's session is not live", file=sys.stderr)
+        return EXIT["failed"]
     # The keeper writes to the queue of the address it resolved, which can be a session queue.
     # The stable recipient names the member in each of them.
     owner = staff_queue_key(identity)
@@ -9210,12 +9222,33 @@ def _deliver_kept_locked(identity: staff.StaffId) -> int:
                 if delivered:
                     # The entry is gone, so its once key protects nothing. A queued copy keeps its own key.
                     _forget_kept_receipts_locked([receipt])
+                elif result.outcome == "queued":
+                    # The send queued a plain copy under the receipt key: keep it in the kept set.
+                    _keep_queued_copy_locked(folder, owner, receipt)
+            if result.outcome == "queued":
+                failures += 1
         else:
             # No new run starts: a new mark would start a run at each unlock, also this run's own unlock.
             # The message waits for the next kept message or send.py pending.
             failures += 1
             print(f"deliver-kept: {receipt}: {result.outcome}: {result.detail}", file=sys.stderr)
     return EXIT["failed"] if failures else 0
+
+
+def _keep_queued_copy_locked(folder: Path, owner: str, receipt: str) -> None:
+    for path in sorted(folder.glob("*.jsonl")):
+        rows = _read_queue_rows(path)
+        updated: list[QueueRow] = []
+        for row in rows:
+            if (isinstance(row, ReadableQueueRow) and row.message.get("key") == receipt
+                    and row.message.get("stable_recipient") == owner and not row.message.get("kept_after_busy")):
+                entry = row.message.copy()
+                entry["kept_after_busy"] = True
+                row = _new_queue_row(entry)
+            updated.append(row)
+        if updated != rows:
+            _rewrite_queue(path, updated)
+    sync_folder(folder)
 
 
 def _forget_kept_receipts_locked(receipts: list[str]) -> None:
@@ -9232,7 +9265,7 @@ def _send_kept(entry: QueuedMessage, receipt: str) -> Result:
     # The conversation lock is a local file, so the recipient is on this machine.
     # The queue keeps the text without its sender header: the relay adds the header once.
     # The first send recorded the original key and its once state, so only the receipt key goes here.
-    # A kept message has no review_batch (a group release fails instead) and no reference (a user push only).
+    # A kept director group goes again as one plain send of its text. A kept message has no reference (a user push only).
     options = parse(["--here", "--to", entry["to"], "--from", entry["from"], "--summary", entry["summary"],
                      "--text", entry["text"], "--key", receipt, "--once-per-key"])
     if entry.get("urgent"):
