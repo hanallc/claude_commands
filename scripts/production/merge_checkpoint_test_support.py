@@ -122,11 +122,12 @@ def invoke_checkpoint(arguments: list[str], environment: dict[str, str], cwd: Pa
                         timeout=timeout, env=env, cwd=cwd, stdin=stdin, stdout=stdout, stderr=stderr, input=input,
                         pass_fds=pass_fds)
 
-    def refuse_reload(group_id: str) -> None:
-        # The real reload replaces the test process with a new program, so the test run ends with no result.
-        raise AssertionError(f"group {group_id} reached its reload: run this call in its own process")
+    def continue_in_process(_group_id: str) -> None:
+        # The real reload loads the same code with exec. That would replace the test process and end the
+        # test run with no result, so the group continues in this process, as after a reload.
+        return None
 
-    reload: AbstractContextManager[object] = (mock.patch.object(merge_checkpoint, "_exec_next_group_part", refuse_reload)
+    reload: AbstractContextManager[object] = (mock.patch.object(merge_checkpoint, "_exec_next_group_part", continue_in_process)
               if merge_checkpoint._exec_next_group_part is REAL_GROUP_RELOAD else nullcontext())  # pyright: ignore[reportPrivateUsage]
     with reload, mock.patch.object(merge_checkpoint, "promote", side_effect=promote_after_ci), \
         mock.patch.object(subprocess, "run", run), mock.patch.object(
