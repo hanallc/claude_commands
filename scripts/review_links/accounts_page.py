@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
 from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, refusals, role_activity, session_state
 from scripts.hooks import context_usage
-from scripts.lib import atomic_file, autocompact, conf, file_lock, models_registry, registry_rows, waiting_rows
+from scripts.lib import atomic_file, autocompact, conf, file_lock, models_registry, registry_rows
 from scripts.production import development_roles, staff
 from scripts.review_links import console_theme, page_frame, page_version, review_link, setting_controls
 from scripts.review_links.console_paths import CONSOLE_FOLDER
@@ -227,6 +227,8 @@ def _quota_button(label: str, alert: QuotaAlert) -> str:
 
 def save_color(key: str, value: str) -> Saved | Refused | SaveFailed:
     """Validate the color and publish it through this checkout's tune."""
+    from scripts.lib import waiting_rows
+
     try:
         if host := waiting_rows.model_color_host(key):
             return Refused(f".{host} is a host override, not a model color.")
