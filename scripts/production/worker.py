@@ -4311,6 +4311,8 @@ def _recorded_worker_dispatches(record: staff.StaffSnapshot, *,
         parent_id = owner.id if isinstance(owner, staff.StaffRow) else StaffId("")
         if isinstance(owner, staff.StaffRow):
             by_session.setdefault(owner.current_session, []).append(str(run))
+        elif isinstance(owner, unit_runs.RunOwnerUnrecorded) and (run / unit_runs.STATE_FILE).is_file():
+            _ = unit_runs.director(run, record=record)
         if parent_id not in parents:
             continue
         recorder_state.require_current_shape(run / recorder_state.STATE_FILENAME, state)

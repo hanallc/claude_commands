@@ -9629,10 +9629,10 @@ class WorkerCommandTests(unittest.TestCase):
             run.mkdir(parents=True)
             atomic_file.write_text_atomic(run / unit_runs.STATE_FILE, '{}')
             atomic_file.write_text_atomic(run / "fixture-impl_status", "running\n")
-        with patch.object(unit_runs, "held_by_session", wraps=unit_runs.held_by_session) as scans:
+        with patch.object(unit_runs, "run_folders", wraps=unit_runs.run_folders) as scans:
             code, output, errors = self.command("list", "all", "--json")
         self.assertEqual(code, 0, errors)
-        self.assertEqual(scans.call_count, 1)
+        self.assertEqual(scans.call_args_list.count(call(str(runs))), 1)
         listing = cast(list[dict[str, object]], json.loads(output))
         self.assertEqual({item["name"] for item in listing}, {row.name for row in rows})
         self.assertEqual(errors.splitlines(), [
