@@ -1304,6 +1304,15 @@ class WorkerPaneTests(StaffTestCase):
         self.assertEqual([found[row.id][0] for row in rows], [primary, older, primary])
         self.assertEqual(passes.call_count, 2)
 
+    def test_worker_directory_discovery_reuses_the_run_states_for_pass_lookup(self) -> None:
+        rows, primary, older = self.pass_run_workers()
+        with patch.object(worker_panes, "run_state", wraps=worker_panes.run_state) as read:
+            found = worker_panes.worker_run_directories(staff.snapshot()).by_worker
+        self.assertEqual(found[rows[0].id][:2], (primary, older))
+        paths = [call.args[0] for call in read.call_args_list]
+        self.assertEqual(paths.count(primary), 1)
+        self.assertEqual(paths.count(older), 1)
+
     def test_dispatch_checks_of_many_workers_read_staff_and_each_run_state_once(self) -> None:
         rows, primary, older = self.pass_run_workers()
         record = staff.snapshot()

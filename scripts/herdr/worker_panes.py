@@ -891,10 +891,35 @@ def parent_run_roots() -> tuple[Path, ...]:
     return unit_runs.ASTRA_RUN_ROOT, design_root
 
 
-def parent_run_index(record: staff.StaffSnapshot) -> dict[str, list[str]]:
+def parent_run_index(record: staff.StaffSnapshot, *,
+                     read: Callable[[Path], dict[str, object]] | None = None) -> dict[str, list[str]]:
     """Read the launcher's run roots once for all parent sessions."""
-    return unit_runs.held_by_session(os.environ.get("ROSTER_RUN_ROOT"), record=record,
-                                     additional_roots=parent_run_roots())
+    root_override = os.environ.get("ROSTER_RUN_ROOT")
+    roots = parent_run_roots()
+    if read is None:
+        return unit_runs.held_by_session(root_override, record=record, additional_roots=roots)
+    folders: dict[Path, Path] = {}
+    for root in (root_override, *roots):
+        for folder in unit_runs.run_folders(root):
+            _ = folders.setdefault(folder.resolve(), folder)
+    found: dict[str, list[str]] = {}
+    for folder in folders.values():
+        if not (folder / unit_runs.STATE_FILE).is_file():
+            continue
+        try:
+            fields = read(folder)
+            owner = unit_runs.recorded_run_owner(fields, record)
+        except (OSError, ValueError):
+            session = unit_runs.director(folder, record=record)
+        else:
+            if isinstance(owner, staff.StaffRow):
+                session = owner.current_session
+            elif isinstance(owner, unit_runs.RunOwnerRetired):
+                session = ""
+            else:
+                session = unit_runs.director(folder, record=record)
+        found.setdefault(session, []).append(str(folder))
+    return found
 
 
 def run_state(run: Path) -> dict[str, object]:
@@ -914,9 +939,12 @@ def worker_run_directories(record: staff.StaffSnapshot, *, scanned: dict[str, li
     if not workers:
         return unit_runs.LauncherRunDirectories({}, {})
 
-    scanned = parent_run_index(record) if scanned is None else scanned
+    if read is None:
+        read = cache(run_state)
+        scanned = parent_run_index(record, read=read) if scanned is None else scanned
+    elif scanned is None:
+        scanned = parent_run_index(record)
     linked = progress_history.recorded_dispatch_runs(row.id for row in workers)
-    read = cache(run_state) if read is None else read
 
     @cache
     def newest_by_worker(run: Path) -> dict[StaffId, dict[str, object]]:
