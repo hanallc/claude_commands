@@ -193,12 +193,15 @@ The mark is written before the try for the lock, so one of the two starts finds 
 It sends each message again with the receipt as its once key, and removes the message from the queue after the send.
 The second send keeps the urgent mark and has one sender header. The once key is removed with the message.
 After a failed send, the message stays in the queue for the next kept message or `send.py pending`. The failure line goes only to the stderr of the `deliver-kept` process.
+When the director's session is not live, `deliver-kept` sends nothing and writes the mark again after it frees the lock. The next holder's unlock starts the next run.
+A send that only queues the message again keeps the queued copy as a kept message.
 A busy lock ends the run; the holder starts the next run when it frees the lock.
 An idle or busy Claude session gets the message as a normal message at once.
 A paused director gets it with the pause continuation, which takes the queue.
 After a crash before the send, the claimed message stays in the queue: the next run or `send.py pending` gives it.
 After a crash after the send, the once key stops a second send, and `send.py pending` drops the message.
-A group release or a pause message has its own store, so its send fails with the reason.
+A pause message has its own store, so its send fails with the reason.
+A director group that goes to the staff mailbox is a kept message. The next unlock for that director sends it as one plain message.
 An early timer schedules the current release time when necessary.
 An early director callback returns after it schedules the later release.
 If a director group timer cannot start, the new message uses normal delivery.
