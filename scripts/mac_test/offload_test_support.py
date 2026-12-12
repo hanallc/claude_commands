@@ -61,6 +61,14 @@ WORKING_TREE_SOURCE = offload.RepositoryWorkingTree()
 OFFLOAD_CLEANUP_SECS = 5
 
 
+def fixture_kind(verb: str) -> placement.CommandKind:
+    """The command kind of a fixture verb; each placement request sends one (List 2760)."""
+    for kind in placement.STEP_COMMAND_KINDS:
+        if kind == verb:
+            return kind
+    return "test"
+
+
 def hold_fixture_offload_folder(case: unittest.TestCase, path: Path) -> None:
     token = offload.offload_fixed_folder.set(offload.HeldOffloadFolder(path))
     case.addCleanup(offload.offload_fixed_folder.reset, token)
@@ -684,7 +692,8 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
                                else execution_identity.SourceKeyUnavailable("the fixture has no tree key"))
             constraints = placement.PlacementConstraints(source_identity, ("cargo", verb), str(repository), "hana",
                 session_owner.owning_session(self.environment if environment is None else environment),
-                (placement.PlacementCandidate(destination),), placement.PinnedHost(target))
+                (placement.PlacementCandidate(destination),), placement.PinnedHost(target),
+                command_kind=fixture_kind(verb))
             request = wire.PlacementRequest(local.episode, placement.SubmittingOwner(admission.server.host, owner.pid, owner.start_time),
                 local.since, local.profile, constraints, identity=local.identity, code_version=local.code_version)
             # An earlier grant can hold the same Mac scope (List 519).

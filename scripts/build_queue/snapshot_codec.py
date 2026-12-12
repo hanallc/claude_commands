@@ -89,6 +89,10 @@ def old_machine_permission(record: dict[str, object]) -> dict[str, object]:
     return {**kept, "machine": cast(list[object], machines)[0], "until": float(granted)}
 
 
+# The record of a run with no AWS pin.
+NO_PIN_RECORD = {"kind": "GatePin", "box_type": {"kind": "Unpinned"}, "region": {"kind": "Unpinned"}}
+
+
 def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> dict[str, object]:
     """Keep existing wire fields compatible with the pinned client."""
     if (not writing and schema.__module__ == "scripts.build_queue.admission_wire"
@@ -96,6 +100,9 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
         record = old_machine_permission(record)
     if writing and "job" in record and record["job"] == {"kind": "GateJobNotRecorded"}:
         del record["job"]
+    if writing and record.get("aws_only") == NO_PIN_RECORD:
+        # A run with no AWS pin keeps the wire shape from before List 2760 phase B.
+        del record["aws_only"]
     if (schema.__module__ == "scripts.build_queue.placement"
             and schema.__name__ in ("PlacementAssignment", "PlacementConstraints")):
         source = record.get("source_identity", record.get("source_key"))
@@ -115,6 +122,14 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
         del record["verify"]
     if writing and record.get("asked") == {"kind": "NoAskedMachine"}:
         del record["asked"]
+    # A request with no fact, no parent reservation or no AWS pin keeps the wire shape from before List 2760 phase B.
+    if writing and record.get("facts") == []:
+        del record["facts"]
+    if writing and record.get("reservation") == {"kind": "NoParentReservation"}:
+        del record["reservation"]
+    if not writing and schema.__name__ == "PlacementRequest":
+        # The queue reads the configuration itself at each pass; an older record's mark has no reader (List 2760).
+        record = {key: value for key, value in record.items() if key != "local_from_configuration"}
     if (writing and schema.__name__ in ("MemoryPressure", "NeedsMemory")
             and record.get("attempt") == {"kind": "FirstAttempt"}):
         # A first attempt keeps the wire shape of the readers from before List 888.

@@ -39,8 +39,8 @@ type PinValue = Unpinned | Pinned
 @dataclass(frozen=True)
 class GatePin:
     """The box type and region that one run takes; an unpinned value keeps the normal ranking."""
-    box_type: PinValue = UNPINNED
-    region: PinValue = UNPINNED
+    box_type: Pinned | Unpinned = UNPINNED
+    region: Pinned | Unpinned = UNPINNED
 
     @property
     def pinned(self) -> bool:

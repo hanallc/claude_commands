@@ -500,8 +500,7 @@ def fixed_placement_constraints(
         command_kind=kind)
 
 
-def current_fixed_eligibility(constraints: placement.PlacementConstraints, route: StepRoute,
-                              *, local_from_configuration: bool = False
+def current_fixed_eligibility(constraints: placement.PlacementConstraints, route: StepRoute
                               ) -> dict[str, placement.AllowedHost | placement.FixedExclusion]:
     """Read the fixed eligibility of each target again from the live configuration (List 2602).
 
@@ -516,9 +515,8 @@ def current_fixed_eligibility(constraints: placement.PlacementConstraints, route
     if not repo_root.is_absolute() or not repo_root.is_dir() or isinstance(kind, placement.CommandKindNotSent):
         return {}
     selection = constraints.selection
-    # The client turns the route local when every remote candidate was excluded at the ask; that route is a reading too.
-    # A route that the caller chose (--local, a step fact, a tree write) stays.
-    routing = ANY_ELIGIBLE_TARGET if local_from_configuration or not isinstance(route, LocalRequired) else route
+    # The queue builds the route from the asked and facts fields (List 2760): a local route is a step fact, a tree write or an ask.
+    routing = route if isinstance(route, LocalRequired) else ANY_ELIGIBLE_TARGET
     try:
         pinned = (selection.target if isinstance(selection, placement.PinnedHost) else
                   target_config.macos_target(target_config.read_registry())

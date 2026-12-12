@@ -2513,6 +2513,29 @@ class ClientArguments(argparse.Namespace):
     request_file: Path | None = None
 
 
+def asked_machines(args: ClientArguments, registry: conf.ConfigRead | None
+                   ) -> wire.AskedMachines | wire.NoAskedMachine:
+    """The machine of the caller's own word: --target, --local-only (natedev) or --mac-only (the Mac) (List 2760)."""
+    if args.target:
+        return wire.AskedMachines((args.target,))
+    if args.local_only and not args.writes_tree:
+        return wire.AskedMachines((target_config.local_target().name,))
+    if args.mac_only and registry is not None and not args.writes_tree:
+        return wire.AskedMachines((target_config.macos_target(registry),))
+    return wire.NO_ASKED_MACHINE
+
+
+def step_facts(args: ClientArguments) -> tuple[wire.StepFactWord, ...]:
+    """What the step needs, as the code of the step says: --needs, --writes-tree and --gpu-targets (List 2760)."""
+    facts: list[wire.StepFactWord] = [
+        "macos" if need == target_config.StepFact.MACOS else "linux-only" for need in dict.fromkeys(args.needs)]
+    if args.writes_tree:
+        facts.append("tree-write")
+    if args.gpu_targets:
+        facts.append("gpu")
+    return tuple(facts)
+
+
 def constrained_step_route(route: target_config.StepRoute,
                            constraints: placement.PlacementConstraints) -> target_config.StepRoute:
     """Show the fixed local reason when every remote candidate is excluded."""
@@ -2639,8 +2662,6 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
 
         local = refresh_local()
         # Read the caller's own text before a placement replaces the assignment file.
-        identity = replace(local.identity, what=assignment_what(args.assignment_file),
-                           asked=wire.AskedMachines((args.target,)) if args.target else wire.NO_ASKED_MACHINE)
         session = OwningSession(args.session_id) if args.session_id else NoOwningSession()
         needs = frozenset(args.needs)
         mac_only = args.mac_only or target_config.StepFact.MACOS in needs
@@ -2648,6 +2669,8 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
         # A GPU-only test step keeps the configured GPU targets; the caller cannot name machines (List 2602).
         gpu_test_targets = target_config.gpu_test_targets(conf.read("build_targets")) if args.gpu_targets else ()
         registry = conf.read("build_targets") if mac_only else None
+        identity = replace(local.identity, what=assignment_what(args.assignment_file),
+                           asked=asked_machines(args, registry), facts=step_facts(args))
         # A Mac-only step is pinned to the configured macOS target, so the routing rule lets a build leave natedev.
         selection = (step_selection.Pinned(args.target) if args.target else
                      step_selection.Pinned(target_config.macos_target(registry)) if registry is not None and mac_only
@@ -2687,8 +2710,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
                 memory_kill_retry=args.memory_kill_retry), prerequisite=prerequisite,
             purpose=placement.SpeculativeCopy(args.parent_episode, args.call_started)
                 if args.parent_episode else placement.NormalStep(),
-            route=(route := constrained_step_route(asked_route, constraints)),
-            local_from_configuration=route != asked_route)
+            route=constrained_step_route(asked_route, constraints))
         if args.request_file is not None:
             write_text_atomic(args.request_file, wire.encode_request(request), new_file_mode=0o600)
             return 0

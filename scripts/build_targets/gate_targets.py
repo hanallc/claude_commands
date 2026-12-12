@@ -36,11 +36,11 @@ class NoEnabledTarget:
     reason: str = "No enabled build target can run this Claude gate. Check enabled.* in build_targets.conf."
 
 
-def uses_parent_reservation(command: tuple[str, ...]) -> bool:
-    """Keep a nested named module under its parent reservation."""
+def parent_reservation(command: tuple[str, ...]) -> wire.ParentReservation | wire.NoParentReservation:
+    """The parent reservation of a nested named module, from the reserved-step marker (List 2760)."""
     job = command_job(command)
-    return (isinstance(job, StepJob) and job.step == "test-modules"
-            and isinstance(outer_reservation(match_cpu_pool=True), OuterReservation))
+    parent = outer_reservation(match_cpu_pool=True) if isinstance(job, StepJob) and job.step == "test-modules" else None
+    return wire.ParentReservation(parent.reservation) if isinstance(parent, OuterReservation) else wire.NO_PARENT_RESERVATION
 
 
 def scaler_gate_exclusion(registry: conf.ConfigRead, target: target_config.ScalerTarget) -> str:

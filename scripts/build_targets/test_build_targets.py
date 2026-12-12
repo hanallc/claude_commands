@@ -1325,11 +1325,9 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
                          placement.AllowedHost())
         self.assertEqual(build_targets.current_fixed_eligibility(replace(constraints, repository="hana"),
                                                                  target_config.ANY_ELIGIBLE_TARGET), {})
-        # The client made the route local because the configuration excluded the Mac at the ask: read it again.
+        # The queue builds the route from the fields (List 2760): a local route is an ask, a step fact or a tree write,
+        # so the Mac stays excluded, even when the reasons read the same as a configuration reason.
         configured_local = target_config.LocalRequired("offload_exclude")
-        self.assertEqual(build_targets.current_fixed_eligibility(
-            constraints, configured_local, local_from_configuration=True)["mac"], placement.AllowedHost())
-        # The caller chose natedev (--local): the Mac stays excluded, even when the reasons read the same.
         for route in (target_config.LOCAL_CALLER, configured_local):
             with self.subTest(route=route):
                 self.assertEqual(build_targets.current_fixed_eligibility(constraints, route)["mac"],

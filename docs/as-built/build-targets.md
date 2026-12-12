@@ -60,7 +60,11 @@ Copy wrappers apply this rule before target overrides.
 Promotion without tests uses natedev.
 Explicit targets take precedence over `BUILDLOG_GATE_TARGETS`, which takes precedence over the default.
 Only a producer session can ask for named machines (List 845, List 2602). A unit asks its producer to run the command.
-A request carries the machines of the caller's own word in one field, `asked` (List 2760): a `--targets` list, `BUILDLOG_GATE_TARGETS` or a `place-step --target`. A route never names a machine. `verify.sh` has no flag that names a machine.
+A request carries the machines of the caller's own word in one field, `asked` (List 2760): a `--targets` list, `BUILDLOG_GATE_TARGETS`, a `place-step --target`, `--local-only` (natedev) or `--mac-only` (the Mac). A route never names a machine. `verify.sh` has no flag that names a machine.
+A request carries what the step needs in the `facts` field: `macos` and `linux-only` (`--needs`), `tree-write` (`--writes-tree`), `gpu` (`--gpu-targets`) and `natedev-only` (the `gate.py` natedev-only flags).
+The queue builds the route from `asked` and `facts` and keeps no route that the caller sent. A gate's route is any eligible target; its candidates hold its targets.
+Each placement request sends its command kind. A request with no command kind is refused for every caller with one line.
+A gate request sends the `gate.py --box-type` and `--region` pin (List 931) in `aws_only`, and a named module under its parent's reservation sends that reservation in `reservation`. The queue reads no argv for either.
 The admission service reads the peer process from the socket and walks its parent chain to the first Claude session.
 The staff record of that session must have the kind `producer`.
 A detached run has no session on its chain. Its run record (`UNIT_DETACHED_RECORD`) names the staff row, and its supervisor must be on the chain.
@@ -86,16 +90,15 @@ A Mac pin makes a Mac-only run. A natedev pin makes a local run with the reason 
 A pin to another machine pins the movable steps to that machine.
 `verify.sh` refuses `--mac`, `--local` and `--target` with one line: "You may not ask for a machine; only a producer can authorize a named machine."
 The configured default needs no proof.
-The client reads the configuration for the candidates and for a local route that the configuration made. A caller's `CONF_DIR` can change that reading.
+The client reads the configuration for the candidates. A caller's `CONF_DIR` can change that reading.
 The queue reads the step's fixed eligibility again from its own configuration, the same reading that each pass uses.
 A step on the configured order whose candidates leave out a machine that the queue allows names the machines it kept.
-A local route claimed from the configuration names natedev when the queue's reading allows another machine.
 A step whose candidates are only Hana GPU targets (`--gpu-targets`) is outside that reading and is the code's choice.
-A step with no command kind, or with a repository path that is not an absolute folder, is refused with one line: the queue cannot read its configuration.
+A step with a repository path that is not an absolute folder is refused with one line: the queue cannot read its configuration.
 A reading that keeps a step on natedev holds only when the caller cannot write its inputs. The repository must be a configured repository.
 The command kind must be the kind of the command words (`cargo nextest`, `test`, `clippy`, `mend`, `check`, `doc`, `build`), a verb of the `verify.sh` call on the caller's process chain, or a hand made run (`hand_made.py` on the chain).
 Otherwise the step gets the same one-line refusal. A `--repo-root` of an unknown folder or a kind in `offload_exclude` from another caller proves nothing.
-A read error of the queue's own configuration files gives an empty reading or a read-failure exclusion (`state unreadable`, `mac_linux_settings_unreadable`). Neither proves a local claim, so that claim names natedev.
+A read error of the queue's own configuration files gives an empty reading or a read-failure exclusion (`state unreadable`, `mac_linux_settings_unreadable`). Neither keeps a step on natedev.
 A pin selection names its machine on any route (`offload.py --target`, a direct `offload.py` run). A Mac-only selection claims the `macos` fact on any route.
 A candidate with the caller's own settings file names its machine. A gate's AWS candidate keeps its settings file.
 The queue proves a pin selection itself in two cases. A Mac restart sends the episode again to the target of the queue's own assignment.

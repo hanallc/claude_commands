@@ -93,6 +93,9 @@ class _ProcessStat:
     start: str
 
 
+# Each placement request sends its command kind (List 2760).
+NO_COMMAND_KIND = f"{wire.NAMED_MACHINES_RULE} The request sends no command kind, and the queue reads no kind from a step name."
+
 type FixedReading = Mapping[str, placement.AllowedHost | placement.FixedExclusion]
 # No selection pin that the queue proved itself.
 NO_PINS: frozenset[str] = frozenset()
@@ -103,10 +106,9 @@ def requested_machines(request: wire.Request, reading: FixedReading | None = Non
     """The machines the caller chose, or none when the code and the configuration choose (List 2602).
 
     The asked field holds the caller's own word (List 2760); a route never names a machine.
-    A local route of the caller's own choice names this host. A step fact (macOS, Linux-only code,
-    this host), a tree write and a local route that the configuration made are the code's choice.
-    `reading` is the queue's own reading of the configuration for this step (bob 15:01, point 3). The candidates and
-    the local_from_configuration field come from the caller's reading, and a caller's CONF_DIR can change that reading.
+    The facts field (macOS, Linux-only code, a tree write) is the code's choice, and the queue proves it.
+    `reading` is the queue's own reading of the configuration for this step (bob 15:01, point 3). The candidates
+    come from the caller's reading, and a caller's CONF_DIR can change that reading.
     A step on the configured order whose candidates leave out a machine that the queue allows names the machines it kept.
     A step that keeps only targets outside the reading (the Hana GPU targets of --gpu-targets) is the code's choice.
     An empty reading (the queue cannot read the step's repository) proves nothing either way.
@@ -126,10 +128,7 @@ def requested_machines(request: wire.Request, reading: FixedReading | None = Non
         if isinstance(candidate.settings, placement.ExplicitProviderSettings) and candidate.destination.provider != "scaler"))
     if explicit and request.identity.gate_targets is None:
         return explicit
-    route = request.route
-    if isinstance(route, target_config.LocalRequired) and not _local_by_code(request, reading):
-        return (local_machine(),)
-    if (isinstance(route, target_config.AnyEligibleTarget) and reading
+    if (reading and isinstance(field_route(request), target_config.AnyEligibleTarget)
             and isinstance(request.constraints.selection, placement.ConfiguredOrder)
             and request.identity.gate_targets is None):
         kept = tuple(dict.fromkeys(candidate.destination.target for candidate in request.constraints.candidates))
@@ -142,11 +141,38 @@ def requested_machines(request: wire.Request, reading: FixedReading | None = Non
 
 
 def request_fact(request: wire.PlacementRequest) -> target_config.StepFact | None:
-    """The step fact that a request claims: its route, or a Mac-only selection on any route (bob 22:29, K3)."""
-    fact = target_config.step_fact(request.route)
-    if fact is None and isinstance(request.constraints.selection, placement.MacOnlyHost):
+    """The step fact that the request's facts field claims, which the queue proves (List 2760)."""
+    facts = request.identity.facts
+    # A Mac-only selection claims macOS until the queue makes the selection (List 2760 phase C).
+    if "macos" in facts or isinstance(request.constraints.selection, placement.MacOnlyHost):
         return target_config.StepFact.MACOS
-    return fact
+    if "linux-only" in facts:
+        return target_config.StepFact.LINUX_ONLY
+    return None
+
+
+def field_route(request: wire.PlacementRequest) -> target_config.StepRoute:
+    """The route that the asked and facts fields give; the queue reads no route from the caller (List 2760).
+
+    A gate's candidates hold its targets, so its route names no machine.
+    """
+    if request.identity.gate_targets is not None:
+        return target_config.ANY_ELIGIBLE_TARGET
+    facts, asked = request.identity.facts, request.identity.asked
+    if "linux-only" in facts:
+        return target_config.LocalRequired(target_config.step_fact_local_reason(frozenset({target_config.StepFact.LINUX_ONLY})))
+    if writes_tree(request):
+        return target_config.WRITES_TREE
+    names = asked.names if isinstance(asked, wire.AskedMachines) else ()
+    if len(names) == 1 and names[0] == local_machine():
+        # The caller's own reason (a producer's pin) is the text the Builds page shows.
+        route = request.route
+        return route if isinstance(route, target_config.LocalRequired) else target_config.LOCAL_CALLER
+    if "macos" in facts:
+        return target_config.MAC_ONLY
+    if len(names) == 1:
+        return target_config.PinnedTarget(names[0])
+    return target_config.ANY_ELIGIBLE_TARGET
 
 
 def unreadable_step(request: wire.PlacementRequest) -> str:
@@ -156,8 +182,6 @@ def unreadable_step(request: wire.PlacementRequest) -> str:
     the caller's own exclusions, so a caller could leave out a machine. A read error of the queue's own files is not here.
     """
     constraints = request.constraints
-    if isinstance(constraints.command_kind, placement.CommandKindNotSent):
-        return "the request sends no command kind"
     repository = Path(constraints.repository)
     if not repository.is_absolute():
         return "its repository path is not absolute"
@@ -168,19 +192,6 @@ def unreadable_step(request: wire.PlacementRequest) -> str:
 
 def unreadable_refusal(why: str, role: NotProducer) -> str:
     return f"{wire.NAMED_MACHINES_RULE} The queue cannot read this step's configuration: {why}, and the caller is {role.reason}."
-
-
-def _local_by_code(request: wire.PlacementRequest, reading: FixedReading | None) -> bool:
-    """True when the code keeps the step on natedev: a step fact, a tree write, or a configuration that excludes every other machine.
-
-    The configuration claim holds only when the queue's own reading allows no other machine (bob 15:01, point 3).
-    """
-    route = request.route
-    if isinstance(route, target_config.LocalRequired) and target_config.local_reason_from_facts(route.reason):
-        return True
-    if request.local_from_configuration and reading and only_local(reading):
-        return True
-    return writes_tree(request)
 
 
 def only_local(reading: FixedReading) -> bool:
@@ -261,7 +272,7 @@ def _chain_commands(peer: int, proc: Path) -> Iterator[tuple[str, ...]]:
 
 def writes_tree(request: wire.PlacementRequest) -> bool:
     """True when the step writes the tree (cargo fmt, a --fix repair): it runs on natedev, also in a pinned run."""
-    return request.route == target_config.WRITES_TREE and target_config.command_writes_tree(request.constraints.command)
+    return "tree-write" in request.identity.facts and target_config.command_writes_tree(request.constraints.command)
 
 
 def local_machine() -> str:

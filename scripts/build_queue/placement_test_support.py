@@ -71,7 +71,7 @@ def placement_request(fixture: AdmissionFixture, *, session: placement.Submittin
     local = replace(local, run=wire.RunIdentity(local.owner.pid, local.owner.start_time))
     destination = placement.PlacementDestination("mac", "mac", "fixture-mac", scope)
     constraints = placement.PlacementConstraints(execution_identity.SourceKeyKnown("source-a"), ("cargo", "nextest", "run"), "hana", "hana", session,
-                                                 (placement.PlacementCandidate(destination),))
+                                                 (placement.PlacementCandidate(destination),), command_kind="test")
     owner = placement.SubmittingOwner(fixture.server.host, local.owner.pid, local.owner.start_time)
     return wire.PlacementRequest(local.episode, owner, local.since, local.profile, constraints,
                                  identity=local.identity, run=local.run,

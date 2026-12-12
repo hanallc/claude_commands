@@ -244,16 +244,16 @@ class ServiceCase:
     def request(self, *, caller_supplied: bool = False,
                 route: target_config.StepRoute = target_config.ANY_ELIGIBLE_TARGET,
                 names: tuple[str, ...] | None = ("natedev", "mac-linux"),
-                command: tuple[str, ...] | None = None, local_from_configuration: bool = False,
-                asked: tuple[str, ...] = ()) -> wire.PlacementRequest:
+                command: tuple[str, ...] | None = None,
+                asked: tuple[str, ...] = (), facts: tuple[wire.StepFactWord, ...] = ()) -> wire.PlacementRequest:
         request = readable(placement_request(self.fixture), self.fixture.root)
         targets = None if names is None else placement.GateTargets(names, (), caller_supplied)
         # The client sets the asked field from the caller's own word (List 2760).
         words = asked or (names if caller_supplied and names is not None else ())
         constraints = request.constraints if command is None else replace(request.constraints, command=command)
         return replace(request, identity=replace(request.identity, gate_targets=targets,
-                                                 asked=wire.AskedMachines(words) if words else wire.NO_ASKED_MACHINE), route=route,
-                       constraints=constraints, local_from_configuration=local_from_configuration)
+                                                 asked=wire.AskedMachines(words) if words else wire.NO_ASKED_MACHINE,
+                                                 facts=facts), route=route, constraints=constraints)
 
     def replies(self, request: wire.PlacementRequest) -> list[wire.Reply]:
         peer, other = socket.socketpair()
@@ -296,7 +296,7 @@ class NamedMachineServiceTests(unittest.TestCase):
             + "This run asks for mac-linux, and the caller is a Codex worker.")])
         # The route alone names no machine (List 2760).
         refusals = named_refusals(case.replies(case.request(names=None, route=target_config.PinnedTarget("mac-linux"))))
-        self.assertFalse([reason for reason in refusals if "This run asks for" in reason])
+        self.assertFalse([reason for reason in refusals if "This run asks for mac-linux" in reason])
 
     def test_a_gate_with_one_configured_target_names_no_machine(self) -> None:
         # Live Dec 12: the natedev lane was 0 and Mac Linux was off, so a merge gate had only claude-aws.
@@ -320,13 +320,11 @@ class NamedMachineServiceTests(unittest.TestCase):
         case = self.service()
         case.role_for(named_machines.NotProducer("the unit verify"))
         cases: dict[str, tuple[wire.PlacementRequest, list[wire.Reply]]] = {
-            "--local": (case.request(names=None, route=target_config.LOCAL_CALLER), refused),
+            "--local": (case.request(names=None, route=target_config.LOCAL_CALLER, asked=("natedev",)), refused),
             "a tree write the command proves": (case.request(
-                names=None, route=target_config.WRITES_TREE, command=("cargo", "clippy", "--fix")), []),
-            "a tree write the command does not prove": (case.request(
-                names=None, route=target_config.WRITES_TREE, command=("cargo", "build")), refused),
-            "the configuration excludes every other machine": (case.request(
-                names=None, route=target_config.LOCAL_CALLER, local_from_configuration=True), []),
+                names=None, facts=("tree-write",), command=("cargo", "clippy", "--fix")), []),
+            # A route alone asks for nothing; the queue builds the route from the fields (List 2760).
+            "a local route with no asked machine": (case.request(names=None, route=target_config.LOCAL_CALLER), []),
         }
         for label, (request, expected) in cases.items():
             with self.subTest(label):
@@ -337,24 +335,19 @@ class NamedMachineServiceTests(unittest.TestCase):
         # The client reads the configuration with the caller's CONF_DIR; the queue reads it again (bob 15:01, point 3).
         allowed, off = placement.AllowedHost(), placement.FixedExclusion("switched off")
         unit = named_machines.NotProducer("the unit verify")
-        cases: dict[str, tuple[dict[str, placement.AllowedHost | placement.FixedExclusion], bool, list[str]]] = {
+        cases: dict[str, tuple[dict[str, placement.AllowedHost | placement.FixedExclusion], list[str]]] = {
             "the candidates leave out an allowed natedev": (
-                {"mac": allowed, "natedev": allowed}, False,
+                {"mac": allowed, "natedev": allowed},
                 [REFUSAL_HEAD + "This run asks for mac, and the caller is the unit verify."]),
-            "the left-out natedev is off": ({"mac": allowed, "natedev": off}, False, []),
-            "no reading": ({}, False, []),
-            "only targets outside the reading (Hana GPU)": ({"natedev": allowed}, False, []),
-            "a local claim with an allowed Mac": (
-                {"mac": allowed, "natedev": allowed}, True,
-                [REFUSAL_HEAD + "This run asks for natedev, and the caller is the unit verify."]),
-            "a local claim with every other machine off": ({"mac": off, "natedev": allowed}, True, []),
+            "the left-out natedev is off": ({"mac": allowed, "natedev": off}, []),
+            "no reading": ({}, []),
+            "only targets outside the reading (Hana GPU)": ({"natedev": allowed}, []),
         }
-        for label, (reading, local, expected) in cases.items():
+        for label, (reading, expected) in cases.items():
             with self.subTest(label):
                 case = self.service()
                 case.role_for(unit)
-                route = target_config.LOCAL_CALLER if local else target_config.ANY_ELIGIBLE_TARGET
-                request = case.request(names=None, route=route, local_from_configuration=local)
+                request = case.request(names=None)
                 # The step's repository is a configured repository: a local claim reads only those (bob 00:54, point 1).
                 with mock.patch.object(build_targets, "current_fixed_eligibility", return_value=reading), \
                         mock.patch.object(named_machines, "local_machine", return_value="natedev"), \
@@ -415,8 +408,11 @@ MAC_FACT_REFUSAL = (REFUSAL_HEAD + "This run asks for macos, and the queue canno
 LINUX_FACT_REFUSAL = (REFUSAL_HEAD + "This run asks for linux-only, and the queue cannot prove it: no earlier lint step "
                       + "of this run failed on natedev, and no earlier Mac step of this run skipped Linux-only code of "
                       + "this package.")
-NEEDS_LINUX = target_config.LocalRequired(target_config.step_fact_local_reason(
-    frozenset({target_config.StepFact.LINUX_ONLY})))
+
+
+def needs(request: wire.PlacementRequest, fact: wire.StepFactWord) -> wire.PlacementRequest:
+    """The request with the step fact that the code of the step sends (List 2760)."""
+    return replace(request, identity=replace(request.identity, facts=(fact,)))
 
 
 class StepFactProofTests(unittest.TestCase):
@@ -454,40 +450,39 @@ class StepFactProofTests(unittest.TestCase):
             execution_identity.ExecutionEvidenceUnavailable("the command has ended", self.fixture.clock.now()),
             placement.AttemptCompleted(status), placement.DispatchPathSettled()))
 
-    def later_step(self, first: wire.PlacementRequest, route: target_config.StepRoute) -> wire.PlacementRequest:
-        """A later step of the same run."""
-        return replace(placement_request(self.fixture), run=first.run, route=route)
+    def later_step(self, first: wire.PlacementRequest, fact: wire.StepFactWord) -> wire.PlacementRequest:
+        """A later step of the same run that needs the fact."""
+        return needs(replace(placement_request(self.fixture), run=first.run), fact)
 
     def test_a_hand_needs_macos_is_refused_with_one_line(self) -> None:
-        self.assertEqual(self.unit_step(replace(placement_request(self.fixture), route=target_config.MAC_ONLY)),
+        self.assertEqual(self.unit_step(needs(placement_request(self.fixture), "macos")),
                          [MAC_FACT_REFUSAL])
 
     def test_a_mac_command_proves_macos_only_in_a_mac_job_of_the_code(self) -> None:
         request = placement_request(self.fixture)
-        request = replace(request, route=target_config.MAC_ONLY,
-                          constraints=replace(request.constraints, command_kind="run"))
+        request = needs(replace(request, constraints=replace(request.constraints, command_kind="run")), "macos")
         self.assertEqual(self.unit_step(request, mac_job=True), [])
         self.assertEqual(self.unit_step(request), [MAC_FACT_REFUSAL], "the kind alone is the caller's claim")
 
     def test_a_lint_step_that_failed_on_the_mac_proves_macos_for_the_run(self) -> None:
         first = self.lint_request()
         self.finish_on_mac(first, 1)
-        self.assertEqual(self.unit_step(self.later_step(first, target_config.MAC_ONLY)), [])
-        other = replace(self.later_step(first, target_config.MAC_ONLY), run=wire.RunIdentity(first.owner.pid + 1, "other"))
+        self.assertEqual(self.unit_step(self.later_step(first, "macos")), [])
+        other = replace(self.later_step(first, "macos"), run=wire.RunIdentity(first.owner.pid + 1, "other"))
         self.assertEqual(self.unit_step(other), [MAC_FACT_REFUSAL], "another run has no proof")
 
     def test_a_natedev_hold_on_the_caller_proves_macos(self) -> None:
-        request = replace(self.lint_request(), route=target_config.MAC_ONLY)
+        request = needs(self.lint_request(), "macos")
         holders = self.fixture.root / "holders"
         holders.mkdir(parents=True, exist_ok=True)
         _ = (holders / "other").write_text("test hold\n")
         # The peer of the request is this process; the hold proof reads its start time.
         write_process(self.fixture.proc.path, os.getpid(), parent=1, name="python3")
         self.assertEqual(self.unit_step(request), [])
-        self.assertEqual(self.unit_step(replace(placement_request(self.fixture), route=target_config.MAC_ONLY)),
+        self.assertEqual(self.unit_step(needs(placement_request(self.fixture), "macos")),
                          [MAC_FACT_REFUSAL], "a hold proves macos only for a lint step")
         # The command words decide a lint step; the kind is the caller's claim (bob 17:00, E1 blocker 2).
-        self.assertEqual(self.unit_step(replace(self.lint_request(("cargo", "build")), route=target_config.MAC_ONLY)),
+        self.assertEqual(self.unit_step(needs(self.lint_request(("cargo", "build")), "macos")),
                          [MAC_FACT_REFUSAL], "kind lint with another command")
         self.assertEqual(self.unit_step(request, session=""), [MAC_FACT_REFUSAL], "a caller with no staff session")
         from scripts.build_hold import build_hold
@@ -500,22 +495,22 @@ class StepFactProofTests(unittest.TestCase):
         # The run identity is a field the caller sends; the run's process must be on the caller's chain (bob 15:01, point 5).
         first = self.lint_request()
         self.finish_on_mac(first, 1)
-        self.assertEqual(self.unit_step(self.later_step(first, target_config.MAC_ONLY), own_run=False), [MAC_FACT_REFUSAL])
-        self.assertEqual(self.unit_step(self.later_step(first, target_config.MAC_ONLY)), [])
+        self.assertEqual(self.unit_step(self.later_step(first, "macos"), own_run=False), [MAC_FACT_REFUSAL])
+        self.assertEqual(self.unit_step(self.later_step(first, "macos")), [])
 
     def test_a_lint_kind_with_other_command_words_is_not_a_lint_step(self) -> None:
         # The command words decide a lint step; the kind is the caller's claim (bob 15:01, point 5).
         first = self.lint_request(("cargo", "build"))
         self.finish_on_mac(first, 1)
-        self.assertEqual(self.unit_step(self.later_step(first, target_config.MAC_ONLY)), [MAC_FACT_REFUSAL])
+        self.assertEqual(self.unit_step(self.later_step(first, "macos")), [MAC_FACT_REFUSAL])
 
     def test_a_lint_step_that_passed_on_the_mac_proves_nothing(self) -> None:
         first = self.lint_request()
         self.finish_on_mac(first, 0)
-        self.assertEqual(self.unit_step(self.later_step(first, target_config.MAC_ONLY)), [MAC_FACT_REFUSAL])
+        self.assertEqual(self.unit_step(self.later_step(first, "macos")), [MAC_FACT_REFUSAL])
 
     def test_a_hand_needs_linux_only_is_refused_with_one_line(self) -> None:
-        self.assertEqual(self.unit_step(replace(placement_request(self.fixture), route=NEEDS_LINUX)), [LINUX_FACT_REFUSAL])
+        self.assertEqual(self.unit_step(needs(placement_request(self.fixture), "linux-only")), [LINUX_FACT_REFUSAL])
 
     def test_a_mac_step_that_skipped_linux_only_code_proves_linux_only(self) -> None:
         checked: list[str] = []
@@ -527,14 +522,14 @@ class StepFactProofTests(unittest.TestCase):
         first = placement_request(self.fixture)
         self.finish_on_mac(first, 0)
         self.fixture.linux_only_after_mac = skipped
-        self.assertEqual(self.unit_step(self.later_step(first, NEEDS_LINUX)), [])
+        self.assertEqual(self.unit_step(self.later_step(first, "linux-only")), [])
         self.assertEqual(checked, ["mac hana"])
 
     def test_the_proof_survives_a_service_restart(self) -> None:
         first = self.lint_request()
         self.finish_on_mac(first, 1)
         self.fixture.restart()
-        self.assertEqual(self.unit_step(self.later_step(first, target_config.MAC_ONLY)), [])
+        self.assertEqual(self.unit_step(self.later_step(first, "macos")), [])
 
     def test_a_producer_permission_for_the_mac_allows_macos(self) -> None:
         case = ServiceCase(self.fixture)
@@ -547,8 +542,7 @@ class StepFactProofTests(unittest.TestCase):
                 "r", "builds", "mac", self.fixture.clock.now() + 600, "Mac proof"), service.Connection(peer))
         case.role_for(named_machines.NotProducer("the showrunner builds", str(showrunner.id)))
         with redirect_stderr(io.StringIO()):
-            self.assertEqual(named_refusals(case.replies(replace(placement_request(self.fixture),
-                                                                 route=target_config.MAC_ONLY))), [])
+            self.assertEqual(named_refusals(case.replies(needs(placement_request(self.fixture), "macos"))), [])
 
 
 class RealReadingTests(unittest.TestCase):
@@ -605,7 +599,7 @@ class RealReadingTests(unittest.TestCase):
         constraints = build_targets.fixed_placement_constraints(self.repository, "", "test", ("cargo", "nextest", "run"),
             request.constraints.session, "source-a")
         route = target_config.LocalRequired("offload_exclude") if local else target_config.ANY_ELIGIBLE_TARGET
-        return replace(request, constraints=constraints, route=route, local_from_configuration=local)
+        return replace(request, constraints=constraints, route=route)
 
     def only(self, request: wire.PlacementRequest, target: str) -> wire.PlacementRequest:
         candidates = tuple(item for item in request.constraints.candidates if item.destination.target == target)
@@ -619,8 +613,9 @@ class RealReadingTests(unittest.TestCase):
         cases: dict[str, tuple[bool, bool, list[str]]] = {
             "the candidates leave out an allowed Mac": (True, False, asks_natedev),
             "the left-out Mac is excluded": (False, False, []),
-            "a local claim with an allowed Mac": (True, True, asks_natedev),
-            "a local claim with the Mac excluded": (False, True, []),
+            # The queue builds the route from the fields, so a caller's local route asks for nothing (List 2760).
+            "a local route with an allowed Mac": (True, True, []),
+            "a local route with the Mac excluded": (False, True, []),
         }
         for label, (mac_allowed, local, expected) in cases.items():
             with self.subTest(label):
@@ -635,7 +630,6 @@ class RealReadingTests(unittest.TestCase):
         request = self.step()
         unreadable = REFUSAL_HEAD + "The queue cannot read this step's configuration: {}, and the caller is the unit verify."
         cases = {
-            "no command kind": (placement.CommandKindNotSent(), str(self.repository), "the request sends no command kind"),
             "a relative repository": ("test", "hana", "its repository path is not absolute"),
             "a missing repository": ("test", str(self.repository / "gone"), "its repository is not a folder"),
         }
@@ -675,9 +669,9 @@ class RealReadingTests(unittest.TestCase):
         with mock.patch.object(build_targets, "current_fixed_eligibility", wraps=build_targets.current_fixed_eligibility) as read:
             self.assertEqual(self.refusals(request), [])
             self.assertEqual(read.call_count, 0)
-            # Changed bytes are a new ask: the rule reads the configuration again.
+            # Changed bytes are a new ask: the rule reads the configuration again. Its local route asks for nothing (List 2760).
             changed = replace(request, constraints=replace(request.constraints, command=("cargo", "nextest", "run", "-p", "portable")))
-            self.assertEqual(self.refusals(changed), [REFUSAL_HEAD + "This run asks for natedev, and the caller is the unit verify."])
+            self.assertEqual(self.refusals(changed), [])
             self.assertEqual(read.call_count, 1)
 
     def test_a_repeat_send_after_a_service_restart_reads_the_configuration_no_more(self) -> None:
@@ -693,9 +687,9 @@ class RealReadingTests(unittest.TestCase):
             self.assertEqual(self.refusals(request), [])
             self.assertEqual(read.call_count, 0)
 
-    def test_an_empty_or_failed_reading_proves_no_local_claim(self) -> None:
+    def test_an_empty_or_failed_reading_with_a_local_route_names_no_machine(self) -> None:
         # bob 00:54, point 4: a reading with no machine, or a failed read of the queue's files, keeps no step on natedev.
-        asks_natedev = [REFUSAL_HEAD + "This run asks for natedev, and the caller is the unit verify."]
+        # The queue builds the route from the fields, so the caller's local route asks for nothing (List 2760).
         readings: dict[str, dict[str, placement.HostEligibility]] = {
             "an empty reading": {},
             "an unreadable Mac state": {"natedev": placement.AllowedHost(), "mac": placement.FixedExclusion("state unreadable")},
@@ -704,7 +698,7 @@ class RealReadingTests(unittest.TestCase):
         }
         for label, reading in readings.items():
             with self.subTest(label), mock.patch.object(build_targets, "current_fixed_eligibility", return_value=reading):
-                self.assertEqual(self.refusals(self.step(local=True)), asks_natedev)
+                self.assertEqual(self.refusals(self.step(local=True)), [])
 
     def test_a_local_claim_needs_a_configured_repository_and_a_proved_kind(self) -> None:
         # bob 00:54, point 1: the reading that keeps a step on natedev holds only for fields the caller cannot write.
@@ -879,7 +873,7 @@ class MachinePermissionTests(unittest.TestCase):
         # The caller is a showrunner, not a producer: the rule reads its permission (bob 16:14, E1 blocker 3).
         _ = self.allow()
         self.as_showrunner()
-        fmt = self.case.request(names=None, route=target_config.WRITES_TREE, command=("cargo", "fmt"))
+        fmt = self.case.request(names=None, facts=("tree-write",), command=("cargo", "fmt"))
         stderr = io.StringIO()
         with redirect_stderr(stderr):
             self.assertEqual(named_refusals(self.case.replies(fmt)), [])
@@ -1179,3 +1173,58 @@ class AskedFieldTests(unittest.TestCase):
         line = wire.encode_request(request)
         self.assertNotIn('"asked"', line, "a request that asks for nothing keeps the old bytes")
         self.assertEqual(cast(wire.PlacementRequest, wire.parse_request(line)).identity.asked, wire.NO_ASKED_MACHINE)
+
+
+class RequestFieldTests(unittest.TestCase):
+    """List 2760 phase B: the facts, kind, reservation and aws_only fields replace the queue's reads of routes and argv."""
+
+    def test_the_queue_builds_the_route_from_the_asked_and_facts_fields(self) -> None:
+        case = ServiceCase(self.enterContext(AdmissionFixture()))
+        linux = target_config.LocalRequired(target_config.step_fact_local_reason(frozenset({target_config.StepFact.LINUX_ONLY})))
+        producer_pin = target_config.LocalRequired("producer bob: proof")
+        cases: dict[str, tuple[wire.PlacementRequest, target_config.StepRoute]] = {
+            "no field, a caller's local route": (case.request(names=None, route=target_config.LOCAL_CALLER),
+                                                 target_config.ANY_ELIGIBLE_TARGET),
+            "linux-only": (case.request(names=None, facts=("linux-only",)), linux),
+            "a tree write the command proves": (
+                case.request(names=None, facts=("tree-write",), command=("cargo", "fmt")), target_config.WRITES_TREE),
+            "a tree write the command does not prove": (
+                case.request(names=None, facts=("tree-write",), command=("cargo", "build")), target_config.ANY_ELIGIBLE_TARGET),
+            "asked natedev keeps the caller's reason": (
+                case.request(names=None, asked=("natedev",), route=producer_pin), producer_pin),
+            "asked natedev with no reason": (case.request(names=None, asked=("natedev",)), target_config.LOCAL_CALLER),
+            "macos": (case.request(names=None, facts=("macos",)), target_config.MAC_ONLY),
+            "asked one other machine": (case.request(names=None, asked=("mac-linux",)), target_config.PinnedTarget("mac-linux")),
+            "a gate": (case.request(caller_supplied=True, names=("natedev",), route=target_config.LOCAL_CALLER),
+                       target_config.ANY_ELIGIBLE_TARGET),
+        }
+        with mock.patch.object(named_machines, "local_machine", return_value="natedev"):
+            for label, (request, route) in cases.items():
+                with self.subTest(label):
+                    self.assertEqual(named_machines.field_route(request), route)
+
+    def test_a_request_with_no_command_kind_is_refused_for_every_caller(self) -> None:
+        case = ServiceCase(self.enterContext(AdmissionFixture()))
+        request = case.request(names=None)
+        unsent = replace(request, constraints=replace(request.constraints, command_kind=placement.CommandKindNotSent()))
+        for label, role in (("unit", named_machines.NotProducer("the unit verify")), ("producer", named_machines.ProducerCaller("bob"))):
+            with self.subTest(label):
+                case.role_for(role)
+                self.assertEqual(case.replies(replace(unsent, episode=uuid.uuid4().hex)),
+                                 [wire.Refused(named_machines.NO_COMMAND_KIND)])
+
+    def test_the_new_fields_cross_the_wire_and_an_old_request_keeps_its_bytes(self) -> None:
+        from scripts.aws_target.gate_pin import gate_pin
+
+        fixture = self.enterContext(AdmissionFixture())
+        request = readable(placement_request(fixture), fixture.root)
+        line = wire.encode_request(request)
+        for name in ('"facts"', '"reservation"', '"aws_only"'):
+            self.assertNotIn(name, line, "a request with no fact, reservation or pin keeps the old bytes")
+        filled = replace(request, identity=replace(request.identity, facts=("macos", "tree-write"),
+                                                   reservation=wire.ParentReservation("parent-1")),
+                         constraints=replace(request.constraints, aws_only=gate_pin("c7i.4xlarge", "us-east-2")))
+        self.assertEqual(wire.parse_request(wire.encode_request(filled)), filled)
+        old = line.replace('"kind":"PlacementRequest"', '"kind":"PlacementRequest","local_from_configuration":true', 1)
+        self.assertNotEqual(old, line)
+        self.assertEqual(wire.parse_request(old), request, "an older request's local mark has no reader")

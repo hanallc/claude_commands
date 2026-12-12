@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 from importlib import import_module
-from typing import Protocol, cast
+from typing import TYPE_CHECKING, Protocol, cast
 from uuid import uuid4
 
 from scripts.build_queue import admission_client as client, admission_protocol as wire
@@ -36,6 +36,9 @@ from scripts.lib.build_steps import (
 )
 from scripts.lib.process_stat import PROC_ROOT
 from scripts.mac_test import claim_state
+
+if TYPE_CHECKING:
+    from scripts.aws_target.gate_pin import GatePin
 
 
 class RunPin(Protocol):
@@ -396,11 +399,11 @@ def gate_targets(command: Sequence[str], source: Path, requested: str = "") -> p
     if command_program(command) not in GATE_SCRIPTS:
         return placement.GateTargets((), ())
     from scripts.build_targets.gate_targets import (
-        NoEnabledTarget, caller_gate_targets, eligible_gate_targets, uses_parent_reservation,
+        NoEnabledTarget, caller_gate_targets, eligible_gate_targets, parent_reservation,
     )
 
     arguments = tuple(command)
-    if uses_parent_reservation(arguments):
+    if isinstance(parent_reservation(arguments), wire.ParentReservation):
         return placement.GateTargets((), ())
     names = requested or os.environ.get('BUILDLOG_GATE_TARGETS', '')
     if names:
@@ -458,7 +461,9 @@ def report_parent_gate_targets(parent: client.OuterReservation) -> Generator[Non
 def _gate_request(command: Sequence[str], source: Path, targets: placement.GateTargets,
                   owner: wire.Owner, position: CopyQueuePosition, run: wire.RunIdentity,
                   sidecar: Path, replaces: tuple[wire.RunIdentity, ...] = ()) -> wire.PlacementRequest:
-    from scripts.build_targets.gate_targets import natedev_only_flag, home_only_reason, requested_scaler_candidate
+    from scripts.build_targets.gate_targets import (
+        home_only_reason, natedev_only_flag, parent_reservation, requested_scaler_candidate,
+    )
 
     arguments = tuple(command)
     flag = natedev_only_flag(arguments)
@@ -491,12 +496,14 @@ def _gate_request(command: Sequence[str], source: Path, targets: placement.GateT
         if not named:
             raise FirstStepRefused(f'gate target {name} is not configured')
         candidates.extend(named)
+    # The client sends the pin of its own gate.py flags; the queue reads no argv (List 2760).
     constraints = placement.PlacementConstraints(source_key, arguments, str(source), '', session,
-        tuple(candidates), command_kind='final')
+        tuple(candidates), command_kind='final', aws_only=cast('GatePin', _gate_pin_module().command_pin(arguments)))
     has_scaler = any(candidate.destination.provider == "scaler" for candidate in candidates)
     exclusions = tuple((machine, reason) for machine, reason in targets.exclusions if machine != "aws" or not has_scaler)
     identity = replace(local.identity, gate_targets=replace(targets, names=tuple(ordered_names), exclusions=exclusions),
-                       asked=asked_machines(targets))
+                       asked=asked_machines(targets), facts=("natedev-only",) if flag is not None else (),
+                       reservation=parent_reservation(arguments))
     # The candidates hold the targets; the route names no machine (List 2760).
     route = target_config.ANY_ELIGIBLE_TARGET
     return wire.PlacementRequest(position.episode, placement.SubmittingOwner(store.host_name(), owner.pid, owner.start_time),

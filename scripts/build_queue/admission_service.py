@@ -39,7 +39,7 @@ from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast, override
 
 from scripts.alerts import switch
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope, command_daily_limit
-from scripts.aws_target.gate_pin import NO_PIN, UNPINNED, GatePin, PinValue, Pinned, command_pin
+from scripts.aws_target.gate_pin import NO_PIN, UNPINNED, GatePin, PinValue, Pinned
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_queue import snapshot_codec as codec
@@ -74,7 +74,7 @@ from scripts.buildlog import repository, store
 from scripts.lib import test_phase
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
 from scripts.build_queue.placement import MAC_LINUX_NO_ANSWER, MAC_LINUX_START_UNCONFIRMED
-from scripts.lib.build_steps import GATE_SCRIPTS, StepNames, command_program, gate_job_from_process, read_step_names
+from scripts.lib.build_steps import StepNames, gate_job_from_process, read_step_names
 
 from scripts.build_queue.scope_activity import (
     IdleService, LiveBuildRun, NoLiveBuildRun, NotServiceSlice, RunningServiceJob, WaitingServiceJob, UnmatchedServiceJob,
@@ -6595,7 +6595,7 @@ class AdmissionServer:
             request.constraints.command, generation, request.constraints.repository,
             request.constraints.package, request.profile.step, settings,
             request.owner if destination.provider == "local" else placement.NoLocalHoldOwner(),
-            request.constraints.command_kind, mac_switch_check=switch_check)
+            request.constraints.command_kind, mac_switch_check=switch_check, aws_only=request.constraints.aws_only)
 
     def _host_probe_timeout(self, key: placement.HostEvidenceKey) -> float:
         if key.destination.provider == "local":
@@ -7130,7 +7130,7 @@ class AdmissionServer:
             observed_at = self.clock.now()
             if isinstance(eligibility, placement.AllowedHost):
                 mode = SuiteMode.TARGETED if key.step == SuiteMode.TARGETED.value else SuiteMode.GATE
-                reading = self._scaler_reading(destination.target, mode, command_daily_limit(key.command), command_pin(key.command))
+                reading = self._scaler_reading(destination.target, mode, command_daily_limit(key.command), key.aws_only)
                 eligibility, observed_at = reading.eligibility, reading.started_at
             return placement.FreshHostEvidence(key, observed_at, key.configuration_generation, eligibility)
         if is_mac_linux_guest(destination):
@@ -7970,8 +7970,7 @@ done
         if (current := cache.get(request.episode)) is None:
             from scripts.build_targets.build_targets import current_fixed_eligibility
 
-            current = cache[request.episode] = current_fixed_eligibility(
-                request.constraints, request.route, local_from_configuration=request.local_from_configuration)
+            current = cache[request.episode] = current_fixed_eligibility(request.constraints, request.route)
         return current
 
     @staticmethod
@@ -8030,7 +8029,8 @@ done
         registry = _provider_configuration().read("build_targets")
         guest = is_mac_linux_guest(destination)
         off = "mac_linux_off" if guest else "off"
-        recover_switch = guest and command_program(request.constraints.command) not in GATE_SCRIPTS
+        # Only a gate request carries gate targets; the queue reads no program name (List 2760).
+        recover_switch = guest and request.identity.gate_targets is None
         if destination.provider == "local":
             name = profile_repository_name(request.profile)
         elif destination.provider == "scaler" or guest:
@@ -10135,6 +10135,13 @@ done
             kept = self.placement_requests[placing.episode]
             return replace(placing, route=kept.route, constraints=replace(
                 placing.constraints, candidates=kept.constraints.candidates, selection=kept.constraints.selection))
+        if placing is not None:
+            if isinstance(placing.constraints.command_kind, placement.CommandKindNotSent):
+                # Each request sends its command kind; the queue reads no kind from the step name (List 2760).
+                return wire.Refused(named_machines.NO_COMMAND_KIND)
+            # The asked and facts fields give the route; the queue keeps no route that the caller sent (List 2760).
+            placing = replace(placing, route=named_machines.field_route(placing))
+            request = placing
         stepwise = placing is not None and placing.identity.gate_targets is None
         # The queue's own configuration reading for the step (bob 15:01, point 3).
         reading = self._current_fixed_eligibility(placing) if placing is not None and stepwise else None

@@ -14,9 +14,9 @@ Order: nate via bob, Dec 12 12:06 and 12:10 HKT. Producer: bob. Owner: queue uni
 | --- | --- | --- |
 | `asked` | `AskedMachines(names)` or `NoAskedMachine()` | only the caller's own word: `--targets`, `BUILDLOG_GATE_TARGETS`, `verify.sh --target`, `offload.py --target`, `copy_watch.py` pin, `hand_made.py --machine` |
 | `facts` | a set of `StepFact` (macOS, Linux only, GPU, tree write, natedev only) or empty | the code of the step: `step_route` inputs, `gate.py` natedev-only flags, `--gpu-targets` |
-| `kind` | a `CommandKind` | always sent; `CommandKindNotSent` goes away |
+| `kind` | a `CommandKind` | always sent; the queue refuses a request without one. `CommandKindNotSent` stays only to read saved records |
 | `reservation` | `ParentReservation(id)` or `NoParentReservation()` | the client, from the reserved-step marker |
-| `aws_only` | `GatePinned(words)` or `NoGatePin()` | `gate.py` pin flags (List 931), as a field and not an argv read |
+| `aws_only` | a `GatePin` on the constraints (`NO_PIN` when unpinned) | `gate.py` pin flags (List 931), as a field and not an argv read; the host evidence key carries it |
 
 The queue builds the route, the candidates and the selection from these fields and its own configuration at each pass.
 The client sends no route pin, no candidate list and no exclusions read from the configuration.
@@ -42,7 +42,7 @@ The client sends no route pin, no candidate list and no exclusions read from the
 | 15 | `gate_targets.py:139` `natedev_only_flag`, `build_steps.py:165` | a step fact from argv | `facts` |
 | 16 | `gate_targets.py:39` `uses_parent_reservation` | a parent reservation from argv | `reservation` |
 | 17 | `gate_pin.py:103` `command_pin` (via `first_step.py:51`) | an AWS-only pin from argv | `aws_only` |
-| 18 | `build_steps.py:103` `command_program` | a gate from the program name | `kind` |
+| 18 | `build_steps.py:103` `command_program` (in `admission_service._lane_eligibility`) | a gate from the program name | the `gate_targets` field: only a gate request carries it |
 
 The caller role (`named_machines.caller_role`, the process chain and the run record) is a proof, not an inference. It stays.
 
