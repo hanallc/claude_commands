@@ -909,7 +909,7 @@ def finish_cancellations(requests: list[PromptCancellation]) -> None:
 
 
 def retire_key(path: Path, key: str) -> Delivery:
-    return Delivery(path, "retire", session_send.send_argv(*push_texts.user_retire_argv(SENDER, key)[2:], send_script=SEND))
+    return Delivery(path, "retire", push_texts.user_retire_argv(SENDER, key, send_script=SEND))
 
 
 def end_prompt(watch: WatchedUnit | WatchedShowrunner) -> Delivery | None:
@@ -1246,7 +1246,7 @@ def prompt_owner(watch: WatchedUnit | WatchedShowrunner, recipient: PromptRecipi
         text = f"{watch.name} on {machine_name()} waits at a permission prompt: {request}."
     key = f"{watch.prompt_key}:owner:{prompt['tool'] or prompt['since']}"
     return Delivery(watch.prompt_path, "prompt-owner", session_send.send_argv(
-        "--to", recipient.address, "--from", SENDER, "--key", key, "--text", text, send_script=SEND))
+        "--to", recipient.address, "--from", SENDER, "--key", key, "--text", text, send_script=SEND, urgent=False))
 
 
 def queue_prompt(watch: WatchedUnit | WatchedShowrunner, recipient: PromptRecipient | NoPromptRecipient,
@@ -1306,7 +1306,7 @@ def delivery(path: Path, kind: str, socket: str, key: str, text: str, *, generat
     qualification = ("--owner-generation", str(generation)) if generation else ()
     receipt = ("--delivery-id", key) if address.startswith("staff:") else ()
     return Delivery(path, kind, session_send.send_argv("--to", address, "--from", "stall-watch",
-                                 "--key", key, "--text", text, *qualification, *receipt, send_script=SEND))
+                                 "--key", key, "--text", text, *qualification, *receipt, send_script=SEND, urgent=False))
 
 
 def _showrunner_route(configured: showrunners.Showrunner, record: staff.StaffSnapshot) -> str:

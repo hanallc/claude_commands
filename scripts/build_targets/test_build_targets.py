@@ -1931,7 +1931,8 @@ class WaitLocalTests(IsolatedBuildTargetTest):
                             if others and not owner:
                                 send.assert_called_once_with(session_send.send_argv(
                                     "--to", "session:peer", "--text",
-                                    "verify.sh: build has no session; waits on peer hold for peer checks."),
+                                    "verify.sh: build has no session; waits on peer hold for peer checks.",
+                                    urgent=False),
                                     capture_output=True, text=True, errors="replace", timeout=30)
                             else:
                                 send.assert_not_called()
@@ -2047,7 +2048,7 @@ class WaitLocalTests(IsolatedBuildTargetTest):
                     self.assertEqual(errors.count(line), 1)
                     if label != "unreadable-timeout":
                         send.assert_called_once_with(sender if program else session_send.send_argv(
-                            "--to", "session:hana", "--text", line),
+                            "--to", "session:hana", "--text", line, urgent=False),
                                                      capture_output=True, text=True, errors="replace", timeout=timeout)
 
 

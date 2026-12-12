@@ -334,7 +334,7 @@ findings.py status --session-dir <dir> [--phase <id>]
 
 ```text
 progress_history.py start-run --session-dir <dir> --working-dir <dir> [--plan-doc <path>]
-progress_history.py start-phase --session-dir <dir> --phase-id <id> --phase-title <title> [--work-order-file <path>] [--started-at <ISO with zone>]
+progress_history.py start-phase --session-dir <dir> --phase-id <id> --phase-title <title> [--plan-doc <path>] [--work-order-file <path>] [--started-at <ISO with zone>]
 pass_record.py start-pass ...        # launcher only
 pass_record.py finish-pass ...       # launcher only, or --orphaned-launcher --status canceled
 progress_history.py start-activity --session-dir <dir> --label <label> --activity <text> [--started-at <ISO with zone>]
@@ -440,7 +440,8 @@ retired ids puts the active phase at an ordinal that matches neither number.
 The Phases count adds the run's active phase when the run's own plan has no
 heading for it, so "Phase 32" never sits beside "of 31". `start-phase` refuses
 such a phase: an id other than `ad hoc` that the run's plan does not list exits
-and names the heading to add. hana cables, 2026-10-19: Phase 32's heading was
+and names the heading to add. With `--plan-doc <path>`, the check reads that
+plan, for example the plan in a phase worktree, in place of the run's plan. hana cables, 2026-10-19: Phase 32's heading was
 only in a scratch clone, and the report read "19 of 31 done" beside "Phase 32".
 
 The ETA line comes from `_phase_eta_line(session_dir, phase_number)`, which

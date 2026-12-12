@@ -364,7 +364,8 @@ def send(address: str, text: str) -> Delivered | NotSent:
         return Delivered()
     try:
         result = subprocess.run(session_send.send_argv("--to", address, "--from", SENDER, "--text", text,
-                                 send_script=Path(os.environ.get("WASTE_WATCH_SEND") or session_send.SEND_SCRIPT)),
+                                 send_script=Path(os.environ.get("WASTE_WATCH_SEND") or session_send.SEND_SCRIPT),
+                                 urgent=False),
                                 capture_output=True, text=True, check=False, timeout=send_budget.seconds())
     except (OSError, subprocess.TimeoutExpired) as error:
         return NotSent(f"send.py failed: {' '.join(str(error).split())}")

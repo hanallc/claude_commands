@@ -75,6 +75,7 @@ date() { printf '%s\n' "$((1000 + tick))"; }
 advance_tick() {
     cp "$ticks/$tick/memory.stat" "$scope/memory.stat"
     cp "$ticks/$tick/cgroup.procs" "$scope/cgroup.procs"
+    if [[ -f "$ticks/$tick/progress.log" ]]; then cat "$ticks/$tick/progress.log" >> "$scope_path.progress.log"; fi
 }
 buildlog_wait_sample_tick() {
     printf '%s:%s\n' "$tick" "$(cat "$maximum")" >> "$ticks/observed"
@@ -284,6 +285,16 @@ buildlog_sample_anon "$scope_path" "$maximum" "$BASHPID" "$phase_file" "$reserva
                 context = record.test_phase_context(reservation, ["cargo", "nextest", "run", "--test-threads", "8"])
                 self.assertEqual(sys.path, original_path)
                 self.assert_phase_context(context)
+
+    def test_a_nextest_start_line_opens_the_window_when_no_test_process_was_seen(self) -> None:
+        timeline = self.timeline(marked=False)
+        # The line is split across two ticks, and its tests end before a tick sees a test process.
+        _ = (timeline.ticks / "1" / "progress.log").write_bytes(b"   Compiling hana\n\x1b[1;32m    Start")
+        _ = (timeline.ticks / "2" / "progress.log").write_bytes(b"ing\x1b[0m \x1b[1m3\x1b[0m tests across 1 binary\n")
+        sampled = self.sample_scope(timeline)
+        fields = cast(dict[str, object], json.loads(sampled.source.read_text()))
+        self.assertEqual(fields["test_phase_started_at"], 1002)
+        self.assertEqual(fields["test_phase_peak_bytes"], 1700)
 
     def test_no_test_executable_in_the_scope_keeps_the_phase_unknown(self) -> None:
         sampled = self.sample(marked=False)

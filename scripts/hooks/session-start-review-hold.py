@@ -22,9 +22,21 @@ def main() -> None:
     if not isinstance(session, str) or not session:
         return
     try:
+        review_hold.arm_director_group_scan()
+    except OSError as error:
+        print(f"director group: {error}", file=sys.stderr)
+    try:
         record = staff.local_snapshot()
     except staff.StaffAbsent:
         record = staff.StaffSnapshot(())
+    row = record.by_current_session(session)
+    if payload.get("source") != "compact" and row is not None and row.kind in ("unit", "showrunner"):
+        scan = review_hold.scan_director_batches()
+        try:
+            if scan.unreadable or scan.directory_error is not None or scan.conversations_for(row.id, session):
+                review_hold.start_director_batch_release(row.id)
+        except OSError as error:
+            print(f"director group: {error}", file=sys.stderr)
     review_hold.sweep_legacy_reviews(lambda: record)
     previous_session = ""
     if payload.get("source") == "clear" and payload.get("native_family") != "codex":
@@ -37,11 +49,6 @@ def main() -> None:
         except (OSError, ValueError, staff.StaffRefused, staff.StaffNotFound):
             pass
     review_hold_delivery.migrate_legacy_review(record, session, previous_session=previous_session)
-    row = record.by_current_session(session)
-    if row is not None and row.kind in ("unit", "showrunner") and any(
-            owner == row.id and conversation != session
-            for conversation, owner in review_hold.saved_director_batch_owners().items()):
-        review_hold.start_director_batch_release(session)
     key = review_hold_delivery.key_in(record, session)
     if isinstance(key, review_hold_delivery.NoProducerBatchKey) and previous_session:
         key = review_hold_delivery.key_in(record, previous_session)

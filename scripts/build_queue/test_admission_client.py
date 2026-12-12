@@ -93,6 +93,30 @@ def setUpModule() -> None:
     forbid_real_sender()
 
 
+def placement_process_environment(root: Path) -> dict[str, str]:
+    """Write a place-step fixture under root and return the environment of its process."""
+    write_memory_config(root / "build_admission.conf")
+    _ = write_config_fixture(root / "build_targets.conf",
+        "targets=mac-linux,natedev\nkind.mac-linux=ssh\nplatform.mac-linux=linux\n"
+        + "settings.mac-linux=mac_linux.conf\nkind.natedev=local\nplatform.natedev=linux\n"
+        + UNREACHABLE_WAIT_FIXTURE)
+    staff_file = root / "staff.json"
+    _ = staff_file.write_text('{"rows": []}')
+    environment = {key: value for key, value in os.environ.items()
+                   if not key.startswith(("BUILDLOG_", "CLAUDE_", "CODEX_", "GIT_", "PYTHON"))}
+    environment.update(HOME=str(root), XDG_STATE_HOME=str(root / "state"), BUILDLOG_DIR=str(root / "log"),
+                       CONF_DIR=str(root), ADMISSION_SOCKET=str(root / "unused.sock"),
+                       CLAUDE_SESSION_NAME="fixture placement", USER_ZONE="UTC", STAFF_FILE=str(staff_file),
+                       PYTHONPATH=str(root), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    return environment
+
+
+def placement_command(root: Path, *arguments: str) -> list[str]:
+    return [sys.executable, "-B", str(Path(client.__file__).resolve()), "place-step", "--once",
+            "--pid", str(os.getpid()), "--since", "1", "--repo-root", str(root),
+            "--assignment-file", str(root / "assignment.json"), *arguments]
+
+
 class ClientTests(unittest.TestCase):
     def test_a_resource_wait_updates_the_terminal_when_the_aws_count_changes_or_clears(self) -> None:
         with (mock.patch.dict(sys.modules, {"scripts.build_queue.limits_view": None}),
@@ -247,24 +271,9 @@ class ObserveImports:
 sys.meta_path.insert(0, ObserveImports())
 print("placement image", flush=True)
 """)
-        write_memory_config(root / "build_admission.conf")
-        _ = write_config_fixture(root / "build_targets.conf",
-            "targets=mac-linux,natedev\nkind.mac-linux=ssh\nplatform.mac-linux=linux\n"
-            + "settings.mac-linux=mac_linux.conf\nkind.natedev=local\nplatform.natedev=linux\n"
-            + UNREACHABLE_WAIT_FIXTURE)
-        staff_file = root / "staff.json"
-        _ = staff_file.write_text('{"rows": []}')
-        environment = {key: value for key, value in os.environ.items()
-                       if not key.startswith(("BUILDLOG_", "CLAUDE_", "CODEX_", "GIT_", "PYTHON"))}
-        environment.update(HOME=str(root), XDG_STATE_HOME=str(state), BUILDLOG_DIR=str(root / "log"),
-                           CONF_DIR=str(root), ADMISSION_SOCKET=str(root / "unused.sock"),
-                           CLAUDE_SESSION_NAME="fixture placement", USER_ZONE="UTC", STAFF_FILE=str(staff_file),
-                           PYTHONPATH=str(root), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        environment = placement_process_environment(root)
         request_file = root / "request.json"
-        command = [sys.executable, "-B", str(Path(client.__file__).resolve()), "place-step", "--once",
-                   "--pid", str(os.getpid()), "--since", "1", "--repo-root", str(root),
-                   "--assignment-file", str(root / "assignment.json"), "--request-file", str(request_file),
-                   "--", "cargo", "check"]
+        command = placement_command(root, "--request-file", str(request_file), "--", "cargo", "check")
         with lock_path.open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             _ = (root / "early").write_text("new")
@@ -285,6 +294,24 @@ print("placement image", flush=True)
         self.assertEqual(lines[:1], [b"placement image"])
         self.assertCountEqual(lines[1:], [b"early new", b"late new"])
         self.assertIsInstance(wire.parse_request(request_file.read_bytes()), wire.PlacementRequest)
+
+    def test_a_waiting_place_step_does_not_block_a_checkout_move(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        lock_path = root / "state" / "live-settings" / "checkout-move.lock"
+        lock_path.parent.mkdir(parents=True)
+        # A build asks the absent service for its history generation, so the step waits before its request.
+        command = placement_command(root, "--", "cargo", "build")
+        with subprocess.Popen(command, cwd=root, env=placement_process_environment(root),
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, bufsize=0) as process:
+            try:
+                assert process.stderr is not None
+                self.assertTrue(select.select([process.stderr], [], [], TEST_HANG_GUARD_SECS)[0])
+                self.assertIn(b"build queue not reachable", os.read(process.stderr.fileno(), 4096))
+                with lock_path.open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertIsNone(process.poll())
+            finally:
+                process.kill()
 
     def test_stale_outer_markers_do_not_refuse_admission(self) -> None:
         for case in ("other-queue", "dead-holder", "released", "reused-pid"):
@@ -527,7 +554,7 @@ print("placement image", flush=True)
                     waiting = replace(WAIT, position=2, text="behind #1", snapshot=snapshot)
                     with redirect_stderr(io.StringIO()) as output:
                         client.WaitOutput()(waiting)
-                    expected = (f"reason: behind {name}, which waits for free memory"
+                    expected = (f"reason: behind {name}, which waits for memory on natedev"
                                 if isinstance(order, records.HeldBehindHead) else f"reason: behind {name}")
                     self.assertIn(expected, output.getvalue().split("; "))
             with self.subTest(head_label=label):
@@ -558,7 +585,7 @@ print("placement image", flush=True)
                     with redirect_stderr(io.StringIO()) as output:
                         client.WaitOutput()(decoded)
                     reason, = [part for part in output.getvalue().split("; ") if part.startswith("reason: ")]
-                    self.assertEqual(reason, f"reason: behind {label}, which waits for free memory")
+                    self.assertEqual(reason, f"reason: behind {label}, which waits for memory on natedev")
 
     def test_wait_lines_name_the_head_and_identify_the_current_build(self) -> None:
         for position, label, expected, reason in (
@@ -781,7 +808,7 @@ print("placement image", flush=True)
                     worktree=staff.PresentWorktree(roster.remote.local_machine(), root))
                 _ = fixture_worker("reader", parent.id)
                 command = session_send_argv(client.BUILDS_SESSION, sender="build-admission",
-                    lint_settings=conf.read("lint"))
+                    lint_settings=conf.read("lint"), urgent=False)
                 child_environment = dict(os.environ)
                 _ = child_environment.pop("TEST_SENDER_GUARD", None)
                 _ = child_environment.pop("HERDR_BIN", None)

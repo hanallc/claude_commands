@@ -303,9 +303,10 @@ region_transfer_usd={"us-west-1":0.00015}
                 self.assertEqual(len(ledger.rows(document, 'regions')), len(self.regions))
                 self.assertTrue(all(row.read_at == self.clock.now for row in ledger.read_spot_prices(self.state)))
                 self.assertEqual(aws_target.snapshot_failures(document), ())
+                reason = 'timeout' if isinstance(failure, subprocess.TimeoutExpired) else 'QuotaHistoryUnavailable'
                 self.assertEqual(ledger.rows(document, 'quota_requests'), tuple(
-                    {'region': region, 'standard': {'state': 'read_failed', 'reason': 'QuotaHistoryUnavailable'},
-                     'gpu': {'state': 'read_failed', 'reason': 'QuotaHistoryUnavailable'}} for region in self.regions))
+                    {'region': region, 'standard': {'state': 'read_failed', 'reason': reason},
+                     'gpu': {'state': 'read_failed', 'reason': reason}} for region in self.regions))
 
     def test_snapshot_history_shares_one_deadline_across_quota_calls(self) -> None:
         credential = mock.Mock(spec=plan_identity.PlanCredentials, environment=mock.Mock(return_value={}))
@@ -358,10 +359,10 @@ region_transfer_usd={"us-west-1":0.00015}
 
     def test_snapshot_writes_prices_and_quotas_with_one_atomic_write_and_limits_repeats(self) -> None:
         self.assertFalse((self.state / 'gate-deployment.json').exists())
-        with mock.patch.object(aws_target, 'write_text_atomic', wraps=atomic_file.write_text_atomic) as write:
+        with mock.patch.object(ledger, 'publish_spot_snapshot', wraps=ledger.publish_spot_snapshot) as write:
             self.assertEqual(self.snapshot(), 0)
         write.assert_called_once()
-        self.assertEqual(write.call_args.args[0], self.state / 'spot-prices.json')
+        self.assertEqual(write.call_args.args[0], self.state)
         prices = ledger.read_spot_prices(self.state)
         self.assertEqual(len(prices), len(self.regions) * len(self.sizes) * 2)
         self.assertTrue(all(row.read_at == self.clock.now for row in prices))
@@ -565,7 +566,8 @@ region_transfer_usd={"us-west-1":0.00015}
         home, other = self.regions
         events: list[dict[str, object]] = []
         for attempt, size, region, box_s in (('fast', fast, home, 360), ('slow', slow, home, 720)):
-            row: dict[str, object] = {'attempt': attempt, 'instance_type': size, 'mode': 'gate', 'region': region}
+            row: dict[str, object] = {'attempt': attempt, 'instance_type': size, 'mode': 'gate', 'region': region,
+                                      'gate_job': {'step': 'test-all'}}
             events.extend(({**row, 'time': self.clock.now - 3600 - box_s, 'result': 'launched'},
                            {**row, 'time': self.clock.now - 3600, 'result': 'finished', 'gate_s': box_s - 60}))
         events.append({'attempt': 'fast', 'instance_type': fast, 'mode': 'gate', 'region': home, 'result': 'refused',
@@ -612,10 +614,17 @@ region_transfer_usd={"us-west-1":0.00015}
         book.record_inventory(ledger.ResourceInventory(now - 900,
             (ledger.PricedResource('fixture-fixed', Decimal(0)),), 'fixture'))
         gate_job = {'kind': 'StepJob', 'step': 'test-all', 'unit': '', 'branch': '', 'modules': 0}
-        job_fields: tuple[dict[str, object], ...] = ({}, {'gate_job': gate_job},
-            {'gate_job': {'kind': 'GateJobNotRecorded'}}, {'gate_job': {'kind': 'FutureGateJob'}},
-            {'gate_job': {**gate_job, 'modules': []}})
-        for job_field in job_fields:
+        # List 1254 excludes rows without a recorded step from full-run timing evidence.
+        no_measurement = [region, '—', '0']
+        measured = [region, '6.0', '1']
+        cases: tuple[tuple[dict[str, object], list[str]], ...] = (
+            ({}, no_measurement),
+            ({'gate_job': gate_job}, measured),
+            ({'gate_job': {'kind': 'GateJobNotRecorded'}}, no_measurement),
+            ({'gate_job': {'kind': 'FutureGateJob'}}, no_measurement),
+            ({'gate_job': {**gate_job, 'modules': []}}, measured),
+        )
+        for job_field, expected in cases:
             with self.subTest(job_field=job_field):
                 rows = ({**launched, **job_field}, {**finished, **job_field})
                 _ = book.launch_history_path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
@@ -631,7 +640,7 @@ region_transfer_usd={"us-west-1":0.00015}
                 payload = page.read_text().split('<script id="aws-prices-data" type="application/json">', 1)[1]
                 data = cast(aws_page.PageData, json.loads(payload.split('</script>', 1)[0]))
                 table = next(table for table in data['runs'][0]['tables'] if table.get('title') == size)
-                self.assertEqual(table['rows'][0][:3], [region, '6.0', '1'])
+                self.assertEqual(table['rows'][0][:3], expected)
 
     def test_paid_run_cell_counts_the_runs_whose_bill_is_still_due(self) -> None:
         self.assertEqual(self.snapshot(), 0)
@@ -668,6 +677,8 @@ region_transfer_usd={"us-west-1":0.00015}
         events: list[dict[str, object]] = []
         for attempt, mode, box_s in (('gate', 'gate', 360), ('targeted', 'test-affected', 120)):
             row: dict[str, object] = {'attempt': attempt, 'instance_type': size, 'mode': mode, 'region': home}
+            if mode == 'gate':
+                row['gate_job'] = {'step': 'test-all'}
             events.extend(({**row, 'time': self.clock.now - 3600 - box_s, 'result': 'launched'},
                            {**row, 'time': self.clock.now - 3600, 'result': 'finished', 'gate_s': box_s - 60}))
         refusal: dict[str, object] = {'instance_type': size, 'region': home, 'result': 'refused',
@@ -795,9 +806,9 @@ region_transfer_usd={"us-west-1":0.00015}
         self.assertEqual(data['unavailable'], '')
         self.assertEqual([(tile['label'], tile['usd']) for tile in data['tiles']],
                          [('Today', '$2.00'), ('Yesterday', '$4.00'), ('Month to date', '$8.00')])
-        self.assertEqual(data['tiles'][0]['note'], 'UTC 2026-01-15, estimate of the $35.00 daily limit. 5 gate runs.')
+        self.assertEqual(data['tiles'][0]['note'], 'UTC 2026-01-15, estimate of the $35.00 daily limit. 5 runs.')
         self.assertEqual(data['tiles'][1]['note'], 'UTC 2026-01-14, AWS bill so far (it can still change), of the $35.00'
-                         + ' daily limit (the highest limit that day). 7 gate runs.')
+                         + ' daily limit (the highest limit that day). 7 runs.')
         self.assertEqual(data['tiles'][2]['note'], 'UTC 2026-01, of the $400.00 monthly limit. The monthly limit counts both amounts.')
         # The page and the buildlog report share one month calculation.
         self.assertEqual(data['forecast'], 'Month forecast: $57.00 at $3.00 a day, the average of the last 2 billed days. '
@@ -833,6 +844,8 @@ region_transfer_usd={"us-west-1":0.00015}
         # The ledger contains a short targeted run of a type outside the deployment.
         for attempt, kind, mode, box_s in (('a', self.standard[0], 'gate', 360), ('b', size, 'test-affected', 60)):
             row: dict[str, object] = {'attempt': attempt, 'instance_type': kind, 'mode': mode, 'region': home}
+            if mode == 'gate':
+                row['gate_job'] = {'step': 'test-all'}
             events.extend(({**row, 'time': self.clock.now - 3600 - box_s, 'result': 'launched'},
                            {**row, 'time': self.clock.now - 3600, 'result': 'finished', 'gate_s': box_s - 60}))
         _ = (self.state / 'cloud-gate-launches.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in events))
@@ -1206,15 +1219,16 @@ region_transfer_usd={"us-west-1":0.00015}
     def test_saved_price_read_action_key_survives_a_stop_before_the_success_save(self) -> None:
         self.failure = 'describe-spot-price-history'
         actions = action.ActionStore()
+        publish = ledger.publish_spot_snapshot
 
-        def stop_before_success(path: Path, text: str) -> None:
+        def stop_before_success(directory: Path, text: str) -> None:
             output = ledger.mapping(cast(object, json.loads(text)))
             if ledger.mapping(output['failure_streak']).get('action_created') is True:
                 raise RuntimeError('Fixture stop before the success save.')
-            atomic_file.write_text_atomic(path, text)
+            publish(directory, text)
 
         interval = conf.read(self.settings).whole('price_refresh_seconds')
-        with (mock.patch.object(aws_target, 'write_text_atomic', side_effect=stop_before_success),
+        with (mock.patch.object(ledger, 'publish_spot_snapshot', side_effect=stop_before_success),
               redirect_stderr(StringIO()),
               self.assertRaisesRegex(RuntimeError, 'Fixture stop before the success save')):
             _ = self.snapshot()

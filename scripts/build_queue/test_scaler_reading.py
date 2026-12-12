@@ -174,7 +174,8 @@ class ScalerChildTests(unittest.TestCase):
                 with mock.patch.object(ledger.GateSpendingReader, 'gate_booking_refusal', write_during_check):
                     for _ in range(3):
                         self.assertEqual(aws_gate_spending((), now, spending_reader=reader), changed)
-                self.assertEqual(len(writes), 3)
+                    self.assertEqual(aws_gate_spending((), now), changed)
+                self.assertEqual(len(writes), 4)
                 self.assertEqual(aws_gate_spending((), now, spending_reader=reader), placement.AllowedHost())
                 with book.transaction() as state:
                     state.gate_reservations.append(ledger.GateReservation('open', now, now + 3600,

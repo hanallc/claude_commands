@@ -208,7 +208,7 @@ def _finish_notice(sender: str, failed_name: str, started_at: float, reported_co
 def send_notice(owner: str, text: str) -> None:
     """Send through the normal path without changing the failed send's output."""
     result = subprocess.run(
-        session_send.send_argv("--to", owner, "--from", "send.py", "--text", text),
+        session_send.send_argv("--to", owner, "--from", "send.py", "--text", text, urgent=False),
         capture_output=True, text=True, check=False, timeout=send_budget.seconds(),
     )
     outcome = send_outcome(result.returncode, result.stdout)

@@ -29,7 +29,7 @@ class AffectedReportTests(unittest.TestCase):
         config = folder / "config"
         config.mkdir()
         _ = (config / "gate.conf").write_text("# text:\nlanding_branches=main\n"
-                                             + "# whole: 1..\naffected.extract.processes=1\n")
+                                             + "# whole: 1..\naffected_tests.extract.processes=1\n")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(config)})))
         return repo
 

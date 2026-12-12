@@ -1193,7 +1193,8 @@ class ProcessUseTests(TmpSweepCase):
             [], unreadable_cwd_pids=(capable,), kernel_hidden=(tmp_sweep.KernelHiddenProcess(capable, "fixture-capable"),)))
         self.assertEqual(tmp_sweep.removal_process_scan_failure(uses), "")
         self.assertEqual(tmp_sweep.removal_process_scan_failure(
-            tmp_sweep.ProcessUsesKnown([], unreadable_cwd_pids=(user,))), tmp_sweep.PROCESS_SCAN_INCOMPLETE)
+            tmp_sweep.ProcessUsesKnown([], unreadable_cwd_pids=(user,))),
+            f"{tmp_sweep.PROCESS_SCAN_INCOMPLETE}: pid {user}: its working directory cannot be read")
 
     def test_process_scan_distinguishes_denied_paths_from_vanished_paths(self) -> None:
         fake_caller_capabilities(self.proc, 0b1010)
@@ -1238,9 +1239,61 @@ class ProcessUseTests(TmpSweepCase):
                 raise FileNotFoundError("the process exited")
             return readlink(path)
 
+        _ = (self.proc / "18/comm").write_text("fixture-reader\n")
         with mock.patch.object(os, "readlink", side_effect=read_descriptor):
             used = tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True)
-        self.assertEqual(used, tmp_sweep.ProcessUsesKnown([], unreadable_process_pids=(17, 18, 20)))
+        # Pid 20 ended after its failed read, so it uses nothing.
+        self.assertEqual(used, tmp_sweep.ProcessUsesKnown([], unreadable_process_pids=(17, 18)))
+        assert isinstance(used, tmp_sweep.ProcessUsesKnown)
+        self.assertEqual(used.incomplete_reasons, {
+            17: "pid 17: a file descriptor could not be read",
+            18: "pid 18 (fixture-reader): a file descriptor could not be read",
+        })
+        self.assertEqual(tmp_sweep.removal_process_scan_failure(used),
+                         "process use scan is incomplete: pid 17: a file descriptor could not be read")
+
+    def test_a_descriptor_number_that_opens_again_during_the_read_is_read_again(self) -> None:
+        fake_caller_capabilities(self.proc)
+        fake_process(self.proc, 17, fds=(str(self.tmp / "held"),))
+        readlink = os.readlink
+        descriptor = os.fsencode(self.proc / "17/fd/0")
+        reads: list[bytes] = []
+
+        def reopen_descriptor(path: bytes) -> bytes:
+            if path == descriptor:
+                reads.append(path)
+                if len(reads) == 1:
+                    raise FileNotFoundError("the descriptor closed, and the number opened again")
+            return readlink(path)
+
+        with mock.patch.object(os, "readlink", side_effect=reopen_descriptor):
+            used = tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True)
+        self.assertEqual(used, tmp_sweep.ProcessUsesKnown([(str(self.tmp / "held"), 17, tmp_sweep.HOLDS_FILE)]))
+        self.assertEqual(len(reads), 2)
+
+    def test_a_task_that_ends_after_a_failed_read_keeps_the_scan_complete(self) -> None:
+        fake_caller_capabilities(self.proc)
+        fake_process(self.proc, 17)
+        process = self.proc / "17"
+        fake_process_status(process, "S", threads=2)
+        (process / "root").symlink_to("/")
+        fake_process(process / "task", 18)
+        thread = process / "task/18"
+        fake_process_status(thread, "R")
+        readlink = os.readlink
+
+        def exiting_thread(path: AnyStr) -> AnyStr:
+            # An exiting task has released its memory and folders: its links refuse or are gone.
+            if os.fsencode(thread) in os.fsencode(path):
+                fake_process_status(thread, "Z")
+                raise PermissionError(EACCES, "denied") if os.fsencode(path).endswith(b"cwd") else FileNotFoundError("gone")
+            return readlink(path)
+
+        with mock.patch.object(os, "readlink", side_effect=exiting_thread):
+            used = tmp_sweep.process_paths(str(self.proc), str(self.tmp), user_processes_only=True,
+                                           classify_fd_access=False)
+        self.assertEqual(used, tmp_sweep.ProcessUsesKnown([]))
+        self.assertEqual(tmp_sweep.removal_process_scan_failure(used), "")
 
     def test_a_descriptor_that_closes_during_the_scan_keeps_the_scan_complete(self) -> None:
         fake_caller_capabilities(self.proc)
@@ -1324,7 +1377,8 @@ class ProcessUseTests(TmpSweepCase):
         candidate = write(self.tmp / "idle" / "a").parent
         fake_process(self.proc, 17, fds=(str(self.tmp / (r"\012name" * 5)),))
         with mock.patch.object(tmp_sweep, "PROC_DIR", str(self.proc)):
-            self.assertEqual(tmp_sweep.live_entry_use(candidate), "process use scan is incomplete")
+            self.assertEqual(tmp_sweep.live_entry_use(candidate),
+                             "process use scan is incomplete: pid 17: a process path has too many newline escapes")
 
     def test_live_entry_use_reports_a_file_held_only_by_another_thread(self) -> None:
         held = write(self.tmp / "candidate" / "data")

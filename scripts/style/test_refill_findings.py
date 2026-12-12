@@ -95,14 +95,19 @@ class FindingResultsTests(LedgerTestCase):
         ids = (finding.finding_id,)
         _ = self.assert_recomputation(ids, False)
         proofs = "SELECT rowid,digest FROM refill_finding_results ORDER BY digest"
+        # A replaced row gets a new rowid; an updated or untouched row keeps it.
+        rows = ("SELECT rowid FROM refill_findings UNION ALL SELECT -1 UNION ALL "
+                + "SELECT rowid FROM refill_dependencies WHERE consumer_table='refill_findings' ORDER BY 1")
         orphans = "SELECT count(*) FROM refill_finding_results WHERE digest NOT IN (SELECT result FROM refill_findings)"
         with closing(sqlite3.connect(ledger.database)) as connection, connection:
             stored = cast(list[tuple[int, str]], connection.execute(proofs).fetchall())
+            stored_rows = cast(list[tuple[int]], connection.execute(rows).fetchall())
             _ = connection.execute("UPDATE refill_findings SET dirty_version=dirty_version+1")
         self.assertTrue(stored)
         _ = self.assert_recomputation(ids, False)
         with closing(sqlite3.connect(ledger.database)) as connection:
             self.assertEqual(connection.execute(proofs).fetchall(), stored)
+            self.assertEqual(connection.execute(rows).fetchall(), stored_rows)
             self.assertEqual(connection.execute("SELECT count(*) FROM refill_findings WHERE dirty_version<>0").fetchone(), (0,))
         _ = self.commit_tip(ledger, {PARENT_FILE: "fn fresh() {}\n"})
         _ = self.assert_recomputation(ids, False)

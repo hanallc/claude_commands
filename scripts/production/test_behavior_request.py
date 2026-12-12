@@ -16,6 +16,40 @@ from scripts.production.nate_turns import NateWords
 
 
 class BehaviorRequestTests(TestCase):
+    def test_queued_transcript_words_require_delivery_and_a_prompt_record_line(self) -> None:
+        root = Path(self.enterContext(TemporaryDirectory()))
+        projects = root / ".claude2" / "projects" / "fixture"
+        projects.mkdir(parents=True)
+        config = root / "config"
+        ledger = root / "ledger"
+        _ = write_config_fixture(config / "prompt_ledger.conf", f"directory={ledger}\nmatch_seconds=10\n")
+        moment = datetime(2026, 12, 2, 15, 30, tzinfo=UTC)
+        prompt = "Keep the first row."
+        queue = {"type": "queue-operation", "timestamp": moment.isoformat()}
+        absorbed = {**queue, "operation": "remove", "reason": "absorbed_mid_turn"}
+        delivered = {**absorbed, "commandUuid": "fixture-command"}
+        has_id = {"source_uuid": "fixture-command"}
+        with (patch.dict(os.environ, {"CONF_DIR": str(config)}),
+              patch.object(pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(root)))):
+            for case, attachment_fields, operation, recorded, expected in (
+                ("absorbed", has_id, delivered, True, [(prompt, moment)]),
+                ("no record", has_id, delivered, False, []),
+                ("enqueue", has_id, {**queue, "operation": "enqueue", "commandUuid": "fixture-command"}, True, []),
+                ("other command", has_id, {**delivered, "commandUuid": "fixture-other"}, True, []),
+                ("other reason", has_id, {**delivered, "reason": "delivered_to_agent"}, True, []),
+                ("old attachment", {}, absorbed, True, []),
+            ):
+                with self.subTest(case=case):
+                    path = projects / f"{case}.jsonl"
+                    attachment = {"type": "attachment", "timestamp": moment.isoformat(), "attachment": {
+                        "type": "queued_command", "prompt": prompt, "origin": {"kind": "human"},
+                        "humanTurn": True, "commandMode": "prompt", **attachment_fields}}
+                    _ = path.write_text(json.dumps(attachment) + "\n" + json.dumps(operation) + "\n")
+                    if recorded:
+                        prompt_ledger.append(path.stem, prompt, moment, folder=ledger)
+                    self.assertEqual([(words.text, words.time) for words in behavior_request.transcript_words(path)],
+                                     expected)
+
     def test_verified_times_uses_the_latest_complete_quote_with_a_prompt_record(self) -> None:
         moment = datetime(2026, 12, 7, 15, 30, tzinfo=UTC)
         root = Path(self.enterContext(TemporaryDirectory()))

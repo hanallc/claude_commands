@@ -34,6 +34,7 @@ from time import monotonic
 from typing import TYPE_CHECKING, Final, cast
 
 from scripts.lib import cancellation, conf, conf_reads
+from scripts.lib.python_startup.sitecustomize import STARTUP_FILES
 from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 from scripts.test_times.gate_record import (
     ListedDirectory, ModuleReadRecord, NoConfigReadRecord, NoContentReadRecord,
@@ -1101,7 +1102,7 @@ NEWEST_FULL_RUN_SQL = (
 
 def record_age(connection: sqlite3.Connection, limit_hours: int, now: datetime
                ) -> RecordsFresh | RecordsTooOld | NoFullRunRecord:
-    """Judge the newest full gate with file reads against affected.record_max_age_hours."""
+    """Judge the newest full gate with file reads against affected_tests.record_max_age_hours."""
     from scripts.buildlog.index import epoch_microseconds
 
     connection.create_function("epoch_microseconds", 1, epoch_microseconds, deterministic=True)
@@ -1221,9 +1222,7 @@ def folder_paths(folder: ListedDirectory | RecursiveDirectory | WholeRepository,
 MODULE_INPUT_VERSION: Final = 4
 MODULE_RUNNER_FILES: Final = (
     "scripts/aws_target/gate_box.py",
-    "scripts/lib/py",
-    "scripts/lib/package_root.py",
-    "scripts/lib/python_startup/sitecustomize.py",
+    *STARTUP_FILES,
     "scripts/production/gate.py",
     "scripts/test_times/module_run.py",
 )
@@ -1726,7 +1725,7 @@ def select_affected(repo: Path, base: CertifiedBase | NoCertifiedBase,
         base, committed_changes = min(differences, key=lambda item: len(item[1]))
         changed = committed_changes | dirty
         paths, blobs = files(repo, dirty)
-        processes = settings.value("affected.extract.processes", conf.positive_whole)
+        processes = settings.value("affected_tests.extract.processes", conf.positive_whole)
         with fact_cache(state_dir, run) as cached:
             with run.graph_build():
                 graph = build_graph(repo, paths, blobs, dirty, cached.facts, worktree=True, run=run, processes=processes)
@@ -1736,7 +1735,7 @@ def select_affected(repo: Path, base: CertifiedBase | NoCertifiedBase,
             if changed and isinstance(input_mode, SelectionReplay):
                 recorded = input_mode.reads
             elif changed:
-                latest = latest_module_reads(settings.value("affected.record_max_age_hours", conf.positive_whole),
+                latest = latest_module_reads(settings.value("affected_tests.record_max_age_hours", conf.positive_whole),
                                              datetime.now(UTC))
                 recorded, records = latest.reads, latest.records
             has_folder_records = any(isinstance(reads.folder_scans, RecordedFolderScans) for reads in recorded.values())

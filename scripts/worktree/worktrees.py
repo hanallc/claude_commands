@@ -33,13 +33,13 @@ from enum import Enum
 from functools import cached_property, partial
 from importlib import import_module
 from itertools import chain
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, cast
 from uuid import uuid4
 
 from scripts.lib import (
-    build_folder_lock, build_folders, cancellation, conf, conf_reads, copy_record, file_lock, finished_output,
-    git_exclude, git_files, merged_branch, origin_branches, session_folder,
+    build_folder_lock, build_folders, cancellation, checkout_safety, conf, conf_reads, copy_record, file_lock,
+    finished_output, git_exclude, git_files, merged_branch, origin_branches, session_folder,
 )
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.lib.process_failure import failure_detail
@@ -602,7 +602,40 @@ def staff_record() -> staff.StaffSnapshot:
         return staff.StaffSnapshot(())
 
 
-def caller_branch(repo: Path, caller: Path, snapshot: staff.StaffSnapshot) -> tuple[str, str]:
+def make_staff_record() -> staff.StaffSnapshot:
+    from scripts.production import staff
+
+    try:
+        return staff.local_snapshot()
+    except staff.StaffAbsent:
+        return staff.StaffSnapshot(())
+
+
+class NoStaffCaller(Enum):
+    """The caller session has no staff row: make takes the typed unit, as it did before the staff check."""
+    SESSION = "no staff row"
+
+
+def require_make_owner(unit: str, snapshot: staff.StaffSnapshot) -> staff.StaffRow | NoStaffCaller:
+    """The caller session's row decides the unit. The working directory cannot change it."""
+    from scripts.agents import remote
+    from scripts.production import staff
+
+    owner = snapshot.owner_of(staff.caller_identity())
+    if owner is None:
+        return NoStaffCaller.SESSION
+    folder = snapshot.by_worktree(remote.local_machine(), Path.cwd())
+    folder_owner = snapshot.owner_of(folder.id) if folder is not None else None
+    if folder_owner is not None and folder_owner.id != owner.id:
+        raise Refused(1, f"make: the working directory belongs to {folder_owner.name!r}, "
+                      + f"not to the caller {owner.name!r}")
+    if unit != owner.name:
+        raise Refused(1, f"make: unit {unit!r} differs from the caller's current name {owner.name!r}")
+    return owner
+
+
+def folder_branch(repo: Path, caller: Path, snapshot: staff.StaffSnapshot) -> tuple[str, str]:
+    """The owner and merge branch of the staff row whose worktree holds the caller's folder."""
     from scripts.agents import remote
     from scripts.production import session_staff
 
@@ -615,6 +648,16 @@ def caller_branch(repo: Path, caller: Path, snapshot: staff.StaffSnapshot) -> tu
     # With no merge branch, no production merge ends the tree: it stays.
     head = git(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", check=False)
     return "", head.stdout.strip().removeprefix("origin/") if head.returncode == 0 else ""
+
+
+def caller_branch(repo: Path, owner: staff.StaffRow, snapshot: staff.StaffSnapshot) -> str:
+    from scripts.production import session_staff
+
+    branch = session_staff.RowResolver(snapshot).merge_branch(owner)
+    if isinstance(branch, session_staff.Branch):
+        return branch.name
+    head = git(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", check=False)
+    return head.stdout.strip().removeprefix("origin/") if head.returncode == 0 else ""
 
 
 def has_branch(repo: Path, branch: str) -> bool:
@@ -788,23 +831,12 @@ def check_origin_landing(record: WorktreeRecord, origin: CheckedOriginTip) -> Ch
     return origin
 
 
-# Ignored entries that a build or a tool makes again: caches, the direnv cache and the output link.
-_REGENERATED_IGNORED_FOLDERS = frozenset({"__pycache__", ".pytest_cache", ".direnv"})
-
-
 def ignored_files_check(path: Path) -> Kept | Clean:
     """Keep a checkout with ignored files that no build or tool makes again; a removal would delete them."""
     entries = git(path, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--ignored=matching",
                   "--untracked-files=all").stdout.split("\0")
-    kept = [name for entry in entries if entry.startswith("!! ")
-            if not _regenerated_ignored_entry(name := entry.removeprefix("!! "))]
+    kept = checkout_safety.kept_ignored_files(entries)
     return Kept(path, "ignored files that only the worktree holds: " + " ".join(kept)) if kept else Clean()
-
-
-def _regenerated_ignored_entry(name: str) -> bool:
-    if name == "target":
-        return True
-    return name.endswith("/") and PurePosixPath(name).name in _REGENERATED_IGNORED_FOLDERS
 
 
 def dirty_check(path: Path, *, all_untracked: bool = False) -> Kept | Clean:
@@ -1479,16 +1511,21 @@ def make(repo: str, unit: str, short_name: str, snapshot: staff.StaffSnapshot | 
     configured = build_folders.verified_main_checkouts().get(repo)
     if configured is None:
         raise UnknownRepoWord(f"repo name is not approved: {repo}")
-    path = checked_paths.checkout if checked_paths is not None else build_folders.worktree_path(repo, unit, short_name)
     if isinstance(snapshot, FrozenWorktreeSource):
         source = main_checkout(snapshot.checkout)
         if build_folders.repo_word(source) != repo:
             raise ValueError(f"{source}: the repo word {repo!r} differs from origin")
-        owner, merge_branch, start = unit, "", snapshot.commit
+        owner, merge_branch, start, fixed_base = unit, "", snapshot.commit, True
     else:
         source = configured
-        owner, merge_branch = caller_branch(source, Path.cwd(), snapshot)
-        start = "HEAD"
+        row = require_make_owner(unit, snapshot)
+        start, fixed_base = "HEAD", False
+        if isinstance(row, NoStaffCaller):
+            owner, merge_branch = folder_branch(source, Path.cwd(), snapshot)
+        else:
+            owner, merge_branch = row.name, caller_branch(source, row, snapshot)
+    # A caller with a staff row has the typed unit as its current name.
+    path = checked_paths.checkout if checked_paths is not None else build_folders.worktree_path(repo, unit, short_name)
     branch = extra_unit_branch(unit, short_name)
     # A first make names a new branch; a recorded make keeps its branch.
     if checkout_record(path) is None:
@@ -1498,7 +1535,7 @@ def make(repo: str, unit: str, short_name: str, snapshot: staff.StaffSnapshot | 
     layout = checked_paths.layout if checked_paths is not None else output_record(repo, unit, short_name)
     return create_checkout(path, source, build_folders.NewWorktreeBranch(branch, start),
                            layout, owner=owner, merge_branch=merge_branch,
-                           fixed_base=isinstance(snapshot, FrozenWorktreeSource), use_recorded_branch=True,
+                           fixed_base=fixed_base, use_recorded_branch=True,
                            carry_envrc_permission=True,
                            planned_root=checked_paths.build_root if checked_paths is not None else None)
 
@@ -5303,7 +5340,8 @@ def main() -> int:
                 retire(cast(str, arguments.unit))
             case "make":
                 repo, unit, short_name = cast(str, arguments.repo), cast(str, arguments.unit), cast(str, arguments.short_name)
-                snapshot = staff_record()
+                snapshot = make_staff_record()
+                _ = require_make_owner(unit, snapshot)
                 if refusal := _finished_worktrees().make_refusal(repo, unit, short_name, snapshot):
                     print(refusal, file=sys.stderr)
                     return 1

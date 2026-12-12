@@ -923,7 +923,7 @@ def main(argv: list[str]) -> int:
         for maker, folders in by_maker.items():
             if maker:
                 _ = subprocess.run(session_send.send_argv("--to", f"session:{maker}", "--from", "folder-audit",
-                                    "--text", message(folders, lint_settings=lint_settings)), check=False)
+                                    "--text", message(folders, lint_settings=lint_settings), urgent=False), check=False)
     return 0
 
 

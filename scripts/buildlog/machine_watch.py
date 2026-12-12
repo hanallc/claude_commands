@@ -188,6 +188,15 @@ def read_block_notice(path: Path) -> SavedBlockNotice | NoSavedNotice:
     return {"since": float(cast(float, since)), "sent": cast(list[str], sent)}
 
 
+def switched_off(machine: str) -> bool:
+    """The machine switch is off. The Linux guest runs on the Mac, so a Mac switched off turns it off too."""
+    from scripts.mac_test import mac_test
+    from scripts.mac_test.eligibility import MAC_LINUX_CLAIM_TARGET, MAC_LINUX_TARGET
+
+    machines = (machine, MAC_LINUX_CLAIM_TARGET) if machine == MAC_LINUX_TARGET else (machine,)
+    return any(mac_test.machine_switched_off(name) for name in machines)
+
+
 def notice_seconds(machine: str, settings: conf.ConfigRead) -> float:
     """Read the machine key, else the key for all machines.
 
@@ -460,7 +469,7 @@ def send_session(to: str, text: str, key: str) -> bool:
     from scripts.message import send_budget, send_result
     from scripts.message.session_send import session_send_argv
 
-    command = session_send_argv(to, sender=SENDER)
+    command = session_send_argv(to, sender=SENDER, urgent=False)
     command.extend(["--key", key])
     try:
         result = subprocess.run(command, input=text, text=True, capture_output=True,
@@ -587,7 +596,6 @@ def watch_idle_block(machine: str, paths: WatchPaths, now: float, notice: float)
 def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, settings: conf.ConfigRead) -> None:
     """Apply the one rule to one machine."""
     from scripts.build_targets.target_config import SshTarget, uses_legacy_mac_layout
-    from scripts.mac_test import mac_test
     from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 
     notice = notice_seconds(target.name, settings)
@@ -598,7 +606,7 @@ def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, setti
             # A failed block check must not stop the outage notice below.
             print(f"Machine watch: {target.name} block check failed: {error}", file=sys.stderr)
     path = paths.state / f"{target.name}.json"
-    if mac_test.machine_switched_off(target.name):
+    if switched_off(target.name):
         # A switched-off machine ends a sent notice, so a new outage sends again when the switch is on.
         # A block or a hold does not stop the notice: an outage with the switch on is an error (List 2531).
         path.unlink(missing_ok=True)
@@ -659,11 +667,10 @@ def watch_once(paths: WatchPaths, now: float) -> None:
 
 
 def cleared(machine: str, since: float) -> bool:
-    """The clear check of a phone push: the machine switch is off, or the saved push outage ended."""
-    from scripts.mac_test import mac_test
+    """The clear check of a phone push: the switch of the machine or its Mac is off, or the saved push outage ended."""
     from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 
-    if mac_test.machine_switched_off(machine):
+    if switched_off(machine):
         return True
     path = watch_paths().state / f"{machine}.json"
     if not path.exists():

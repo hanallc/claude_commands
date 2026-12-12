@@ -125,20 +125,15 @@ class GoalCardPromptTests(StaffTestCase):
             self.assertEqual(self.run_prompt(self.producer.current_session, WORDS, agent_id="helper"), {})
         read.assert_not_called()
 
-    def test_the_card_comes_before_idle_update_text(self) -> None:
-        card = self.publish_card()
-        with patch.object(HOOK, "_idle_update_context", return_value="Idle update text."):
-            result = self.run_prompt(self.producer.current_session, WORDS)
-        self.assert_context(result, f"{card}\n\nIdle update text.")
-
     def test_unreadable_card_leaves_the_other_prompt_context(self) -> None:
         path = goal.card_path(self.producer.id)
-        with patch.object(HOOK, "_idle_update_context", return_value="Idle update text."):
+        pause = conversation_pause.ContextOnly("Pause context.")
+        with patch.object(conversation_pause, "message_arrived", return_value=pause):
             path.mkdir(parents=True)
-            self.assert_context(self.run_prompt(self.producer.current_session, WORDS), "Idle update text.")
+            self.assert_context(self.run_prompt(self.producer.current_session, WORDS), pause.context)
             path.rmdir()
             _ = path.write_bytes(b"\xff")
-            self.assert_context(self.run_prompt(self.producer.current_session, WORDS), "Idle update text.")
+            self.assert_context(self.run_prompt(self.producer.current_session, WORDS), pause.context)
 
     def test_codex_typed_producer_prompt_reads_the_ready_card_once(self) -> None:
         card = self.publish_card()

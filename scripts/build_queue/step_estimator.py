@@ -55,6 +55,14 @@ from scripts.lint.build_shape import (BuildShape, NoBuildShape, CompileCountUnkn
 from scripts.lib.test_phase import TEST_STEPS
 from scripts.buildlog import parse, record, repository, store
 from scripts.buildlog import index as file_marks
+from scripts.lib import conf
+from scripts.production import land_runs
+
+NIGHTLY_TYPE_DIRS = ("scripts",)
+TYPE_PEAKS_FILE = "types_peak_mib.json"
+MEMORY_PEAK_MARGIN = 1.2
+# Node adds 192 MiB outside old space and starts with about 44 MiB of RSS.
+TYPE_CHECK_OVERHEAD_MIB = 256
 
 # 111 natedev filtered single-test runs with no recompilation in the 14 days
 # to 2026-10-29 had anon p90 0.671 GiB and p95 0.784 GiB.
@@ -318,6 +326,38 @@ def program_history_folder(profile: ProgramProfile) -> Path | AllFolders:
     """A GPU trial build reads only the builds of GPU trials, never the Cargo builds of a repository."""
     trial = gpu_trial_root()
     return trial if Path(profile.worktree).is_relative_to(trial) else ALL_FOLDERS
+
+
+def read_measures(path: Path) -> dict[str, float]:
+    try:
+        value = cast(object, json.loads(path.read_text()))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(value, dict):
+        return {}
+    return {key: float(measure) for key, measure in cast(dict[object, object], value).items()
+            if isinstance(key, str) and isinstance(measure, (int, float)) and measure >= 0}
+
+
+def type_check_reservation_mib(heap_mib: int, recorded_mib: float) -> float:
+    """Reserve the configured heap with overhead or the recorded peak with margin."""
+    return max(float(heap_mib + TYPE_CHECK_OVERHEAD_MIB), recorded_mib * MEMORY_PEAK_MARGIN)
+
+
+def gate_type_reservation_bytes(argv: list[str]) -> int:
+    """Read the type reservation for a gate that declares type directories."""
+    if "--type-dirs" not in argv:
+        return 0
+    directories: list[str] = []
+    for directory in argv[argv.index("--type-dirs") + 1:]:
+        if directory.startswith("-"):
+            break
+        directories.append(directory)
+    if not directories:
+        return 0
+    heap_mib = conf.read("gate").whole("type_checker_heap_mib")
+    peaks = read_measures(land_runs.state_dir() / TYPE_PEAKS_FILE)
+    return math.ceil(type_check_reservation_mib(heap_mib, peaks.get(" ".join(directories), 0.0)) * (GIB // 1024))
 
 
 def program_peak_estimate(program: str, host: str, now: datetime, root: Path,
@@ -1028,10 +1068,12 @@ def step_estimate(argv: list[str], cwd: str, profile: InferFromArgv | StepProfil
     if isinstance(profile, ProgramProfile):
         sizing = profile.sizing
         if not sizing.estimated_at or estimate_time.timestamp() - sizing.estimated_at >= policy.timing.estimate_refresh_seconds:
+            peak = program_peak_estimate(profile.program, store.host_name(), estimate_time, root,
+                                         sizing.first_peak_bytes, share_percent=share_percent,
+                                         folder=program_history_folder(profile))
+            type_bytes = gate_type_reservation_bytes(argv) if profile.program == "gate" else 0
             profile = replace(profile, sizing=replace(sizing,
-                estimate=program_peak_estimate(profile.program, store.host_name(), estimate_time, root,
-                                               sizing.first_peak_bytes, share_percent=share_percent,
-                                               folder=program_history_folder(profile)),
+                estimate=FirstProgramPeak(type_bytes) if type_bytes > peak.bytes else peak,
                 estimated_at=estimate_time.timestamp()))
     elif isinstance(profile, StepProfile) and profile.estimated_at and estimate_time.timestamp() - profile.estimated_at >= policy.timing.estimate_refresh_seconds:
         profile = InferFromArgv()

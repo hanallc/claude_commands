@@ -939,7 +939,9 @@ class TheListTests(unittest.TestCase):
 
     def test_tag_normalizes_one_line_and_refuses_invalid_text(self) -> None:
         self.assertEqual(the_list.Tag(" Review  Flow ").text, "review flow")
-        for text in ("", "  ", "review,flow", "review\nflow", "review\r", "review\u2028flow"):
+        self.assertEqual(the_list.Tag("#GPUhana").text, "gpuhana")
+        self.assertEqual(the_list.Tag("## review flow").text, "review flow")
+        for text in ("", "  ", "#", " # ", "review,flow", "review\nflow", "review\r", "review\u2028flow"):
             with self.subTest(text=text), self.assertRaises(the_list.ListError):
                 _ = the_list.Tag(text)
 
@@ -1138,16 +1140,16 @@ class TheListTests(unittest.TestCase):
         with self.assertRaises(the_list.ListError):
             _ = the_list.refresh_evidence(MORTY.id, item.id, "5 reads")
 
-    def test_duplicate_tags_are_refused_in_edits_and_headers(self) -> None:
+    def test_duplicate_tags_are_refused_in_edits_and_read_once_from_headers(self) -> None:
         item = self.add()
         tags = (the_list.Tag("build"), the_list.Tag("BUILD"))
         with self.assertRaises(the_list.ListError):
             _ = the_list.update(MORTY.id, item.id, {"tags": tags}, source="morty")
         path = the_list.folder(MORTY.id) / f"{item.id}.md"
-        duplicates = json.dumps(json.dumps(["build", "BUILD"]))
+        # An older record can hold '#build' and 'build'; it reads as one tag.
+        duplicates = json.dumps(json.dumps(["#build", "BUILD"]))
         _ = path.write_text(path.read_text().replace('tags: "[]"', f"tags: {duplicates}"))
-        with self.assertRaises(the_list.ListError):
-            _ = the_list.load(MORTY.id, item.id)
+        self.assertEqual(the_list.load(MORTY.id, item.id).tags, (the_list.Tag("build"),))
 
     def test_old_record_without_tags_reads_without_a_write(self) -> None:
         item = self.add()
@@ -6414,6 +6416,10 @@ the_list.fire_scheduled(timedelta(minutes=2))
             ("missing review keys", {"action": "Linked reviews", "keys": []}),
             ("invalid review key", {"action": "Unlinked reviews", "keys": [""]}),
             ("unknown Evidence copy", {"action": "Removed Evidence copy", "copy": "another copy"}),
+            ("kept update past the log", {"action": "Marked read", "first_unseen": 9999}),
+            ("kept update points to Added", {"action": "Marked read", "first_unseen": 0}),
+            ("fingerprint on another change", {"note": "A note.", "seen_update": ""}),
+            ("invalid update fingerprint", {"action": "Unparked", "seen_update": "bad id"}),
         )
         for label, entry in cases:
             with self.subTest(label=label):

@@ -387,7 +387,7 @@ instance_tick() {
   if [[ -n ${NOTIFIER_SEND:-} ]]; then
     result=$("$NOTIFIER_SEND" "${send_args[@]}" 2>&1)
   else
-    result=$("$PY" "$SEND" "${send_args[@]}" 2>&1)
+    result=$("$PY" "${SCRIPT:h}/session_send.py" --routine "${send_args[@]}" 2>&1)
   fi
   rc=$?
   local finished=0 uncertain=0 line

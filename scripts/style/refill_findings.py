@@ -200,13 +200,18 @@ class FindingResults:
                 "SELECT result FROM refill_findings WHERE consumer_key=?", (key,)).fetchone())
             # A proof is stored once by its digest, so a dirty mark or an unchanged recomputation rewrites no proof.
             _ = connection.execute("INSERT OR IGNORE INTO refill_finding_results VALUES (?,?)", (digest, encoded))
-            _ = connection.execute(
-                "INSERT OR REPLACE INTO refill_findings "
-                + "(consumer_key,catalog,finding_id,view,input_identity,dirty_version,result,objects,approvals,"
-                + "crate,old_name,new_name,owner,footprint) VALUES (?,?,?,?,?,0,?,?,?,?,?,?,?,?)",
-                (key, self.facts.catalog, finding, view, input_identity((FINDING_RESULT_VERSION, identity)),
-                 digest, json.dumps(objects), json.dumps(approvals, ensure_ascii=False),
-                 crate, old_name, new_name, owner, json.dumps(footprint, ensure_ascii=False)))
+            row: dict[str, object] = {
+                "consumer_key": key, "catalog": self.facts.catalog, "finding_id": finding, "view": view,
+                "input_identity": input_identity((FINDING_RESULT_VERSION, identity)), "dirty_version": 0,
+                "result": digest, "objects": json.dumps(objects), "approvals": json.dumps(approvals, ensure_ascii=False),
+                "crate": crate, "old_name": old_name, "new_name": new_name, "owner": owner,
+                "footprint": json.dumps(footprint, ensure_ascii=False)}
+            if view == "built":
+                # An update of a built row's dirty_version fires refill_built_endpoint_dirty; a replacement does not.
+                _ = connection.execute(f"INSERT OR REPLACE INTO refill_findings ({','.join(row)}) VALUES "
+                                       + f"({','.join('?' * len(row))})", tuple(row.values()))
+            else:
+                self.facts.replace_row("refill_findings", row)
             if previous is not None and previous[0] != digest:
                 _ = connection.execute(
                     "DELETE FROM refill_finding_results WHERE digest=? "

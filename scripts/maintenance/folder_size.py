@@ -15,7 +15,7 @@ from scripts.alerts import switch
 from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.maintenance.schedule import schedule_directory
-from scripts.message import send_result
+from scripts.message import send_result, session_send
 from scripts.production import staff
 
 
@@ -121,10 +121,12 @@ def _notify(folder: MeasuredProducerFolder, limit_mb: int, crossing: LimitCrossi
     message = f"The producer folder {str(folder.path)!r} uses {amount} MB. The limit is {limit_mb} MB."
     try:
         result = subprocess.run(
-            [str(SCRIPTS / "lib/py"), str(SCRIPTS / "message/send.py"), "--to", address,
-             "--from", "agent-notes", "--text", message, "--key", crossing.message_key,
-             "--recipient-key", address, "--repeat-minutes", str(RETRY_WINDOW_MINUTES),
-             "--timeout", str(DELIVERY_SECONDS)],
+            session_send.send_argv(
+                "--to", address, "--from", "agent-notes", "--text", message, "--key", crossing.message_key,
+                "--recipient-key", address, "--repeat-minutes", str(RETRY_WINDOW_MINUTES),
+                "--timeout", str(DELIVERY_SECONDS), urgent=False,
+                send_script=SCRIPTS / "message/send.py", python_interpreter=SCRIPTS / "lib/py",
+            ),
             stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=SEND_SECONDS,
         )
     except subprocess.TimeoutExpired as error:

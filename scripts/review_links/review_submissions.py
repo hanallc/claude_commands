@@ -250,7 +250,10 @@ class InitialDelivery:
     list_assignee: ListCommandAssignee | ListWindowAssignee = ListWindowAssignee.RECIPIENT
     author: staff.StaffRow | NewItemAuthor = NewItemAuthor.DECIDING_USER
 
-    def command_source(self) -> str:
+    def command_source(self, notice: new_item_dialog.SubmissionNotice) -> str:
+        filing = new_item_dialog.command_filing(notice)
+        if isinstance(filing, new_item_dialog.CommandFiling):
+            return filing.source
         name = self.author.name if isinstance(self.author, staff.StaffRow) else self.author.value
         return f"{name} via /new_item"
 
@@ -798,7 +801,7 @@ def _image_fingerprints(uploads: tuple[_ImageUpload, ...]) -> tuple[tuple[str, s
 def _fingerprint(payload: list[object], *,
                  notice: new_item_dialog.Notice = new_item_dialog.DefaultSubmissionNotice.FILED_KIND_FROM_REVIEW) -> str:
     if isinstance(notice, new_item_dialog.SubmissionNotice):
-        payload = [*payload, asdict(notice)]
+        payload = [*payload, notice.fields()]
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
@@ -1490,7 +1493,7 @@ def _list_filing_producer(member: staff.StaffRow, members: staff.StaffSnapshot
 
 
 def _plan_list_filing(filing: PendingSelectedFiling, recipient: staff.StaffRow,
-                      members: staff.StaffSnapshot) -> ListFilingRoute | ListFilingUnavailable:
+                      members: staff.StaffSnapshot, notice: new_item_dialog.Notice) -> ListFilingRoute | ListFilingUnavailable:
     from scripts.production import producer_map
 
     keeper = record_store.list_keeper(conf.read_or_repository("console"), members)
@@ -1498,14 +1501,15 @@ def _plan_list_filing(filing: PendingSelectedFiling, recipient: staff.StaffRow,
         return ListFilingUnavailable("The List has no active producer.", filing)
     assignee, author = filing.assignee, filing.author
     member = recipient
-    source = "nate via New item"
+    source = new_item_dialog.filing_source(notice)
     if isinstance(assignee, ListCommandAssignee):
         member = producer_map.find_member(assignee.id, members, producer_map.ASSIGNEE_KINDS)
         if (isinstance(member, producer_map.UnknownMember) or member.id != assignee.id
                 or recipient.id not in investigation.owner_chain(member.id, members)):
             raise SubmissionConflict("The List assignee or recipient changed. Run /new_item again.")
-        name = members.page_name(author, unavailable=author) if isinstance(author, str) else author.value
-        source = f"{name} via /new_item"
+        if not isinstance(new_item_dialog.command_filing(notice), new_item_dialog.CommandFiling):
+            name = members.page_name(author, unavailable=author) if isinstance(author, str) else author.value
+            source = f"{name} via /new_item"
     producer = _list_filing_producer(member, members)
     if isinstance(producer, ListFilingUnavailable):
         return replace(producer, retry=filing)
@@ -1609,7 +1613,7 @@ def retry_list_filing_route(saved: SavedSubmission, unavailable: ListFilingUnava
         recipient = members.by_id(saved.owner)
         if recipient is None:
             raise OSError(f"The recipient for {saved.id} is unavailable.")
-        route = _plan_list_filing(retry, recipient, members)
+        route = _plan_list_filing(retry, recipient, members, saved.details.notice)
     if isinstance(route, ListFilingUnavailable):
         raise OSError(f"Cannot file {saved.id} on the List: {route.reason}")
     _write_request_file(_request_folder(saved.request_id) / "list-filing.json", route)
@@ -2524,10 +2528,11 @@ def _list_draft_replay(folder: Path, send: ListDraftSend, intent: new_item_dialo
                 return False
 
             matches = matches_saved(request)
-            if (not matches and isinstance(request.notice, new_item_dialog.SubmissionNotice)
-                    and request.notice.from_command and isinstance(item.details.notice, new_item_dialog.DefaultSubmissionNotice)):
-                legacy = replace(request, notice=item.details.notice)
-                matches = matches_saved(legacy)
+            stored_notice = item.details.notice
+            if (not matches and isinstance(request.notice, new_item_dialog.SubmissionNotice) and request.notice.from_command
+                    and (isinstance(stored_notice, new_item_dialog.DefaultSubmissionNotice)
+                         or stored_notice.from_command and stored_notice.kind == request.notice.kind)):
+                matches = matches_saved(replace(request, notice=stored_notice))
         else:
             earlier_id = "r2-" + send.request_id[3:]
             matches = saved_digest == _legacy_draft_fingerprint(earlier_id, request, words, uploads)
@@ -2768,6 +2773,15 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
     nate_requested = (not isinstance(initial_delivery, InitialDelivery)
                       or initial_delivery.author is NewItemAuthor.DECIDING_USER
                       or initial_delivery.author.name == "nate")
+    command = new_item_dialog.command_filing(notice)
+    if isinstance(initial_delivery, InitialDelivery) and isinstance(command, new_item_dialog.CommandFiling):
+        author = initial_delivery.author
+        if isinstance(author, staff.StaffRow):
+            if command.filer != new_item_dialog.StaffFiler(author.id):
+                raise SubmissionConflict("The command filer does not match the current owner.")
+        elif command.words is new_item_dialog.FilingWords.FILER:
+            raise SubmissionConflict("The command filer has no current owner proof.")
+        nate_requested = command.words is new_item_dialog.FilingWords.NATE
     words = (request.words if isinstance(request, _AutomaticSaveBugRequest)
              else new_item_dialog.request_words(request, limits.words_chars, nate_requested=nate_requested))
     evidence = read_evidence(new_item_dialog.evidence_fields(request.evidence), limits.page_data)
@@ -2909,7 +2923,7 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
             if producer_route:
                 member = assigned_member(request.assignment, recipient, current)
                 if isinstance(initial_delivery, InitialDelivery):
-                    source = (initial_delivery.command_source() if isinstance(notice, new_item_dialog.SubmissionNotice)
+                    source = (initial_delivery.command_source(notice) if isinstance(notice, new_item_dialog.SubmissionNotice)
                               and notice.from_command else "nate via New item")
                     unit = member.name if member.kind == "unit" else ""
                     author = initial_delivery.author
@@ -2919,7 +2933,7 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
                 author = initial_delivery.author
                 route = _plan_list_filing(PendingSelectedFiling(
                     initial_delivery.list_assignee, author.id if isinstance(author, staff.StaffRow) else author),
-                    recipient, current)
+                    recipient, current, notice)
             pending_file = folder / "pending.json"
             images = tuple(upload.reference for upload in uploads)
             proof = reply_tokens.mint()

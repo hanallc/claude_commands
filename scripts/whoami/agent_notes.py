@@ -326,8 +326,13 @@ def apply(
             if fresh is not None:
                 updates["resets"] = local_reset(fresh)
             if remaining is not None:
-                updates["weekly_usage_checked_at"] = checked_at.isoformat(timespec="seconds")
-        elif note.get("weekly_remaining_usage") is None or not still_ahead(note.get("resets")):
+                updates["weekly_usage_checked_at"] = checked_at.isoformat()
+            if note.tool == "claude" and fresh is not None and remaining is not None:
+                updates["weekly_usage_resets_at"] = fresh.astimezone(timezone.utc).isoformat()
+            elif note.tool == "claude" and note.get("weekly_usage_resets_at") not in (None, "null"):
+                updates["weekly_usage_resets_at"] = "null"
+        elif note.get("weekly_remaining_usage") is None or not still_ahead(
+                note.get("weekly_usage_resets_at") or note.get("resets")):
             updates["weekly_remaining_usage"] = "null"
         if note.get("weekly_usage_checked_at") is None and "weekly_usage_checked_at" not in updates:
             updates["weekly_usage_checked_at"] = "null"

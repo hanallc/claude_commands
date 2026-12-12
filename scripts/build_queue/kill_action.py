@@ -1242,7 +1242,7 @@ def deliver(action: SavedKillAction) -> DeliveryState | RetryNotice:
         return DeliveryState.OFF
     options = review_send_options(f"builds-kill:{action.id}", f"staff:{action.recipient}")
     response = subprocess.run(session_send.send_argv("--to", f"staff:{action.recipient}", "--from", "nate",
-                                                     *options, "--text", action.message),
+                                                     *options, "--text", action.message, urgent=False),
                               capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
                               timeout=send_budget.seconds(), check=False)
     output = response.stdout

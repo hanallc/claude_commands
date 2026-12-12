@@ -246,6 +246,14 @@ class HolderTests(IsolatedBuildHoldTest):
                              + " | nate's words: not recorded")
 
 
+    def test_release_lock_without_wait_refuses_while_the_lock_is_held(self) -> None:
+        # The admission service gives launch permissions with wait=False, so a release never stops it.
+        with build_hold.release_lock():
+            with self.assertRaises(build_hold.HoldStateChanging), build_hold.release_lock(wait=False):
+                pass
+        with build_hold.release_lock(wait=False):
+            pass
+
 class RenameHolderTests(IsolatedBuildHoldTest):
     def holder(self, name: str) -> Path:
         folder = self.scratch / "holders"
@@ -446,15 +454,15 @@ class TargetCommandTests(PrivateReleaseBroadcastTest):
             "CONF_DIR": str(SCRIPT.parent.parent.parent / "config"),
         }))
 
-    def test_remote_commands_refuse_without_state_changes(self) -> None:
+    def test_unknown_commands_refuse_without_state_changes(self) -> None:
         for action in ("clear", "drain", "release"):
-            for target in ("mac", "aws", "all"):
+            for target in ("aws", "all"):
                 with self.subTest(action=action, target=target), redirect_stdout(io.StringIO()) as output:
                     arguments = [action, target]
                     if action != "release":
                         arguments.extend(["--for", "private test"])
                     self.assertEqual(fixture_hold_main(arguments), 2)
-                    self.assertEqual(output.getvalue(), f"{action} {target} is not supported yet\n")
+                    self.assertEqual(output.getvalue(), f"build_hold: unknown hold target {target}; valid targets: mac, mac-linux, natedev\n")
                     self.assertFalse((self.scratch / "holders").exists())
                     self.assertFalse((self.scratch / "release").exists())
 
@@ -468,14 +476,14 @@ class TargetCommandTests(PrivateReleaseBroadcastTest):
         _ = path.write_text("targets=natedev\nkind.natedev=local\nplatform.natedev=linux\ndefault_target=natedev\n"
                             + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
         with mock.patch.dict(os.environ, {"CONF_DIR": str(config)}):
-            self.assertEqual(target_config.command_target_name(None), "natedev")
+            self.assertEqual(target_config.configured_hold_target(None).name, "natedev")
             _ = path.write_text(path.read_text().replace("default_target=natedev", "default_target=all"))
             for action in ("clear", "drain", "release"):
                 arguments = [action] if action == "release" else [action, "--for", "private test"]
                 with self.subTest(action=action), redirect_stdout(io.StringIO()) as output:
                     self.assertEqual(fixture_hold_main(arguments), 2)
-                    self.assertEqual(output.getvalue(), f"{action} all is not supported yet\n")
-            self.assertEqual(target_config.command_target_name("natedev"), "natedev")
+                    self.assertEqual(output.getvalue(), "build_hold: unknown hold target all; valid targets: natedev\n")
+            self.assertEqual(target_config.configured_hold_target("natedev").name, "natedev")
 
     def test_parser_rejects_removed_target_forms(self) -> None:
         for action in ("clear", "drain", "release"):

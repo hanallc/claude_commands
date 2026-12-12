@@ -11,7 +11,7 @@ from typing import cast
 
 from scripts.lib import prompt_ledger, transcripts
 from scripts.production import prompt_record
-from scripts.production.nate_turns import NateWords, queued_turn, typed_turn
+from scripts.production.nate_turns import NateWords, QueuedNateWords, transcript_prompts
 
 
 # Keep initials, common abbreviations, and ellipses within a sentence.
@@ -45,8 +45,16 @@ def _current_record() -> prompt_ledger.Index:
     return prompt_ledger.Index.current()
 
 
+def _transcript_rows(lines: Iterable[bytes]) -> Iterator[object]:
+    for line in lines:
+        try:
+            yield cast(object, json.loads(line))
+        except (ValueError, UnicodeError):
+            continue
+
+
 def _transcript_turns(path: Path, *, refresh_queued: bool) -> Iterator[tuple[NateWords, bool]]:
-    """Yield each prompt Nate typed with whether it counts: a typed turn counts only with a prompt record line."""
+    """Check each typed or delivered queued prompt against the prompt record."""
     source = transcripts.transcript_source(path).resolve()
     if not transcripts.in_account_projects(source):
         return
@@ -56,22 +64,15 @@ def _transcript_turns(path: Path, *, refresh_queued: bool) -> Iterator[tuple[Nat
     record: prompt_ledger.Index | None = None
     refreshed = False
     with transcripts.open_transcript(source) as stream:
-        for line in stream:
-            try:
-                row = cast(object, json.loads(line))
-            except (ValueError, UnicodeError):
-                continue
-            # One transcript row alone can be written by any agent; a record line shows that nate typed it.
-            for words in typed_turn(row):
-                record = record or _current_record()
-                yield words, record.has(session_id, words.text, words.time)
-            for words in queued_turn(row):
-                record = record or _current_record()
-                if refresh_queued and not refreshed and not record.has(session_id, words.text, words.time):
-                    # The Stop hook adds queued lines at the end of a turn; a quote from this turn needs them now.
-                    prompt_record.record_queued(source)
-                    record, refreshed = prompt_ledger.Index.current(), True
-                yield words, record.has(session_id, words.text, words.time)
+        for prompt in transcript_prompts(_transcript_rows(stream), all_ages=False):
+            record = record or _current_record()
+            recorded = record.has(session_id, prompt.full_text, prompt.time)
+            if refresh_queued and not refreshed and not recorded and isinstance(prompt, QueuedNateWords):
+                # The Stop hook can record the prompt later. Check for delivery now.
+                prompt_record.record_queued(source)
+                record, refreshed = prompt_ledger.Index.current(), True
+                recorded = record.has(session_id, prompt.full_text, prompt.time)
+            yield NateWords(prompt.text, prompt.time), recorded
 
 
 def transcript_words(path: Path, *, refresh_queued: bool = True) -> Iterator[NateWords]:

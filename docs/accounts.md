@@ -79,7 +79,11 @@ Open Accounts with `?view=move-form` to use the profile pilot.
 Set `ACCOUNTS_PROFILE_PILOT_REGISTRY` to the absolute path of the pilot listener's registry to enable role default changes.
 Select **Next** in the Accounts table or **Move** on the matching Role profiles line.
 For a group of test members, both controls open the same form after the pilot data loads.
+When the roster has no group members, **Next** opens the account form.
+The Role profiles **Move** control still opens the shared form with an empty member list.
+If the pilot data is unavailable, **Next** shows the read error and opens the account controls.
 If a group has a live member, **Next** opens the account form immediately.
+A request from the Role profiles line for that group applies only to test members.
 Select **Move** on a test member line to move that member.
 Search **Model** for a Claude or Codex model and select the effort.
 The form dims accounts that cannot run the selected model.
@@ -91,6 +95,8 @@ A profile move saves the family, model, effort, and destination account together
 Choose Now, the destination account's weekly reset, or a percent of the all models or Fable quota.
 For a scheduled move, the account list offers destinations that the account queue accepts.
 The queue checks capacity when the move is due.
+A temporary lack of capacity, a busy staff row, or an account note read error keeps the move pending.
+A lasting destination error, such as a removed account note, ends the move before it starts.
 After a destination reset, the queue refreshes that account's quota before it checks capacity.
 The move stays pending until a reading from after the reset is available.
 The reading can omit the next reset time. A reading for an expired window does not qualify.
@@ -106,15 +112,21 @@ The watcher skips the start if the service is active.
 If `systemd-run` is absent, the watcher starts a detached process.
 The next watcher pass reads the receipt and marks the move complete.
 Open **Queued profile moves** to see pending requests and terminal refusals after a restart.
+The row shows the reason when a move remains pending.
 Select **Cancel move** before the controller accepts the request.
+Cancellation clears the pending reason.
+Run `accounts.py next list` to find the keys for set-aside profile rows.
+Use `accounts.py next remove profile-moves <key>` to remove one of these rows.
 If the move or schedule result is unavailable, select **Save** to check the same request before you change the timing.
 For a same-family move, the controller verifies the destination account before it publishes the new profile.
 If publication is interrupted, the same request resumes from the verified account.
 A paused member stays paused while the controller publishes the profile and account pin.
-Resume waits for publication to finish before it clears the pause or sends the continuation.
-If publication is interrupted, retry the same move before you resume the member.
+**Resume** finishes publication when the receipt is on the local host and names the same registry.
+After publication, **Resume** starts the member with the new profile.
+If the receipt is missing, is on another host, or names a different registry, the member stays paused.
 If you restore the original profile, the form restores your account and timing choices.
 Review the test members and select **Save**.
+The role preview also lists live members of the selected role. The profile move applies to test members.
 For a scoped account move, each member keeps its own profile.
 Accounts marks a saved override on its member line and shows **Remove** on that line.
 A saved profile supplies settings for the next start.
@@ -283,7 +295,8 @@ An unavailable local staff record supplies no group membership.
 Each problem below the table uses this form: `<home or account>: <what is wrong>; <cause>; <step to fix it>`.
 Accounts Problems hides pane launch warnings.
 The record at `~/.local/state/accounts/launch_warnings.json` shows the first time, last time, and number of reads for each warning kind that day.
-A detached sender files one bug report per warning kind per PST calendar day with brain.
+A detached sender files one report per warning kind per UTC day.
+The sender formats the time in the user's configured zone.
 Each status read retries pending reports, including reports from earlier days.
 An MCP server difference uses one line for each account, server, and direction.
 It counts only projects that differ from the same project in `~/.claude`.
@@ -512,6 +525,7 @@ In this terminal:
 ```sh
 agents move <session-id-or-exact-name> <claudeN> [--dry-run] [--why "<text>"]
 agents move units|showrunners|producers <claudeN> [--dry-run] [--why "<text>"]
+agents move <Claude-role> <Claude-role> [--dry-run] [--why "<text>"]
 agents stop-move <units|showrunners|producers>
 ```
 
@@ -532,6 +546,23 @@ A group move selects its account for future launches, then moves each live membe
 The `producers` move also resumes eligible stopped Claude producers.
 An empty group still selects its account.
 Missing showrunner registrations are named with their repair command.
+
+Use `agents move units showrunners` to swap the accounts of two Claude roles.
+The same command also accepts `producers` as either role.
+Both accounts must pass the normal group move checks.
+The command saves both selections before it moves any member.
+The roles move in parallel.
+The swap releases any role locks it holds before it waits for a quota check.
+Each role releases its lock when its part of the swap ends.
+Use `agents stop-move ROLE` to stop either role as soon as the host saves the swap.
+The other role can continue if its own selection and move batch remain current.
+It prints the source and target account for each completed role.
+If the command hands a member move to a background process, it reports the move as active.
+If a member move fails or the member list is incomplete, both selections stay in place.
+Repeat the command on the same machine while both selections are current to retry unfinished members.
+Wait for any active move to finish before you retry.
+After both roles finish, the next swap starts a new move.
+If the host reply is lost, the command checks both selections before it reports the result.
 
 The Accounts page shows a Moves card while a move runs.
 Use **Close** on the card to hide it. The move continues.
@@ -858,7 +889,30 @@ An empty list does not read watch state. If that state cannot be read or parsed,
 
 `next hold GROUP N half-point|MINUTES [--expect PERCENT TARGET]` changes only that entry’s hold mode, preserving its identity and position. A different mode clears its started hold under the watch and log locks before writing the list; the same mode keeps it, so retrying after a lost Mac reply preserves elapsed time. Other entries keep their holds. With `--expect`, a shifted entry refuses without changing either the log or holds. Always run `next list` immediately before a guarded update and copy its percent and target: listed percentages read back exactly to their stored values on both machines. On refusal re-list, and never recreate an already-consumed entry. Do not undo a mode change with another `next hold`: its cleared elapsed hold cannot be restored. Install natedev and the Mac together before writing any half-point entry. Workers refuse both hold modes.
 
-Each refusal-watch pass starts a quiet probe session for each local noted Claude account with an expired or missing login token. The Mac usage refresher calls the same renewal function after it saves usage. The probe has a 120 s limit. A successful probe reads usage again. Refusal-watch then checks due moves. Renewal tries each account at most once per hour and never starts a probe in a dry run. Both callers store attempts in `~/.local/state/accounts/login_renewals.json`. Refusal-watch probes run before the move log lock. If a probe fails, the blocked line says: "claude4's login expired, and a probe session on it failed (<detail>). Run claude4 login in a terminal." Showrunners receive that line through the usual relay. An expired or missing login token makes status ask you to start a session on that account. natedev renews in its notes job's refusal-watch pass; the Mac renews in its usage refresher. After a failed probe, status shows the probe time and a step such as `Run claude3 login in a terminal.` The Accounts page shows it as a step for you, not as a fault. The launch check refuses a probe on an account with credit use off and no weekly usage left. That refusal is not a failed renewal: `login_renewals.json` records it as `refused`, the log line says "login probe refused", and status and the Accounts page show no problem and no step for it. The row keeps its stored reading, and its dot shows a current reading, because the reading cannot change before the reset. The first probe after the weekly reset renews the login.
+The natedev refusal watcher and the Mac usage refresher check local Claude accounts after saving usage.
+They start a quiet probe for a missing or expired login token at most once an hour per account.
+The probe has a 120 s limit.
+A successful probe reads usage again.
+The refusal watcher probes before it locks the move log and checks due moves.
+Dry runs skip probes.
+Both callers store attempts in `~/.local/state/accounts/login_renewals.json`.
+If a probe fails and blocks a move, the usual relay sends the blocked line to the showrunners.
+
+Status asks you to start a session when the login token is missing or expired and no probe result is available.
+A generic probe failure shows the probe time and leaves the login state unknown.
+The unknown login state is excluded from the fault count.
+Status and the Accounts page show `Run <label> login in a terminal.` for a past login end or an explicit probe expiry.
+Status retires an earlier probe expiry when it sees a later login end that is still in the future.
+A queued move refreshes the target after its usage reset under the usual rules.
+If a missing or expired token already blocks the move, the notice shows a login step only when expiry is confirmed.
+The move check uses the login end from the live sign-in check as evidence and leaves the probe record unchanged.
+The launch check refuses a probe when credit use is off and no weekly usage is left.
+It records the attempt as `refused` and logs “login probe refused”.
+Status keeps the stored reading current unless the stored login end has passed.
+
+The Accounts page and launch check can use a newer weekly reading from the shared account note.
+They require an exact reset time in `weekly_usage_resets_at` to tell if the weekly window is still open.
+The shared note keeps fractional seconds in the observation time.
 
 Account launches and renewal probes find Claude on PATH, then in `~/.local/bin`, and start its full path, including terminal relaunches; Codex account launches use the same search.
 

@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 from scripts.copies import copies
 
 from scripts.production.checkpoint_gate import (
-    Stop, checkpoint_gate_targets, complete_gate, read_record, record_lock,
+    Stop, checkpoint_gate_targets, complete_gate, first_test_call, read_record, record_lock,
     run_checkpoint_test_steps, save_record, test_steps,
 )
 from scripts.production.production_doc import ProductionDocument
@@ -48,9 +48,11 @@ def run_gate(path: Path) -> int:
         with copies.requested_source(production.checkout, copies.CommittedSource(record["tip"]), copies.NO_MERGE) as source:
             steps = test_steps(replace(production, checkout=source), tuple(record["paths"]),
                                tuple(tuple(command) for command in record["merge_tests"]))
-            command = steps[0].command if steps else []
+            first = first_test_call(steps)
+            # Copy preparation can only probe Verify from the checkout root.
+            command = first.command if first is not None and first.folder == source else []
             # The checkpoint caller places each gate that has targets.
-            if checkpoint_gate_targets(command, source):
+            if command and checkpoint_gate_targets(command, source):
                 command = []
             with copies.command_tree(record["owner_id"], source, copies.CommittedSource("HEAD"),
                                      command, step="integrate") as clone:

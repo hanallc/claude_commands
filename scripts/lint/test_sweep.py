@@ -649,7 +649,7 @@ class AllMachineSweepTests(unittest.TestCase):
         local.assert_called_once()
         allowed.assert_called_once_with(sweep.NIGHTLY_SWEEP_ALERT)
         self.assertEqual(output.getvalue().strip(), detail)
-        sender.assert_called_once_with(session_send.send_argv("--to", "builds", "--from", "nightly"),
+        sender.assert_called_once_with(session_send.send_argv("--to", "builds", "--from", "nightly", urgent=False),
                                        input=detail, check=True, capture_output=True, text=True, timeout=5)
         command.assert_called_once()
         assert command.call_args is not None
@@ -684,7 +684,7 @@ class AllMachineSweepTests(unittest.TestCase):
         detail = output.getvalue().strip()
         self.assertTrue(detail.startswith("Nightly build folder sweep on Mac failed:"))
         self.assertTrue(detail.endswith("Mac queue queue refused"))
-        sender.assert_called_once_with(session_send.send_argv("--to", "builds", "--from", "nightly"),
+        sender.assert_called_once_with(session_send.send_argv("--to", "builds", "--from", "nightly", urgent=False),
                                        input=detail, check=True, capture_output=True, text=True, timeout=5)
 
     def test_large_mac_failure_report_goes_to_the_sender_on_stdin(self) -> None:
@@ -699,7 +699,7 @@ class AllMachineSweepTests(unittest.TestCase):
               redirect_stdout(io.StringIO()) as output):
             self.assertEqual(sweep.sweep_unused_folders_all_machines(), 1)
         self.assertEqual(start.call_count, 2)
-        self.assertEqual(start.call_args_list[1].args[0], session_send.send_argv("--to", "builds", "--from", "nightly"))
+        self.assertEqual(start.call_args_list[1].args[0], session_send.send_argv("--to", "builds", "--from", "nightly", urgent=False))
         detail = output.getvalue().strip()
         self.assertTrue(detail.endswith(queue_output.strip()))
         cast(mock.Mock, sender.communicate).assert_called_once_with(detail, timeout=5)
@@ -743,7 +743,8 @@ class SweepTests(SweepCase):
         kept = finished_worktrees.WorktreeKeepReason
         rows = tuple(finished_worktrees.KeptWorktree(write(unit / name / "file").parent, reason)
                      for name, reason in (("dirty", kept.DIRTY), ("ahead", kept.AWAITING_MAIN),
-                                          ("held", kept.IN_USE), ("fresh", kept.UNSTARTED), ("home", kept.UNIT_HOME)))
+                                          ("held", kept.IN_USE), ("fresh", kept.UNSTARTED), ("home", kept.UNIT_HOME),
+                                          ("gate", kept.MERGE_GATE)))
         _ = write_config_fixture(conf.path("build_folders"), "removal.mode=report\n")
         with (mock.patch.object(build_folders, "build_root", return_value=repo_output),
               mock.patch.object(copy_record, "worktree_root", return_value=workspace),
@@ -775,6 +776,8 @@ class SweepTests(SweepCase):
         for path in (canary, finished / "file", *(row.path / "file" for row in rows)):
             self.assertTrue(path.is_file(), path)
         self.assertIn(f"kept for a manual removal list: {finished}", printed.getvalue())
+        for row in rows:
+            self.assertIn(f"kept {row.path}: {row.reason.value}\n", printed.getvalue())
         commands = [cast(list[str], entry.args[0]) for entry in send.call_args_list]
         self.assertEqual(len(commands), 2)
         self.assertEqual(commands[0], commands[1])

@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 from scripts.lib import prompt_ledger
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import hold_words, prompt_record, transcript_quotes
-from scripts.production.test_prompt_record import queued_row, typed_row
+from scripts.production.test_prompt_record import absorbed_row, queued_row, typed_row
 
 
 class HoldWordsTests(TestCase):
@@ -71,7 +71,9 @@ class HoldWordsTests(TestCase):
                 with self.subTest(allowed=allowed):
                     source = projects / f"session-{allowed}.jsonl"
                     _ = source.write_text("\n".join(json.dumps(row) for row in (
-                        typed_row(quote, said_at), queued_row("Show the build queue.", now),
+                        typed_row(quote, said_at),
+                        queued_row("Show the build queue.", now, "build-queue"),
+                        absorbed_row("build-queue"),
                     )) + "\n")
                     if allowed:
                         prompt_ledger.append(source.stem, quote, said_at)

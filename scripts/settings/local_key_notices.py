@@ -89,7 +89,7 @@ def deliver(root: Path, machine: str) -> None:
                 command = session_send.send_argv("--to", destination.address, "--from", "settings",
                            "--key", "settings-local:" + identity, "--repeat-minutes", str(timedelta.max.days * 1440),
                            "--text", destination.message(f"Settings key {key} is local on {machine}."),
-                           python_interpreter=root / "scripts/lib/py")
+                           python_interpreter=root / "scripts/lib/py", urgent=False)
                 sent = subprocess.run(command, input="", text=True, capture_output=True,
                                       check=False, timeout=send_budget.seconds())
                 outcome = send_result.send_outcome(sent.returncode, sent.stdout)

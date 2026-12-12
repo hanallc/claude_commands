@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,7 @@ from typing import Literal, cast
 from pathlib import Path
 
 from scripts.lib import berth_board
+from scripts.production import record_store
 from scripts.production.issues import Issue, frontmatter
 from scripts.production.proposal_issue import Refusal, require_generated_body
 from scripts.style import declarations, rules, style_ledger, style_proposals, style_stage_times
@@ -59,6 +61,10 @@ class StaleSelection(style_ledger.LedgerError):
 
 class RefillNeedsReselection(Exception):
     """The ledger skipped the selected ticket, so refill needs a new selection."""
+
+    def __init__(self, ticket: str, refusal: style_ledger.RefusedReservation) -> None:
+        super().__init__(f"skipped {ticket}: {refusal.reason}")
+        self.ticket: str = ticket
 
 
 @dataclass(frozen=True)
@@ -134,9 +140,10 @@ def _board_value(board: SelectionBoard) -> dict[str, object]:
         return {"status": "unavailable", "reason": _BOARD_NOT_READ_REASON}
     if isinstance(board, berth_board.BoardUnavailable):
         return {"status": "unavailable", "reason": board.reason}
+    # Selection uses reservations as a set of blocked paths.
+    reservations = sorted((tuple(sorted(item.scopes)), item.edit_blocking_status) for item in board.reservations())
     return {"status": "available", "reservations": [
-        {"scopes": reservation.scopes, "edit_blocking_status": reservation.edit_blocking_status}
-        for reservation in board.reservations()
+        {"scopes": scopes, "edit_blocking_status": status} for scopes, status in reservations
     ]}
 
 
@@ -236,7 +243,47 @@ def _absolute_path(path: Path) -> str:
     return "/" + os.path.abspath(path).lstrip("/")
 
 
-def decisions_match(value: object, inputs: Sequence[DecisionInput]) -> bool:
+class DecisionDigests:
+    """Reuse a verified digest while the decision file keeps its stamp."""
+
+    def __init__(self, database: Path) -> None:
+        self.path: Path = database.with_name(database.name + ".decision-digests-v1.json")
+        self.previous: dict[str, object] = {}
+        self.checked: dict[str, object] = {}
+        try:
+            stored = cast(object, json.loads(self.path.read_text(encoding="utf-8")))
+            if isinstance(stored, dict):
+                self.previous = cast(dict[str, object], stored)
+        except (OSError, ValueError):
+            pass
+
+    def matches(self, path: Path, absolute: str, expected: str) -> bool:
+        before = record_store.file_stamp(path)
+        regular = stat.S_ISREG(before[0])
+        proof = [list(before), expected]
+        if regular and self.previous.get(absolute) == proof and os.access(path, os.R_OK):
+            self.checked[absolute] = proof
+            return True
+        if not _digest_matches(path, expected):
+            return False
+        if regular and record_store.file_stamp(path) == before:
+            self.checked[absolute] = proof
+        return True
+
+    def save(self) -> None:
+        if self.checked != self.previous:
+            try:
+                style_ledger.atomic_write(self.path, json.dumps(self.checked).encode())
+            except OSError:
+                pass
+
+
+def _digest_matches(path: Path, expected: str) -> bool:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest() == expected
+
+
+def decisions_match(value: object, inputs: Sequence[DecisionInput], *, digests: DecisionDigests | None = None) -> bool:
     """Compare the decision paths, owners, sources, and bytes with the Python inputs."""
     reported: dict[str, tuple[str | None, str | None, str, str]] = {}
     try:
@@ -259,9 +306,10 @@ def decisions_match(value: object, inputs: Sequence[DecisionInput]) -> bool:
             expected_production = None if item.production is None else _absolute_path(item.production)
             if (store, production, source) != (expected_store, expected_production, item.source):
                 return False
-            with item.path.open("rb") as stream:
-                if hashlib.file_digest(stream, "sha256").hexdigest() != sha256:
-                    return False
+            matches = (_digest_matches(item.path, sha256) if digests is None
+                       else digests.matches(item.path, path, sha256))
+            if not matches:
+                return False
     except (KeyError, OSError, ReaderError):
         return False
     return True
@@ -272,7 +320,7 @@ def run_cargo_style(command: str, repo: Path, ledger: Path, unit: str, state: Se
     """Return the selection reply from cargo style."""
     with tempfile.TemporaryDirectory(prefix="style-selection-") as folder:
         path = Path(folder) / "state.json"
-        _ = path.write_text(json.dumps(state.value()), encoding="utf-8")
+        _ = path.write_text(json.dumps(state.value(), sort_keys=True), encoding="utf-8")
         arguments = [str(binary or reader_binary()), command, "--repo", str(repo), "--ledger", str(ledger),
                      "--unit", unit, "--state", str(path)]
         times = next_stage_times.get() if command == "next" else None
@@ -513,8 +561,10 @@ def apply_effect(context: EffectContext, effect: Mapping[str, object]) -> None:
             ledger.ticket_drop(ticket, queued_only=True)
             print(f"dropped {ticket}: {json_text(effect['reason'])}")
         case "ticket_assign":
-            if not ledger.assign_refill_ticket(json_text(effect["ticket"]), json_text(effect["branch"])):
-                raise RefillNeedsReselection()
+            ticket = json_text(effect["ticket"])
+            refusal = ledger.assign_refill_ticket(ticket, json_text(effect["branch"]))
+            if refusal is not None:
+                raise RefillNeedsReselection(ticket, refusal)
         case "ticket_add":
             add_ticket(ledger, json_object(effect["row"]))
         case "wait_for_sync":
@@ -553,5 +603,12 @@ def apply_effects(context: EffectContext, effects: Sequence[Mapping[str, object]
             _refresh_group(context, folder, group)
         else:
             for effect in group:
+                refusal = None
                 with context.ledger.selection_effect():
-                    apply_effect(context, effect)
+                    try:
+                        apply_effect(context, effect)
+                    except RefillNeedsReselection as error:
+                        refusal = error
+                # Release the savepoint before asking for another selection. Keep the ticket drop.
+                if refusal is not None:
+                    raise refusal

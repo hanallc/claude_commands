@@ -204,7 +204,7 @@ class RefusedActionTests(RefusedActionFixture):
                 self.assertIn(refused, message)
                 self.assertIn("[Git Destructive].", message)
                 self.assertIn(f"resumed {identity}", message)
-                self.assertIn(f"file {identity} --action", message)
+                self.assertIn(f'file {identity} --stopped "<what stopped>" --cause "<why it stopped>"', message)
 
     def test_successful_retry_leaves_the_refusal_pending(self) -> None:
         self.call("move", "mv old new", NOW - 59 * MINUTE)

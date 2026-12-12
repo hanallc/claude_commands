@@ -18,7 +18,8 @@ completes.
    beside one still running leaves that one open. Then run
    `progress_history.py start-phase --session-dir "${SESSION_DIR}"
    --phase-id <id> --phase-title <title> --work-order-file
-   "${PHASE_DIR}/implementation_prompt.md"`. Use `ad hoc` plus scope without a
+   "${PHASE_DIR}/implementation_prompt.md"`. When the phase heading is only in a
+   phase worktree's plan, add `--plan-doc <that plan>`. Use `ad hoc` plus scope without a
    phased plan; pass the original prompt only. Both run before the dispatch in
    step 4, never after it.
 3. `~/.claude/config/models.conf` owns worker family/model/effort, one row

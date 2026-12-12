@@ -293,7 +293,7 @@ def send(argv: list[str], *, seconds: float | ConfiguredSendBudget = ConfiguredS
     if seconds <= 0:
         return False, "owner delivery budget exhausted; retained for the next pass"
     try:
-        result = subprocess.run(session_send.send_argv(*argv, send_script=SEND), capture_output=True, text=True,
+        result = subprocess.run(session_send.send_argv(*argv, send_script=SEND, urgent=False), capture_output=True, text=True,
                                 timeout=seconds, check=False)
     except (OSError, subprocess.TimeoutExpired) as error:
         return False, str(error)

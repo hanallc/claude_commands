@@ -305,10 +305,10 @@ Selected-row links with `--production NAME C27` still open their own signed `cha
 The console sends `Cache-Control: no-store`, a same-origin content policy, and permits same-origin framing.
 Its title is **Hana console**, followed by the selected page title.
 
-The navigation shows Accounts, AWS, AWS Machines, Builds, Disks, Mockups, Studio, Review and Placement disk POC.
+The navigation shows Accounts, AWS, AWS Machines, Builds, Disks, Mockups, Studio, Review, Placement disk POC, and Jack panel.
 The desktop has no top bar: each page shows its title once, as its own heading.
-Every page uses `page_frame.STYLE`, except the Placement disk POC page.
-That page is a standalone document with its own layout and styles, and it has no status line.
+The two POC pages use their own layouts and styles. Each has a title and owner control.
+The other pages use `page_frame.STYLE`.
 Each page centers its main column in the console frame, with a maximum width of 1124px.
 A page whose `main` has the `page-wide` class uses the full pane width instead; the Builds page is the only one.
 The title starts 32px from the top and left edges of that column.
@@ -643,6 +643,10 @@ The page renders these controls with the following functions.
 Go reads the request token from `GET /console/tune`.
 `POST /console/tune` accepts the fields `page`, `key`, `value`, and `token`.
 The POST requires a same-origin Origin header and the current request token.
+A Builds request uses the send hold: the console holds it, returns HTTP 202 and shows Undo on the page.
+The console saves a held request when the hold ends. Undo cancels it before the save.
+The console refuses a held request from any other page with HTTP 400.
+A replay of a held request needs the hold replay proof in place of the request token.
 `console_tune.SETTINGS` registers allowed page and key pairs with the target document, range and step.
 The server validates exact decimal steps from the minimum.
 It refuses pairs absent from the table.
@@ -1232,6 +1236,10 @@ If a limit is unusable, Send gets a 503 response and the dialog keeps the draft.
 The console unavailable view omits the owner controls and the dialog.
 
 Review and Accounts reuse gzip bytes for an unchanged page with its current owner control.
+A New item dialog is 700 px wide when space permits and keeps a 16 px margin on narrow screens.
+**Type** shows seven icons in alphabetical order at the left with 8 px gaps.
+Each type name appears in a tooltip on hover and keyboard focus.
+The type name is also the accessible name for its radio button.
 A Bug with a screenshot also includes the viewport.
 A new draft selects the page's default assignee when one is available.
 **Where it goes** shows one arrow from **You** to the assignment.
@@ -1492,6 +1500,7 @@ Investigations offer Mark read and Send feedback in that group.
 Proposals and efficiencies offer Approve, Decline and Send feedback in that group.
 A plan backlog proposal has no issue to hold an answer, so it offers only Later; the user answers it in chat.
 Cards with actions offer Ask question in the return group and **Later** in its own group.
+A question card has no Later; the user answers it at once (List 2412).
 The menu has three presets.
 
 1. **1 hour** adds `later_soon_minutes` to the current time. The label follows the setting.
@@ -1781,8 +1790,12 @@ It shows **No login request.** when no requested date remains.
 
 The Accounts table has two swatch columns without a heading.
 The account swatch column is between **account** and **left**.
-Hover over an account name to see the email from its login record.
-When the record has no usable email, the title says **No email in the login record**.
+Hover over an account name or give it keyboard focus to open the Console tooltip.
+The tooltip shows the email from the login record.
+Select **Copy** to copy the email. The button shows a check and **Copied** after a successful copy.
+The tooltip stays open when it has focus and the pointer moves to a different account.
+A refresh keeps the open tooltip and the Copy result when the account and login stay the same.
+When the record has no usable email, the tooltip shows **No email in the login record** without a **Copy** button.
 **left** shows the weekly percent left with one decimal place (List 605).
 The readings are whole numbers. Between two readings, **left** estimates usage from the calculated rate and the time since the last change.
 **left** uses the calculated rate even when **used / hour** shows a dash.
@@ -1832,11 +1845,14 @@ The other arrows use the column gap without adding to the table width.
 The column gap and arrow scale with the root font size.
 The viewer's sort choice stays through refreshes.
 The Models card below the accounts table uses the same sort controls.
+The card shows one row per model and effort, including workers whose pair comes from launch arguments (List 2408).
 Its role headings use the same colors as role labels in the Accounts table.
 It stores the viewer's sort choice separately and starts in model order.
 The card shows the model ID and its swatch at the start of each consecutive group of that model.
 The model ID and swatch use the theme ink color when no model color is set.
 The two tables have the same total.
+Each total tooltip lists one name per session, including sessions with the same name.
+The designer and reviewer tooltips remain available for verified counts when the Claude session registry is unreadable.
 The Tokens card below Models shows the renewal steps of each token in a closed `details` element.
 Each `details` element carries its token key in `data-token`.
 Before a refresh replaces the view, `keepOpenSteps()` opens the fresh steps of each token that the viewer opened.
@@ -1892,6 +1908,7 @@ The page uses the first queued entry for each group from the status read.
 The arrow opens the **Next move of <group>** dialog.
 The **Move to** radio group lists the other Claude accounts in board order.
 Each account shows its weekly percent left in an **all models** column and a **Fable** column.
+The columns show positive balances below 1% with a decimal or as less than 0.1%.
 An unknown Fable percent shows `—`.
 The **When** radio group has three choices:
 1. **now**;
@@ -1903,7 +1920,8 @@ Otherwise the reset choice shows the target's next weekly reset from the status 
 A target with no future reset turns off the reset choice and shows **<target> has no known reset time.** below it.
 A typed percent, or a click on the percent or its measure, checks the percent choice.
 **No next move** turns off the When choices.
-An empty group uses `next_move_percent` from `config/accounts.conf` and the **all models** measure.
+The percent choice uses `next_move_percent` from `config/accounts.conf` if the group has no next move or has a saved reset move.
+The editor selects **Fable** if the group launches Fable. Other groups start with **all models**.
 An unreadable queue shows **The next moves cannot be read now.**
 The dialog disables **Save** and the choices in that case.
 Editing a field changes only the form.
@@ -1921,8 +1939,17 @@ An invalid percent keeps the dialog open and shows **The settings were not saved
 A reset time that has passed gets **The reset time has passed. Reload the page.**
 **Save** with **No next move** removes the first entry and keeps later entries.
 **Save** with **now** starts the CLI hand move in a detached process with the selected account as its target.
+The dialog disables **Save** for **now** when the target has 0% left for all models or for a model family the role uses.
+The red note names the target, the role, and the quota window that has 0% left.
+The check uses the director launch resolver for the showrunners and units.
+The check uses the producer restart resolver for the producers.
+The server checks the current stored quota and model registry before it accepts **now**.
+If that check refuses the request, the hint shows the refusal and **Save** stays disabled for that target and timing.
+The reset and percent choices stay available under their usual rules.
 The POST returns when the launcher accepts the request.
 The detached command claims the move before it changes the selected account.
+On the Mac, the detached command checks the local quota before it requests approval.
+After it claims the group, the authority checks quota again before it writes or reuses the selection.
 The Moves card shows the console origin and reports a refusal if another move is active.
 When a short task such as the quota check holds the claim, the card shows **Now: Waits for the quota check to end.** until the move starts.
 The **now** choice leaves the next-move log unchanged.
@@ -1979,8 +2006,8 @@ Codex workers keep their own moves; the menu shows no Codex account.
 
 On the Mac, the page shows the data of the Mac:
 
-- **left** and the dot come from the Mac usage store. Each machine reads usage with its own login token.
-  When the Mac token of an account has expired, the Mac keeps its last good reading and the dot shows it as stale.
+- **left** uses the newest valid weekly reading for the same login from the Mac usage store or the shared account note.
+  The dot also reflects the local read outcome. A failed usage or renewal check leaves the login state unknown.
 - **used / hour** and **empty at** show a dash. The rate reads `~/.local/state/agent-notes/readings.jsonl`, and only the natedev notes job writes that file.
 - Each **next** cell shows `unavailable`, with the title **First targets require the role-map host.** Natedev owns the role map.
 - The Roles and Models counts are local, as on natedev. With no Claude session on the Mac, they show 0.
@@ -2008,6 +2035,19 @@ Its focus, draft and text selection stay.
 The List measures the open row before and after an update or a save result, then scrolls by the difference.
 If the frozen top grows during refresh, a visible row moves below it after the picture tabs or the status line change.
 At a scroll limit, it adds space to keep the row in place.
+
+### The Studio item overlay on other pages
+
+A page outside the Studio shows one List item in the Studio item overlay (List 2626).
+`page_frame.STUDIO_CARD_HOST` adds the `studioCard` host to the page. The Builds page has it.
+- `studioCard.prepare()` loads the Studio in a hidden full-page frame. Call it when a list of items opens.
+- `studioCard.open(key, returnTo)` shows the item for the List key `<keeper>/L<number>`.
+- `studioCard.release()` removes the frame.
+In the frame, the Studio hides its page and shows only the item overlay (`data-list-card-only`).
+The hidden List table takes no layout, so the overlay opens without a style pass over the whole List.
+The item is editable exactly as in the Studio overlay, because it is the same code.
+Esc or Close closes the item, and focus goes back to `returnTo`.
+A page that has the host has no copy of the overlay markup, style or script.
 The List keeps the open row in place while another row changes height during an animation.
 It reserves space below the list before a row shrinks near the bottom.
 User scrolling ends the correction and removes the extra space.
@@ -2101,6 +2141,12 @@ Select a row to open it.
 If a row save is in progress, the List refreshes when that save ends.
 
 The `/new_item` command (`scripts/review_links/new_item.py`) sends the dialog request to the same New item endpoint.
+The source names the filing agent or the session ID with “no staff row”.
+The command uses the strict `nate_turns` reader for the caller's Claude transcript.
+It checks typed prompts and queued prompts that the model received against the prompt ledger.
+Only the words Nate typed outside a paste count as his.
+When it finds the description, the record names Nate as requester and the page labels the words as his.
+Otherwise, the record and page attribute the words to the filer.
 The server checks the producer against current staff under the List lock.
 If the producer is active, the server writes the row in morty's List folder before it sends the notice.
 The server reply contains the Review item ID and key.
@@ -3600,7 +3646,14 @@ After a restart interrupts a held Mark read, Studio checks the List receipt.
 A missing receipt confirms that the interrupted Mark read did not save.
 A saved receipt clears the unknown outcome message.
 Studio applies the receipt to the open dialog for that item, including a dialog that the user reopened.
-If a new reply arrives, Studio says “A new answer arrived. Read it, then press Mark read again.”
+The ask or park log entry saves the previous update fingerprint.
+**Mark read** accepts the previous update fingerprint when only asks or parks changed after the form opened.
+When **Mark read** closes the Question, it clears all unread updates.
+The Closed card hides ask controls, and Console counts no unread update for the close.
+When **Mark read** leaves the Question open, it reads the shown reply and keeps the newer ask or park unread.
+Studio refuses a reply that the form did not show.
+When Studio refuses a stale read and a reply is unread, it says “A new answer arrived. Read it, then press Mark read again.”
+When Studio refuses a stale read with no unread reply, it says “The question changed. Read it, then press Mark read again.”
 The asker can close a question in **Working**.
 The asker or the item's producer can also close an unanswered **New** question.
 **Tell** sends to the question owner. **Ask question** sends to the recipient named in the form.
@@ -3827,7 +3880,7 @@ The card leaves the page when the shared Undo toast appears.
 **Undo** restores the card and focuses the feedback field with the typed words.
 The server saves no answer for an undone send.
 While a send runs, a refresh checks only the script version.
-An image leaves the page while each open question has a live sender or confirmed acceptance.
+An image leaves the page while each open question has a live sender or confirmed acceptance and no feedback needs delivery.
 The page also hides an image while the server recovers its verified delivery on startup.
 A failed or unconfirmed delivery returns the card.
 Only a confirmed failure shows the shared question failure line.
@@ -3865,12 +3918,19 @@ For a removed picture it gives the picture id.
 The message includes the List id for a linked picture.
 
 A private answer record outside the picture folder saves the words, delivery key and recipients whose messages the transport accepted.
-A retry uses the saved delivery key. It sends only to recipients whose messages the transport has yet to accept.
-An accepted pause hold completes the handoff for that recipient.
-A retry uses Send's saved acceptance result for the same delivery key.
-If Send cannot confirm acceptance, Mockups keeps the draft and returns HTTP 202.
-Mockups shows any wait that Send reports.
+The server checks saved feedback during its maintenance pass.
+It uses the saved delivery key to send the words again.
+The server doubles the delay after each recovery attempt that still needs delivery.
+The recovery delay starts at 5 seconds and stops increasing at 300 seconds.
+If the picture owner is unavailable, the server sends the feedback and the reason to the item's producer or the Mockups unit.
+If delivery fails after the save, Mockups returns HTTP 503 with a receipt for the saved words.
+The page clears the submitted draft and shows the saved words with their delivery status.
+Send uses the shared staff receipt to confirm acceptance if it cannot read the handoff on the recipient's machine.
+Mockups shows that picture's wait through refresh and reload.
+The wait clears when Send confirms delivery to the recipient.
+A repeat guard hold keeps the feedback pending until Send can retry it after the guard window.
 The message system releases the original words with the resume continuation.
+If a picture returns, the server uses its registration for new feedback and keeps the saved route for earlier feedback.
 The live picture gets `feedback_at` after the transport accepts the answer for every recipient.
 The page then hides the card unless a new question answer needs review.
 Delete creates the empty `removed_from_mockups` file in the picture folder while it holds `images/.review-link-images.lock`.
@@ -3895,16 +3955,17 @@ An open List overlay refreshes the Links box when its rows change.
 The Links box omits removed pictures. Picture links in item text still open the kept files.
 Recovery closes unsent questions for removed pictures.
 An open card can still send an answer after deletion.
-The page shows only the fading Undo message, which names the recipients.
+The toast shows **Sending.** during the send.
+The send receipt shows **Sent to** with the recipient names.
+If the picture record is unreadable, Mockups shows it as unreadable.
 If a save or delivery fails, the server answers 503 and names the step or recipient.
 On reload, one card groups the saved attempts for a removed picture under one title and set of look-for points.
-Each attempt shows its saved words, **Not sent yet**, and a **Retry** button.
+Each pending attempt shows its saved words and status.
 The same card shows a different draft when the draft can still be sent.
 The card folds earlier questions when the picture record remains.
 An image link opens the picture on that card with its saved attempts and draft.
 Older records without a saved title show the picture id.
-The page also shows Retry if the picture folder remains after its record is removed.
-When a send succeeds, the card keeps any other saved attempt and its Retry button.
+The page also shows the pending attempt if the picture folder remains after its record is removed.
 The browser keeps editable drafts separate from saved answer attempts.
 Each edit saves the draft in the tab.
 Before each submit, the browser saves the draft and the action and round for an unchanged answer.
@@ -3962,13 +4023,22 @@ The command exits with status 1 if any item fails.
 ### Placement disk POC page
 
 `/console/placement-disk.html` shows the placement disk proof of concept from Hanadocs.
-It is the last navigation entry, with the label `Placement disk POC` and the `torus` icon.
+It uses the label `Placement disk POC` and the `torus` icon.
 The server reads the HTML file named by `placement_disk.file` in `config/console.conf` on each request.
 It does not copy the file, so an edit to the file shows after a page refresh.
 The server adds the page owner control at the first `<h1>` after `<main>`.
 The panel adds the frozen top height to its top padding when it scrolls a control into view.
 When the file is missing or unreadable, or the `~` path names an unknown user, the server returns 503 with `The Placement disk POC page is not available.`
 The page loads three.js from cdnjs. Served page documents send no Content-Security-Policy, so the load works in the console frame.
+
+### Jack panel POC page
+
+`/console/jack-panel.html` shows the Jack panel proof of concept from Hanadocs.
+The `Jack panel` tab follows `Placement disk POC` and uses the `plug` icon.
+The server reads `jack_panel.file` from `config/console.conf` on each request.
+The server adds the owner control at the panel heading.
+The server returns 503 when it cannot read the file.
+The page uses WebGL and loads three.js from cdnjs.
 
 ### Rebuilds page
 
@@ -4208,10 +4278,13 @@ Each verdict saves the text from **Your words** as its comment.
 The existing `change_review.lands` function decides whether the verdict lands or returns the row.
 
 An open Studio item shows the changes that name the item and have a saved link on it.
-The Changes heading counts Works verdicts as closed.
+The **Changes** heading counts **Done** rows with a **Works** verdict and rows with a current backfill closure.
+The backfill skips rows with a saved verdict, including a validator's fault.
 Each change row shows its number and title, On main, ETA and Verdict.
 A change always has its merged commit, so On main reads **on main** or **not yet** and ETA shows —.
 The Verdict column has three icon buttons with labels that show on hover and focus.
+For a backfill closure, the column shows the saved verdict on one line below the buttons.
+The line uses an ellipsis when the text does not fit. Its tooltip shows the full text.
 Unselected icons are grey. The selected icon uses green for **Works**, red for **Does not work**, or blue for **Showrunner checks**.
 An unavailable button has `aria-disabled="true"` and keeps its color. It shows its label on focus and ignores activation.
 The thumbs set or change a verdict without opening the change card.
@@ -4957,7 +5030,7 @@ The alert guard uses only the configured folder.
 `REVIEW_LINKS_ROOT` overrides the delivery folder.
 The page, the footer and `/next` use these same folder readers.
 
-`placement_disk.file` in `config/console.conf` names the Placement disk POC file; see [Placement disk POC page](#placement-disk-poc-page).
+`placement_disk.file` and `jack_panel.file` in `config/console.conf` name the POC files.
 A `~` at the start of the path expands to the home folder.
 `studio_avatar_root` in `config/review_links.conf` names the Studio picture folder; see [The Studio page](#the-studio-page).
 It must be an absolute path or start with `~`.

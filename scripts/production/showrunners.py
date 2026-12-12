@@ -523,7 +523,7 @@ def send_to_address(address: str, key: str, text: str, *, recipient: str,
     """Send to a known session address with the same report as production notices."""
     identity = ("--delivery-id", delivery_id) if delivery_id else ()
     sent = subprocess.run(session_send.send_argv("--to", address, "--from", sender, "--key", key,
-                           "--text", text, *identity, send_script=SEND), capture_output=True, text=True, check=False)
+                           "--text", text, *identity, send_script=SEND, urgent=False), capture_output=True, text=True, check=False)
     if sent.returncode != 0:
         return NoticeDelivery((f"could not tell {recipient}: {sent.stderr.strip() or f'send.py exited {sent.returncode}'}",),
                               failed=(recipient,))
