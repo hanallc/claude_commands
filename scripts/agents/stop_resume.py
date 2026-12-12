@@ -3650,11 +3650,17 @@ def _detach(arguments: list[str], task: str, *, program: Path = _STOP_RESUME_PRO
         log_options.extend(("--log-fd", "1"))
     command = [sys.executable, str(program), arguments[0], *log_options, *arguments[1:]]
     if scheduled_group is not None and sys.platform != "darwin":
-        _ = subprocess.run(["systemd-run", "--user", "--collect", "--quiet", "--no-block", "--service-type=exec",
-                            f"--unit=accounts-next-move-{scheduled_group}", "--property=RuntimeMaxSec=infinity",
-                            "--expand-environment=no", "--property=UnsetEnvironment=CLAUDE_CODE_SESSION_ID", *command],
-                           env=environment, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                           check=True, timeout=_DETACHED_START_SECONDS)
+        try:
+            _ = subprocess.run(["systemd-run", "--user", "--collect", "--quiet", "--no-block", "--service-type=exec",
+                                f"--unit=accounts-next-move-{scheduled_group}", "--property=RuntimeMaxSec=infinity",
+                                "--property=Restart=on-failure", "--property=RestartSec=0",
+                                "--property=RestartForceExitStatus=SIGTERM SIGINT",
+                                "--expand-environment=no", "--property=UnsetEnvironment=CLAUDE_CODE_SESSION_ID", *command],
+                               env=environment, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                               check=True, timeout=_DETACHED_START_SECONDS)
+        except subprocess.TimeoutExpired as error:
+            _record_detached_start_stop(arguments[0])
+            raise DetachedStartupUnconfirmed("The launcher could not confirm the move start.") from error
     elif log_fd is not None:
         if sys.platform == "darwin":
             _launch_mac_with_log(command, environment, log_fd)
@@ -3733,6 +3739,7 @@ def _handoff_batch(selected: list[str], target: str, why: str, warn_seconds: int
             if scheduled_group is None:
                 _ = _detach(arguments, "move", log=log, log_fd=stream.fileno())
             else:
+                arguments.insert(1, "--scheduled-group")
                 _ = _detach(arguments, "move", log=log, scheduled_group=scheduled_group)
         except DetachedStartupUnconfirmed:
             batch.progress = NoMoveProgress()
@@ -4658,6 +4665,35 @@ def _take_detached_group_progress(intent: moves.FollowGroupAccount, request_id: 
         if isinstance(record.ended, datetime):
             raise ValueError("the group move has ended")
         moves.write_move_progress(replace(record, owner=_own_claim_owner()))
+
+
+def _take_scheduled_group_progress(intent: moves.SelectedGroupMove, request_id: str, target: str,
+                                   sessions: list[str]) -> list[str]:
+    """Take the batch and keep only its unfinished sessions."""
+    owners = staff.initial_snapshot()
+    with moves.group_admission_lock(intent.group):
+        record = moves.read_tracked_move(request_id)
+        progress = record.progress
+        if (progress.group != intent.group or progress.selection_id != intent.selection_id
+                or progress.target != target or progress.cause != "auto" or not progress.stop_allowed):
+            raise ValueError("the saved move does not match this scheduled group")
+        if isinstance(record.ended, datetime):
+            return []
+        pending: set[str] = set()
+        for row in progress.members:
+            if not isinstance(row.state, (moves.MoveQueued, moves.MemberMoving, moves.MemberWaiting)):
+                continue
+            reference = row.member.reference
+            if row.kind is moves.MoveMemberKind.NATIVE:
+                pending.add(reference)
+            elif row.kind is moves.MoveMemberKind.STAFF and (owner := owners.by_id(staff.StaffId(reference))) is not None:
+                pending.add(owner.current_session)
+        remaining = [session for session in sessions if session in pending]
+        if remaining:
+            moves.write_move_progress(replace(record, owner=_own_claim_owner()))
+        else:
+            accounts.finish_group_batch(intent.group, record)
+        return remaining
 
 
 @dataclass(frozen=True)
@@ -6224,6 +6260,7 @@ def main(argv: list[str] | None = None) -> int:
     _ = batch.add_argument("--request-id", default="", help=argparse.SUPPRESS)
     _ = batch.add_argument("--group", choices=accounts.CLAUDE_GROUPS, help=argparse.SUPPRESS)
     _ = batch.add_argument("--selection-id", default="", help=argparse.SUPPRESS)
+    _ = batch.add_argument("--scheduled-group", action="store_true", help=argparse.SUPPRESS)
     _ = batch.add_argument("--explicit-group-scope", action="store_true", help=argparse.SUPPRESS)
     _ = batch.add_argument("--user-command", action="store_true", help=argparse.SUPPRESS)
     _ = batch.add_argument("--move-deadline", type=float, help=argparse.SUPPRESS)
@@ -6323,9 +6360,21 @@ def main(argv: list[str] | None = None) -> int:
         if deadline is not None:
             batch.error("--move-deadline is only for a detached hand move")
         request = DetachedMoveRequest(request_id, staff_members) if request_id else _NEW_MOVE_REQUEST
+    selected = cast(list[str], args.sessions)
+    scheduled_group = cast(bool, args.scheduled_group)
+    if scheduled_group:
+        if not isinstance(intent, moves.SelectedGroupMove) or not request_id or user_command:
+            batch.error("a scheduled group move needs its saved batch and group selection")
+        try:
+            selected = _take_scheduled_group_progress(intent, request_id, target, selected)
+        except (OSError, ValueError, RecursionError) as error:
+            print(f"batch startup: could not take scheduled move progress ({type(error).__name__})", file=sys.stderr)
+            return 1
+        if not selected:
+            return 0
     if not cast(bool, args.preload_restarted):
         ready_fd = cast(int | None, args.ready_fd)
-        if isinstance(request, DetachedMoveRequest) and isinstance(intent, moves.FollowGroupAccount):
+        if not scheduled_group and isinstance(request, DetachedMoveRequest) and isinstance(intent, moves.FollowGroupAccount):
             try:
                 _take_detached_group_progress(intent, request_id)
             except (OSError, ValueError, RecursionError) as error:
@@ -6373,7 +6422,7 @@ def main(argv: list[str] | None = None) -> int:
             if initiator is moves.MoveInitiator.CONSOLE:
                 os.environ[_MOVE_INITIATOR_ENV] = initiator.value
             os.execv(sys.executable, [sys.executable, __file__, "batch", "--preload-restarted", *argv[1:]])
-        results = move_sessions(cast(list[str], args.sessions), target,
+        results = move_sessions(selected, target,
                                 why=cast(str, args.why), warn_seconds=cast(int, args.warn_seconds),
                                 requester=cast(str, args.requester), cause=cast(moves.MoveCause, args.cause),
                                 request=request, intent=intent, user_command=user_command, initiator=initiator,

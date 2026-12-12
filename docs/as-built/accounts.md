@@ -560,6 +560,9 @@ An automatic move does not wait for a busy row; that member's move fails at once
 The next refusal pass after the row is free moves that member to the group account.
 The notes timer starts a systemd service for each scheduled Claude group move before it stops any members.
 The service has no runtime limit from the notes timer.
+If the mover dies, systemd starts the same service again with the same batch ID.
+The new mover takes the saved progress record and continues only its unfinished members.
+The move checks the saved requests and starts members that already stopped on the selected account.
 The watcher uses one read of the move journal for all members.
 The watcher keeps a member on a different account when its latest individual move was by hand and newer than the group selection.
 Each new move request records a `scope` of `group` or `session`.
