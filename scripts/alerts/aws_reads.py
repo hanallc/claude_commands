@@ -3,7 +3,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import json
+import os
 from pathlib import Path
+import pwd
 import subprocess
 import sys
 from typing import TypedDict, cast
@@ -95,12 +97,20 @@ def record(directory: Path, reads: Mapping[str, str | None]) -> None:
         print(f'aws_page: cannot record AWS read notices ({type(error).__name__})', file=sys.stderr)
 
 
+def _live_state_directory() -> Path:
+    # Use the default AWS target path under the account home from pwd.
+    return Path(pwd.getpwuid(os.getuid()).pw_dir) / '.local/state/build-targets/aws'
+
+
 def deliver(directory: Path, settings: conf.ConfigRead) -> None:
     """Send saved notices in order. Let publishers record new notices during delivery."""
     path = directory / STATE_NAME
     if not path.exists():
         return
     try:
+        if directory.resolve() != _live_state_directory().resolve():
+            print('aws_page: skip AWS read notices for a non-live state folder', file=sys.stderr)
+            return
         with exclusive(path.with_suffix('.send.lock'), wait=False) as access:
             if access is LockResult.BUSY:
                 return

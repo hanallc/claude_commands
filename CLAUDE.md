@@ -36,6 +36,9 @@ Applies to every session when coding and reviewing code. `/unit:direct` imports 
 - **Never switch a remote to HTTPS to work around an SSH failure.** `url.git@github.com:.insteadOf` in `~/.config/git/config` rewrites an HTTPS URL back to SSH before any transport runs, so the HTTPS remote fails with an SSH error and the change buys nothing. Fix the cause instead — most often a cold gpg-agent, the clause below.
 - **A cold gpg-agent reads as a credentials problem and is not one.** On both machines both GitHub credentials sit behind gpg-agent — git's ssh key inside the agent, gh's token in `~/.config/gh/token.gpg` — and 1Password is in neither path. One passphrase unlocks both for a week; after that, and after every reboot, the agent is cold by design. The ssh signature is `sign_and_send_pubkey: signing failed for ED25519 … agent refused operation`, then `git@github.com: Permission denied (publickey).`; gh's is its `gh auth login` hint. Both read as a bad key or a lost login, and neither is: never `gh auth login`, a new key or a credential helper. A cold agent does not look like a missing one — it looks like a working one refusing one operation: `ssh-add -l` exits 0 and lists the key while signing is refused, so an agent check answers healthy. Run `github-warm-status` (exit 0 only when both are warm; never prompts); if cold, ask the user to run `github-warmup` at a terminal on the failing machine, then re-run. Seen on the Mac 2026-09-12 and on natedev 2026-09-25. Full account in the nixos repo (`/etc/nixos` on natedev, `~/nixos` on the Mac): `modules/linux/gpg.nix`, `modules/darwin/gpg.nix`, `modules/common/gh.nix`.
 
+## fixes that need no approval
+- A fix for a broken build, a red main or the merge queue never needs my approval. nate, 2026-12-11.
+
 ## working with the user
 
 ### iterative problem solving

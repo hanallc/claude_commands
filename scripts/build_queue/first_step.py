@@ -382,7 +382,7 @@ def asked_machines(targets: placement.GateTargets | None) -> wire.AskedMachines 
 
 
 def direct_gate_targets(targets: tuple[str, ...]) -> tuple[str, ...]:
-    """Keep the targets that a gate without the prepared handoff can take: natedev and Mac Linux."""
+    """Keep the targets that a gate without a prepared handoff can use."""
     return tuple(name for name in targets if name in ("natedev", "mac-linux"))
 
 
@@ -428,27 +428,29 @@ def pinned_gate_targets(selected: placement.GateTargets, pin: RunPin) -> placeme
 
 @contextmanager
 def report_parent_gate_targets(parent: client.OuterReservation) -> Generator[None]:
-    """Publish the targets while the gate runs under its parent reservation."""
+    """Ask the queue to confirm the parent and publish the nested gate targets."""
     from scripts.build_targets.gate_targets import PARENT_RESERVATION
 
     marker = os.environ.get(client.RESERVED_STEP_ENV, "").split("\t")
-    with ExitStack() as scope:
-        if len(marker) >= 3 and marker[0] == parent.reservation:
-            _, _, _, *resources = marker
-            path = ((resources[0] or DEFAULT_ADMISSION_SOCKET) if resources
-                    else str(wire.admission_socket_path()))
-            try:
-                connection = scope.enter_context(socket(AF_UNIX, SOCK_STREAM))
-                connection.settimeout(records.read_memory_config(report=False).query_timeout_seconds)
-                connection.connect(str(path))
-                targets = placement.GateTargets((), ()).restrict(("natedev",), PARENT_RESERVATION)
-                request = ParentGateTargets(parent.reservation, targets)
-                connection.sendall(wire.encode_request(request).encode())
-                with connection.makefile("rb") as stream:
-                    if not isinstance(wire.parse_reply(stream.readline()), wire.Ok):
-                        scope.close()
-            except (OSError, ValueError, conf.Unusable):
-                scope.close()
+    if len(marker) < 3 or marker[0] != parent.reservation:
+        raise FirstStepRefused("The parent gate reservation marker changed")
+    _, _, _, *resources = marker
+    path = ((resources[0] or DEFAULT_ADMISSION_SOCKET) if resources else str(wire.admission_socket_path()))
+    targets = placement.GateTargets((), ()).restrict(("natedev",), PARENT_RESERVATION)
+    request = ParentGateTargets(parent.reservation, targets)
+    with socket(AF_UNIX, SOCK_STREAM) as connection:
+        try:
+            connection.settimeout(records.read_memory_config(report=False).query_timeout_seconds)
+            connection.connect(str(path))
+            connection.sendall(wire.encode_request(request).encode())
+            with connection.makefile("rb") as stream:
+                reply = wire.parse_reply(stream.readline(), request)
+        except (OSError, ValueError, conf.Unusable, wire.AdmissionUnavailable) as error:
+            raise FirstStepRefused(f"Cannot confirm the parent gate reservation: {error}") from error
+        if isinstance(reply, wire.Refused):
+            raise FirstStepRefused(reply.reason)
+        if not isinstance(reply, wire.Ok):
+            raise FirstStepRefused("The queue did not confirm the parent gate reservation")
         yield
 
 

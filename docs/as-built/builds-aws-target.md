@@ -478,8 +478,9 @@ The list can include other regions that the account policy permits.
 The gate ranks deployed types and public zones by the Spot USD per hour before launch.
 Equal prices retain the configured region, type, and zone order.
 Capacity refusals and unsupported types select the next variant.
-A direct gate uses natedev or `mac-linux`.
-The prepared copy wrapper can pass an AWS assignment to the gate.
+A hand test or type check submits its commit through the prepared copy wrapper.
+The queue can assign the prepared gate to AWS.
+An unprepared checkpoint or nightly gate uses natedev or `mac-linux`.
 The queue offers AWS only when both the registry and the scaler settings enable it.
 The live registry has no AWS scaler entry.
 
@@ -586,6 +587,35 @@ The ledger can confirm termination after finding the instance by its launch toke
 Only a Spot log tied to the run's launch and source can supply passed modules to the next box.
 The route checks the attempt, commit, and tree again before it restores saved passes.
 The final fallback row includes the interruption count when retries or capacity choices end.
+
+### Short gate controller commands
+
+List 2710 part 1 adds commands that tests can run separately.
+The AWS user unit still starts `--worker`.
+The commands share the launch, observation, and termination logic of that worker.
+Use the worker's `--directory`, `--sidecar`, `--settings`, and placement journal arguments with the short commands.
+
+| Command | Effect | Exit status |
+| --- | --- | --- |
+| `cloud_gate.py --launch FOLDER` | Reserve spend, upload the inputs, launch the box, and save `poll-state.json`. | `0` to poll, `1` for a launch decline, or `11` if observation setup fails after launch. |
+| `cloud_gate.py --step FOLDER` | Read the saved state, observe the box and artifacts once, and save the updated state. | `0` to continue, `10` for a result, `11` for a lost box, or `12` at a deadline. |
+| `cloud_gate.py --finish FOLDER` | Publish `outcome.json` for the caller to import, terminate the box, and close its booking. | `0` when cleanup is confirmed, or `1` while cleanup is pending. |
+| `cloud_gate.py --cleanup FOLDER` | Clean up after a stop and write the receipt when cleanup is confirmed. | `0` when cleanup is confirmed, or `1` while cleanup is pending. |
+
+The launch records the parent process as the booking owner so the booking stays live between commands.
+The state file holds the deadlines, observation times, ETags, outage times, retry evidence, and outcome.
+The controller replaces the file atomically after each step.
+Finish writes the same invocation receipt as stop cleanup after it confirms the booking has closed.
+
+Run `busybox sh scripts/aws_target/gate_poll.sh FOLDER` with the same worker arguments after launch.
+The shell reads the intervals through `--poll-config` once.
+It uses `curl --aws-sigv4` to list the run's artifacts every `result_poll_s` seconds.
+It starts a step when an ETag changes or the next check is due.
+The next check follows `instance_check_s` and can move earlier for a saved deadline.
+The shell returns the terminal step status to its caller.
+Each curl call reads the `build-scaler` profile from `AWS_SHARED_CREDENTIALS_FILE` through a pipe.
+The shell sends the curl response only to the ETag comparison.
+
 An assigned gate exits 79 when the journal confirms no launch.
 It exits 75 when a known machine fault prevents a verdict and the AWS assignment cannot retry.
 A checkpoint without replacement placement stays blocked.
@@ -1002,20 +1032,23 @@ Each Merge tests entry must be gate.py; if one is not, the run stops before any 
 2. Admission keeps one scaler reading and one spending answer for each scope type.
 3. `cloud_gate.run` writes the words in the worker request key `outside_daily_limit`.
 4. The worker books the run with the scope. The ledger saves `outside_daily_limit` on the reservation only for a marked run.
-5. The daily count of every check leaves out the charges of marked runs (source `gate:<attempt>`). The guard does the same for open runs.
+5. For estimated costs, the daily check excludes charges for marked runs, including open runs (source `gate:<attempt>`).
 
-On a billed day, only matching Spot rows can supply the outside amount.
-The ledger matches the region and machine type. It caps the outside share at the billed cost of the observed runtime.
-It sets aside hours for counted gates, builder compute, compute requests, and Hana compute before it allocates the outside share.
-When the bill lacks enough matching hours, the daily count can exclude only the outside share that the remaining hours support.
-The guard and the booking check use this cap. The monthly count uses the full bill.
+On a billed day, the ledger matches Spot rows by region and machine type.
+It reserves matching billed hours for counted gates, builder compute, compute requests, and Hana compute first.
+The amount outside the daily limit uses the remaining hours.
+The ledger caps this amount at the billed cost of the observed runtime.
+The guard and the booking check use the same cap.
+The monthly count includes the full bill.
 
 The Builds page reads the words from the run owner's command line.
-A marked cloud row adds "outside the daily limit" to its status, and its tooltip gives the words.
-Each AWS page spend card shows two amounts side by side, at the same size, also at zero.
-The first is the cost inside the daily limit, and the second, in the warning color, is the machine time outside it.
-On a day with marked runs, its note gives the count of runs inside and outside, and its tooltip gives the words.
-A billed day can show runs outside the daily limit and USD 0.00 outside when the bill supports no outside share.
+A marked cloud row adds "outside the daily limit" to its status.
+Its tooltip shows the words.
+Each AWS day tile shows the cost inside the daily limit, the cost outside it, and the day total.
+The tile shows a run count below each amount and uses the same type size for all three amounts.
+The tile uses the warning color for the amount and run count outside the daily limit, including zero.
+The tooltip shows the words for marked runs.
+A billed day can show runs outside the daily limit with USD 0.00 outside when the bill supports no outside share.
 
 European deployment needs account and policy changes before the regional stacks can start.
 Enable `eu-south-1` and `eu-south-2` on the AWS Account page and wait until each status is `ENABLED`.
@@ -1188,19 +1221,29 @@ The published file stays `aws_prices.html`, so older links still open it.
 A launch alert above the Spend card shows only when AWS does not run the gates (user, 2026-11-30, List 928).
 It shows a red edge for a launch refusal, `enabled.claude-aws=off` or an invalid switch value.
 It does not show when launches work or when no launch is recorded.
-A Spend card at the top shows today, yesterday and the month to date, with the month forecast below them.
-Each card splits the cost inside the daily limit into Used, Fixed, Booked rest of running machines and Total (nate, List 1023, picture 58b35fc5f5fd).
-Used is machine time (Spot and On-Demand usage). Fixed is every other cost, and its Hana storage part shows under it.
-Booked is the rest of the open gate and Hana machine time that the reservations hold for that day.
-Yesterday shows the AWS bill so far when its bill has not settled, split by usage type, and the ledger estimate when there is no bill.
-Yesterday names the highest daily limit of that day from the git history of `aws_target.conf` (List 1042).
-Month to date is the sum of the day cards of the month; the monthly limit counts the amounts inside and outside the daily limit.
-`spend.read_spend` and `spend.month_spend` give these numbers; the buildlog report reads the same functions, so both show the same values. Read the spend on the console AWS page; the `/aws_spend` command was removed on 2026-11-16.
-The Machine sizes table marks the first choice for the next gate with **gate now**.
-The publisher applies the gate placement rules to saved Spot prices.
-The gate uses fresh Spot prices when it launches.
-The mark is absent when the gate is disabled or the saved prices give no eligible offer.
-The day is the UTC day.
+The Spend card shows Today, Yesterday, and Month to date (Lists 1023 and 1241).
+Each tile puts the UTC day or month at the upper right.
+The day tiles show Used, Fixed, Booked rest of running machines, and Total inside the daily limit (picture 58b35fc5f5fd).
+Used is Spot and On-Demand machine time. Fixed is the remaining cost and shows its Hana storage cost.
+Booked is the reserved gate and Hana machine time for the rest of the UTC day.
+The day total adds the displayed amounts inside and outside the daily limit, including booked machine time.
+Yesterday uses the AWS bill so far when available and the ledger estimate when there is no bill.
+Yesterday shows the highest daily limit from that day's `aws_target.conf` history (List 1042).
+The month tile sums both amounts for all days of the UTC month and shows the total run count.
+The month breakdown shows the amount outside the daily limit in the warning color and includes it in Total.
+The monthly limit counts spend inside and outside the daily limit.
+The run count includes each launch attempt once.
+Each tile with runs divides the unrounded total by its run count.
+The Today chart uses accrued charges inside the daily limit, and the month chart includes all accrued charges.
+Both charts include Cost Explorer fees.
+The month chart adds recorded fees to estimates and uses saved AWS bill totals as recorded.
+The charts show the limit and extend a forecast line from the last saved spend point.
+The Today forecast uses the fitted slope, with a minimum slope of zero.
+A forecast at or above the limit says "over the limit".
+The page shows each available tile's breakdown and note on load and refresh.
+The page hides the separate Month forecast line when a Spend chart appears.
+The buildlog report and the AWS page share `spend.read_spend` and `spend.month_spend`.
+Read spend on the AWS page. The user removed `/aws_spend` on 2026-11-16.
 The hourly buildlog run collects AWS readings and publishes the page.
 `/tune`, main synchronization, publish setup and promotion start the AWS page reader when they change its configuration.
 The reader uses saved data for the price, quota and spending tables.
@@ -1421,7 +1464,10 @@ The Spend card lists finished runs by size for the last `run_cost_days` days.
 The table shows Test all, Test affected, Test named, and Total. Test all includes nightly runs.
 Each group shows its count, median box time, and the cost of that time at the cheapest deployed Spot price.
 The cell tooltips show the totals for the window. The Test all indicator turns green at `min_runs_per_instance_type`.
-The **gate now** mark identifies the first choice for the next gate.
+The Machine sizes table marks the first choice for the next gate with **gate now**.
+The publisher applies the gate placement rules to saved Spot prices.
+The gate uses fresh Spot prices when it launches.
+The mark is absent when the gate is disabled or the saved prices give no eligible offer.
 Runs without a recorded step supply no table data.
 Gate price estimates, the break-even report, and placement use the same full-run box times.
 Only `test-all` and `test-nightly` supply those times. The Both scope adds the targeted run times.

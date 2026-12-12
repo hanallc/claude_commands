@@ -719,22 +719,25 @@ class LedgerTests(CostFixture):
         self.assertEqual(self.book.accrued_cost(self.settings, now, window='month').cost, Decimal(10))
 
     def test_month_keeps_an_unsettled_day_older_than_a_settled_day(self) -> None:
-        self.replace('cost_explorer_unchanged_reads', '1')
+        self.replace('cost_explorer_interval_seconds', '1')
+        self.replace('cost_explorer_lookback_days', '5')
+        self.replace('cost_explorer_watch_days', '5')
+        self.replace('cost_explorer_unchanged_reads', '2')
         november_bill = instant('2026-11-29T00:00:00+00:00')
         december_bill = instant('2026-12-02T00:00:00+00:00')
-        now = december_bill + 86400
+        now = december_bill + 86401
         self.inventory(november_bill)
         self.observe(november_bill, 'terminated')
-        self.write_complete_bill_fixture(ledger.ChargeRead(
-            '2026-11-29', now, november_bill, november_bill + 86400, Decimal(3), Decimal(0), Decimal(0)))
-        self.write_complete_bill_fixture(ledger.ChargeRead(
-            '2026-12-02', now, december_bill, now, Decimal(5), Decimal(0), Decimal(0), (
+        write_settled_bill(self.state, ledger.ChargeRead(
+            '2026-11-29', now, november_bill, november_bill + 86400, Decimal(3), Decimal(0), Decimal(0)), self.settings)
+        write_settled_bill(self.state, ledger.ChargeRead(
+            '2026-12-02', now, december_bill, december_bill + 86400, Decimal(5), Decimal(0), Decimal(0), (
                 ledger.UsageTypeCost('USE2-SpotUsage:m7a.8xlarge', Decimal(3), Decimal(1), 'Hrs'),
                 ledger.UsageTypeCost('USE2-EBS:VolumeUsage.gp3', Decimal(2)),
-            )))
+            )), self.settings)
 
         published = spend.read_spend(self.settings, self.state, now, '2026-12-02')
-        assert isinstance(published, spend.Spend)
+        assert isinstance(published, spend.Spend), published
         self.assertEqual([(day.day, day.source, day.usd) for day in published.days], [
             ('2026-12-02', 'AWS bill', Decimal(5)),
             ('2026-12-01', 'estimated from the newest bill', Decimal(2)),
@@ -743,7 +746,20 @@ class LedgerTests(CostFixture):
         month = spend.month_spend(published.days, date(2026, 12, 2), pace_days=7)
         assert month is not None
         self.assertEqual(month.to_date, Decimal(7))
-        self.assertEqual((month.pace, month.billed_days), (Decimal(4), 2))
+        self.assertEqual((month.pace, month.billed_days), (Decimal(3), 1))
+
+        read = ledger.ChargeRead('2026-12-01', now, december_bill - 86400, december_bill,
+                                 Decimal(17), Decimal(2), Decimal(0))
+        _ = (self.state / 'charges' / '2026-12-01.json').write_text(json.dumps(ledger.charge_record(read)))
+        for cutoff, expected in (
+            ('2026-11-29', [('2026-12-02', None), ('2026-11-29', None)]),
+            ('2026-12-01', [('2026-12-02', None), ('2026-12-01', ledger.BillSoFar(Decimal(17), Decimal(0))),
+                            ('2026-11-29', None)]),
+        ):
+            with self.subTest(cutoff=cutoff):
+                shown = spend.read_spend(self.settings, self.state, now, cutoff)
+                assert isinstance(shown, spend.Spend), shown
+                self.assertEqual([(day.day, day.bill_so_far) for day in shown.days], expected)
 
     def test_quota_refusal_without_saved_time_is_expired(self) -> None:
         pool = ledger.SpotQuotaPool('us-west-2', ledger.SpotQuotaClass.STANDARD)
@@ -1801,16 +1817,23 @@ class LedgerTests(CostFixture):
                 ('running', self.start + 60, {'kind': 'running', 'instance_id': 'i-running'}),
                 ('unknown', self.start, {'kind': 'terminated', 'at': self.start + 10, 'instance_id': 'i-unknown'}))]
         _ = self.book.path.write_text(json.dumps(document))
-        _ = (self.state / 'cloud-gate-launches.jsonl').write_text(''.join(json.dumps(
-            {'attempt': attempt, 'time': start, 'instance_type': size, 'result': 'launched'}) + '\n'
-            for attempt, start, size in (('short', self.start, 'm7a.8xlarge'),
-                ('running', self.start + 60, 'm7a.4xlarge'), ('unknown', self.start, 'm7a.16xlarge'))))
-        days = {row.day: row for row in self.book.spend_days(config.read_settings(self.settings), now)}
-        self.assertEqual(days['2026-01-14'].usd, Decimal(1))
-        self.assertEqual(days['2026-01-14'].source, 'AWS bill')
-        self.assertEqual(days['2026-01-15'].usd, Decimal('.430'))
-        self.assertEqual(days['2026-01-15'].source, 'estimated from the newest bill')
-        self.assertEqual(days['2026-01-15'].runs, 3)
+        launches = (('short', self.start, 'm7a.8xlarge'), ('running', self.start + 60, 'm7a.4xlarge'),
+                    ('unknown', self.start, 'm7a.16xlarge'))
+        journal = self.state / 'cloud-gate-launches.jsonl'
+        recovered = (('billed', self.start - 86400, 'm7a.8xlarge'), ('billed', self.start, 'm7a.8xlarge'),
+                     ('short', self.start + 1, 'm7a.8xlarge'))
+        anonymous = (('', self.start, 'm7a.8xlarge'), ('', self.start + 1, 'm7a.8xlarge'))
+        # Leave the original journal for the cap checks below.
+        for label, extra, today_runs in (('anonymous', anonymous, 5), ('recovered', recovered, 3), ('original', (), 3)):
+            with self.subTest(journal=label):
+                _ = journal.write_text(''.join(json.dumps(
+                    {'attempt': attempt, 'time': start, 'instance_type': size, 'result': 'launched'}) + '\n'
+                    for attempt, start, size in (*launches, *extra)))
+                days = {row.day: row for row in self.book.spend_days(config.read_settings(self.settings), now)}
+                self.assertEqual((days['2026-01-14'].usd, days['2026-01-14'].source, days['2026-01-14'].runs),
+                                 (Decimal(1), 'AWS bill', 1))
+                self.assertEqual((days['2026-01-15'].usd, days['2026-01-15'].source, days['2026-01-15'].runs),
+                                 (Decimal('.430'), 'estimated from the newest bill', today_runs))
         request = ledger.GateReservation('next', now, now + 60, Decimal('.9'), Decimal('.02'), instance_type='m7a.8xlarge')
         # The passing daily cap includes both open allowances.
         for daily, monthly, reason in (('.445', '400', 'daily_limit'), ('.50', '6.745', 'monthly_limit')):

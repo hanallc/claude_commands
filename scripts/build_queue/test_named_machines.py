@@ -165,6 +165,43 @@ class CallerRoleTests(unittest.TestCase):
             self.assertEqual(chain.role(TOOL_PID), named_machines.NotProducer(
                 "a detached run whose record is not in the run folder of its staff row"))
 
+    def test_a_worker_run_record_in_the_run_folder_of_its_unit_is_proved(self) -> None:
+        """List 2762: a worker's detached run keeps its record in the open run folder of the unit it reports to."""
+        chain = self.chain()
+        unit_folder, elsewhere = chain.sessions.parent / "unit-run", chain.sessions.parent / "elsewhere"
+        unit, other_unit = ROWS[UNIT_SESSION], ROWS[SHOWRUNNER_SESSION]
+        rows = {str(unit.id): replace(unit, run=staff.OpenRun(unit_folder)),
+                str(other_unit.id): replace(other_unit, run=staff.OpenRun(elsewhere))}
+
+        def worker(name: str, parent: staff.StaffRow) -> staff.StaffRow:
+            row = replace(staff_row("worker", name, str(uuid.uuid5(uuid.NAMESPACE_URL, name + "-session"))),
+                          parent=staff.ReportsTo(parent.id), run=staff.OpenRun(chain.sessions.parent / name))
+            rows[str(row.id)] = row
+            return row
+
+        own, foreign = worker("verify-w1", unit), worker("builds-w1", other_unit)
+
+        def role() -> named_machines.CallerRole:
+            return named_machines.caller_role(TOOL_PID, proc=chain.proc, sessions=chain.sessions, member=ROWS.get,
+                                              owner=rows.get)
+
+        outside = named_machines.NotProducer("a detached run whose record is not in the run folder of its staff row")
+        with self.subTest("the record in the unit's run folder"):
+            chain.detached(str(own.id), folder=unit_folder)
+            proved = role()
+            assert isinstance(proved, named_machines.NotProducer), proved
+            self.assertEqual(proved.reason, "the worker verify-w1")
+        with self.subTest("the record in the worker's own run folder"):
+            chain.detached(str(own.id), folder=chain.sessions.parent / "verify-w1")
+            kept = role()
+            assert isinstance(kept, named_machines.NotProducer), kept
+            self.assertEqual(kept.reason, "the worker verify-w1")
+        for label, row, folder in (("the record in another folder", own, elsewhere / "nested"),
+                                   ("the record of another unit's worker", foreign, unit_folder)):
+            with self.subTest(label):
+                chain.detached(str(row.id), folder=folder)
+                self.assertEqual(role(), outside)
+
     def test_only_the_nightly_service_cgroup_is_in_the_service(self) -> None:
         unit = f"/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service/app.slice"
         cases = {
