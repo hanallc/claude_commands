@@ -316,6 +316,16 @@ class MemoryStopTests(unittest.TestCase):
         self.assert_notice("Kernel global OOM killed cargo")
         self.assertEqual(self.cursor.read_text().strip(), "stop")
 
+    def test_an_unreadable_system_journal_is_not_named(self) -> None:
+        # Group 9 s15, Dec 12: the gate box user cannot read the system journal, and journalctl --file fails on it.
+        path = self.open_journal()
+        path.chmod(0)
+        self.start()
+        self.add_journal("stop", START + 10, GLOBAL, kernel=True)
+        self.check_sample()
+        self.assertEqual([any(word.startswith("--file=") for word in read) for read in self.journal_reads], [False])
+        self.assertEqual(self.cursor.read_text().strip(), "stop")
+
     def test_a_cursor_in_an_archived_file_reads_all_files_once(self) -> None:
         _ = self.open_journal()
         self.start()

@@ -6,6 +6,7 @@ from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
+import os
 from pathlib import Path
 import re
 
@@ -226,12 +227,16 @@ def send_stop(host: str, stop: MemoryStop, directory: Path, killed: list[str] | 
 
 
 def active_journal_files() -> list[Path]:
-    """Name the open system journal; kernel and earlyoom stops are there, and archived files are not read."""
+    """Name the open system journal when this user can read it; kernel and earlyoom stops are there.
+
+    journalctl fails on a named file it cannot read, but skips unreadable files it finds itself.
+    """
     try:
         machine = MACHINE_ID.read_text(encoding="utf-8").strip()
     except OSError:
         return []
-    return [path for root in JOURNAL_ROOTS if machine and (path := root / machine / "system.journal").is_file()]
+    return [path for root in JOURNAL_ROOTS
+            if machine and (path := root / machine / "system.journal").is_file() and os.access(path, os.R_OK)]
 
 
 def watch_once(host: str, now: float) -> None:
