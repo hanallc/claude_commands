@@ -14,14 +14,14 @@ import secrets
 import shlex
 import subprocess
 import sys
-from collections.abc import Callable, Generator
-from contextlib import ExitStack, closing, contextmanager, redirect_stderr
+from collections.abc import Callable, Generator, Iterator
+from contextlib import ExitStack, contextmanager, redirect_stderr
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, time
 from enum import Enum, IntEnum, StrEnum
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Protocol, cast
+from typing import TYPE_CHECKING, BinaryIO, Literal, Protocol, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from scripts.agents import catch_up, staff_record
@@ -31,7 +31,6 @@ from scripts.lib.user_zone import user_zone
 from scripts.message import send_result
 from scripts.production import (
     investigation, list_exchange, nate_turns, producer_map, prompt_record, record_store, repeat_rule, staff, the_list,
-    worker_admission,
 )
 from scripts.production.development_roles import is_test_role
 from scripts.review_links import change_page, for_you, list_draft, new_item_dialog, page_frame, review_actions, review_items, review_page, review_submissions
@@ -1083,6 +1082,36 @@ def resend_reply(arguments: list[str]) -> int:
     return Outcome.FILED
 
 
+def _newest_transcript_lines(stream: BinaryIO) -> Iterator[bytes]:
+    """Yield lines from the end of the transcript, including a line without a final newline."""
+    position = stream.seek(0, os.SEEK_END)
+    fragments: list[bytes] = []
+    while position:
+        size = min(position, 64 * 1024)
+        position -= size
+        _ = stream.seek(position)
+        parts = stream.read(size).split(b"\n")
+        if len(parts) == 1:
+            fragments.append(parts[0])
+            continue
+        fragments.append(parts[-1])
+        yield b"".join(reversed(fragments))
+        yield from reversed(parts[1:-1])
+        fragments = [parts[0]]
+    if fragments:
+        yield b"".join(reversed(fragments))
+
+
+def _newest_transcript_rows(stream: BinaryIO) -> Iterator[dict[str, object]]:
+    for line in _newest_transcript_lines(stream):
+        try:
+            row = transcripts.transcript_fields(line)
+        except RecursionError:
+            continue
+        if row is not None:
+            yield row
+
+
 def _filing_words(session: str, description: str) -> new_item_dialog.FilingWords:
     if not session or os.environ.get("CODEX_THREAD_ID"):
         return new_item_dialog.FilingWords.FILER
@@ -1094,9 +1123,8 @@ def _filing_words(session: str, description: str) -> new_item_dialog.FilingWords
         ledger = prompt_ledger.Index.current()
         refreshed = False
         description = " ".join(description.split())
-        matched = False
-        with closing(worker_admission.transcript_records(source)) as rows:
-            for turn in nate_turns.transcript_prompts(rows, all_ages=False):
+        with transcripts.open_transcript(source) as stream:
+            for turn in nate_turns.transcript_prompts(_newest_transcript_rows(stream), all_ages=False):
                 if description not in " ".join(turn.text.split()):
                     continue
                 recorded = ledger.has(session, turn.full_text, turn.time)
@@ -1104,8 +1132,9 @@ def _filing_words(session: str, description: str) -> new_item_dialog.FilingWords
                     prompt_record.record_queued(source)
                     ledger, refreshed = prompt_ledger.Index.current(), True
                     recorded = ledger.has(session, turn.full_text, turn.time)
-                matched |= recorded
-        return new_item_dialog.FilingWords.NATE if matched else new_item_dialog.FilingWords.FILER
+                if recorded:
+                    return new_item_dialog.FilingWords.NATE
+        return new_item_dialog.FilingWords.FILER
     except (OSError, ValueError, RuntimeError, catch_up.NoSavedTranscript, subprocess.CalledProcessError):
         return new_item_dialog.FilingWords.FILER
 

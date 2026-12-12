@@ -9,12 +9,12 @@ import subprocess
 import tempfile
 import threading
 import unittest
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast, override
+from typing import BinaryIO, cast, override
 from unittest.mock import patch
 
 from scripts.lib import prompt_ledger
@@ -89,7 +89,11 @@ class PromptRecordTests(unittest.TestCase):
         self.assertEqual(prompt_ledger.chain(self.folder)[0], [])
         state = cast(object, json.loads((self.folder / prompt_record.STATE_NAME).read_text()))
         self.assertEqual(state, {"start": NOW.isoformat(), "offsets": {
-            "s1": first.stat().st_size, "s2": second.stat().st_size, "s3": stale.stat().st_size}})
+            "s1": first.stat().st_size, "s2": second.stat().st_size, "s3": stale.stat().st_size}, "queues": {
+            "s1": {"oldest_attachment": first.read_bytes().rindex(b'{"type": "attachment"'),
+                   "removes_without_attachment": []},
+            "s2": {"removes_without_attachment": []},
+        }})
         index = prompt_ledger.Index.current()
         self.assertTrue(index.has("s1", "go for it", NOW - timedelta(days=2)))
         self.assertFalse(index.has("s1", "old words", old))
@@ -175,6 +179,52 @@ class PromptRecordTests(unittest.TestCase):
                             absorbed_row("after"))
         prompt_record.record_queued(path)
         self.assertEqual(self.sources(), [("s9", prompt_ledger.digest("typed after"), "queued")])
+
+    def test_delivery_reads_only_from_the_oldest_open_attachment(self) -> None:
+        path = self.session("s1")
+        history = (json.dumps(tool_row("x" * 1024)) + "\n").encode() * 8192
+        _ = path.write_bytes(history)
+        _ = self.session("s1", queued_row("Keep the fixture.", NOW, "oldest"))
+        attachment_bytes = path.stat().st_size - len(history)
+        self.assertEqual(prompt_record.import_recent(NOW), 0)
+        offset = path.stat().st_size
+        _ = self.session("s1", absorbed_row("oldest"))
+        remove_bytes = path.stat().st_size - offset
+
+        read_start: list[int] = []
+        bytes_read = 0
+        complete_lines = cast(Callable[[BinaryIO, int], Iterator[bytes]], getattr(prompt_record, "_complete_lines"))
+
+        def count_lines(stream: BinaryIO, end: int) -> Iterator[bytes]:
+            nonlocal bytes_read
+            read_start.append(stream.tell())
+            for line in complete_lines(stream, end):
+                bytes_read += len(line)
+                yield line
+
+        with patch.object(prompt_record, "_complete_lines", side_effect=count_lines):
+            prompt_record.record_queued(path)
+        self.assertEqual(read_start, [offset, len(history)])
+        self.assertEqual(bytes_read, attachment_bytes + 2 * remove_bytes)
+        self.assertLess(bytes_read, 1024)
+        self.assertEqual(self.sources(), [("s1", prompt_ledger.digest("Keep the fixture."), "queued")])
+
+    def test_old_state_keeps_a_remove_written_before_its_attachment(self) -> None:
+        path = self.session("s1", absorbed_row("early"))
+        self.folder.mkdir()
+        _ = (self.folder / prompt_record.STATE_NAME).write_text(json.dumps({
+            "start": NOW.isoformat(), "offsets": {"s1": path.stat().st_size},
+        }))
+        _ = self.session("s1", absorbed_row("later"))
+        prompt_record.record_queued(path)
+        _ = self.session("s1", queued_row("Keep both prompts.", NOW, "early"),
+                         queued_row("Keep this prompt too.", NOW, "later"))
+        prompt_record.record_queued(path)
+        prompt_record.record_queued(path)
+        self.assertEqual(self.sources(), [
+            ("s1", prompt_ledger.digest("Keep both prompts."), "queued"),
+            ("s1", prompt_ledger.digest("Keep this prompt too."), "queued"),
+        ])
 
     def test_only_a_session_file_in_an_account_is_read(self) -> None:
         _ = prompt_record.import_recent(NOW)
