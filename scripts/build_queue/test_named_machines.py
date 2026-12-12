@@ -291,6 +291,15 @@ class NamedMachineServiceTests(unittest.TestCase):
             REFUSAL_HEAD
             + "This run asks for mac-linux, and the caller is a Codex worker.")])
 
+    def test_a_gate_with_one_configured_target_names_no_machine(self) -> None:
+        # Live Dec 12: the natedev lane was 0 and Mac Linux was off, so a merge gate had only claude-aws.
+        case = self.service()
+        case.role_for(named_machines.NotProducer("the unit natemerge"))
+        route = target_config.PinnedTarget("claude-aws")
+        self.assertEqual(named_refusals(case.replies(case.request(names=("claude-aws",), route=route))), [])
+        self.assertEqual(named_refusals(case.replies(case.request(caller_supplied=True, names=("claude-aws",), route=route))),
+                         [REFUSAL_HEAD + "This run asks for claude-aws, and the caller is the unit natemerge."])
+
     def test_a_verify_mac_pin_is_a_named_machine(self) -> None:
         case = self.service()
         case.role_for(named_machines.NotProducer("the unit verify"))
