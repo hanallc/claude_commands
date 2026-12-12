@@ -3365,6 +3365,22 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertEqual(stored_group_labels(path)["units"], "claude2")
         self.assertEqual(len(self.moves.calls), 1)
 
+    def test_weekly_limit_starts_the_planned_move_despite_stale_usage_and_a_hold(self) -> None:
+        path = self.groups()
+        _ = self.owner("unit", host="unit")
+        _ = self.transcript("unit", "You've hit your weekly limit.")
+        entry = self.hold_rule(minutes=30)
+        self.next_entries(entry)
+        self.reading(SOURCE_LOGIN, 1, at=NOW - timedelta(minutes=11))
+
+        code, _, error = self.cli()
+
+        self.assertEqual((code, error), (0, ""))
+        self.assertEqual(stored_group_labels(path)["units"], "claude2")
+        self.assertEqual(next_moves.read_next_moves(), ())
+        self.assertEqual(self.moves.calls, [MoveCall("unit", "claude2", "claude1 hit the weekly limit")])
+        self.assertFalse(any(row["kind"] == "waited" for row in moves.read_moves()))
+
     def test_fable_threshold_uses_the_scoped_source_instead_of_all_models(self) -> None:
         path = self.groups()
         entry = replace(self.low_rule(), measure=next_moves.QuotaMeasure.FABLE)

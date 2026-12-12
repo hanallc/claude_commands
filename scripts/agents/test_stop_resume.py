@@ -10896,6 +10896,56 @@ class MoveNowTests(unittest.TestCase):
         self.assertEqual(continued.members[0].member, original.members[0].member)
         self.assertIsInstance(continued.members[0].state, moves.MemberMoved)
 
+    def test_scheduled_group_continues_from_progress_when_the_mover_dies(self) -> None:
+        class MoverKilled(BaseException):
+            pass
+
+        def die_after_stops(selected: list[str], target: str, **_options: object) -> list[stop_resume.MoveResult]:
+            self.assertEqual(selected, ["alpha", "beta"])
+            batch = stop_resume._move_batch.get()  # pyright: ignore[reportPrivateUsage]
+            stop_resume._write_move_progress(batch, "alpha", self.up("alpha", target))  # pyright: ignore[reportPrivateUsage]
+            stop_resume._write_move_progress(batch, "beta", stop_resume.MemberStopConfirmed())  # pyright: ignore[reportPrivateUsage]
+            raise MoverKilled()
+
+        log = self.root / "scheduled-group.log"
+        batch_id = "a" * 32
+        intent = moves.SelectedGroupMove("units", batch_id, batch_id)
+        _ = (self.root / "staff.json").write_text('{"schema": 2, "rows": []}\n')
+        with patch.object(role_map, "is_role_map_host", return_value=True):
+            with stop_resume.detached_moves(), patch.object(stop_resume, "_detach", return_value=log) as detach:
+                self.assertEqual(stop_resume.move_sessions(["alpha", "beta"], "claude3", why="planned move",
+                                                           cause="auto", intent=intent),
+                                 [stop_resume.MoveHandedOff("alpha"), stop_resume.MoveHandedOff("beta")])
+            self.assertEqual(self.moved, [])
+            self.assertEqual(detach.call_args.kwargs["scheduled_group"], "units")
+            arguments = cast(list[str], detach.call_args.args[0])
+            with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as start:
+                _ = stop_resume.detach(arguments, "move", log=log, scheduled_group="units")
+            command = cast(list[str], start.call_args.args[0])
+            self.assertIn("--unit=accounts-next-move-units", command)
+            self.assertIn("--property=Restart=on-failure", command)
+            self.assertIn("--property=RestartSec=0", command)
+            self.assertIn("--property=RuntimeMaxSec=infinity", command)
+            self.assertIn("--no-block", command)
+            arguments = ["batch", "--log", str(log), *arguments[1:]]
+            with patch.object(stop_resume, "_move_now", new=die_after_stops), self.assertRaises(MoverKilled):
+                _ = stop_resume.main(arguments)
+
+            interrupted = moves.read_tracked_move(batch_id)
+            finished, unfinished = interrupted.progress.members
+            self.assertIsInstance(interrupted.ended, moves.MoveNotEnded)
+            self.assertIsInstance(finished.state, moves.MemberMoved)
+            self.assertIsInstance(unfinished.state, moves.MemberMoving)
+            assert isinstance(unfinished.state, moves.MemberMoving)
+            self.assertTrue(unfinished.state.stopped)
+
+            self.assertEqual(stop_resume.main(arguments), 0)
+            continued = moves.read_tracked_move(batch_id)
+            self.assertEqual(self.moved, [["beta"]])
+            self.assertEqual(continued.progress.members[0], finished)
+            self.assertIsInstance(continued.progress.members[1].state, moves.MemberMoved)
+            self.assertIsInstance(continued.ended, datetime)
+
     def verify_call(self, session: str = "alpha", *, pid: int = 4242, start: str = "123") -> None:
         record = step_record.StepRecord("v20261116T225500-4242-1", pid, start, Path("/w"), "build",
             step_record.NamedPackage("hana"), step_record.NatedevOnly("local"),
