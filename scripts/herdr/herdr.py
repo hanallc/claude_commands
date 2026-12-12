@@ -1783,6 +1783,7 @@ def refresh_restore_pane_evidence() -> None:
 class PaneObservations:
     """Share read-only pane evidence until the report scope closes."""
     replies: dict[tuple[str, tuple[str, ...]], dict[str, object]] = field(default_factory=dict)
+    process_batches: set[str] = field(default_factory=set)
     linux_process_states: dict[int, ForegroundProcessState | UnreadableLinuxProcessState] = field(default_factory=dict)
 
     bulk_placement: HerdrProcessPlacements | None = None
@@ -1791,6 +1792,7 @@ class PaneObservations:
     def clear(self) -> None:
         """Discard the evidence that an action can change."""
         self.replies.clear()
+        self.process_batches.clear()
         self.linux_process_states.clear()
         self.bulk_placement = None
         self.pid_placements.clear()
@@ -1958,6 +1960,16 @@ class Herdr:
         shared = observed is not None and arguments[:2] in (
             ("pane", "list"), ("tab", "list"), ("workspace", "list"),
             ("agent", "list"), ("pane", "process-info"))
+        if (observed is not None and arguments[:2] == ("pane", "process-info")
+                and worker_lifecycle.effective_deadline(deadline) == math.inf):
+            if _placement_pids.get() is None:
+                self._process_info_batch(observed)
+            elif (key not in observed.replies and arguments[2:3] == ("--pane",)
+                  and len(arguments) == 4 and not os.environ.get("HERDR_BIN")):
+                try:
+                    observed.replies[key] = self.socket_request("pane.process_info", pane_id=arguments[3])
+                except (OSError, HerdrFailure, ValueError):
+                    pass
         if shared and observed is not None and key in observed.replies:
             reply = observed.replies[key]
         else:
@@ -1984,19 +1996,32 @@ class Herdr:
 
         return _PaneProcessInfo(info, read_again)
 
-    def read_process_info_batch(self, observed: PaneObservations, pane_ids: Iterable[str]) -> None:
-        """Read the requested pane processes before the ownership scan."""
+    def read_shell_process_batch(self, observed: PaneObservations) -> None:
+        """Read process info when placement needs retained pane shells."""
+        self._process_info_batch(observed)
+
+    def _process_info_batch(self, observed: PaneObservations) -> None:
+        """Read all pane processes in one report batch without CLI subprocesses."""
+        if self.session in observed.process_batches:
+            return
+        observed.process_batches.add(self.session)
+        panes = self.listed("pane")
+        run = _pane_evidence_run.get()
+        if isinstance(run, PaneEvidenceRun):
+            with run.lock:
+                panes = [pane for pane in panes if self._pane_evidence_key(pane) not in run.sessions]
+        ids = [json_text(pane.get("pane_id"), "pane id") for pane in panes]
+        missing = [pane for pane in ids if (self.session, ("pane", "process-info", "--pane", pane)) not in observed.replies]
+        if not missing:
+            return
+
         def read(pane: str) -> tuple[str, dict[str, object]]:
             try:
                 return pane, self.socket_request("pane.process_info", pane_id=pane)
             except (OSError, HerdrFailure):
                 return pane, {}
-        ids = [pane_id for pane_id in pane_ids
-               if (self.session, ("pane", "process-info", "--pane", pane_id)) not in observed.replies]
-        if not ids:
-            return
-        with ThreadPoolExecutor(max_workers=min(16, len(ids))) as pool:
-            for pane, reply in pool.map(read, ids):
+        with ThreadPoolExecutor(max_workers=min(16, len(missing))) as pool:
+            for pane, reply in pool.map(read, missing):
                 if reply:
                     observed.replies[self.session, ("pane", "process-info", "--pane", pane)] = reply
 
@@ -2635,12 +2660,6 @@ class Herdr:
         unknown: list[UnknownPane] = []
         launches: dict[str, pane_launch.PaneLaunch] | None = None
         run = cast(PaneEvidenceRun, _pane_evidence_run.get())
-        observed = _pane_observations.get()
-        if observed is not None and worker_lifecycle.effective_deadline(math.inf) == math.inf:
-            with run.lock:
-                ids = [pane_id for pane in panes if isinstance(pane_id := pane.get("pane_id"), str)
-                       and self._pane_evidence_key(pane) not in run.sessions]
-            self.read_process_info_batch(observed, ids)
         observations = [(pane, self._row_pane_sessions(pane, run)) for pane in panes]
         closed = self._closed_pane_ids({str(pane.get("pane_id", "")) for pane, sessions in observations
                                        if isinstance(sessions, _PaneProcessNotFound)})
@@ -6625,8 +6644,9 @@ class _LivePanePlaces:
             self.shells_read = True
             client = Herdr(self.session)
             observed = _pane_observations.get()
-            if observed is not None and worker_lifecycle.effective_deadline(math.inf) == math.inf:
-                client.read_process_info_batch(observed, self.panes)
+            if (observed is not None and _placement_pids.get() is not None
+                    and worker_lifecycle.effective_deadline(math.inf) == math.inf):
+                client.read_shell_process_batch(observed)
             for pane in self.panes:
                 try:
                     info = json_object(client.result("pane", "process-info", "--pane", pane)

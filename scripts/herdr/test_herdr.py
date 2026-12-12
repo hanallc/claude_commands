@@ -401,6 +401,19 @@ class NativePaneSessionTests(StaffTestCase):
         scan.assert_called_once_with(pids, include_unplaced=True)
         fallback.assert_called_once_with(42)
 
+    def test_candidate_pane_process_read_requests_only_its_pane(self) -> None:
+        with (patch.object(herdr, "herdr_binary", return_value="herdr"),
+              patch.dict(os.environ, {"HERDR_BIN": ""}), herdr.observation_snapshot(),
+              herdr.observed_process_candidates(frozenset({41}))):
+            client = herdr.Herdr("fixture")
+            info = {"shell_pid": 40}
+            with (patch.object(client, "socket_request", return_value={"process_info": info}) as request,
+                  patch.object(client, "run", side_effect=AssertionError("use the selected pane socket"))):
+                for _ in range(2):
+                    reply = client.result("pane", "process-info", "--pane", "one")
+                    self.assertEqual(reply["process_info"], info)
+        request.assert_called_once_with("pane.process_info", pane_id="one")
+
     def test_codex_native_process_refuses_an_unheld_thread_from_environment(self) -> None:
         identity = fixture_runtime_id("unheld-thread")
         proc = self.root / "unheld-proc"
@@ -523,7 +536,7 @@ class NativePaneSessionTests(StaffTestCase):
                         return ["S", "1"]
                     raise FileNotFoundError("fixture process exited")
 
-                with (herdr.observation_snapshot(),
+                with (herdr.observation_snapshot(), patch.object(client, "_process_info_batch"),
                       patch.object(client, "run", side_effect=replies) as read,
                       patch.object(herdr, "_PLATFORM", "linux"),
                       patch.object(herdr, "_linux_process_stat", side_effect=state) as stat_read,
@@ -8103,16 +8116,6 @@ class HerdrTests(unittest.TestCase):
             with herdr.process_action():
                 self.configure_herdr(command, json.dumps({"result": {"panes": [{"pane_id": "after"}]}}))
             self.assertEqual([pane["pane_id"] for pane in panes("fixture")], ["after"])
-
-    def test_one_process_info_read_does_not_start_a_batch(self) -> None:
-        self.configure_herdr(["pane", "list"],
-                             json.dumps({"result": {"panes": [{"pane_id": "one"}, {"pane_id": "two"}]}}))
-        self.configure_herdr(["pane", "process-info", "--pane", "one"],
-                             json.dumps({"result": {"process_info": {"shell_pid": 12}}}))
-        with (herdr.observation_snapshot(),
-              patch.object(herdr.Herdr, "socket_request", side_effect=AssertionError("one pane only"))):
-            reply = herdr.Herdr("fixture").result("pane", "process-info", "--pane", "one")
-        self.assertEqual(reply["process_info"], {"shell_pid": 12})
 
     def test_darwin_shared_listener_is_a_placement_scan_failure(self) -> None:
         processes = [herdr._UserProcess(pid, 1, "herdr", herdr.ReadProcessArguments(("herdr",)))  # pyright: ignore[reportPrivateUsage]
