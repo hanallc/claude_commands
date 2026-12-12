@@ -1615,7 +1615,7 @@ def start_gate_job(suite: str, path: Path, argv: Sequence[str], repo: Path,
                     if isinstance(recovery, GateRecovery):
                         recovery.add_group(process.pid)
                     if prepared is not None:
-                        prepared.confirm(process.pid, _gate_program_source().fileno())
+                        prepared.confirm(process.pid, _gate_program_source(os.getpid()).fileno())
                 except BaseException:
                     kill_job_group(job)
                     raise
