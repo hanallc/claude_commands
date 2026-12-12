@@ -15356,6 +15356,28 @@ class VerifyRunSlotTests(unittest.TestCase):
             self.assertEqual(eligibility["natedev"], placement.FixedExclusion("the fixture lane on natedev is 0"))
             self.assertNotIn(peer.episode, fixture.server.reservations)
 
+    def test_a_zero_local_lane_sends_the_gate_to_aws(self) -> None:
+        from scripts.build_queue.placement_test_support import (
+            SCALER_TARGET_NAME, ManualEvidenceWorker, PlacementFixture, assignment_for, publish_candidate, scaler_gate_request,
+        )
+
+        provider = mock.Mock(spec=service.CloudGateProvider, reconcile_dispatch=mock.Mock())
+        with (PlacementFixture(private_child_starts=True) as fixture,
+              mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker),
+              mock.patch.object(service, "scaler_provider", return_value=provider)):
+            self.configure(fixture, 0)
+            request = scaler_gate_request(fixture)
+            candidates = tuple(candidate for candidate in request.constraints.candidates
+                               if candidate.destination.provider in ("scaler", "local"))
+            self.assertEqual({candidate.destination.provider for candidate in candidates}, {"scaler", "local"})
+            request = replace(request, constraints=replace(request.constraints, candidates=candidates))
+            _ = publish_candidate(fixture, request)
+            assignment = assignment_for(fixture, request)
+            self.assertEqual(assignment.destination.target, SCALER_TARGET_NAME)
+            eligibility = {candidate.destination.provider: candidate.eligibility
+                           for candidate in fixture.server.placement_eligibility[request.episode]}
+            self.assertEqual(eligibility["local"], placement.FixedExclusion("the fixture lane on natedev is 0"))
+
     def test_mac_can_take_a_run_held_by_its_natedev_limit(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, placement_request, publish_candidate
 
