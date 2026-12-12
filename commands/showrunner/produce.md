@@ -254,10 +254,9 @@ When you have no text for nate, end the turn with `—` alone.
     words in `<why>`, or direct the unit to run it.
     Tests skip a held Mac by themselves,
     `/build:status` shows the hold, and it ends at its expiry. Never tell
-    units "make no Mac claim" or to run tests with `--local`: nothing records
-    that, and nothing ends it. On 2026-10-18 such a ruling, a day old, kept a
-    unit's tests waiting on a held natedev while the Mac was free. `verify.sh`
-    refuses a `--local` reason that names a reservation (user, 2026-10-18).
+    units "make no Mac claim": nothing records that, and nothing ends it.
+    On 2026-10-18 such a ruling, a day old, kept a unit's tests waiting on a
+    held natedev while the Mac was free (user, 2026-10-18).
   - **Your wrap holds while a lower showrunner still runs** and reports to
     you: its showrunner wraps first, or you detach it
     (`showrunners.py detach <child>`). Once it runs, wrap removes your link
@@ -855,6 +854,8 @@ files for a small fix checkpoint. Log each point and its result. Pass
 
 **Mac run.** After every green CI on the merge branch, run its sha on the Mac
 in the background: `HANA_TEST_PURPOSE="CI promotion smoke" zsh ~/.claude/scripts/production/mac_run.sh <CHECKOUT> <sha> 60`.
+Each Mac run needs a producer's permission for the Mac first. Ask the producer to run
+`admission_client.py allow-machine <your staff name> mac --until <time> "<reason>"`. Without it, the queue refuses the run.
 The run builds in a numbered copy under `~/build/hana/<unit>/<n>` on the Mac.
 It runs Hana for 60 s and each configured demo example for 20 s.
 The run returns the copy after SSH input closes and the checkout passes its process check.
@@ -1009,7 +1010,7 @@ Use `cargo-berth sequence` for merge order.
 
    Start the waiting unit's next independent phase in a model worktree.
    If it has no independent phase, start tests, docs, or research in its current phase.
-   Build a fix in a numbered copy. Run `~/.claude/scripts/lib/py ~/.claude/scripts/lib/build_copies.py run --source <worktree> --commit <hash> --showrunner <name> --unit <unit> --work <word> --purpose <word> -- <command>`.
+   Build a fix in a numbered copy. Run `~/.claude/scripts/lib/py ~/.claude/scripts/lib/build_copies.py run --source <worktree> --commit <hash> --work <word> --purpose <word> -- <command>`.
 5. **Two things still go to the user:** a wait that clears only by changing what
    ships, and an approval only the user can give in a unit director's own
    session (a permission prompt, an action that cannot be undone). A unit's
@@ -1022,7 +1023,10 @@ Use `cargo-berth sequence` for merge order.
    Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions resumed <refusal-id>` when work continues.
    Use `resumed --all` when all work continues.
    File a For you question when a refusal stops work and you need Nate.
-   Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> --action "<action>" --why "<why>" --answer "<answer>: <effect>" --answer "<answer>: <effect>"`.
+   Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> --question "<question?>" --action "<action>" --why "<why>" --answer "<answer>: <effect>" --answer "<answer>: <effect>"`.
+   Use `--question` for the decision Nate must make. End it with a question mark.
+   Use `--action` for what the unit tried and `--why` for why it tried it.
+   Put the exact command in backticks in an answer that asks Nate to run it.
    For a unit's refusal, have that unit run the command.
    1. **Find the real cause** in the unit director's transcript, not in its
       one-line `blocked:`. Name the exact action that was refused and the

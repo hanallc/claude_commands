@@ -12,7 +12,7 @@ Unpinned build and final steps retain their local rules.
 A pinned final keeps its clean-tree check and saves no local pass.
 A remote build prints its target and binary path.
 `linux_only.<repo>` keeps tests, builds, examples and finals off the Mac.
-`check`, `lint` and `doc` steps ignore it for every selection: default, `--mac`, `--target mac` and a pinned Mac.
+`check`, `lint` and `doc` steps ignore it for every selection: the default and a producer's Mac pin.
 These steps only compile, and only the Mac compiles macOS code, such as the macOS files of `hana_video`.
 `eligibility.COMPILE_ONLY_STEP_KINDS` and `eligibility.linux_only_applies` hold this rule.
 A step with a named package checks only that package against `linux_only.<repo>`.
@@ -651,7 +651,8 @@ The remote claim stays available for recovery until the runner confirms cleanup.
 
   The stopped-work check includes processes with the exact start fence file open on descriptor 8 in the leftover count.
   The fence check supplies PIDs only to the count.
-  The mirror command and working-directory selectors supply PIDs to TERM and KILL.
+  On the Mac, the mirror command and working-directory selectors supply PIDs only to the count.
+  On a Linux target, they also supply PIDs to TERM and KILL.
   Release and the watcher keep the claim while the fence is held.
   They report each holder's PID and command.
   If the holder check gives no answer, they report that result.
@@ -659,6 +660,32 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   `extended_regex_literal` escapes the repository name.
   Thus a lost hana run does not stop a cargo-liner run or a run under `mirror/hana_other`.
   Cleanup sends TERM, then KILL, then counts again.
+
+  On the Mac, only the run token selects a process for a signal (`run_token.py`).
+  Each Mac run with a claim exports `MAC_RUN_TOKEN=<episode>/<attempt>` before its lint and test commands.
+  So each process that the run starts after the export carries the token, pipe peers included.
+  The top SSH shell starts before the export, so it carries no token and gets no signal.
+  The runner refuses a request that forwards `MAC_RUN_TOKEN`, and a token part that holds `/`, `=`, NUL or white space.
+  The run PATH puts `scripts/mac_test/run_token_bin` after the cargo gate.
+  Its `sccache` runs the next `sccache` on PATH after its own folder, and fails with exit 127 when none exists.
+  It first starts the shared server with the token removed, so the server belongs to no run.
+  The client keeps the token, and the server gives each compile the client's environment.
+  So a hung compiler of the run carries the token and gets the signal.
+  The cleanup reads the start environment of each process of the user with `KERN_PROCARGS2`.
+  It signals a process only when that environment holds the claim's exact token.
+  A process whose record cannot be read, is cut, or has an empty `argv[0]` gets no signal.
+  The kernel reader refuses a reply that fills its buffer.
+  The signal uses the kernel PID version, so a reused PID gets no signal.
+  A command of the user that names a mirror path or runs in a mirror gets no signal.
+  It stays in the count, so the claim stays until that command ends.
+  A cleanup with no claim identity sends no signal.
+  The cleanup prints `leftover_killed pid=<pid> command=<first 200 characters>` for each process that ended after a signal.
+  It prints `leftover_unended pid=<pid> command=<first 200 characters>` for each counted process that did not end: a process with no run token, which gets no signal, or a token process that outlived TERM and KILL.
+  The runner copies each such line to its error output with the `mac_test:` prefix.
+  For `leftover_unended` lines, `scripts/mac_test/leftover_alert.py` sends one alert to the `unrouted-alerts` duty holder, so a person ends those processes.
+  It sends one alert for each set of PIDs on a host; a repeated check of the same set sends no second alert.
+  The alert is row 71, "Mac leftovers", on the Alerts page. A failed send prints a line and tries again at the next check.
+  The send uses the time limit of its check. A claim release gives the time left before its deadline, and with no time left it sends nothing.
   The cleanup SSH call uses `leftover_timeout_s` from `OffloadConfig`.
   The runner closes descriptor 8 and settles the fence in the command's SSH session.
   Each routed Mac command uses that limit from the time it receives the verdict.
@@ -689,7 +716,7 @@ Omit the package to select named tests across two packages in one call.
 The call must match a test. Its filtered result never supplies a full package pass.
 Its saved-result key includes `--run-ignored only`.
 
-`test [<package>] --mac "<why>"` runs only on the Mac. The reason is required and appears only in the first routing line.
+A producer's Mac permission makes `test [<package>]` run only on the Mac. The permission's words appear only in the first routing line.
 A busy Mac waits in `waiting_mac`. The wait uses a Bash sleep and the current target reservation checks.
 Each poll reads the runner result again. All other declines refuse the call with exit 2 and name the cause.
 A retry backoff does not refuse at once. `build_targets.py probe-backoff --target mac` probes the Mac one time.
@@ -732,16 +759,16 @@ A test failure retains the runner's status. No forwarded name, value or folder i
 A new admission wait clears an inherited queue identity. A rejoining step restores its own identity after sourcing the gate.
 An interrupted run stops and reaps both log readers after recording its result. This also handles a blocked output pipe.
 
-- `--local "<why>"` pins execution to natedev and records `declined` / `local_flag` with `BUILDLOG_LOCAL_REASON`.
-  The reason must be present, nonblank, and must not start with `--`.
-  Reservation words also refuse with exit 2 before work starts.
+- A producer's natedev pin runs the call on natedev and records `declined` / `local_flag` with `BUILDLOG_LOCAL_REASON`.
+  The queue checks the reason when the producer gives the permission (`admission_client.py allow-machine`).
+  A natedev permission whose words name a reservation is refused there.
   The words are reserve, reserved, reservation, hold, holds, held, blocked, claim, claims, busy, showrunner, and ruling.
   The refusal points to `/build:mac block <why>` for a reservation.
   The reason does not enter the tree key or Cargo arguments.
   `compose_nextest_args` constructs nextest arguments for `try_mac_test`.
   `VERIFY_MAC_RUNNER` supplies a runner stand-in in tests.
 
-- `declined` and `lost` allow a local run. No usable result is recorded as `declined` / `runner`. While natedev waits for memory or a hold, each temporary result keeps the Mac leave hook. Routing and local waits share `remember_mac_retry` and `mac_retry_hook`: `busy` and `blocked` use the normal poll; other temporary results, including `lost` and `runner`, set a monotonic deadline 180 s after the attempt ends. Each repeated result sets a new deadline. One stderr line explains the delay per call. A local step that can start proceeds at once. Permanent exclusions (`no_tests`, `off`, `repo`, `linux_only`, `local_flag`) stop Mac retries. A target excluded by configuration is never tried. A `passed` ends the call (`verify.sh: PASS on the Mac (macOS), so nothing ran on natedev.`), exit 0, recorded as `passed_full`, or `passed_filter` on a `--filter` run. Its output is captured and kept as the call's pass record, marked `host=mac` and judged on the tree read just before the Mac run; an edit made meanwhile leaves nothing recorded. A `--local` call does not reuse a `host=mac` record; its natedev pass replaces it. `failed` records the call and exits with the runner's status.
+- `declined` and `lost` allow a local run. No usable result is recorded as `declined` / `runner`. While natedev waits for memory or a hold, each temporary result keeps the Mac leave hook. Routing and local waits share `remember_mac_retry` and `mac_retry_hook`: `busy` and `blocked` use the normal poll; other temporary results, including `lost` and `runner`, set a monotonic deadline 180 s after the attempt ends. Each repeated result sets a new deadline. One stderr line explains the delay per call. A local step that can start proceeds at once. Permanent exclusions (`no_tests`, `off`, `repo`, `linux_only`, `local_flag`) stop Mac retries. A target excluded by configuration is never tried. A `passed` ends the call (`verify.sh: PASS on the Mac (macOS), so nothing ran on natedev.`), exit 0, recorded as `passed_full`, or `passed_filter` on a `--filter` run. Its output is captured and kept as the call's pass record, marked `host=mac` and judged on the tree read just before the Mac run; an edit made meanwhile leaves nothing recorded. A natedev-pinned call does not reuse a `host=mac` record; its natedev pass replaces it. `failed` records the call and exits with the runner's status.
 - `verify.sh` and `invoke.sh` create a missing `$TMPDIR` before temp files are made. The lint CLI gets the same setup when it sources `invoke.sh`.
 - A signal is forwarded to the runner by `forward_mac_runner_signal()` and waited for; the exit is 128 plus the signal, and the interrupted call writes its last Mac result to the call record. INT goes to the runner as TERM. The handler and `cancel_tree_run` find the runner through `find_mac_runner_pid`, which also sees a runner started before `MAC_RUNNER_PID` is set.
   `find_mac_runner_pid` runs in the calling shell.

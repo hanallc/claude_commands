@@ -1085,9 +1085,11 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         path = self.idle_copy(1)
         _ = (path / "source.txt").write_text("unpublished work\n")
         head = commit_repository(path, "Save unpublished work")
-        status, printed = self.run_sweep("remove")
+        with mock.patch.object(sweep, "send_sweep_keep") as send:
+            status, printed = self.run_sweep("remove")
         self.assertEqual(status, 0, printed)
         self.assertIn(f"kept {str(path)!r}: the worktree has commits outside origin/main", printed)
+        send.assert_called_once_with(path, mock.ANY, finished_worktrees.WorktreeKeepReason.AWAITING_MAIN.value)
         self.assertEqual(worktrees.git(path, "rev-parse", "HEAD").stdout.strip(), head)
         self.assertNotIn('"copy release"', self.records())
 
@@ -1134,20 +1136,62 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         send.assert_called_once_with(path, mock.ANY, finished_worktrees.WorktreeKeepReason.DIRTY.value)
         self.assertNotIn('"copy release"', self.records())
 
-    def test_saved_removal_keeps_a_staged_checkout_with_changes(self) -> None:
+    def test_saved_removal_resumes_after_a_stopped_delete(self) -> None:
         path = self.idle_copy(1)
         stage = interrupt_copy_after_staging(path)
-        _ = (stage / "source.txt").write_text("staged work\n")
+        # A delete that stopped in the middle leaves the staged checkout with deleted files.
+        (stage / "source.txt").unlink()
         with mock.patch.object(sweep, "send_sweep_keep") as send:
             status, printed = self.run_sweep("remove")
         self.assertEqual(status, 0, printed)
-        self.assertIn(f"kept {str(path)!r}: the worktree has tracked or untracked changes", printed)
-        self.assertEqual((stage / "source.txt").read_text(), "staged work\n")
-        send.assert_called_once_with(path, mock.ANY, finished_worktrees.WorktreeKeepReason.DIRTY.value)
-        _ = (stage / "source.txt").write_text(CANARY)
-        status, printed = self.run_sweep("remove")
-        self.assertEqual(status, 0, printed)
+        self.assertNotIn(f"kept {str(path)!r}", printed)
+        self.assertIn(f"removed numbered copy {str(path)!r}\n", printed)
         self.assertFalse(stage.exists())
+        send.assert_not_called()
+        self.assertIn('"copy release"', self.records())
+
+    def test_saved_removal_keeps_a_staged_checkout_with_a_live_process(self) -> None:
+        path = self.idle_copy(1)
+        stage = interrupt_copy_after_staging(path)
+        scan = checkout_safety.ProcessDirectoriesRead((stage,))
+        with mock.patch.object(checkout_safety, "process_directories", return_value=scan):
+            status, printed = self.run_sweep("remove")
+        self.assertEqual(status, 0, printed)
+        self.assertIn(f"kept {str(path)!r}: a process works in the checkout", printed)
+        self.assertTrue(stage.is_dir())
+
+    def test_saved_removal_with_no_started_delete_keeps_the_git_checks(self) -> None:
+        # The hand command and the unit release save a removal with no Git check.
+        path = self.idle_copy(1)
+        record = build_folders.numbered_copy_record(path)
+        assert isinstance(record, build_folders.NumberedCopySource)
+        with build_folders.folder_removal_lease(path):
+            build_folders.mark_numbered_copy_removal(record)
+        _ = (path / "untracked.txt").write_text("unsaved work\n")
+        for mode in ("report", "remove"):
+            with self.subTest(mode=mode), mock.patch.object(sweep, "send_sweep_keep") as send:
+                status, printed = self.run_sweep(mode)
+                self.assertEqual(status, 0, printed)
+                self.assertIn(f"kept {str(path)!r}: the worktree has tracked or untracked changes", printed)
+                self.assertNotIn(f"removed numbered copy {str(path)!r}", printed)
+                send.assert_called_once_with(path, mock.ANY, finished_worktrees.WorktreeKeepReason.DIRTY.value)
+        self.assertEqual((path / "untracked.txt").read_text(), "unsaved work\n")
+        self.assertIsInstance(build_folders.numbered_copy_record(path), build_folders.NumberedCopyRemovalPending)
+        self.assertNotIn('"copy release"', self.records())
+
+    def test_report_keeps_a_copy_with_uncommitted_work_off_the_manual_list(self) -> None:
+        path = self.idle_copy(1)
+        _ = (path / "untracked.txt").write_text("unsaved work\n")
+        with mock.patch.object(sweep, "send_sweep_keep") as send:
+            status, printed = self.run_sweep("report")
+        self.assertEqual(status, 0, printed)
+        self.assertIn(f"kept {str(path)!r}: the worktree has tracked or untracked changes", printed)
+        self.assertNotIn(f"kept for a manual removal list: {path}", printed)
+        lists = list((self.root / removal_guard.LIST_DIRECTORY).glob("*.jsonl"))
+        self.assertEqual(len(lists), 1)
+        self.assertNotIn(str(path), lists[0].read_text())
+        send.assert_called_once_with(path, mock.ANY, finished_worktrees.WorktreeKeepReason.DIRTY.value)
+        self.assertTrue((path / "untracked.txt").is_file())
 
     def test_remove_mode_keeps_a_copy_refused_by_the_claim_and_continues(self) -> None:
         busy = self.idle_copy(1)
@@ -1316,6 +1360,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
                 with mock.patch.object(tmp_sweep, "removal_process_paths", return_value=uses):
                     status, printed = self.run_sweep("report")
                 self.assertEqual(status, 0, printed)
+                self.assertIn(f"kept {str(path)!r}: a process works in the checkout (pid {FIRST_FIXTURE_PID} ", printed)
                 self.assertNotIn(f"{path} (sweep, saved numbered copy removal)", printed)
                 self.assertNotIn(f"{stage} (sweep, expired build folder)", printed)
         status, printed = self.run_sweep("report")

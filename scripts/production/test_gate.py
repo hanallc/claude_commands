@@ -351,6 +351,7 @@ class GateFolderGuardTests(unittest.TestCase):
         }
         # Keep these mounts for sandbox isolation.
         guest_isolation = {
+            ("scripts/lib/test_container.py", f'_PRIVATE_TEMP_PATHS = ("/tmp", "/var/tmp", "{memory}")'),
             ("scripts/build_targets/mac_linux.py",
              f"'--proc', '/proc', '--bind', str(tmp), str(TEMP), '--tmpfs', '{memory}',"),
             ("scripts/build_targets/test_mac_linux.py",
@@ -1020,7 +1021,10 @@ class DirectGatePlacementTests(unittest.TestCase):
         (source / script).parent.mkdir(parents=True, exist_ok=True)
         # Keep the fixture launcher out of the placement source key.
         _ = (source / ".git/info/exclude").write_text(f"/{script}\n")
+        repository = Path(__file__).resolve().parents[2]
         _ = (source / script).write_text(dedent(f"""\
+            import sys
+            sys.path.insert(0, {str(repository)!r})
             from scripts.production.gate_handoff_test_support import run_affected_gate_fixture
 
             raise SystemExit(run_affected_gate_fixture(
@@ -1029,9 +1033,7 @@ class DirectGatePlacementTests(unittest.TestCase):
         events = source / GATE_EVENTS
         events.unlink(missing_ok=True)
         command = [sys.executable, "-B", script, *arguments]
-        repository = Path(__file__).resolve().parents[2]
-        with (mock.patch.dict(os.environ, {"PYTHONPATH": str(repository)}),
-              mock.patch.object(copies, "caller_owner", return_value="fixture"),
+        with (mock.patch.object(copies, "caller_owner", return_value="fixture"),
               mock.patch.object(copies, "requested_source", return_value=nullcontext(source)),
               mock.patch.object(copies, "standing", return_value=nullcontext(source)),
               tempfile.TemporaryFile(mode="w+") as diagnostic, redirect_stderr(diagnostic)):
@@ -1483,7 +1485,7 @@ Path({str(marker)!r}).write_text(merge)
         result = self.run_gate("--types-only")
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("\n--no-warnings --max-old-space-size=7168\n", result.stdout)
+        self.assertIn("\n  --no-warnings --max-old-space-size=7168\n", result.stdout)
 
     def test_natedev_type_reservation_covers_the_configured_node_heap(self) -> None:
         config = Path(self.environment["CONF_DIR"]) / "gate.conf"
@@ -2004,12 +2006,12 @@ gate.run_gate_suites = fail_suites
         self.assertIn("alpha fixture failure output", run.time_limit_report)
         self.assertIn("beta fixture failure output", run.time_limit_report)
         lines = output.getvalue().splitlines()
-        failure = lines.index("alpha fixture failure output")
+        failure = lines.index("  alpha fixture failure output")
         self.assertLess(failure, lines.index("Starting module: beta/test_first.py"))
-        self.assertIn("beta fixture failure output", lines)
+        self.assertIn("  beta fixture failure output", lines)
         pending = lines.index("--- gamma/test_first.py exit=124 ---")
-        self.assertEqual(lines[pending + 1], "did not start before the time limit")
-        self.assertEqual(lines.count("did not start before the time limit"), 1, lines)
+        self.assertEqual(lines[pending + 1], "  did not start before the time limit")
+        self.assertEqual(lines.count("  did not start before the time limit"), 1, lines)
 
     @gate_suites("hooks")
     def test_gate_module_uses_private_temp_and_drops_the_caller_session(self) -> None:
