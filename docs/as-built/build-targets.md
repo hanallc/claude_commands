@@ -61,6 +61,7 @@ Promotion without tests uses natedev.
 Explicit targets take precedence over `BUILDLOG_GATE_TARGETS`, which takes precedence over the default.
 Only a producer session can ask for named machines (List 845, List 2602). A unit asks its producer to run the command.
 A named-machine request is a `--targets` list or `BUILDLOG_GATE_TARGETS`. `verify.sh` has no flag that names a machine.
+A gate whose configuration leaves one target is sent with that target as its route. The configuration chose it, so it names no machine.
 The admission service reads the peer process from the socket and walks its parent chain to the first Claude session.
 The staff record of that session must have the kind `producer`.
 A detached run has no session on its chain. Its run record (`UNIT_DETACHED_RECORD`) names the staff row, and its supervisor must be on the chain.
