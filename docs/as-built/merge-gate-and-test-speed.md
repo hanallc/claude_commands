@@ -1277,6 +1277,8 @@ Git, executable stand-ins, and selected unit and child-handoff cases retain real
 
 The land line claims, tests and merges a row with no producer go.
 `add --approved-by` and `approve --by` still record a go for an exact commit; a group member keeps it only for that commit.
+`add` and `migrate` refuse an invalid review trial line before they save the request.
+`claim-group` returns an eligible saved request with an invalid review trial line. It prints the `send` notice to stderr and continues with the other requests.
 `list` shows why a row cannot enter a group. It shows no `waits for approve` reason.
 `migrate` converts a free old row into one request per commit under the queue lock.
 Each request gets a stable ID when it enters the line.
@@ -1427,6 +1429,8 @@ The runner reuses the saved gate result unless the base or gate policy changed.
 It retains the merge lock across this reload.
 A resumed publication checks origin before it retries a push.
 An accepted push resumes at promotion or completion.
+A change review scan failure leaves completed checkpoints done and lets the next group claim proceed.
+The next scan for that branch adds the remaining review rows from merged history.
 A search limit resumes from the saved position when main and the base are the same.
 The group files its remaining intermittent and unexplained failures before it archives the completed record.
 The gate logs stay with the group evidence.

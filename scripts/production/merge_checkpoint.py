@@ -5018,12 +5018,19 @@ def _complete_group_part(batch: _GroupBatch, group: merge_group_record.GroupReco
                                       entry_receipts=receipts, completion_receipt=head)
     notify_published_style(batch.production, rows[0][2], tip)
     review_docs = tuple(dict.fromkeys(request.parent_production.doc for _, request, _ in rows))
-    publish_review_after_promotion(batch.production, record=shared.staff_record, review_docs=review_docs,
-                                   published=(head for _, _, head in rows))
+    review_failure = ""
+    try:
+        publish_review_after_promotion(batch.production, record=shared.staff_record, review_docs=review_docs,
+                                       published=(head for _, _, head in rows))
+    except checkpoint_gate.Stop as error:
+        review_failure = error.detail.removesuffix("; retry after the repair")
     plan = group.plan
     assert plan is not None
     group = group.begin(merge_group_record.Step.PLANNING, plan=merge_bisect.published(plan, action, tip),
                         upstream_commit=tip)
+    if review_failure:
+        detail = " ".join(review_failure.splitlines())
+        checkpoint_gate.report("change review", "deferred", f"{detail}. The next scan for this branch adds the remaining rows.")
     _ = CHECKPOINT_PUBLISHED.set(False)
     _ = CHECKPOINT_PUSH_STARTED.set(False)
     return group
@@ -5659,7 +5666,8 @@ def run_batch(requests: tuple[MergeRequest, ...], *, group_id: str | None = None
                                            requested=batch.requests.keys())
         except land_queue.Refusal as error:
             raise Refusal(str(error)) from error
-        assert claim is not None
+        if claim is None:
+            return 1
         for reason in claim.refused:
             checkpoint_gate.report("batch", "held", f"{reason}. This row stays in the line. The other rows continue.")
         group = merge_group_record.load(claim.group_id)
