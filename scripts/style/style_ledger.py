@@ -97,7 +97,7 @@ BUSY_TIMEOUT_SECONDS = 30
 # Limit the source proofs held during a file step.
 FOLLOW_BATCH_SIZE = 64
 FOLLOW_SOURCE_FILES = 16
-FOLLOW_ITEM_FILES = 1024
+FOLLOW_ITEM_FILES = 256
 FOLLOW_BUILT_TREES = 4
 # Beside the ledger: one line per membership=rust refill that compares the Rust and Python sites.
 MEMBERSHIP_COMPARE = "membership_compare.log"
@@ -1565,6 +1565,29 @@ class DeclarationReading:
 
     tip: str
     outcomes: tuple[DeclarationOutcome, ...]
+
+
+@dataclass(frozen=True)
+class QuietFollowProof:
+    """Inputs that let a quiet declaration result survive a new tip."""
+
+    witness: str
+    in_place: bool
+    ancestry: tuple[tuple[str, bool], ...]
+    explicit_paths: tuple[str, ...]
+    scope: tuple[CellInputScope, str] | None
+    site_inputs: str
+
+
+@dataclass
+class QuietFollowRead:
+    """Collect the tip inputs of a quiet declaration result."""
+
+    tip: RepositoryTip
+    ancestry: dict[str, bool] = field(default_factory=dict)
+    explicit_paths: tuple[str, ...] = ()
+    scope: tuple[CellInputScope, str] | None = None
+    reusable: bool = True
 
 
 @dataclass(frozen=True)
@@ -3281,6 +3304,10 @@ class Ledger:
         self._inputs: dict[tuple[str, CellInputScope, str], dict[str, TreeEntry]] = {}
         self._rust_codes: dict[str, RustCode | NotTokenized] = {}
         self._reader_blob_facts: dict[str, style_reader.BlobFacts | style_reader.UnreadableFact] = {}
+        self._follow_source_facts: style_reader.SourceFactCache | None = None
+        self._follow_names_by_blob: dict[str, frozenset[str]] = {}
+        self._quiet_follow_read: QuietFollowRead | None = None
+        self._quiet_follow_inputs: dict[tuple[str, tuple[str, ...], tuple[CellInputScope, str] | None], str] = {}
         self.reader_module_declarations: dict[str, approved_renames.ModuleDeclarations | approved_renames.UnreadableDeclarationText] = {}
         self.crate_root_folders: dict[PurePosixPath, bool] = {}
         self._reader_prepared_commits: set[str] = set()
@@ -3584,9 +3611,20 @@ class Ledger:
         if self.reader_source != style_config.ReaderSource.RUST:
             return
         unread = tuple(dict.fromkeys(blob for blob in blobs if blob not in self._reader_blob_facts))
+        cached = self._follow_source_facts
+        if cached is not None:
+            for blob in unread:
+                reading = cached.blob(blob)
+                if reading is not None:
+                    self._reader_blob_facts[blob] = reading
+            unread = tuple(blob for blob in unread if blob not in self._reader_blob_facts)
         if unread:
             with _reader_prerequisite():
                 readings = style_reader.read_blob_facts(self.repo, unread)
+                if cached is not None:
+                    for blob, reading in readings.items():
+                        if isinstance(reading, style_reader.BlobFacts):
+                            cached.store_blob(blob, reading)
                 self._reader_blob_facts.update(
                     (blob, reading) for blob, reading in readings.items()
                     if not isinstance(reading, style_reader.UnreadableFact)
@@ -3952,6 +3990,12 @@ class Ledger:
         if key not in self._ancestors:
             result = _git_bytes(self.repo, "merge-base", "--is-ancestor", commit, tip, answers=GitExitAnswers(frozenset({0, 1})))
             self._ancestors[key] = result.returncode == 0
+        quiet = self._quiet_follow_read
+        if quiet is not None and quiet.tip.commit == tip:
+            if re.fullmatch(r"[0-9a-f]{40}", commit):
+                quiet.ancestry[commit] = self._ancestors[key]
+            else:
+                quiet.reusable = False
         return self._ancestors[key]
 
     def _synced_cell_ancestor(self, facts: RefillFacts, commit: str, tip: str) -> bool:
@@ -7744,7 +7788,19 @@ class Ledger:
         unread = tuple(dict.fromkeys(blob for blob in blobs if blob not in self._follow_items))
         if unread:
             with _reader_prerequisite():
-                self._follow_items.update(style_reader.read_declaration_items(self.repo, unread))
+                cached = self._follow_source_facts
+                if cached is None:
+                    self._follow_items.update(style_reader.read_declaration_items(self.repo, unread))
+                else:
+                    archives = {blob: reading for blob in unread if (reading := cached.declarations(blob)) is not None}
+                    needed = tuple(blob for blob in unread if blob not in archives)
+                    if needed:
+                        fresh = style_reader.read_declaration_archives(self.repo, needed)
+                        for blob, reading in fresh.items():
+                            cached.store_declarations(blob, reading)
+                        archives.update(fresh)
+                    self._follow_items.update((blob, style_reader.decode_declaration_archive(reading))
+                                              for blob, reading in archives.items())
             while len(self._follow_items) > FOLLOW_ITEM_FILES:
                 _ = self._follow_items.popitem(last=False)
 
@@ -8160,8 +8216,9 @@ class Ledger:
             paths = (path for path in tip.rust_files if tip.crate(path) == crate)
             if self._follow_outcomes_only and self.reader_source == style_config.ReaderSource.RUST:
                 for batch in batched(paths, FOLLOW_BATCH_SIZE):
-                    self._prepare_follow_items(tip.blobs[path] for path in batch)
-                    if any(item.declaration.name == name for path in batch for item in self._file_items(tip.commit, path)):
+                    self._prepare_follow_items(tip.blobs[path] for path in batch
+                                               if tip.blobs[path] not in self._follow_names_by_blob)
+                    if any(name in self._follow_declaration_names(tip, path) for path in batch):
                         self._crate_names[key] = True
                         break
                 else:
@@ -8170,6 +8227,15 @@ class Ledger:
                 self._crate_names[key] = any(item.declaration.name == name
                                              for path in paths for item in self._file_items(tip.commit, path))
         return self._crate_names[key]
+
+    def _follow_declaration_names(self, tip: RepositoryTip, path: str) -> frozenset[str]:
+        blob = tip.blobs[path]
+        if self._maintaining_findings:
+            self._finding_objects.add(blob)
+            self._finding_metadata.add((tip.commit, path))
+        if blob not in self._follow_names_by_blob:
+            self._follow_names_by_blob[blob] = frozenset(item.declaration.name for item in self._file_items(tip.commit, path))
+        return self._follow_names_by_blob[blob]
 
     def _outside_body_check(self, read: str, old_path: str, old: DeclaredItem, commit: str, path: str,
                             item: DeclaredItem) -> tuple[int, int, tuple[OutsideFailure, ...]]:
@@ -8771,6 +8837,12 @@ class Ledger:
                else self._scope_inputs(original, scope, path))
         new = (_read_inputs(tip, path, row.reads) if isinstance(row.reads, ReadFiles)
                else self._scope_inputs(tip, scope, path))
+        quiet = self._quiet_follow_read
+        if quiet is not None:
+            if isinstance(row.reads, ReadFiles):
+                quiet.explicit_paths = tuple(sorted({path, *row.reads.paths}))
+            else:
+                quiet.scope = (scope, path)
         if whole_inputs:
             return old == new and self._is_ancestor(row.commit, read.commit)
         # A prior follow is site provenance, not authority to reset broader input evidence.
@@ -8816,7 +8888,11 @@ class Ledger:
             except GitReadFailed:
                 raise
             except (LedgerError, UnicodeDecodeError, finding_sites.UnreadableSourceItems, style_footprint.UnreadableTokenSpans):
+                if self._quiet_follow_read is not None:
+                    self._quiet_follow_read.reusable = False
                 self._site_evidence[key] = NeedsJudgment("source or input proof unreadable")
+        elif self._quiet_follow_read is not None:
+            self._quiet_follow_read.reusable = False
         return self._site_evidence[key]
 
     def _finding_site(self, finding: HeldFinding, tip: RepositoryTip) -> SiteEvidence:
@@ -8922,6 +8998,9 @@ class Ledger:
         requirement = _trait_requirement(old, read, finding.path)
         if isinstance(old.implemented_trait, UnreadableImplementedTrait):
             return TraitIdentityUncertain(finding, declaration)
+        if (self._quiet_follow_read is not None and isinstance(requirement, RequiredTraitMembership)
+                and not isinstance(requirement.implemented_trait, NoImplementedTrait)):
+            self._quiet_follow_read.reusable = False
         in_place = self._matching_items(finding, declaration, requirement, tip.commit, finding.path)
         if isinstance(in_place, TraitIdentityUncertain):
             return in_place
@@ -9403,6 +9482,36 @@ class Ledger:
         mode, object_id = (entry.mode, entry.object) if entry is not None else ("", "")
         return encoded, catalog, locale, mode, object_id
 
+    def _quiet_follow_site_inputs(self, tip: RepositoryTip, paths: tuple[str, ...],
+                                  scope: tuple[CellInputScope, str] | None) -> str:
+        if not paths and scope is None:
+            return ""
+        key = (tip.commit, paths, scope)
+        if key not in self._quiet_follow_inputs:
+            selected = (_inputs(tip, *scope) if scope is not None else
+                        {path: tip.entries[path] for path in paths if path in tip.entries})
+            self._quiet_follow_inputs[key] = input_identity(tuple(
+                (path, entry.mode, entry.kind, entry.object) for path, entry in sorted(selected.items())))
+        return self._quiet_follow_inputs[key]
+
+    def _reuse_quiet_follow(self, stored: StoredFindingProof | UnstoredFact, finding: HeldFinding,
+                            tip: RepositoryTip) -> DeclarationInPlace | DeclarationNotRead | None:
+        if isinstance(stored, UnstoredFact):
+            return None
+        proof = cast(QuietFollowProof, self._decode_finding_proof(stored.result))
+        if not self._read_ancestry(proof.witness, tip.commit):
+            return None
+        if any(self._read_ancestry(commit, tip.commit) != answer for commit, answer in proof.ancestry):
+            return None
+        try:
+            if self._quiet_follow_site_inputs(tip, proof.explicit_paths, proof.scope) != proof.site_inputs:
+                return None
+        except GitReadFailed:
+            raise
+        except LedgerError:
+            return None
+        return DeclarationInPlace(finding) if proof.in_place else DeclarationNotRead(finding)
+
     def _follow_source_groups(
             self, findings: tuple[HeldFinding, ...], tip: RepositoryTip,
             quiet: Callable[[DeclarationInPlace | DeclarationNotRead, tuple[str, ...]], None]
@@ -9470,7 +9579,14 @@ class Ledger:
                             and self._read_ancestry(cast(str, json.loads(unchanged.result)), tip.commit)):
                         outcomes[finding_id] = DeclarationInPlace(finding)
                     else:
-                        pending[finding_id] = None
+                        scoped = results.load(finding_id, "follow_quiet",
+                                              self._unchanged_follow_identity(finding.path, tip, identity[0], catalog, locale),
+                                              self._judgment_objects_available, approved)
+                        quiet = self._reuse_quiet_follow(scoped, finding, tip)
+                        if quiet is None:
+                            pending[finding_id] = None
+                        else:
+                            outcomes[finding_id] = quiet
                 elif stored.result == "in_place":
                     outcomes[finding_id] = DeclarationInPlace(finding)
                 elif stored.result == "not_read":
@@ -9536,6 +9652,15 @@ class Ledger:
                 if isinstance(outcome, DeclarationInPlace | DeclarationNotRead):
                     if self._judgment_objects_available(objects) and (unchanged or self._follow_outcomes_only):
                         store_quiet(outcome, objects, unchanged=unchanged)
+                        quiet = self._quiet_follow_read
+                        if not unchanged and quiet is not None and quiet.reusable:
+                            proof = QuietFollowProof(
+                                tip.commit, isinstance(outcome, DeclarationInPlace), tuple(sorted(quiet.ancestry.items())),
+                                quiet.explicit_paths, quiet.scope,
+                                self._quiet_follow_site_inputs(tip, quiet.explicit_paths, quiet.scope))
+                            results.store(finding.finding_id, "follow_quiet",
+                                          self._unchanged_follow_identity(finding.path, tip, encode_proof(finding), catalog, locale),
+                                          proof, versions, self._finding_edges(finding), objects, tuple(approvals.items()))
                     if self._follow_outcomes_only:
                         approvals.clear()
                         return
@@ -9599,13 +9724,24 @@ class Ledger:
             yield
             return
         with self._finding_sources():
-            for tree in (*(self._tip(commit) for commit in self._anchor_candidates(finding)), tip):
-                if self._maintaining_findings:
+            previous = self._quiet_follow_read
+            try:
+                if self._follow_outcomes_only:
+                    history = self._finding_history(finding)
+                    revisions = (history.anchor_commit, *(history.judging[0] if history.judging else ()))
+                    if isinstance(finding.follow, FollowedDeclaration):
+                        revisions = (*revisions, finding.follow.commit)
+                    if all(re.fullmatch(r"[0-9a-f]{40}", commit) for commit in revisions if commit):
+                        self._quiet_follow_read = QuietFollowRead(tip)
+                        self._finding_objects.update(commit for commit in revisions if commit)
+                for tree in (*(self._tip(commit) for commit in self._anchor_candidates(finding)), tip):
                     self._finding_objects.add(self._tip_group(tree))
                     blob = tree.blobs.get(finding.path, "")
                     if blob:
                         self._finding_objects.add(blob)
-            yield
+                yield
+            finally:
+                self._quiet_follow_read = previous
 
     def _compute_declaration_groups(self, finding_ids: tuple[str, ...], tip: RepositoryTip,
                                     approved: Callable[[Path], bool],
@@ -9673,6 +9809,7 @@ class Ledger:
             _ = index.execute("CREATE TABLE names (word_class TEXT, word TEXT, blob TEXT, "
                               + "PRIMARY KEY (word_class, word, blob)) WITHOUT ROWID")
             self._follow_words = index
+            self._follow_source_facts = style_reader.SourceFactCache(index)
             self._follow_outcomes_only = True
             self._reader_indexed_blobs.clear()
             self._reader_missing_blobs.clear()
@@ -9682,6 +9819,9 @@ class Ledger:
             finally:
                 self._follow_outcomes_only = False
                 self._follow_words = None
+                self._follow_source_facts = None
+                self._follow_names_by_blob.clear()
+                self._quiet_follow_inputs.clear()
                 self._clear_site_rows()
                 self._site_maps.clear()
                 self._outside_bodies.clear()

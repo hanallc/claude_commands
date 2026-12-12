@@ -2,8 +2,10 @@
 
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import os
 import shlex
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -84,6 +86,18 @@ class ReaderClientTests(unittest.TestCase):
                 return
             self.assertEqual(one.module_scan(), style_reader.ModuleScanFact((style_reader.ModuleDeclarationFact(
                 "child", (), style_reader.ModulePathForm.DEFAULT),)))
+            with closing(sqlite3.connect("")) as connection:
+                saved = style_reader.SourceFactCache(connection)
+                for blob, reading in facts.items():
+                    if isinstance(reading, style_reader.BlobFacts):
+                        saved.store_blob(blob, reading)
+                        self.assertEqual(saved.blob(blob), reading)
+                saved.store_declarations(missing, style_reader.UnreadableFact(style_reader.UnreadableReason.MISSING_BLOB))
+                self.assertIsNone(saved.declarations(missing))
+                archived = saved.declarations(blobs["one.rs"])
+                assert isinstance(archived, bytes)
+                self.assertEqual(style_reader.decode_declaration_archive(archived),
+                                 declarations.read_declarations(sources["one.rs"]).declared_items)
             query = style_reader.ModuleQuery(blobs["one.rs"], "src/lib.rs", (style_reader.ModuleMove(
                 "src/child.rs", "src/renamed.rs", (), (), style_reader.NoCrateLibrary()),))
             missing_query = style_reader.ModuleQuery(missing, "src/lib.rs", query.moves)

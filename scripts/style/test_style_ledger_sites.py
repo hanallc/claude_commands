@@ -665,6 +665,40 @@ class StyleLedgerSitesTests(LedgerTestCase):
         detailed.assert_called_once()
         self.assertEqual(detailed.call_args.args[0], (moving,))
 
+    def test_follow_reuses_a_quiet_result_until_its_explicit_input_changes(self) -> None:
+        ledger, rule, finding = self.site_fixture("modules", kind="restructure", tier="D", scope="crate",
+                                                  keep_ticket_open=True)
+        dependency = self.sources[1]
+        original = (self.repo / dependency).read_text()
+        self.record_reads(rule, PARENT_FILE, ledger.synced_commit(), (dependency,), verdict="held", ticket="4001")
+        ledger.ticket_drop("4001")
+        source = (self.repo / PARENT_FILE).read_text()
+        ids = (finding.finding_id,)
+        _ = self.commit_tip(ledger, {PARENT_FILE: "// Shift the site.\n" + source,
+                                     dependency: "fn changed_dependency() {}\n"})
+        with ledger.follow_outcomes():
+            first = ledger.declaration_reading(ids, lambda _: True)
+        self.assertIsInstance(first.outcomes[0], style_ledger.DeclarationInPlace)
+
+        tip = self.commit_tip(ledger, {"notes.md": "Unrelated change.\n"})
+        reader = self.ledger()
+        with reader.follow_outcomes(), mock.patch.object(reader, "_compute_declaration_groups") as detailed:
+            same = reader.declaration_reading(ids, lambda _: True)
+        detailed.assert_not_called()
+        self.assertEqual(same, style_ledger.DeclarationReading(tip, first.outcomes))
+
+        _ = self.commit_tip(ledger, {dependency: original})
+        full = self.ledger()
+        with mock.patch.object(full, "_maintain_findings", False):
+            expected = full.declaration_reading(ids, lambda _: True)
+        with (reader.follow_outcomes(),
+              mock.patch.object(reader, "_compute_declaration_groups",
+                                wraps=getattr(reader, "_compute_declaration_groups")) as detailed):
+            actual = reader.declaration_reading(ids, lambda _: True)
+        detailed.assert_called_once()
+        self.assertEqual(detailed.call_args.args[0], ids)
+        self.assertEqual(actual, expected)
+
     def test_follow_reads_an_unavailable_anchor_each_time(self) -> None:
         ledger = self.ledger()
         _ = self.commit_tip(ledger, {PARENT_FILE: PARENT})
