@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from collections import Counter
 from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
@@ -76,6 +77,7 @@ class WatchState(TypedDict):
     journal: JournalPosition
     causes: dict[str, OpenCause]
     cleared: NotRequired[dict[str, float]]
+    replay_after: NotRequired[float]
 
 
 def state_directory() -> Path:
@@ -93,8 +95,10 @@ def read_state(directory: Path) -> WatchState:
 def save_state(directory: Path, state: WatchState) -> None:
     """Save the journal position and one line per cause in one replacement."""
     records = ",\n".join(f"    {json.dumps(key)}: {json.dumps(_redact(cause))}" for key, cause in state["causes"].items())
+    replay_after = state.get("replay_after")
+    replay_field = f',\n  "replay_after": {replay_after}' if replay_after is not None else ''
     content = ('{\n  "journal": ' + json.dumps(state["journal"]) + ',\n  "cleared": '
-               + json.dumps(state.get("cleared", {})) + ',\n  "causes": {\n' + records + '\n  }\n}\n')
+               + json.dumps(state.get("cleared", {})) + replay_field + ',\n  "causes": {\n' + records + '\n  }\n}\n')
     write_locked_atomic(directory / PROBLEMS, content)
 
 
@@ -132,14 +136,13 @@ def _read_launches(path: Path, saved: JournalPosition) -> Generator[
         anchor = _anchor(descriptor, end)
         offset = saved["offset"]
         same_file = (saved["device"], saved["inode"]) == (opened.st_dev, opened.st_ino)
-        start = 0
-        if same_file and 0 < offset <= end and opened.st_size >= saved.get("size", offset):
+        resume = False
+        if same_file and 0 <= offset <= end and opened.st_size >= saved.get("size", offset):
             previous = anchor if offset == end else _anchor(descriptor, offset)
-            if previous == saved.get("anchor"):
-                start = offset
+            resume = previous == saved.get("anchor")
         current = JournalPosition(device=opened.st_dev, inode=opened.st_ino, offset=end,
                                   size=opened.st_size, anchor=anchor)
-        yield current, store.whole_rows(journal, start), start == 0
+        yield current, store.whole_rows(journal, offset if resume else 0), not resume
 
 
 def _text(fields: dict[str, object], key: str) -> str:
@@ -148,7 +151,7 @@ def _text(fields: dict[str, object], key: str) -> str:
 
 
 def _record_cause(state: WatchState, row: dict[str, object], notify: bool, replay: Counter[str] | None) -> None:
-    from scripts.aws_target.cloud_gate import capacity_error, capacity_fallback
+    from scripts.aws_target.cloud_gate import AWS_LAUNCH_ERROR, capacity_error, capacity_fallback, launch_error_code
 
     result = _text(row, "result")
     if not result or result in ("launched", "finished", run_cost.EXPIRED_RESULT):
@@ -156,12 +159,19 @@ def _record_cause(state: WatchState, row: dict[str, object], notify: bool, repla
     at = row.get("time")
     if not isinstance(at, (int, float)) or isinstance(at, bool) or not math.isfinite(at):
         return
+    if replay is not None and at <= state.get("replay_after", -math.inf):
+        return
     error_code, reason = _text(row, "error_code"), _text(row, "reason")
     detail = INTERRUPTIONS.sub("", reason)
     if (error_code in CAPACITY_CODES or detail in CAPACITY_CODES or capacity_fallback(detail)
             or capacity_error(f"({error_code})") or capacity_error(reason)):
         return
-    reason = QUOTED_VALUE.sub("<word>", reason)
+    error_code = launch_error_code(reason) or launch_error_code(error_code)
+    aws_error = AWS_LAUNCH_ERROR.search(reason)
+    if aws_error and error_code == aws_error[1]:
+        reason = aws_error[2]
+    else:
+        reason = QUOTED_VALUE.sub("<word>", admin_secrets.redact(reason))
     key = hashlib.sha256(json.dumps((result, error_code, reason)).encode()).hexdigest()
     cleared_at = state.get("cleared", {}).get(key)
     if cleared_at is not None and at <= cleared_at:
@@ -245,17 +255,26 @@ def watch_once(directory: Path, *, send: Callable[[str, str, str], bool] | None 
     with exclusive(directory / PROBLEMS_LOCK, wait=False) as lock:
         if lock is LockResult.BUSY:
             return
+        first_run = not (directory / PROBLEMS).exists()
         state = read_state(directory)
-        notify = switch.allowed(ALERT)
+        upgrade = "replay_after" not in state
+        if upgrade:
+            # Older state can contain notices from the initial journal replay.
+            for cause in state["causes"].values():
+                _ = cause.pop("pending_notice", None)
+        notify = not first_run and switch.allowed(ALERT)
         with _read_launches(directory / JOURNAL, state["journal"]) as (position, rows, rewind):
-            replay = Counter[str]() if rewind else None
-            for row in rows:
-                _record_cause(state, row, notify, replay)
+            if upgrade:
+                state["replay_after"] = time.time()
+            if not first_run:
+                replay = Counter[str]() if rewind else None
+                for row in rows:
+                    _record_cause(state, row, notify, replay)
         pending = [cause for cause in state["causes"].values() if "pending_notice" in cause]
         if not notify:
             for cause in pending:
                 del cause["pending_notice"]
-        if position != state["journal"] or (pending and not notify):
+        if upgrade or position != state["journal"] or (pending and not notify):
             state["journal"] = position
             save_state(directory, state)
     if notify and pending:

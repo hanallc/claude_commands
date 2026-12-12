@@ -49,6 +49,9 @@ class LaunchJournal:
         }
         self.notices: list[Notice] = []
         self.accept_notices = True
+        (self.directory / launch_watch.JOURNAL).touch()
+        with patch("scripts.aws_target.launch_watch.time.time", return_value=0):
+            self.watch()
 
     def append(self, *rows: dict[str, object]) -> None:
         with store.locked_append(self.directory / launch_watch.JOURNAL) as journal:
@@ -78,6 +81,78 @@ class LaunchWatchTests(unittest.TestCase):
         _ = cast(object, self.enterContext(patch.dict(os.environ, journal.environment)))
         _ = self.enterContext(staff.supplied_snapshot(staff.StaffSnapshot((NOTICE_HOLDER, COST_HOLDER))))
         return journal
+
+    def test_first_run_saves_the_end_and_skips_existing_rows(self) -> None:
+        journal = self.journal.directory / launch_watch.JOURNAL
+        (self.journal.directory / launch_watch.PROBLEMS).unlink()
+        old = suite_refusal("merge-gate", 100)
+        self.journal.append(old)
+        with patch("scripts.aws_target.launch_watch.time.time", return_value=105):
+            self.journal.watch()
+        state = launch_watch.read_state(self.journal.directory)
+        self.assertEqual(state["journal"]["offset"], journal.stat().st_size)
+        self.assertEqual(state["causes"], {})
+        self.assertEqual(self.journal.notices, [])
+
+        new = suite_refusal("test-named", 110, step="test_named")
+        self.journal.append(new)
+        self.journal.watch()
+        _ = journal.rename(journal.with_suffix(".old"))
+        self.journal.append(old, new)
+        self.journal.watch()
+        cause, = self.journal.causes().values()
+        self.assertEqual((cause["count"], cause["first_at"]), (1, 110))
+        self.assertEqual(len(self.journal.notices), 1)
+
+    def test_upgrade_drops_saved_notices_with_an_unchanged_journal(self) -> None:
+        self.journal.accept_notices = False
+        self.journal.append(suite_refusal("merge-gate", 100))
+        self.journal.watch()
+        state = launch_watch.read_state(self.journal.directory)
+        old_cause, = state["causes"].values()
+        self.assertIn("pending_notice", old_cause)
+        del state["replay_after"]
+        launch_watch.save_state(self.journal.directory, state)
+        self.journal.notices.clear()
+        self.journal.accept_notices = True
+
+        self.journal.watch()
+        self.journal.watch()
+        self.assertEqual(self.journal.notices, [])
+        saved = launch_watch.read_state(self.journal.directory)
+        self.assertEqual(saved["journal"], state["journal"])
+        cause, = saved["causes"].values()
+        self.assertEqual(cause["count"], 1)
+        self.assertNotIn("pending_notice", cause)
+
+        self.journal.append({"time": 110, "result": "fallback", "error_code": "The",
+                             "reason": "The result differs from the current attempt"})
+        self.journal.watch()
+        notice, = self.journal.notices
+        self.assertIn("fallback · The result differs from the current attempt", notice.text)
+
+    def test_aws_call_groups_request_details_by_operation(self) -> None:
+        for index, retries in enumerate(("", " (reached max retries: 2)")):
+            header = "aws: [ERROR]: An error occurred (UnauthorizedOperation) when calling the RunInstances operation"
+            self.journal.append({
+                "time": 100 + index, "result": "refused", "error_code": "UnauthorizedOperation",
+                "reason": (f"{header}{retries}: User is not authorized. Request ID: fixture-{index}. "
+                           + f"Encoded authorization failure message: fixture-message-{index}"),
+            })
+            self.journal.watch()
+        cause, = self.journal.causes().values()
+        notice, = self.journal.notices
+        self.assertEqual((cause["reason"], cause["count"]), ("RunInstances", 2))
+        self.assertIn("refused · UnauthorizedOperation · RunInstances", notice.text)
+        self.assertNotIn("fixture-", notice.text)
+
+        self.journal.append({
+            "time": 102, "result": "refused", "error_code": "UnauthorizedOperation",
+            "reason": "An error occurred (UnauthorizedOperation) when calling the DescribeInstances operation: fixture",
+        })
+        self.journal.watch()
+        self.assertEqual(len(self.journal.causes()), 2)
+        self.assertEqual(len(self.journal.notices), 2)
 
     def test_replay_groups_suite_refusals_and_skips_capacity_and_success(self) -> None:
         sample = suite_refusal("merge-gate", 100)

@@ -744,19 +744,25 @@ If the result is missing or names another attempt, the controller treats the box
 
 The minute `buildlog sample` submits the AWS launch watch to the user service manager on natedev with `systemd-run --no-block`.
 The watch reads complete rows of `cloud-gate-launches.jsonl` in the AWS build-targets state folder.
+On the first run, the watch saves the end of the last complete row and skips the rows already in the journal.
 It skips `launched`, `finished` and `expired` rows.
 It skips cloud gate capacity errors, capacity fallbacks, `daily_limit` and `Spot capacity unavailable`.
 The result, error code and reason identify a cause.
+The cloud gate saves error codes from brackets or known AWS code words.
+For AWS CLI errors, the watch uses the operation as the reason and omits details such as request IDs and encoded messages.
 The watch replaces quoted values in the reason with `<word>`.
 
 `aws-launch-problems.json` saves the journal position, open causes, clear times and pending notices.
+The watch removes all pending notices from state that lacks `replay_after`.
+The first run and the upgrade save the current time in `replay_after`.
 The watch checks the journal inode and size.
 It hashes up to 4096 bytes before the saved position.
 If the inode changes, the size decreases, or the bytes differ, the watch reads from the start and counts unseen row occurrences.
+On this read, the watch skips rows at or before `replay_after`.
 The journal is append-only. The watch assumes that older rows stay fixed.
 Each open cause holds the count, first and last time, steps, a sample row, its unit when available and any mark.
 The watch removes AWS identifiers before it saves the cause and its sample.
-When Alert 70 is on, the first row queues one notice for the duty in `aws_target.notification_recipient`.
+When Alert 70 is on, the first row of a new cause queues one notice for the duty in `aws_target.notification_recipient`.
 The default duty is `aws-notices`.
 If the duty has no holder, the watch sends the notice to the console owner when available.
 The notice omits the sample row.
