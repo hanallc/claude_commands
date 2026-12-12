@@ -1801,7 +1801,7 @@ class PaneObservations:
     def process_places(self) -> HerdrProcessPlacements:
         if self.bulk_placement is None:
             pids = _placement_pids.get()
-            self.bulk_placement = herdr_places() if pids is None else herdr_places(pids)
+            self.bulk_placement = herdr_places() if pids is None else herdr_places(pids, include_unplaced=True)
         return self.bulk_placement
 
 
@@ -6770,12 +6770,27 @@ class HerdrProcessPlacements:
 
 
 @pane_snapshot()
-def herdr_places(pids: Set[int] | None = None) -> HerdrProcessPlacements:
+def herdr_places(pids: Set[int] | None = None, *, include_unplaced: bool = False) -> HerdrProcessPlacements:
     """Share one process scan and limit placement reads to the selected PIDs."""
     if pids is not None and not pids:
         return HerdrProcessPlacements({})
     failures: list[str] = []
     servers: dict[int, str] = {}
+    placements: dict[int, ProcessPlacement] = {}
+    environments: dict[int, dict[str, str]] = {}
+    if pids is not None and include_unplaced:
+        for pid in pids:
+            try:
+                environment = process_environment(pid)
+            except (OSError, HerdrFailure, ValueError, subprocess.SubprocessError):
+                continue
+            if not environment.get("HERDR_PANE_ID") or environment.get("TMUX_PANE"):
+                placements[pid] = _placement_in_session(pid, environment, "", linux_process_parent)
+            else:
+                environments[pid] = environment
+        pids = pids - placements.keys()
+        if not pids:
+            return HerdrProcessPlacements(placements)
     try:
         if _platform() == "darwin":
             processes = {process.pid: process for process in _darwin_processes()}
@@ -6789,13 +6804,14 @@ def herdr_places(pids: Set[int] | None = None) -> HerdrProcessPlacements:
             sessions = _process_sessions(candidates, servers, failures=failures, pids=pids)
             parent = linux_process_parent
     except (OSError, HerdrFailure, ValueError, subprocess.SubprocessError) as error:
-        return HerdrProcessPlacements({}, (str(error),))
-    placements: dict[int, ProcessPlacement] = {}
+        return HerdrProcessPlacements(placements, (str(error),))
     for pid, session in sessions.items():
         if pid in servers or (pids is not None and pid not in pids):
             continue
         try:
-            environment = process_environment(pid)
+            environment = environments.get(pid)
+            if environment is None:
+                environment = process_environment(pid)
         except (OSError, HerdrFailure, ValueError, subprocess.SubprocessError):
             placements[pid] = UnprovedHerdrPlacement(f"cannot read the placement of process {pid}")
             continue

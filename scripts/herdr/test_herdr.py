@@ -398,7 +398,7 @@ class NativePaneSessionTests(StaffTestCase):
             for pid in (41, 42, 42):
                 with self.assertRaisesRegex(ValueError, placement.reason):
                     _ = herdr.native_process(pid, "codex")
-        scan.assert_called_once_with(pids)
+        scan.assert_called_once_with(pids, include_unplaced=True)
         fallback.assert_called_once_with(42)
 
     def test_codex_native_process_refuses_an_unheld_thread_from_environment(self) -> None:
@@ -7147,6 +7147,20 @@ class HerdrTests(unittest.TestCase):
                 self.assertEqual(herdr.herdr_places().placements, expected)
                 self.assertEqual([command for command in self.commands() if command[2:4] == ["pane", "list"]],
                                  [["--session", "writing", "pane", "list"]])
+
+    def test_unplaced_candidates_do_not_trigger_handoff_shell_reads(self) -> None:
+        server = self.process(30, 1, ["herdr", "server"], {})
+        self.unix_socket(self.root / "config/herdr/sessions/writing/herdr.sock", 100)
+        self.socket_fd(server, 100)
+        _ = self.process(11, 30, ["codex"], {"HERDR_PANE_ID": "w1:p1"})
+        outside = self.process(12, 1, ["codex"], {})
+        for process in (server, outside):
+            _ = (process / "cgroup").write_text("0::/user.slice/session-7.scope\n")
+        self.configure(["--session", "writing", "pane", "list"],
+                       json.dumps({"result": {"panes": [{"pane_id": "w1:p1"}]}}))
+        with patch.object(herdr, "_pane_shell_pids", side_effect=AssertionError("no handoff search")):
+            observed = herdr.herdr_places({11, 12}, include_unplaced=True)
+        self.assertEqual(observed.placements, {11: herdr.HerdrPlace("writing", "w1:p1"), 12: herdr.NotInHerdr()})
 
     def test_process_sessions_without_scope_reads_does_not_read_the_agent_slice(self) -> None:
         server = self.process(30, 1, ["herdr", "server"], {})
