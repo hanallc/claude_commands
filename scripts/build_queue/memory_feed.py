@@ -1660,9 +1660,20 @@ class MergeGroupRound(TypedDict):
     result: Literal["passed", "failed", "no verdict"]
 
 
+# The land line serves only this repository (nate via dwight, Dec 12, List 2696: the hover names it).
+MERGE_LINE_REPOSITORY = "the tools in ~/.claude"
+
+
 class MergeGroup(TypedDict):
     id: str
     subset: str
+    # The wall time in the group ID, the merge unit that runs the group, and the number of units that sent changes.
+    since: float
+    runner: str
+    units: int
+    repository: str
+    # The Now line of the hover; empty for a group that no row shows.
+    now: str
     changes: int
     active: int
     merged: int
@@ -1758,7 +1769,10 @@ def _merge_group_view(group: merge_group_record.GroupRecord, items: Mapping[str,
             row["item_key"] = f"{target.keeper}/L{target.number}"
             row["item_url"] = console.place_url("studio", target.studio_url())
         members.append(row)
-    return {"id": group.group_id, "subset": group.subset_id, "changes": counts.changes, "active": len(active),
+    since = datetime.strptime(group.group_id[2:17], "%Y%m%dT%H%M%S").replace(tzinfo=UTC).timestamp()
+    return {"id": group.group_id, "subset": group.subset_id, "since": since, "runner": group.pinned.merge_branch,
+            "units": len({member.row.unit for member in group.members}), "repository": MERGE_LINE_REPOSITORY, "now": "",
+            "changes": counts.changes, "active": len(active),
             "merged": counts.merged, "sent_back": counts.sent_back, "pending": counts.pending,
             "waiting": waiting, "part": _merge_group_part(group, len(active)),
             "hold": _MERGE_HOLD_WORDS[group.hold.reason] if group.hold is not None else "", "round": group.run_count, "rounds": _earlier_rounds(group),
@@ -2089,8 +2103,8 @@ class _WaitingMergeGroup(WaitRow):
 # nate via dwight, Dec 11 (List 2696): a held group says what releases it.
 _MERGE_RELEASE_WORDS: dict[merge_group_record.Release, str] = {
     merge_group_record.Release.ITEMS_CLOSED: "its failure items to close",
-    merge_group_record.Release.RESEND: "the merge unit to send it again",
-    merge_group_record.Release.RESUME_GROUP: "the merge unit to resume it",
+    merge_group_record.Release.RESEND: "the merge unit to send the merge group again",
+    merge_group_record.Release.RESUME_GROUP: "the merge unit to resume the merge group",
 }
 
 
@@ -2107,8 +2121,8 @@ def _merge_group_stops() -> dict[str, land_runs.LandResult]:
 def _merge_stop_words(stop: land_runs.LandResult) -> str:
     if stop["step"] == "promote":
         copy = "the copy to the Mac" if stop["detail"].startswith("mac ") else "the copy to the live folders"
-        return f"Stopped: {copy} failed at the last step"
-    return f"Stopped: the merge run failed in its {stop['step']} step"
+        return f"stopped, because {copy} failed at the last step"
+    return f"stopped, because the merge run failed in its {stop['step']} step"
 
 
 @dataclass(frozen=True)
@@ -2121,42 +2135,44 @@ class _MergeLine:
 
 
 def _merge_run_words(view: MergeGroup) -> str:
-    """What the running test run tests, as the hover says it (dwight, Dec 11 18:37, List 2696)."""
-    others = view["changes"] - view["merged"] - view["sent_back"]
+    """What the running test run tests, with each count named (nate via dwight, Dec 12 08:09, List 2696)."""
+    run, waiting = view["round"], view["pending"]
     match view["part"]:
         case "all":
-            return f"it tests all {view['changes']} together"
+            return (f"test run {run} of all {view['changes']} changes together, "
+                    f"to check that the {view['changes']} changes pass")
         case "main":
-            return "it tests main without them"
-        case "search" if view["active"] == others:
-            return f"it tests the other {others} together"
+            return (f"test run {run} of main alone, with none of the {waiting} waiting changes, "
+                    "to check that main passes by itself")
+        case "search" if view["active"] == waiting:
+            return f"test run {run} of the {waiting} waiting changes together, to check that the {waiting} changes pass"
         case "search":
-            return f"it tests {view['active']} of the {others} to find the change that fails"
+            return f"test run {run} of {view['active']} of the {waiting} waiting changes, to find the change that fails"
         case "preparing":
-            return "it prepares its next part"
+            return f"the merge unit prepares test run {run + 1}"
 
 
 def _merge_group_state(group: merge_group_record.GroupRecord, view: MergeGroup, *, running: bool,
                        line: _MergeLine) -> str:
-    """The second row line: the real state of the group and its cause (nate via dwight, Dec 11, List 2696)."""
+    """The Now line of the hover: the real state of the group and its cause (nate via dwight, Dec 12, List 2696)."""
     if running:
-        return f"Test run {group.run_count} is running: {_merge_run_words(view)}"
+        return _merge_run_words(view)
     if group.hold is not None:
-        return f"Held: {_MERGE_HOLD_WORDS[group.hold.reason]}. Waits for {_MERGE_RELEASE_WORDS[group.hold.release]}"
+        return f"held, because {_MERGE_HOLD_WORDS[group.hold.reason]}. Waits for {_MERGE_RELEASE_WORDS[group.hold.release]}"
     if (stop := line.stops.get(group.group_id)) is not None:
         return _merge_stop_words(stop)
     if line.bump:
-        return f"Waits for the bump of {line.bump} to merge first"
+        return f"waits for the bump of {line.bump} to merge first"
     if line.running_changes:
-        return f"Waits for the batch of {line.running_changes} changes"
-    return "Waits for the merge unit to start its next run" if group.run_count else "Waits for its first test run"
+        return f"waits for the merge group of {line.running_changes} changes to finish"
+    return f"waits for the merge unit to start test run {group.run_count + 1}" if group.run_count else "waits for its first test run"
 
 
 def _merge_group_wait_row(key: str, group: MergeGroup, state: str) -> _WaitingMergeGroup:
     """A claimed merge group waits as one row: its progress, then its state, timed from the time in its group ID."""
-    sent_back = f", {group['sent_back']} sent back" if group["sent_back"] else ""
-    name = f"Merge batch of {group['changes']} changes: {group['merged']} merged{sent_back}, {group['pending']} wait"
-    since = datetime.strptime(key[2:17], "%Y%m%dT%H%M%S").replace(tzinfo=UTC).timestamp()
+    # nate via dwight, Dec 12 (List 2696): the row holds one short line; the hover holds the detail.
+    name = f"Merge group: {group['changes']} changes"
+    since = group["since"]
     return {**process_row_labels(ProcessName(name)), "key": f"land-group:{key}",
             "item": admission_records.MISSING_ITEM, "showrunner": "", "unit": "", "pid": 0, "detail": "",
             "need": 0.0, "since": since, "reason": state, "fits": False, "why": state, "machine_waits": [],
@@ -2263,8 +2279,9 @@ def _land_queue_views(merge_archive: MergeArchive) -> tuple[_LandGroups, list[Wa
     bump = land_queue.pending_bump() if claimed - running else None
     line = _MergeLine(_merge_group_stops() if claimed - running else {}, bump["label"] if bump is not None else "",
                       sum(views[key]["changes"] for key in running if key in views))
-    rows: list[WaitRow] = [_merge_group_wait_row(key, views[key], _merge_group_state(
-        visible[key], views[key], running=key in running, line=line)) for key in visible if key in claimed]
+    for key in views:
+        views[key]["now"] = _merge_group_state(visible[key], views[key], running=key in running, line=line)
+    rows: list[WaitRow] = [_merge_group_wait_row(key, views[key], views[key]["now"]) for key in visible if key in claimed]
     land_groups: _LandGroups = {identity: views.get(group_id, _LandMatch.GROUP_UNAVAILABLE)
                                 if group_id else _LandMatch.STANDALONE for identity, group_id in lands.items()}
     return land_groups, rows, finished

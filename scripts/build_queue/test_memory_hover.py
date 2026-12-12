@@ -252,18 +252,21 @@ class MemoryHoverTests(unittest.TestCase):
     def merge_step_tooltip(self, **group: object) -> list[object]:
         row = {"key": "merge-step", "kind": "mac-build", "machine": "mac", "name": "fixture: test all",
                "unit": "fixture", "repository": "hana", "used": 1.5, "started_at": 100, "read_at": 190,
-               "stage": {"kind": "MacBuilding"}, "merge_group": {"id": "g-fixture", "changes": 5, **group}}
+               "stage": {"kind": "MacBuilding"}, "merge_group": {"id": "g-fixture", "changes": 5, "repository": "the tools in ~/.claude",
+                                              "runner": "linus", "units": 2, "since": 100, "pending": 5, **group}}
         return cast(list[object], self.page_expression(
             "tooltipRows('row:merge-step', data).map(field => field.value)", {"read_at": 200, "walk": [row]}))
 
     def test_step_tooltip_shows_the_merge_group_size(self) -> None:
         fields = self.merge_step_tooltip(subset="g-fixture/s1", round=1, active=5, merged=0, sent_back=0, part="all")
-        self.assertIn("Merge group of 5 changes. This run tests all 5 together.", fields)
+        now = "test run 1 of all 5 changes together, to check that the 5 changes pass"
+        self.assertEqual(fields[:2], ["", "5, from 2 units"])
+        self.assertIn(now, self.merge_step_tooltip(subset="g-fixture/s1", round=1, active=5, merged=0, sent_back=0,
+                                                   part="all", now=now))
 
     def test_step_tooltip_shows_the_bisect_size_and_outcomes(self) -> None:
         fields = self.merge_step_tooltip(subset="g-fixture/s4", round=3, active=2, merged=1, sent_back=1, part="search")
-        self.assertIn("Merge group of 5 changes: 1 merged, 1 sent back. "
-                      + "This run tests 2 of the other 3 to find the change that fails.", fields)
+        self.assertEqual(fields[1:5], ["5, from 2 units", "1", "1", "5"])
 
     def test_build_limits_move_names_and_wait_reasons_to_hover(self) -> None:
         wait = limits_view.WaitGroup(limits_view.WaitWords("1 run waits for space.", "{count} runs wait for space."),
