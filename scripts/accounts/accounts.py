@@ -9725,7 +9725,7 @@ class SessionModelReader:
 
     def __init__(self, recorder: WorkerModelRecorder | None = None) -> None:
         self._codex_catalogs: dict[Path, dict[str, set[str]]] = {}
-        self._recorder = recorder
+        self._recorder: WorkerModelRecorder | None = recorder
 
     @cached_property
     def _saved_worker_models(self) -> dict[WorkerModelKey, ObservedSessionModel]:
