@@ -31,7 +31,7 @@ from scripts.review_links.test_staff_names import without_role_colors
 from scripts.lib import atomic_file, conf, file_lock, process_start
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.message import review_hold, send_result
+from scripts.message import review_hold, roster, send_result
 from scripts.notify import review
 from scripts.production import delivery_state, goal, staff, the_list, unrouted_alert
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
@@ -4619,6 +4619,88 @@ function refreshImages() {
         attempt, = saved["attempts"].values()
         self.assertEqual(attempt["confirmed"], [producer.id])
         self.assertIn("feedback_at", image_store.read_record(images.images_root(self.root) / record["id"]))
+
+    def picture_worker(self) -> tuple[staff.StaffRow, roster.RosterEntry]:
+        worker = fixture_member("worker", name="shot-worker", parent=self.owner_id())
+        self.assertNotIsInstance(worker.exited, staff.Exited)
+        entry = roster.RosterEntry(
+            "natedev", "codex", "worker", worker.name, "closed", roster.CannotReceiveMessages("closed"),
+            str(self.temporary), roster.NoShowrunner(), roster.NoDirector(), roster.NotAWorker(),
+            thread=roster.CodexThread(worker.current_session), worker_closure=roster.WorkerClosure.CONFIRMED)
+        return worker, entry
+
+    def test_closed_picture_owner_routes_feedback_to_the_item_producer(self) -> None:
+        worker, entry = self.picture_worker()
+        _, producer, item = self.list_item()
+        record = images.register(self.shot, "Check the header", worker.id, "Phase check", list_item=item.id)
+
+        def deliver(recipient: str, sender: str, message: str, **delivery: str) -> None:
+            if recipient == f"session:{worker.current_session}":
+                raise change_page.FinalSendFailure(roster.cannot_receive_message_text(entry))
+            self.capture(recipient, sender, message, **delivery)
+
+        with (patch.object(roster, "roster", return_value=roster.Roster([entry], [])),
+              patch.object(change_page, "send_message", side_effect=deliver)):
+            status, _, response = self.http("POST", images.PAGE_PATH, self.feedback_body(record, "Keep the header."))
+        self.assertEqual(status, 200, response)
+        (recipient, _, message), = self.sent
+        self.assertEqual(recipient, f"session:{producer.current_session}")
+        self.assertIn("Keep the header.", message)
+        self.assertIn("Mockups sent this feedback to you because a recipient is unavailable.", message)
+        self.assertIn("shot-worker is unavailable (closed).", message)
+        self.assertNotIn(f'data-image="{record["id"]}"'.encode(), self.http("GET", images.PAGE_PATH)[2])
+
+    def test_recovery_routes_saved_answers_from_a_closed_picture_owner(self) -> None:
+        worker, entry = self.picture_worker()
+        _, producer, item = self.list_item()
+        first = images.register(self.shot, "Check the header", worker.id, "Phase check", list_item=item.id)
+        second = images.register(self.shot, "Check the border", worker.id, "Phase check", list_item=item.id)
+        attempts = ((first, "Keep the header.", "feedback"), (first, "Use the shorter title.", "feedback"),
+                    (second, "", "approved"))
+        directory = images.images_root(self.root)
+
+        def deliver(recipient: str, sender: str, message: str, **delivery: str) -> None:
+            if recipient == f"session:{worker.current_session}":
+                raise change_page.FinalSendFailure(roster.cannot_receive_message_text(entry))
+            self.capture(recipient, sender, message, **delivery)
+
+        open_entry = replace(entry, status="running; pane 5", reach=roster.Messageable(f"codex:{worker.current_session}"),
+                             worker_closure=roster.WorkerClosure.UNCONFIRMED)
+        with (patch.object(roster, "roster", return_value=roster.Roster([open_entry], [])),
+              patch.object(change_page, "send_message", side_effect=deliver)):
+            for record, words, action in attempts:
+                status, _, response = self.http("POST", images.PAGE_PATH, self.feedback_body(record, words, action))
+                self.assertEqual(status, 503, response)
+        saved_messages: list[str] = []
+        for record in (first, second):
+            saved = image_store.read_answers(directory, record["id"])
+            self.assertTrue(saved["attempts"])
+            for attempt in saved["attempts"].values():
+                self.assertEqual(attempt["recipients"], [worker.id, producer.id])
+                self.assertEqual(attempt["confirmed"], [producer.id])
+                saved_messages.append(attempt["message"])
+        self.assertEqual(len(self.sent), 3)
+        self.sent.clear()
+
+        with (patch.object(roster, "roster", return_value=roster.Roster([entry], [])),
+              patch.object(change_page, "send_message", side_effect=deliver)):
+            self.recover_mockups_feedback()
+            self.recover_mockups_feedback()
+
+        self.assertEqual(len(self.sent), 3)
+        for recipient, _, message in self.sent:
+            self.assertEqual(recipient, f"session:{producer.current_session}")
+            self.assertIn("shot-worker is unavailable (closed).", message)
+        self.assertCountEqual([message.partition("\n\nMockups sent this feedback")[0]
+                               for _, _, message in self.sent], saved_messages)
+        page = self.http("GET", images.PAGE_PATH)[2]
+        for record in (first, second):
+            saved = image_store.read_answers(directory, record["id"])
+            for attempt in saved["attempts"].values():
+                self.assertEqual(attempt["recipients"], [producer.id])
+                self.assertEqual(attempt["confirmed"], [producer.id])
+            self.assertIn("feedback_at", image_store.read_record(directory / record["id"]))
+            self.assertNotIn(f'data-image="{record["id"]}"'.encode(), page)
 
     def test_recovery_delays_each_attempt_and_continues_after_an_exception(self) -> None:
         first, second = self.register("First screen"), self.register("Second screen")

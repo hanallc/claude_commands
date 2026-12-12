@@ -1270,6 +1270,24 @@ class UnavailableImageRecipient:
     reason: str
 
 
+def _legacy_image_delivery_address(members: staff.StaffSnapshot, row: staff.StaffRow
+                                   ) -> ImageDeliveryAddress | UnavailableImageRecipient:
+    if isinstance(row.exited, staff.Exited):
+        return UnavailableImageRecipient(f"{row.name} has stopped.")
+    address = f"session:{row.current_session}"
+    if row.kind == "worker":
+        from scripts.message import roster, send
+
+        participants = roster.MessageParticipants(frozenset({row.current_session}))
+        observed = roster.roster(os.environ, roster.ThisMachine(), membership=members, participants=participants)
+        matches = send.matching_recipients(address, send.LocalThenPeer(), observed, membership=members)
+        if isinstance(matches, send.RecipientMatches) and len(matches.entries) == 1:
+            entry = matches.entries[0]
+            if roster.is_closed_or_stopped_worker(entry):
+                return UnavailableImageRecipient(f"{row.name} is unavailable ({entry.status}).")
+    return ImageDeliveryAddress(address)
+
+
 def _image_delivery_address(members: staff.StaffSnapshot, recipient: staff.StaffId, key: str,
                             *, waiting: bool) -> ImageDeliveryAddress | UnavailableImageRecipient:
     if recipient == MOCKUPS_UNIT:
@@ -1281,9 +1299,7 @@ def _image_delivery_address(members: staff.StaffSnapshot, recipient: staff.Staff
         members = staff.authority_snapshot()
     owner = page_frame.console_owner(members, recipient)
     if isinstance(owner, staff.LegacyOwner):
-        if isinstance(owner.row.exited, staff.Exited):
-            return UnavailableImageRecipient(f"{row.name} has stopped.")
-        return ImageDeliveryAddress(f"session:{owner.row.current_session}")
+        return _legacy_image_delivery_address(members, owner.row)
     if (isinstance(owner, staff.StaffOwner)
             or not waiting and isinstance(owner, (staff.OwnerFenced, staff.OwnerStopped))
             and staff.delivery_recorded(recipient, key)):

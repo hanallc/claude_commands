@@ -4544,9 +4544,7 @@ def _matched_recipient(
 def _closed_codex_worker(entry: roster.RosterEntry) -> bool:
     from scripts.message import roster
 
-    return (entry.role == "worker" and isinstance(entry.thread, roster.CodexThread)
-            and isinstance(entry.reach, roster.CannotReceiveMessages)
-            and (entry.status == "closed" or entry.status.startswith("stopped; pane ")))
+    return isinstance(entry.thread, roster.CodexThread) and roster.is_closed_or_stopped_worker(entry)
 
 
 @overload
