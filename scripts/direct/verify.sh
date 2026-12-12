@@ -93,6 +93,8 @@
 # A run that a signal or a hold stop ends saves no pass.
 # Test keys include configured result variables and each --env value.
 # Tests use fixed terminal values from direct.conf on every target.
+# workspace.metadata.dev.claude_checkout names a variable that gets a ~/.claude
+# checkout for the tests of its listed packages, at the commit of verify.sh.
 # --no-cache ignores saved results. A pin to a named target also ignores them.
 # End help.
 #
@@ -714,6 +716,40 @@ verify_scripts_git() (
     export GIT_OPTIONAL_LOCKS=0
     git "$@"
 )
+
+CLAUDE_CHECKOUT_KEY=""
+
+# Export the ~/.claude checkout that workspace.metadata.dev.claude_checkout names for the
+# tests of its packages. A pinned run copies scripts and config of the pinned commit into
+# the pin, so the tests read the ~/.claude commit that runs verify.sh. A value from the
+# caller stays. A checkout that is not a pinned commit can change, so no pass is reused.
+set_claude_checkout() {
+    local words=() variable package selected=0 checkout
+    [[ "$CMD" == test || "$CMD" == final ]] || return 0
+    read -r -a words <<< "${VERIFY_CLAUDE_CHECKOUT:-}"
+    (( ${#words[@]} )) || return 0
+    variable=${words[0]}
+    for package in "${words[@]:1}"; do
+        if [[ -z "$VERIFY_PACKAGE" || "$VERIFY_PACKAGE" == "$package" ]]; then selected=1; fi
+    done
+    (( selected )) || return 0
+    CLAUDE_CHECKOUT_KEY="unpinned:$$:$RANDOM"
+    [[ -z "${!variable+set}" ]] || return 0
+    checkout="${VERIFY_START_DIR%/*/*}"
+    if [[ -n "${VERIFY_SCRIPT_PIN:-}" ]]; then
+        checkout="$VERIFY_SCRIPT_PIN/claude-checkout"
+        if ! mkdir -- "$checkout" || ! (
+            set -o pipefail
+            verify_scripts_git -C "$VERIFY_SCRIPT_REPO" archive "$VERIFY_SCRIPT_COMMIT" scripts config |
+                tar -mxf - -C "$checkout"
+        ); then
+            printf 'verify.sh: cannot copy the ~/.claude checkout for %s\n' "$variable" >&2
+            return 1
+        fi
+        CLAUDE_CHECKOUT_KEY="$VERIFY_SCRIPT_COMMIT"
+    fi
+    export "$variable=$checkout"
+}
 
 pin_verify_scripts() {
     local repo commit status parent run created name
@@ -2464,6 +2500,7 @@ if [[ "$CMD" == test || "$CMD" == final ]]; then
         IFS= read -r VERIFY_RESULT_ENV_NAMES || true
         IFS= read -r VERIFY_RESULT_ENV_PREFIXES || true
         IFS= read -r VERIFY_TEST_FIXED_ENV || true
+        IFS= read -r VERIFY_CLAUDE_CHECKOUT || true
     } <<< "${VERIFY_SETUP#*$'\n'}"
     for VERIFY_ENV_ENTRY in "${VERIFY_CALL_ENVIRONMENT[@]}"; do
         VERIFY_ENV_NAME=${VERIFY_ENV_ENTRY%%=*}
@@ -2484,6 +2521,8 @@ if [[ "$CMD" == test ]]; then
     for VERIFY_ENV_ENTRY in ${VERIFY_TEST_ENVIRONMENT[@]+"${VERIFY_TEST_ENVIRONMENT[@]}"}; do export "$VERIFY_ENV_ENTRY"; done
 fi
 unset VERIFY_CALL_ENVIRONMENT VERIFY_ENV_ENTRY VERIFY_SETUP
+set_claude_checkout || exit 2
+unset VERIFY_CLAUDE_CHECKOUT
 if [[ "$LOCAL_ONLY" -eq 1 ]]; then
     export BUILDLOG_LOCAL_REASON="$LOCAL_REASON"
 else
@@ -2901,6 +2940,7 @@ tree_key() {
         for name in ${VERIFY_USER_ENVIRONMENT[@]+"${VERIFY_USER_ENVIRONMENT[@]}"}; do
             words+=(--env "${name%%=*}")
         done
+        if [[ -n "${CLAUDE_CHECKOUT_KEY:-}" ]]; then words+=(--claude-checkout "$CLAUDE_CHECKOUT_KEY"); fi
         # Keyed on the package's own build, read from the call's metadata.
         if [[ -n "${ARGS[0]}" ]]; then scope=(--package "${ARGS[0]}"); fi
     fi
