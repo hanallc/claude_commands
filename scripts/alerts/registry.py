@@ -254,7 +254,7 @@ SECTIONS: tuple[Section, ...] = (
     Section("Disk", (
         Alert(DISKS_REPORT_ALERT, "Disks size report missing", "No valid report arrives after the wait",
               (_seconds("disks", DISKS_REPORT_GRACE_KEY),), "Alerts", _fixed("Once per outage"),
-              DISKS_REPORT_CLEARS, "cargo-tonnage", switch=Switch.ALWAYS),
+              DISKS_REPORT_CLEARS, "scripts/disks/report_health.py", switch=Switch.ALWAYS),
         Alert(10, "Disk floor", "Free space is below the phone line after a sweep",
               (Setting("lint", "sweep_phone_floor_gib", Unit.GIB), Setting("lint", "sweep_free_floor_percent", Unit.PERCENT)),
               LinuxAlias(after=" · Phone"), _fixed("Once per crossing"), "Space above floor", SWEEP),
