@@ -102,7 +102,7 @@ class AlertsPageTests(unittest.TestCase):
         body = alerts_page.render(5_000.0).decode()
         self.assertIn('data-state="red"', self.row(body, number))
         self.assertIn('<a href="/console/?page=disks&amp;at.disks=%2Fdisks%2Fdisks.html%23disks-repair" '
-                      'target="_top">Open the Disks repair steps</a>', body)
+                      + 'target="_top">Open the Disks repair steps</a>', body)
         active.clear(number)
         body = alerts_page.render(5_000.0).decode()
         self.assertIn('data-state="green"', self.row(body, number))

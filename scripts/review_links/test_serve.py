@@ -14813,7 +14813,7 @@ addEventListener('DOMContentLoaded', async () => {
         path = self.root.parent / "tonnage.json"
         _ = write_config_fixture(conf.path("disks"),
                                  f"output_folder={self.root / 'disks'}\ntonnage_file={path}\n"
-                                 f"{registry.DISKS_REPORT_GRACE_KEY}=60\n")
+                                 + f"{registry.DISKS_REPORT_GRACE_KEY}=60\n")
         report = measure.read_report(FIXTURES / "ready.json")
         _ = path.write_text(json.dumps(report))
         url = "/disks/sizes.json"
