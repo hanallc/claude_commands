@@ -1292,6 +1292,8 @@ A group skips checkpoints with live bump claims.
 `claim-group` selects compatible approved rows in line order by destination, branch, and policy.
 A merge run for one destination claims the first eligible rows of its own destination and branch.
 A row of another destination ahead of them holds none of them.
+A group claims at most `group_max_rows` rows (`config/merge_groups.conf`). The rows after the cap wait in the line for the next group.
+A red row splits the whole group, so a smaller group costs less time for each red row.
 A claim waits only for an unfinished group of its own destination and branch.
 Before it takes the queue lock, the queue fetches each unit branch whose commit the merge checkout lacks.
 Each fetch has the configured git step deadline. A failed fetch refuses only that row.

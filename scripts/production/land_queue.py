@@ -899,7 +899,9 @@ def claim_group(*, retry_filing: RetryFiling | None = None, destination: tuple[s
         # Each destination claims its own first eligible rows; a row of another destination holds none of them.
         candidates = [(row, claim) for row, claim in eligible if destination is None or _target(row)[:2] == destination]
         target = _target(candidates[0][0]) if candidates else ("", "", "")
-        rows = [(row, claim) for row, claim in candidates if _target(row) == target]
+        # A red row splits the whole group, so a smaller group costs less per red row. The rows after the cap
+        # stay in the line for the next group (List 2467).
+        rows = [(row, claim) for row, claim in candidates if _target(row) == target][:_group_max_rows()]
         selected: set[BatchCommit] = {claim.entry.row for _, claim in rows} if destination == target[:2] else set()
         # A requested row that fails its own check stays in the line with its reason. It holds no other row.
         refused = tuple(refusals[request] for request in requested if request not in selected and request in refusals)
@@ -932,6 +934,13 @@ def claim_group(*, retry_filing: RetryFiling | None = None, destination: tuple[s
         groups[group.group_id] = group
         _reconcile(items, groups)
         return Claim(group.group_id, batch, production, refused)
+
+
+def _group_max_rows() -> int:
+    """Read the most rows that one merge group claims."""
+    from scripts.lib import conf
+
+    return conf.read("merge_groups").value("group_max_rows", conf.positive_whole)
 
 
 def _bump_path() -> Path:

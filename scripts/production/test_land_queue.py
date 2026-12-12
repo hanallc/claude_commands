@@ -684,6 +684,18 @@ class LandQueueTests(unittest.TestCase):
         self.assertEqual([rows[label].get("claimed_by") for label in claimed], [group.group_id] * len(compatible))
         self.assertFalse(any(rows[label].get("claimed_by") for label in waiting))
 
+    def test_a_group_claims_at_most_group_max_rows_and_the_rest_wait_in_line(self) -> None:
+        self._private_list()
+        _ = write_config_fixture(self.root / "config" / "merge_groups.conf", "group_max_rows=2\n")
+        labels = [f"unit-{number} l1" for number in range(1, 4)]
+        for number, label in enumerate(labels, start=1):
+            self._add_approved(label, str(number) * 40)
+
+        group = self._claim()
+        self.assertEqual([f"{member.row.unit} {member.row.phase}" for member in group.members], labels[:2])
+        rows = self._rows()
+        self.assertEqual([rows[label].get("claimed_by") for label in labels], [group.group_id, group.group_id, ""])
+
     def test_approved_bump_behind_a_compatible_row_runs_alone(self) -> None:
         self._private_list()
         self._add_approved("ordinary l1", "a" * 40)
