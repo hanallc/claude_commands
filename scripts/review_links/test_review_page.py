@@ -6341,10 +6341,10 @@ frame.src=PLACE;
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_loads_the_new_card_before_or_after_the_index(self) -> None:
         self.use_legacy_change_index()
-        _ = self.legacy_investigation()
+        _ = self.legacy_investigation(kind=InvestigationKind.BUG)
         items = review_items.read(self.root)
-        # List 2412: a question card has no Later, so the first card is an investigation.
-        first = next(item for item in items if item.type == review_items.ReviewType.INVESTIGATION)
+        # Use a Bug card to exercise Later on Review.
+        first = next(item for item in items if item.type == review_items.ReviewType.BUG)
         change = next(item for item in items if item.type == review_items.ReviewType.CHANGE)
         records = [replace(first, key='change-1'),
                    *(replace(change, key=f'change-{number}', id=f'C{number}') for number in range(2, 5))]
@@ -14403,8 +14403,7 @@ void fetch('/results',{method:'POST',body:JSON.stringify(hidden && review.datase
             if isinstance(exchange.answer, list_exchange.ExchangeAnswer)
         ]
         self.assertEqual(confirmed_answers, [filed.answer])
-        # List 2412: a question has no Later, so the Later menu checks use this open investigation.
-        _ = self.legacy_investigation()
+        _ = self.legacy_investigation(kind=InvestigationKind.BUG)
         snapshot = review_page.build_snapshot(self.root)
         source = browser_pages(snapshot, ('open',), track_refresh=True)['open']
         setup = r"""<script>
@@ -14574,9 +14573,8 @@ window.fetch=async(_url,options={})=>{
   legacy.remove();
 
   if(innerWidth<960) check(getComputedStyle(shown()[0]).display==='block','phone rows are cards');
-  // List 2412: the Later menu checks use the open investigation that the fixture adds.
   document.querySelector('[data-filter-row="type"] [data-filter-value="all"]').click();choose('list-search','','input');
-  const laterRow=shown().find(row=>row.dataset.type==='investigation');
+  const laterRow=shown().find(row=>row.dataset.type==='bug' && row.dataset.state==='Open');
   laterRow.querySelector('.list-toggle').click();await readyReviewCard(laterRow);
   const laterCount=Number(document.querySelector('[data-filter-row="show"] [data-filter-value="open"] b').textContent);
   const laterToggle=recordDetails(laterRow).querySelector('[data-later-toggle]'),laterMenu=recordDetails(laterRow).querySelector('[data-later-menu]');
@@ -14664,12 +14662,12 @@ window.fetch=async(_url,options={})=>{
   refreshed=nextSaveRefresh();laterResponse.save();await refreshed;
   check(window.posts.at(-1).get('outcome')==='later' && window.posts.at(-1).get('later')==='2026-11-30T14:00:00.000Z',
     'The first click sends the deadline for the new day');
-  check(laterRow.hidden,'Later removes the investigation from the page');
-  check(document.querySelector('[data-filter-row="show"] [data-filter-value="open"] b').textContent===String(laterCount-1),'Later removes the investigation from the filtered count');
+  check(laterRow.hidden,'Later removes the Bug from the page');
+  check(document.querySelector('[data-filter-row="show"] [data-filter-value="open"] b').textContent===String(laterCount-1),'Later removes the Bug from the filtered count');
   const nativeNow=Date.now;Date.now=()=>new Date('2099-01-01T09:00').getTime()+1000;
   await showReview();
   let returned=rows().find(row=>row.dataset.key===laterRow.dataset.key);
-  check(!returned.hidden && returned.dataset.state==='Open','Later returns the investigation with its original state');
+  check(!returned.hidden && returned.dataset.state==='Open','Later returns the Bug with its original state');
   Date.now=nativeNow;
   returned.querySelector('.list-toggle').click();await readyReviewCard(returned);
   const answerForm=recordDetails(returned).querySelector('form');
@@ -14734,7 +14732,7 @@ window.fetch=async(_url,options={})=>{
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_later_focus_moves_to_the_calendar_when_previous_month_disables(self) -> None:
-        _ = self.legacy_investigation()
+        _ = self.legacy_investigation(kind=InvestigationKind.BUG)
         with patch.dict(os.environ, {'USER_ZONE': 'UTC'}):
             source = browser_markup(self.root)
         setup = r"""<script>
@@ -14745,7 +14743,7 @@ Date.now=()=>Date.parse('2026-11-30T15:00:00Z');
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
  try{
-  const row=document.querySelector('[data-type="investigation"]');
+  const row=document.querySelector('[data-type="bug"]');
   row.querySelector('.list-toggle').click();
   const form=await readyReviewCard(row);
   form.querySelector('[data-later-toggle]').click();
@@ -14775,7 +14773,7 @@ Date.now=()=>Date.parse('2026-11-30T15:00:00Z');
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_later_time_displays_and_saves_24_hour_time(self) -> None:
-        _ = self.legacy_investigation()
+        _ = self.legacy_investigation(kind=InvestigationKind.BUG)
         with patch.dict(os.environ, {'USER_ZONE': 'UTC'}):
             source = browser_markup(self.root)
         setup = r"""<script>
@@ -14791,7 +14789,7 @@ window.fetch=async(_url,options={})=>{
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
  try{
-  const row=document.querySelector('[data-type="investigation"]');
+  const row=document.querySelector('[data-type="bug"]');
   row.querySelector('.list-toggle').click();await readyReviewCard(row);
   const form=recordDetails(row).querySelector('form');
   const field=form.querySelector('[data-later-time]'),save=form.querySelector('[value="later"]');
@@ -14847,7 +14845,7 @@ window.fetch=async(_url,options={})=>{
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_later_retains_drafts_and_resolves_daylight_saving_times(self) -> None:
-        _ = self.legacy_investigation()
+        _ = self.legacy_investigation(kind=InvestigationKind.BUG)
         with patch.dict(os.environ, {'USER_ZONE': 'America/New_York'}):
             source = browser_markup(self.root)
         setup = r"""<script>
@@ -14867,14 +14865,14 @@ Date.now=()=>Date.parse(SCENARIO==='gap' ? '2027-03-13T15:00:00Z' :
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
  const flush=()=>new Promise(resolve=>nativeTimeout(resolve,60));
- const form=()=>recordDetails(document.querySelector('[data-type="investigation"]')).querySelector('[data-review-form]');
+ const form=()=>recordDetails(document.querySelector('[data-type="bug"]')).querySelector('[data-review-form]');
  const open=()=>{form().querySelector('[data-later-toggle]').click();form().querySelector('[data-later-choose]').click();};
  const close=()=>form().querySelector('[data-later-grid] [tabindex="0"]')
   .dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
  const time=value=>{const field=form().querySelector('[data-later-time]');field.value=value;field.dispatchEvent(new Event('input',{bubbles:true}));};
  const selected=()=>form().querySelector('[role=grid] [aria-selected="true"]')?.dataset.date;
  try{
-  const question=document.querySelector('[data-type="investigation"]');question.querySelector('.list-toggle').click();await readyReviewCard(question);
+  const row=document.querySelector('[data-type="bug"]');row.querySelector('.list-toggle').click();await readyReviewCard(row);
   check(document.querySelector('[data-review]').dataset.zone==='America/New_York','the fixture sets America/New_York');
   if(SCENARIO==='draft'){
    open();
@@ -14886,7 +14884,7 @@ Date.now=()=>Date.parse(SCENARIO==='gap' ? '2027-03-13T15:00:00Z' :
    const restored=form().elements.later.value;
    close();
    dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));await flush();await flush();
-   await readyReviewCard(document.querySelector('[data-type="investigation"]'));
+   await readyReviewCard(document.querySelector('[data-type="bug"]'));
    check(form().elements.later.value===restored,'F004: refresh restores the Later draft');
    open();
    check(form().elements.later.value===restored && selected()===restored.slice(0,10) &&
@@ -14919,7 +14917,7 @@ Date.now=()=>Date.parse(SCENARIO==='gap' ? '2027-03-13T15:00:00Z' :
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_later_chooser_validates_restored_drafts(self) -> None:
-        _ = self.legacy_investigation()
+        _ = self.legacy_investigation(kind=InvestigationKind.BUG)
         with patch.dict(os.environ, {'USER_ZONE': 'UTC'}):
             source = browser_markup(self.root)
         setup = r"""<script>
@@ -14931,7 +14929,7 @@ window.fetch=async()=>({headers:new Headers(),ok:true,text:async()=>MARKUP});
         probe = r"""<script>
 (async()=>{
  const failures=[],errors=[],check=(ok,label)=>{if(!ok) failures.push(label);};
- const row=()=>document.querySelector('[data-type="investigation"]');
+ const row=()=>document.querySelector('[data-type="bug"]');
  addEventListener('error',event=>errors.push(event.error?.name || event.message));
  try{
   row().querySelector('.list-toggle').click();await readyReviewCard(row());
