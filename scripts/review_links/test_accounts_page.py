@@ -7398,12 +7398,14 @@ window.fetch=async(path,options)=>{
             for seconds in (15, 37):
                 with self.subTest(refresh_seconds=seconds):
                     _ = write_config_fixture(settings, f"page_refresh_seconds={seconds}\naccounts_move_refresh_seconds=3\n")
+                    claude_home = Path(temporary) / ".claude-fixture"
+                    source = accounts.AccountsPageUsage(agent_accounts.ClaudeConfigHome(
+                        claude_home, agent_accounts.ClaudeConfigLayout.EXPLICIT))
                     with (patch.object(accounts, "read_status", return_value=reading) as status,
-                          patch.dict(os.environ, {"CONF_DIR": temporary, "USER_ZONE": "UTC"})):
+                          patch.dict(os.environ, {"CONF_DIR": temporary, "USER_ZONE": "UTC",
+                                                  "CLAUDE_CONFIG_DIR": str(claude_home)})):
                         page = accounts_page.page().decode()
-                    source: object = status.call_args.kwargs["source"]  # pyright: ignore[reportAny]
-                    self.assertIsInstance(source, accounts.StoredUsageOnly)
-                    status.assert_called_once_with(source=accounts.AccountsPageUsage(), include_models=True,
+                    status.assert_called_once_with(source=source, include_models=True,
                                                    include_upcoming_move_lines=False, account_config=ANY)
                     self.assertIn("<div data-accounts>", page)
                     self.assertIn(console_theme.CSS, page)
