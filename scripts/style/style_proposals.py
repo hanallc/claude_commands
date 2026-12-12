@@ -823,7 +823,7 @@ def file_decision(writer: DecisionWriter, key: DecisionKey, items: tuple[style_l
 
 
 def file_proposals(ledger: style_ledger.Ledger, proposals: Path, parent: str) -> FilingResult:
-    with ledger.on_demand_tip_facts():
+    with ledger.on_demand_tip_facts(limit_trees=True):
         return _file_proposals(ledger, proposals, parent)
 
 

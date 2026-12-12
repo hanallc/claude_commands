@@ -95,8 +95,8 @@ ProcessedTipReason = Literal["linted", "own hand-off"]
 # How long every ledger connection waits for another writer's lock before it fails.
 BUSY_TIMEOUT_SECONDS = 30
 # Limit the source proofs held during a file step.
-FOLLOW_BATCH_SIZE = 64
-FOLLOW_SOURCE_FILES = 8
+FOLLOW_BATCH_SIZE = 32
+FOLLOW_SOURCE_FILES = 4
 FOLLOW_ITEM_FILES = 128
 FOLLOW_BODY_CHECKS = 4096
 FOLLOW_BUILT_TREES = 4
@@ -2406,7 +2406,8 @@ def _tip(repo: Path, commit: str, *,
         if config in blobs:
             ignored.extend(_ignored_paths(_table(tomllib.loads(contents[config]))))
     files = tuple(sorted(path for path in blobs if path.endswith(".rs") and not _is_ignored(path, tuple(ignored))))
-    read_objects = (commit, tree, *(entry.object for entry in inventory.values() if entry.kind == "tree"), *inputs.values())
+    read_objects = (commit, tree, *(sys.intern(entry.object) for entry in inventory.values() if entry.kind == "tree"),
+                    *(sys.intern(blob) for blob in inputs.values()))
     return RepositoryTip(commit, tree, blobs, directories, files, entries, read_objects)
 
 
@@ -3300,7 +3301,7 @@ class Ledger:
         self.git_cache: GitReadCache | NoGitReadCache = git_cache
         self._rule_checkouts: list[Path] = []
         self._loaded_catalog: tuple[Rule, ...] | UnloadedRuleCatalog = UnloadedRuleCatalog()
-        self._tips: dict[str, RepositoryTip] = {}
+        self._tips: OrderedDict[str, RepositoryTip] = OrderedDict()
         self._fingerprints: dict[tuple[str, CellInputScope, str], str] = {}
         self._inputs: dict[tuple[str, CellInputScope, str], dict[str, TreeEntry]] = {}
         self._rust_codes: dict[str, RustCode | NotTokenized] = {}
@@ -3315,6 +3316,7 @@ class Ledger:
         self.crate_root_folders: dict[PurePosixPath, bool] = {}
         self._reader_prepared_commits: set[str] = set()
         self._tip_facts: TipFacts = TipFacts.PREPARE
+        self._limit_tip_cache: bool = False
         self._withdrawing_superseded: bool = False
         self._reader_name_sites: dict[str, tuple[declarations.NameSites | declarations.UnreadableBody, ...]] = {}
         self._ancestors: dict[tuple[str, str], bool] = {}
@@ -3578,14 +3580,17 @@ class Ledger:
         return self._tip(self.synced_commit())
 
     @contextmanager
-    def on_demand_tip_facts(self) -> Generator[None]:
+    def on_demand_tip_facts(self, *, limit_trees: bool = False) -> Generator[None]:
         """Read facts only when a source proof needs them."""
         previous = self._tip_facts
+        previous_limit = self._limit_tip_cache
         self._tip_facts = TipFacts.ON_DEMAND
+        self._limit_tip_cache = previous_limit or limit_trees
         try:
             yield
         finally:
             self._tip_facts = previous
+            self._limit_tip_cache = previous_limit
 
     def _tip(self, commit: str, *, facts: TipFacts = TipFacts.PREPARE) -> RepositoryTip:
         # Only full object names are immutable; resolve branch names before either cache.
@@ -3598,6 +3603,10 @@ class Ledger:
                 self._tips[commit] = (_tip(self.repo, commit, reader_source=self._reader_source) if self._reader_source == style_config.ReaderSource.RUST
                                       else _read_tip(self.repo, commit))
             tip = self._tips[commit]
+            if self._limit_tip_cache:
+                self._tips.move_to_end(commit)
+                while len(self._tips) > FOLLOW_BUILT_TREES:
+                    _ = self._tips.popitem(last=False)
         if (facts == self._tip_facts == TipFacts.PREPARE and self.reader_source == style_config.ReaderSource.RUST
                 and not self._withdrawing_superseded
                 and tip.commit not in self._reader_prepared_commits):
@@ -3857,6 +3866,7 @@ class Ledger:
             return members
         stored = self._finding_results().group_members(name)
         if not isinstance(stored, UnstoredFact):
+            stored = tuple(sys.intern(member) for member in stored)
             self._object_groups[name] = stored
         return stored
 
@@ -7628,7 +7638,7 @@ class Ledger:
         key = (commit, tip)
         if key not in self._changed_paths:
             changed = _git(self.repo, "diff", "--no-renames", "--name-only", "-z", commit, tip)
-            self._changed_paths[key] = frozenset(path for path in changed.split("\0") if path)
+            self._changed_paths[key] = frozenset(sys.intern(path) for path in changed.split("\0") if path)
         return self._changed_paths[key]
 
     def files_naming(self, tip: str, name: str, pathspecs: tuple[str, ...] = ("*.rs",)) -> tuple[str, ...]:
@@ -9871,6 +9881,8 @@ class Ledger:
                 self._follow_bodies.clear()
                 self._follow_body_bytes = 0
                 self._quiet_follow_inputs.clear()
+                if self._limit_tip_cache:
+                    self._changed_paths.clear()
                 self._clear_site_proofs()
                 self._built_rename_evidence = {commit: evidence for commit, evidence in self._built_rename_evidence.items()
                                                if commit in self._built_rename_objects}
