@@ -78,4 +78,4 @@ Each phase keeps today's guard on a fact until a field replaces it, so no phase 
 | A | `asked` on the wire; clients set it; rows 1, 4 and 11 go; old requests read as none | 13:30 |
 | B | `facts`, `kind`, `reservation`, `aws_only`; rows 5, 7, 8, 9, 15-18 | 18:30 |
 | C1 | producer ask and `refuse-machine` (built, Dec 12 13:50) | 14:30 |
-| C2 | candidates and selection in the service; rows 2, 3, 6, 10, 12-14 | 21:30 |
+| C2 | candidates and selection in the service; rows 2, 3, 6, 10, 12-14 (built, Dec 12 14:05) | 21:30 |

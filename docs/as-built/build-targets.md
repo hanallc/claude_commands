@@ -100,20 +100,16 @@ A Mac pin makes a Mac-only run. A natedev pin makes a local run with the reason 
 A pin to another machine pins the movable steps to that machine.
 `verify.sh` refuses `--mac`, `--local` and `--target` with one line: "You may not ask for a machine; only a producer can authorize a named machine."
 The configured default needs no proof.
-The client reads the configuration for the candidates. A caller's `CONF_DIR` can change that reading.
-The queue reads the step's fixed eligibility again from its own configuration, the same reading that each pass uses.
-A step on the configured order whose candidates leave out a machine that the queue allows names the machines it kept.
-A step whose candidates are only Hana GPU targets (`--gpu-targets`) is outside that reading and is the code's choice.
-A step with a repository path that is not an absolute folder is refused with one line: the queue cannot read its configuration.
-A reading that keeps a step on natedev holds only when the caller cannot write its inputs. The repository must be a configured repository.
-The command kind must be the kind of the command words (`cargo nextest`, `test`, `clippy`, `mend`, `check`, `doc`, `build`), a verb of the `verify.sh` call on the caller's process chain, or a hand made run (`hand_made.py` on the chain).
-Otherwise the step gets the same one-line refusal. A `--repo-root` of an unknown folder or a kind in `offload_exclude` from another caller proves nothing.
-A read error of the queue's own configuration files gives an empty reading or a read-failure exclusion (`state unreadable`, `mac_linux_settings_unreadable`). Neither keeps a step on natedev.
-A pin selection names its machine on any route (`offload.py --target`, a direct `offload.py` run). A Mac-only selection claims the `macos` fact on any route.
-A candidate with the caller's own settings file names its machine. A gate's AWS candidate keeps its settings file.
-The queue proves a pin selection itself in two cases. A Mac restart sends the episode again to the target of the queue's own assignment.
-A Mac copy (`copy_watch.py`) runs on the Mac target the same `cargo nextest run` words as a `cargo nextest` step of the caller's own run. The parent's profile words are left out. Another target or other words name the machine.
-`--kind final` keeps a step on natedev only when the `verify.sh` call on the caller's process chain has the verb `final`. Any other `--kind final` is the caller's claim and is refused.
+The queue builds the candidates and the selection of each step from the request fields and its own configuration (List 2760).
+The client's candidates, its selection and its settings files name no machine and are not read. A caller's `CONF_DIR` changes nothing.
+The `asked` field alone names a machine: one asked machine that is not natedev becomes the pin, and more asked machines keep only those candidates.
+The `facts` field gives the route: `macos` without a tree write makes a Mac-only selection, and a `LocalRequired` fact keeps the step on natedev.
+A step whose candidates are only Hana GPU targets (`--gpu-targets`) keeps the configured `gpu_test_targets`.
+A step with a repository path that is not an absolute folder is refused with one line: the queue cannot read its configuration. The command kind is required.
+A read error of the queue's configuration files refuses the step with one line: "The queue cannot read its configuration for this step".
+A Mac copy (`copy_watch.py`) runs on the Mac target the same `cargo nextest run` words as a live `cargo nextest` step of the caller's own run. The parent's profile words are left out.
+The queue pins that copy to the Mac and drops its local candidates. Any other copy is refused: "The queue cannot prove this copy".
+`offload.py --target` and a direct `offload.py` run send the machine in `asked`.
 The rule and its configuration reading run at the first send of an episode. A repeat send of the same bytes passes as the first send did.
 It keeps the route and candidates that the rule gave the first send, and it takes no permission again. The service saves the digest of the first send, so a reload keeps the check.
 A later configuration change cannot refuse a waiting step. A send with changed bytes is a new ask.
@@ -139,7 +135,8 @@ A held natedev sends the lint judgment to the Mac. The Mac fix pass judges the f
 `--gpu-targets` keeps the configured `gpu_test_targets`; a caller cannot name the GPU targets.
 Checkpoint gates and batch probes pass no target names; `copies.py gate-step` selects the configured default.
 A gate that does not request placement uses natedev.
-The gate uses `ANY_ELIGIBLE_TARGET` with the candidates in its requested list.
+The queue makes the gate's targets (`gate_targets.queue_gate_request`). `asked` gives the caller's targets; with none, the queue reads the enabled targets.
+The `aws_only` pin keeps only AWS. A `local-only` gate keeps natedev. A gate under its parent's reservation keeps no target.
 `GateTargets` records candidate names in registry order and reasons for excluded machines.
 The Builds page shows these reasons in the Because field.
 The AWS gate scaler uses its scaler registry entry.

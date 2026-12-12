@@ -3,9 +3,12 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from scripts.aws_target import gate_pin
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.build_queue import admission_protocol as wire, execution_identity, placement
 from scripts.build_queue.admission_client import OuterReservation, outer_reservation, placement_constraint_builder
+from scripts.build_queue.execution_identity import SourceIdentity
+from scripts.build_queue.placement import SubmittingSession
 from scripts.build_targets import target_config
 from scripts.direct.step_selection import Pinned
 from scripts.lib import build_folders, conf
@@ -21,8 +24,6 @@ TARGET_NOT_CONFIGURED = "the target is not configured"
 # List 2521: natedev and Mac Linux take Claude gates only while AWS is off. nate rejected the short form (Dec 9 15:30),
 # so the wait note keeps the text it had before the per-pass rule.
 AWS_FIRST_REASON = "AWS is on; natedev and Mac Linux take Claude gates only while AWS is off"
-# Dec 9: a gate asked before the queue applied AWS first kept this exclusion and had no natedev or Mac Linux candidate.
-KEPT_AWS_FIRST_REASON = "AWS is on; natedev and Mac Linux take Claude gates only while AWS is off"
 
 
 SSH_CONNECT_TIMEOUT_SECONDS = 8
@@ -82,58 +83,19 @@ def configured_scaler_gate(registry: conf.ConfigRead, name: str) -> placement.Pl
     raise conf.Unusable(f"The scaler {name} is absent from the target registry")
 
 
-def aws_first_holds(registry: conf.ConfigRead, targets: placement.GateTargets, scalers: Sequence[str]) -> bool:
-    """A Claude gate waits for AWS while one of its AWS targets is on (List 2521); a caller's own targets are kept."""
-    if targets.caller_supplied:
+def aws_first_holds(registry: conf.ConfigRead, asked: wire.AskedMachines | wire.NoAskedMachine,
+                    scalers: Sequence[str]) -> bool:
+    """A Claude gate waits for AWS while one of its AWS targets is on (List 2521); a gate that asked for machines keeps them.
+
+    The asked field alone says whether the caller chose the targets (List 2760).
+    """
+    if isinstance(asked, wire.AskedMachines):
         return False
     try:
         return any(isinstance(configured_scaler_gate(registry, name).eligibility, placement.AllowedHost)
                    for name in scalers)
     except conf.Unusable:
         return False
-
-
-def with_current_gate_targets(request: wire.PlacementRequest) -> wire.PlacementRequest:
-    """Give a gate asked before Dec 9 every target that its request left out for a switch.
-
-    A request asked while AWS was on lacks natedev and Mac Linux; one asked while AWS was off lacks AWS.
-    Each pass then reads the live switches, so the placement and the Because text never use a kept reading.
-    """
-    targets = request.identity.gate_targets
-    if targets is None or targets.caller_supplied:
-        return request
-    constraints = request.constraints
-    has_scaler = any(candidate.destination.provider == "scaler" for candidate in constraints.candidates)
-
-    def switch_reading(machine: str, reason: str) -> bool:
-        return reason == KEPT_AWS_FIRST_REASON or (machine == "aws" and reason in SWITCH_OFF_REASONS and not has_scaler)
-
-    kept = tuple(machine for machine, reason in targets.exclusions if switch_reading(machine, reason))
-    if not kept:
-        return request
-    present = {candidate.destination.target for candidate in constraints.candidates}
-    added: list[placement.PlacementCandidate] = []
-    builder = placement_constraint_builder()
-    names = list(targets.names)
-    try:
-        if "aws" in kept:
-            registry = conf.read("build_targets")
-            scalers = tuple(requested_scaler_candidate(registry, target) for target in
-                target_config.read_registered_targets(purpose=target_config.RegistryRead.PLACEMENT, configuration=registry)
-                if isinstance(target, target_config.ScalerTarget))
-            added.extend(scalers)
-            names[:0] = [candidate.destination.target for candidate in scalers]
-        for name in (machine for machine in kept if machine != "aws" and machine not in present):
-            fixed = builder(Path(constraints.repository), "", "final", constraints.command, constraints.session,
-                constraints.source_key, target_config.ANY_ELIGIBLE_TARGET, Pinned(name), writes_tree=False)
-            added.extend(candidate for candidate in fixed.candidates if candidate.destination.target == name)
-    except (OSError, conf.Unusable):
-        return request
-    selection = replace(targets, names=tuple(dict.fromkeys((*names, *(machine for machine in kept if machine != "aws")))),
-        exclusions=tuple(item for item in targets.exclusions if item[0] not in kept))
-    scalers_first = sorted((*constraints.candidates, *added), key=lambda candidate: candidate.destination.provider != "scaler")
-    return replace(request, constraints=replace(constraints, candidates=tuple(scalers_first)),
-                   identity=replace(request.identity, gate_targets=selection))
 
 
 def natedev_only_flag(command: tuple[str, ...]) -> str | None:
@@ -222,3 +184,82 @@ def eligible_gate_targets(repo_root: Path, command: tuple[str, ...]) -> placemen
         return NoEnabledTarget(". ".join(configuration_errors)) if configuration_errors else NoEnabledTarget()
     return placement.GateTargets(tuple(names), tuple((machine, reason)
         for machine, reason in reasons.items() if machine not in eligible))
+
+
+def aws_only_targets(selected: placement.GateTargets, pin: gate_pin.GatePin) -> placement.GateTargets | str:
+    """Keep only the AWS targets for a pinned run, or the reason that no AWS target can take the pin (List 931)."""
+    if (refusal := gate_pin.read_pin_refusal(pin)) is not None:
+        return refusal
+    reason = f"gate.py {pin.words()} runs only on AWS"
+    previous = dict(selected.exclusions)
+    names = tuple(name for name in selected.names if gate_target_kind(name) not in ("natedev", "mac-linux"))
+    if not names:
+        return f"{reason}: {previous.get('aws', 'AWS is not a target of this run')}"
+    return placement.GateTargets(names, tuple((machine, previous.get(machine, reason))
+        for machine in placement.GATE_MACHINES if machine != "aws"), selected.caller_supplied)
+
+
+def gate_placement(source: Path, command: tuple[str, ...], targets: placement.GateTargets, session: SubmittingSession,
+                   source_key: SourceIdentity
+                   ) -> tuple[tuple[placement.PlacementCandidate, ...], placement.GateTargets] | str:
+    """The candidates of each gate target in registry order, and the targets they keep, or the reason of a missing target."""
+    registry = conf.read("build_targets")
+    configured = target_config.read_registered_targets(purpose=target_config.RegistryRead.PLACEMENT,
+                                                       configuration=registry)
+    # Keep the registry order when more than one named target can start.
+    ordered_names = dict.fromkeys((*(target.name for target in configured if target.name in targets.names), *targets.names))
+    builder = placement_constraint_builder()
+    scalers = {target.name: target for target in configured if isinstance(target, target_config.ScalerTarget)}
+    candidates: list[placement.PlacementCandidate] = []
+    for name in ordered_names:
+        if name in scalers:
+            named = (requested_scaler_candidate(registry, scalers[name]),)
+        else:
+            fixed = builder(source, "", "final", command, session, source_key, target_config.ANY_ELIGIBLE_TARGET,
+                Pinned(name), writes_tree=False)
+            named = tuple(candidate for candidate in fixed.candidates if candidate.destination.target == name)
+        if not named:
+            return f"gate target {name} is not configured"
+        candidates.extend(named)
+    has_scaler = any(candidate.destination.provider == "scaler" for candidate in candidates)
+    exclusions = tuple((machine, reason) for machine, reason in targets.exclusions if machine != "aws" or not has_scaler)
+    return tuple(candidates), replace(targets, names=tuple(ordered_names), exclusions=exclusions)
+
+
+def queue_gate_request(request: wire.PlacementRequest) -> wire.PlacementRequest | str:
+    """The gate with the targets and candidates of the queue's own configuration, or the reason it has none (List 2760).
+
+    The asked field gives the caller's own targets. With none, the queue reads the enabled targets.
+    The aws_only pin keeps only AWS. A local-only gate keeps natedev with the exclusions that its client sent.
+    A gate under its parent's reservation keeps no target, as its client sent it.
+    """
+    targets, constraints, identity = request.identity.gate_targets, request.constraints, request.identity
+    if targets is None or isinstance(identity.reservation, wire.ParentReservation):
+        return request
+    source = Path(constraints.repository)
+    if "local-only" in identity.facts:
+        selected = placement.GateTargets(("natedev",), targets.exclusions)
+    elif isinstance(identity.asked, wire.AskedMachines):
+        selected = caller_gate_targets(identity.asked.names)
+    else:
+        try:
+            eligible = eligible_gate_targets(source, constraints.command)
+        except (OSError, conf.Unusable) as error:
+            return f"the queue cannot read the gate targets: {error}"
+        if isinstance(eligible, NoEnabledTarget):
+            return eligible.reason
+        selected = eligible
+    if constraints.aws_only.pinned:
+        pinned = aws_only_targets(selected, constraints.aws_only)
+        if isinstance(pinned, str):
+            return pinned
+        selected = pinned
+    try:
+        built = gate_placement(source, constraints.command, selected, constraints.session, constraints.source_key)
+    except (OSError, conf.Unusable) as error:
+        return f"the queue cannot read the gate targets: {error}"
+    if isinstance(built, str):
+        return built
+    candidates, selected = built
+    return replace(request, constraints=replace(constraints, candidates=candidates),
+                   identity=replace(identity, gate_targets=selected))

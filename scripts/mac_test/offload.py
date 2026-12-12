@@ -5821,8 +5821,9 @@ def submit_direct_placement(request: OffloadRequest, since: float,
         provider_settings=placement.ExplicitProviderSettings(config.source.resolve()) if isinstance(config.source, Path)
             else placement.ConfiguredProviderSettings())
     submitted = wire.PlacementRequest(episode, placement.SubmittingOwner(store.host_name(), os.getpid(), start.start),
-        since, local.profile, constraints, identity=local.identity, run=local.run,
-        prerequisite=placement.TokenNotRequired(), plan=local.plan)
+        since, local.profile, constraints, run=local.run, prerequisite=placement.TokenNotRequired(), plan=local.plan,
+        # A direct call names its machine: the queue makes the pin from this field (List 2760).
+        identity=replace(local.identity, asked=wire.AskedMachines((request.target or "mac",))))
     while True:
         reply = admission_client.request_placement(submitted)
         if isinstance(reply, wire.Assignment):

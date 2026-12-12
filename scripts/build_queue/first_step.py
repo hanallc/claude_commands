@@ -19,7 +19,6 @@ from scripts.build_queue import admission_records as records
 from scripts.build_queue import execution_identity, placement, queue_place
 from scripts.build_targets import target_config
 from scripts.buildlog import store, treekey
-from scripts.direct.step_selection import Pinned
 from scripts.lib import build_folders, conf
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, StepJob
@@ -419,17 +418,12 @@ def gate_targets(command: Sequence[str], source: Path, requested: str = "") -> p
 
 def pinned_gate_targets(selected: placement.GateTargets, pin: RunPin) -> placement.GateTargets:
     """Keep only the AWS targets for a pinned run, or refuse a pin that no AWS target can take (List 931)."""
-    from scripts.lib.build_steps import gate_target_kind
+    from scripts.build_targets.gate_targets import aws_only_targets
 
-    if (refusal := _gate_pin_module().read_pin_refusal(pin)) is not None:
-        raise FirstStepRefused(refusal)
-    reason = f'gate.py {pin.words()} runs only on AWS'
-    previous = dict(selected.exclusions)
-    names = tuple(name for name in selected.names if gate_target_kind(name) not in ('natedev', 'mac-linux'))
-    if not names:
-        raise FirstStepRefused(f"{reason}: {previous.get('aws', 'AWS is not a target of this run')}")
-    return placement.GateTargets(names, tuple((machine, previous.get(machine, reason))
-        for machine in placement.GATE_MACHINES if machine != 'aws'), selected.caller_supplied)
+    pinned = aws_only_targets(selected, cast('GatePin', pin))
+    if isinstance(pinned, str):
+        raise FirstStepRefused(pinned)
+    return pinned
 
 
 @contextmanager
@@ -461,9 +455,7 @@ def report_parent_gate_targets(parent: client.OuterReservation) -> Generator[Non
 def _gate_request(command: Sequence[str], source: Path, targets: placement.GateTargets,
                   owner: wire.Owner, position: CopyQueuePosition, run: wire.RunIdentity,
                   sidecar: Path, replaces: tuple[wire.RunIdentity, ...] = ()) -> wire.PlacementRequest:
-    from scripts.build_targets.gate_targets import (
-        home_only_reason, natedev_only_flag, parent_reservation, requested_scaler_candidate,
-    )
+    from scripts.build_targets.gate_targets import gate_placement, home_only_reason, natedev_only_flag, parent_reservation
 
     arguments = tuple(command)
     flag = natedev_only_flag(arguments)
@@ -478,30 +470,14 @@ def _gate_request(command: Sequence[str], source: Path, targets: placement.GateT
     source_key = (execution_identity.SourceKeyKnown(tree_key) if tree_key
                   else execution_identity.SourceKeyUnavailable('source key is unavailable'))
     session = claim_state.submitting_session(claim_state.CALLING_SESSION)
-    # Keep the registry order when more than one named target can start.
-    registry = conf.read("build_targets")
-    configured = target_config.read_registered_targets(purpose=target_config.RegistryRead.PLACEMENT,
-                                                        configuration=registry)
-    ordered_names = dict.fromkeys((*(target.name for target in configured if target.name in targets.names), *targets.names))
-    builder = client.placement_constraint_builder()
-    scalers = {target.name: target for target in configured if isinstance(target, target_config.ScalerTarget)}
-    candidates: list[placement.PlacementCandidate] = []
-    for name in ordered_names:
-        if name in scalers:
-            named = (requested_scaler_candidate(registry, scalers[name]),)
-        else:
-            fixed = builder(source, '', 'final', arguments, session, source_key, target_config.ANY_ELIGIBLE_TARGET,
-                Pinned(name), writes_tree=False)
-            named = tuple(candidate for candidate in fixed.candidates if candidate.destination.target == name)
-        if not named:
-            raise FirstStepRefused(f'gate target {name} is not configured')
-        candidates.extend(named)
+    built = gate_placement(source, arguments, targets, session, source_key)
+    if isinstance(built, str):
+        raise FirstStepRefused(built)
+    candidates, targets = built
     # The client sends the pin of its own gate.py flags; the queue reads no argv (List 2760).
     constraints = placement.PlacementConstraints(source_key, arguments, str(source), '', session,
-        tuple(candidates), command_kind='final', aws_only=cast('GatePin', _gate_pin_module().command_pin(arguments)))
-    has_scaler = any(candidate.destination.provider == "scaler" for candidate in candidates)
-    exclusions = tuple((machine, reason) for machine, reason in targets.exclusions if machine != "aws" or not has_scaler)
-    identity = replace(local.identity, gate_targets=replace(targets, names=tuple(ordered_names), exclusions=exclusions),
+        candidates, command_kind='final', aws_only=cast('GatePin', _gate_pin_module().command_pin(arguments)))
+    identity = replace(local.identity, gate_targets=targets,
                        asked=asked_machines(targets), facts=("local-only",) if flag is not None else (),
                        reservation=parent_reservation(arguments))
     # The candidates hold the targets; the route names no machine (List 2760).

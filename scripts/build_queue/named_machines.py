@@ -11,7 +11,7 @@ only when its supervisor process is on the caller's chain.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 import os
 from pathlib import Path
@@ -39,14 +39,6 @@ NIGHTLY_SERVICE = f"{NIGHTLY_UNIT}.service"
 NIGHTLY_CGROUP = f"/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service/app.slice/{NIGHTLY_SERVICE}"
 # The full cgroup of the folder sweep: a system unit; its Mac command needs macOS by its job (List 2602).
 FOLDER_SWEEP_CGROUP = "/system.slice/build-folder-sweep.service"
-# The verify script and the hand made command: each sets the command kind of its steps in its code (bob 00:54, point 1).
-VERIFY_SCRIPT = "scripts/direct/verify.sh"
-HAND_MADE_SCRIPT = "scripts/production/hand_made.py"
-# The exclusions of a failed read of the queue's own files; a failed read proves no local claim (bob 00:54, point 4).
-READ_FAILURES = frozenset({"state unreadable", "mac_linux_settings_unreadable"})
-# The command kind of the first cargo word, for a step whose command words decide it.
-_CARGO_KINDS = {"nextest": "test", "test": "test", "clippy": "lint", "mend": "lint", "check": "check", "doc": "doc",
-                "build": "build"}
 
 
 @dataclass(frozen=True)
@@ -96,55 +88,26 @@ class _ProcessStat:
 # Each placement request sends its command kind (List 2760).
 NO_COMMAND_KIND = f"{wire.NAMED_MACHINES_RULE} The request sends no command kind, and the queue reads no kind from a step name."
 
-type FixedReading = Mapping[str, placement.AllowedHost | placement.FixedExclusion]
-# No selection pin that the queue proved itself.
-NO_PINS: frozenset[str] = frozenset()
+# A Mac copy that the queue cannot bind to a test step of the caller's own run (bob 00:54, point 5).
+COPY_REFUSAL = (f"{wire.NAMED_MACHINES_RULE} The queue cannot prove this copy: it is not the nextest command of a live "
+                + "test step of the caller's own run.")
 
 
-def requested_machines(request: wire.Request, reading: FixedReading | None = None,
-                       proved_pins: frozenset[str] = NO_PINS) -> tuple[str, ...]:
-    """The machines the caller chose, or none when the code and the configuration choose (List 2602).
+def requested_machines(request: wire.Request) -> tuple[str, ...]:
+    """The machines that the caller chose, or none when the code and the configuration choose (List 2602, List 2760).
 
-    The asked field holds the caller's own word (List 2760); a route never names a machine.
-    The facts field (macOS, Linux-only code, a tree write) is the code's choice, and the queue proves it.
-    `reading` is the queue's own reading of the configuration for this step (bob 15:01, point 3). The candidates
-    come from the caller's reading, and a caller's CONF_DIR can change that reading.
-    A step on the configured order whose candidates leave out a machine that the queue allows names the machines it kept.
-    A step that keeps only targets outside the reading (the Hana GPU targets of --gpu-targets) is the code's choice.
-    An empty reading (the queue cannot read the step's repository) proves nothing either way.
-    A selection pin names its machine (offload.py, copy_watch.py), unless the queue proved
-    the pin itself (`proved_pins`). A candidate with the caller's own settings file names its machine (bob 22:29, K3).
+    The asked field holds the caller's own word. A route, a selection or a candidate list never names a machine:
+    the queue makes them from the fields and its own configuration.
     """
     if isinstance(request, (wire.PlacementRequest, wire.AdmitRequest)) and isinstance(request.identity.asked, wire.AskedMachines):
         return request.identity.asked.names
-    if not isinstance(request, wire.PlacementRequest):
-        return ()
-    selection = request.constraints.selection
-    if isinstance(selection, placement.PinnedHost) and selection.target not in proved_pins:
-        return (selection.target,)
-    # A gate's scaler candidate keeps its settings file; the queue reads the AWS switch at each pass.
-    explicit = tuple(dict.fromkeys(
-        candidate.destination.target for candidate in request.constraints.candidates
-        if isinstance(candidate.settings, placement.ExplicitProviderSettings) and candidate.destination.provider != "scaler"))
-    if explicit and request.identity.gate_targets is None:
-        return explicit
-    if (reading and isinstance(field_route(request), target_config.AnyEligibleTarget)
-            and isinstance(request.constraints.selection, placement.ConfiguredOrder)
-            and request.identity.gate_targets is None):
-        kept = tuple(dict.fromkeys(candidate.destination.target for candidate in request.constraints.candidates))
-        # The reading leaves out the Hana GPU targets; a --gpu-targets step keeps only those, as the code chose.
-        if (any(target in reading for target in kept)
-                and any(isinstance(eligibility, placement.AllowedHost) and target not in kept
-                        for target, eligibility in reading.items())):
-            return kept
     return ()
 
 
 def request_fact(request: wire.PlacementRequest) -> target_config.StepFact | None:
     """The step fact that the request's facts field claims, which the queue proves (List 2760)."""
     facts = request.identity.facts
-    # A Mac-only selection claims macOS until the queue makes the selection (List 2760 phase C).
-    if "macos" in facts or isinstance(request.constraints.selection, placement.MacOnlyHost):
+    if "macos" in facts:
         return target_config.StepFact.MACOS
     if "linux-only" in facts:
         return target_config.StepFact.LINUX_ONLY
@@ -193,82 +156,6 @@ def unreadable_step(request: wire.PlacementRequest) -> str:
 
 def unreadable_refusal(why: str, role: NotProducer) -> str:
     return f"{wire.NAMED_MACHINES_RULE} The queue cannot read this step's configuration: {why}, and the caller is {role.reason}."
-
-
-def only_local(reading: FixedReading) -> bool:
-    """True when the reading allows no machine but natedev, and no exclusion is a failed read of the queue's files.
-
-    An empty reading or a failed read proves no local claim (bob 00:54, point 4). A configuration with no local
-    target has no natedev, so it proves none either: a Mac-only guest still places its Mac steps.
-    """
-    try:
-        local = local_machine()
-    except target_config.ConfigError:
-        return False
-    return not any(target != local
-                   and (isinstance(eligibility, placement.AllowedHost) or eligibility.reason in READ_FAILURES)
-                   for target, eligibility in reading.items())
-
-
-def unproved_fields(request: wire.PlacementRequest, peer: int, *, proc: Path) -> str:
-    """Why the queue cannot prove the command kind or the repository that its reading used, or empty (bob 00:54, point 1).
-
-    A reading that keeps a step on natedev holds only when its inputs come from a source the caller cannot write.
-    The repository must be a configured repository. The command kind must be the kind of the command words, or a
-    kind that the code on the caller's process chain sets: the verify call's own verbs, or a hand made run.
-    """
-    from scripts.lib import build_folders
-
-    constraints = request.constraints
-    try:
-        word = build_folders.repo_word(Path(constraints.repository))
-        known = word in build_folders.verified_main_checkouts()
-    except (OSError, ValueError, build_folders.InvalidFolderForm):
-        known = False
-    if not known:
-        return "its repository is not a configured repository"
-    kind = constraints.command_kind
-    words = target_config.cargo_words(constraints.command)
-    if words and _CARGO_KINDS.get(words[0]) == kind:
-        return ""
-    for command in _chain_commands(peer, proc):
-        if kind in verify_verbs(command) or kind == placement.HAND_MADE_KIND and _runs(command, HAND_MADE_SCRIPT):
-            return ""
-    return f"its command kind {kind} is not the kind of its command words or of the code on its process chain"
-
-
-def verify_verbs(command: Sequence[str]) -> frozenset[str]:
-    """The verbs of a verify call: the first word after the script and its options, and each word after a lone +."""
-    index = next((index for index, word in enumerate(command) if word.endswith(VERIFY_SCRIPT)), -1)
-    if index < 0:
-        return frozenset()
-    words = list(command[index + 1:])
-    if words[:1] == ["--session-dir"]:
-        words = words[2:]
-    verbs: set[str] = set(words[0].split(",")) if words else set()
-    verbs.update(words[position + 1] for position, word in enumerate(words[:-1]) if word == "+")
-    return frozenset(verbs)
-
-
-def _runs(command: Sequence[str], script: str) -> bool:
-    return any(word.endswith(script) for word in command[:3])
-
-
-def _chain_commands(peer: int, proc: Path) -> Iterator[tuple[str, ...]]:
-    """The command words of the peer and each parent up to init; an unreadable process ends the walk."""
-    current = peer
-    seen: set[int] = set()
-    while current > 1 and current not in seen:
-        seen.add(current)
-        process = _process_stat(proc, current)
-        if process is None:
-            return
-        try:
-            words = (proc / str(current) / "cmdline").read_bytes().split(b"\0")
-        except OSError:
-            return
-        yield tuple(word.decode(errors="replace") for word in words if word)
-        current = process.parent
 
 
 def writes_tree(request: wire.PlacementRequest) -> bool:

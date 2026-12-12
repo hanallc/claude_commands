@@ -3188,6 +3188,43 @@ def row_line_name(row: records.Waiter) -> str:
     return codec.wait_line_name(row.get("unit", ""), row.get("session_name", ""), row.get("folder", ""), what)
 
 
+type StepCandidates = Callable[[wire.PlacementRequest, str], tuple[placement.PlacementCandidate, ...] | str]
+type GateRequestMaker = Callable[[wire.PlacementRequest], wire.PlacementRequest | str]
+
+
+def _configured_candidates(request: wire.PlacementRequest, pin: str) -> tuple[placement.PlacementCandidate, ...] | str:
+    """The step's candidates from the queue's own configuration, or why the queue cannot read them (List 2760).
+
+    pin names the one machine that the step is pinned to, or is empty. A local route keeps the step's local reason.
+    """
+    from scripts.build_targets import build_targets
+    from scripts.direct import step_selection
+
+    constraints, route = request.constraints, request.route
+    kind = constraints.command_kind
+    if isinstance(kind, placement.CommandKindNotSent):
+        return "the request sends no command kind"
+    routing = (route if isinstance(route, target_config.LocalRequired) and route != target_config.WRITES_TREE
+               else target_config.ANY_ELIGIBLE_TARGET)
+    try:
+        gpu = target_config.gpu_test_targets(conf.read("build_targets")) if "gpu" in request.identity.facts else ()
+        built = build_targets.fixed_placement_constraints(Path(constraints.repository), constraints.package, kind,
+            constraints.command, constraints.session, constraints.source_key, routing,
+            step_selection.Pinned(pin) if pin else step_selection.ROUTED,
+            writes_tree=named_machines.writes_tree(request), gpu_test_targets=gpu)
+    except (OSError, conf.Unusable, target_config.ConfigError, ValueError) as error:
+        return str(error)
+    if gpu and not built.candidates:
+        return "no configured candidate matches gpu_test_targets"
+    return built.candidates
+
+
+def _configured_gate_request(request: wire.PlacementRequest) -> wire.PlacementRequest | str:
+    from scripts.build_targets.gate_targets import queue_gate_request
+
+    return queue_gate_request(request)
+
+
 def _member_producer(member_id: str) -> staff.StaffRow | None:
     """The producer of a staff row's production: the producer map row or the producer on its owner chain (List 2760)."""
     from scripts.production import producer_map
@@ -3280,7 +3317,8 @@ class AdmissionServer:
                  caller_role: Callable[[int], named_machines.CallerRole] | None = None,
                  member_row: Callable[[str], staff.StaffRow | None] | None = None,
                  member_producer: Callable[[str], staff.StaffRow | None] | None = None,
-                 linux_only_after_mac: Callable[[str, placement.PlacementConstraints], bool] | None = None) -> None:
+                 linux_only_after_mac: Callable[[str, placement.PlacementConstraints], bool] | None = None,
+                 step_candidates: StepCandidates | None = None, gate_request: GateRequestMaker | None = None) -> None:
         from scripts.mac_test import offload
 
         state_dir = state_dir.resolve()
@@ -3303,6 +3341,9 @@ class AdmissionServer:
         # List 2760: the producer that a staff row's machine ask goes to.
         self.member_producer: Callable[[str], staff.StaffRow | None] = (member_producer if member_producer is not None
             else _member_producer)
+        # List 2760: the queue builds each step's candidates and each gate's targets from its own configuration.
+        self.step_candidates: StepCandidates = step_candidates if step_candidates is not None else _configured_candidates
+        self.gate_request: GateRequestMaker = gate_request if gate_request is not None else _configured_gate_request
         # List 2602: the queue's own natedev-coverage check, which proves a Linux-only step after a Mac step.
         self.linux_only_after_mac: Callable[[str, placement.PlacementConstraints], bool] = (
             linux_only_after_mac if linux_only_after_mac is not None else _linux_only_after_mac)
@@ -3564,8 +3605,7 @@ class AdmissionServer:
                     self.lifecycle_outbox = (*self.lifecycle_outbox, pending)
             self.caller_versions = state.caller_versions
             self.placement_requests = {
-                key: self._current_gate_targets(replace(request,
-                    identity=self._named_identity(self._placement_identity(request), members=members)))
+                key: replace(request, identity=self._named_identity(self._placement_identity(request), members=members))
                 for key, request in state.placement_requests.items()}
             self.placement_request_digests = {episode: digest for episode, digest in state.placement_request_digests.items()
                                               if episode in self.placement_requests}
@@ -7989,7 +8029,7 @@ done
                                    ) -> dict[str, placement.AllowedHost | placement.FixedExclusion]:
         """Read each target's fixed eligibility from the live configuration once per pass (List 2602)."""
         if request.identity.gate_targets is not None:
-            # A gate builds each candidate pinned and reads its own switches each pass (with_current_gate_targets).
+            # A gate builds each candidate pinned and reads its own switches each pass (_aws_first).
             return {}
         cache = _provider_configuration().fixed_eligibility
         if (current := cache.get(request.episode)) is None:
@@ -7997,12 +8037,6 @@ done
 
             current = cache[request.episode] = current_fixed_eligibility(request.constraints, request.route)
         return current
-
-    @staticmethod
-    def _current_gate_targets(request: wire.PlacementRequest) -> wire.PlacementRequest:
-        from scripts.build_targets.gate_targets import with_current_gate_targets
-
-        return with_current_gate_targets(request)
 
     @staticmethod
     def _aws_first(request: wire.PlacementRequest, candidates: tuple[placement.CandidateEligibility, ...]
@@ -8016,7 +8050,7 @@ done
         targets = request.identity.gate_targets
         scalers = [candidate.destination.target for candidate in candidates if candidate.destination.provider == "scaler"]
         if (targets is None or not scalers or len(scalers) == len(candidates)
-                or not aws_first_holds(conf.read("build_targets"), targets, scalers)):
+                or not aws_first_holds(conf.read("build_targets"), request.identity.asked, scalers)):
             return candidates
         waits = placement.TemporaryExclusion(AWS_FIRST_REASON)
         return tuple(candidate if candidate.destination.provider == "scaler"
@@ -9948,7 +9982,6 @@ done
                 except ValueError as error:
                     return [wire.Refused(str(error))]
                 request = replace(request, constraints=replace(request.constraints, cargo_folder=canonical))
-            request = self._current_gate_targets(request)
             if previous is None:
                 self._retire_previous_verify_wait(request)
             self._recover_abandoned_attempt(request)
@@ -10166,18 +10199,15 @@ done
                 # Each request sends its command kind; the queue reads no kind from the step name (List 2760).
                 return wire.Refused(named_machines.NO_COMMAND_KIND)
             # The asked and facts fields give the route; the queue keeps no route that the caller sent (List 2760).
-            placing = replace(placing, route=named_machines.field_route(placing))
-            request = placing
+            made = self._queue_made(replace(placing, route=named_machines.field_route(placing)), peer)
+            if isinstance(made, wire.Refused):
+                return made
+            # The page shows the fixed local reason when the configuration excludes every other machine.
+            placing = request = replace(made, route=named_machines.field_route(made))
         stepwise = placing is not None and placing.identity.gate_targets is None
-        # The queue's own configuration reading for the step (bob 15:01, point 3).
-        reading = self._current_fixed_eligibility(placing) if placing is not None and stepwise else None
-        pins = self._proved_pins(placing, peer) if placing is not None and stepwise else named_machines.NO_PINS
-        machines = named_machines.requested_machines(request, reading, pins)
+        machines = named_machines.requested_machines(request)
         fact = named_machines.request_fact(placing) if placing is not None else None
         unreadable = named_machines.unreadable_step(placing) if placing is not None and stepwise else ""
-        if placing is not None and not unreadable and reading and named_machines.only_local(reading):
-            # A reading that keeps the step on natedev must come from fields the caller cannot write (bob 00:54, point 1).
-            unreadable = named_machines.unproved_fields(placing, peer, proc=self.proc.path)
         if not machines and fact is None and not unreadable and not self.machine_permissions:
             return request
         role = self.caller_role(peer)
@@ -10302,29 +10332,57 @@ done
                 and previous is not None and previous.owner == request.owner
                 and self.placement_request_digests.get(request.episode) == connection.placement_request_digest.hex())
 
-    def _proved_pins(self, request: wire.PlacementRequest, peer: int) -> frozenset[str]:
-        """The selection pin that the queue proves from its own records, or none (bob 22:29, K3).
+    def _queue_made(self, request: wire.PlacementRequest, peer: int) -> wire.PlacementRequest | wire.Refused:
+        """The queue makes the step's candidates and selection from its fields and its own configuration (List 2760).
 
-        A Mac restart sends the episode again to the target of the queue's own assignment (offload.py).
-        A Mac copy (copy_watch.py) runs on the Mac the same nextest command as a nextest step of the caller's own run.
-        The target and the command words are bound, so a copy cannot name another machine or run other tests (bob 00:54, point 5).
+        One asked machine other than the local one, or a pin from the queue's own records, pins the step.
+        Several asked machines keep only their candidates. A macOS fact selects the Mac.
+        The queue reads no candidate, selection or settings file of the caller. A gate gets its targets the same way.
         """
-        selection = request.constraints.selection
-        if not isinstance(selection, placement.PinnedHost):
-            return frozenset()
-        target = selection.target
-        if any(saved.assignment.episode == request.episode and saved.assignment.destination.target == target
-               for saved in self.assignments.values()):
-            return frozenset({target})
+        if request.identity.gate_targets is not None:
+            gate = self.gate_request(request)
+            return wire.Refused(gate) if isinstance(gate, str) else gate
+        if named_machines.unreadable_step(request):
+            return request
+        pin = self._queue_pin(request, peer)
+        if isinstance(pin, wire.Refused):
+            return pin
+        asked = request.identity.asked.names if isinstance(request.identity.asked, wire.AskedMachines) else ()
+        macos = False
+        try:
+            if not pin and len(asked) == 1 and asked[0] not in named_machines.local_machines():
+                pin = asked[0]
+            macos = (not pin and named_machines.request_fact(request) == target_config.StepFact.MACOS
+                     and not named_machines.writes_tree(request))
+            built = self.step_candidates(request, pin or (target_config.macos_target(target_config.read_registry())
+                                                          if macos else ""))
+        except (OSError, conf.Unusable, target_config.ConfigError) as error:
+            built = str(error)
+        if isinstance(built, str):
+            return wire.Refused(f"The queue cannot read its configuration for this step: {built}")
+        if len(asked) > 1:
+            built = tuple(candidate for candidate in built if candidate.destination.target in asked)
+        if isinstance(request.purpose, placement.SpeculativeCopy):
+            built = tuple(candidate for candidate in built if candidate.destination.provider != "local")
+        selection = placement.PinnedHost(pin) if pin else placement.MacOnlyHost() if macos else placement.ConfiguredOrder()
+        return replace(request, constraints=replace(request.constraints, candidates=built, selection=selection))
+
+    def _queue_pin(self, request: wire.PlacementRequest, peer: int) -> str | wire.Refused:
+        """The machine that the queue's own records pin a Mac copy to, or empty for another step (List 2760).
+
+        A Mac copy (copy_watch.py) runs on the Mac the same nextest command as a nextest step of the caller's own run.
+        The queue binds the target and the command words, so a copy cannot name another machine or run other tests
+        (bob 00:54, point 5). The queue refuses a copy that it cannot prove.
+        """
         purpose, run = request.purpose, request.run
-        parent = (self.placement_requests.get(purpose.parent_episode)
-                  if isinstance(purpose, placement.SpeculativeCopy) else None)
+        if not isinstance(purpose, placement.SpeculativeCopy):
+            return ""
+        parent = self.placement_requests.get(purpose.parent_episode)
         if (parent is not None and isinstance(run, wire.RunIdentity) and parent.run == run
-                and target == named_machines.fact_machine(target_config.StepFact.MACOS)
                 and named_machines.copy_of(request.constraints.command, parent.constraints.command)
                 and named_machines.run_on_chain(run, peer, proc=self.proc.path)):
-            return frozenset({target})
-        return frozenset()
+            return named_machines.fact_machine(target_config.StepFact.MACOS)
+        return wire.Refused(named_machines.COPY_REFUSAL)
 
     def _unproved_fact(self, fact: target_config.StepFact, request: wire.PlacementRequest,
                        role: named_machines.NotProducer, peer: int) -> str:

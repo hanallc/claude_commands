@@ -4650,7 +4650,7 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
 
                     direct = first_step.direct_gate_targets(targets.names)
                     scalers = [name for name in targets.names if name not in direct]
-                    if not direct or (scalers and aws_first_holds(conf.read("build_targets"), targets, scalers)):
+                    if not direct or (scalers and aws_first_holds(conf.read("build_targets"), first_step.asked_machines(targets), scalers)):
                         raise CopyError(OUTSIDE_GATE_TARGETS_ONLY.capitalize())
                     targets = targets.restrict(direct, OUTSIDE_GATE_TARGETS_ONLY)
             prepared = scope.enter_context(_command_copy(owner, source, policy, command, merge=merge,

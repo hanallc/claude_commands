@@ -5758,7 +5758,8 @@ class ReplyPublicationTests(unittest.TestCase):
                 constraints=replace(request.constraints, candidates=candidates),
                 identity=replace(request.identity,
                     gate_targets=placement.GateTargets(("natedev", "mac-linux", "claude-aws"), (),
-                                                       caller_supplied=True)))
+                                                       caller_supplied=True),
+                    asked=wire.AskedMachines(("natedev", "mac-linux", "claude-aws"))))
             granted, = fixture.connect(request).replies()
             assert isinstance(granted, wire.LocalPlacementGranted), granted
             key = fixture.server.current_assignments[request.episode]
@@ -8401,11 +8402,13 @@ class AwsGateReportingTests(unittest.TestCase):
         from scripts.build_queue.placement_test_support import placement_request
 
         request = placement_request(fixture)
+        names = tuple(item.destination.target for item in candidates)
         return replace(request, profile=replace(request.profile, step="test-affected", repo="claude_commands"),
             constraints=replace(request.constraints, candidates=candidates),
             identity=replace(request.identity, step="test-affected", job=StepJob("test-affected"),
-                gate_targets=placement.GateTargets(tuple(item.destination.target for item in candidates), exclusions,
-                    caller_supplied=named)))
+                gate_targets=placement.GateTargets(names, exclusions, caller_supplied=named),
+                # The asked field alone says that the caller named the targets (List 2760).
+                asked=wire.AskedMachines(names) if named else wire.NO_ASKED_MACHINE))
 
     def test_a_waiting_gate_moves_to_natedev_at_the_next_pass_after_aws_turns_off(self) -> None:
         """Dec 9 09:41 HKT: gates placed while AWS was on kept an AWS-only request after AWS was switched off.
@@ -8438,26 +8441,28 @@ class AwsGateReportingTests(unittest.TestCase):
             granted, = fixture.connect(request).replies()
             assert isinstance(granted, wire.LocalPlacementGranted), granted
 
-    def test_a_gate_asked_before_the_live_aws_first_rule_gets_natedev_from_the_current_pass(self) -> None:
-        """Dec 9: a gate asked while AWS was on kept an AWS-only request and the old AWS-first exclusion.
+    def test_the_queue_gives_a_gate_its_own_targets_when_the_client_leaves_out_natedev(self) -> None:
+        """List 2760: the queue makes a gate's candidates from its own configuration, not from the client's list.
 
-        The queue adds its natedev candidate, so its placement and its Because text come from the current pass.
+        A client that sends only AWS still gets natedev, and the current pass decides between them.
         """
         from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, register_scaler
-        from scripts.build_targets.gate_targets import AWS_FIRST_REASON, KEPT_AWS_FIRST_REASON
+        from scripts.build_targets import gate_targets
+        from scripts.build_targets.gate_targets import AWS_FIRST_REASON, queue_gate_request
 
-        with PlacementFixture() as fixture:
+        with PlacementFixture() as fixture, mock.patch.object(gate_targets, "is_claude_gate_source", return_value=True):
             scaler = register_scaler(fixture)
             fixture.free(12 * GIB)
             local = local_candidate(fixture)
-            request = self.gate_request(fixture, (scaler,), (("natedev", KEPT_AWS_FIRST_REASON),))
+            fixture.server.gate_request = queue_gate_request
+            request = self.gate_request(fixture, (scaler,), (("natedev", "the client left it out"),))
             waiting, = fixture.connect(request).replies()
             assert isinstance(waiting, wire.PlacementWait), waiting
             self.assertIn(placement.CandidateEligibility(local.destination, placement.TemporaryExclusion(AWS_FIRST_REASON)),
                           fixture.server.placement_eligibility[request.episode])
             stored = fixture.server.placement_requests[request.episode].identity.gate_targets
             assert stored is not None
-            self.assertNotIn(KEPT_AWS_FIRST_REASON, dict(stored.exclusions).values())
+            self.assertNotIn("the client left it out", dict(stored.exclusions).values())
 
             _ = write_config_fixture(fixture.root / "build_targets.conf", f"enabled.{scaler.destination.target}=off\n")
             _ = fixture.run_pass()
@@ -8488,21 +8493,6 @@ class AwsGateReportingTests(unittest.TestCase):
             granted, = fixture.server.handle_request(request)
             assert isinstance(granted, wire.Assignment), granted
             self.assertEqual(granted.assignment.destination.target, "claude-aws")
-
-    def test_a_gate_asked_while_aws_was_off_before_dec_9_gets_its_aws_candidate(self) -> None:
-        from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, register_scaler
-
-        with PlacementFixture() as fixture:
-            scaler = register_scaler(fixture)
-            _ = write_config_fixture(fixture.root / "build_targets.conf", f"enabled.{scaler.destination.target}=off\n")
-            fixture.hold_starts()
-            request = self.gate_request(fixture, (local_candidate(fixture),), (("aws", "off"),))
-            waiting, = fixture.connect(request).replies()
-            assert isinstance(waiting, wire.PlacementWait), waiting
-            stored = fixture.server.placement_requests[request.episode]
-            self.assertEqual(stored.constraints.candidates[0].destination, scaler.destination)
-            assert stored.identity.gate_targets is not None
-            self.assertNotIn("aws", dict(stored.identity.gate_targets.exclusions))
 
     def test_a_local_gate_reports_aws_reopening_without_changing_its_route(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, register_scaler
