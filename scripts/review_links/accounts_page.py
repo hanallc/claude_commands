@@ -16,22 +16,26 @@ from statistics import median
 import subprocess
 import sys
 import time
-from typing import Literal, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
 from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, refusals, role_activity, session_state
 from scripts.hooks import context_usage
-from scripts.lib import atomic_file, autocompact, conf, file_lock, live_settings, models_registry, registry_rows, waiting_rows
+from scripts.lib import atomic_file, autocompact, conf, file_lock, models_registry, registry_rows
 from scripts.production import development_roles, staff
-from scripts.review_links import change_page, console_theme, console_tune, page_frame, page_version, review_link, setting_controls
-from scripts.review_links.console_tune import Refused as Refused, Saved as Saved, SaveFailed as SaveFailed
+from scripts.review_links import console_theme, page_frame, page_version, review_link, setting_controls
+from scripts.review_links.console_paths import CONSOLE_FOLDER
 from scripts.review_links.quota_badge import QuotaLevel as QuotaLevel, quota_icon as quota_icon
 from scripts.whoami import agent_accounts, github_unlock, mac_fallback_token, quota_alert, run_out, token_expiry
-from scripts.whoami.note_file import InvalidAccountLabel, NoResetKnown
+from scripts.whoami.note_file import InvalidAccountLabel, NoResetKnown, NumberedAccountLabel, parse_account_label
 # The alias keeps the module apart from this page's quota_state() path function.
 from scripts.whoami import quota_state as worker_quota_state
 
+if TYPE_CHECKING or __name__ != "__main__":
+    # The render child has no request handlers.
+    from scripts.review_links.console_tune import Refused as Refused, Saved as Saved, SaveFailed as SaveFailed
+
 PAGE_NAME = "accounts.html"
-PAGE_PATH = f"/{change_page.CONSOLE_FOLDER}/{PAGE_NAME}"
+PAGE_PATH = f"/{CONSOLE_FOLDER}/{PAGE_NAME}"
 # The child process keeps the status read's stderr capture away from the server's request log.
 MOVES_DIALOG = "accounts-moves-dialog"
 FAULTS_DIALOG = "accounts-faults-dialog"
@@ -51,9 +55,10 @@ class MoveInProgress:
     """An active move blocks a new Move now request."""
 
 
-@dataclass(frozen=True)
-class MoveCapacityRefused(Refused):
-    """The target has an empty quota window for this role."""
+if TYPE_CHECKING or __name__ != "__main__":
+    @dataclass(frozen=True)
+    class MoveCapacityRefused(Refused):
+        """The target has an empty quota window for this role."""
 
 
 QUOTA_CLEAR_FILE = ".accounts-quota-cleared.json"
@@ -123,7 +128,7 @@ def quota_alert_settings() -> QuotaAlertSettings:
 
 
 def quota_state(root: Path) -> Path:
-    return root / change_page.CONSOLE_FOLDER / QUOTA_CLEAR_FILE
+    return root / CONSOLE_FOLDER / QUOTA_CLEAR_FILE
 
 
 def account_label(label: str) -> bool:
@@ -222,6 +227,8 @@ def _quota_button(label: str, alert: QuotaAlert) -> str:
 
 def save_color(key: str, value: str) -> Saved | Refused | SaveFailed:
     """Validate the color and publish it through this checkout's tune."""
+    from scripts.lib import waiting_rows
+
     try:
         if host := waiting_rows.model_color_host(key):
             return Refused(f".{host} is a host override, not a model color.")
@@ -233,6 +240,8 @@ def save_color(key: str, value: str) -> Saved | Refused | SaveFailed:
         return Refused("The page has no configured color for that key.")
     if not waiting_rows.model_color_value(value):
         return Refused("Use a color in #rrggbb format.")
+    from scripts.review_links import console_tune
+
     return console_tune.publish_setting("statusline", key, value,
         why="The user chose this color with the Accounts page color chooser.",
         user_words=f"{key} set to {value} with Save on the console Accounts page")
@@ -240,6 +249,8 @@ def save_color(key: str, value: str) -> Saved | Refused | SaveFailed:
 
 def save_credit_use(label: str, on: str) -> Saved | Refused | SaveFailed | CreditUseSaveFailed:
     """Save credit use for one account on the page."""
+    from scripts.lib import live_settings
+
     if on not in ("on", "off"):
         return Refused("Use on or off for credit use.")
     account = live_settings.credit_use_account(label)
@@ -253,6 +264,8 @@ def save_credit_use(label: str, on: str) -> Saved | Refused | SaveFailed | Credi
             return Refused("The page has no account with that label.")
     except (OSError, ValueError) as error:
         return SaveFailed(" ".join(str(error).split()))
+    from scripts.review_links import console_tune
+
     result = console_tune.publish_credit_use(label, on,
         why="The user switched credit use on the console Accounts page.",
         user_words=f"{label} credit use {on} with the switch on the console Accounts page")
@@ -421,6 +434,8 @@ class AccountsRender:
 
 def page_url() -> str:
     """Return the fixed Accounts page path for config/console.conf."""
+    from scripts.review_links import change_page
+
     _ = change_page.console_folder(review_link.review_root().resolve())
     return PAGE_PATH
 
@@ -1113,9 +1128,13 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             + _cell(_swatch(cells["label"])) + _cell(left, "right") + _cell(fable_text, "right")
             + _cell(rate_text, "right", title=rate_title) + _cell(empty_text, "right")
         )
+        try:
+            account = parse_account_label(label)
+        except ValueError:
+            account = InvalidAccountLabel(label)
         enabled = (setting_controls.switch(f"Credit use for {label}", on=credit_use,
                     binding=setting_controls.SwitchData(setting_controls.SwitchHook.CREDIT_ACCOUNT, label))
-                   if live_settings.is_credit_account_label(label, row.tool)
+                   if isinstance(account, NumberedAccountLabel) and account.tool == row.tool and account.label == label
                    else _spans(cells["enabled"]))
         reset_span_attributes = reset_attributes.get(label, ' class="weekly-reset-unknown"')
         reset_text = f'<span{reset_span_attributes}>{_spans(cells["resets"])}</span>'
