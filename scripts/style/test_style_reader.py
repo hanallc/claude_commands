@@ -90,6 +90,12 @@ class ReaderClientTests(unittest.TestCase):
             self.assertEqual(sites[(query.blob, query.path)], (True,))
             self.assertEqual(sites[(missing, query.path)], style_reader.UnreadableFact(style_reader.UnreadableReason.MISSING_BLOB))
             self.assertEqual(count.read_text(), "call\ncall\n")
+            with style_reader.use_client(client):
+                items = style_reader.read_declaration_items(repo, [*blobs.values(), missing])
+            self.assertEqual(count.read_text(), "call\ncall\ncall\n")
+            for name, source in {**sources, "bytes.rs": "�"}.items():
+                self.assertEqual(items[blobs[name]], declarations.read_declarations(source).declared_items)
+            self.assertEqual(items[missing], style_reader.UnreadableFact(style_reader.UnreadableReason.MISSING_BLOB))
             with self.subTest(binary="shared oracle"):
                 configuration = root / "config"
                 configuration.mkdir()

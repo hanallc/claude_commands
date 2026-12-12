@@ -327,7 +327,7 @@ class StyleProposalsTests(unittest.TestCase):
             self.assertEqual(filed.finding_id, finding.finding_id)
             with closing(sqlite3.connect(ledger.database)) as reader:
                 saved = cast(tuple[str] | None, reader.execute(
-                    "SELECT finding_id FROM refill_findings WHERE finding_id=? AND view='synced'",
+                    "SELECT finding_id FROM refill_findings WHERE finding_id=? AND view='follow_outcome'",
                     (finding.finding_id,)).fetchone())
             self.assertEqual(saved, (finding.finding_id,))
 
@@ -3695,18 +3695,13 @@ class StyleProposalsTests(unittest.TestCase):
             follow = ledger.follow_declarations
             history_changed = False
 
-            def outcome_after_history_change(finding: style_ledger.HeldFinding, *args: object) -> style_ledger.DeclarationOutcome:
+            def follow_with_history_change(ids: Iterable[str], at: str, approved: Callable[[Path], bool], *,
+                                           reading: style_ledger.DeclarationReading | None = None) -> style_ledger.DeclarationReading:
                 nonlocal history_changed
-                if finding.finding_id == moved.finding_id and not history_changed:
-                    with closing(sqlite3.connect(ledger.database)) as writer, writer:
-                        _ = writer.execute("UPDATE tickets SET updated_at='concurrent update' WHERE id=?", (moved.ticket,))
-                    history_changed = True
-                return outcome_of(finding, *args)
-
-            def follow_with_history_change(ids: Iterable[str], at: str,
-                                           approved: Callable[[Path], bool]) -> style_ledger.DeclarationReading:
-                with mock.patch.object(ledger, "_declaration_outcome", side_effect=outcome_after_history_change):
-                    return follow(ids, at, approved)
+                with closing(sqlite3.connect(ledger.database)) as writer, writer:
+                    _ = writer.execute("UPDATE tickets SET updated_at='concurrent update' WHERE id=?", (moved.ticket,))
+                history_changed = True
+                return follow(ids, at, approved, reading=reading)
 
             with mock.patch.object(ledger, "follow_declarations", side_effect=follow_with_history_change):
                 _ = self.file(ledger)

@@ -23,7 +23,7 @@ import tempfile
 import time
 import tomllib
 import uuid
-from collections import Counter, defaultdict, deque
+from collections import Counter, OrderedDict, defaultdict, deque
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, field, replace
@@ -31,7 +31,7 @@ from datetime import datetime, timezone
 from enum import StrEnum
 from functools import cached_property, lru_cache, wraps
 from importlib import import_module
-from itertools import groupby
+from itertools import batched, groupby
 from pathlib import Path, PurePosixPath
 from types import TracebackType
 from typing import Concatenate, Literal, TypedDict, cast
@@ -94,6 +94,11 @@ LintTool = Literal["clippy", "mend", "rustfmt"]
 ProcessedTipReason = Literal["linted", "own hand-off"]
 # How long every ledger connection waits for another writer's lock before it fails.
 BUSY_TIMEOUT_SECONDS = 30
+# Limit the source proofs held during a file step.
+FOLLOW_BATCH_SIZE = 64
+FOLLOW_SOURCE_FILES = 16
+FOLLOW_ITEM_FILES = 1024
+FOLLOW_BUILT_TREES = 4
 # Beside the ledger: one line per membership=rust refill that compares the Rust and Python sites.
 MEMBERSHIP_COMPARE = "membership_compare.log"
 MEMBERSHIP_DIFFERENCES = "membership_compare_differences.log"
@@ -1122,13 +1127,18 @@ class OutsideRenameUnresolved:
     evidence: OutsideRenameNotProven
 
 
+def _summarize_candidates(evidence: OutsideRenameNotProven) -> OutsideRenameNotProven:
+    if not isinstance(evidence.candidates, OutsideCandidates):
+        return evidence
+    items = evidence.candidates.items
+    counts = OutsideCandidateCounts(len(items), sum(not item.checks for item in items),
+                                    Counter(check for item in items for check in set(item.checks)))
+    return replace(evidence, candidates=counts)
+
+
 def outside_evidence_line(evidence: OutsideRenameNotProven) -> str:
     """Count passed candidates first, then failed checks in OutsideFailure order."""
-    examined = evidence.candidates
-    if isinstance(examined, OutsideCandidates):
-        items = examined.items
-        examined = OutsideCandidateCounts(len(items), sum(not item.checks for item in items),
-                                          Counter(check for item in items for check in set(item.checks)))
+    examined = _summarize_candidates(evidence).candidates
     candidates = "none"
     if isinstance(examined, OutsideCandidateCounts):
         counts, passed = examined.check_counts, examined.passed
@@ -1534,6 +1544,16 @@ DeclarationOutcome = (DeclarationNotRead | DeclarationInPlace | DeclarationMoved
                       | DeclaredInSeveralFiles | DeclaredInAnotherCrate | DeclarationRenamed | RenameAwaitingApproval
                       | DeclarationGoneFromFile | KeptForOpenBuild | TraitIdentityUncertain | OutsideRenameUnresolved
                       | StatementNotFollowed | FindingSite)
+def _follow_outcome_summary(outcome: DeclarationOutcome) -> DeclarationOutcome:
+    """Keep the candidate counts that follow prints."""
+    if (isinstance(outcome, DeclarationRemoved | DeclarationGoneFromFile | DeclaredInSeveralFiles
+                   | DeclaredInAnotherCrate | OutsideRenameUnresolved)
+            and isinstance(outcome.evidence, OutsideRenameNotProven)
+            and isinstance(outcome.evidence.candidates, OutsideCandidates)):
+        return replace(outcome, evidence=_summarize_candidates(outcome.evidence))
+    return outcome
+
+
 # The outcomes that leave a finding as it is for a person to waive or fix in the code.
 DeclarationLeft = (DeclaredInSeveralFiles | DeclaredInAnotherCrate | DeclarationGoneFromFile | TraitIdentityUncertain
                    | OutsideRenameUnresolved | StatementNotFollowed)
@@ -3296,6 +3316,9 @@ class Ledger:
         self._site_maps: dict[tuple[str, str, str], dict[int, int]] = {}
         self._site_evidence: dict[tuple[HeldFinding, str], SiteEvidence] = {}
         self._follow_evidence: dict[tuple[HeldFinding, str], SiteEvidence] = {}
+        self._follow_outcomes_only: bool = False
+        self._follow_words: sqlite3.Connection | None = None
+        self._follow_items: OrderedDict[str, tuple[DeclaredItem, ...] | style_reader.UnreadableFact] = OrderedDict()
         self._built_rename_evidence: dict[str, BuiltRenameEvidence] = {}
         self._built_rename_objects: dict[str, tuple[str, ...]] = {}
         self._site_rows_version: tuple[int, int] = (-1, -1)
@@ -3525,7 +3548,7 @@ class Ledger:
         return self._tip(self.synced_commit())
 
     @contextmanager
-    def _on_demand_tip_facts(self) -> Generator[None]:
+    def on_demand_tip_facts(self) -> Generator[None]:
         """Read facts only when a source proof needs them."""
         previous = self._tip_facts
         self._tip_facts = TipFacts.ON_DEMAND
@@ -3815,7 +3838,8 @@ class Ledger:
         if self._maintaining_findings:
             self._finding_objects.add(blob)
         if self.reader_source == style_config.ReaderSource.RUST:
-            if self._withdrawing_superseded and blob not in self._reader_blob_facts:
+            if ((self._withdrawing_superseded or self._tip_facts == TipFacts.ON_DEMAND)
+                    and blob not in self._reader_blob_facts):
                 if blob not in self._rust_codes:
                     self._rust_codes[blob] = _read_rust_code(self.repo, blob)
                 return self._rust_codes[blob]
@@ -7551,6 +7575,9 @@ class Ledger:
     def _changed_since(self, commit: str, tip: str) -> frozenset[str]:
         if self._maintaining_findings:
             self._finding_objects.update((self._tip_group(self._tip(commit)), self._tip_group(self._tip(tip))))
+        return self._tree_changes(commit, tip)
+
+    def _tree_changes(self, commit: str, tip: str) -> frozenset[str]:
         key = (commit, tip)
         if key not in self._changed_paths:
             changed = _git(self.repo, "diff", "--no-renames", "--name-only", "-z", commit, tip)
@@ -7626,9 +7653,11 @@ class Ledger:
             # Fixed Git searches use byte boundaries; maintained regex searches use the locale.
             word_class = self._reader_word_class if self._maintaining_findings else style_reader.NameWordClass.ASCII
             unread = tuple(blob for blob in domain.blobs if (word_class, blob) not in self._reader_indexed_blobs)
-            if unread:
+            index = self._follow_words
+            batch_size = FOLLOW_BATCH_SIZE if index is not None else max(1, len(unread))
+            for batch in batched(unread, batch_size):
                 with _reader_prerequisite():
-                    names = style_reader.read_names(self.repo, unread, word_class)
+                    names = style_reader.read_names(self.repo, batch, word_class)
                 for blob, words in names.items():
                     if isinstance(words, style_reader.UnreadableNames):
                         if words.reason == "missing_blob":
@@ -7637,10 +7666,19 @@ class Ledger:
                             continue
                         # Git can search bytes that the UTF-8 reader cannot decode.
                         words = _git_words(self.repo, blob)
-                    for word in words:
-                        self._reader_word_blobs.setdefault((word_class, word), set()).add(blob)
+                    if index is None:
+                        for word in words:
+                            self._reader_word_blobs.setdefault((word_class, word), set()).add(blob)
+                    else:
+                        _ = index.executemany("INSERT OR IGNORE INTO names VALUES (?,?,?)",
+                                              ((word_class.value, word, blob) for word in words))
                     self._reader_indexed_blobs.add((word_class, blob))
-            matches = self._reader_word_blobs.get((word_class, name), set()) & domain.blob_set
+            if index is None:
+                matches = self._reader_word_blobs.get((word_class, name), set()) & domain.blob_set
+            else:
+                rows = cast(list[tuple[str]], index.execute(
+                    "SELECT blob FROM names WHERE word_class=? AND word=?", (word_class.value, name)).fetchall())
+                matches = {blob for (blob,) in rows if blob in domain.blob_set}
             missing = self._reader_missing_blobs & domain.blob_set
             if missing and not matches:
                 _ = _git_bytes(self.repo, "cat-file", "blob", min(missing))
@@ -7655,6 +7693,9 @@ class Ledger:
             if blob:
                 self._finding_objects.add(blob)
         if key not in self._commit_files:
+            if self._follow_outcomes_only and len(self._commit_files) >= FOLLOW_BATCH_SIZE:
+                self._commit_files.clear()
+                self._blob_bytes.clear()
             blob = self._tip(commit).blobs.get(path, "")
             content = self._blob_bytes.get(blob) if blob else None
             if content is None:
@@ -7687,6 +7728,8 @@ class Ledger:
                 self._finding_objects.add(blob)
         parsed = self._parsed_files.get(key)
         if parsed is None:
+            if self._follow_outcomes_only and len(self._parsed_files) >= FOLLOW_SOURCE_FILES:
+                self._release_follow_source_files()
             blob = self._tip(commit).blobs.get(path, "")
             parsed = self._declared_blobs.get(blob)
             if parsed is None:
@@ -7697,11 +7740,48 @@ class Ledger:
         self._active_declarations[self._tip(commit).blobs.get(path, "")] = parsed
         return parsed
 
+    def _prepare_follow_items(self, blobs: Iterable[str]) -> None:
+        unread = tuple(dict.fromkeys(blob for blob in blobs if blob not in self._follow_items))
+        if unread:
+            with _reader_prerequisite():
+                self._follow_items.update(style_reader.read_declaration_items(self.repo, unread))
+            while len(self._follow_items) > FOLLOW_ITEM_FILES:
+                _ = self._follow_items.popitem(last=False)
+
+    def _release_follow_source_files(self) -> None:
+        for parsed in self._active_declarations.values():
+            parsed.release_source()
+        self._active_declarations.clear()
+        for blob in self._used_site_sources:
+            self._site_sources[blob].release_parsed()
+        self._used_site_sources.clear()
+        self._site_sources.clear()
+        self._parsed_files.clear()
+        self._declared_blobs.clear()
+        if self.reader_source == style_config.ReaderSource.RUST:
+            self._declared_files.clear()
+        self._reader_blob_facts.clear()
+        self._reader_name_sites.clear()
+        self._item_bodies.clear()
+        self._name_sites.clear()
+
     def _file_items(self, commit: str, path: str) -> tuple[DeclaredItem, ...]:
         """Keep item metadata after a file scan releases its parsing indexes."""
         key = (commit, path)
         if self._maintaining_findings:
             self._finding_metadata.add(key)
+        if self._follow_outcomes_only and self.reader_source == style_config.ReaderSource.RUST:
+            blob = self._tip(commit).blobs.get(path)
+            if blob is None:
+                return ()
+            if self._maintaining_findings:
+                self._finding_objects.add(blob)
+            self._prepare_follow_items((blob,))
+            self._follow_items.move_to_end(blob)
+            items = self._follow_items[blob]
+            if isinstance(items, style_reader.UnreadableFact):
+                raise CheckCouldNotRun(f"reader blob {blob}: {items.reason.value}")
+            return items
         if key not in self._declared_files:
             blob = self._tip(commit).blobs.get(path, "")
             if self._maintaining_findings and blob and self.reader_source == style_config.ReaderSource.PYTHON:
@@ -8077,9 +8157,18 @@ class Ledger:
     def _crate_declares(self, tip: RepositoryTip, crate: str, name: str) -> bool:
         key = (tip.commit, crate, name)
         if key not in self._crate_names:
-            self._crate_names[key] = any(item.declaration.name == name
-                                         for path in tip.rust_files if tip.crate(path) == crate
-                                         for item in self._file_items(tip.commit, path))
+            paths = (path for path in tip.rust_files if tip.crate(path) == crate)
+            if self._follow_outcomes_only and self.reader_source == style_config.ReaderSource.RUST:
+                for batch in batched(paths, FOLLOW_BATCH_SIZE):
+                    self._prepare_follow_items(tip.blobs[path] for path in batch)
+                    if any(item.declaration.name == name for path in batch for item in self._file_items(tip.commit, path)):
+                        self._crate_names[key] = True
+                        break
+                else:
+                    self._crate_names[key] = False
+            else:
+                self._crate_names[key] = any(item.declaration.name == name
+                                             for path in paths for item in self._file_items(tip.commit, path))
         return self._crate_names[key]
 
     def _outside_body_check(self, read: str, old_path: str, old: DeclaredItem, commit: str, path: str,
@@ -8524,12 +8613,18 @@ class Ledger:
         if versions == self._site_source_versions:
             return
         self._site_source_versions = versions
+        self._clear_site_rows()
+
+    def _clear_site_rows(self) -> None:
+        self._clear_site_proofs()
+        self._built_rename_evidence.clear()
+        self._built_rename_objects.clear()
+
+    def _clear_site_proofs(self) -> None:
         self._site_evidence.clear()
         self._finding_anchors.clear()
         self._finding_histories.clear()
         self._follow_evidence.clear()
-        self._built_rename_evidence.clear()
-        self._built_rename_objects.clear()
         self._site_rule_families.clear()
         self._site_holding_rows.clear()
         self._inactive_site_holders.clear()
@@ -8537,19 +8632,22 @@ class Ledger:
         self._loaded_site_findings.clear()
         self._loaded_site_holders.clear()
 
+    def _source_histories(self, ids: tuple[str, ...]) -> dict[str, FindingSourceHistory]:
+        rows = cast(list[tuple[str, str, str, str, str]], self._connection.execute(
+            "SELECT h.finding_id,h.anchor_commit,h.followed_from_commit,COALESCE(t.checkpoint,''),COALESCE(t.base,'') "
+            + "FROM held_findings h LEFT JOIN tickets t ON t.id=h.ticket "
+            + "WHERE h.finding_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(ids),)).fetchall())
+        return {identity: FindingSourceHistory(anchor, previous, ((checkpoint, base),) if checkpoint or base else ())
+                for identity, anchor, previous, checkpoint, base in rows}
+
     def _load_site_rows(self, findings: tuple[HeldFinding, ...]) -> None:
         """Load histories and judgment domains for requested findings only."""
         self._refresh_site_rows()
         pending = tuple(finding for finding in findings if finding.finding_id not in self._loaded_site_findings)
         if not pending:
             return
-        histories = cast(list[tuple[str, str, str, str, str]], self._connection.execute(
-            "SELECT h.finding_id,h.anchor_commit,h.followed_from_commit,COALESCE(t.checkpoint,''),COALESCE(t.base,'') "
-            + "FROM held_findings h LEFT JOIN tickets t ON t.id=h.ticket "
-            + "WHERE h.finding_id IN (SELECT value FROM json_each(?))",
-            (json.dumps(tuple(finding.finding_id for finding in pending)),)).fetchall())
-        for identity, anchor, previous, checkpoint, base in histories:
-            self._finding_histories[identity] = FindingSourceHistory(anchor, previous, ((checkpoint, base),) if checkpoint or base else ())
+        self._finding_histories.update(self._source_histories(tuple(finding.finding_id for finding in pending)))
         for finding in pending:
             holder = (finding.rule, finding.ticket)
             if holder not in self._loaded_site_holders:
@@ -8690,12 +8788,13 @@ class Ledger:
         if not requested:
             return {}
         self._refresh_site_rows()
-        tip = self._tip(at)
-        missing = tuple(dict.fromkeys(finding.finding_id for finding in requested
-                                      if (finding, tip.commit) not in self._follow_evidence))
-        if missing:
-            with self._finding_observation():
-                _ = self._declaration_reading(missing, tip, lambda _: False)
+        with self.on_demand_tip_facts():
+            tip = self._tip(at)
+            missing = tuple(dict.fromkeys(finding.finding_id for finding in requested
+                                          if (finding, tip.commit) not in self._follow_evidence))
+            if missing:
+                with self._finding_observation():
+                    _ = self._declaration_reading(missing, tip, lambda _: False)
         return {finding.finding_id: self._follow_evidence.get((finding, tip.commit),
                                                              NeedsJudgment("finding changed while reading"))
                 for finding in requested}
@@ -8792,16 +8891,20 @@ class Ledger:
                   asdict(finding.follow), asdict(self._finding_history(finding)))
         return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
-    def _declaration_outcome(self, finding: HeldFinding, tip: RepositoryTip, rust_files: frozenset[str],
-                             approved: Callable[[Path], bool], renames: tuple[BuiltRename, ...],
-                             built_findings: tuple[HeldFinding, ...]) -> DeclarationOutcome:
+    def _declaration_unread(self, finding: HeldFinding) -> bool:
         if not isinstance(finding.state, (Unfiled, Filed)) or PurePosixPath(finding.path).suffix != ".rs":
-            return DeclarationNotRead(finding)
+            return True
         if isinstance(finding.state, Unfiled):
             judging = cast(list[tuple[TicketState]], self._connection.execute(
                 "SELECT state FROM tickets WHERE id=?", (finding.ticket,)).fetchall())
-            if judging and judging[0][0] in ("assigned", "checkpointed"):
-                return DeclarationNotRead(finding)
+            return bool(judging and judging[0][0] in ("assigned", "checkpointed"))
+        return False
+
+    def _declaration_outcome(self, finding: HeldFinding, tip: RepositoryTip, rust_files: frozenset[str],
+                             approved: Callable[[Path], bool], renames: tuple[BuiltRename, ...],
+                             built_findings: tuple[HeldFinding, ...]) -> DeclarationOutcome:
+        if self._declaration_unread(finding):
+            return DeclarationNotRead(finding)
         anchor = self.finding_anchor(finding)
         if isinstance(anchor, NeedsJudgment):
             return DeclarationNotRead(finding)
@@ -9173,6 +9276,10 @@ class Ledger:
         if self._maintaining_findings:
             self._finding_results().prepare(tuple(finding.finding_id for finding in built_findings), "built", self._judgment_objects_available)
         for finding in built_findings:
+            if self._follow_outcomes_only and len(self._tips) > FOLLOW_BUILT_TREES:
+                for commit in tuple(self._tips):
+                    if commit != tip.commit:
+                        self._release_declaration_commit(commit)
             with self._parsed_source_scope():
                 if not self._maintaining_findings:
                     built_renames.extend(self._built_rename_for(finding))
@@ -9252,27 +9359,30 @@ class Ledger:
         try:
             return self._read_declaration_groups(finding_ids, tip, approved)
         finally:
-            self._site_sources.clear()
-            self._used_site_sources.clear()
-            self._parsed_files.clear()
-            self._declared_blobs.clear()
-            self._active_declarations.clear()
-            self._commit_files.clear()
-            self._blob_bytes.clear()
-            self._item_bodies.clear()
-            self._name_sites.clear()
-            self._outside_diffs.clear()
-            self._tips.clear()
-            self._inputs.clear()
-            self._declared_files = {key: items for key, items in self._declared_files.items() if key[0] == tip.commit}
-            self._file_modules.clear()
-            self._extern_names.clear()
-            self._extern_file_names.clear()
-            self._trait_imports.clear()
-            self._trait_positions.clear()
-            self._module_links.clear()
-            self._type_header_conditions.clear()
-            style_footprint.tokenized_text.cache_clear()
+            self._release_declaration_sources(tip.commit)
+
+    def _release_declaration_sources(self, commit: str) -> None:
+        self._site_sources.clear()
+        self._used_site_sources.clear()
+        self._parsed_files.clear()
+        self._declared_blobs.clear()
+        self._active_declarations.clear()
+        self._commit_files.clear()
+        self._blob_bytes.clear()
+        self._item_bodies.clear()
+        self._name_sites.clear()
+        self._outside_diffs.clear()
+        self._tips.clear()
+        self._inputs.clear()
+        self._declared_files = {key: items for key, items in self._declared_files.items() if key[0] == commit}
+        self._file_modules.clear()
+        self._extern_names.clear()
+        self._extern_file_names.clear()
+        self._trait_imports.clear()
+        self._trait_positions.clear()
+        self._module_links.clear()
+        self._type_header_conditions.clear()
+        style_footprint.tokenized_text.cache_clear()
 
     def _read_declaration_groups(self, finding_ids: tuple[str, ...], tip: RepositoryTip,
                                  approved: Callable[[Path], bool]) -> DeclarationReading:
@@ -9285,6 +9395,51 @@ class Ledger:
         findings = {row[0]: self._held_from(row) for row in rows}
         return tuple(findings[identity] if identity in findings else self._held(identity) for identity in finding_ids)
 
+    @staticmethod
+    def _unchanged_follow_identity(path: str, tip: RepositoryTip, encoded: str,
+                                   catalog: str, locale: tuple[str, ...]) -> tuple[str, str, tuple[str, ...], str, str]:
+        entry = tip.entries.get(path)
+        # Include the mode, since the declaration reader treats a mode change as a path change.
+        mode, object_id = (entry.mode, entry.object) if entry is not None else ("", "")
+        return encoded, catalog, locale, mode, object_id
+
+    def _follow_source_groups(
+            self, findings: tuple[HeldFinding, ...], tip: RepositoryTip,
+            quiet: Callable[[DeclarationInPlace | DeclarationNotRead, tuple[str, ...]], None]
+    ) -> tuple[tuple[str, ...], ...]:
+        """Settle quiet outcomes without reading file contents. Group other findings by their source commits."""
+        histories = self._source_histories(tuple(finding.finding_id for finding in findings))
+        groups: dict[tuple[str, ...], list[str]] = {}
+        for finding in findings:
+            history = histories.get(finding.finding_id)
+            if history is None:
+                groups.setdefault((), []).append(finding.finding_id)
+                continue
+            if self._declaration_unread(finding):
+                quiet(DeclarationNotRead(finding), ())
+                continue
+            recorded = finding.follow.commit if isinstance(finding.follow, FollowedDeclaration) else history.anchor_commit
+            if not recorded:
+                if history.judging:
+                    groups.setdefault(history.judging[0], []).append(finding.finding_id)
+                else:
+                    quiet(DeclarationNotRead(finding), ())
+                continue
+            resolved = self._judged_from(((recorded, ""),))
+            if isinstance(resolved, NoJudgedCommit) or resolved.commit != recorded:
+                # A missing source or a symbolic reference needs a fresh read.
+                groups.setdefault((recorded,), []).append(finding.finding_id)
+                continue
+            objects = (resolved.commit, tip.commit)
+            if not self._read_ancestry(*objects):
+                quiet(DeclarationNotRead(finding), objects)
+            elif finding.path not in self._tree_changes(*objects):
+                blob = tip.blobs.get(finding.path)
+                quiet(DeclarationInPlace(finding), (*objects, blob) if blob else objects)
+            else:
+                groups.setdefault((resolved.commit,), []).append(finding.finding_id)
+        return tuple(tuple(group) for group in groups.values())
+
     def _maintained_declaration_groups(self, finding_ids: tuple[str, ...], tip: RepositoryTip,
                                        approved: Callable[[Path], bool]) -> DeclarationReading:
         results = self._finding_results()
@@ -9295,14 +9450,38 @@ class Ledger:
         catalog = input_identity(tuple((rule.rule_id, rule.blob, rule.judgment_identity, encode_proof(rule.reach))
                                        for rule in self._catalog))
         locale = self._search_locale()
-        identities = {finding.finding_id: (encode_proof(finding), tip.commit, catalog, locale) for finding in findings}
         outcomes: dict[str, DeclarationOutcome] = {}
-        pending: list[str] = []
+        pending: dict[str, None] = {}
         for finding in findings:
-            stored = results.load(finding.finding_id, "synced", identities[finding.finding_id],
-                                  self._judgment_objects_available, approved)
+            finding_id = finding.finding_id
+            identity = (encode_proof(finding), tip.commit, catalog, locale)
+            if self._follow_outcomes_only:
+                stored = results.load_follow_outcome(finding_id, identity, self._judgment_objects_available, approved)
+                if isinstance(stored, UnstoredFact):
+                    compact = results.load(finding_id, "follow_outcome", identity,
+                                           self._judgment_objects_available, approved)
+                    if isinstance(compact, StoredFindingProof):
+                        stored = replace(compact, result=cast(str, json.loads(compact.result)))
+                if isinstance(stored, UnstoredFact):
+                    unchanged = results.load(finding_id, "follow_unchanged",
+                                             self._unchanged_follow_identity(finding.path, tip, identity[0], catalog, locale),
+                                             self._judgment_objects_available, lambda _: False)
+                    if (isinstance(unchanged, StoredFindingProof)
+                            and self._read_ancestry(cast(str, json.loads(unchanged.result)), tip.commit)):
+                        outcomes[finding_id] = DeclarationInPlace(finding)
+                    else:
+                        pending[finding_id] = None
+                elif stored.result == "in_place":
+                    outcomes[finding_id] = DeclarationInPlace(finding)
+                elif stored.result == "not_read":
+                    outcomes[finding_id] = DeclarationNotRead(finding)
+                else:
+                    outcome = cast(DeclarationOutcome, self._decode_finding_proof(stored.result))
+                    outcomes[finding_id] = _follow_outcome_summary(replace(outcome, finding=finding))
+                continue
+            stored = results.load(finding_id, "synced", identity, self._judgment_objects_available, approved)
             if isinstance(stored, UnstoredFact):
-                pending.append(finding.finding_id)
+                pending[finding_id] = None
                 continue
             outcome, evidence, anchor, metadata = cast(tuple[DeclarationOutcome, SiteEvidence, FindingAnchor | NeedsJudgment,
                                                              tuple[tuple[str, str], ...]],
@@ -9323,14 +9502,46 @@ class Ledger:
                 answer = approved(path)
                 approvals[str(path)] = answer
                 return answer
+            def store_quiet(outcome: DeclarationInPlace | DeclarationNotRead, objects: tuple[str, ...], *,
+                            unchanged: bool = False) -> None:
+                finding = outcome.finding
+                identity = (encode_proof(finding), tip.commit, catalog, locale)
+                kind = "in_place" if isinstance(outcome, DeclarationInPlace) else "not_read"
+                if unchanged:
+                    results.store(finding.finding_id, "follow_unchanged",
+                                  self._unchanged_follow_identity(finding.path, tip, identity[0], catalog, locale),
+                                  tip.commit, versions, (("held_findings", finding.finding_id, ""),
+                                                         ("tickets", finding.ticket, "")), objects, ())
+                else:
+                    results.store(finding.finding_id, "follow_outcome", identity, kind,
+                                  versions, self._finding_edges(finding), objects, tuple(approvals.items()))
+
+            def quick(outcome: DeclarationInPlace | DeclarationNotRead, objects: tuple[str, ...]) -> None:
+                if not self._judgment_objects_available(objects):
+                    for object_id in objects:
+                        if not self._judgment_objects_available((object_id,)):
+                            _ = _git_bytes(self.repo, "cat-file", "-p", object_id)
+                outcomes[outcome.finding.finding_id] = outcome
+                store_quiet(outcome, objects, unchanged=isinstance(outcome, DeclarationInPlace))
+                if len(outcomes) % FOLLOW_BATCH_SIZE == 0:
+                    self._flush_refill_writes()
+
             def publish(outcome: DeclarationOutcome) -> None:
                 finding = outcome.finding
-                evidence = self._follow_evidence[(finding, tip.commit)]
                 anchor = self.finding_anchor(finding)
                 objects = tuple(sorted(self._finding_objects))
+                outcomes[finding.finding_id] = _follow_outcome_summary(outcome) if self._follow_outcomes_only else outcome
+                unchanged = (isinstance(outcome, DeclarationInPlace) and isinstance(anchor, FindingAnchor)
+                             and finding.path not in self._changed_paths[(anchor.commit, tip.commit)])
+                if isinstance(outcome, DeclarationInPlace | DeclarationNotRead):
+                    if self._judgment_objects_available(objects) and (unchanged or self._follow_outcomes_only):
+                        store_quiet(outcome, objects, unchanged=unchanged)
+                    if self._follow_outcomes_only:
+                        approvals.clear()
+                        return
+                evidence = self._follow_evidence[(finding, tip.commit)]
                 metadata = tuple((path, tip.blobs[path]) for commit, path in sorted(self._finding_metadata)
                                  if commit == tip.commit and path in tip.blobs and tip.blobs[path] in self._finding_objects)
-                outcomes[finding.finding_id] = outcome
                 if self._judgment_objects_available(objects):
                     for path, blob in metadata:
                         if self.reader_source == style_config.ReaderSource.RUST:
@@ -9338,12 +9549,30 @@ class Ledger:
                         if isinstance(results.facts.input_fact("finding_declarations", blob, 1), UnstoredFact):
                             results.facts.publish_input("finding_declarations", blob, 1,
                                                         encode_proof(self._declared_files[(tip.commit, path)]))
-                    results.store(finding.finding_id, "synced", identities[finding.finding_id],
-                                  (outcome, evidence, anchor, metadata), versions,
-                                  self._finding_edges(finding),
+                    identity = (encode_proof(finding), tip.commit, catalog, locale)
+                    results.store(finding.finding_id, "synced", identity,
+                                  (outcome, evidence, anchor, metadata), versions, self._finding_edges(finding),
                                   objects, tuple(approvals.items()), crate=tip.crate(finding.path))
                 approvals.clear()
-            _ = self._compute_declaration_groups(tuple(pending), tip, observed_approval, publish)
+            if self._follow_outcomes_only:
+                groups = self._follow_source_groups(tuple(finding for finding in findings if finding.finding_id in pending),
+                                                     tip, quick)
+                del findings
+                self._flush_refill_writes()
+                for group in groups:
+                    for batch in batched(group, FOLLOW_BATCH_SIZE):
+                        _ = self._compute_declaration_groups(batch, tip, observed_approval, publish)
+                        self._release_declaration_sources(tip.commit)
+                        self._tips[tip.commit] = tip
+                        self._clear_site_proofs()
+                        self._site_maps.clear()
+                        self._outside_bodies.clear()
+                        self._binding_proofs.clear()
+                        self._declared_files.clear()
+                        self._reader_blob_facts.clear()
+                        self._reader_name_sites.clear()
+            else:
+                _ = self._compute_declaration_groups(tuple(pending), tip, observed_approval, publish)
         return DeclarationReading(tip.commit, tuple(outcomes[identity] for identity in finding_ids))
 
     @contextmanager
@@ -9401,8 +9630,12 @@ class Ledger:
                         with self._finding_calculation(finding, tip):
                             outcome = self._declaration_outcome(self._held(finding.finding_id), tip, rust_files, approved,
                                                                 built.renames, built.findings)
-                            outcomes[index] = outcome
+                            outcomes[index] = _follow_outcome_summary(outcome) if self._follow_outcomes_only else outcome
                             finding = outcome.finding
+                            if (self._follow_outcomes_only
+                                    and isinstance(outcome, DeclarationInPlace | DeclarationNotRead)):
+                                publish(outcome)
+                                continue
                             if isinstance(outcome, FindingSite):
                                 evidence = outcome.evidence
                             elif isinstance(outcome, DeclarationMoved):
@@ -9428,12 +9661,47 @@ class Ledger:
         self._flush_refill_writes()
         return DeclarationReading(tip.commit, tuple(outcomes[index] for index in range(len(findings))))
 
+    @contextmanager
+    def follow_outcomes(self) -> Generator[None]:
+        """Read follow outcomes without retaining proof data for later filing checks."""
+        if self._follow_outcomes_only:
+            yield
+            return
+        with closing(sqlite3.connect("")) as index:
+            _ = index.execute("PRAGMA cache_size=-2048")
+            _ = index.execute("PRAGMA journal_mode=OFF")
+            _ = index.execute("CREATE TABLE names (word_class TEXT, word TEXT, blob TEXT, "
+                              + "PRIMARY KEY (word_class, word, blob)) WITHOUT ROWID")
+            self._follow_words = index
+            self._follow_outcomes_only = True
+            self._reader_indexed_blobs.clear()
+            self._reader_missing_blobs.clear()
+            self._named_files.clear()
+            try:
+                yield
+            finally:
+                self._follow_outcomes_only = False
+                self._follow_words = None
+                self._clear_site_rows()
+                self._site_maps.clear()
+                self._outside_bodies.clear()
+                self._binding_proofs.clear()
+                self._declared_files.clear()
+                self._reader_blob_facts.clear()
+                self._reader_prepared_commits.clear()
+                self._reader_name_sites.clear()
+                self._reader_word_blobs.clear()
+                self._reader_indexed_blobs.clear()
+                self._reader_missing_blobs.clear()
+                self._named_files.clear()
+                self._follow_items.clear()
+
     def declaration_reading(self, finding_ids: Iterable[str], approved: Callable[[Path], bool]) -> DeclarationReading:
         """What follow_declarations writes for the findings at the synced tip; it writes nothing.
 
         approved tells whether the user approved the decision at a path.
         """
-        with self._on_demand_tip_facts(), self._finding_observation():
+        with self.on_demand_tip_facts(), self._finding_observation():
             return self._declaration_reading(tuple(finding_ids), self._synced_tip(), approved)
 
     def _coordinate_commit(self, finding: HeldFinding) -> str:
@@ -9441,6 +9709,7 @@ class Ledger:
         return anchor.commit if isinstance(anchor, FindingAnchor) else ""
 
     def follow_declarations(self, finding_ids: Iterable[str], at: str, approved: Callable[[Path], bool], *,
+                            reading: DeclarationReading | None = None,
                             validate: Callable[[DeclarationReading], None] = lambda _: None) -> DeclarationReading:
         """Move each finding whose declaration moved to one other file, or whose item a built rename renamed, there,
         build each filed rename whose new name is declared and whose decision is approved, and withdraw each finding
@@ -9451,18 +9720,27 @@ class Ledger:
         at a path, and it is read again under the write lock. The plan comes before the write lock; if a row it read
         changes before the lock, the step starts again. A git failure stops before any write.
 
+        Reuse reading for the first attempt. Under the lock, read only the findings this step writes.
         validate checks the plan against a selection reply before each write attempt.
         """
         ids = tuple(finding_ids)
+        if reading is not None and (reading.tip != at
+                                    or tuple(item.finding.finding_id for item in reading.outcomes) != ids):
+            raise LedgerError("the follow reading does not match the requested findings and tip")
 
         def moved_tip() -> LedgerError:
             return LedgerError(f"the synced tip moved from {at} since the declarations were read; rerun")
 
         def attempt() -> DeclarationReading:
+            nonlocal reading
             if self.synced_commit() != at:
                 raise moved_tip()
             tip = self._tip(at)
-            plan = self._declaration_reading(ids, tip, approved)
+            if reading is None:
+                with self._finding_observation():
+                    plan = self._declaration_reading(ids, tip, approved)
+            else:
+                plan, reading = reading, None
             validate(plan)
             moves = [item for item in plan.outcomes if isinstance(item, DeclarationMoved)]
             sites = [item for item in plan.outcomes if isinstance(item, FindingSite)]
@@ -9471,12 +9749,15 @@ class Ledger:
             removals = [item for item in plan.outcomes if isinstance(item, DeclarationRemoved)]
             if not moves and not renames and not removals and not follows:
                 return plan
+            changed = tuple(item for item in plan.outcomes
+                            if isinstance(item, DeclarationMoved | DeclarationRenamed | DeclarationRemoved)
+                            or isinstance(item, FindingSite) and isinstance(item.evidence, UnchangedSite))
             with self._write_transaction(immediate=True):
                 if self.synced_commit() != at:
                     raise moved_tip()
-                current = self._declaration_reading(ids, tip, approved)
+                current = self._declaration_reading(tuple(item.finding.finding_id for item in changed), tip, approved)
                 validate(current)
-                if current != plan:
+                if current.outcomes != changed:
                     raise ChangedBeforeLock("the findings or their decisions changed while their declarations were read; rerun")
                 affected = {finding.build_ticket.ticket
                             for finding in (*(item.finding for item in moves), *(finding for finding, _ in follows))
@@ -9508,7 +9789,7 @@ class Ledger:
                 self._check_ticket_pipelines()
             return plan
 
-        with self._on_demand_tip_facts():
+        with self.on_demand_tip_facts():
             return retry_on_change(attempt)
 
     def mark_built(self, finding_id: str) -> None:

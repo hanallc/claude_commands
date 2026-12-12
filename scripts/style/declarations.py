@@ -636,9 +636,8 @@ def _reader_body_spans(value: object, tokens: tuple[style_footprint.TokenSpan, .
     return result
 
 
-def decode_reader_fact(text: str, tokens: tuple[style_footprint.TokenSpan, ...],
-                       value: dict[str, object], token_lines: tuple[int, ...]) -> DeclaredFile:
-    """Restore compact declaration facts without scanning Rust source."""
+def decode_reader_items(value: dict[str, object]) -> tuple[DeclaredItem, ...]:
+    """Read declaration metadata without expanding source tokens."""
     items: list[DeclaredItem] = []
     for entry in _reader_values(value["items"]):
         fields = _reader_fields(entry)
@@ -649,29 +648,39 @@ def decode_reader_fact(text: str, tokens: tuple[style_footprint.TokenSpan, ...],
             _reader_number(fields["keyword_line"]), _reader_number(fields["first_line"]),
             _reader_number(fields["last_line"]), _reader_trait(fields["implemented_trait"]),
             _reader_position(fields["import_position"]), _reader_type(fields["implemented_type"])))
+    return tuple(items)
+
+
+def decode_reader_fact(text: str, value: dict[str, object], archived_words: bytes, archived_kinds: bytes,
+                       starts: array[int], token_lines: array[int]) -> DeclaredFile:
+    """Restore a file with the reader's compressed words and positions."""
+    items = decode_reader_items(value)
     spans = tuple(_reader_span(span) for span in _reader_values(value["spans"]))
     others = tuple(_reader_span(span) for span in _reader_values(value["others"]))
     if len(spans) != len(items):
         raise ValueError("the declaration reader returned different item and span counts")
-    if any(span.keyword >= len(tokens) or span.end >= len(tokens) for span in (*spans, *others)):
+    if any(span.keyword >= len(starts) or span.end >= len(starts) for span in (*spans, *others)):
         raise ValueError("the declaration reader returned a span outside the tokens")
-    if len(token_lines) != len(tokens):
+    if len(token_lines) != len(starts):
         raise ValueError("the declaration reader returned different token and line counts")
-    lines = array("I", token_lines)
     offsets: tuple[array[int], array[int]] | style_footprint.UnreadableTokenSpans
-    if any(span.token.kind == "unknown" for span in tokens):
+    if b'"unknown"' in zlib.decompress(archived_kinds):
         offsets = style_footprint.UnreadableTokenSpans("the declaration reader returned an unknown token")
     else:
-        offsets = array("I", (span.start for span in tokens)), array("I", (span.end for span in tokens))
-    archived_words = zlib.compress(json.dumps(tuple(span.token.value for span in tokens), ensure_ascii=True).encode(), level=1)
-    archived_kinds = zlib.compress(json.dumps(tuple(span.token.kind for span in tokens)).encode(), level=1)
-    file = DeclaredFile(tuple(items), zlib.compress(text.encode(), level=1), spans, others, lines,
+        words = cast(list[str], json.loads(zlib.decompress(archived_words)))
+        offsets = starts, array("I", (start + len(word) for start, word in zip(starts, words, strict=True)))
+    file = DeclaredFile(items, zlib.compress(text.encode(), level=1), spans, others, token_lines,
                         archived_words, archived_kinds, offsets)
-    normalized = _reader_body_spans(value["body_tokens"], tokens)
+    body = value["body_tokens"]
+    if body == "original":
+        file.__dict__["normalized_source_tokens"] = (
+            style_footprint.UnreadableTokenSpans("the reader returned an unknown normalized token")
+            if isinstance(offsets, style_footprint.UnreadableTokenSpans)
+            else NormalizedSourceTokens(archived_words, archived_kinds, offsets))
+        return file
+    normalized = _reader_body_spans(body, ())
     if isinstance(normalized, style_footprint.UnreadableTokenSpans):
         file.__dict__["normalized_source_tokens"] = normalized
-    elif normalized is tokens and not isinstance(offsets, style_footprint.UnreadableTokenSpans):
-        file.__dict__["normalized_source_tokens"] = NormalizedSourceTokens(archived_words, archived_kinds, offsets)
     else:
         file.__dict__["normalized_source_tokens"] = NormalizedSourceTokens(
             zlib.compress(json.dumps(tuple(span.token.value for span in normalized), ensure_ascii=True).encode(), level=1),

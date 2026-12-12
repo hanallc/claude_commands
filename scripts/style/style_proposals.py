@@ -823,13 +823,20 @@ def file_decision(writer: DecisionWriter, key: DecisionKey, items: tuple[style_l
 
 
 def file_proposals(ledger: style_ledger.Ledger, proposals: Path, parent: str) -> FilingResult:
+    with ledger.on_demand_tip_facts():
+        return _file_proposals(ledger, proposals, parent)
+
+
+def _file_proposals(ledger: style_ledger.Ledger, proposals: Path, parent: str) -> FilingResult:
     from scripts.style.add_style import StandingStyleProduction
 
     writer = decision_writer(ledger, proposals, parent)
     # Filing never puts a site whose declaration moved or is gone in a decision. Its left lines wait for a person.
     follow = run_follow(writer, unfiled_and_filed(ledger), dry_run=False)
     print(follow_totals(follow))
-    skipped = [*follow.skipped, *run_withdrawal(writer, dry_run=False)]
+    follow_skipped = follow.skipped
+    del follow
+    skipped = [*follow_skipped, *run_withdrawal(writer, dry_run=False)]
     directories = workspace_directories(ledger)
     waiting = ledger.held_findings(style_ledger.UnfiledFindingsFromOpenTickets())
     for ticket, count in sorted(Counter(finding.ticket for finding in waiting).items()):
@@ -1979,7 +1986,9 @@ def run_follow(writer: DecisionWriter, findings: Iterable[style_ledger.HeldFindi
     """
     ledger = writer.ledger
     ids = tuple(finding.finding_id for finding in findings)
-    planned = ledger.declaration_reading(ids, approved_decision)
+    del findings
+    with ledger.follow_outcomes():
+        planned = ledger.declaration_reading(ids, approved_decision)
     skipped: list[Path] = []
     for issue in sorted({outcome.finding.state.proposal for outcome in planned.outcomes
                          if (isinstance(outcome, (style_ledger.DeclarationMoved, style_ledger.DeclarationRemoved))
@@ -2007,16 +2016,16 @@ def run_follow(writer: DecisionWriter, findings: Iterable[style_ledger.HeldFindi
                if isinstance(outcome.finding.state, style_ledger.Filed) and outcome.finding.state.proposal in skipped}
     # Built means approved and in the code, so the ledger builds a rename only when its decision is approved, reading
     # the answer again under its write lock. The first step after the approval builds it.
-    if dry_run:
-        reading = style_ledger.DeclarationReading(planned.tip, tuple(outcome for outcome in planned.outcomes
-                                                                   if outcome.finding.finding_id not in refused))
-    elif any(isinstance(outcome, (style_ledger.DeclarationMoved, style_ledger.DeclarationRenamed, style_ledger.DeclarationRemoved))
-             or isinstance(outcome, style_ledger.FindingSite) and isinstance(outcome.evidence, style_ledger.UnchangedSite)
-             for outcome in planned.outcomes):
-        reading = ledger.follow_declarations((finding_id for finding_id in ids if finding_id not in refused),
-                                             planned.tip, approved_decision)
-    else:
-        reading = planned
+    reading = (style_ledger.DeclarationReading(planned.tip, tuple(outcome for outcome in planned.outcomes
+                                                                 if outcome.finding.finding_id not in refused))
+               if refused else planned)
+    if not dry_run and any(
+            isinstance(outcome, (style_ledger.DeclarationMoved, style_ledger.DeclarationRenamed, style_ledger.DeclarationRemoved))
+            or isinstance(outcome, style_ledger.FindingSite) and isinstance(outcome.evidence, style_ledger.UnchangedSite)
+            for outcome in reading.outcomes):
+        with ledger.follow_outcomes():
+            reading = ledger.follow_declarations((finding_id for finding_id in ids if finding_id not in refused),
+                                                 reading.tip, approved_decision, reading=reading)
     for outcome in reading.outcomes:
         if not isinstance(outcome, (style_ledger.DeclarationNotRead, style_ledger.DeclarationInPlace,
                                     style_ledger.RenameAwaitingApproval)):
