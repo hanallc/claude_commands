@@ -339,9 +339,6 @@ class MachineNamesFromConfigTests(unittest.TestCase):
         legacy_literals.update(("scripts/build_targets/build_targets.py", line) for line in (
             'if args.target and args.target != "natedev":',
             'if args.target == "natedev":',
-            'guest = guest_slot_status(state, labels) if name == "mac-linux" else ""',
-            'return format_state("mac-linux", StateUnreadable(str(error)))',
-            'return f"{line} · {format_state(\'mac-linux\', state).removeprefix(\'mac-linux: \')}"',
         ))
         # The Builds page keeps the names for saved rows, colors, and state paths.
         legacy_literals.update(("scripts/build_queue/memory_feed.py", line) for line in (
@@ -551,6 +548,16 @@ class GateRegistryContractTests(unittest.TestCase):
             _ = write_config_fixture(fixture.root / "build_targets.conf",
                 "targets=new-home\nkind.new-home=local\nplatform.new-home=linux\n")
             self.assertEqual(memory_feed.gate_target_reasons(targets, (), targets.names), reasons)
+
+    def test_module_isolation_uses_the_configured_local_host(self) -> None:
+        with PlacementFixture() as fixture:
+            _ = write_config_fixture(fixture.root / "build_targets.conf",
+                "targets=fixture-home\nkind.fixture-home=local\nplatform.fixture-home=linux\n"
+                + "sync.hosts.fixture-home=fixture-host\n")
+            with mock.patch.object(gate.conf, "local_host_key_name", return_value="fixture-host"):
+                self.assertTrue(gate._on_local_gate_host())  # pyright: ignore[reportPrivateUsage]
+            with mock.patch.object(gate.conf, "local_host_key_name", return_value="fixture-guest"):
+                self.assertFalse(gate._on_local_gate_host())  # pyright: ignore[reportPrivateUsage]
 
 
 if __name__ == "__main__":

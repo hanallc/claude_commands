@@ -213,6 +213,7 @@ from scripts.build_targets.target_config import (
     SshTarget,
     WRITES_TREE,
     StepRoute,
+    is_gate_guest,
     read_targets,
 )
 from scripts.direct.step_selection import Pinned, ROUTED, TargetSelection
@@ -325,7 +326,7 @@ class GuestSlotStatusReader(Protocol):
     def saved_guest_slots(self, directory: Path) -> tuple[tuple[float, str], ...]: ...
 
 
-def guest_slot_status(state: TargetState,
+def guest_slot_status(name: str, state: TargetState,
                       labels: Mapping[RunningJob | Held | KeptClaim, roster.UnitLabels]) -> str:
     """Show the guest slot from the queue state, even when its claim file is gone."""
     from scripts.build_targets.targets import Free, StateUnreadable, Unreachable
@@ -338,15 +339,17 @@ def guest_slot_status(state: TargetState,
         return ""
     except (OSError, ValueError) as error:
         if isinstance(state, Free):
-            return format_state("mac-linux", StateUnreadable(str(error)))
+            return format_state(name, StateUnreadable(str(error)))
         return ""
     if not slots:
         return ""
-    line = "mac-linux: busy"
-    for started_at, name in sorted(slots):
-        line += f" · {display_field(name)} since {local_time(datetime.fromtimestamp(started_at, timezone.utc))}"
+    name = display_field(name)
+    line = f"{name}: busy"
+    for started_at, job in sorted(slots):
+        line += f" · {display_field(job)} since {local_time(datetime.fromtimestamp(started_at, timezone.utc))}"
     if isinstance(state, (Unreachable, StateUnreadable)):
-        return f"{line} · {format_state('mac-linux', state).removeprefix('mac-linux: ')}"
+        detail = format_state(name, state).removeprefix(f"{name}: ")
+        return f"{line} · {detail}"
     return line + kept_claims_suffix(state.kept_claims, labels)
 
 
@@ -364,7 +367,7 @@ def command_status(probe: bool = False) -> int:
     except ConfigError as error:
         print(f"build targets: {error}", file=sys.stderr)
         return 2
-    states: list[tuple[str, TargetState]] = []
+    states: list[tuple[LocalTarget | SshTarget, TargetState]] = []
     holders: dict[RunningJob | Held | KeptClaim, str] = {}
     for target in targets:
         state = (
@@ -372,7 +375,7 @@ def command_status(probe: bool = False) -> int:
             if probe and isinstance(target, SshTarget)
             else target_state(target)
         )
-        states.append((target.name, state))
+        states.append((target, state))
         jobs = ((*state.jobs, *state.kept_claims) if isinstance(state, Running) else state.kept_claims
                 if isinstance(state, Free) else (state, *state.kept_claims) if isinstance(state, Held) else ())
         for job in jobs:
@@ -387,8 +390,9 @@ def command_status(probe: bool = False) -> int:
     alert = mac_idle.view_alert_line(time.time(), zone)
     if alert is not None:
         print(f"\033[1;31m{alert}\033[0m" if sys.stdout.isatty() else alert)
-    for name, state in states:
-        guest = guest_slot_status(state, labels) if name == "mac-linux" and not isinstance(state, Held) else ""
+    for target, state in states:
+        name = target.name
+        guest = guest_slot_status(name, state, labels) if not isinstance(state, Held) and is_gate_guest(target) else ""
         if guest:
             print(guest)
             continue

@@ -2349,6 +2349,20 @@ def run_suites(repo: Path, type_dirs: Sequence[str] = (),
                            selected=selected, time_limit=time_limit)
 
 
+def _on_local_gate_host() -> bool:
+    """Check whether this host runs the local gate provider."""
+    from scripts.build_targets import target_config
+
+    registry = target_config.read_registry(repository_if_fixture_missing=True)
+    host = conf.local_host_key_name()
+    for target in target_config.read_targets(purpose=target_config.RegistryRead.PLACEMENT, configuration=registry):
+        if isinstance(target, target_config.LocalTarget) and target.platform == "linux":
+            aliases = registry.value(f"sync.hosts.{target.name}", str, default="", allow_blank=True)
+            if host == target.name or any(host == conf.host_key_name(alias.strip()) for alias in aliases.split(",")):
+                return True
+    return False
+
+
 def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float, max_running_jobs: int, *,
                 source: Literal["tests-only", "checkpoint"], full: bool, mode: SuiteMode,
                 machine: SharedMachine | HoldExemptNamedModuleMachine | WholeMachine,
@@ -2582,7 +2596,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
            else nullcontext(None)) as reservation,
           (cpu_pool_scope() if needs_shared_slots else nullcontext(NoSharedCPU())) as cpu_pool):
         queued = placed or under_parent or (reservation is not None and isinstance(reservation.reservation, HeldReservation))
-        container = queued and sys.platform == "linux" and conf.local_host_key_name() == "natedev"
+        container = queued and sys.platform == "linux" and _on_local_gate_host()
         scope_prefix = suite_scope_prefix() if needs_shared_slots and not container else []
         # The wall time and the time limit start here, after the queue admits the gate.
         began = time.monotonic()
