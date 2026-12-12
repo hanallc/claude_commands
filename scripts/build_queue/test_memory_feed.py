@@ -1267,6 +1267,8 @@ class MemoryFeedTests(unittest.TestCase):
             + "names.integrate=integrate\nnames.test-affected=test affected\nnames.test=test\n"
             + "names.gate=gate\n")
         _ = write_config_fixture(self.root / "review_links.conf")
+        # A merge group claim reads its row cap.
+        _ = write_config_fixture(self.root / "merge_groups.conf")
         self.configure()
         self.configure_console()
         _ = (self.root / "mac-builds.json").write_text(json.dumps({"read_at": ADMISSION_NOW, "builds": [], "error": ""}))
