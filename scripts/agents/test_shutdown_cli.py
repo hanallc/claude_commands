@@ -166,6 +166,39 @@ class AgentsUsageTests(unittest.TestCase):
                     self.assertEqual(ssh.call_count, calls)
             resume.assert_not_called()
 
+    def test_resume_of_a_worker_restores_it_under_its_parent_on_the_parent_machine(self) -> None:
+        from scripts.production import worker
+
+        for host, calls in (("natedev", 0), ("mac", 1)):
+            with self.subTest(host=host):
+                parent = staff.StaffRow(StaffId("unit-row"), "unit", "alpha", staff.StaffRoot(),
+                    current_session=StaffId("alpha-session"), worktree=staff.PresentWorktree(host, Path("/fixture/alpha")),
+                    unit_type=staff.UnitDetails("direct"))
+                child = staff.StaffRow(StaffId("worker-row"), "worker", "p40-tooltip", staff.ReportsTo(parent.id),
+                    current_session=StaffId("worker-row"))
+                with (tempfile.TemporaryDirectory() as folder,
+                      mock.patch.dict(os.environ, shutdown_fixture_configuration(Path(folder))),
+                      mock.patch.object(shutdown, "local_machine", return_value="natedev"),
+                      mock.patch.object(shutdown, "other_machine", return_value="mac"),
+                      mock.patch.object(remote, "other_machine", return_value="mac"),
+                      mock.patch.object(herdr, "reboot_lock", return_value=nullcontext()),
+                      mock.patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((parent, child))),
+                      mock.patch.object(worker, "restore", return_value=worker.ExitCode.OK) as restore,
+                      mock.patch.object(stop_resume, "resume") as resume,
+                      mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                          ["ssh"], 0, "p40-tooltip: restored under alpha\nrc=0\n", "")) as ssh):
+                    code, output, errors = self.invoke(["resume", child.id])
+                self.assertEqual((code, errors), (0, ""))
+                self.assertIn("p40-tooltip: restored under alpha", output)
+                self.assertEqual(ssh.call_count, calls)
+                if calls:
+                    restore.assert_not_called()
+                    self.assertEqual(shlex.split(cast(list[str], ssh.call_args.args[0])[4].partition(";")[0])[-2:],
+                                     ["--", child.id])
+                else:
+                    restore.assert_called_once_with(parent.id, only=frozenset({child.id}))
+                resume.assert_not_called()
+
     def test_resume_dwight_retains_the_live_conversation_of_the_first_start(self) -> None:
         configuration = test_stop_resume.profile_switch_configuration()
         with (mock.patch.object(test_stop_resume, "write_config_fixture", write_shutdown_fixture_setting),

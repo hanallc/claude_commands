@@ -595,9 +595,28 @@ def _paused_resume_needs_message(row: staff.StaffRow) -> bool:
         stop_resume.ClaudeUp))
 
 
+def _resume_worker(row: staff.StaffRow, options: CommandLine) -> int:
+    """Resume a worker with no machine of its own through its parent (List 2730)."""
+    parent = staff.initial_snapshot().by_id(row.parent.id) if isinstance(row.parent, staff.ReportsTo) else None
+    if parent is None:
+        print(f"{row.name}: resume refused because the worker has no parent staff row", file=sys.stderr)
+        return 1
+    machine = stop_resume.member_machine(parent)
+    if machine and not unit_machine_is_local(machine):
+        return _resume_on(row, machine, options)
+    from scripts.production import worker
+
+    code = worker.restore(parent.id, only=frozenset({row.id}))
+    if code == worker.ExitCode.OK:
+        print(f"{row.name}: restored under {parent.name}")
+    return int(code)
+
+
 def _forward_resume(row: staff.StaffRow, options: CommandLine) -> int | None:
     """Resume a staff row on its configured workstation."""
     machine = stop_resume.member_machine(row)
+    if not machine and row.kind == "worker":
+        return _resume_worker(row, options)
     if not machine:
         if options.production:
             # Keep the local lookup for production units without a recorded machine.
@@ -606,6 +625,11 @@ def _forward_resume(row: staff.StaffRow, options: CommandLine) -> int | None:
         return 1
     if unit_machine_is_local(machine):
         return None
+    return _resume_on(row, machine, options)
+
+
+def _resume_on(row: staff.StaffRow, machine: str, options: CommandLine) -> int:
+    """Run the resume on the other workstation that holds the row."""
     if options.here:
         print(f"{row.name}: session is on {machine}", file=sys.stderr)
         return 1
