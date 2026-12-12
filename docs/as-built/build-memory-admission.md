@@ -170,8 +170,10 @@ A route that returns to natedev releases its cloud reservation before it request
 
 Cloud reservations need zero local memory.
 They do not consume memory room, CI room, head protection, start spacing, or progress memory.
-Local waits and cloud waits have separate admission orders.
-Cloud gates wait in arrival order when all cloud slots are in use.
+Direct cloud requests and scaler placements use the same admission order.
+The order includes the move pins for placement requests.
+The Builds page reads this order from the service.
+The page shows reservations that wait for cloud launch before the waits for admission.
 The wait text includes the used slots and the slot limit.
 `lanes.claude-aws.claude_commands=8` sets the limit in `config/build_targets.conf`.
 The used slots count cloud reservations and current scaler assignments.
@@ -1082,6 +1084,7 @@ At 8 MiB, it retains the newest events from the last 14 days in less than 6 MiB.
 1. `admitted` records the original arrival, admission time, wait seconds, need, need source, `is_head`, and `passed`.
 2. `left` records a cancelled waiter or a waiter whose owner is gone.
 3. `ended` records the reservation's end time, outcome, end kind, and sampled peak state.
+4. `token_gap` records when the step left for tokens and when it returned to the queue.
 
 `is_head` is true when the step was the first queued row in queue order.
 A token-waiting row is not a queued row.
@@ -2072,6 +2075,9 @@ Repository run limits use `lanes.<target>.<repository>` in `build_targets.conf`.
 A missing key or a value of zero closes the lane to new runs.
 Each lane is 0 or a positive whole number. There is no unlimited value.
 A step that waits on a lane of 0 shows "the <repository> lane on <machine> is 0" on the Builds page.
+A natedev lane of 0 is not an available place when the step has another place that is not excluded for good.
+Placement then excludes natedev with "the <repository> lane on natedev is 0", and the step does not stand in the natedev line.
+A step with no other place keeps its wait on the closed lane.
 `lanes.natedev.hana` permits one Hana Verify run at a time on natedev.
 `lanes.natedev.cargo-liner` permits one cargo-liner Verify run at a time on natedev.
 A run limit holds only candidates on that machine.
@@ -2970,7 +2976,7 @@ The drain check requires matching entry content and a matching recorded version;
 The service owns the durable admission state and the socket.
 `RankedWaiter` adds `PriorityUnit` or `NormalOrder` to a resolved row through `rank_waiter`.
 A durable waiter has no `priority_rank` or resolved `order` field.
-The order is priority, the step's original order time, then pid.
+The normal order uses unit priority, the step's original order time, and PID.
 Token waiters keep their clocks and places but cannot protect room as the head.
 `TokenWaitersOnly` distinguishes a token-only queue from an empty queue.
 
@@ -2985,6 +2991,37 @@ Retries retain the transition id and read only the saved log tail.
 The service imports old files once.
 A failed cleanup logs its path and retains its record.
 Each later finalization attempt uses the same guard, so other admissions continue.
+
+#### Pre-merge test mark
+
+A pre-merge test is a gate test of a change before the merge tool puts it on main.
+For a direct admission request, the service reads the PID from the socket credentials.
+For a placement request, it uses the verified coordinator process.
+The peer must be the request owner or one of its descendants.
+An ancestor of the peer must match a live land record by PID and process start time.
+The shared check reads the land process's session and checks its staff chain for the fixed staff ID of `natemerge`.
+A unit trial without a matching land record has the ordinary test mark.
+The service checks the land proof on each admission pass.
+A waiting gate returns to ordinary status when its land proof ends.
+
+Run `scripts/lib/py -m scripts.production.landing_waits --since <time>` for the memory wait report.
+Use Unix seconds or an ISO 8601 time with a UTC offset.
+The report counts steps that arrived at or after that time and have a complete memory wait.
+It prints count, median, and maximum in seconds for verified pre-merge tests and unit steps.
+For an unmarked `gate`, the report uses the staff chain of a matching current session.
+Inferred pre-merge tests appear in the row `Pre-merge tests before (by session)`.
+The report excludes older sessions because the staff record retains only current sessions.
+
+The pre-merge test mark changes only two records:
+1. The queue row has the job `pre-merge-test`. The Builds page shows it as `pre-merge test` (`names.pre_merge_test` and `about.pre_merge_test` in `config/build_steps.conf`).
+2. The `admitted`, `left`, `ended` and `token_gap` queue events have `landing_merge: true`.
+
+The mark gives no queue priority, no reservation and no target. A pre-merge test takes and gives a held place like each other test run.
+
+The check costs time in the service loop. Each new gate request reads its process lineage and the land records.
+On each pass, each waiting pre-merge test reads its land process again, and with a live land, the staff record.
+Measured on natedev on 2026-12-10: 10 waiting gates cost about 2.9 ms for the process and land reads, and about 1.8 ms more for 10 staff reads with a live land.
+A pre-merge test goes through placement like each other gate run.
 
 ### Mac disk floor
 
@@ -3693,7 +3730,7 @@ To use the keyboard, press Space on the handle, press an arrow key, then press E
 Press Escape to cancel.
 The numbers show queue positions.
 The policy still checks eligibility before each start.
-Cloud waits have their own order.
+Direct cloud waits have no move handle or queue number.
 
 The admission service gives each wait an ID when it enters the queue.
 The saved place binds the ID to the owner PID, process start time, original arrival time, and episode.
@@ -3758,8 +3795,8 @@ It shows the last 24 hours by default. The second window shows the last seven da
 Each green mark shows a passed invocation. Each red mark shows a failed invocation.
 The report combines overlapping marks at the display resolution and keeps exact run counts.
 Each row counts all invocations of the timer's service, including those from other triggers.
-A selected `Type=simple` service shows as running while systemd reports that invocation as active.
-Its start record does not count as a passed run. The timeline needs a completion record to count a result.
+An active invocation shows as running in the timer row and the open log panel.
+For `Type=oneshot`, the successful start job records completion. Other service types need a deactivation or failure record.
 The tooltip shows the job description, the systemd schedule, and the next run in the user’s time zone.
 The schedule also describes active path units that can start the same service.
 `scheduled_run_texts.py` holds the names and descriptions for the timers that the page shows.
@@ -3771,6 +3808,7 @@ The feed streams invocation boundaries from the journal and keeps seven days of 
 It reads seven days of journal records for each new service. It reads retained services from the previous refresh time.
 `report_refresh_seconds` sets the refresh interval and the timeout for each systemctl and journalctl call.
 Its default is 300 seconds. A timed-out refresh shows an error in the card.
+If the next refresh is due, it starts when the feed receives the previous result.
 The background task updates the marks for both time windows. The live memory refresh does not wait for it.
 
 A row selection requests the two newest excerpts from `/console/builds/scheduled-runs`.

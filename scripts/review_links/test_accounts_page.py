@@ -4,7 +4,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 
 from collections import Counter
 from collections.abc import Callable
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import fcntl
@@ -16,6 +16,7 @@ from io import StringIO
 import json
 import os
 import re
+import runpy
 from pathlib import Path
 import platform
 import shutil
@@ -1368,7 +1369,8 @@ window.fetch=(path,options)=>{
 
     def test_login_card_shows_reported_dates_in_end_order_and_the_following_request(self) -> None:
         reading = self.login_card_reading()
-        with (patch.object(remote, "local_machine", return_value="natedev"),
+        with (patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": ""}),
+              patch.object(remote, "local_machine", return_value="natedev"),
               patch.object(accounts, "read_status", return_value=reading) as status):
             page = accounts_page.page().decode()
         start = page.index('<h2>Logins</h2>')
@@ -1385,7 +1387,8 @@ window.fetch=(path,options)=>{
         self.assertIn('Next request: claude3 on mac, Fri 11-20', card)
         self.assertNotIn("fixture@example.invalid", card)
         self.assertIn('<button type="button" data-read-logins data-login-read-timeout-ms="60000">Read now</button>', card)
-        status.assert_called_once_with(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
+        status.assert_called_once_with(source=accounts.AccountsPageUsage(), include_models=True,
+                                       include_upcoming_move_lines=False, account_config=ANY)
 
     def test_login_card_uses_configured_tones_and_the_user_zone(self) -> None:
         reading = self.login_card_reading()
@@ -1778,6 +1781,7 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
               patch.object(time, "monotonic", return_value=100),
               patch.object(accounts_page, "render_with_facts", side_effect=render_fixture)):
             create_claude_account("claude4", login)
+            accounts.record_accounts_page_observation()
             self.assertTrue(usage_store.store_file().is_relative_to(home))
             stored_room(login, warning + 1, resets_at)
             self.assertFalse(marker in cache.get())
@@ -2417,7 +2421,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         stored = {claude_key: usage_store.StoredUsage(weekly=weekly_claude),
                   codex_key: usage_store.StoredUsage(weekly=weekly_codex)}
 
-        def refresh_store(reading: accounts.StatusReading) -> str:
+        def refresh_store(reading: accounts.StatusReading, **_settings: object) -> str:
             refreshed_at = (reading.checked_at + timedelta(seconds=1)).isoformat()
             updated = usage_store.StoredUsage(weekly={**weekly_codex, "at": refreshed_at})
             with usage_store.read_lock():
@@ -2440,6 +2444,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
               patch.object(accounts_page, "logins_board", side_effect=refresh_store) as refresh):
             with usage_store.read_lock():
                 usage_store.write(stored)
+            accounts.record_accounts_page_observation()
             page = accounts_page.page()
         refresh.assert_called_once()
         load.assert_called_once_with()
@@ -2584,7 +2589,8 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         readings = (replace(status_row("claude1"), claude_credit_use=agent_accounts.CreditsOn()),
                     replace(status_row("codex1"), tool="codex"),
                     replace(status_row("codex2"), tool="codex", use_credits=True),
-                    replace(status_row("~/.codex4"), tool="codex"), status_row("claude2"))
+                    replace(status_row("~/.codex4"), tool="codex"), status_row("claude2"),
+                    replace(status_row("codex 3"), tool="codex"), status_row("codex4"))
         markup = accounts_page.board(accounts.StatusReading(readings, (), (), timezone.utc, AT))
         for label, state in (("claude1", "true"), ("claude2", "false"), ("codex1", "false"), ("codex2", "true")):
             with self.subTest(label=label):
@@ -2596,6 +2602,8 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         unnamed = re.search(r'<tr[^>]*data-account-row="~/\.codex4">(.+?)</tr>', markup, re.S)
         assert unnamed is not None
         self.assertTrue(unnamed[1].endswith('<td class="left"><span class="default"></span></td>'))
+        for label in ("codex 3", "codex4"):
+            self.assertNotIn(f'data-credit-account="{label}"', markup)
         order = rendered_sort_orders(markup, "accounts")["enabled"]
         labels = re.findall(r'data-account-row="([^"]+)"', markup)
         for enabled, disabled in (("claude1", "claude2"), ("codex2", "codex1")):
@@ -2968,18 +2976,16 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
         self.assertIn("Invalid model registry section header", errors.getvalue())
 
     def test_accounts_refresh_gives_the_context_snapshot_to_each_registry_reader(self) -> None:
-        home = self.review_root.parent / "home"
-        (home / ".claude").mkdir(parents=True)
-        _ = (home / ".claude.json").write_text("{}", encoding="utf-8")
-        configuration = Path(os.environ["CONF_DIR"])
-        write_machine_config(configuration)
-        first = "[compact_windows]\nunit=283800\n[claude.families]\nopus=claude-opus-5-5\n"
-        newer = "[compact_windows]\nunit=308000\n[claude.families]\nsonnet=claude-sonnet-4-6\n"
-        registry = configuration / "models.conf"
+        families = "[claude.families]\nfable=fable\nopus=claude-opus-5-5\n"
+        first = "[compact_windows]\nunit=283800\n[production.claude]\ndirector=fable:high\n" + families
+        newer = "[compact_windows]\nunit=308000\n[production.claude]\ndirector=opus:high\n" + families
+        registry = Path(os.environ["MODELS_CONFIG_FILE"])
         physical_reads = iter((first, newer))
         read_paths: list[Path] = []
         read_file = conf_reads.read_text
-        observed: list[str] = []
+        reading = accounts.StatusReading(
+            (replace(status_row("claude1"), selected_roles=("units",)),), (), (), timezone.utc, AT,
+            first_next_moves=accounts.FirstNextMoveEntries())
 
         def read_text(path: str | os.PathLike[str]) -> str:
             if Path(path) == registry:
@@ -2987,24 +2993,11 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
                 return next(physical_reads)
             return read_file(path)
 
-        def observe(groups: accounts.GroupAccounts, *, include_workers: bool, include_models: bool,
-                    include_session_starts: bool, model_reader: accounts.SessionModelReader) -> accounts.LocalRoleSessions:
-            self.assertIsInstance(groups, dict)
-            self.assertTrue(include_workers and include_models and include_session_starts)
-            del model_reader
-            observed.append(models_registry.registry_text(registry))
-            return accounts.LocalRoleSessions({}, {}, (), (), (), False, frozenset())
-
-        with (scratch_account_home(home, {"REVIEW_LINKS_ROOT": str(self.review_root), "USER_ZONE": "UTC"}),
-              patch.dict(os.environ, {"CONF_DIR": str(configuration)}),
-              patch.object(role_map, "is_role_map_host", return_value=True),
-              patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected SSH")),
-              patch.object(accounts, "_start_session_counts_fetch", return_value=False),
-              patch.object(accounts, "_observed_role_sessions", side_effect=observe),
+        with (patch.object(accounts, "read_status", return_value=reading),
               patch.object(conf_reads, "read_text", side_effect=read_text)):
             page = accounts_page.page()
         self.assertIn(b'data-context-value="283800"', page)
-        self.assertEqual(observed, [first])
+        self.assertIn(b'data-move-group="units" data-move-default-measure="fable"', page)
         self.assertEqual(read_paths, [registry])
 
     def test_max_context_tooltips_distinguish_the_saved_window_from_the_next_save(self) -> None:
@@ -3097,6 +3090,7 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
 
     def test_roles_count_live_code_mode_sessions_by_role_and_in_total(self) -> None:
         from scripts.herdr import herdr, pane_launch
+        from scripts.lib import transcripts
         from scripts.message import sessions
 
         def member(index: int, name: str, kind: staff.Kind) -> staff.StaffRow:
@@ -3127,7 +3121,10 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
               patch.object(accounts, "_session_config_dir", return_value=account.ConfiguredClaudeFolder(directory)),
               patch.object(herdr, "process_environment",
                            side_effect=[{code_mode.CODE_MODE_ENV: value} for value in ("0", "1", "0")]),
-              patch.object(accounts.SessionModelReader, "claude", return_value=accounts.SessionModelUnknown())):
+              patch.object(accounts.SessionModelReader, "claude", return_value=accounts.SessionModelUnknown()),
+              patch.object(transcripts, "open_transcript", side_effect=AssertionError("status opened a transcript")),
+              patch.object(transcripts, "transcript_paths", side_effect=AssertionError("status searched transcripts")),
+              patch.object(code_mode, "transcript_paths", side_effect=AssertionError("Code Mode searched transcripts"))):
             observed = scan(accounts.GroupAccounts(units="claude1", showrunners="claude1"),
                             include_workers=False, include_models=True, model_reader=accounts.SessionModelReader())
         rows, _ = count((replace(status_row("claude1"), folder=str(directory)),), observed)
@@ -4401,7 +4398,7 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
         model = "gpt-6.2-sol"
         arguments = ["codex", f"--model={model}", "--config=model_reasoning_effort=high"]
         with (patch.object(reader, "_footer", side_effect=[(f"{model} high · fixture",), ()]),
-              patch.object(reader, "_worker_launch", return_value=(arguments, accounts.NoRunningSessionStart()))):
+              patch.object(reader, "_worker_launch", return_value=accounts.WorkerModelLaunch(arguments, 42, "start"))):
             footer = reader.worker(home, "fixture-footer", "codex", staff_pane="fixture:footer")
             launch = reader.worker(home, "fixture-launch", "codex", staff_pane="fixture:launch")
         assert isinstance(footer, accounts.ObservedSessionModel)
@@ -4424,6 +4421,64 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
                       model_row)
         self.assertIn(f'id="model-count-{model}-high-designer" tabindex="0" aria-label="1: design-job"', model_row)
         self.assertIn(">total</span>", summary)
+
+    def test_page_uses_the_saved_worker_model_with_a_hidden_footer(self) -> None:
+        from scripts.lib import transcripts
+
+        configuration = Path(os.environ["CONF_DIR"])
+        write_machine_config(configuration)
+        home = self.review_root.parent / "home"
+        codex = home / ".codex1"
+        director_id, worker_id = staff.StaffId(str(uuid4())), staff.StaffId(str(uuid4()))
+        director = staff.StaffRow(director_id, "unit", "fixture-unit", staff.StaffRoot(),
+                                  current_session=director_id, worktree=staff.PresentWorktree("natedev", home))
+        worker = staff.StaffRow(worker_id, "worker", "i1716-fixture-worker", staff.ReportsTo(director_id),
+                                current_session=worker_id, home=staff.SessionHome(codex),
+                                ownership=staff.RecordedOwnership(1, "codex", "natedev"))
+        source = codex / "sessions" / f"rollout-{worker.current_session}.jsonl"
+        source.parent.mkdir(parents=True)
+        _ = source.write_text(json.dumps({"type": "turn_context", "timestamp": AT.isoformat(),
+            "payload": {"model": "gpt-6.2-astra", "effort": "xhigh"}}) + "\n", encoding="utf-8")
+        snapshot = staff.StaffSnapshot((director, worker))
+        opened = worker_panes.OpenWorker(worker, "fixture:worker", "fixture:terminal", herdr.AgentStatus.IDLE)
+        launch = accounts.WorkerModelLaunch(["codex"], 42, "start")
+        account_row = accounts.CodexStatus("~/.codex1", codex, True, True, "codex1",
+                                           "fixture@example.invalid", "workers", (), ())
+        with (scratch_account_home(home, {"USER_ZONE": "UTC"}, clear=False),
+              patch.dict(os.environ, {"CONF_DIR": str(configuration)}),
+              patch.object(staff, "local_snapshot", return_value=snapshot),
+              patch.object(worker_panes, "observe_parents", return_value={director.id: [opened]}),
+              patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK),
+              patch.object(accounts.SessionModelReader, "_footer", return_value=()),
+              patch.object(accounts.SessionModelReader, "_worker_launch", return_value=launch) as launched,
+              patch.object(accounts, "_session_started_at", return_value=AT - timedelta(minutes=1)),
+              patch.object(accounts, "_local_codex_processes", return_value={}),
+              patch.object(accounts._codex_loaded_starts, "read", return_value={}),  # pyright: ignore[reportPrivateUsage]
+              patch.object(accounts, "account_statuses", return_value=[]),
+              patch.object(accounts, "codex_statuses", return_value=[account_row]),
+              patch.object(accounts, "_status_workers_account",
+                           return_value=accounts.CodexWorkersAccount("codex1", codex)),
+              patch.object(accounts, "group_accounts", return_value=accounts.GroupAccounts()),
+              patch.object(accounts, "_start_session_counts_fetch", return_value=False),
+              patch.object(accounts, "_codex_home_login", return_value=""),
+              patch.object(role_map, "is_role_map_host", return_value=True),
+              patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected SSH"))):
+            accounts.record_accounts_page_observation()
+            with ExitStack() as render:
+                _ = render.enter_context(patch.object(transcripts, "open_transcript",
+                                        side_effect=AssertionError("render opened a transcript")))
+                for name in ("_read_local_role_sessions", "account_statuses", "codex_statuses", "_codex_home_login",
+                             "_default_claude_login", "_start_session_counts_fetch"):
+                    _ = render.enter_context(patch.object(accounts, name, side_effect=AssertionError(f"render called {name}")))
+                page = accounts_page.page()
+            launched.return_value = replace(launch, started="new launch")
+            source.unlink()
+            accounts.record_accounts_page_observation()
+            restarted = accounts_page.page()
+
+        self.assertIn(b'id="model-count-gpt-6.2-astra-xhigh-workers" tabindex="0" aria-label="1: i1716-fixture-worker"', page)
+        self.assertIn(b'id="model-count-unknown---workers" tabindex="0" aria-label="1: i1716-fixture-worker"', restarted)
+        self.assertNotIn(b'id="model-count-gpt-6.2-astra-xhigh-workers"', restarted)
 
     def test_models_table_total_tooltips_use_each_session_name_once(self) -> None:
         model = accounts.ObservedSessionModel("gpt-6.2-sol", "high")
@@ -7330,12 +7385,15 @@ window.fetch=async(path,options)=>{
             for seconds in (15, 37):
                 with self.subTest(refresh_seconds=seconds):
                     _ = write_config_fixture(settings, f"page_refresh_seconds={seconds}\naccounts_move_refresh_seconds=3\n")
+                    claude_home = Path(temporary) / ".claude-fixture"
+                    source = accounts.AccountsPageUsage(agent_accounts.ClaudeConfigHome(
+                        claude_home, agent_accounts.ClaudeConfigLayout.EXPLICIT))
                     with (patch.object(accounts, "read_status", return_value=reading) as status,
-                          patch.dict(os.environ, {"CONF_DIR": temporary, "USER_ZONE": "UTC"})):
+                          patch.dict(os.environ, {"CONF_DIR": temporary, "USER_ZONE": "UTC",
+                                                  "CLAUDE_CONFIG_DIR": str(claude_home)})):
                         page = accounts_page.page().decode()
-                    source: object = status.call_args.kwargs["source"]  # pyright: ignore[reportAny]
-                    self.assertIsInstance(source, accounts.StoredUsageOnly)
-                    status.assert_called_once_with(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
+                    status.assert_called_once_with(source=source, include_models=True,
+                                                   include_upcoming_move_lines=False, account_config=ANY)
                     self.assertIn("<div data-accounts>", page)
                     self.assertIn(console_theme.CSS, page)
                     self.assertIn(page_frame.STYLE, page)
@@ -7430,6 +7488,19 @@ window.fetch=async(path,options)=>{
         with (patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired((), 30)),
               self.assertRaisesRegex(OSError, "took longer than 30 s")):
             _ = accounts_page.render()
+
+    def test_render_entry_point_keeps_console_actions_out_of_the_child(self) -> None:
+        import sys
+
+        output = io.BytesIO()
+        reading = accounts.StatusReading((status_row("claude1"),), (), (), timezone.utc, AT)
+        with (patch.dict(sys.modules, {"scripts.review_links.console_tune": None, "scripts.review_links.change_page": None}),
+              patch.object(sys, "stdout", SimpleNamespace(buffer=output)),
+              patch.object(accounts, "read_status", return_value=reading),
+              self.assertRaises(SystemExit) as result):
+            _ = runpy.run_path(accounts_page.__file__, run_name="__main__")
+        self.assertEqual(result.exception.code, 0)
+        self.assertIn(b'data-account-row="claude1"', output.getvalue())
 
     def test_new_item_opens_above_the_color_picker_and_its_screenshot_shows_the_picker(self) -> None:
         from scripts.review_links.test_page_frame import PAGE_OWNER, WINDOW_BROWSERS, WINDOW_PROBE, window_probe_results

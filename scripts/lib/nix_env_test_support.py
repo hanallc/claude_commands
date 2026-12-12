@@ -1,6 +1,7 @@
 """Isolated command fixtures for the nix launch contract; never evaluate nix."""
 from __future__ import annotations
 
+import base64
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import tempfile
 from typing import cast, override
 import unittest
 from unittest.mock import patch
+import zlib
 
 from scripts.buildlog.store import host_name
 from scripts.lib import conf_reads, testing_folders
@@ -34,6 +36,22 @@ if os.environ.get("DIRENV_FAIL"):
     raise SystemExit(7)
 sys.stdout.write(os.environ.get("DIRENV_DIFF", '{"IN_NIX_SHELL":"impure","NIX_LDFLAGS":"-Lfixture","PKG_CONFIG_PATH":"/fixture/pkg"}'))
 '''
+
+
+def flake_shell_environment(directory: Path) -> dict[str, str]:
+    """Record the direnv watches for a fixture flake."""
+    directory = directory.resolve()
+    watches: list[dict[str, str | int | bool]] = []
+    for name in (".envrc", "flake.nix", "flake.lock"):
+        path = directory / name
+        try:
+            seconds = path.stat().st_mtime_ns // 1_000_000_000
+        except FileNotFoundError:
+            watches.append({"path": str(path), "modtime": 0, "exists": False})
+        else:
+            watches.append({"path": str(path), "modtime": seconds, "exists": True})
+    encoded = base64.urlsafe_b64encode(zlib.compress(json.dumps(watches).encode())).decode()
+    return {"IN_NIX_SHELL": "pure", "DIRENV_FILE": str(directory / ".envrc"), "DIRENV_WATCHES": encoded}
 
 
 class NixFixture(unittest.TestCase):
@@ -77,6 +95,11 @@ class NixFixture(unittest.TestCase):
         path = directory / ".envrc"
         _ = path.write_text("use flake\n", encoding="utf-8")
         return path
+
+    def flake(self, directory: Path) -> dict[str, str]:
+        _ = self.envrc(directory)
+        _ = (directory / "flake.nix").write_text("{}\n", encoding="utf-8")
+        return flake_shell_environment(directory)
 
     def direnv_calls(self) -> list[dict[str, object]]:
         path = Path(self.env["DIRENV_LOG"])

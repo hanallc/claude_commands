@@ -869,6 +869,14 @@ def copy_code_block(text: str) -> str:
             + '</code></pre>' + COPY_BUTTON + '</div>')
 
 
+def refused_command_detail(command: str, *, tool: str = "", reason: str = "") -> str:
+    """Keep a refused command, its tool and the permission check reason in one closed detail."""
+    label = f'<div class="refusal-tool">{html.escape(tool)}</div>' if tool else ''
+    words = f'<p class="refusal-reason">{reason}</p>' if reason else ''
+    return ('<details class="refusal-command"><summary>Refused command</summary><div class="refusal-code">'
+            + words + label + copy_code_block(command) + '</div></details>')
+
+
 def render_code_blocks(text: str, render_text: Callable[[str], str]) -> str:
     """Render code blocks and pass the text between them to the caller's renderer."""
     content: list[str] = []

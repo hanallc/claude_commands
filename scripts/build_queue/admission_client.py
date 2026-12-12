@@ -909,11 +909,11 @@ def _has_live_ancestor(owner_pid: int, owner_start: str) -> bool:
     return False
 
 
-def outer_reservation(*, match_cpu_pool: bool = False) -> OuterReservation | NoOuterReservation:
-    """Find the live parent reservation for this queue or the shared CPU pool."""
+def _outer_row(*, match_cpu_pool: bool) -> tuple[OuterReservation, dict[str, object]] | None:
+    """Find the live parent reservation for this queue or the shared CPU pool, with its state row."""
     marker = os.environ.get(RESERVED_STEP_ENV, "")
     if not marker:
-        return NoOuterReservation()
+        return None
     from scripts.build_queue import admission_records as records
     from scripts.buildlog import store
 
@@ -921,7 +921,7 @@ def outer_reservation(*, match_cpu_pool: bool = False) -> OuterReservation | NoO
         reservation, raw_pid, directory, *resources = marker.split("\t")
         pid = int(raw_pid)
         if not reservation or pid <= 0 or len(resources) > 2:
-            return NoOuterReservation()
+            return None
         if resources:
             socket_path, *cpu_pool = resources
             parent_socket = Path(socket_path or DEFAULT_ADMISSION_SOCKET)
@@ -931,18 +931,18 @@ def outer_reservation(*, match_cpu_pool: bool = False) -> OuterReservation | NoO
             same_queue = Path(directory).resolve() == (store.root() / "admission").resolve()
             same_cpu_pool = False
         if not (same_queue or same_cpu_pool):
-            return NoOuterReservation()
+            return None
         start = records.process_start_time(pid)
         if start is None or not _has_live_ancestor(pid, start):
-            return NoOuterReservation()
+            return None
         state = cast(object, json.loads((Path(directory) / "state.json").read_text()))
     except (OSError, ValueError):
-        return NoOuterReservation()
+        return None
     if not isinstance(state, dict):
-        return NoOuterReservation()
+        return None
     reservations = cast(dict[str, object], state).get("reservations")
     if not isinstance(reservations, dict):
-        return NoOuterReservation()
+        return None
     for value in cast(dict[str, object], reservations).values():
         if not isinstance(value, dict):
             continue
@@ -953,8 +953,41 @@ def outer_reservation(*, match_cpu_pool: bool = False) -> OuterReservation | NoO
                 and isinstance(owner, dict)
                 and cast(dict[str, object], owner).get("pid") == pid
                 and cast(dict[str, object], owner).get("start_time") == start):
-            return OuterReservation(reservation, pid)
-    return NoOuterReservation()
+            return OuterReservation(reservation, pid), row
+    return None
+
+
+def outer_reservation(*, match_cpu_pool: bool = False) -> OuterReservation | NoOuterReservation:
+    """Find the live parent reservation for this queue or the shared CPU pool."""
+    found = _outer_row(match_cpu_pool=match_cpu_pool)
+    return NoOuterReservation() if found is None else found[0]
+
+
+SELF_CGROUP = Path("/proc/self/cgroup")
+
+
+def in_reservation(reservation: str) -> bool:
+    """This process runs in the scope of reservation, the live outer reservation of this queue.
+
+    The reservation sidecar names the scope. A scope in the detached run slice counts only when
+    BUILDLOG_STEP_SCOPE names it.
+    """
+    found = _outer_row(match_cpu_pool=False)
+    if found is None or found[0].reservation != reservation:
+        return False
+    sidecar = found[1].get("sidecar")
+    if not isinstance(sidecar, str) or not sidecar:
+        return False
+    try:
+        scope = Path(sidecar).read_text().strip()
+        lines = SELF_CGROUP.read_text().splitlines()
+    except OSError:
+        return False
+    for line in lines:
+        if line.startswith("0::") and "/builds.slice/" in line and f"/sys/fs/cgroup{line[3:]}" == scope:
+            return ("/builds.slice/builds-detached.slice/" not in line
+                    or os.environ.get("BUILDLOG_STEP_SCOPE") == scope)
+    return False
 
 
 def nested_reservation_reason() -> str:
@@ -2399,9 +2432,12 @@ def step_request(argv: list[str], cwd: str, owner: wire.Owner, since: float, sid
         route=records.direct_cargo_route(), session=owning_session.owning_session(), plan=plan)
 
 
-def write_shell_grant(path: Path, grant: wire.Admitted | wire.LaunchAdmitted, elapsed: int) -> None:
-    """Write assignments in the client process; the shell parses no protocol data."""
-    values = {"BUILDLOG_MEM_OUTCOME": "Granted", "BUILDLOG_MEM_WAIT_S": str(elapsed)}
+def write_shell_grant(path: Path, grant: wire.Admitted | wire.LaunchAdmitted, elapsed: int, unit: str = "") -> None:
+    """Write assignments in the client process; the shell parses no protocol data.
+
+    A unit name tells the shell to run the step as that transient unit, so the queue reads its status (List 2681).
+    """
+    values = {"BUILDLOG_MEM_OUTCOME": "Granted", "BUILDLOG_MEM_WAIT_S": str(elapsed), "BUILDLOG_STEP_UNIT": unit}
     if isinstance(grant, wire.Admitted):
         values.update(BUILDLOG_MEM_RESERVATION=grant.reservation, BUILDLOG_MEM_MAX_PATH=grant.max_path,
             BUILDLOG_MEM_WAVE_PATH=grant.wave_path, BUILDLOG_MEM_SAMPLING_CONTEXT=wire.encode_record(grant.sampling_context),
@@ -2801,7 +2837,10 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
             return 2
         write_assignment(args.assignment_file, answer)
         if isinstance(answer, wire.LocalPlacementGranted) and args.shell_state is not None:
-            write_shell_grant(args.shell_state, answer.grant, finished_elapsed)
+            from scripts.build_queue import step_unit
+
+            unit = (step_unit.unit_name(answer.assignment) if target_config.command_is_lint(placement_argv) else "")
+            write_shell_grant(args.shell_state, answer.grant, finished_elapsed, unit)
         if finished_elapsed and args.wait_events and not wait_result:
             output.on_event(f"memory-seconds {finished_elapsed}")
         output.finished(left=isinstance(answer, wire.Assignment), placement_events=args.wait_events)
