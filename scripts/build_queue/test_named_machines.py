@@ -244,11 +244,15 @@ class ServiceCase:
     def request(self, *, caller_supplied: bool = False,
                 route: target_config.StepRoute = target_config.ANY_ELIGIBLE_TARGET,
                 names: tuple[str, ...] | None = ("natedev", "mac-linux"),
-                command: tuple[str, ...] | None = None, local_from_configuration: bool = False) -> wire.PlacementRequest:
+                command: tuple[str, ...] | None = None, local_from_configuration: bool = False,
+                asked: tuple[str, ...] = ()) -> wire.PlacementRequest:
         request = readable(placement_request(self.fixture), self.fixture.root)
         targets = None if names is None else placement.GateTargets(names, (), caller_supplied)
+        # The client sets the asked field from the caller's own word (List 2760).
+        words = asked or (names if caller_supplied and names is not None else ())
         constraints = request.constraints if command is None else replace(request.constraints, command=command)
-        return replace(request, identity=replace(request.identity, gate_targets=targets), route=route,
+        return replace(request, identity=replace(request.identity, gate_targets=targets,
+                                                 asked=wire.AskedMachines(words) if words else wire.NO_ASKED_MACHINE), route=route,
                        constraints=constraints, local_from_configuration=local_from_configuration)
 
     def replies(self, request: wire.PlacementRequest) -> list[wire.Reply]:
@@ -286,16 +290,19 @@ class NamedMachineServiceTests(unittest.TestCase):
     def test_a_verify_target_pin_is_a_named_machine(self) -> None:
         case = self.service()
         case.role_for(named_machines.NotProducer("a Codex worker"))
-        request = case.request(names=None, route=target_config.PinnedTarget("mac-linux"))
+        request = case.request(names=None, route=target_config.PinnedTarget("mac-linux"), asked=("mac-linux",))
         self.assertEqual(case.replies(request), [wire.Refused(
             REFUSAL_HEAD
             + "This run asks for mac-linux, and the caller is a Codex worker.")])
+        # The route alone names no machine (List 2760).
+        refusals = named_refusals(case.replies(case.request(names=None, route=target_config.PinnedTarget("mac-linux"))))
+        self.assertFalse([reason for reason in refusals if "This run asks for" in reason])
 
     def test_a_verify_mac_pin_is_a_named_machine(self) -> None:
         case = self.service()
         case.role_for(named_machines.NotProducer("the unit verify"))
         verify_pin = target_config.step_route(local=False, mac_only=False, target="mac", writes_tree=False)
-        self.assertEqual(case.replies(case.request(names=None, route=verify_pin)), [wire.Refused(
+        self.assertEqual(case.replies(case.request(names=None, route=verify_pin, asked=("mac",))), [wire.Refused(
             REFUSAL_HEAD + "This run asks for mac, and the caller is the unit verify.")])
 
     def test_a_local_route_asks_for_natedev_only_when_the_caller_chose_it(self) -> None:
@@ -1140,3 +1147,26 @@ class OldPermissionLoadTests(unittest.TestCase):
         self.assertNotIn("fastest-id", fixture.server.machine_permissions)
         fixture.restart()
         self.assertEqual(fixture.server.machine_permissions["f010-id"], taken, "the new shape saves and loads")
+
+
+class AskedFieldTests(unittest.TestCase):
+    """List 2760: the asked field alone says whether a run asked for a machine."""
+
+    def test_only_the_asked_field_names_machines(self) -> None:
+        case = ServiceCase(self.enterContext(AdmissionFixture()))
+        case.role_for(named_machines.NotProducer("the unit natemerge"))
+        gate = case.request(names=("claude-aws",), route=target_config.PinnedTarget("claude-aws"))
+        self.assertEqual(named_machines.requested_machines(gate), ())
+        asked = case.request(names=None, asked=("natedev",))
+        self.assertEqual(named_machines.requested_machines(asked), ("natedev",))
+        self.assertEqual(named_refusals(case.replies(asked)),
+                         [REFUSAL_HEAD + "This run asks for natedev, and the caller is the unit natemerge."])
+
+    def test_the_asked_field_crosses_the_wire_and_an_old_request_reads_as_none(self) -> None:
+        fixture = self.enterContext(AdmissionFixture())
+        request = readable(placement_request(fixture), fixture.root)
+        asked = replace(request, identity=replace(request.identity, asked=wire.AskedMachines(("mac", "natedev"))))
+        self.assertEqual(wire.parse_request(wire.encode_request(asked)), asked)
+        line = wire.encode_request(request)
+        self.assertNotIn('"asked"', line, "a request that asks for nothing keeps the old bytes")
+        self.assertEqual(cast(wire.PlacementRequest, wire.parse_request(line)).identity.asked, wire.NO_ASKED_MACHINE)

@@ -2639,7 +2639,8 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
 
         local = refresh_local()
         # Read the caller's own text before a placement replaces the assignment file.
-        identity = replace(local.identity, what=assignment_what(args.assignment_file))
+        identity = replace(local.identity, what=assignment_what(args.assignment_file),
+                           asked=wire.AskedMachines((args.target,)) if args.target else wire.NO_ASKED_MACHINE)
         session = OwningSession(args.session_id) if args.session_id else NoOwningSession()
         needs = frozenset(args.needs)
         mac_only = args.mac_only or target_config.StepFact.MACOS in needs

@@ -189,6 +189,20 @@ class RunPlace:
 
 
 @dataclass(frozen=True)
+class AskedMachines:
+    """The machines that the caller's own word named: --targets, BUILDLOG_GATE_TARGETS or place-step --target (List 2760)."""
+    names: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class NoAskedMachine:
+    """The caller named no machine, so the queue assigns one (List 2760)."""
+
+
+NO_ASKED_MACHINE = NoAskedMachine()
+
+
+@dataclass(frozen=True)
 class Identity:
     """The caller identity holds its session, step, folder, and unit, and the caller's own text for the work."""
     session_id: str
@@ -200,6 +214,8 @@ class Identity:
     job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED
     what: str = field(default="", kw_only=True)
     gate_targets: placement.GateTargets | None = field(default=None, kw_only=True)
+    # The one field that says whether the caller asked for a machine; the queue infers nothing else (List 2760).
+    asked: AskedMachines | NoAskedMachine = field(default=NO_ASKED_MACHINE, kw_only=True)
     # The waiting runs of the unit that this new run replaces; it takes the earliest of their places (List 590).
     replaces: tuple[RunIdentity, ...] = field(default=(), kw_only=True)
     item: ItemRecord | None = field(default=None, kw_only=True)

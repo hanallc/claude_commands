@@ -102,20 +102,19 @@ def requested_machines(request: wire.Request, reading: FixedReading | None = Non
                        proved_pins: frozenset[str] = NO_PINS) -> tuple[str, ...]:
     """The machines the caller chose, or none when the code and the configuration choose (List 2602).
 
-    A pin and a local route of the caller's own choice name a machine. A step fact (macOS, Linux-only code,
+    The asked field holds the caller's own word (List 2760); a route never names a machine.
+    A local route of the caller's own choice names this host. A step fact (macOS, Linux-only code,
     this host), a tree write and a local route that the configuration made are the code's choice.
     `reading` is the queue's own reading of the configuration for this step (bob 15:01, point 3). The candidates and
     the local_from_configuration field come from the caller's reading, and a caller's CONF_DIR can change that reading.
     A step on the configured order whose candidates leave out a machine that the queue allows names the machines it kept.
     A step that keeps only targets outside the reading (the Hana GPU targets of --gpu-targets) is the code's choice.
     An empty reading (the queue cannot read the step's repository) proves nothing either way.
-    A selection pin names its machine as a route pin does (offload.py --target, copy_watch.py), unless the queue proved
+    A selection pin names its machine (offload.py, copy_watch.py), unless the queue proved
     the pin itself (`proved_pins`). A candidate with the caller's own settings file names its machine (bob 22:29, K3).
     """
-    if isinstance(request, (wire.PlacementRequest, wire.AdmitRequest)):
-        targets = request.identity.gate_targets
-        if targets is not None and targets.caller_supplied:
-            return targets.names
+    if isinstance(request, (wire.PlacementRequest, wire.AdmitRequest)) and isinstance(request.identity.asked, wire.AskedMachines):
+        return request.identity.asked.names
     if not isinstance(request, wire.PlacementRequest):
         return ()
     selection = request.constraints.selection
@@ -128,8 +127,6 @@ def requested_machines(request: wire.Request, reading: FixedReading | None = Non
     if explicit and request.identity.gate_targets is None:
         return explicit
     route = request.route
-    if isinstance(route, target_config.PinnedTarget):
-        return (route.target,)
     if isinstance(route, target_config.LocalRequired) and not _local_by_code(request, reading):
         return (local_machine(),)
     if (isinstance(route, target_config.AnyEligibleTarget) and reading

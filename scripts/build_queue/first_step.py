@@ -242,7 +242,8 @@ def _program_request(command: Sequence[str], source: Path, owner: wire.Owner,
             arguments.extend(('--type-dirs', *NIGHTLY_TYPE_DIRS))
     def refresh() -> wire.AdmitRequest:
         request = client.step_request(arguments, str(source), owner, position.since, '', position.episode, profile, run=run)
-        return replace(request, identity=replace(request.identity, job=job, what=what, gate_targets=targets, replaces=replaces))
+        return replace(request, identity=replace(request.identity, job=job, what=what, gate_targets=targets,
+                                                 asked=asked_machines(targets), replaces=replaces))
     return queue_place.RefreshedRequest(refresh)
 
 
@@ -373,6 +374,11 @@ def canonical_gate_command(command: Sequence[str], source: Path) -> bool:
     return path == canonical and path.resolve() == canonical
 
 
+def asked_machines(targets: placement.GateTargets | None) -> wire.AskedMachines | wire.NoAskedMachine:
+    """The machines of the caller's own --targets or BUILDLOG_GATE_TARGETS, or none (List 2760)."""
+    return wire.AskedMachines(targets.names) if targets is not None and targets.caller_supplied else wire.NO_ASKED_MACHINE
+
+
 def direct_gate_targets(targets: tuple[str, ...]) -> tuple[str, ...]:
     """Keep the targets that a gate without the prepared handoff can take: natedev and Mac Linux."""
     return tuple(name for name in targets if name in ("natedev", "mac-linux"))
@@ -489,9 +495,10 @@ def _gate_request(command: Sequence[str], source: Path, targets: placement.GateT
         tuple(candidates), command_kind='final')
     has_scaler = any(candidate.destination.provider == "scaler" for candidate in candidates)
     exclusions = tuple((machine, reason) for machine, reason in targets.exclusions if machine != "aws" or not has_scaler)
-    identity = replace(local.identity, gate_targets=replace(targets, names=tuple(ordered_names), exclusions=exclusions))
-    route = (target_config.PinnedTarget(targets.names[0]) if len(targets.names) == 1
-             else target_config.ANY_ELIGIBLE_TARGET)
+    identity = replace(local.identity, gate_targets=replace(targets, names=tuple(ordered_names), exclusions=exclusions),
+                       asked=asked_machines(targets))
+    # The candidates hold the targets; the route names no machine (List 2760).
+    route = target_config.ANY_ELIGIBLE_TARGET
     return wire.PlacementRequest(position.episode, placement.SubmittingOwner(store.host_name(), owner.pid, owner.start_time),
         position.since, local.profile, constraints, identity=identity, run=local.run, route=route,
         local=queue_place.local_context(local))
