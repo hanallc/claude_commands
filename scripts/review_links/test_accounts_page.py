@@ -4,7 +4,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 
 from collections import Counter
 from collections.abc import Callable
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import fcntl
@@ -4477,13 +4477,12 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
               patch.object(role_map, "is_role_map_host", return_value=True),
               patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected SSH"))):
             accounts.record_accounts_page_observation()
-            with (patch.object(transcripts, "open_transcript", side_effect=AssertionError("render opened a transcript")),
-                  patch.object(accounts, "_read_local_role_sessions", side_effect=AssertionError("render read live sessions")),
-                  patch.object(accounts, "account_statuses", side_effect=AssertionError("render read Claude identity")),
-                  patch.object(accounts, "codex_statuses", side_effect=AssertionError("render read Codex identity")),
-                  patch.object(accounts, "_codex_home_login", side_effect=AssertionError("render read Codex sign-in")),
-                  patch.object(accounts, "_default_claude_login", side_effect=AssertionError("render read Claude sign-in")),
-                  patch.object(accounts, "_start_session_counts_fetch", side_effect=AssertionError("render started peer fetch"))):
+            with ExitStack() as render:
+                _ = render.enter_context(patch.object(transcripts, "open_transcript",
+                                        side_effect=AssertionError("render opened a transcript")))
+                for name in ("_read_local_role_sessions", "account_statuses", "codex_statuses", "_codex_home_login",
+                             "_default_claude_login", "_start_session_counts_fetch"):
+                    _ = render.enter_context(patch.object(accounts, name, side_effect=AssertionError(f"render called {name}")))
                 page = accounts_page.page()
             launched.return_value = replace(launch, started="new launch")
             source.unlink()
