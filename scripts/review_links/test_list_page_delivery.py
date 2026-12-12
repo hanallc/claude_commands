@@ -2429,6 +2429,52 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 self.assertIs(the_list.load(MORTY.id, item.id).parked_until, the_list.NoTimestamp.UNSET)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_redraw_keeps_the_pressed_link(self) -> None:
+        target = self.add("Check the menu", number=2)
+        source = self.add("Check the menu layout", number=3)
+        closed = self.add("Finish the old menu check", number=4)
+        _ = the_list.close(MORTY.id, closed.id, "The menu check passed.", source="morty")
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (target.number,)}, source="morty")
+        row = f"""document.querySelector('[data-list] [data-number="{source.number}"]')"""
+        link = f"""recordDetails({row})?.querySelector('[data-list-linked-card]')"""
+        overlay = f"""document.querySelector('[data-list-review-dialog][open] [data-list-linked-overlay] [data-number="{target.number}"]')"""
+        closed_row = f"""document.querySelector('[data-list] [data-closed-row][data-number="{closed.number}"]')"""
+        new_step = "Review the current menu."
+        full_redraw = "const facts=pageRefreshFacts(page);"
+        closed_redraw = "await firstContentfulPaint();"
+        self.assertIn(full_redraw, list_page.SCRIPT)
+        self.assertIn(closed_redraw, list_page.SCRIPT)
+        script = list_page.SCRIPT.replace(full_redraw, "window.studioRefreshReady=true;\n " + full_redraw, 1)
+        script = script.replace(closed_redraw, closed_redraw + """
+  await new Promise(resolve=>{window.releaseClosedRows=resolve;});
+  window.studioRefreshReady=true;
+""", 1)
+
+        with patch.object(list_page, "SCRIPT", script), self.studio_review_server() as origin:
+            for redraw in ("full page", "Closed rows"):
+                with self.subTest(redraw=redraw):
+                    self.open_studio_review_fixture(origin)
+                    self.studio_click(f'{row}?.querySelector(".list-toggle")')
+
+                    def before_release() -> None:
+                        if redraw == "full page":
+                            _ = the_list.update(MORTY.id, source.id, {"next_step": new_step}, source="morty")
+                            _ = self.studio_evaluate("document.dispatchEvent(new Event('review-item-created'))")
+                        else:
+                            self.studio_wait("Boolean(window.releaseClosedRows)")
+                            _ = self.studio_evaluate("window.releaseClosedRows()")
+                        self.studio_wait("window.studioRefreshReady===true")
+
+                    self.studio_click(link, before_release=before_release)
+                    self.studio_wait(overlay)
+                    if redraw == "Closed rows":
+                        self.studio_wait(closed_row)
+                    else:
+                        self.studio_click("document.querySelector('[data-list-review-dialog] [data-close]')")
+                        next_step = f"""{row}?.querySelector('[data-label="Next step"]')?.textContent"""
+                        self.studio_wait(f'{next_step}?.includes({json.dumps(new_step)})')
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_closed_bug_offers_retry_after_works_words_fail(self) -> None:
         root = self.root / "reviews"
         words = "The menu shows the choice again."
