@@ -48,7 +48,7 @@ except FileNotFoundError:
 import argparse
 from collections import deque
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -73,7 +73,6 @@ import shutil
 import signal
 import stat
 import statistics
-import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -1469,13 +1468,7 @@ def read_time_limit(vcpus: int, modules: Sequence[str], jobs: int,
     """Read the report index and rebuild an index without the vCPU column."""
     from scripts.buildlog import index
 
-    path = index.index_path()
-    if not path.exists() and not any(store.root().glob("*/*.jsonl")):
-        with closing(sqlite3.connect(":memory:")) as connection:
-            index.create_schema(connection)
-            return gate_record.history_time_limit(connection, vcpus, modules, jobs, targeted)
-    _ = index.update()
-    with closing(sqlite3.connect(index.read_only_path_uri(path), uri=True)) as connection:
+    with index.gate_history_reader() as connection:
         return gate_record.history_time_limit(connection, vcpus, modules, jobs, targeted)
 
 
@@ -1483,12 +1476,8 @@ def used_reads_due() -> bool:
     """Read the report index: an AWS merge gate records used reads until the first green one of the day."""
     from scripts.buildlog import index
 
-    path = index.index_path()
-    if not path.exists() and not any(store.root().glob("*/*.jsonl")):
-        return True
-    _ = index.update()
     day_start = datetime.now(user_zone()).replace(hour=0, minute=0, second=0, microsecond=0)
-    with closing(sqlite3.connect(index.read_only_path_uri(path), uri=True)) as connection:
+    with index.gate_history_reader() as connection:
         return gate_record.used_reads_due(connection, day_start)
 
 

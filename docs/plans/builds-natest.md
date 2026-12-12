@@ -291,7 +291,8 @@ The feedback: verify's Phase 41 cut `test_verify_mac_arguments.py` from 56.0 to 
 
 - The index file is `index-<sha256>.sqlite` in the store root. The hash covers `SCHEMA_VERSION` and every schema statement (tables, columns, indexes), so a tree with another schema opens its own file and rebuilds nothing of a peer's.
 - `index.index_path()` names the file in `store.root()`; `index.index_path_in(root)` names it in a given root; `index.read_only_uri(root)` gives the quoted read-only URI. Every reader calls one of these. `store.INDEX_NAME` is gone.
-- `index.update()` rebuilds when any `TABLES` name is missing, and sets the current file's mtime when it is more than one day old. `cleanup_unused_indexes` deletes another schema's file only when `max(st_atime, st_mtime)` is older than `INDEX_UNUSED_DAYS` from `config/buildlog.conf` (30).
+- `index.update()` rebuilds when any `TABLES` name is missing. After each update with a complete current file, `cleanup_unused_indexes` deletes every other index file, its sidecars and its build files (List 2758).
+- Only the installed `index.py` that this process loaded writes the index of the live record (`index.may_write`). A checkout copy, or an installed process that started before a new install, builds and updates nothing there. Its gate readers use `index.gate_history_reader`: the current file, else the newest complete file with the same gate tables, else an empty schema.
 - `store.locked_rows` reads the bytes under the shared lock, releases it, then decodes and yields the rows.
 - A dropped gate table is rebuilt by `update()`. `show.py` keeps the one-line missing-table diagnostic for a table still missing after `update()`.
 
