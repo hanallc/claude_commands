@@ -31,7 +31,7 @@ from scripts.build_queue.step_estimator import NIGHTLY_TYPE_DIRS
 from scripts.lib.build_steps import (
     CLAIM_FAILURE_SUFFIX, GATE_MACHINE_FAILURE_STATUS, GATE_PRELAUNCH_REFUSED_STATUS, GATE_SCRIPTS,
     GATE_UNSETTLED_LAUNCH_STATUS,
-    OtherCommand, VerifyCommand, command_job, command_program, gate_job_from_process, parse_command_program,
+    OtherCommand, VerifyCommand, command_job, command_program, current_command_job, gate_job_from_process, parse_command_program,
     read_step_names, verify_command,
 )
 from scripts.lib.process_stat import PROC_ROOT
@@ -216,7 +216,7 @@ def _program_request(command: Sequence[str], source: Path, owner: wire.Owner,
     program = parse_command_program(command)
     script_arguments = () if isinstance(program, OtherCommand) else program[1]
     name = 'test-affected' if '--affected' in script_arguments else 'gate'
-    resolved_job = command_job(command)
+    resolved_job = current_command_job(command)
     job = resolved_job if isinstance(resolved_job, StepJob) else GATE_JOB_NOT_RECORDED
     what = read_step_names().shown(job.step) if isinstance(job, StepJob) else ""
     config = records.read_memory_config()

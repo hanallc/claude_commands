@@ -38,10 +38,13 @@ def start_pipe_chrome(command: list[str], log: BinaryIO, environment: Mapping[st
     settings = conf.read(conf.repository_root() / "config" / "build_folders.conf")
     system_root = Path(settings.text("roots.system")).expanduser()
     sockets = ShortSocketDirectory(BROWSER_PREFIX, system_root=system_root)
+    socket_folder = Path(sockets.name)
     try:
         process = launch(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0,
                          env={**environment, **browser_socket_variables(sockets.name),
-                              "XDG_CONFIG_HOME": str(Path(sockets.name) / "config")})
+                              "XDG_CONFIG_HOME": str(socket_folder / "config"),
+                              # A stalled session bus can block Chrome before it replies to DevTools.
+                              "DBUS_SESSION_BUS_ADDRESS": f"unix:path={socket_folder / 'absent-bus'}"})
     except BaseException:
         sockets.cleanup()
         raise
@@ -143,7 +146,9 @@ class Chrome(Browser):
             writer = process.stdin
             assert writer is not None
             os.set_blocking(writer.fileno(), False)
-            self.context: str = cast(str, self.command("Target.createBrowserContext", {})["browserContextId"])
+            # The first answer also waits for the Chrome start, which a cold machine can hold past one command deadline.
+            self.context: str = cast(str, self.command("Target.createBrowserContext", {},
+                                                       timeout=TEST_HANG_GUARD_SECS)["browserContextId"])
             self.target: str
             self.session: str
             self.open_fixture_tab()
@@ -326,6 +331,19 @@ class Chrome(Browser):
             return subprocess.CompletedProcess(destination, 0, str(result.get("value", "")), "")
 
 
+def firefox_test_environment(profile: Path, environment: Mapping[str, str]) -> dict[str, str]:
+    """Keep the Firefox startup lock inside this browser's profile."""
+    temporary = profile / "tmp"
+    temporary.mkdir()
+    return {**environment, "TMPDIR": str(temporary)}
+
+
+def firefox_start_failure(process: ManagedProcess[bytes], log: str) -> str:
+    status = process.poll()
+    state = "still running" if status is None else f"exited with status {status}"
+    return f"Firefox did not report a Marionette port (pid {process.pid}, {state}).\n{log}"
+
+
 def marionette_port(root: Path, process: ManagedProcess[bytes], deadline: float) -> int:
     """Wait for Firefox to write its Marionette port in the profile under root, and return the port.
 
@@ -335,7 +353,7 @@ def marionette_port(root: Path, process: ManagedProcess[bytes], deadline: float)
     port_file = root / "firefox" / "MarionetteActivePort"
     while not (text := port_file.read_text() if port_file.exists() else ""):
         if process.poll() is not None or time.monotonic() >= deadline:
-            raise RuntimeError((root / "firefox.log").read_text(errors="replace"))
+            raise RuntimeError(firefox_start_failure(process, (root / "firefox.log").read_text(errors="replace")))
         time.sleep(0.02)
     return int(text)
 
@@ -352,7 +370,7 @@ class Firefox(Browser):
             process = launch(
                 ["firefox", "--headless", "--no-remote", "--profile", str(profile),
                  "--marionette", "--remote-allow-system-access", "about:blank"],
-                stdout=log, stderr=log)
+                stdout=log, stderr=log, env=firefox_test_environment(profile, os.environ))
         super().__init__(process)
         with self.stop_on_error():
             address = ("127.0.0.1", marionette_port(root, process, time.monotonic() + (30 if timeout is None else timeout)))
@@ -477,7 +495,7 @@ class MarionetteFirefox(Browser):
             process = launch(
                 ["firefox", "--headless", "--no-remote", "--profile", str(profile),
                  "--marionette", "--remote-allow-system-access", "about:blank"],
-                stdout=log, stderr=log, env=shared_browser_environment())
+                stdout=log, stderr=log, env=firefox_test_environment(profile, shared_browser_environment()))
         super().__init__(process)
         with self.stop_on_error():
             address = ("127.0.0.1", marionette_port(root, process, time.monotonic() + 30))

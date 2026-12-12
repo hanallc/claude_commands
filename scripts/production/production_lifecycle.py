@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, NamedTuple, cast
 
 from scripts.production import session_staff, staff, unit_config
 from scripts.agents import pane_record
-from scripts.lib import build_folders, conf, git_files, git_merge_tree, land_main, main_publish, main_push_lock, main_sync, merged_branch, origin_deletion
+from scripts.lib import build_folders, conf, git_files, git_merge_tree, land_main, main_push_lock, main_sync, merged_branch, origin_deletion
 from scripts.herdr import herdr
 from scripts.agents.remote import local_machine
 from scripts.lib.git_exclude import ExcludeRefused, ensure_excluded, require_untracked_ignored
@@ -1030,7 +1030,7 @@ def promote_main(production: Production, lines: list[str], no_ci: bool,
     from scripts.production import promotion as publication
     from scripts.production.merge_checkpoint import (
         PromotionAlreadyAtTip, PromotionOriginPushed, PromotionNotPushed, VerifiedIntegrationTip,
-        promote_local_checkout, pull_mac_checkout,
+        promote_local_checkout,
     )
 
     state = checkout_ready(production)
@@ -1104,13 +1104,6 @@ def promote_main(production: Production, lines: list[str], no_ci: bool,
             raise LifecycleStop("push", "failed", str(error)) from error
         except Stop as error:
             raise LifecycleStop(error.step, error.state, error.detail) from error
-    if isinstance(promotion, production_doc.PromoteTo) and isinstance(promotion.mac, production_doc.MacCheckout):
-        source = promotion.checkouts[0] if promotion.checkouts else production.checkout
-        outcome = pull_mac_checkout(promotion.mac.path, source, published)
-        if isinstance(outcome, main_publish.MacPullPending):
-            report("promote", "ok", f"mac unreachable, pull pending: {promotion.mac.path}")
-        else:
-            report("promote", "ok", f"mac {promotion.mac.path} main pulled")
     return published.sha
 
 

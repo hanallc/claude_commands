@@ -254,8 +254,10 @@ Both callers read the value when they use it.
 ## gate.conf
 
 `nightly_result_push=on` enables the gate's nightly pushes.
-The gate sends one result push if a failed daily type check on `main` stays unassigned through the assignment window.
-The gate can also send a push if a nightly run on `main` ends without a result.
+The gate sends `nightly.unassigned` if a daily type check failure on `main` stays unassigned through the assignment window.
+The push title is `Nightly check failed: no fix assigned`.
+The check must run in `claude-nightly.service` with `--nightly-report`.
+The gate sends `nightly.not_run` if a nightly run on `main` ends without a result.
 The gate reads the setting before it sends either push. Use `off` to disable both.
 `memory_stop_reruns=1` sets the reruns alone after a module exceeds `gate_memory_limit_gib` from `build_admission.conf`.
 The gate reads the retry count at use. It must be a whole number of at least zero.
@@ -663,7 +665,10 @@ A second stack update then removes the old image permission.
 Then the command deletes the saved gate image, its snapshot, and its cost row.
 Last, it deletes the former builder image, its snapshot, and `image.json`.
 A repeat after a partial removal continues from the live state. A repeat after a full removal changes nothing.
-`aws_target.py serve` reads `refresh_interval_s` between account refresh ticks. `refresh_timeout_s` bounds each tick process.
+`aws_target.py serve` starts a tick at once.
+`account_refresh_interval_seconds` sets the pause between ticks.
+The service checks the AWS switches each second and ends the pause when AWS turns on.
+`account_refresh_timeout_seconds` limits each tick process.
 `remote.py serve` reads `interruption_poll_s` between remote checks.
 The [runbook](../docs/plans/builds-aws-runbook.md) gives the deployment and activation steps.
 
@@ -698,7 +703,6 @@ Confirmed delivery prevents further attempts.
 `aws_target.py tick`, `start`, and `stop` serialize lifecycle actions under `controller.lock`.
 `controller.json` retains instance evidence, action intent, capacity retry time, and the drain deadline.
 `instance_type=m7a.4xlarge` selects the Spot price history.
-`refresh_interval_s` sets the interval between account refresh ticks.
 `aws_timeout_s=30` bounds each AWS command. `snapshot_max_age_s=60` bounds queue evidence.
 The controller reads only the saved admission snapshot and excludes rows that left for a local execution slot.
 `permission_ttl_s=90` bounds remote spending permission.
@@ -814,7 +818,7 @@ Rsync replaces complete files and preserves this host's append files.
 | `interval_seconds` | `3` | Set the interval between readings and the page refresh interval. |
 | `history_days` | `7` | Show this many days of build history and top costs; at least `top_cost_recent_days`. |
 | `swap_rows` | `6` | Show this many of the largest swap users; one line sums the rest. |
-| `report_refresh_seconds` | `300` | Read the history charts and top costs again after this many seconds. |
+| `report_refresh_seconds` | `300` | Refresh the history charts, top costs, and Scheduled runs after this many seconds. Also bound each Scheduled runs systemctl and journalctl call. |
 | `remote_memory_light` / `remote_memory_dark` | `#626a78` / `#a0a8b6` | Color memory bars that do not count against natedev. |
 | `machine_natedev_light` / `machine_natedev_dark` | `#6243a6` / `#bba0ef` | Color the natedev name. |
 | `machine_mac_light` / `machine_mac_dark` | `#526b13` / `#b5ca72` | Color the mac and mac-linux names. |
@@ -1055,7 +1059,7 @@ The command edits no tracked file.
 `enabled.claude-aws` in `build_targets.conf` controls cloud gates.
 With the scaler off, eligible gate jobs and targeted tests can use natedev.
 `enabled.hana-gpu` controls the pinned Hana GPU route.
-`hana_gpu_repository` sets the repository that can use `--target hana-gpu`.
+`hana_gpu_repository` sets the repository whose tests a producer's hana-gpu permission can pin to `hana-gpu`.
 The route accepts workspace tests and tests selected by package, target, or name.
 `regions` and `spot_candidate_regions` in `cloud_gate.conf` list the same 11 US and EU regions.
 The first region must match the home region in `aws_target.conf`.

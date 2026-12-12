@@ -79,7 +79,6 @@ from scripts.lib.folder_publication import (
     VerifiedPublicationName as VerifiedPublicationName,
     WorktreeOutput as WorktreeOutput,
     gate_root_for as gate_root_for,
-    hold_publication_names as hold_publication_names,
     linux_mounts as linux_mounts,
     live_build_root as live_build_root,
     parse_resolved_form as parse_resolved_form,
@@ -1036,6 +1035,93 @@ def pin_publication_checkout(checkout: Path, *outputs: Path) -> Generator[int]:
         except (OSError, ValueError) as error:
             raise CommandPublicationRefused(str(error)) from error
         yield descriptor
+
+
+@contextmanager
+def hold_publication_names(names: Collection[PublicationName], *, wait: bool = False,
+                           borrow: bool = True, extend: bool = False,
+                           shared: Collection[PublicationName] = (), check_only: bool = False
+                           ) -> Generator[PublicationHold]:
+    """Hold changed names exclusively. Check mode creates no locks or records."""
+    if not check_only:
+        with folder_publication.hold_publication_names(names, wait=wait, borrow=borrow, extend=extend,
+                                                       shared=shared) as hold:
+            yield hold
+        return
+    requested = (*names, *shared)
+    if not requested:
+        yield EmptyPublicationHold()
+        return
+    state = folder_publication.publication_state(tuple(name.root for name in requested),
+                                                 paths=tuple(name.path for name in requested))
+    if state.resolve() != state:
+        raise ValueError(f"{state}: the publication state must identify a private directory")
+    verified = {name: folder_publication.verify_publication_name(name) for name in requested}
+    keys = frozenset(name.key for name in verified.values())
+    exclusive = frozenset(verified[name].key for name in names)
+    _probe_publication_roots(state, verified.values())
+    prefixes = {prefix for key in keys for prefix in _publication_ancestors(key)}
+    timing = folder_publication.probe_timing(wait=True) if wait else build_folder_lock.NO_WAIT
+    with ExitStack() as held:
+        for key in sorted(prefixes, key=lambda prefix: (prefix.root, len(prefix.components), prefix.components)):
+            mode = fcntl.LOCK_EX if key in exclusive else fcntl.LOCK_SH
+            lock = folder_publication.publication_lock_path(state, key)
+            _ = held.enter_context(build_folder_lock.hold_named_lock(
+                lock, state, mode=mode, create=False, timing=timing, busy=PublicationNameHeld(key),
+                changed=ValueError("a staff publication lock changed")))
+        folder_publication.recheck_publication_names(verified)
+        yield EmptyPublicationHold()
+
+
+type _PublicationRootRecord = list[int | str]
+
+
+def _publication_root_from_earlier_boot(record: _PublicationRootRecord) -> bool:
+    return len(record) == 3 and record[2] != boot_identity()
+
+
+def _recorded_publication_root_exists(root: Path, record: _PublicationRootRecord) -> bool:
+    try:
+        info = root.lstat()
+    except OSError:
+        return False
+    return [info.st_dev, info.st_ino] == record[:2] and not _publication_root_from_earlier_boot(record)
+
+
+def _probe_publication_roots(state: Path, names: Collection[VerifiedPublicationName]) -> None:
+    """Check root identities and overlaps without changing the root record."""
+    roots = {name.key.root: [name.root_device, name.root_inode] for name in names}
+    path = state / "roots.json"
+    with build_folder_lock.hold_named_lock(
+            state / "roots", state, mode=fcntl.LOCK_EX, create=False,
+            busy=BlockingIOError("the staff publication root record is held"),
+            changed=ValueError("a staff publication lock changed")):
+        try:
+            fields = cast(dict[str, _PublicationRootRecord], json.loads(path.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            fields = {}
+        for root, identity in roots.items():
+            recorded = fields.get(str(root))
+            if recorded is not None and _publication_root_from_earlier_boot(recorded):
+                del fields[str(root)]
+                recorded = None
+            if recorded is not None:
+                if recorded[:2] == identity:
+                    continue
+                raise ValueError(
+                    f"{root}: the publication root identity changed. Restore the original root. "
+                    + "For a planned replacement, stop publication and removal. "
+                    + "Drain holders and settle pending publications. "
+                    + f"Verify the replacement before updating {path}.",
+                )
+            conflict = next((other for other in map(Path, fields)
+                             if (root.is_relative_to(other) or other.is_relative_to(root)
+                                 or identity == fields[str(other)][:2])
+                             and _recorded_publication_root_exists(other, fields[str(other)])), None)
+            if conflict is not None:
+                raise ValueError(f"{root}: the publication root overlaps a recorded root {conflict}")
+            if identity[1]:
+                fields[str(root)] = [*identity]
 
 
 @dataclass(frozen=True)
@@ -2386,12 +2472,15 @@ def _mac_floor_lease_path(mirror: Path, kind: MacFloorLeaseFile) -> Path:
 
 @contextmanager
 def _mac_floor_lease_file(mirror: Path, kind: MacFloorLeaseFile, *,
-                          parent: AuthorizedRemovalParent | None = None) -> Generator[int]:
-    """Open the existing repository lease or its waiter file."""
+                          parent: AuthorizedRemovalParent | None = None, create: bool = True) -> Generator[int]:
+    """Open the repository lease or its waiter file."""
     path = _mac_floor_lease_path(mirror, kind)
-    flags = os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    if create:
+        flags |= os.O_CREAT
     if parent is None:
-        mirror.parent.mkdir(parents=True, exist_ok=True)
+        if create:
+            mirror.parent.mkdir(parents=True, exist_ok=True)
         descriptor = os.open(path, flags, 0o600)
     else:
         if mirror.parent != parent.path:
@@ -2401,7 +2490,8 @@ def _mac_floor_lease_file(mirror: Path, kind: MacFloorLeaseFile, *,
         info = os.fstat(descriptor)
         current = path.lstat() if parent is None else parent.check_entry(path.name)
         if not stat.S_ISREG(info.st_mode) or not os.path.samestat(info, current):
-            raise OSError(f"the Mac floor lease changed: {path}")
+            error = OSError if create else BlockingIOError
+            raise error(f"the Mac floor lease changed: {path}")
         yield descriptor
     finally:
         os.close(descriptor)
@@ -2441,6 +2531,29 @@ def _mac_floor_removal_lease(mirror: Path, *, parent: AuthorizedRemovalParent | 
             if not os.path.samestat(os.fstat(group), parent.check_entry(name)):
                 raise RemovalTreeChanged(f"{mirror}: the floor lease changed")
         yield group
+
+
+class MacFloorRemovalProbe(Enum):
+    CLEAR = "no existing Mac floor lease blocks removal"
+
+
+@contextmanager
+def _probe_mac_floor_removal(mirror: Path, check_stop: Callable[[], None], *,
+                             parent: AuthorizedRemovalParent | None) -> Generator[MacFloorRemovalProbe]:
+    """Hold the existing floor lease and waiter locks without creating files."""
+    with ExitStack() as locks:
+        for kind in MacFloorLeaseFile:
+            check_stop()
+            try:
+                descriptor = locks.enter_context(_mac_floor_lease_file(mirror, kind, parent=parent, create=False))
+            except FileNotFoundError:
+                continue
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            path = _mac_floor_lease_path(mirror, kind)
+            current = path.lstat() if parent is None else parent.check_entry(path.name)
+            if not os.path.samestat(os.fstat(descriptor), current):
+                raise BlockingIOError(f"the Mac floor lease changed: {path}")
+        yield MacFloorRemovalProbe.CLEAR
 
 
 @contextmanager
@@ -2502,6 +2615,7 @@ class MacMirrorHold(Enum):
     SHARED = "use the mirror"
     EXCLUSIVE = "remove from the mirror"
     UPGRADE = "remove from the mirror under the shared hold of the caller"
+    CHECK_REMOVAL = "check the mirror for removal without creating files"
 
 
 class CallerSharedHold(Enum):
@@ -2552,13 +2666,36 @@ def has_mac_mirror_mark(checkout: Path | int) -> bool:
         return False
 
 
+@overload
+@contextmanager
+def mac_mirror_hold(
+    path: Path, hold: Literal[MacMirrorHold.SHARED, MacMirrorHold.EXCLUSIVE, MacMirrorHold.UPGRADE], *,
+    deadline: MacFloorWaitDeadline | UseConfiguredValue = UseConfiguredValue.CURRENT,
+    root: Path | UseConfiguredValue = UseConfiguredValue.CURRENT,
+    shared: int | CallerSharedHold = CallerSharedHold.INHERITED,
+    removal_parent: AuthorizedRemovalParent | None = None,
+) -> Generator[int | NotInMacMirror]: ...
+
+
+@overload
 @contextmanager
 def mac_mirror_hold(
     path: Path, hold: MacMirrorHold, *, deadline: MacFloorWaitDeadline | UseConfiguredValue = UseConfiguredValue.CURRENT,
     root: Path | UseConfiguredValue = UseConfiguredValue.CURRENT,
     shared: int | CallerSharedHold = CallerSharedHold.INHERITED,
     removal_parent: AuthorizedRemovalParent | None = None,
-) -> Generator[int | NotInMacMirror]:
+    check_stop: Callable[[], None] = ...,
+) -> Generator[int | NotInMacMirror | MacFloorRemovalProbe]: ...
+
+
+@contextmanager
+def mac_mirror_hold(
+    path: Path, hold: MacMirrorHold, *, deadline: MacFloorWaitDeadline | UseConfiguredValue = UseConfiguredValue.CURRENT,
+    root: Path | UseConfiguredValue = UseConfiguredValue.CURRENT,
+    shared: int | CallerSharedHold = CallerSharedHold.INHERITED,
+    removal_parent: AuthorizedRemovalParent | None = None,
+    check_stop: Callable[[], None] = lambda: None,
+) -> Generator[int | NotInMacMirror | MacFloorRemovalProbe]:
     """Hold the lease for the mirror that contains the path."""
     mirror = mac_mirror_folder(path, root=root, removal_parent=removal_parent)
     if isinstance(mirror, NotInMacMirror):
@@ -2567,17 +2704,23 @@ def mac_mirror_hold(
     if removal_parent is not None:
         with ExitStack() as opened:
             while removal_parent.path != mirror.parent:
+                check_stop()
                 removal_parent = opened.enter_context(removal_parent.enclosing_parent())
-            yield opened.enter_context(_hold_mac_floor_lease(mirror, hold, deadline, shared, parent=removal_parent))
+            yield opened.enter_context(
+                _hold_mac_floor_lease(mirror, hold, deadline, shared, check_stop, parent=removal_parent))
         return
-    with _hold_mac_floor_lease(mirror, hold, deadline, shared) as group:
+    with _hold_mac_floor_lease(mirror, hold, deadline, shared, check_stop) as group:
         yield group
 
 
 @contextmanager
 def _hold_mac_floor_lease(mirror: Path, hold: MacMirrorHold, deadline: MacFloorWaitDeadline | UseConfiguredValue,
-                          shared: int | CallerSharedHold, *, parent: AuthorizedRemovalParent | None = None
-                          ) -> Generator[int]:
+                          shared: int | CallerSharedHold, check_stop: Callable[[], None], *,
+                          parent: AuthorizedRemovalParent | None = None) -> Generator[int | MacFloorRemovalProbe]:
+    if hold is MacMirrorHold.CHECK_REMOVAL:
+        with _probe_mac_floor_removal(mirror, check_stop, parent=parent) as result:
+            yield result
+        return
     if hold is MacMirrorHold.EXCLUSIVE:
         with _mac_floor_removal_lease(mirror, parent=parent) as group:
             yield group
