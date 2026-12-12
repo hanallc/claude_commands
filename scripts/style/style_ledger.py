@@ -8867,7 +8867,7 @@ class Ledger:
         return self._site_maps[key]
 
     def _original_site_inputs(self, finding: HeldFinding, read: RepositoryTip, tip: RepositoryTip,
-                              *, line_local: bool = False) -> bool:
+                              *, line_local: bool = False) -> bool | NeedsJudgment:
         """Retain the original judgment's scope even when today's rule has narrowed it."""
         candidates = [(path, row) for path, row in self._site_holding_rows.get((finding.rule, finding.ticket), ())
                       if _under(finding.path, path)]
@@ -8890,15 +8890,20 @@ class Ledger:
         original = self._tip(row.commit)
         if not self._judgment_inputs_match(row, original, scope, path, None):
             return False
-        old = (_read_inputs(original, path, row.reads) if isinstance(row.reads, ReadFiles)
-               else self._scope_inputs(original, scope, path))
-        new = (_read_inputs(tip, path, row.reads) if isinstance(row.reads, ReadFiles)
-               else self._scope_inputs(tip, scope, path))
         quiet = self._quiet_follow_read
-        if quiet is not None:
-            if isinstance(row.reads, ReadFiles):
+        if isinstance(row.reads, ReadFiles):
+            old = _read_inputs(original, path, row.reads)
+            if quiet is not None:
                 quiet.explicit_paths = tuple(sorted({path, *row.reads.paths}))
-            else:
+            try:
+                new = _read_inputs(tip, path, row.reads)
+            except LedgerError:
+                # The proof includes paths that the current tip lacks.
+                return NeedsJudgment("source or input proof unreadable")
+        else:
+            old = self._scope_inputs(original, scope, path)
+            new = self._scope_inputs(tip, scope, path)
+            if quiet is not None:
                 quiet.scope = (scope, path)
         if whole_inputs:
             return old == new and self._is_ancestor(row.commit, read.commit)
@@ -8990,13 +8995,20 @@ class Ledger:
                 return NeedsJudgment("not a regular source file")
         if family not in ("names", "values", "types", "modules"):
             return NeedsJudgment("pinned rule family unreadable")
-        if not self._original_site_inputs(finding, before, tip, line_local=family in ("names", "values")):
+        original_inputs = self._original_site_inputs(finding, before, tip, line_local=family in ("names", "values"))
+        if isinstance(original_inputs, NeedsJudgment):
+            return original_inputs
+        if not original_inputs:
             return NeedsJudgment("original context inputs changed or missing")
         old = self._site_source(before, finding.path)
         new = self._site_source(tip, finding.path)
         # The unchanged-file carry retains descriptive legacy findings; bulk still compares physical bytes.
         # Reject an unproved owner before accepting an unchanged file.
-        _ = old.owner_chain(finding.line), new.items
+        try:
+            _ = old.owner_chain(finding.line), new.items
+        except finding_sites.UnreadableSourceItems:
+            # These checks read only the anchored coordinate and the two source blobs.
+            return NeedsJudgment("source or input proof unreadable")
         if before.blobs.get(finding.path) == tip.blobs.get(finding.path) and finding.path in tip.blobs:
             return UnchangedSite(finding.path, finding.line, anchor)
         if not (1 <= finding.line <= len(old.lines)):

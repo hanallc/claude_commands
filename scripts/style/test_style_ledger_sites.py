@@ -674,8 +674,7 @@ class StyleLedgerSitesTests(LedgerTestCase):
         ledger.ticket_drop("4001")
         source = (self.repo / PARENT_FILE).read_text()
         ids = (finding.finding_id,)
-        _ = self.commit_tip(ledger, {PARENT_FILE: "// Shift the site.\n" + source,
-                                     dependency: "fn changed_dependency() {}\n"})
+        _ = self.commit_tip(ledger, {PARENT_FILE: "// Shift the site.\n" + source, dependency: None})
         with ledger.follow_outcomes():
             first = ledger.declaration_reading(ids, lambda _: True)
         self.assertIsInstance(first.outcomes[0], style_ledger.DeclarationInPlace)
@@ -697,6 +696,33 @@ class StyleLedgerSitesTests(LedgerTestCase):
             actual = reader.declaration_reading(ids, lambda _: True)
         detailed.assert_called_once()
         self.assertEqual(detailed.call_args.args[0], ids)
+        self.assertEqual(actual, expected)
+
+    def test_follow_reuses_an_unproved_owner_while_its_source_stays_the_same(self) -> None:
+        source = "fn bad() {\n    let old = 791;\n    unknown::<T> fn hidden() {}\n}\n"
+        ledger, _, finding = self.site_fixture(source=source)
+        ids = (finding.finding_id,)
+        _ = self.commit_tip(ledger, {PARENT_FILE: "// Shift the site.\n" + source})
+        with ledger.follow_outcomes():
+            first = ledger.declaration_reading(ids, lambda _: True)
+        self.assertIsInstance(first.outcomes[0], style_ledger.DeclarationInPlace)
+
+        tip = self.commit_tip(ledger, {"notes.md": "Unrelated change.\n"})
+        reader = self.ledger()
+        with reader.follow_outcomes(), mock.patch.object(reader, "_compute_declaration_groups") as detailed:
+            same = reader.declaration_reading(ids, lambda _: True)
+        detailed.assert_not_called()
+        self.assertEqual(same, style_ledger.DeclarationReading(tip, first.outcomes))
+
+        _ = self.commit_tip(ledger, {PARENT_FILE: source.replace("    unknown::<T> fn hidden() {}\n", "")})
+        full = self.ledger()
+        with mock.patch.object(full, "_maintain_findings", False):
+            expected = full.declaration_reading(ids, lambda _: True)
+        with (reader.follow_outcomes(),
+              mock.patch.object(reader, "_compute_declaration_groups",
+                                wraps=getattr(reader, "_compute_declaration_groups")) as detailed):
+            actual = reader.declaration_reading(ids, lambda _: True)
+        detailed.assert_called_once()
         self.assertEqual(actual, expected)
 
     def test_follow_reads_an_unavailable_anchor_each_time(self) -> None:
