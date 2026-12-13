@@ -97,6 +97,9 @@ On natedev, the queue must confirm the parent reservation and its current placem
 In an AWS or Mac Linux guest, `GATE_GUEST_PARENT_PID` names the parent gate.
 The nested gate requires the existing module launch proof for that exact parent process.
 An independent gate in a copy requests its own placement.
+A `gate.run_named_modules` call with no queue place and no parent reservation runs `copies.py gate-step` (List 2754).
+The queue then picks the machine, so a natedev lane of 0 does not hold the run.
+A gate that puts its named modules on natedev itself runs them there and does not ask again.
 `--promote-only` runs on natedev.
 Named module results supply no pass certificate.
 If the gate cannot verify a supplied assignment, it reports the reason and starts no runner.

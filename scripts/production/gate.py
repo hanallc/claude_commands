@@ -5176,7 +5176,12 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
                 machine=parent, selected=NO_TEST_MODULES if types_only else ALL_MODULES))
         case "natedev" | NoGateAssignment():
             if named:
-                return run_named_modules(repo, named, mode)
+                # The gate chose natedev for this run, so the named modules do not ask the queue again.
+                token = GATE_CHOSE_NATEDEV.set(True)
+                try:
+                    return run_named_modules(repo, named, mode)
+                finally:
+                    GATE_CHOSE_NATEDEV.reset(token)
             # A gate assigned to natedev checks its checkout at the end, like every other gate.
             return run_routed(lambda _routed, _dirty: run_local_subset((), type_dirs) if types_only
                               else run_local(type_dirs))
@@ -5283,6 +5288,10 @@ def tell_time_limit(owner: str, repo: Path, run: GateRun) -> None:
         print(f"Gate time limit notice could not be sent: {error}", flush=True)
 
 
+# Set while a gate runs named modules on natedev by its own choice: a nested parent, a prepared copy or no targets.
+GATE_CHOSE_NATEDEV: ContextVar[bool] = ContextVar("gate_chose_natedev", default=False)
+
+
 def run_named_modules(repo: Path, names: Sequence[str], mode: SuiteMode, *,
                       local_grant: LocalGateAssignment | NoLocalGateGrant = NO_LOCAL_GATE_GRANT) -> GateRun:
     """Run the named modules through shared admission, with the hold exemption for the configured unit.
@@ -5290,6 +5299,10 @@ def run_named_modules(repo: Path, names: Sequence[str], mode: SuiteMode, *,
     The unit identity is not proof against a session that claims to be that unit.
     It is the same trust that the run limit exemption uses, and builds accepts it.
     """
+    if (isinstance(local_grant, NoLocalGateGrant) and not GATE_CHOSE_NATEDEV.get()
+            and "BUILDLOG_PLACEMENT_FILE" not in os.environ
+            and not isinstance(outer_reservation(match_cpu_pool=True), OuterReservation)):
+        return run_named_modules_in_queue_place(repo, names, mode)
     try:
         exempt_unit = admission_records.read_memory_config().policy.repository_runs.exempt_unit
     except conf.Unusable as error:
@@ -5305,6 +5318,23 @@ def run_named_modules(repo: Path, names: Sequence[str], mode: SuiteMode, *,
     return run_suites(repo, mode=mode, machine=machine, local_grant=local_grant,
                       selected=NamedModules(tuple(f"scripts/{name}" for name in names)),
                       time_limit=gate_record.NoGateTimeLimit("named modules"))
+
+
+def named_modules_gate_step(repo: Path, names: Sequence[str], mode: SuiteMode) -> list[str]:
+    """Name the gate-step command that asks the queue for a place for the named modules (List 2754)."""
+    selection = "--affected" if mode is SuiteMode.TARGETED else "--tests-only"
+    modules = [word for name in names for word in ("--module", name)]
+    return [str(repo / "scripts/lib/py"), str(repo / "scripts/copies/copies.py"), "gate-step", "--repo", str(repo), "--",
+            "./scripts/lib/py", "scripts/production/gate.py", selection, "--repo", "{tree}", *modules]
+
+
+def run_named_modules_in_queue_place(repo: Path, names: Sequence[str], mode: SuiteMode) -> GateRun:
+    """Run named modules with no queue place where the queue puts them, through the one start path (List 2602)."""
+    started = time.monotonic()
+    returncode = subprocess.run(named_modules_gate_step(repo, names, mode), cwd=repo, check=False).returncode
+    job = GateJobResult("queue place", ", ".join(names), returncode, time.monotonic() - started,
+                        "" if returncode == 0 else f"copies.py gate-step exit={returncode}")
+    return GateRun((job,), job.seconds, 0.0, coverage=ModuleCoverage.SUBSET)
 
 
 def run_tests_only(args: GateArguments, mode: SuiteMode, target: GateTarget) -> int:
