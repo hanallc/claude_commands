@@ -7,10 +7,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from importlib import import_module
+from typing import TYPE_CHECKING, Protocol, cast
 
 if TYPE_CHECKING:
-    from scripts.aws_target.run_cost import GateLaunchVariant
+    from pathlib import Path
+
     from scripts.lib import conf
 
 # The gate.py flags that pin one run.
@@ -36,6 +38,20 @@ UNPINNED = Unpinned()
 type PinValue = Unpinned | Pinned
 
 
+class LaunchRow(Protocol):
+    """One deployed gate launch row: a box type in a region."""
+
+    @property
+    def region(self) -> str: ...
+
+    @property
+    def instance_type(self) -> str: ...
+
+
+class _DeploymentReader(Protocol):
+    def read_deployed_gate_variants(self, directory: Path, types: tuple[str, ...], home: str) -> tuple[LaunchRow, ...]: ...
+
+
 @dataclass(frozen=True)
 class GatePin:
     """The box type and region that one run takes; an unpinned value keeps the normal ranking."""
@@ -46,7 +62,7 @@ class GatePin:
     def pinned(self) -> bool:
         return isinstance(self.box_type, Pinned) or isinstance(self.region, Pinned)
 
-    def admits(self, variant: GateLaunchVariant) -> bool:
+    def admits(self, variant: LaunchRow) -> bool:
         """Keep a launch row that the pin allows."""
         return ((not isinstance(self.box_type, Pinned) or variant.instance_type == self.box_type.value)
                 and (not isinstance(self.region, Pinned) or variant.region == self.region.value))
@@ -110,7 +126,7 @@ def saved_pin(record: Mapping[str, object]) -> GatePin:
     return gate_pin(str(record.get(BOX_TYPE_PIN, '')), str(record.get(REGION_PIN, '')))
 
 
-def pin_refusal(pin: GatePin, deployed: Sequence[GateLaunchVariant], regions: Sequence[str]) -> str | None:
+def pin_refusal(pin: GatePin, deployed: Sequence[LaunchRow], regions: Sequence[str]) -> str | None:
     """Give the reason a pin can never launch, or None for a pin that a deployed row allows."""
     if isinstance(pin.region, Pinned) and pin.region.value not in regions:
         return f'{REGION_FLAG} {pin.region.value} is not in the cloud_gate regions ({", ".join(regions)})'
@@ -125,7 +141,6 @@ def pin_refusal(pin: GatePin, deployed: Sequence[GateLaunchVariant], regions: Se
 def read_pin_refusal(pin: GatePin) -> str | None:
     """Check a pin against the configured regions and the local deployment before the run waits."""
     from scripts.aws_target.config import account_settings_path, gate_regions
-    from scripts.aws_target.run_cost import read_deployed_gate_variants
     from scripts.build_targets import target_config
     from scripts.lib import conf
 
@@ -142,5 +157,7 @@ def read_pin_refusal(pin: GatePin) -> str | None:
         return f'The gate cannot check {pin.words()}: {error}'
     if isinstance(pin.box_type, Pinned) and pin.box_type.value not in types:
         return f'{BOX_TYPE_FLAG} {pin.box_type.value} is not a configured gate type ({", ".join(types) or "none"})'
-    deployed = read_deployed_gate_variants(target_config.ssh_target_state_directory('aws'), types, home)
+    # run_cost reaches placement through the ledger notices, and placement imports this module, so a static import makes a cycle.
+    run_cost = cast(_DeploymentReader, cast(object, import_module('scripts.aws_target.run_cost')))
+    deployed = run_cost.read_deployed_gate_variants(target_config.ssh_target_state_directory('aws'), types, home)
     return pin_refusal(pin, deployed, regions)
