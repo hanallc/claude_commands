@@ -30,7 +30,7 @@ from scripts.lib import conf
 from scripts.lib.display_text import display_field
 
 if TYPE_CHECKING:
-    from scripts.aws_target.aws_page import LaunchesRefused, LaunchesWorking, NoLaunchEvidence
+    from scripts.aws_target.launch_evidence import LaunchesRefused, LaunchesWorking, NoLaunchEvidence
     from scripts.build_queue.placement import CandidateEligibility
     from scripts.build_targets.execution_transport import ExecutionTransport
     from scripts.build_targets.target_config import RegisteredTarget, ScalerTarget, Target
@@ -245,14 +245,14 @@ def launch_evidence() -> NoLaunchEvidence | LaunchesWorking | LaunchesRefused:
     A read of every row took 256 MB and 2 s each minute on natedev (List 2734, Dec 13).
     The reader checks only the index rows from the newest launch on, so a pass reads about 1 MB.
     """
-    from scripts.aws_target import aws_page, ledger
+    from scripts.aws_target import launch_evidence as evidence, ledger
     from scripts.build_targets.target_config import ssh_target_state_directory
 
     history = ledger.GateSpendingReader(ssh_target_state_directory("aws")).read_recent_launch_history()
     newest = history.newest_launch_at()
     rows = [row for _, row in history.window(-math.inf if newest is None else newest, math.inf)]
     fallbacks = {attempt for row in rows if row.get("result") == "fallback" and isinstance(attempt := row.get("attempt"), str)}
-    return aws_page.launch_evidence(rows, history.attempts_with_results(fallbacks, aws_page.LAUNCH_REQUEST_RESULTS))
+    return evidence.launch_evidence(rows, history.attempts_with_results(fallbacks, evidence.LAUNCH_REQUEST_RESULTS))
 
 
 def refused_credential() -> Outage | Usable:
@@ -263,10 +263,10 @@ def refused_credential() -> Outage | Usable:
     code, such as a service error, can end by itself. A fallback row counts only when no row anywhere requested its
     attempt, as on the page.
     """
-    from scripts.aws_target import aws_page
+    from scripts.aws_target.launch_evidence import LAUNCH_REFUSAL_REASONS
 
     evidence = launch_evidence()
-    if evidence["kind"] != "refused" or evidence["code"] not in aws_page.LAUNCH_REFUSAL_REASONS:
+    if evidence["kind"] != "refused" or evidence["code"] not in LAUNCH_REFUSAL_REASONS:
         return USABLE
     return Outage(Unusable(evidence["reason"]), evidence["first_at"])
 
