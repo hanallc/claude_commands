@@ -826,6 +826,9 @@ Causes stay open until someone clears them.
 
 The staged version 3 `cost-ledger.json` holds open bookings, quota refusals, and spending totals.
 `cost-ledger-history.sqlite` stores ended bookings by booking ID and the account evidence for each ledger epoch.
+The spend-day reader uses the saved account evidence and the open bookings in `cost-ledger.json`.
+It uses the booking index to read closed boxes that can affect the spend days.
+It also looks up attempts by ID when a launch in that window can change a booking's priced start time.
 `CostLedger.migrate_gate_start_copy` reads a legacy ledger and its pricing inputs from a source folder.
 It publishes both files together in a new scratch folder after it checks that the source revision still matches.
 It keeps the original booking facts and uses the saved pricing inputs to calculate the spending totals.
@@ -1624,6 +1627,8 @@ They read the latest committed version of `cloud-gate-launches.index.sqlite` thr
 The updater skips a write if `cloud-gate-launches.index.lock` is busy.
 Reports and the AWS page read the checkpointed database when it is present and valid.
 They read newer rows from the journal and scan the journal if they cannot use the checkpoint.
+The spend-day reader checks the source record and the last indexed row.
+It queries launch counts by time and pricing facts by attempt ID.
 Reports and the AWS page never write to the state directory when reading launch history.
 The index selects recent rows by time and matches outcomes to launches by attempt ID.
 The index keeps one database row for each journal row, with its time, attempt, first launch and capacity fields.
