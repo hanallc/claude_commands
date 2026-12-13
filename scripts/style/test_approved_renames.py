@@ -181,7 +181,7 @@ class AppliedCheckTests(unittest.TestCase):
                 pair = BindingRename(2, source.splitlines()[1], "g", "checkout_info")
                 authority = approved_renames.AnchoredRenameSource("judged", "src/lib.rs", 2, source)
                 result = approved_renames.admit_anchored_rename(authority, "row", pair, "src/lib.rs", source)
-                self.assertIsInstance(result, approved_renames.OuterBindingBlocked | approved_renames.OuterBindingUnproved)
+                self.assertIsInstance(result, (approved_renames.OuterBindingBlocked, approved_renames.OuterBindingUnproved))
         pair = BindingRename(2, TRUE_FIELD_BINDING.splitlines()[1], "g", "checkout_info")
         authority = approved_renames.AnchoredRenameSource("judged", "src/lib.rs", 2, TRUE_FIELD_BINDING)
         self.assertIsInstance(approved_renames.admit_anchored_rename(
@@ -200,7 +200,7 @@ class AppliedCheckTests(unittest.TestCase):
                 pair = BindingRename(2, source.splitlines()[1], "g", "checkout_info")
                 authority = approved_renames.AnchoredRenameSource("judged", "src/lib.rs", 2, source)
                 result = approved_renames.admit_anchored_rename(authority, "row", pair, "src/lib.rs", source)
-                self.assertIsInstance(result, approved_renames.OuterBindingBlocked | approved_renames.OuterBindingUnproved)
+                self.assertIsInstance(result, (approved_renames.OuterBindingBlocked, approved_renames.OuterBindingUnproved))
         pair = BindingRename(2, TRUE_FIELD_BINDING.splitlines()[1], "g", "checkout_info")
         authority = approved_renames.AnchoredRenameSource("judged", "src/lib.rs", 2, TRUE_FIELD_BINDING)
         self.assertIsInstance(approved_renames.admit_anchored_rename(
@@ -311,12 +311,12 @@ class AppliedCheckTests(unittest.TestCase):
                 pair = BindingRename(2, body + " // stale", "g", "checkout_info")
                 proof = binding_rename_check("src/lib.rs", source, source, (pair,))
                 self.assertIsInstance(approved_renames.binding_admission_check(source, (pair,), proof, current=source).checks[pair],
-                                      approved_renames.OuterBindingBlocked | approved_renames.OuterBindingUnproved)
+                                      (approved_renames.OuterBindingBlocked, approved_renames.OuterBindingUnproved))
         source = "fn label(checkout_info: usize, g: usize) { consume(g); }\n"
         pair = BindingRename(1, source.strip() + " // stale", "g", "checkout_info")
         self.assertIsInstance(approved_renames.binding_admission_check(source, (pair,), binding_rename_check(
             "src/lib.rs", source, source, (pair,)), current=source).checks[pair],
-                              approved_renames.OuterBindingBlocked | approved_renames.OuterBindingUnproved)
+                              (approved_renames.OuterBindingBlocked, approved_renames.OuterBindingUnproved))
 
     def test_inner_attributes_of_the_file_and_enclosing_modules_require_admission(self) -> None:
         for source in (

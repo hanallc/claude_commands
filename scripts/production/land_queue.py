@@ -1078,6 +1078,47 @@ class BumpExecution:
             _reconcile_bump(items)
 
 
+def _red_fix_path() -> Path:
+    return land_runs.state_dir() / "red-fix-gates.json"
+
+
+def _read_red_fixes() -> dict[str, str]:
+    try:
+        return cast(dict[str, str], json.loads(_red_fix_path().read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return {}
+
+
+def _save_red_fix(commit: str, item: str) -> None:
+    """Remember the List item of a claimed red fix until the bump gate of its commit is green.
+
+    Entries of items that are no longer open merge blocking items go, so the file stays small.
+    """
+    fixes = {saved: number for saved, number in _read_red_fixes().items()
+             if _open_blocking(_find_list_item(number))}
+    write_text_atomic(_red_fix_path(), json.dumps({**fixes, commit: item}, indent=1) + "\n")
+
+
+def release_red_fix_holds(commit: str) -> str:
+    """Release the holds on the List item of a red fix after its green bump gate. Return the item, or "".
+
+    linus, Dec 13 (List 2467): rows held on a main-red item waited until a producer closed the item,
+    after the fix had merged and its gate was green. The item stays open for its producer.
+    """
+    if commit not in _read_red_fixes():
+        return ""
+    with edited(skip_unchanged=True) as items:
+        fixes = _read_red_fixes()
+        if not (item := fixes.pop(commit, "")):
+            return ""
+        number = _item_number(item)
+        for row in items:
+            if holds := row.get("held_on"):
+                row["held_on"] = [hold for hold in holds if not number or _item_number(hold) != number]
+        write_text_atomic(_red_fix_path(), json.dumps(fixes, indent=1) + "\n")
+    return item
+
+
 def _bump_execution_lock() -> Path:
     return _bump_path().with_name("bump-execution.lock")
 
@@ -1118,6 +1159,8 @@ def take_bump(*, retry_filing: RetryFiling | None = None) -> str:
                     and (*_target(row)[:2], entry.row) not in active_checkpoints and not held(row)):
                 claim = BumpClaim(row=row, merged=False, index=index, claim_id=secrets.token_hex(32))
                 _save_bump(claim)
+                if _red_fix(row):
+                    _save_red_fix(entry.row.commit, row.get("item", ""))
                 _remove_request(items, row, f"bump {_bump_id(claim)}")
                 return shlex.join(_bump_words(claim))
     return ""
@@ -1214,6 +1257,77 @@ def release_group(group_id: str, *, refused: bool = False) -> None:
             group = group.close()
         groups[group_id] = group
         _release_finished_groups(items, groups)
+        ended = groups[group_id].step is merge_group_record.Step.DONE
+        waiting = {_target(row)[0] for row in items if _ready(row)}
+    if ended:
+        # The run of this group tells its own merge unit; the other merge units hear only from this notice.
+        wake_merge_units(waiting, f"group {group_id} ended", skip=group.pinned.production)
+
+
+def wake_merge_units(destinations: Collection[str], reason: str, *, skip: str = "") -> None:
+    """Tell each merge unit that serves a destination with waiting rows to claim them.
+
+    Without this notice, a row added during another group, or rows freed at the end of another unit's group,
+    wait until someone messages the merge unit (sdlc, Dec 13). The merge unit of skip, and a merge unit that
+    makes the change itself, get no notice.
+    With no staff record there is no merge unit to tell. A failure prints one line and never stops the queue change.
+    """
+    unreadable = (CheckpointRefusal, OSError, ValueError, LookupError, staff.StaffRefused)
+    try:
+        record = staff.snapshot()
+    except staff.StaffAbsent:
+        return
+    except unreadable as error:
+        print(f"land_queue: no merge wake: {error}", file=sys.stderr)
+        return
+
+    served: dict[staff.StaffId, list[str]] = {}
+    identity = staff.caller_identity()
+    caller = record.by_current_session(identity) if identity else None
+    with staff.supplied_snapshot(record):
+        try:
+            skipped = merge_unit_of(skip, record) if skip else None
+        except unreadable:
+            skipped = None
+        for destination in sorted(name for name in destinations if name and name != skip):
+            try:
+                unit = merge_unit_of(destination, record)
+            except unreadable as error:
+                print(f"land_queue: no merge wake for {destination}: {error}", file=sys.stderr)
+                continue
+            if unit is not None and unit.id not in {skipped.id if skipped else None, caller.id if caller else None}:
+                served.setdefault(unit.id, []).append(destination)
+    for member, waiting in served.items():
+        send_merge_wake(member, f"merge line: {reason}. Rows wait for {', '.join(waiting)}. "
+                        + "If no group of yours runs, run take-bump, then claim-group.")
+
+
+def merge_unit_of(destination: str, record: staff.StaffSnapshot) -> staff.StaffRow | None:
+    """Find the merge unit that serves the production of a destination."""
+    from scripts.production.production_doc import read_production
+
+    return staff.serving_merge_unit(read_production(destination, record).owner.id)
+
+
+def send_merge_wake(member: staff.StaffId, text: str) -> None:
+    """Send one urgent merge wake to the fixed staff id. Print a failure and continue.
+
+    The key collapses an unread earlier wake to the same unit, so repeats do not pile up.
+    """
+    import subprocess
+
+    from scripts.lib.process_failure import failure_detail
+    from scripts.message import session_send
+
+    try:
+        command = [*session_send.session_send_argv(member, urgent=True, sender="land_queue"),
+                   "--key", f"merge-line-{member}"]
+        result = subprocess.run(command, input=text, capture_output=True, text=True, check=False)
+    except OSError as error:
+        print(f"land_queue: merge wake for {member} failed: {error}", file=sys.stderr)
+        return
+    if result.returncode:
+        print(f"land_queue: merge wake for {member} failed: {failure_detail(result)}", file=sys.stderr)
 
 
 def hold_group_descendant(group: merge_group_record.GroupRecord, member: BatchCommit, ancestor: str) -> None:
@@ -1574,6 +1688,7 @@ def main(argv: list[str] | None = None) -> int:
                 add(args.label, batch=args.batch, commits=args.commit or [], first=args.first, before=args.before,
                     item=args.item, invocation=args.invocation, destination=args.destination, branch=args.branch,
                     policy=args.policy, bump=args.bump, replace=args.replace, approved_by=args.approved_by)
+                wake_merge_units({args.destination}, f"row {args.label} added")
             case "approve":
                 if args.commit is None or len(args.commit) != 1:
                     raise Refusal("Give one commit to approve.")

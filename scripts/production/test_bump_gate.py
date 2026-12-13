@@ -13,7 +13,7 @@ from unittest import mock
 from scripts.copies import copies
 from scripts.lib import build_folders
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import bump_gate, checkpoint_gate, staff
+from scripts.production import bump_gate, checkpoint_gate, land_queue, staff
 
 
 GATE = ["python3", "scripts/production/gate.py", "--tests-only"]
@@ -79,13 +79,30 @@ class BumpGateTests(unittest.TestCase):
                     self.assertEqual(test_steps.call_args.args[2], (tuple(GATE),))
                     complete.assert_called_once()
 
-    def test_bump_gate_with_all_targets_off_records_and_sends_blocked(self) -> None:
+    def test_a_green_gate_releases_the_holds_of_its_red_fix(self) -> None:
+        """linus, Dec 13 (List 2467): the green gate of a red fix frees the rows held on its item."""
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            record_path = root / "bump-gate.json"
+            for saved in (True, False):
+                with (self.subTest(saved=saved),
+                      mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "natedev"}),
+                      mock.patch.object(copies, "requested_source", return_value=nullcontext(root)),
+                      mock.patch.object(copies, "command_tree", return_value=nullcontext(root)),
+                      mock.patch.object(bump_gate, "run_checkpoint_test_steps", return_value="passed"),
+                      mock.patch.object(bump_gate, "complete_gate", return_value=saved),
+                      mock.patch.object(land_queue, "release_red_fix_holds", return_value="L7") as release):
+                    checkpoint_gate.save_record(record_path, bump_record(root))
+                    self.assertEqual(bump_gate.run_gate(record_path), 0)
+                    self.assertEqual(release.call_args_list, [mock.call("checkpoint")] if saved else [])
+
+    def test_bump_gate_with_an_invalid_registry_records_and_sends_blocked(self) -> None:
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
             record_path = root / "bump-gate.json"
             checkpoint_gate.save_record(record_path, bump_record(root))
             _ = write_config_fixture(root / "build_targets.conf",
-                "targets=mac-linux,natedev\nenabled.mac-linux=off\nenabled.natedev=off\n")
+                "targets=mac-linux,natedev\nkind.natedev=invalid\n")
             members = {
                 "owner": SimpleNamespace(name="showrunner", current_session="owner-session"),
                 "unit": SimpleNamespace(name="unit", current_session="unit-session"),
@@ -102,13 +119,15 @@ class BumpGateTests(unittest.TestCase):
             tests.assert_not_called()
             record = checkpoint_gate.read_record(record_path)
             self.assertEqual(record["result"], "blocked")
+            self.assertIn("kind.natedev", record["detail"])
             self.assertEqual(record["delivered_to"], ["unit", "showrunner"])
             notices = [cast(list[str], call.args[0]) for call in send.call_args_list]
             self.assertEqual([argv[argv.index("--to") + 1] for argv in notices],
                              ["session:unit-session", "session:owner-session"])
             for argv in notices:
-                self.assertIn("Bump gate blocked: unit; tip tip; test: No enabled build target can run this Claude gate.",
-                              argv[argv.index("--text") + 1])
+                notice = argv[argv.index("--text") + 1]
+                self.assertIn("Bump gate blocked: unit; tip tip; test:", notice)
+                self.assertIn("kind.natedev", notice)
 
 
 class RetryPlacementTests(unittest.TestCase):

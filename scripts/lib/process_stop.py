@@ -390,13 +390,25 @@ class GateController:
                         print(f"Gate controller stop failed. {error}", file=sys.stderr, flush=True)
                         raise interrupted from error
                 raise
-            with cancellation.defer_cleanup_signals():
-                invocation = _saved_invocation(controller.record.with_suffix(".started"))
-                if controller._has_receipt(invocation):
-                    controller._forget()
-                else:
-                    controller._stop_locked()
+            controller._finish_locked()
             return status
+
+    @classmethod
+    def resume(cls, record: Path) -> None:
+        """Finish a submission whose gate waited in wait.sh, under the same lock as a stop."""
+        controller = cls.read(record)
+        with file_lock.exclusive(gate_controller_lock(controller.folder), wait=False) as access:
+            if access is file_lock.LockResult.BUSY:
+                raise GateControllerBusy(f"{controller.unit}: the controller submission is busy")
+            controller._finish_locked()
+
+    def _finish_locked(self) -> None:
+        with cancellation.defer_cleanup_signals():
+            invocation = _saved_invocation(self.record.with_suffix(".started"))
+            if self._has_receipt(invocation):
+                self._forget()
+            else:
+                self._stop_locked()
 
     def stop(self, *, wait_for_submission: bool = False) -> None:
         """Stop the recorded invocation while submissions are excluded.

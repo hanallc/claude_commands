@@ -608,6 +608,9 @@ New escalate holds retain their registered template and values.
   The text gives the assignment window, the type result, and the tests result.
   The tests result says `not part of this check`.
   Each failed result has its own key, `nightly-result:<id>`.
+  Silence can still deliver saved `nightly.result` pushes.
+  Successful checks and assigned failures send no result push.
+  The gate reports failed or incomplete full nightly results to the production owner.
 - `nightly.not_run` shows `Nightly check did not run`, the reason, and the next scheduled run in the user's time zone.
   It uses the key `nightly-result`. Silence keeps the newest push for each key.
   The gate omits the action line. The timer sends its own push with the `github-warmup` action when GitHub credentials are cold.

@@ -10,7 +10,6 @@ except FileNotFoundError:
     pass
 
 from collections.abc import Iterable, Mapping
-import fcntl
 import hashlib
 import json
 import math
@@ -519,11 +518,8 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
     """Save the one idle reading, notify its outage and repair free-Mac waits."""
     from scripts.mac_test import eligibility, mac_test
 
-    paths.state.mkdir(parents=True, exist_ok=True)
-    with (paths.state / "watch.lock").open("a+") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+    with mac_test.lock_if_available(paths.state / "watch.lock") as acquired:
+        if not acquired:
             return
         idle_file = paths.state / "idle.json"
         has_steps = any(step_record.record_directory().glob("*.json"))

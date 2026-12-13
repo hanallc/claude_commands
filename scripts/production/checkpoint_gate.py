@@ -1052,13 +1052,15 @@ def send_result(path: Path, record: BumpGateRecord) -> None:
                     print(f"bump gate send {recipient} attempt {attempt} failed: {error}", flush=True)
 
 
-def complete_gate(path: Path, record: BumpGateRecord, result: Literal["green", "red", "blocked"], detail: str) -> None:
+def complete_gate(path: Path, record: BumpGateRecord, result: Literal["green", "red", "blocked"], detail: str) -> bool:
+    """Save the result and send its notice. Return False when another gate runner superseded this one."""
     with record_lock(path):
         current = read_record(path)
         if not same_gate_runner(current, record):
             print("bump gate completion superseded; no result saved or notice sent", flush=True)
-            return
+            return False
         current["result"] = result
         current["detail"] = " ".join(detail.splitlines())
         save_record(path, current)
     send_result(path, current)
+    return True

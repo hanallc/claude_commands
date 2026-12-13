@@ -1037,7 +1037,8 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
     fable_dim_left = page_settings.whole(FABLE_DIM_LEFT_KEY)
     now = reading.checked_at
     rate_inputs = accounts.read_account_usage_rate_inputs(reading.rows, now, account_config=settings,
-                                                         role_arrivals=role_arrivals)
+                                                         role_arrivals=role_arrivals,
+                                                         history_source=accounts.RateHistorySource.PAGE)
     rows: list[str] = []
     values: list[SortValues] = []
     labels_in_row_order: list[str] = []

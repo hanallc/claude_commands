@@ -373,6 +373,9 @@ Guest expiry and the AWS expiry function remain independent termination controls
 AWS failures can delay termination beyond the configured expiry and confirmation timeout.
 Gate units also use `ExecStopPost` with `cloud_gate --cleanup`.
 Trials and gate runs use the same attempt cleanup code in `cloud_gate.py`.
+The gate process routes a run through `cloud_gate_run.py`.
+The worker, cleanup and reconcile units run `cloud_gate.py`, which does not import the gate process code.
+The `scaler_reading` child reads availability from `gate_availability.py`, which imports only the code of that check.
 The caller records the exact unit name before it submits a worker or a cleanup command.
 A plain file in the attempt folder stores the registration.
 A detached run keeps a link to the registration in its runtime directory.
@@ -487,14 +490,31 @@ The list can include other regions that the account policy permits.
 The gate ranks deployed types and public zones by the Spot USD per hour before launch.
 Equal prices retain the configured region, type, and zone order.
 Capacity refusals and unsupported types select the next variant.
+The registry supplies each gate target's provider (`local`, `ssh`, or `scaler`).
+The SSH target uses the Mac Linux guest protocol.
+The queue keeps the configured gate targets and checks their switches and lanes on each pass.
+An automatic gate that can use AWS waits for AWS while it is on.
+A request with caller-chosen targets skips the AWS-first hold after the queue confirms producer authority.
+The registry order decides between targets that can start in the same pass.
+If no target can start, the run keeps its place in the queue.
+The Builds page and assignment record show the reasons for each candidate.
+
 A hand test or type check submits its commit through the prepared copy wrapper.
-The queue can assign the prepared gate to AWS.
-An unprepared checkpoint or nightly gate uses natedev or `mac-linux`.
-The queue offers AWS only when both the registry and the scaler settings enable it.
-The live registry has no AWS scaler entry.
+The nightly requests placement for the fetched checkout before it starts the prepared child.
+The nightly uses the registry and ignores caller target lists and AWS pins.
+The queue reads the registry and excludes AWS for a gate that sends the `no-handoff` fact.
+`--promote-only` uses the configured local provider.
+
+Alert 66 uses the `machine-outage-alerts` duty and includes the AWS wait reason.
+It sends at once for an off, daily limit or retry limit wait when no backup can start.
+This also applies while another step runs on the scaler.
+When every gate target is off, Alert 66 reports waiting gates as blocked at once.
+When another gate target is on, a closed AWS switch clears the AWS notice.
+A capacity refusal uses `excluded_notice_seconds`.
 
 The queue checks slot availability and daily spending room before it grants AWS.
 The availability and spending checks use `GateSpendingReader`.
+The availability spending preview holds the ledger and journal locks while it reads and checks its spending snapshot.
 
 Each check runs in a child process of the admission service (`scripts/build_queue/scaler_reading.py`).
 A child without an answer within `api_timeout_s` ends, and the check shows "the AWS child process gave no answer in N s".
@@ -562,7 +582,7 @@ A request has one current AWS dispatch across worktrees.
 A second caller waits in its own process and uses the current caller's verified result.
 The caller waits at `result_poll_s` intervals for up to the gate request lifetime.
 It releases the request lock and waits outside the checkout controller lock.
-`cloud_gate.py --check-request JOURNAL CLAIM_ID` checks the holder identity and result in the saved dispatch.
+`cloud_gate_run.py --check-request JOURNAL CLAIM_ID` checks the holder identity and result in the saved dispatch.
 The queue removes the journal after it forgets the ended episode.
 The waiter keeps the result path from its last journal read.
 A removed journal then gives the saved result, or `ended with no result`, and the second caller claims.
@@ -826,17 +846,25 @@ Causes stay open until someone clears them.
 
 The staged version 3 `cost-ledger.json` holds open bookings, quota refusals, and spending totals.
 `cost-ledger-history.sqlite` stores ended bookings by booking ID and the account evidence for each ledger epoch.
+The spend-day reader uses the saved account evidence and the open bookings in `cost-ledger.json`.
+It uses the booking index to read closed boxes that can affect the spend days.
+It also looks up attempts by ID when a launch in that window can change a booking's priced start time.
+The AWS publisher reads bookings for the accounting month and for bill periods that overlap it.
+It keeps bookings for the current UTC day when the accounting month starts later.
+The next-size estimate reads open bookings and quota refusals. The image card reads saved account inventory.
+The `booking_box_hours_end` index selects closed boxes by observed end time or, for older bookings, their recorded end time.
+The hours reader scans an older compact ledger until a booking or account write adds the index.
+The publisher reads a version 1 or 2 ledger as one JSON document because it holds the bookings in that file.
 `CostLedger.migrate_gate_start_copy` reads a legacy ledger and its pricing inputs from a source folder.
 It publishes both files together in a new scratch folder after it checks that the source revision still matches.
 It keeps the original booking facts and uses the saved pricing inputs to calculate the spending totals.
-For a migrated ledger, admission reads ended bookings before it takes the lock.
+For a migrated ledger, admission reads ended bookings under both spending locks.
 It adds their charges in the version 2 order to preserve the same Decimal rounding.
 The backup stages the ledger before it takes an SQLite snapshot of the history.
 Backup and restore check that the snapshot contains the ledger's ended bookings.
 Other staged ledgers use grouped closed charges while the input revision and accounting day match.
 It reads the shared resource evidence from the start record when the evidence fits within the 32 KiB target.
-The worker prepares spending before it acquires `cost-ledger.lock`.
-Under the lock, it checks that bookings, spending totals, account evidence, and pricing inputs still match the projection.
+Before publication, the ledger checks that bookings, spending totals, account evidence, and pricing inputs still match the projection.
 An open booking uses the same spending formula before and after launch.
 The worker accepts changes to the runtime facts of open bookings, including heartbeats and launch and cleanup details.
 It keeps the latest facts and increments the current revision.
@@ -844,15 +872,15 @@ The worker accepts journal changes that preserve the launch times, instance type
 Launch counts affect pricing when a closed booking uses a share of billed S3 costs.
 The worker takes `cloud-gate-launches.lock` before it takes `cost-ledger.lock`.
 If the ledger lock is busy, the worker releases the launch journal lock before it waits.
-It holds both locks during the version check and replacement.
-The final launch recheck holds both locks while it reads the snapshot, calculates costs, and saves any cap refusal.
+Refresh, cleanup, reserve, both booking rechecks, and account pricing hold both locks through the spending decision and publication.
+Availability and queue admission hold both locks from the spending snapshot through the spending decision.
+Staging holds the source and target locks while it reads and publishes the staged record.
 The worker releases both locks before it delivers notices or sends the AWS launch request.
 The launch journal lock protects launch appends and Spot snapshot replacements.
 The Spot refresh syncs the temporary file before it takes the launch journal lock.
-The check compares the bill and Hana provider directory versions without scanning their files under the ledger lock.
+The publication check uses directory versions to detect replaced bills and Hana provider files.
 Cleanup writes the confirmed outcome to history before it replaces the start record.
-Another open booking's heartbeat can advance the ledger revision during cleanup.
-Cleanup keeps that heartbeat and records the confirmed outcome and the controller receipt.
+Cleanup keeps the recorded facts of other open bookings.
 Before cleanup publishes, it also checks that the booking it closes still has the same owner, instance, and runtime facts.
 A retry keeps the first outcome for an unchanged booking.
 A history row can change only if the booking ID matches, the open booking changed, and the close revision is newer.
@@ -863,6 +891,7 @@ After the deadline, the worker leaves settlement pending for reconciliation.
 The worker keeps the launch decline if settlement remains pending.
 Confirmed termination retries use the same termination evidence.
 `aws_target.py migrate-ledger` compares versions 2 and 3 in a temporary folder outside the live ledger folder.
+The dry run uses existing source locks while it copies the spending inputs.
 It checks the source locks to settle abandoned GPU copies in the comparison.
 It releases the reserve for an abandoned copy with no parts at risk.
 It reports the exact spending totals, admission decisions, and installed writers that need version 3 support.
@@ -1064,7 +1093,7 @@ Each Merge tests entry must be gate.py; if one is not, the run stops before any 
 
 1. `first_step` puts the gate words in the placement request. Admission reads the scope from those words, so the wire does not change.
 2. Admission keeps one scaler reading and one spending answer for each scope type.
-3. `cloud_gate.run` writes the words in the worker request key `outside_daily_limit`.
+3. `cloud_gate_run.run` writes the words in the worker request key `outside_daily_limit`.
 4. The worker books the run with the scope. The ledger saves `outside_daily_limit` on the reservation only for a marked run.
 5. For estimated costs, the daily check excludes charges for marked runs, including open runs (source `gate:<attempt>`).
 
@@ -1624,6 +1653,11 @@ They read the latest committed version of `cloud-gate-launches.index.sqlite` thr
 The updater skips a write if `cloud-gate-launches.index.lock` is busy.
 Reports and the AWS page read the checkpointed database when it is present and valid.
 They read newer rows from the journal and scan the journal if they cannot use the checkpoint.
+The AWS publisher checks the source record and the last indexed row.
+It queries launch counts and run evidence by time, and pricing facts by attempt ID.
+The launch alert reads request and fallback rows from the newest good launch on.
+It looks up earlier requests for the fallback attempts. Without a good launch, all recorded requests can affect the alert.
+The regular publish, Read now, and quota Save use these reads.
 Reports and the AWS page never write to the state directory when reading launch history.
 The index selects recent rows by time and matches outcomes to launches by attempt ID.
 The index keeps one database row for each journal row, with its time, attempt, first launch and capacity fields.

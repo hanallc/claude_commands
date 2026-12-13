@@ -505,6 +505,23 @@ def _clear_pending_done(run: Path, row: staff.StaffRow, instance: str,
         path.unlink(missing_ok=True)
 
 
+def start_pass_end_list(unit: str, run: Path) -> None:
+    """Write the pass-end removal list in a separate process, so a pass close loads no copy modules.
+
+    The list is advice for removal by hand. A failure never changes the pass result. A test run starts no process.
+    """
+    from scripts.lib import testing_marker
+
+    if testing_marker.active_test_run_folder() is not None:
+        return
+    try:
+        _ = subprocess.Popen([sys.executable, str(Path(scratch.__file__).resolve()), "pass-end", "--unit", unit,
+                              "--session-dir", str(run)], start_new_session=True, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as error:
+        print(f"pass end removal list did not start for {unit}: {error}", file=sys.stderr)
+
+
 def _finish_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path, passed: dict[str, object],
                        instance: str, delivery: pass_recorder.DispatchDelivery,
                        completion: progress_history.HookCompletion,
@@ -536,6 +553,7 @@ def _finish_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path, p
         if diagnostic not in completion.details:
             completion = replace(completion, details=(*completion.details, diagnostic))
             progress_history.save_hook_completion(run, instance, completion)
+    start_pass_end_list(parent.name, run)
     reply = _completion_reply(completion)
 
     decision = _prepare_notice(row.name, parent, run, {**passed, "hook_completion": asdict(completion)},

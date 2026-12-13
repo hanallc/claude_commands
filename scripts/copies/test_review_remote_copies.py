@@ -466,6 +466,50 @@ class RemoteEntryTests(unittest.TestCase):
         self.assertTrue(self.mirror.exists())
         self.assertEqual(copies.owned_remote_mirrors("alpha"), [mirror])
 
+    def test_local_session_clone_check_and_removal_use_no_ssh(self) -> None:
+        session_root = self.root / "session"
+        session_root.mkdir()
+        with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "11111111-1111-4111-8111-111111111111"}):
+            tree = copies.clone(self.source, "gate:local-removal", "clone", owner="alpha",
+                                repository="repository", session="clone-session", register_mirror=True)
+        self.assertEqual(tree.parent.parent, session_root)
+        mirror, = copies.owned_remote_mirrors("alpha")
+        self.assertEqual(mirror.host, "localhost")
+        run = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
+        read_claims = floor_claims.claim_reader_reply
+        checked: list[bool] = []
+
+        def receive(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            request, separator, _ = arguments[-1].partition("; copies_status=")
+            if not separator:
+                return run(arguments, **options)
+            if arguments[0] == "ssh":
+                return subprocess.CompletedProcess(
+                    arguments, 255, "", "ssh: connect to host localhost port 22: Connection refused")
+            environment, command = removal_command(request)
+            checked.append("--check" in command)
+            with (mock.patch.dict(os.environ, environment),
+                  redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr):
+                status = copies.main(command)
+            return subprocess.CompletedProcess(arguments, status, stdout.getvalue() + f"\nrc={status}\n",
+                                               stderr.getvalue())
+
+        def read_local_claims(command: list[str], deadline: float) -> object:
+            self.assertNotEqual(command[0], "ssh", "The local claim reader tried SSH.")
+            return read_claims(command, deadline)
+
+        with (mock.patch("socket.gethostname", return_value="natedev"),
+              mock.patch.object(subprocess, "run", side_effect=receive),
+              mock.patch.object(floor_claims, "claim_reader_reply", side_effect=read_local_claims),
+              mock.patch.object(scratch, "save_cargo_outputs", return_value=())):
+            with copies.hold_retirement_mirror_leases("alpha") as mirrors:
+                self.assertEqual(mirrors, frozenset({mirror}))
+                self.assertTrue(tree.is_dir())
+            copies.remove_trees("alpha")
+        self.assertEqual(checked, [True, False])
+        self.assertFalse(tree.exists())
+        self.assertEqual(copies.owned_remote_mirrors("alpha"), [])
+
     def test_unit_owner_keeps_underscore_spelling_and_removes_only_its_mirrors(self) -> None:
         owner = copies.unit_owner("alpha_unit")
         self.assertEqual(owner, "alpha_unit-unit")

@@ -38,6 +38,15 @@ def mac_idle_unreachable_values(given: dict[str, str]) -> TemplateValues:
     return TemplateValues(displayed, dict(given))
 
 
+def nightly_result_values(given: dict[str, str]) -> TemplateValues:
+    """Keep the sender values and display the outcome in the title."""
+    required = {"branch", "time", "outcome", "types", "tests"}
+    if given.keys() != required:
+        raise ValueError(f"nightly.result: missing values {sorted(required - given.keys())}, "
+                         + f"extra values {sorted(given.keys() - required)}")
+    return TemplateValues({"outcome": given["outcome"]}, dict(given))
+
+
 def regional_read_refusal(read: str, regions: list[str]) -> str:
     """Name the regions where AWS refused the same read."""
     if len(regions) == 1:
@@ -339,6 +348,23 @@ ENTRIES = (
                                       "tests": "passed"}),
          PushExample("tests_failed", {"minutes": "30", "types": "passed", "tests": "failed in production/test_staff.py"})),
         purpose="A failed nightly check has no assigned fix after the window.", header=False),
+    # Silence uses this template to deliver pushes saved before the upgrade.
+    PushText("nightly.result", "nightly", "note", "Nightly check {outcome}", NoActionNeeded(),
+        "",
+        (PushExample("passed", {"branch": "main", "time": "03:53 EST", "outcome": "passed",
+                               "types": "passed", "tests": "passed"}),
+         PushExample("tests_failed", {"branch": "main", "time": "03:53 EST", "outcome": "failed",
+             "types": "passed", "tests": "failed in direct/test_simplify_lens.py, production/test_staff.py"}),
+         PushExample("types_failed", {"branch": "main", "time": "03:53 EST", "outcome": "failed",
+             "types": "failed with 3 errors, 1 warning, 0 notes", "tests": "passed"}),
+         PushExample("many_failed", {"branch": "main", "time": "03:53 EST", "outcome": "failed",
+             "types": "passed", "tests": "failed in direct/test_assign.py, direct/test_board.py, "
+             + "message/test_send.py, notify/test_review.py, production/test_staff.py, "
+             + "shutdown/test_restart.py, settings/test_settings.py, whoami/test_usage.py and 12 more"}),
+         PushExample("did_not_finish", {"branch": "main", "time": "03:53 EST", "outcome": "failed",
+                                       "types": "did not run", "tests": "did not finish"})),
+        purpose="The nightly check finished. The title gives the result.",
+        header=False, expand_values=nightly_result_values),
     PushText("nightly.not_run", "nightly", "note", "Nightly check did not run", ActionTemplate("{action}", omit_when_empty=True),
         "Why: {reason}.\nNext run: {next_run}.",
         (PushExample("fetch_failed", {"next_run": "Tue 11-24 00:53 PST",

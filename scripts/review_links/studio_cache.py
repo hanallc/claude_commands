@@ -30,8 +30,8 @@ from scripts.review_links import settings_page, studio_page
 
 type ReadStamps = dict[Path, record_store.FileStamp]
 
-# Python raises these audit events before it opens a file or lists a folder.
-_READ_EVENTS = frozenset(("open", "os.listdir", "os.scandir"))
+# Cached reads can report a source without opening it.
+_READ_EVENTS = frozenset(("open", "os.listdir", "os.scandir", "review_links.source"))
 
 
 class _ReadCapture(threading.local):

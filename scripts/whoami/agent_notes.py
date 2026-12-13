@@ -60,8 +60,9 @@ from scripts.whoami.quota_alert import (AgentNote, alert, blocked, current_sessi
                          codex_alert_pass, quota_test_role, RefusedAt, RefusalTimeUnknown,
                          StoppedWorker, StoppedWorkerUnknown)
 from scripts.whoami.run_out import (READINGS_LOG, ClaudeCreditSpend, NoClaudeCreditSpend,
-                                    claude_credit_spend, decode_claude_spend)
+                                    claude_credit_spend, decode_claude_spend, publish_page_history)
 from scripts.whoami import usage_store
+from scripts.lib import conf, file_lock
 from scripts.maintenance.schedule import ScheduleBusy, locked_history, schedule_directory
 from scripts.maintenance.settings import InvalidPartSchedule, Part, part_cadence, positive, usage_only_intervals
 from scripts.lib.user_zone import user_zone
@@ -215,8 +216,13 @@ def still_ahead(value: str | None) -> bool:
 
 
 def append_readings(readings: list[StoredReading], checked_at: datetime) -> None:
-    """Keep the recent readings and replace the log in one write."""
+    """Publish the log and its page snapshot under one writer lock."""
     READINGS_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock.exclusive(READINGS_LOG.with_suffix(".lock")):
+        _write_readings(readings, checked_at)
+
+
+def _write_readings(readings: list[StoredReading], checked_at: datetime) -> None:
     cutoff = checked_at.astimezone(timezone.utc) - timedelta(days=8)
     kept: list[StoredReading] = []
     try:
@@ -263,6 +269,8 @@ def append_readings(readings: list[StoredReading], checked_at: datetime) -> None
             for entry in kept:
                 _ = output.write(json.dumps(entry, separators=(",", ":")) + "\n")
         os.replace(temporary, READINGS_LOG)
+        publish_page_history(READINGS_LOG, READINGS_LOG.stat(), kept, checked_at,
+                             account_config=conf.read("accounts"))
     finally:
         if temporary is not None and os.path.exists(temporary):
             os.unlink(temporary)
@@ -559,7 +567,7 @@ def update_alert_pass(selection: ClaudeAccountsInUse, workers_home: Path | NoWor
     if readings:
         try:
             append_readings(readings, checked_at)
-        except (OSError, UnicodeError) as error:
+        except (OSError, UnicodeError, conf.Unusable, OverflowError) as error:
             messages.append(f"readings log: {error}")
     if include_warnings:
         messages += watch_usage(reports, selection, workers_home, codex_readings)

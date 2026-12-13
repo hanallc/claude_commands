@@ -1,0 +1,97 @@
+"""List 2798: the target leftover list names only parts that no later build reads."""
+
+from __future__ import annotations
+
+import fcntl
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from typing import override
+
+from scripts.lib import target_leftovers
+from scripts.lib.target_leftovers import Kind
+
+
+def touch(path: Path, at: int) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _ = path.write_bytes(b"x" * 4096)
+    os.utime(path, (at, at))
+    os.utime(path.parent, (at, at))
+    return path
+
+
+class TargetLeftoverTests(unittest.TestCase):
+    target: Path = Path()
+    profile: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        self.target = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.profile = self.target / "debug"
+        _ = touch(self.profile / ".cargo-lock", 100)
+
+    def old_layout(self, at: int) -> None:
+        _ = touch(self.profile / "deps" / "libbevy-0123456789abcdef.rlib", at)
+        _ = touch(self.profile / ".fingerprint" / "bevy-0123456789abcdef" / "lib-bevy", at)
+        _ = touch(self.profile / "examples" / "demo", at)
+
+    def new_layout(self, at: int) -> None:
+        _ = touch(self.profile / "build" / "bevy" / "0123456789abcdef" / "fingerprint" / "lib-bevy", at)
+
+    def test_old_layout_older_than_the_new_layout_is_listed(self) -> None:
+        self.old_layout(1000)
+        self.new_layout(2000)
+        parts = target_leftovers.leftovers(self.target)
+        assert not isinstance(parts, str)
+        self.assertEqual({part.path for part in parts}, {self.profile / "deps", self.profile / ".fingerprint"})
+        self.assertTrue(all(part.kind is Kind.OLD_LAYOUT and part.size > 0 for part in parts))
+
+    def test_examples_stays(self) -> None:
+        self.old_layout(1000)
+        self.new_layout(2000)
+        self.assertIsInstance(target_leftovers.typed_leftover(self.profile / "examples"), str)
+
+    def test_an_old_toolchain_build_after_the_new_layout_keeps_the_old_layout(self) -> None:
+        self.new_layout(1000)
+        self.old_layout(2000)
+        self.assertEqual(target_leftovers.leftovers(self.target), ())
+
+    def test_a_target_without_the_new_layout_lists_nothing(self) -> None:
+        self.old_layout(1000)
+        _ = touch(self.profile / "build" / "bevy-0123456789abcdef" / "output", 2000)
+        self.assertEqual(target_leftovers.leftovers(self.target), ())
+
+    def test_only_sessions_older_than_the_newest_finished_session_are_listed(self) -> None:
+        crate = self.profile / "incremental" / "hana-0abc"
+        old = touch(crate / "s-a-1-svh" / "query-cache.bin", 1000).parent
+        newest = touch(crate / "s-b-2-svh" / "query-cache.bin", 2000).parent
+        working = touch(crate / "s-c-3-working" / "query-cache.bin", 500).parent
+        for folder, at in ((old, 1000), (newest, 2000), (working, 500)):
+            os.utime(folder, (at, at))
+        parts = target_leftovers.leftovers(self.target)
+        assert not isinstance(parts, str)
+        self.assertEqual([(part.path, part.kind) for part in parts], [(old, Kind.OLDER_SESSION)])
+        self.assertEqual(target_leftovers.typed_leftover(old), parts[0])
+        self.assertIsInstance(target_leftovers.typed_leftover(newest), str)
+
+    def test_an_unreadable_folder_lists_nothing_and_does_not_fail(self) -> None:
+        closed = self.target / "home"
+        _ = touch(closed / ".cargo-lock", 100)
+        closed.chmod(0)
+        self.addCleanup(closed.chmod, 0o755)
+        self.assertEqual(target_leftovers.leftovers(self.target), ())
+
+    def test_a_held_cargo_lock_lists_nothing(self) -> None:
+        self.old_layout(1000)
+        self.new_layout(2000)
+        fd = os.open(self.profile / ".cargo-lock", os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        self.assertEqual(target_leftovers.leftovers(self.target), f"a build holds {self.profile / '.cargo-lock'}")
+        self.assertEqual(target_leftovers.typed_leftover(self.profile / "deps"),
+                         f"a build holds {self.profile / '.cargo-lock'}")
+
+
+if __name__ == "__main__":
+    _ = unittest.main()

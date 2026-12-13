@@ -100,7 +100,7 @@ import signal
 import subprocess
 import sys
 
-from scripts.aws_target import cloud_gate
+from scripts.aws_target import cloud_gate, cloud_gate_run
 from scripts.build_queue import admission_wire
 from scripts.production import gate
 from scripts.production.gate_modules import FAST_TRACK_IMPORTS, read_import_paths
@@ -108,7 +108,6 @@ from scripts.test_times.gate_record import NoGateTimeLimit
 
 def current_gate_placement(mode, gate_job, *, source):
     assert source == Path(os.environ["BUILDLOG_PREPARED_COPY"])
-    assert FAST_TRACK_IMPORTS not in os.environ
     placed = admission_wire.read_assignment(Path(os.environ["BUILDLOG_PLACEMENT_FILE"]))
     assert placed.assignment.episode == os.environ["BUILDLOG_PLACEMENT_EPISODE"]
     return placed
@@ -117,8 +116,9 @@ def run_guest(repo, *, assignment, selected, mode, module_time_limit_s, **option
     destination = assignment.destination
     assert destination.target == "claude-aws"
     control = Path(os.environ["FAST_TRACK_TEST_CONTROL"])
-    request = cloud_gate.prepare_request(repo, control / "aws-request",
+    request = cloud_gate_run.prepare_request(repo, control / "aws-request",
                                          mode, module_time_limit_s, selected=selected)
+    assert request.get("imports", []) == json.loads(os.environ.get(FAST_TRACK_IMPORTS, "[]"))
     with Path(os.environ["FAST_TRACK_TEST_EVENTS"]).open("a") as output:
         output.write(json.dumps({"kind": "gate", "cwd": str(repo),
                                  "modules": [name.removeprefix("scripts/") for name in request["modules"]],
@@ -154,7 +154,7 @@ def stall_gate(repo, control):
     job.process.wait()
     raise AssertionError("The gate outlasted its cleanup limit")
 
-cloud_gate.route = run_guest
+cloud_gate_run.route = run_guest
 gate.current_gate_placement = current_gate_placement
 raise SystemExit(gate.main())
 '''
@@ -170,13 +170,19 @@ os.execv(shim, [shim, "-c", {FIXTURE_GATE_RUNNER!r}, "--repo", checkout, *sys.ar
 @contextmanager
 def fixture_queue() -> Generator[None]:
     def place(request: admission_wire.PlacementRequest) -> admission_wire.Assignment | admission_wire.PlacementWait:
-        candidate, = request.constraints.candidates
-        destination = candidate.destination
-        if destination.target != "claude-aws" or destination.provider != "scaler":
-            raise AssertionError(f"Unexpected gate target: {destination}")
         targets = request.identity.gate_targets
-        if targets is None or targets.caller_supplied or targets.names != ("claude-aws",):
-            raise AssertionError(f"Expected the default AWS target: {targets}")
+        configured = {"claude-aws", "mac-linux", "natedev"}
+        if targets is None or targets.caller_supplied or not configured.issuperset(targets.names):
+            raise AssertionError(f"Expected the configured gate targets: {targets}")
+        if not isinstance(request.identity.asked, admission_wire.NoAskedMachine) or request.constraints.aws_only.pinned:
+            raise AssertionError("Expected automatic gate placement without an AWS pin")
+        candidates = request.constraints.candidates
+        if tuple(candidate.destination.target for candidate in candidates) != targets.names:
+            raise AssertionError(f"Expected candidates for the request's gate targets: {candidates}")
+        candidate = next((candidate for candidate in candidates if candidate.destination.target == "claude-aws"), None)
+        if candidate is None or candidate.destination.provider != "scaler":
+            raise AssertionError(f"Expected an AWS scaler candidate: {candidates}")
+        destination = candidate.destination
         if not isinstance(candidate.eligibility, placement.AllowedHost):
             raise AssertionError(f"The AWS target is not eligible: {candidate.eligibility}")
         control = Path(os.environ["FAST_TRACK_TEST_CONTROL"])
