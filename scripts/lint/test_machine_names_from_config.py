@@ -89,7 +89,6 @@ OPEN_FILES = frozenset((
     "scripts/buildlog/report.py",
     "scripts/buildlog/sync.py",
     "scripts/buildlog/vault_pull.py",
-    "scripts/copies/copies.py",
     "scripts/direct/phase_process.py",
     "scripts/direct/phase_wait_holder.py",
     "scripts/direct/recorder_fixture.py",

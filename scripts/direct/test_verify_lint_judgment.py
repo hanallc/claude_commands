@@ -174,7 +174,8 @@ VERIFY_METADATA_SCRIPT="$HOME/.claude/scripts/direct/verify_metadata.py"
 TREE_WATCH_SCRIPT="$HOME/.claude/scripts/direct/tree_watch.py"
 FIX_RETURN_SCRIPT="$HOME/.claude/scripts/mac_test/fix_return.py"
 BUILD_FOLDERS_SCRIPT="$HOME/.claude/scripts/lib/build_folders.py"
-GATE_METADATA="$TEST_METADATA"
+GATE_METADATA_FILE="$HOLD_WAIT_DIR/cargo-metadata"
+printf '%s\n' "$TEST_METADATA" > "$GATE_METADATA_FILE"
 '''
         script += verify_helper_harness(VERIFY, exit_trap="stop_tree_watch") if helper else "trap 'stop_tree_watch' EXIT\n"
         if held_clippy_failure:

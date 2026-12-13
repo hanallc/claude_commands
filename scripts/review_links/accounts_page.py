@@ -6,6 +6,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from enum import StrEnum
+from functools import cache
 import html
 import json
 from math import ceil
@@ -30,8 +31,7 @@ from scripts.whoami.note_file import InvalidAccountLabel, NoResetKnown, Numbered
 # The alias keeps the module apart from this page's quota_state() path function.
 from scripts.whoami import quota_state as worker_quota_state
 
-if TYPE_CHECKING or __name__ != "__main__":
-    # The render child has no request handlers.
+if TYPE_CHECKING:
     from scripts.review_links.console_tune import Refused as Refused, Saved as Saved, SaveFailed as SaveFailed
 
 PAGE_NAME = "accounts.html"
@@ -55,10 +55,32 @@ class MoveInProgress:
     """An active move blocks a new Move now request."""
 
 
-if TYPE_CHECKING or __name__ != "__main__":
+if TYPE_CHECKING:
     @dataclass(frozen=True)
     class MoveCapacityRefused(Refused):
         """The target has an empty quota window for this role."""
+
+
+@cache
+def _move_capacity_refused_type() -> type[MoveCapacityRefused]:
+    from scripts.review_links.console_tune import Refused
+
+    @dataclass(frozen=True)
+    class CapacityRefused(Refused):
+        """The target has an empty quota window for this role."""
+
+    return cast("type[MoveCapacityRefused]", CapacityRefused)
+
+
+def __getattr__(name: str) -> object:
+    """Load action results on first use."""
+    if name == "MoveCapacityRefused":
+        return _move_capacity_refused_type()
+    if name in {"Refused", "Saved", "SaveFailed"}:
+        from scripts.review_links import console_tune
+
+        return cast(object, getattr(console_tune, name))
+    raise AttributeError(name)
 
 
 QUOTA_CLEAR_FILE = ".accounts-quota-cleared.json"
@@ -118,8 +140,9 @@ class UnreadableQuotaState(ValueError):
     """The clear records could not be read or parsed."""
 
 
-def quota_alert_settings() -> QuotaAlertSettings:
-    settings = conf.read("review_links")
+def quota_alert_settings(settings: conf.ConfigRead | None = None) -> QuotaAlertSettings:
+    if settings is None:
+        settings = conf.read("review_links")
     warning = settings.whole("accounts_quota_warning_percent")
     urgent = settings.whole("accounts_quota_urgent_percent")
     if warning <= urgent:
@@ -182,7 +205,8 @@ def active_quotas(quotas: Mapping[str, accounts.WeeklyQuota], settings: QuotaAle
 def nav_quota(root: Path) -> NavQuota:
     cleared = cleared_quotas(quota_state(root))
     settings = quota_alert_settings()
-    alerts = active_quotas(accounts.stored_weekly_quotas(datetime.now(timezone.utc)), settings, cleared)
+    alerts = active_quotas(accounts.stored_weekly_quotas(datetime.now(timezone.utc), source=accounts.AccountsPageUsage()),
+                           settings, cleared)
     if not alerts:
         return {"level": QuotaLevel.NONE, "name": ""}
     alert = min(alerts.values(), key=lambda alert: (alert.level is not QuotaLevel.URGENT, alert.left))
@@ -191,6 +215,8 @@ def nav_quota(root: Path) -> NavQuota:
 
 def clear_quota(root: Path, label: str, level: str, reset: str) -> Saved | Refused | SaveFailed:
     """Clear the alert if the request names the current level and window."""
+    from scripts.review_links.console_tune import Refused, SaveFailed, Saved
+
     if not account_label(label) or level not in (QuotaLevel.WARNING, QuotaLevel.URGENT):
         return Refused("Use an account label and a warning or urgent level.")
     path = quota_state(root)
@@ -227,6 +253,8 @@ def _quota_button(label: str, alert: QuotaAlert) -> str:
 
 def save_color(key: str, value: str) -> Saved | Refused | SaveFailed:
     """Validate the color and publish it through this checkout's tune."""
+    from scripts.review_links.console_tune import Refused, SaveFailed
+
     from scripts.lib import waiting_rows
 
     try:
@@ -249,6 +277,8 @@ def save_color(key: str, value: str) -> Saved | Refused | SaveFailed:
 
 def save_credit_use(label: str, on: str) -> Saved | Refused | SaveFailed | CreditUseSaveFailed:
     """Save credit use for one account on the page."""
+    from scripts.review_links.console_tune import Refused, SaveFailed, Saved
+
     from scripts.lib import live_settings
 
     if on not in ("on", "off"):
@@ -279,6 +309,8 @@ def save_credit_use(label: str, on: str) -> Saved | Refused | SaveFailed | Credi
 
 
 def save_next_move_settings(group: str, target: str, percent: str, measure: str) -> Saved | Refused | SaveFailed:
+    from scripts.review_links.console_tune import Refused, SaveFailed, Saved
+
     try:
         value = float(percent)
         next_moves.check_next_move_percent(value)
@@ -305,6 +337,8 @@ def save_next_move_settings(group: str, target: str, percent: str, measure: str)
 
 def save_reset_move(group: str, target: str, reset: str, now: datetime | None = None) -> Saved | Refused | SaveFailed:
     """Set the group's first entry to move when the target's weekly quota resets."""
+    from scripts.review_links.console_tune import Refused, SaveFailed, Saved
+
     try:
         at = next_moves.TargetReset(datetime.fromisoformat(reset))
     except (ValueError, next_moves.NextMoveError):
@@ -326,6 +360,8 @@ def save_reset_move(group: str, target: str, reset: str, now: datetime | None = 
 
 def move_group_now(group: str, target: str) -> Saved | Refused | SaveFailed | MoveInProgress:
     """Start the accounts hand move outside the request."""
+    from scripts.review_links.console_tune import Refused, SaveFailed, Saved
+
     from scripts.agents import stop_resume
 
     move_group = moves.claude_move_group(group)
@@ -344,7 +380,7 @@ def move_group_now(group: str, target: str) -> Saved | Refused | SaveFailed | Mo
             return MoveInProgress()
         if (move_group is not None and directory is not None
                 and (refusal := accounts.stored_hand_move_capacity_refusal(move_group, target, directory))):
-            return MoveCapacityRefused(refusal.reason)
+            return _move_capacity_refused_type()(refusal.reason)
         _ = next_moves.read_next_moves()
         program = Path(quota_alert.__file__) if group == "workers" else Path(accounts.__file__)
         _ = stop_resume.detach(["console-group-move", group, target], "move",
@@ -361,6 +397,8 @@ def move_group_now(group: str, target: str) -> Saved | Refused | SaveFailed | Mo
 
 def clear_next_move(group: str) -> Saved | Refused | SaveFailed:
     """Remove the group's first entry and retain later entries."""
+    from scripts.review_links.console_tune import Refused, SaveFailed, Saved
+
     if group not in ("units", "showrunners", "producers", "workers"):
         return Refused("Choose units, showrunners, producers, or workers.")
     try:
@@ -374,6 +412,8 @@ def clear_next_move(group: str) -> Saved | Refused | SaveFailed:
 
 def clear_moves(batch: str) -> Saved | Refused | SaveFailed:
     """Handle a Moves card action through its same-origin POST form."""
+    from scripts.review_links.console_tune import Refused, SaveFailed, Saved
+
     action, separator, identity = batch.partition("/")
     if separator and action == "stop":
         group = moves.claude_move_group(identity)
@@ -393,6 +433,8 @@ def clear_moves(batch: str) -> Saved | Refused | SaveFailed:
 
 def stop_move(group: accounts.ClaudeGroup) -> Saved | Refused | SaveFailed:
     """Stop the group shown on the progress row."""
+    from scripts.review_links.console_tune import Refused, SaveFailed, Saved
+
     try:
         _ = accounts.stop_group_move(group)
     except (FileNotFoundError, ValueError, accounts.AccountsError) as error:
@@ -404,6 +446,8 @@ def stop_move(group: accounts.ClaudeGroup) -> Saved | Refused | SaveFailed:
 
 def move_back(batch_id: str) -> Saved | Refused | SaveFailed:
     """Start a normal move of the members that moved in this batch."""
+    from scripts.review_links.console_tune import Refused, SaveFailed, Saved
+
     from scripts.agents import stop_resume
 
     try:
@@ -529,8 +573,10 @@ def _next_sort_value(move: NextMove) -> str | None:
     return None if move == "unselected" else move
 
 
-def _legacy_workers_target() -> str:
+def _legacy_workers_target(reading: accounts.StatusReading) -> str:
     """Resolve the default Claude account for the saved workers choice."""
+    if reading.legacy_workers_target is not None:
+        return reading.legacy_workers_target
     try:
         selected = accounts.account_for_unscoped_launch(os.environ, prepare=False)
     except accounts.AccountsError:
@@ -633,6 +679,8 @@ class ContextWindowSaved:
 
 
 def save_context(role: str, tokens: str) -> ContextWindowSaved | Refused | SaveFailed:
+    from scripts.review_links.console_tune import Refused, SaveFailed
+
     if role not in models_registry.COMPACT_ROLES:
         return Refused("Choose a role for max context.")
     try:
@@ -984,9 +1032,10 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
                     labels: dict[str, accounts.BoardSpan], alerts: Mapping[str, QuotaAlert],
                     colors: Mapping[str, str],
                     role_arrivals: Sequence[run_out.RoleArrival], *, pilot_groups: Sequence[str] = (),
-                    pilot_enabled: bool = False) -> str:
-    settings = conf.read("accounts")
-    fable_dim_left = conf.read("review_links").whole(FABLE_DIM_LEFT_KEY)
+                    pilot_enabled: bool = False, account_settings: conf.ConfigRead,
+                    page_settings: conf.ConfigRead) -> str:
+    settings = account_settings
+    fable_dim_left = page_settings.whole(FABLE_DIM_LEFT_KEY)
     now = reading.checked_at
     rate_inputs = accounts.read_account_usage_rate_inputs(reading.rows, now, account_config=settings,
                                                          role_arrivals=role_arrivals)
@@ -1175,7 +1224,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
                 measure = entry.measure if isinstance(entry, next_moves.ClaudeGroupMove) else next_moves.QuotaMeasure.ALL_MODELS
                 next_settings[group] = [next_moves.format_next_move_percent(entry.at_percent), measure.value, "", ""]
                 if isinstance(entry, next_moves.WorkersMove) and next_moves.target_label(entry) == "claude":
-                    next_settings[group].append(_legacy_workers_target())
+                    next_settings[group].append(_legacy_workers_target(reading))
     settings_json = html.escape(json.dumps(next_settings), quote=True)
     pilot_next = f' data-pilot-next-groups="{html.escape(" ".join(pilot_groups), quote=True)}"' if pilot_groups else ""
     descending = ("credits", "enabled")
@@ -1619,8 +1668,16 @@ def _document_role_row(row: accounts.StatusRow, observed: accounts.LocalRoleSess
 
 def _board(reading: accounts.StatusReading, alerts: Mapping[str, QuotaAlert] | None,
            role_arrivals: Sequence[run_out.RoleArrival], context: RoleContextWindows | RoleCountsOnly, *,
-           pilot_groups: Sequence[str] = (), pilot_enabled: bool = False) -> str:
-    lines = accounts.status_board(reading, include_empty_total=True)["rows"]
+           pilot_groups: Sequence[str] = (), pilot_enabled: bool = False,
+           account_settings: conf.ConfigRead | None = None, page_settings: conf.ConfigRead | None = None,
+           colors: dict[str, str] | None = None) -> str:
+    if account_settings is None:
+        account_settings = conf.read("accounts")
+    if page_settings is None:
+        page_settings = conf.read("review_links")
+    if colors is None:
+        colors = accounts.role_colors()
+    lines = accounts.status_board(reading, account_config=account_settings, include_empty_total=True, colors=colors)["rows"]
     rows_by_account: dict[str, list[accounts.BoardRow]] = {}
     labels: dict[str, accounts.BoardSpan] = {}
     groups: dict[str, list[tuple[str, accounts.BoardRow]]] = {}
@@ -1635,10 +1692,10 @@ def _board(reading: accounts.StatusReading, alerts: Mapping[str, QuotaAlert] | N
         if role and role != "spare":
             groups.setdefault(role, []).append((label, line))
     selected = {row.label: row.selected_roles for row in reading.rows}
-    colors = accounts.role_colors()
     samples = role_activity.read(reading.checked_at)
     return (_accounts_table(reading, rows_by_account, labels, alerts or {}, colors, role_arrivals,
-                            pilot_groups=pilot_groups, pilot_enabled=pilot_enabled)
+                            pilot_groups=pilot_groups, pilot_enabled=pilot_enabled,
+                            account_settings=account_settings, page_settings=page_settings)
             + _roles_table(reading, groups, labels, selected, lines[-1], colors, samples, context))
 
 
@@ -1652,8 +1709,9 @@ def _model_cell(row: accounts.ModelsBoardRow, column: accounts.BoardColumn) -> s
     return f'<td class="{column["align"]}"{attributes}>{_spans(spans)}</td>'
 
 
-def models_board(reading: accounts.StatusReading) -> str:
-    colors = accounts.role_colors()
+def models_board(reading: accounts.StatusReading, *, colors: dict[str, str] | None = None) -> str:
+    if colors is None:
+        colors = accounts.role_colors()
     table = accounts.models_board(reading, colors)
     jobs = tuple(role for role in DOCUMENT_ROLES if any(role in row.roles for row in reading.rows))
     columns = (*accounts.MODEL_COLUMNS[:-1],
@@ -2209,29 +2267,32 @@ def moves_dialog(history: Sequence[moves.MoveProgress], zone: tzinfo,
     return page_frame.console_dialog(MOVES_DIALOG, "accounts-moves-title", "Moves", body)
 
 
-def _login_read_seconds(settings: conf.ConfigRead) -> float:
+def _login_read_seconds(settings: conf.ConfigRead, page_settings: conf.ConfigRead | None = None) -> float:
     peer_seconds = settings.whole("login_peer_read_timeout_seconds")
-    local_seconds = conf.read("review_links").number("accounts_page_seconds")
+    local_seconds = (conf.read("review_links") if page_settings is None else page_settings).number("accounts_page_seconds")
     return peer_seconds + local_seconds
 
 
-def logins_board(reading: accounts.StatusReading) -> str:
+def logins_board(reading: accounts.StatusReading, *, settings: conf.ConfigRead | None = None,
+                 page_settings: conf.ConfigRead | None = None, colors: dict[str, str] | None = None) -> str:
     heading = '<section class="card lg-card"><h2>Logins</h2>'
     try:
-        settings = conf.read("accounts")
+        if settings is None:
+            settings = conf.read("accounts")
         requests = login_sittings.login_requests(reading, settings)
         if not requests.current:
             return ""
         thresholds = login_sittings.LoginCardThresholds.read(settings)
         if requests.can_read_now:
-            timeout_ms = ceil(_login_read_seconds(settings) * 1000)
+            timeout_ms = ceil(_login_read_seconds(settings, page_settings) * 1000)
             heading = ('<section class="card lg-card"><div class="lg-heading"><h2>Logins</h2>'
                        f'<button type="button" data-read-logins data-login-read-timeout-ms="{timeout_ms}">'
                        'Read now</button></div>'
                        '<p class="lg-next error" data-login-read-error role="status" hidden></p>')
     except (OSError, ValueError):
         return heading + '<p class="lg-next next-muted">Login requests unavailable.</p></section>'
-    colors = accounts.role_colors()
+    if colors is None:
+        colors = accounts.role_colors()
     rows: list[str] = []
     for end in requests.current:
         account = _spans([accounts.account_label_span(end.account, colors)])
@@ -2257,6 +2318,8 @@ def logins_board(reading: accounts.StatusReading) -> str:
 
 def read_logins_now() -> Saved | Refused | SaveFailed:
     """Read login dates in a child process."""
+    from scripts.review_links.console_tune import Refused, SaveFailed, Saved
+
     try:
         done = subprocess.run((*CHILD[:2], "scripts.accounts.login_sittings", "read-now"),
                               capture_output=True, timeout=_login_read_seconds(conf.read("accounts")), check=False)
@@ -2358,8 +2421,15 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
         context = RoleContextWindows.from_registry(snapshot.text)
     except (OSError, ValueError) as error:
         raise ValueError(f"Cannot read max context from the model registry. {error}") from error
+    account_settings = conf.read("accounts")
+    settings = conf.read("review_links")
+    colors = accounts.role_colors()
     with snapshot.share():
-        reading = accounts.read_status(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
+        configured = os.environ.get("CLAUDE_CONFIG_DIR")
+        home = (agent_accounts.ClaudeConfigHome(Path(configured).expanduser(), agent_accounts.ClaudeConfigLayout.EXPLICIT)
+                if configured else None)
+        reading = accounts.read_status(source=accounts.AccountsPageUsage(home), include_models=True,
+                                       include_upcoming_move_lines=False, account_config=account_settings)
     private_move = serve_move_form or not isinstance(document_jobs, DocumentJobDisplay) or isinstance(profile_revision, int)
     record = document_jobs if isinstance(document_jobs, staff.StaffSnapshot) else None
     pilot_enabled = serve_move_form and moves.is_profile_pilot_registry(snapshot.path)
@@ -2372,7 +2442,7 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
                                               for row in reading.rows))
     try:
         cleared = cleared_quotas(quota_state(review_link.review_root()))
-        alerts = active_quotas(accounts.weekly_quotas(reading.rows), quota_alert_settings(), cleared)
+        alerts = active_quotas(accounts.weekly_quotas(reading.rows), quota_alert_settings(settings), cleared)
     except (UnreadableQuotaState, InvalidQuotaThresholds) as error:
         reading = replace(reading, notes=(*reading.notes, str(error)), hand_steps=(*reading.hand_steps, str(error)))
         alerts = {}
@@ -2383,17 +2453,18 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
                                      preview=MOVE_PREVIEW if private_move else "")
     with snapshot.share():
         board = _board(reading, alerts, accounts.read_role_arrivals(history, reading.checked_at), context,
-                       pilot_groups=pilot_groups, pilot_enabled=pilot_enabled)
-    body = (moves_board(history, reading.checked_at, reading.zone, retryable=retryable)
-            + logins_board(reading)
-            + github_unlock_board(reading, notice_days=accounts.github_unlock_notice_days())
+                       pilot_groups=pilot_groups, pilot_enabled=pilot_enabled, account_settings=account_settings,
+                       page_settings=settings, colors=colors)
+    shown_after = timedelta(minutes=settings.whole(MOVES_SHOWN_AFTER_END_KEY))
+    body = (moves_board(history, reading.checked_at, reading.zone, retryable=retryable, shown_after_end=shown_after)
+            + logins_board(reading, settings=account_settings, page_settings=settings, colors=colors)
+            + github_unlock_board(reading, notice_days=account_settings.whole("github_unlock_notice_days"))
             + board
-            + profiles + models_board(reading) + tokens_board(reading))
-    settings = conf.read("review_links")
+            + profiles + models_board(reading, colors=colors) + tokens_board(reading))
     refresh_seconds = settings.number("page_refresh_seconds")
     move_refresh_seconds = settings.number(MOVE_REFRESH_KEY)
     request_timeout = settings.whole("page_request_timeout_seconds")
-    stop_timeout = request_timeout + conf.read("accounts").whole("group_stop_drain_seconds")
+    stop_timeout = request_timeout + account_settings.whole("group_stop_drain_seconds")
     retry_failure = html.escape(move_failure_text(moves.MoveFailureKind.OTHER), quote=True)
     retry_refusals = html.escape(json.dumps([reason.value for reason in moves.MoveRetryRefusal]), quote=True)
     endpoint = ' data-accounts-move-endpoint' if serve_move_form else ''

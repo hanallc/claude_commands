@@ -918,11 +918,10 @@ fi
 '''
 
 
-# verify invokes this hook through Python; replace its process with the shell
-# sleep stand-in so both entry paths share the same event and interval records.
+# verify runs this check through Python; replace its process with the shell sleep stand-in,
+# which sleeps the poll interval and then wakes the call (exit 0), so both entry paths share one record.
 ROUTING_WAIT_STUB = r'''import os
-import sys
-os.execv("/bin/sh", ["sh", os.environ["TEST_ROUTING_SLEEP_SCRIPT"], *sys.argv[1:]])
+os.execv("/bin/sh", ["sh", os.environ["TEST_ROUTING_SLEEP_SCRIPT"], os.environ.get("BUILD_TARGETS_POLL_S", "15")])
 '''
 
 
@@ -1459,8 +1458,9 @@ class VerifyMacOffloadFixture(unittest.TestCase):
             "collect_hold_wait", "collect_routing_wait", "phase_wait_start", "phase_wait_holder_flags", "phase_wait_finish", "phase_wait_finish_all",
             "finish_hold_wait", "release_wait_claim", "step_can_retry", "remote_step_kind",
             "placement_once", "placement_failed", "start_routing_wait", "wait_for_placement", "buildlog_memory_event",
+            "placement_wait_stamp", "placement_wait_clock", "wait_placement_step", "placement_wait_sleep",
             "route_compiling_step", "sync_token_state",
-            "pinned_target_refuse", "record_token_wait", "renew_token", "start_token_renewer",
+            "pinned_target_refuse", "record_token_wait", "renew_token", "wait_for_token_renewal", "start_token_renewer",
             "try_reserved_target", "mac_only_refuse",
             "route_test", "check_routing_hold")
         functions += shell_functions(VERIFY.parent.parent / "lint/invoke.sh", "buildlog_now")
@@ -1476,7 +1476,6 @@ VERIFY_START_DIR=$TEST_REAL_DIRECT
 CMD=test PKG=sample ARGS=(sample) NEXTEST_ARGS=(-p sample --no-tests=warn)
 FILTER_RUN=${TEST_DIRECT_FILTER:-0}
 if [[ "$FILTER_RUN" == 1 ]]; then ARGS+=(--filter alpha); NEXTEST_ARGS+=(--filter-expr 'test(alpha)'); fi
-GATE_METADATA=$TEST_METADATA
 TREE_WATCH_SCRIPT=$TEST_REAL_DIRECT/tree_watch.py
 BUILD_FOLDERS_SCRIPT=$TEST_REAL_DIRECT/../lib/build_folders.py
 BUILDLOG_RECORD=$HOME/.claude/scripts/buildlog/record.py
@@ -1484,6 +1483,8 @@ BUILDLOG_CALL_ID=direct-$$
 export BUILDLOG_CALL_ID BUILDLOG_CALLER=verify
 HOLD_WAIT_DIR=$TEST_RUNNER_STATE/hold
 mkdir -p "$HOLD_WAIT_DIR"
+GATE_METADATA_FILE="$HOLD_WAIT_DIR/cargo-metadata"
+printf '%s\n' "$TEST_METADATA" > "$GATE_METADATA_FILE"
 : > "$HOLD_WAIT_DIR/remote-step-kinds"
 BUILDLOG_HOLD_WAIT_FILE=$HOLD_WAIT_DIR/seconds
 ROUTING_WAIT_STARTED="" PHASE_WAIT_SESSION="" PHASE_RESOURCE_WAIT=""

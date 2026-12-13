@@ -1127,8 +1127,7 @@ def latest_module_reads(limit_hours: int, now: datetime) -> LatestReads:
     """Read each field from its newest eligible full gate, with one index read."""
     from scripts.buildlog import index
 
-    _ = index.update()
-    with closing(index.read_only()) as connection:
+    with index.gate_history_reader() as connection:
         return LatestReads(full_run_reads(connection), record_age(connection, limit_hours, now))
 
 

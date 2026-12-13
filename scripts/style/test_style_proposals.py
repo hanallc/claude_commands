@@ -50,11 +50,11 @@ from scripts.style.style_proposals import FilingResult, proposal_command, renumb
 from scripts.production.staff_test_support import isolated_staff_file, recorded_unit, fixture_member, fixture_runtime_id
 from scripts.production import record_store, staff, unit_names
 
-from scripts.style.style_reader_test_support import oracle_reader
+from scripts.style.style_reader_test_support import python_reader
 
 
 def setUpModule() -> None:
-    _ = unittest.enterModuleContext(oracle_reader())
+    _ = unittest.enterModuleContext(python_reader())
 
 # Each crate declares the new name of the fixture rename, so a merge finds it applied, and still declares
 # Size and Rate, so the renames of those variants are not applied.
@@ -4203,6 +4203,29 @@ class StyleProposalsTests(unittest.TestCase):
         self.assertEqual((code, line), (1, f"left {finding.finding_id} {self.rename} alpha/src/a.rs:2: struct Parent "
                                            + "declared in another crate: beta/src/b.rs; mapped site alpha/src/a.rs:1 declares fn other; "
                                            + "outside rename not proved: zero passing files"))
+
+    def test_follow_withdraws_a_file_rename_after_its_file_merges_into_the_parent(self) -> None:
+        path = "alpha/src/rate_limit/quotas.rs"
+        parent = "alpha/src/rate_limit.rs"
+        after = "Rename quotas.rs to github.rs. Update the module declaration and re-exports in rate_limit/mod.rs."
+        with self.ledger() as ledger:
+            _ = self.commit_tip(ledger, {path: PARENT, parent: "mod quotas;\n"})
+            finding, = self.judge(ledger, ((path, 1, "pub struct Parent {"),), before="quotas.rs", after=after)
+            issue = self.approved_decision(ledger, finding)
+            before = self.written(ledger)
+            self.assertEqual(self.follow()[0], 0)
+            self.assertEqual(self.written(ledger), before)
+            tip = self.commit_tip(ledger, {path: None, parent: PARENT})
+            # A file in the working tree gives no evidence that the synced tip holds it.
+            self.write(path, PARENT)
+            code, output = self.follow()
+            self.assertEqual(code, 0)
+            self.assertIn(f"withdraw {finding.finding_id} {self.rename} {path}:1: {path} declaration gone at {tip[:7]}", output)
+            self.assertIn("totals: follow 0, built 0, withdraw 1, left 0, kept 0, close 1", output)
+            withdrawn, = ledger.proposal_findings(issue)
+            self.assertEqual((withdrawn.path, withdrawn.follow, withdrawn.state),
+                             (path, style_ledger.NotFollowed(), style_ledger.Withdrawn(issue, style_ledger.DeclarationGone(tip))))
+            self.assertEqual(frontmatter(issue)["status"], ["closed"])
 
     def test_a_finding_that_an_assigned_build_ticket_holds_is_kept(self) -> None:
         with self.ledger() as ledger:

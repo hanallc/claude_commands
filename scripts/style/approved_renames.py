@@ -115,15 +115,18 @@ REFERENCE_NAME = r"[A-Za-z_][A-Za-z0-9_]*"
 RUST_ITEM_TARGET = re.compile(rf"(?:::)?(?:{REFERENCE_NAME}::)*(?:r#)?{REFERENCE_NAME}")
 FILE_INSTRUCTION_VERB = re.compile(r"(?:rename|move|relocate)\s+", re.IGNORECASE)
 REFERENCE_TARGET = (
-    rf"(?:the\s+|all\s+)?(?:"
-    + r"module declarations?|mod(?: declarations?| lines?)?|use/pub use paths?|pub use(?: lines?)?|"
-    + r"imports?|path attributes?|tests?|documentation references?|"
+    rf"(?:the\s+|all\s+|any\s+|its\s+|both\s+)?(?:"
+    + r"(?:parent\s+)?(?:module declarations?|mod(?: declarations?| lines?)?|declarations?)|use/pub use paths?|"
+    + r"pub use(?: lines?| paths?)?|(?:caller\s+)?imports?|"
+    + rf"(?:(?:two|three|four|five)\s+)?(?:{REFERENCE_NAME}\s+)?re-?export paths?|re-?exports?|"
+    + r"path attributes?|tests?|matching test paths?|"
+    + r"documentation references?|(?:module\s+)?path references?|"
     + rf"`{RUST_FILE}`|{RUST_FILE}|(?:{REFERENCE_NAME}::)+{REFERENCE_NAME}\s+paths?)(?=$|[\s;,]|\.(?:\s|$))"
 )
 REFERENCE_UPDATE = re.compile(
     rf"(?:{SENTENCE_SEPARATOR}|{PAIR_SEPARATOR})(?:keep the\s+{REFERENCE_NAME}\s+cluster together and\s+)?"
     + rf"update\s+{REFERENCE_TARGET}(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+){REFERENCE_TARGET})*"
-    + r"(?:\s+crate-wide)?",
+    + rf"(?:\s+in\s+(?:`{RUST_FILE}`|{RUST_FILE}))?(?:\s+crate-wide)?",
     re.IGNORECASE,
 )
 RENAME_DESCRIPTION = re.compile(
@@ -262,6 +265,13 @@ class AppliedInCode:
     For a file rename, the old file is gone and the new file is there.
     For a binding rename, its declaration and every visible use have the approved name without a collision.
     """
+
+
+@dataclass(frozen=True)
+class AppliedInlineModuleRename(AppliedInCode):
+    """The recorded inline module and its references in the file have the new name."""
+
+    pair: ApprovedRename
 
 
 @dataclass(frozen=True)
@@ -1470,6 +1480,43 @@ def _binding_alignment(before: _BindingScan, after: _BindingScan,
     return a == len(old) and b == len(new), tuple(edits), aligned
 
 
+def _inline_module_declaration(scan: _BindingScan, rename: BindingRename) -> int | None:
+    for index in scan.name_indexes.get(rename.old, ()):
+        if (scan.tokenized.lines[index] == rename.line
+                and scan.words[index - 1:index + 2] == ("mod", rename.old, "{")):
+            declaration = scan.declaration_on_line(rename, rename.line)
+            if (isinstance(declaration, RenameDeclaration) and declaration.scope.kind == "item"
+                    and declaration.scope.declaration == index):
+                return index
+    return None
+
+
+def _inline_module_check(path: str, before: _BindingScan, after: _BindingScan, rename: BindingRename,
+                         declaration: int, edits: tuple[_BindingEdit, ...], aligned: Mapping[int, int]) -> AppliedCheck:
+    current = aligned[declaration]
+    if after.words[current] == rename.old:
+        return RenameNotApplied(path)
+    mentions = {edit.before for edit in edits
+                if (edit.old, edit.new, edit.form) == (rename.old, rename.new, "name")}
+    if (after.words[current - 1:current + 2] != ("mod", rename.new, "{")
+            or "r#" + rename.old in before.name_indexes or rename.old in after.plain_word_set
+            or before.plain_word_set & NAME_MACROS or after.plain_word_set & NAME_MACROS
+            or set(before.name_indexes[rename.old]) != mentions):
+        return NoAppliedCheck("rename")
+    starts = style_footprint.code_item_starts(before.words)
+    imports = style_footprint.use_trees(before.words, starts).prefixes
+    for index in mentions - {declaration}:
+        if (index not in imports and before.words[index - 1:index] != ("::",)
+                and before.words[index + 1:index + 2] != ("::",)):
+            return NoAppliedCheck("rename")
+        if any(start < index < end for start, end in before.macros):
+            return NoAppliedCheck("rename")
+    modules = inline_modules(before.words, starts)
+    parents = tuple(module.name for module in enclosing(modules, declaration))
+    qualifier, parent = (parents[:-1], parents[-1]) if parents else ((), file_module(path))
+    return AppliedInlineModuleRename(ApprovedRename(qualifier, parent, rename.old, rename.new))
+
+
 def binding_rename_check(path: str, before: str, after: str, renames: tuple[BindingRename, ...]) -> BindingProof:
     """Prove each scoped rename and whether those proven renames explain every token edit in the file."""
     try:
@@ -1483,6 +1530,11 @@ def binding_rename_check(path: str, before: str, after: str, renames: tuple[Bind
     explained: set[_BindingEdit] = set()
     comment_plans: dict[BindingRename, BindingComments] = {}
     for rename in renames:
+        declaration = _inline_module_declaration(original, rename)
+        if declaration is not None:
+            checks[rename] = (_inline_module_check(path, original, edited, rename, declaration, edits, aligned)
+                              if alignment else NoAppliedCheck("rename"))
+            continue
         scope = original.locate(rename)
         reason = original.file_refusal(rename)
         if reason:
@@ -1715,6 +1767,20 @@ def classify_rename(path: str, before: str, after: str) -> FileRenamePlan | Item
             return UnparsedFileRenames()
         moves.append(FileRename(old, new))
     return FileRenamePlan(moves[0], tuple(moves[1:]))
+
+
+def file_rename_sources(path: str, before: str, after: str) -> tuple[str, ...]:
+    """Read the source paths of a file rename at its judged site."""
+    if FIRST_FILE_RENAME.match(after.strip()):
+        plan = classify_rename(path, before, after)
+        if isinstance(plan, FileRenamePlan):
+            return tuple(move.old for move in plan.moves)
+    name = before.strip()
+    if not RUST_FILE_SIDE.fullmatch(name):
+        return ()
+    name = name.strip("`")
+    folder = PurePosixPath(path).parent
+    return (path if path == name or path.endswith("/" + name) else str(folder / name),)
 
 
 def reused_file_rename_paths(moves: Iterable[FileRename]) -> frozenset[str]:

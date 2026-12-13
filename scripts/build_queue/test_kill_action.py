@@ -27,6 +27,7 @@ from unittest.mock import ANY, call, patch
 from zoneinfo import ZoneInfo
 
 from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
+from scripts.agents import detached_wait_test_support as waiter_fixture
 from scripts.aws_target import cloud_gate, gpu_size_trial, ledger
 from scripts.aws_target.ledger_test_support import install_aws_fixture_settings
 from scripts.build_hold.owning_session import OwningSession
@@ -61,6 +62,10 @@ def wait_for_zombie(process: Path) -> None:
         time.sleep(0.01)
 
 
+LEGACY_GATE = ('read -r ready || exit 125; watcher_python=$1 watcher_script=$2; shift 2; '
+               '(read -r end) <&0 & exec 0</dev/null; exec "$@"')
+
+
 class KillActionTests(unittest.TestCase):
     root: Path = Path()
 
@@ -84,7 +89,7 @@ class KillActionTests(unittest.TestCase):
         popen = cast(Callable[..., subprocess.Popen[bytes]], subprocess.Popen)
 
         def launch(argv: list[str], **options: object) -> object:
-            if len(argv) == 4 and Path(argv[1]).name == "detached_runs.py" and argv[2] == "supervise":
+            if len(argv) == 3 and Path(argv[0]).name == "detached_wait.sh":
                 return launch_supervisor(argv, cast(IO[bytes], options["stdout"]))
             return popen(argv, **options)
 
@@ -137,13 +142,12 @@ class KillActionTests(unittest.TestCase):
                 atomic_file.write_text_atomic(record_path, json.dumps(current))
             return 0
 
-        with (patch.object(detached_runs, "_run", return_value=143),
-              patch.object(detached_runs, "_completion_sources", return_value=nullcontext()),
+        with (patch.object(detached_runs, "_finish_without_owner", return_value=False),
               patch.object(detached_runs, "_finish_command_slice"),
               patch.object(detached_runs, "deliver_in_fresh_process", new=deliver_result),
               patch.object(detached_runs, "_complete_stopped_run", return_value="finished: fixture"),
               patch.object(detached_runs, "_complete_worker_dispatch", return_value=detached_runs.CompletionReplay.HANDLED)):
-            self.assertEqual(detached_runs.command_supervise(Namespace(record=str(path))), 0)
+            self.assertEqual(waiter_fixture.finish(path, 143), 0)
         self.assertEqual(worker_lifecycle.read_json_object(path)["status"], "finished")
 
     def saved_action(self, target: kill_action.KillTarget) -> kill_action.SavedKillAction:
@@ -1005,14 +1009,14 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         def waiting_shell(script: str) -> ManagedProcess[bytes]:
             read_end, write_end = os.pipe()
             try:
-                process = self.enterContext(launch(["/bin/sh", "-c", script, "detached-command"], stdin=read_end))
+                process = self.enterContext(launch(["/bin/sh", "-c", script, "detached-command", sys.executable, "detached_runs.py"], stdin=read_end))
             finally:
                 os.close(read_end)
             self.addCleanup(process.wait, TEST_HANG_GUARD_SECS)
             self.addCleanup(os.close, write_end)
             return process
 
-        shell = waiting_shell(detached_runs.COMMAND_GATE)
+        shell = waiting_shell(LEGACY_GATE)
         other = waiting_shell("read -r line")
         processes = memory_admit.process_table(kill_action.PROC)
         self.assertTrue(kill_action.detached_watcher(shell.pid, processes))
@@ -1045,8 +1049,8 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             # The fixture kill ends the watcher before the pipe closes, so it never runs supervisor-gone.
             read_end, write_end = os.pipe()
             try:
-                copies = self.enterContext(launch(["/bin/sh", "-c", detached_runs.COMMAND_GATE, "detached-command",
-                                                   sys.executable, str(folder / "unused-watcher.py"), *command],
+                copies = self.enterContext(launch(["/bin/sh", "-c", LEGACY_GATE, "detached-command",
+                                                   sys.executable, str(folder / "detached_runs.py"), *command],
                                                   stdin=read_end))
             finally:
                 os.close(read_end)
@@ -1773,7 +1777,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
     def test_launcher_record_without_a_published_supervisor_has_no_kill_offer(self) -> None:
         target, _, _ = self.scoped_target(published=False)
         record = worker_lifecycle.read_json_object(target.route.record)
-        self.assertNotIn("supervisor_started", record)
+        self.assertNotIn("command_started", record)
         self.assertNotIn("completion_after_slice_cleanup", record)
 
         with patch.object(detached_runs, "command_group") as group:
@@ -2091,29 +2095,28 @@ with socket.create_connection(("127.0.0.1", int(sys.argv[1])), {TEST_HANG_GUARD_
         supervisors: list[subprocess.Popen[bytes]] = []
 
         def supervise(argv: list[str], log: IO[bytes]) -> subprocess.Popen[bytes]:
-            # Keep delivery and the independent pipe watcher outside this fixture.
-            process = popen([sys.executable, "-c", """
+            source = """
 import sys
-from argparse import Namespace
-from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 from scripts.agents import detached_runs
 from scripts.lib import process_stop
 
-def deliver_result(path: Path) -> int:
-    return detached_runs.command_deliver(Namespace(record=str(path)))
+def deliver_result(path):
+    return detached_runs.main(["deliver", str(path)])
 
-with (patch.object(detached_runs, "COMMAND_GATE", 'read -r ready || exit 125; shift 2; exec "$@"'),
-      patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[-1]).parent.parent / "cgroups"),
+with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent / "cgroups"),
+      patch.object(detached_runs, "_finish_without_owner", return_value=False),
       patch.object(detached_runs, "_complete_stopped_run", return_value="finished: fixture"),
-      patch.object(detached_runs, "_completion_sources", return_value=nullcontext()),
       patch.object(detached_runs, "deliver_in_fresh_process", new=deliver_result),
       patch.object(detached_runs, "deliver", return_value="sent: fixture"),
       patch.object(detached_runs, "_complete_worker_dispatch", return_value=detached_runs.CompletionReplay.HANDLED)):
-    sys.exit(detached_runs.main(sys.argv[2:]))
-""", *argv[-3:]], stdin=subprocess.DEVNULL, stdout=log,
-                stderr=subprocess.STDOUT, start_new_session=True)
+    status = detached_runs.main(sys.argv[1:])
+    sys.exit(detached_runs.FINISH_FAILED if sys.argv[1] == "finish" and status == 1 else status)
+"""
+            waiter = waiter_fixture.private_waiter(self.root / "waiter-tools", source)
+            process = popen([str(waiter), *argv[1:]], stdin=subprocess.DEVNULL, stdout=log,
+                            stderr=subprocess.STDOUT, start_new_session=True)
             supervisors.append(process)
             self.addCleanup(self.reap_fixture_supervisor, process)
             return process
