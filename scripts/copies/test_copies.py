@@ -3233,6 +3233,62 @@ source_check_seconds=1
                     maker.stdin.close()
                     self.assertEqual(maker.wait(timeout=TEST_HANG_GUARD_SECS), 0)
 
+    def test_owner_remove_uses_the_local_clone_marker_and_lease(self) -> None:
+        remove_cases = ("no registry", "no task record", "ended lease holder")
+        for case in (*remove_cases, "another owner", "live lease", "live claim", "uncommitted changes",
+                     "registered outside scope"):
+            with self.subTest(case=case):
+                session_root = self.base / case
+                session = session_root / "caller"
+                session.mkdir(parents=True)
+                with (mock.patch.dict(os.environ, {session_folder.ROOT_ENV: str(session_root)}),
+                      mock.patch.object(session_folder, "caller_folder", return_value=session)):
+                    tree = copies.clone(self.source, "gate:old-clone", owner=self.owner_id, repository="hana",
+                                        session="fixture", register_mirror=case == "registered outside scope")
+                if case in ("no task record", "uncommitted changes"):
+                    (tree / copy_record.RECORD).unlink()
+                if case == "uncommitted changes":
+                    _ = (tree / "tracked.txt").write_text("keep this edit\n")
+                if case == "another owner":
+                    copies.mark_mirror(tree, "other-owner", "hana", "fixture")
+                lease = build_folders.lease_path(tree)
+                if case in ("ended lease holder", "live lease"):
+                    fields = copies.clone_lease_fields(tree)
+                    if case == "ended lease holder":
+                        with subprocess.Popen(["true"]) as holder:
+                            self.assertEqual(holder.wait(timeout=TEST_HANG_GUARD_SECS), 0)
+                        pid = holder.pid
+                    else:
+                        pid = os.getpid()
+                    _ = lease.write_text(json.dumps({**fields, "released": False, "pid": pid}))
+                claims = frozenset({"hana"}) if case == "live claim" else frozenset[str]()
+                with (mock.patch.dict(os.environ, {session_folder.ROOT_ENV: str(session_root)}),
+                      mock.patch.object(floor_claims, "read_claims", return_value=floor_claims.ClaimSnapshot(claims))):
+                    options = ("--repo", str(self.source)) if case == "registered outside scope" else ()
+                    result = self.cli("remove", *options)
+                if case in remove_cases:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.splitlines(), [f"removed {tree}"])
+                    self.assertFalse(tree.exists())
+                    self.assertFalse(lease.exists())
+                    self.assertFalse(tree.with_name(tree.name + ".lock").exists())
+                    self.assertEqual(copies.owned_remote_mirrors(self.owner_id), [])
+                elif case == "registered outside scope":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertTrue(tree.is_dir())
+                    self.assertTrue(lease.is_file())
+                    mirror, = copies.owned_remote_mirrors(self.owner_id)
+                    self.assertEqual(mirror.path, str(tree))
+                else:
+                    self.assertTrue(tree.is_dir())
+                    self.assertNotEqual(result.returncode, 0)
+                    line, = result.stderr.splitlines()
+                    self.assertIn(str(tree), line)
+                    reason = {"another owner": "another owner", "live lease": "lease holder",
+                              "live claim": "busy", "uncommitted changes": "uncommitted changes"}[case]
+                    self.assertIn(reason, line)
+
     def test_task_end_during_clone_setup_keeps_completion_fields(self) -> None:
         task = "gate:clone-setup"
         ended = time.time()
