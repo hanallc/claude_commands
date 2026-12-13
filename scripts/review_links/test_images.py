@@ -4247,10 +4247,10 @@ function refreshImages() {
         started, release, completed = threading.Event(), threading.Event(), threading.Event()
         recover = change_page.recover_pending
 
-        def recover_after_first_read(status: change_page.DeliveryStatus) -> None:
+        def recover_after_first_read(status: change_page.DeliveryStatus, *, stopping: Callable[[], bool]) -> None:
             started.set()
             if release.wait(TEST_HANG_GUARD_SECS):
-                recover(status)
+                recover(status, stopping=stopping)
 
         def list_recovered(_ledger: Path, **_options: object) -> None:
             completed.set()
