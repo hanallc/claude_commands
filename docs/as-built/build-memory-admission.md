@@ -1766,6 +1766,9 @@ An admission client with a socket never counts as stopped: a closed socket alrea
 
 `build_queue/head_stall.py` watches for a stalled queue head. `buildlog sample` runs it each minute on natedev.
 It reads `queue.json` and the tail of `queue_times.jsonl`. It does not ask the service.
+`head_stall_times.json` in the buildlog store saves how far the last pass read `queue_times.jsonl` and the newest admission it found.
+The next pass reads only the bytes added after that point. A new file (another inode) or a shorter file is read again from its tail.
+An admission counts only while it is in the last `head_stall.times_tail_bytes` bytes, as in a full tail read.
 The watch uses `head_stall_alert_minutes` from `build_admission.conf` as the stall limit.
 The head must wait at least that long. At least one step must hold memory.
 The last admission or step start with a memory need above zero must also be at least that old.

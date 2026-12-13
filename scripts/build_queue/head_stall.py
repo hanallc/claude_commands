@@ -10,8 +10,9 @@ except FileNotFoundError:
     pass
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -132,23 +133,26 @@ def default_paths() -> StallPaths:
     return StallPaths(store.root() / "admission", store.root() / "head_stall.json")
 
 
-def last_admission(times: Path, settings: conf.ConfigRead) -> float:
-    """The newest admitted time of a step with memory need in the tail of queue_times.jsonl; 0 when none.
+@dataclass(frozen=True)
+class _TimesScan:
+    """How far the last pass read queue_times.jsonl, and the newest admission with memory need it found."""
+    inode: int
+    end: int
+    tail: int
+    admitted: float
+    admitted_line: int
 
-    The service admits gate jobs with zero need. These admissions free no memory for the head.
-    """
-    try:
-        with times.open("rb") as stream:
-            size = stream.seek(0, 2)
-            _ = stream.seek(max(0, size - settings.whole("head_stall.times_tail_bytes")))
-            lines = stream.read().decode(errors="replace").splitlines()
-    except OSError:
-        return 0.0
-    for line in reversed(lines):
-        if '"kind":"admitted"' not in line:
+
+def _newest_admission(data: bytes, start: int) -> tuple[float, int] | None:
+    position = len(data)
+    for line in reversed(data.split(b"\n")):
+        position -= len(line)
+        line_start = start + position
+        position -= 1
+        if b'"kind":"admitted"' not in line:
             continue
         try:
-            row = cast(object, json.loads(line))
+            row = cast(object, json.loads(line.decode(errors="replace")))
         except ValueError:
             continue
         if not isinstance(row, dict):
@@ -158,8 +162,65 @@ def last_admission(times: Path, settings: conf.ConfigRead) -> float:
             continue
         value, need = fields.get("admitted_at"), fields.get("need")
         if isinstance(value, (int, float)) and isinstance(need, int) and need > 0:
-            return float(value)
-    return 0.0
+            return float(value), line_start
+    return None
+
+
+def _saved_scan(path: Path) -> _TimesScan | None:
+    try:
+        row = cast(object, json.loads(path.read_text()))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(row, dict):
+        return None
+    fields = cast(dict[str, object], row)
+    inode, end, tail, admitted, line = (fields.get(key) for key in ("inode", "end", "tail", "admitted", "admitted_line"))
+    if not (type(inode) is int and type(end) is int and type(tail) is int and type(line) is int
+            and isinstance(admitted, (int, float))):
+        return None
+    return _TimesScan(inode, end, tail, float(admitted), line)
+
+
+def _times_scan_path(paths: StallPaths) -> Path:
+    return paths.state.with_name(paths.state.stem + "_times.json")
+
+
+def last_admission(times: Path, settings: conf.ConfigRead, saved: Path | None = None) -> float:
+    """The newest admitted time of a step with memory need in the tail of queue_times.jsonl; 0 when none.
+
+    The service admits gate jobs with zero need. These admissions free no memory for the head.
+    With a saved scan, read only the bytes added since the last pass. A new file or a shorter file is read again.
+    """
+    tail = settings.whole("head_stall.times_tail_bytes")
+    before = _saved_scan(saved) if saved is not None else None
+    try:
+        with times.open("rb") as stream:
+            info = os.fstat(stream.fileno())
+            size = info.st_size
+            window = max(0, size - tail)
+            if before is not None and (before.inode, before.tail) == (info.st_ino, tail) and before.end <= size:
+                start = max(before.end, window)
+            else:
+                before = None
+                start = window
+            _ = stream.seek(start)
+            data = stream.read(size - start)
+    except OSError:
+        return 0.0
+    found = _newest_admission(data, start)
+    if found is None and before is not None and before.admitted_line >= window:
+        found = (before.admitted, before.admitted_line)
+    admitted, line = found if found is not None else (0.0, 0)
+    if saved is not None:
+        # A cut last row is read again in the next pass.
+        end = start + data.rfind(b"\n") + 1 if b"\n" in data else start
+        after = _TimesScan(info.st_ino, end, tail, admitted, line)
+        if after != before:
+            try:
+                write_text_atomic(saved, json.dumps(asdict(after), separators=(",", ":")))
+            except OSError as error:
+                print(f"head-stall watch: queue times scan not saved: {error}", file=sys.stderr)
+    return admitted
 
 
 def _compiler_scan(running: tuple[records.RunningStep, ...]) -> CompilerScan:
@@ -251,7 +312,7 @@ def fresh_snapshot(paths: StallPaths, now: float, settings: conf.ConfigRead) -> 
 def stall_in(paths: StallPaths, snapshot: QueueSnapshot | None, now: float, settings: conf.ConfigRead) -> HeadStall | NoStall:
     if snapshot is None:
         return NoStall()
-    admitted = last_admission(paths.admission / "queue_times.jsonl", settings)
+    admitted = last_admission(paths.admission / "queue_times.jsonl", settings, _times_scan_path(paths))
     agents = gate.agents_memory() if not any(step.promise > 0 for step in snapshot.inputs.running) else None
     return find_stall(snapshot, admitted, now, settings.number("head_stall_alert_minutes") * 60, agents)
 

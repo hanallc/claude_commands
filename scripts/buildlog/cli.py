@@ -326,6 +326,46 @@ def run_in_user_zone() -> None:
             )
 
 
+def sample_pass() -> None:
+    """Take one sample and run the natedev watches. Each pass reads each config file and step record once."""
+    from scripts.buildlog import ci
+    from scripts.buildlog import machine_watch
+    from scripts.buildlog import sample
+    from scripts.buildlog import store
+    from scripts.direct import step_record
+    from scripts.lib import conf
+
+    with conf.one_read_per_file(), step_record.saved_reads(store.root() / "step_reads.json"):
+        taken = sample.sample()
+        if taken.host == "natedev":
+            try:
+                machine_watch.watch_once(machine_watch.watch_paths(), taken.at)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                print(f"buildlog sample: machine watch failed: {error}", file=sys.stderr)
+            from scripts.build_queue import head_stall
+
+            try:
+                _ = head_stall.watch_once(head_stall.default_paths(), taken.at)
+            except (OSError, ValueError) as error:
+                print(f"buildlog sample: head-stall check failed: {error}", file=sys.stderr)
+            from scripts.buildlog import machine_facts
+
+            try:
+                _ = machine_facts.sample_once(machine_facts.state_path(), taken.at)
+            except OSError as error:
+                print(f"buildlog sample: machine facts not saved: {error}", file=sys.stderr)
+            from scripts.buildlog import memory_stop
+
+            try:
+                memory_stop.watch_once(taken.host, taken.at)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                print(f"buildlog sample: memory stop check failed: {error}", file=sys.stderr)
+            try:
+                ci.check_runner_losses()
+            except (OSError, ValueError) as error:
+                print(f"buildlog sample: CI rerun check failed: {error}", file=sys.stderr)
+
+
 def main(argv: list[str]) -> int:
     try:
         run_in_user_zone()
@@ -430,41 +470,10 @@ def main(argv: list[str]) -> int:
             return 1
         return 0
     if command == "sample":
-        from scripts.buildlog import ci
-        from scripts.buildlog import sample
-        from scripts.buildlog import machine_watch
-
         if rest:
             print("usage: buildlog sample", file=sys.stderr)
             return 2
-        taken = sample.sample()
-        if taken.host == "natedev":
-            try:
-                machine_watch.watch_once(machine_watch.watch_paths(), taken.at)
-            except (OSError, ValueError, subprocess.SubprocessError) as error:
-                print(f"buildlog sample: machine watch failed: {error}", file=sys.stderr)
-            from scripts.build_queue import head_stall
-
-            try:
-                _ = head_stall.watch_once(head_stall.default_paths(), taken.at)
-            except (OSError, ValueError) as error:
-                print(f"buildlog sample: head-stall check failed: {error}", file=sys.stderr)
-            from scripts.buildlog import machine_facts
-
-            try:
-                _ = machine_facts.sample_once(machine_facts.state_path(), taken.at)
-            except OSError as error:
-                print(f"buildlog sample: machine facts not saved: {error}", file=sys.stderr)
-            from scripts.buildlog import memory_stop
-
-            try:
-                memory_stop.watch_once(taken.host, taken.at)
-            except (OSError, ValueError, subprocess.SubprocessError) as error:
-                print(f"buildlog sample: memory stop check failed: {error}", file=sys.stderr)
-            try:
-                ci.check_runner_losses()
-            except (OSError, ValueError) as error:
-                print(f"buildlog sample: CI rerun check failed: {error}", file=sys.stderr)
+        sample_pass()
         return 0
     if command == "snapshot":
         from scripts.buildlog import memory
