@@ -18,6 +18,7 @@ from collections.abc import Buffer, Callable, Iterator
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from http.client import HTTPConnection, HTTPResponse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
@@ -1712,9 +1713,10 @@ class ImagesTests(ImagesFixture):
             self.assertIn(record["id"], images.render(self.status).decode())
             moved = the_list.update(keeper.id, item.id, {"producer": keeper.id}, source="morty")
             refreshed = images.render(self.status).decode()
+            digest = sha256(words.encode("utf-16-le")).hexdigest()
             self.assertRegex(refreshed, rf'<template data-image-answer-route="{re.escape(shown[1])}"'
                              + rf' data-send-receiver="{re.escape(producer.name)}"'
-                             + rf' data-answer-action="feedback"[^>]+data-answer-words="{re.escape(words)}"')
+                             + rf' data-answer-action="feedback"[^>]+data-answer-digest="{digest}"')
             online = True
             self.submit(body)
             self.assertEqual(the_list.load(keeper.id, item.id), moved)
@@ -4986,6 +4988,8 @@ function refreshImages() {
         counts = dict.fromkeys((source, index, replacement), 0)
         real_open = io.open
         maintenance = image_store.AnswerMaintenance()
+        confirmed_source = directory / f".review-link-image-answers-{current['id']}.json"
+        confirmed_index = directory / f".review-link-image-page-answers-{current['id']}.json"
 
         def track_open(file: int | str | Path, mode: str = "r", buffering: int = -1, encoding: str | None = None,
                        errors: str | None = None, newline: str | None = None, closefd: bool = True,
@@ -5000,7 +5004,8 @@ function refreshImages() {
                 return io.TextIOWrapper(buffer, encoding=encoding, errors=errors, newline=newline)
             return real_open(file, mode, buffering, encoding, errors, newline, closefd, opener)
 
-        def check_routes(state: str, *, fallback: bool = False, feedback: bool = True, fresh: bool = False) -> None:
+        def check_routes(state: str, *, fallback: bool = False, feedback: bool = True, fresh: bool = False,
+                         confirmed: tuple[image_store.DraftMatch, ...] = ()) -> None:
             for route, expected, shown in (
                 (images.PAGE_PATH, b"Keep the border.", feedback),
                 (f"{images.PAGE_PATH}?image={older}", f'data-linked-image="{current["id"]}"'.encode(), not fallback),
@@ -5012,6 +5017,8 @@ function refreshImages() {
                         image_store.write_answers(directory, saved)
                     if index.exists():
                         index.touch()
+                    if confirmed:
+                        confirmed_index.touch()
                     counts.update(dict.fromkeys(counts, 0))
                     with patch.object(io, "open", track_open), patch.object(builtins, "open", track_open):
                         status, _, page = self.http("GET", route)
@@ -5028,8 +5035,20 @@ function refreshImages() {
                     self.assertLessEqual(counts[replacement], 128)
                     if route == studio:
                         self.assertEqual(counts[index], 0)
+                    if confirmed:
+                        self.assertEqual(counts[confirmed_source], 0)
+                        self.assertLessEqual(counts[confirmed_index], 4096)
+                        self.assertNotIn(b"Large confirmed feedback", page)
+                        if route == studio:
+                            self.assertEqual(counts[confirmed_index], 0)
+                        else:
+                            self.assertGreater(counts[confirmed_index], 0)
+                            for draft in confirmed:
+                                self.assertIn(draft.words_digest.encode(), page)
+                            self.assertIn(b'data-answer-digest=', page)
+                    total_index = counts[index] + counts.get(confirmed_index, 0)
                     print(f"{state} {urlsplit(route).path} {urlsplit(route).query}: "
-                          + f"{counts[source]} answer bytes, {counts[index]} index bytes, "
+                          + f"{counts[source]} answer bytes, {total_index} index bytes, "
                           + f"{counts[replacement]} legacy replacement bytes", flush=True)
 
         _ = source.write_text(json.dumps(saved), encoding="utf-8")
@@ -5054,7 +5073,8 @@ function refreshImages() {
         metadata = cast(dict[str, object], json.loads(data[:size]))
         metadata["attempts"] = {}
         damaged = json.dumps(metadata, separators=(",", ":")).encode()
-        _ = index.write_bytes(f"M1 {len(damaged):016x} ".encode() + header.split()[2] + b"\n" + damaged)
+        _ = index.write_bytes(header.split()[0] + f" {len(damaged):016x} ".encode() + header.split()[2]
+                              + b"\n" + damaged)
         check_routes("current answer damaged metadata", feedback=False)
         _ = maintenance.refresh(directory)
         check_routes("current answer repaired")
@@ -5087,6 +5107,66 @@ function refreshImages() {
         self.assertGreater(counts[index], 0)
         self.assertLessEqual(counts[index], 1024)
         print(f"held Mockups feedback: {counts[index]} index bytes", flush=True)
+
+        saved["attempts"]["pending"]["message"] = "Keep the border."
+        history = image_store.new_answers(current)
+        confirmed: list[image_store.DraftMatch] = []
+        for number in range(8):
+            words = f"{number} " + "Large confirmed feedback 🟦 " * 4096
+            round_id = images.feedback_round({"Q1"}) if number % 2 else images.feedback_round(set())
+            draft = image_store.AnswerDraft("feedback", words, round_id)
+            key = draft.key(directory / current["id"], current["registered_at"])
+            if number % 2:
+                key += f"/{round_id}"
+            history["attempts"][key] = {
+                "message": "Delivered.", "words": f"Image {current['id']}: {images.ANSWERS['feedback']}\n{words}",
+                "answered": [], "recipients": [self.owner_id()], "confirmed": [self.owner_id()],
+            }
+            confirmed.append(draft.match_fields())
+        image_store.write_answers(directory, history)
+        self.assertGreater(confirmed_source.stat().st_size, 1_000_000)
+        counts.update(dict.fromkeys((confirmed_source, confirmed_index), 0))
+        check_routes("large confirmed drafts", fresh=True, confirmed=tuple(confirmed))
+
+    def test_full_studio_refreshes_a_replacement_after_mockups_warms_the_header(self) -> None:
+        keeper, _, item = self.list_item()
+        former = self.register("Former target")
+        current = self.register("Current target")
+        directory = images.images_root(self.root)
+        older = "0123456789ab"
+        _ = the_list.update(keeper.id, item.id, {"evidence": f"See {images.PAGE_PATH}#image={older}"}, source="nate")
+        saved = image_store.new_answers(former)
+        saved["id"] = older
+        saved["replaced_by"] = former["id"]
+        image_store.write_answers(directory, saved)
+
+        linked = self.http("GET", f"{images.PAGE_PATH}?image={older}")[2]
+        self.assertIn(f'data-linked-image="{former["id"]}"'.encode(), linked)
+        key = f"{keeper.id}/{item.id}"
+        row = re.compile(rf'<tbody data-list-item data-key="{key}"[^>]*data-list-card-version="([^"]+)"'.encode())
+        studio = "/console/studio.html"
+
+        def studio_row_version() -> bytes:
+            status, _, markup = self.http("GET", studio)
+            self.assertEqual(status, 200, markup)
+            found = row.search(markup)
+            assert found is not None
+            return found[1]
+
+        previous = studio_row_version()
+        self.assertEqual(studio_row_version(), previous)
+        source = directory / f".review-link-image-answers-{older}.json"
+        assert self.review_server is not None
+        self.assertIn(source, self.review_server.studio_cache.read("").stamps)
+        directory_stamp = directory.stat().st_mtime_ns
+        original = source.read_bytes()
+        revised = original.replace(former["id"].encode(), current["id"].encode())
+        self.assertNotEqual(revised, original)
+        _ = source.write_bytes(revised)
+        self.assertEqual(directory.stat().st_mtime_ns, directory_stamp)
+        self.assertNotEqual(studio_row_version(), previous)
+        detail = self.http("GET", studio + "?" + urlencode({"item": key, "detail": "1"}))[2]
+        self.assertIn(f'data-list-picture="{current["id"]}"'.encode(), detail)
 
     def test_server_loads_legacy_feedback_before_a_mockups_request(self) -> None:
         record = self.register()
@@ -5895,20 +5975,21 @@ function refreshImages() {
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the picture form")
     def test_recovery_clears_only_the_matching_draft_after_reload(self) -> None:
-        first, second = self.register("First shot"), self.register("Second shot")
-        words = "Keep the title."
+        first, second, third = (self.register(title) for title in ("First shot", "Second shot", "Third shot"))
+        words = "Keep café.\nUse the blue border. 🟦"
         round_id = images.feedback_round(set())
-        picture_ids = [first["id"], second["id"]]
+        picture_ids = [first["id"], second["id"], third["id"]]
         drafts: list[tuple[str, dict[str, str]]] = []
         with patch.object(change_page, "send_message", side_effect=RuntimeError("owner offline")):
-            for record, draft_action in ((first, "feedback"), (second, "approved")):
+            for record, draft_action, draft_words in (
+                    (first, "feedback", words), (second, "approved", words), (third, "feedback", words + " Keep the title.")):
                 identity = record["id"]
                 token = images.request_token(images.console_token(self.root), identity)
                 body = urlencode({"image": identity, "token": token, "action": "feedback",
                                   "feedback": words, "feedback_round": round_id})
                 self.assertEqual(self.http("POST", images.PAGE_PATH, body)[0], 503)
                 images.delete(self.root, identity)
-                drafts.append((identity, {"words": words, "token": token, "round": round_id,
+                drafts.append((identity, {"words": draft_words, "token": token, "round": round_id,
                                           "retryAction": draft_action, "retryRound": round_id}))
         seed = """<script>
 if (!sessionStorage.getItem('probe-phase')) {
@@ -5917,12 +5998,12 @@ if (!sessionStorage.getItem('probe-phase')) {
 </script>""".replace("DRAFTS", json.dumps(drafts))
         probe = r"""<script>
 (async () => {
- const ids = IDS, failures = [];
+ const ids = IDS, words = WORDS, failures = [];
  const draft = id => document.getElementById('feedback-' + id);
  const check = (ok, text) => { if (!ok) failures.push(text); };
  const phase = sessionStorage.getItem('probe-phase');
  if (!phase) {
-   check(ids.every(id => draft(id)?.value === 'Keep the title.'), 'Both drafts start with their saved words.');
+   check(ids.every((id, i) => draft(id)?.value === words[i]), 'Each draft starts with its saved words.');
    await fetch('/recover', {method:'POST', body:''});
    sessionStorage.setItem('probe-phase', JSON.stringify(failures));
    location.reload();
@@ -5930,10 +6011,11 @@ if (!sessionStorage.getItem('probe-phase')) {
  }
  failures.push(...JSON.parse(phase));
  check(!draft(ids[0]), 'The confirmed draft stays clear after reload.');
- check(draft(ids[1])?.value === 'Keep the title.', 'The other draft survives reload.');
+ check(draft(ids[1])?.value === words[1], 'The other action keeps its draft.');
+ check(draft(ids[2])?.value === words[2], 'The draft with different words survives reload.');
  await fetch('/results', {method:'POST', body:JSON.stringify(failures)});
 })().catch(error => fetch('/results', {method:'POST', body:JSON.stringify([String(error)])}));
-</script>""".replace("IDS", json.dumps(picture_ids))
+</script>""".replace("IDS", json.dumps(picture_ids)).replace("WORDS", json.dumps([draft["words"] for _, draft in drafts]))
         results: list[list[str]] = []
         complete = threading.Event()
         fixture = self
@@ -5973,7 +6055,7 @@ if (!sessionStorage.getItem('probe-phase')) {
 
         self.run_firefox(Probe, complete, release=complete.set)
         self.assertEqual(results, [[]])
-        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(len(self.sent), len(drafts))
 
     def test_retry_recovers_an_answer_after_an_interrupted_legacy_delete(self) -> None:
         record = self.register()

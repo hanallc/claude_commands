@@ -37,6 +37,7 @@ from scripts.production.development_roles import is_test_role
 from scripts.production import new_item_answer, record_store, staff, the_list
 from scripts.review_links import pasted_image, picture_links, staff_names
 from scripts.review_links import question_record
+from scripts.review_links.image_store import AnswerDraft as _AnswerDraft, feedback_round as feedback_round
 from scripts.review_links.image_store import images_root as images_root, records as records
 from scripts.review_links import change_browser, change_page, console, image_store, page_frame, page_question, page_version
 from scripts.review_links import review_link, send_hold
@@ -50,7 +51,7 @@ MOCKUPS_RECOVERY_INITIAL_SECONDS = 5.0
 MOCKUPS_RECOVERY_MAX_SECONDS = 300.0
 # Each answer button and the first line of the message that it sends to the owner.
 # Feedback always means the image is not approved.
-ANSWERS = {"approved": image_store.APPROVED_ANSWER, "feedback": "your image is not approved. The feedback follows."}
+ANSWERS = image_store.ANSWERS
 # A page loaded before the answer buttons existed can still post delete.
 ACTIONS = frozenset(("delete", "question", "retry", "check", *ANSWERS))
 ANSWER_PREFIX = image_store.ANSWER_PREFIX
@@ -91,19 +92,6 @@ class ImageAnswerSent:
 
 class ImageRecipientReading(Enum):
     CURRENT = "resolve the recipients for an older form"
-
-
-@dataclass(frozen=True)
-class _AnswerDraft:
-    action: str
-    words: str
-    round_id: str | None
-
-    def key(self, folder: Path, registered_at: str) -> str:
-        parts = [registered_at, self.action, self.words]
-        if self.round_id is not None:
-            parts.append(self.round_id)
-        return change_page.review_delivery_key(folder / image_store.RECORD, folder.name, json.dumps(parts))
 
 
 def page_url() -> str:
@@ -671,67 +659,40 @@ def image_answer_controls(record: image_store.ImageRecord, members: staff.StaffS
         saved = image_store.read_page_answers(directory, record["id"])
         if saved["registered_at"]:
             _check_answer_registration(saved, record)
-        else:
-            saved = saved.copy()
-            saved["registered_at"] = record["registered_at"]
     except FileNotFoundError:
         return receiver, current
     except (ValueError, OSError) as error:
         print(f"review-links image {record['id']}: {error}", file=sys.stderr)
         return receiver, current
-    folder = directory / record["id"]
     routes = [current]
     for key, attempt in saved["attempts"].items():
-        try:
-            draft = saved_answer_draft(folder, saved, key, attempt)
-        except (OSError, ValueError):
-            continue
-        if draft is None:
+        if "draft" not in attempt or (not saved["registered_at"] and not attempt.get("owner_feedback")
+                                     and record["registered_at"]):
             continue
         recipients = attempt["recipients"]
         delivery_key = key.partition("/")[0]
         saved_producer = (staff.StaffId(recipients[-1]) if recipients else
                           the_list.image_answer_producer(item, delivery_key) if isinstance(item, the_list.ListItem) else producer)
         pending = pending_answer_recipients(attempt, expected=answer_recipients(owner, saved_producer))
-        match = (f' data-answer-action="{draft.action}" data-answer-round="{draft.round_id}"'
-                 + f' data-answer-words="{html.escape(draft.words, quote=True)}"')
+        draft = attempt["draft"]
+        round_id = html.escape(str(draft.round_id), quote=True)
+        match = (f' data-answer-action="{draft.action}" data-answer-round="{round_id}"'
+                 + f' data-answer-digest="{draft.words_digest}"')
         routes.append(route(saved_producer, pending, match)[1])
     return receiver, ''.join(routes)
 
 
-def saved_answer_draft(folder: Path, saved: image_store.ImageReference, key: str,
-                       attempt: image_store.MockupsFeedbackAttempt) -> _AnswerDraft | None:
-    if not attempt["draft"] or "display" not in attempt:
-        return None
-    heading, _, words = attempt["display"].read().partition("\n")
-    delivery_key, separator, submitted_round = key.partition("/")
-    for action, label in ANSWERS.items():
-        if heading == f"Image {saved['id']}: {label}":
-            rounds = (submitted_round,) if separator else (feedback_round(set(attempt["answered"])), None)
-            for round_id in rounds:
-                draft = _AnswerDraft(action, words, round_id)
-                if _matches_answer_key(draft, folder, saved, attempt, delivery_key):
-                    return draft
-    return None
-
-
-def _matches_answer_key(draft: _AnswerDraft, folder: Path, saved: image_store.ImageReference,
-                        attempt: image_store.AnswerDeliveryProgress, key: str) -> bool:
-    return (draft.key(folder, saved["registered_at"]) == key
-            or bool(attempt.get("owner_feedback") and draft.key(folder, "") == key))
-
-
 @dataclass
 class AnswerPageStatus:
-    confirmed: dict[str, list[tuple[str, str | None, str]]] = field(default_factory=dict)
+    confirmed: dict[str, list[image_store.DraftMatch]] = field(default_factory=dict)
     waits: dict[str, tuple[tuple[str, send_result.HandoffWait], ...]] = field(default_factory=dict)
 
-    def include(self, identity: str, token: str, attempt: image_store.MockupsFeedbackAttempt,
-                draft: _AnswerDraft | None) -> None:
+    def include(self, identity: str, token: str, attempt: image_store.MockupsFeedbackAttempt) -> None:
         if waits := attempt.get("waits"):
             self.waits[identity] = tuple(dict.fromkeys((*self.waits.get(identity, ()), *waits.items())))
-        if draft is not None and attempt["recipients"] and not pending_answer_recipients(attempt):
-            self.confirmed.setdefault(token, []).append((draft.action, draft.round_id, draft.words))
+        if "draft" in attempt and not image_store.answer_needs_delivery(attempt):
+            self.confirmed.setdefault(token, []).append(attempt["draft"])
+
 
 @dataclass(frozen=True)
 class PendingFeedbackIndex:
@@ -750,20 +711,14 @@ def _index_feedback(directory: Path, token: str, identities: Iterable[str],
     for identity in identities:
         try:
             saved = image_store.read_page_answers(directory, identity)
-            image_token = request_token(token, identity)
-            picture_status = AnswerPageStatus()
-            for key, attempt in saved["attempts"].items():
-                draft = None
-                if not image_store.answer_needs_delivery(attempt):
-                    draft = saved_answer_draft(directory / identity, saved, key, attempt)
-                picture_status.include(identity, image_token, attempt, draft)
         except FileNotFoundError:
             continue
         except (OSError, ValueError, RecursionError) as error:
             errors[identity] = str(error)
             continue
-        status.confirmed.update(picture_status.confirmed)
-        status.waits.update(picture_status.waits)
+        image_token = request_token(token, identity)
+        for attempt in saved["attempts"].values():
+            status.include(identity, image_token, attempt)
         attempts = {key: answer for key, answer in saved["attempts"].items()
                     if image_store.answer_needs_delivery(answer)}
         if attempts:
@@ -1105,10 +1060,6 @@ def answer_message(record: image_store.ImageRecord, answer: str, feedback: str) 
 
 def answered_question_ids(record: image_store.ImageRecord) -> set[str]:
     return {question["question_id"] for question in record.get("questions", []) if question["answer"] is not None}
-
-
-def feedback_round(answered: set[str]) -> str:
-    return hashlib.sha256("\n".join(sorted(answered)).encode()).hexdigest()
 
 
 def _image_answers(directory: Path, record: image_store.ImageRecord) -> image_store.ImageAnswers:
@@ -1520,7 +1471,7 @@ def send_answer(root: Path, identity: str, answer: str, feedback: str, *, round_
                 image_store.write_record(folder, record)
                 keep_picture = False
             return ImageAnswerSent(
-                draft_confirmed=draft is not None and _matches_answer_key(draft, folder, saved, delivery, delivery_key),
+                draft_confirmed=draft is not None and draft.matches(folder, saved, delivery, delivery_key),
                 keep_picture=keep_picture, waits=notices, accepted=accepted)
     members = staff.snapshot()
     reasons = [f"{_recipient_name(members, failure.recipient)} did not get the message ({failure.error})."
@@ -1783,6 +1734,51 @@ function readEdit(form, state, edited = false) {
   state.draft = {...(changed ? null : state.draft), words: feedback.value, token: token.value,
     ownerReference: form.dataset.ownerReference || state.draft?.ownerReference, round: savedRound ?? round.value, title};
 }
+// SHA-256 over UTF-16LE works on the HTTP console as well as HTTPS.
+const draftHashConstants = [
+  0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+  0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+  0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+  0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+  0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+  0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+  0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+  0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
+];
+function draftWordsDigest(words) {
+  const length = words.length * 2;
+  const padded = new DataView(new ArrayBuffer(Math.ceil((length + 9) / 64) * 64));
+  for (let i = 0; i < words.length; i++) padded.setUint16(i * 2, words.charCodeAt(i), true);
+  padded.setUint8(length, 0x80);
+  padded.setUint32(padded.byteLength - 8, Math.floor(length / 0x20000000));
+  padded.setUint32(padded.byteLength - 4, length * 8);
+  const hash = new Uint32Array([
+    0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19,
+  ]);
+  const rotate = (word, count) => (word >>> count) | (word << (32 - count));
+  const schedule = new Int32Array(64);
+  for (let offset = 0; offset < padded.byteLength; offset += 64) {
+    for (let i = 0; i < 16; i++) schedule[i] = padded.getInt32(offset + i * 4);
+    for (let i = 16; i < 64; i++) {
+      const left = schedule[i - 15], right = schedule[i - 2];
+      const low = rotate(left, 7) ^ rotate(left, 18) ^ (left >>> 3);
+      const high = rotate(right, 17) ^ rotate(right, 19) ^ (right >>> 10);
+      schedule[i] = schedule[i - 16] + low + schedule[i - 7] + high;
+    }
+    let [a,b,c,d,e,f,g,h] = hash;
+    for (let i = 0; i < 64; i++) {
+      const upper = rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25);
+      const lower = rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22);
+      const next = h + upper + ((e & f) ^ (~e & g)) + draftHashConstants[i] + schedule[i];
+      const other = lower + ((a & b) ^ (a & c) ^ (b & c));
+      h = g; g = f; f = e; e = (d + next) | 0;
+      d = c; c = b; b = a; a = (next + other) | 0;
+    }
+    const block = [a,b,c,d,e,f,g,h];
+    for (let i = 0; i < hash.length; i++) hash[i] += block[i];
+  }
+  return Array.from(hash, word => word.toString(16).padStart(8, '0')).join('');
+}
 function restoreForms(root, previous = []) {
   const editable = new Map();
   const removed = new Map([...root.querySelectorAll('[data-removed-image]')].map(card => [card.dataset.removedImage, card]));
@@ -1803,8 +1799,9 @@ function restoreForms(root, previous = []) {
     if (state.answer) continue;
     if (state.draft) {
       const {words, token, retryAction, retryRound} = state.draft;
-      if (confirmed[token]?.some(([action, round, sent]) =>
-        retryAction === action && (retryRound ?? null) === round && words.trim() === sent)) {
+      let digest;
+      if (confirmed[token]?.some(([action, round, sent]) => retryAction === action &&
+        (retryRound ?? null) === round && (digest ??= draftWordsDigest(words.trim())) === sent)) {
         state.draft = null;
         state.draftError = '';
         cleared = true;
@@ -1866,11 +1863,12 @@ function syncAnswerRoutes(form, draft) {
   const [current, ...saved] = form.querySelectorAll('[data-image-answer-route]');
   if (!current) return;
   const words = form.elements.feedback.value.trim();
+  let digest;
   for (const button of form.querySelectorAll('button[value="feedback"],button[value="approved"]')) {
     const round = (draft?.retryAction === button.value ? draft.retryRound : undefined)
       ?? form.elements.feedback_round.value;
     const route = saved.find(({dataset}) => dataset.answerAction === button.value &&
-      dataset.answerRound === round && dataset.answerWords === words) ?? current;
+      dataset.answerRound === round && dataset.answerDigest === (digest ??= draftWordsDigest(words))) ?? current;
     button.dataset.imageAnswerProducer = route.dataset.imageAnswerRoute;
     button.dataset.imageAnswerRecipients = route.dataset.imageAnswerRecipients;
     const receiver = sendReceiver(route);

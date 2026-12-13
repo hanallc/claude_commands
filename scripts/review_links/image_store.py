@@ -23,7 +23,7 @@ from scripts.lib import atomic_file, file_lock
 from scripts.lib.process_group import run_process_group
 from scripts.message.send_result import HandoffWait
 from scripts.production import change_routing, delivery_state
-from scripts.review_links import question_record
+from scripts.review_links import question_record, review_keys
 
 CHANGE_FOLDER = "change-images"
 IMAGES_FOLDER = "images"
@@ -39,14 +39,15 @@ _LEGACY_REPLACEMENT_PREFIX = ".review-link-image-replacement-"
 _REPLACEMENT_HEADER = re.compile(rb'\{"_picture_revision":"([0-9a-f]{16}):([0-9a-f]{12}|------------)",')
 _REPLACEMENT_HEADER_SIZE = len(b'{"_picture_revision":"0000000000000000:------------",')
 # The page index stores JSON metadata before the display text.
-_FEEDBACK_HEADER = re.compile(rb"M1 ([0-9a-f]{16}) ([0-9a-f]{64})\n")
-_FEEDBACK_HEADER_SIZE = len(b"M1 ") + 16 + 1 + 64 + 1
+_FEEDBACK_HEADER = re.compile(rb"M2 ([0-9a-f]{16}) ([0-9a-f]{64})\n")
+_FEEDBACK_HEADER_SIZE = len(b"M2 ") + 16 + 1 + 64 + 1
 _HEX_DIGEST = re.compile(r"[0-9a-f]{64}")
 _LIST_ITEM_ID = re.compile(r"L[1-9][0-9]*")
 LOCK = ".review-link-images.lock"
 # The first line of a Mockups page answer message is this prefix and then the answer.
 ANSWER_PREFIX = "From the user (via the Mockups page): "
 APPROVED_ANSWER = "your image is approved."
+ANSWERS = {"approved": APPROVED_ANSWER, "feedback": "your image is not approved. The feedback follows."}
 # Chrome clips a headless screenshot below about 150 pixels.
 MIN_OUTPUT_IMAGE_HEIGHT = 160
 
@@ -118,11 +119,61 @@ class ImageAnswers(ImageAnswerHistory):
 
 class MockupsFeedbackAttempt(AnswerDeliveryProgress):
     display: NotRequired[FeedbackWords]
-    draft: bool
+    draft: NotRequired[DraftMatch]
 
 
 class MockupsFeedback(ImageFeedbackReference):
     attempts: dict[str, MockupsFeedbackAttempt]
+
+
+def feedback_round(answered: set[str]) -> str:
+    return sha256("\n".join(sorted(answered)).encode()).hexdigest()
+
+
+class DraftMatch(NamedTuple):
+    action: str
+    round_id: str | None
+    words_digest: str
+
+
+class SavedDraftStatus(Enum):
+    NO_MATCH = "the saved answer does not match a draft"
+
+
+@dataclass(frozen=True)
+class AnswerDraft:
+    action: str
+    words: str
+    round_id: str | None
+
+    def key(self, folder: Path, registered_at: str) -> str:
+        parts = [registered_at, self.action, self.words]
+        if self.round_id is not None:
+            parts.append(self.round_id)
+        return review_keys.review_delivery_key(folder / RECORD, folder.name, json.dumps(parts))
+
+    def matches(self, folder: Path, saved: ImageReference, attempt: AnswerDeliveryProgress, key: str) -> bool:
+        return (self.key(folder, saved["registered_at"]) == key
+                or bool(attempt.get("owner_feedback") and self.key(folder, "") == key))
+
+    def match_fields(self) -> DraftMatch:
+        # The browser hashes the same UTF-16 code units.
+        digest = sha256(self.words.encode("utf-16-le", errors="surrogatepass")).hexdigest()
+        return DraftMatch(self.action, self.round_id, digest)
+
+
+def _saved_draft_match(folder: Path, saved: ImageReference, key: str,
+                       attempt: ImageAnswer) -> DraftMatch | SavedDraftStatus:
+    heading, _, words = attempt.get("words", "").partition("\n")
+    delivery_key, separator, submitted_round = key.partition("/")
+    for action, label in ANSWERS.items():
+        if heading == f"Image {saved['id']}: {label}":
+            rounds = (submitted_round,) if separator else (feedback_round(set(attempt["answered"])), None)
+            for round_id in rounds:
+                draft = AnswerDraft(action, words, round_id)
+                if draft.matches(folder, saved, attempt, delivery_key):
+                    return draft.match_fields()
+    return SavedDraftStatus.NO_MATCH
 
 
 def image_reference(fields: dict[str, object], identity: str) -> ImageReference:
@@ -415,20 +466,29 @@ def _mockups_feedback(fields: dict[str, object], identity: str, path: Path,
                       revision: AnswerFileRevision, offset: int) -> MockupsFeedback:
     feedback: MockupsFeedback = {**_feedback_reference(fields, identity), "attempts": {}}
     for key, attempt in _answer_attempts(fields, identity):
-        draft = attempt.get("draft")
-        if not isinstance(draft, bool):
-            raise ValueError(f"{identity}: invalid Mockups draft status")
-        preview: MockupsFeedbackAttempt = {**_delivery_progress(attempt, identity), "draft": draft}
+        preview: MockupsFeedbackAttempt = {**_delivery_progress(attempt, identity)}
+        if "draft" in attempt:
+            preview["draft"] = _draft_match(attempt["draft"])
         if "display" in attempt:
             length, digest = _display_span(attempt["display"], revision.size - offset)
             preview["display"] = FeedbackWords(path, revision, offset, length, digest)
             offset += length
-        elif draft or answer_needs_delivery(preview):
+        elif answer_needs_delivery(preview):
             raise ValueError(f"{identity}: missing Mockups answer words")
         feedback["attempts"][key] = preview
     if offset != revision.size:
         raise ValueError(f"{identity}: invalid Mockups display size")
     return feedback
+
+
+def _draft_match(value: object) -> DraftMatch:
+    fields = cast(list[object], value) if isinstance(value, list) else []
+    if len(fields) == 3:
+        action, round_id, digest = fields
+        if (isinstance(action, str) and action in ANSWERS and (round_id is None or isinstance(round_id, str))
+                and isinstance(digest, str) and _HEX_DIGEST.fullmatch(digest)):
+            return DraftMatch(action, round_id, digest)
+    raise ValueError("Invalid Mockups draft match.")
 
 
 def _display_span(value: object, remaining: int) -> tuple[int, str]:
@@ -565,6 +625,7 @@ def _legacy_replacement(directory: Path, identity: str, revision: AnswerFileRevi
 
 def _page_replacement(directory: Path, identity: str) -> str:
     path = _answers_path(directory, identity)
+    sys.audit("review_links.source", path)
     try:
         try:
             revision = _answer_file_revision(path)
@@ -601,12 +662,13 @@ def _publish_feedback_index(directory: Path, saved: ImageAnswers, revision: Answ
     display: list[bytes] = []
     for key, answer in saved["attempts"].items():
         pending = answer_needs_delivery(answer)
-        draft = answer.get("words", "").startswith(f"Image {identity}: ")
-        if not (pending or draft or answer.get("waits")):
+        draft = _saved_draft_match(directory / identity, saved, key, answer)
+        if not (pending or isinstance(draft, DraftMatch) or answer.get("waits")):
             continue
-        fields = {**_delivery_progress(dict(answer), identity), "draft": draft}
-        attempt: dict[str, object] = dict(fields)
-        if pending or draft:
+        attempt: dict[str, object] = dict(_delivery_progress(dict(answer), identity))
+        if isinstance(draft, DraftMatch):
+            attempt["draft"] = draft
+        if pending:
             words = answer.get("words", answer["message"]).encode("utf-8", errors="surrogatepass")
             attempt["display"] = (len(words), sha256(words).hexdigest())
             display.append(words)
@@ -614,7 +676,7 @@ def _publish_feedback_index(directory: Path, saved: ImageAnswers, revision: Answ
     reference = _feedback_reference(dict(saved), identity)
     metadata = json.dumps({**reference, "attempts": attempts, "revision": revision},
                           separators=(",", ":")).encode()
-    header = f"M1 {len(metadata):016x} {sha256(metadata).hexdigest()}\n".encode("ascii")
+    header = f"M2 {len(metadata):016x} {sha256(metadata).hexdigest()}\n".encode("ascii")
     atomic_file.write_locked_atomic(_page_answers_path(directory, identity), b"".join((header, metadata, *display)),
                                    mode=0o600)
 
