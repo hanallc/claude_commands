@@ -44,6 +44,27 @@ from scripts.production.staff_test_support import fixture_member, fixture_runtim
 
 
 LAUNCH_RECORDING_PURPOSE = "launch recovery"
+STRIPPED_SCENE = """(
+  resources: {
+    "hana_catalyst::graph::Graph": (
+      input_jacks: [],
+    ),
+  },
+  entities: {
+  },
+)
+"""
+SAVED_SCENE = STRIPPED_SCENE.replace("  entities: {\n", """\
+  entities: {
+    1: (
+      components: {
+        "hana_catalyst::identity::Tool<Fixture>": (
+          id: (1),
+          definition: "hana.output",
+        ),
+      },
+    ),
+""")
 
 SCRIPT = Path(__file__).with_name("hana_shot.py")
 MAC_IOREG_UNLOCKED = SCRIPT.parent / "testdata" / "mac_ioreg_unlocked.plist"
@@ -1191,9 +1212,9 @@ class LaunchRecordRecoveryTests(HanaShotTest):
         saved = self.saved_scene()
         launch_scratch = self.launch_scene(saved, hana_log="ready\n")
         config = launch_scratch / "config" / "Hana"
-        self.assertEqual((config / "scene.hana.ron").read_text(), "stripped scene")
+        self.assertEqual((config / "scene.hana.ron").read_text(), STRIPPED_SCENE)
         self.assertEqual((config / "toolbox.hana.ron").read_text(), "toolbox")
-        self.assertEqual((saved / "scene.hana.ron").read_text(), "scene")
+        self.assertEqual((saved / "scene.hana.ron").read_text(), SAVED_SCENE)
         self.assertIn(f"HOME={launch_scratch}", self.launch_command)
         self.assertIn(f"XDG_CONFIG_HOME={launch_scratch / 'config'}", self.launch_command)
 
@@ -1232,23 +1253,18 @@ class LaunchRecordRecoveryTests(HanaShotTest):
         self.assertFalse([part for part in self.launch_command if part.startswith("HOME=")])
 
     def saved_scene(self) -> Path:
-        """Write a saved scene, its toolbox and a fake strip tool under a fixture home."""
+        """Write a saved scene and its toolbox."""
         home = self.scratch / "home"
         saved = self.scratch / "saved config" / "Hana"
         saved.mkdir(parents=True)
-        _ = (saved / "scene.hana.ron").write_text("scene")
+        _ = (saved / "scene.hana.ron").write_text(SAVED_SCENE)
         _ = (saved / "toolbox.hana.ron").write_text("toolbox")
-        strip = home / hana_shot.STRIP_SCENE_TOOL
-        strip.parent.mkdir(parents=True)
-        _ = strip.write_text(
-            "import sys\nfrom pathlib import Path\n"
-            + "Path(sys.argv[2]).write_text('stripped ' + Path(sys.argv[1]).read_text())\n"
-        )
+        home.mkdir(exist_ok=True)
         self.enterContext(mock.patch.dict(os.environ, {"HOME": str(home)}))
         return saved
 
     def launch_scene(self, saved: Path, *, hana_log: str, kept: Path | None = None) -> Path:
-        """Launch with --scene; the strip tool runs, the Hana start writes hana_log, and a kept log goes to kept."""
+        """Use the repository stripper and record the log from the fake launch."""
         launch_scratch = Path(os.environ["SCRATCH_ROOT"]) / f"hana-shot-{self.port}"
         launch_scratch.mkdir(parents=True)
         folders = iter((launch_scratch, kept))
@@ -1260,6 +1276,7 @@ class LaunchRecordRecoveryTests(HanaShotTest):
 
         def start(command: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
             if command[0] == sys.executable:
+                self.assertEqual(Path(command[1]), SCRIPT.resolve().with_name("strip_scene.py"))
                 return start_process(command, **kwargs)  # pyright: ignore[reportCallIssue, reportArgumentType]
             if command[-1] == str(self.executable):
                 self.launch_command = command

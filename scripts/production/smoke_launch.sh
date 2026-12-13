@@ -10,8 +10,8 @@
 # live scene, keymap or window state. That also avoids the persisted-window-size
 # OIT crash. Linux only: on macOS Hana's config path ignores XDG_CONFIG_HOME.
 #
-# With --scene, the scratch config gets a copy of that scene without screens,
-# cameras or Output tools (strip_scene.py), and the toolbox file next to it.
+# With --scene, scripts/hana_shot/strip_scene.py removes screens, cameras and Output tools.
+# The scratch config receives the stripped scene and its toolbox.
 # Without it, Hana boots the reset scene, which makes a Screen.
 # A --scene run fails when the log shows a new Screen or dropped saved references.
 set -euo pipefail
@@ -51,8 +51,7 @@ fail() { log "SMOKE FAILED: $*"; exit 1; }
 
 [[ "$(uname -s)" == Linux ]] || fail "Linux only; Hana ignores XDG_CONFIG_HOME on $(uname -s)"
 [[ "$PORT" != "$REFUSED_PORT" ]] || fail "$REFUSED_PORT is the user's live Hana"
-# Hana's scene tools keep the strip script outside its repository.
-STRIP_SCENE="$HOME/.local/share/hana-tools/strip_scene.py"
+STRIP_SCENE="$LIB/../hana_shot/strip_scene.py"
 if [[ -n "$SCENE" ]]; then
     TOOLBOX="$(dirname "$SCENE")/toolbox.hana.ron"
     for file in "$SCENE" "$TOOLBOX" "$STRIP_SCENE"; do
