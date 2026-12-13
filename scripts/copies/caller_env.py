@@ -16,14 +16,33 @@ CALLER_ROUTE_VARIABLES = (
 )
 
 
+_handed_off = False
+
+
 def take_prepared_gate_handoff() -> bool:
     """Consume the pipe token passed to the prepared gate."""
-    # The pipe binds the checkout handoff to the child. The gate checks placement separately.
+    global _handed_off
+    # The pipe skips placement. Only the queue can confirm an AWS assignment.
     try:
         reader = int(os.environ.pop(PREPARED_GATE_FD, "0"))
         if reader < 3 or not stat.S_ISFIFO(os.fstat(reader).st_mode):
             return False
         with os.fdopen(reader, "rb", buffering=0) as pipe:
-            return pipe.read(32) == f"{os.getpid()}\n".encode("ascii")
+            _handed_off = pipe.read(32) == f"{os.getpid()}\n".encode("ascii")
     except (OSError, ValueError, OverflowError):
         return False
+    return _handed_off
+
+
+def renew_prepared_gate_handoff() -> dict[str, str]:
+    """Give a new pipe token to the same process after an exec, when this gate took one.
+
+    An exec keeps the pid, so the token stays the pid. The result is the environment entry for the exec.
+    """
+    if not _handed_off:
+        return {}
+    reader, writer = os.pipe()
+    with os.fdopen(writer, "wb", buffering=0) as pipe:
+        _ = pipe.write(f"{os.getpid()}\n".encode("ascii"))
+    os.set_inheritable(reader, True)
+    return {PREPARED_GATE_FD: str(reader)}
