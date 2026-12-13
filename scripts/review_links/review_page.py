@@ -15,7 +15,7 @@ import time
 from datetime import datetime
 from enum import Enum
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from functools import cached_property
+from functools import cache, cached_property
 from importlib import import_module
 from itertools import chain
 from pathlib import Path
@@ -29,6 +29,7 @@ from scripts.for_you.action import ActionStore, ActionStoreError, REVIEW_PATH
 from scripts.lib.user_zone import user_zone
 from scripts.production import change_review, change_routing, investigation, proposal_issue, proposals_table
 from scripts.production import delivery_state, list_exchange, producer_map, record_store, staff, the_list, update_registration
+from scripts.production.issues import source_paths
 from scripts.production.production_doc import Refusal as ProductionRefusal
 from scripts.production.record_store import FileStamp, state_root
 from scripts.rebuild import need
@@ -36,7 +37,7 @@ from scripts.lib import urgency
 from scripts.review_links import change_browser, change_page, console, for_you, item_links, page_frame, page_version, record_table
 from scripts.review_links.for_you_page import REFUSAL_STYLE, refusal_content, requester_fields
 from scripts.review_links.for_you_rows import ForYouRow
-from scripts.review_links import answer_sources, image_store, pasted_image, reply_proofs, review_items, review_link
+from scripts.review_links import answer_sources, efficiency_reviews, image_store, pasted_image, reply_proofs, review_items, review_link
 from scripts.review_links import new_item_dialog, review_submissions
 from scripts.review_links import question_path, question_record, review_actions, review_events, review_save_bug, send_hold, settings_page, staff_names
 from scripts.review_links.review_items import ReviewItem, ReviewSourceStamps, ReviewState, ReviewType, guard_source
@@ -134,9 +135,13 @@ class ListReviewKeys:
 
     @classmethod
     def for_items(cls, items: Iterable[the_list.ListItem], *, original_question: str | None = None) -> ListReviewKeys:
+        return cls.for_list_links((item, original_question) for item in items)
+
+    @classmethod
+    def for_list_links(cls, rows: Iterable[tuple[the_list.ListItem, str | None]]) -> ListReviewKeys:
         open_keys: set[ListReviewKey] = set()
         closed_keys: set[ListReviewKey] = set()
-        for item in items:
+        for item, original_question in rows:
             keys = closed_keys if item.state is the_list.ItemState.CLOSED else open_keys
             report = item.report
             for key in review_detail_keys(item, original_question=original_question):
@@ -952,7 +957,8 @@ def retain_asset(item: ReviewItem, assets: dict[str, str]) -> None:
     _ = retain_asset_and_origin(item, assets)
 
 
-def retain_asset_and_origin(item: ReviewItem, assets: dict[str, str]) -> new_item_dialog.SubmissionOrigin:
+def retain_asset_and_origin(item: ReviewItem, assets: dict[str, str], *,
+                            image_root: Callable[[], Path] = change_routing.review_root) -> new_item_dialog.SubmissionOrigin:
     source = item.source
     if isinstance(source, review_items.ProposalSource):
         try:
@@ -965,7 +971,7 @@ def retain_asset_and_origin(item: ReviewItem, assets: dict[str, str]) -> new_ite
             raise
         assets[item.key] = change_page.review_text_html(FRONT_MATTER.sub('', text, count=1).strip(), inline=True)
     elif isinstance(source, review_items.ChangeSource) and source.row.get('Image'):
-        assets['image:'+item.key] = change_review.image_path(source.row['Image'])
+        assets['image:'+item.key] = change_review.image_path(source.row['Image'], root=image_root())
     origin = review_items.submission_origin(item)
     if isinstance(origin, new_item_dialog.ReviewSubmission):
         assets['submission:'+item.key] = submission_assets(item.key, origin)
@@ -1008,14 +1014,15 @@ class ReviewCardAssets(NamedTuple):
 
 
 def retain_record_assets(item: ReviewItem, status: change_page.DeliveryStatus,
-                         sources: ReviewSourceStamps) -> ReviewCardAssets:
+                         sources: ReviewSourceStamps, *,
+                         image_root: Callable[[], Path] = change_routing.review_root) -> ReviewCardAssets:
     """Keep the assets, submission origin and delivery notice for one card."""
     assets: dict[str, str] = {}
-    origin = retain_asset_and_origin(item, assets)
+    origin = retain_asset_and_origin(item, assets, image_root=image_root)
     source = item.source
     if isinstance(source, review_items.ChangeSource) and (image := source.row.get('Image')):
         # An image record write replaces a file in the image's own folder.
-        sources.append(change_routing.review_root() / image_store.CHANGE_FOLDER / image)
+        sources.append(image_root() / image_store.CHANGE_FOLDER / image)
     retain_question_delivery(item, assets, status, sources)
     return ReviewCardAssets(assets, origin)
 
@@ -1212,16 +1219,17 @@ class ListReviewPublicationInputs:
 
     request: ListReviewKeys
     sources: ReviewSourceStamps
-    rows: list[the_list.ScannedListRow]
+    rows: list[the_list.ListReviewRow]
     aliases: dict[Path, list[staff.StaffId]]
 
     @classmethod
     def read(cls) -> ListReviewPublicationInputs:
         sources = ReviewSourceStamps()
         aliases: dict[Path, list[staff.StaffId]] = {}
-        rows = the_list.display_list_records(include_closed=True, sources=sources, aliases=aliases,
-                                            on_read_error=lambda path, error: sources.skipped(path, '', error))
-        request = ListReviewKeys.for_items(row.item for row in rows if row.item.state is not the_list.ItemState.CLOSED)
+        rows = the_list.display_list_review_rows(sources=sources, aliases=aliases,
+                                                 on_read_error=lambda path, error: sources.skipped(path, '', error))
+        request = ListReviewKeys.for_list_links((row.item, row.original_question) for row in rows
+                                                if row.item.state is not the_list.ItemState.CLOSED)
         return cls(request, sources, rows, aliases)
 
     @property
@@ -1251,7 +1259,8 @@ def numbered_review(item: ReviewItem) -> bool:
 
 
 def snapshot_review_records(root: Path, members: staff.StaffSnapshot, zone: ZoneInfo,
-                            sources: ReviewSourceStamps, *, questions: list[ReviewItem]) -> SnapshotReviewRecords:
+                            sources: ReviewSourceStamps, *, questions: list[ReviewItem],
+                            efficiency_ledgers: tuple[tuple[Path, staff.StaffId], ...]) -> SnapshotReviewRecords:
     """Use the prepared Questions for Review cards and List detail."""
     documents = review_items.local_review_documents(members)
     active = review_items.selected_states('active')
@@ -1261,7 +1270,8 @@ def snapshot_review_records(root: Path, members: staff.StaffSnapshot, zone: Zone
                                                history=list_publication.investigation_history)
     proposals = review_items.proposal_items(members, documents, zone=zone, states=active, sources=sources,
                                             include_registered=True)
-    efficiencies = review_items.efficiency_items(members, documents, zone=zone, states=active, sources=sources)
+    efficiencies = review_items.efficiency_items(members, documents, zone=zone, states=active, sources=sources,
+                                                 prepared_ledgers=efficiency_ledgers)
     items = review_items.with_later([*questions, *changes, *reports, *proposals, *efficiencies], sources, zone=zone)
     cards = review_items.ordered([item for item in items if item.state in active or moved_question(item)], sources, zone)
     for item in reports:
@@ -1375,7 +1385,8 @@ class PublishedListRecords:
 
 def publish_list_records(root: Path, records: Mapping[str, ReviewItem], members: staff.StaffSnapshot,
                          zone: ZoneInfo, sources: ReviewSourceStamps, numbered_reviews: tuple[ReviewItem, ...],
-                         publication: ListReviewPublicationInputs) -> PublishedListRecords:
+                         publication: ListReviewPublicationInputs,
+                         handoff_index: the_list.ReviewHandoffIndex) -> PublishedListRecords:
     """Publish the Review records that open List items use."""
     inputs = publication.sources
     request = publication.request
@@ -1404,7 +1415,8 @@ def publish_list_records(root: Path, records: Mapping[str, ReviewItem], members:
             published[key] = replace(item, exchange_handoff=card.exchange_handoff, moved_report=card.moved_report)
         else:
             pending[key] = item
-    items = review_items.apply_list_handoffs(list(pending.values()), zone, sources=inputs, members=members)
+    items = answer_sources.apply_review_handoffs(
+        list(pending.values()), zone, sources=inputs, members=members, index=handoff_index)
     root_path = state_root()
     _ = inputs.before_read.pop(root_path, None)
     _ = inputs.entries.pop(root_path, None)
@@ -1467,12 +1479,15 @@ def saved_list_reviews(root: Path, snapshot: ReviewSnapshot, previous: Mapping[L
 
 @dataclass(frozen=True)
 class PreparedReviewQuestions:
-    """Keep the Questions and the staff and source data from that read."""
+    """Keep the Questions and the source indexes prepared before assembly."""
 
     questions: list[ReviewItem]
     sources: ReviewSourceStamps
     zone: ZoneInfo
     actions: for_you.ForYouSnapshot
+    change_ranges: change_review.PreparedReviewedRanges
+    efficiency_ledgers: tuple[tuple[Path, staff.StaffId], ...]
+    efficiency_indexes: dict[Path, review_items.PreparedEfficiencyLedger]
     started: float
     read_at: float
 
@@ -1480,7 +1495,7 @@ class PreparedReviewQuestions:
 def prepare_review_questions(root: Path, *,
                              question_queue: review_items.QuestionQueueCache | review_items.QuestionQueueRead
                              = review_items.QuestionQueueRead.FROM_DISK) -> PreparedReviewQuestions:
-    """Read the Question history before starting the snapshot build."""
+    """Read the Question history and prepare indexes before assembly."""
     started, read_at = time.perf_counter(), time.time()
     folder = root / change_page.CONSOLE_FOLDER
     sources = ReviewSourceStamps(review_save_bug.file_source_failure)
@@ -1490,20 +1505,50 @@ def prepare_review_questions(root: Path, *,
                     conf.path(producer_map.STEM), reply_proofs.folder(), root / settings_page.SETTINGS_FILE))
     zone = user_zone()
     sources.extend(for_you.source_paths())
-    actions = for_you.read(skipped_action=lambda path, error: sources.skipped(path, '', error))
+    actions = for_you.read(skipped_action=lambda path, error: sources.skipped(path, '', error),
+                          question_headers_only=True)
     documents = review_items.local_review_documents(actions.members)
     questions = (question_queue.read(actions.members, documents, zone, sources)
                  if isinstance(question_queue, review_items.QuestionQueueCache)
                  else review_items.question_items(actions.members, documents, zone=zone, sources=sources))
-    return PreparedReviewQuestions(questions, sources, zone, actions, started, read_at)
+    change_folder = change_review.lists_directory()
+    ranges = change_review.prepare_reviewed_ranges(
+        source_paths(change_folder, change_review.PREFIX+'*.md', sources=sources))
+    ledgers = tuple(review_items.production_efficiency_ledgers(actions.members, documents, sources))
+    indexes: dict[Path, review_items.PreparedEfficiencyLedger] = {}
+    for path, _ in ledgers:
+        sources.append(path)
+        stamp = record_store.MISSING_STAMP
+        try:
+            stamp = record_store.file_stamp(path)
+            if stamp != record_store.MISSING_STAMP:
+                indexes[path] = review_items.PreparedEfficiencyLedger(stamp, efficiency_reviews.efficiency_ledger_index(path, stamp))
+        except record_store.ReviewSourceRevisionChanged:
+            raise
+        except (OSError, UnicodeError) as error:
+            if isinstance(error, FileNotFoundError) and stamp != record_store.MISSING_STAMP:
+                raise record_store.ReviewSourceRevisionChanged(str(path)) from error
+            indexes[path] = review_items.PreparedEfficiencyLedger(stamp, error)
+    return PreparedReviewQuestions(questions, sources, zone, actions, ranges,
+                                   tuple((path, owner) for path, owner in ledgers if path in indexes),
+                                   indexes, started, read_at)
 
 
 @record_store.shared_record_folders()
 def build_snapshot(root: Path, *, prepared: PreparedReviewQuestions | review_items.QuestionQueueRead
                    = review_items.QuestionQueueRead.FROM_DISK) -> ReviewSnapshot:
     """Read the remaining stores and retain all request dependencies."""
-    if isinstance(prepared, review_items.QuestionQueueRead):
-        prepared = prepare_review_questions(root)
+    try:
+        first = prepare_review_questions(root) if isinstance(prepared, review_items.QuestionQueueRead) else prepared
+        with new_item_dialog.saved_submission_settings(conf.read('review_links')):
+            return assemble_snapshot(root, first)
+    except record_store.ReviewSourceRevisionChanged:
+        fresh = prepare_review_questions(root)
+        with new_item_dialog.saved_submission_settings(conf.read('review_links')):
+            return assemble_snapshot(root, fresh)
+
+
+def assemble_snapshot(root: Path, prepared: PreparedReviewQuestions) -> ReviewSnapshot:
     sources, zone, actions, read_at = prepared.sources, prepared.zone, prepared.actions, prepared.read_at
     folder = root / change_page.CONSOLE_FOLDER
     token,initial = change_browser.browser_manifest(folder)
@@ -1516,12 +1561,16 @@ def build_snapshot(root: Path, *, prepared: PreparedReviewQuestions | review_ite
     submission_keys: dict[str, str] = {}
     unavailable_cards: set[str] = set()
     status = change_page.DeliveryStatus(root)
-    items, numbered_reviews, list_publication = snapshot_review_records(
-        root, members, zone, sources, questions=prepared.questions)
+    image_root = cache(change_routing.review_root)
+    with (change_review.supplied_reviewed_ranges(prepared.change_ranges),
+          review_items.supplied_efficiency_ledgers(prepared.efficiency_indexes)):
+        items, numbered_reviews, list_publication = snapshot_review_records(
+            root, members, zone, sources, questions=prepared.questions, efficiency_ledgers=prepared.efficiency_ledgers)
     track_list_folders(sources)
     notices_before_handoffs = len(sources.notices)
     keys = answer_sources.ReviewHandoffKeys.from_items(items, sources)
-    handoff_rows = keys.read(sources)
+    handoff_index = the_list.ReviewHandoffIndex()
+    handoff_rows = keys.read(sources, zone, handoff_index)
     items = answer_sources.project_review_handoffs(items, keys, handoff_rows, zone, members, sources)
     handoffs = (SnapshotListHandoffs(keys, handoff_rows, list_publication.investigation_history)
                 if len(sources.notices) == notices_before_handoffs and len(keys.reports) == len(items)
@@ -1537,7 +1586,7 @@ def build_snapshot(root: Path, *, prepared: PreparedReviewQuestions | review_ite
         with guard_source(path, sources, entry=item.id):
             item = review_items.normalize_times(item, zone)
             try:
-                record_assets, origin = retain_record_assets(item, status, sources)
+                record_assets, origin = retain_record_assets(item, status, sources, image_root=image_root)
                 validate_body_inputs(item, record_assets)
                 summary = card_entry(item, members, names, zone)
             except (UnicodeError, TypeError, ValueError, OSError, RuntimeError) as error:
@@ -1563,7 +1612,10 @@ def build_snapshot(root: Path, *, prepared: PreparedReviewQuestions | review_ite
     later = record_table.park_settings(settings)
     title_limit = conf.read_or_repository('production').whole('question_title_max_chars')
     log_max_height = record_table.log_max_height_rem(settings)
-    list_records = publish_list_records(root, records, members, zone, sources, numbered_reviews, list_publication)
+    with (change_review.supplied_reviewed_ranges(prepared.change_ranges),
+          review_items.supplied_efficiency_ledgers(prepared.efficiency_indexes)):
+        list_records = publish_list_records(root, records, members, zone, sources, numbered_reviews,
+                                            list_publication, handoff_index)
     notices = tuple(sources.notices.values())
     action_notices = tuple(review_items.utf8_display(f'{failure.source}: {failure.reason}') for failure in actions.unavailable)
     snapshot = ReviewSnapshot('',records,entries,members,
@@ -1625,7 +1677,8 @@ def refresh_list_handoffs(snapshot: ReviewSnapshot, moved: Mapping[Path, FileSta
                 review_items.with_later([*current, *added], sources, zone=snapshot.zone), sources, snapshot.zone)
             numbered = (*retained, *ordered)
         history = review_items.LinkedInvestigationHistory(history.keys | new_links)
-    rows = previous.keys.read(sources)
+    handoff_index = the_list.ReviewHandoffIndex()
+    rows = previous.keys.read(sources, snapshot.zone, handoff_index)
     replaced_list_folder = any(path != root and path.name == 'list' and stamp[:3] != snapshot.source_stamps[path][:3]
                                for path, stamp in moved.items())
     updated: dict[str, ReviewItem] = {}
@@ -1644,7 +1697,7 @@ def refresh_list_handoffs(snapshot: ReviewSnapshot, moved: Mapping[Path, FileSta
             updated[key] = fresh
     records = {**snapshot.records, **updated} if updated else snapshot.records
     list_records = publish_list_records(
-        review_root, records, snapshot.members, snapshot.zone, sources, numbered, publication)
+        review_root, records, snapshot.members, snapshot.zone, sources, numbered, publication, handoff_index)
     if sources.notices:
         raise ValueError('A List handoff source could not be read.')
     # Keep the stamps from before the read. Another write during the read will trigger the next update.
@@ -2170,7 +2223,10 @@ class ReviewSnapshotCache:
 
     @record_store.shared_record_folders()
     def _build_from_stores(self) -> ReviewSnapshot:
-        prepared = prepare_review_questions(self.root, question_queue=self.question_queue)
+        try:
+            prepared = prepare_review_questions(self.root, question_queue=self.question_queue)
+        except record_store.ReviewSourceRevisionChanged:
+            prepared = prepare_review_questions(self.root, question_queue=self.question_queue)
         return build_snapshot(self.root, prepared=prepared)
 
     def _rebuild(self, snapshot: ReviewSnapshot | SnapshotUnavailable, moved: Mapping[Path, FileStamp], *,
@@ -2733,11 +2789,14 @@ def read_linked_changes(root: Path, keys: set[str], members: staff.StaffSnapshot
 
 
 def linked_change_paths(keys: frozenset[str]) -> dict[Path, set[str]]:
-    selected: dict[Path, set[str]] = {}
+    selected: dict[str, set[str]] = {}
     for key in keys:
         if match := re.fullmatch(r'([^/\\]+)/C[1-9][0-9]*', key):
-            selected.setdefault(change_review.list_file(match[1]), set()).add(key)
-    return selected
+            selected.setdefault(match[1], set()).add(key)
+    if not selected:
+        return {}
+    directory = change_review.lists_directory()
+    return {directory / f'{change_review.PREFIX}{owner}.md': wanted for owner, wanted in selected.items()}
 
 
 def read_linked_change_candidates(root: Path, keys: frozenset[str], members: staff.StaffSnapshot, *, zone: ZoneInfo,

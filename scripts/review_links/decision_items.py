@@ -172,7 +172,7 @@ def add_improvement(owner: staff.StaffId, title: str, members: staff.StaffSnapsh
     _ = the_list.report_route(owner, members)
     zone = user_zone()
     today = datetime.now(zone).date().isoformat()
-    with efficiency_reviews.ledger_lock(ledger):
+    with efficiency_reviews.improvement_ledger_lock(ledger):
         lines = proposals_table.read_lines(ledger, sources=[])
         existing = next((match for line in lines if (match := proposals_table.BACKLOG_LINE.fullmatch(line))
                          and proposals_table.BACKLOG_FILE.sub("", match["title"]) == title), None)
@@ -180,6 +180,11 @@ def add_improvement(owner: staff.StaffId, title: str, members: staff.StaffSnapsh
             raise ValueError("The Improvement queue already has a deferred entry with this title.")
         if existing is None:
             write_text_atomic(ledger, "\n".join((*lines, f"- {today} {title} — proposed")) + "\n")
+            try:
+                _ = proposals_table.proposed_improvements(ledger, record_store.file_stamp(ledger))
+            except (OSError, UnicodeError):
+                # The ledger remains the source of truth if its index is unavailable.
+                pass
         row = proposals_table.Row("plan backlog", title, existing["date"] if existing else today,
                                   proposals_table.REVIEW_STATE)
         item = review_items.improvement_item(ledger, row, owner, members, zone)

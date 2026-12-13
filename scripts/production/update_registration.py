@@ -1274,9 +1274,11 @@ def find_review_question_in_folder(folder: QuestionFolder,
     return None
 
 
-def read_question_record(path: Path, owner: str = "") -> QuestionRecord:
+def read_question_record(path: Path, owner: str = "", *, index_only: bool = False) -> QuestionRecord:
     """Read one question at its native path."""
-    records = _question_records([Issue(path, record_store.read_header(path, strict=True))], legacy_owner=owner)
+    fields = (record_store.read_question_index_header(path, None)
+              if index_only else record_store.read_header(path, strict=True))
+    records = _question_records([Issue(path, fields)], legacy_owner=owner)
     if len(records) != 1:
         raise OSError(f"Cannot read a saved question at {path}.")
     return records[0]
@@ -1292,7 +1294,8 @@ def read_review_question(path: Path, owner: str = "") -> QuestionRecord:
 
 def selected_question_records(paths: list[Path], statuses: tuple[str, ...], owner_ids: set[staff.StaffId] | None,
                               sources: list[Path] | None = None, owner: str = "", *, strict: bool = True,
-                              allowed_owners: tuple[staff.StaffId, ...] = (), shown_id: str = "") -> list[QuestionRecord]:
+                              allowed_owners: tuple[staff.StaffId, ...] = (), shown_id: str = "",
+                              index_only: bool = False) -> list[QuestionRecord]:
     """Select by status and owner before decoding the question registration."""
     def wanted(issue: Issue) -> bool:
         production = record_store.record_owner(record_store.RecordKind.QUESTION, issue, owner)
@@ -1318,7 +1321,9 @@ def selected_question_records(paths: list[Path], statuses: tuple[str, ...], owne
     if shown_id:
         keys = keys | {"registration"}
     for path in paths:
-        if strict:
+        if index_only:
+            fields = record_store.read_question_index_header(path, sources, keys=keys, select=wanted)
+        elif strict:
             fields = record_store.read_header(path, sources=sources, strict=True)
             if not wanted(Issue(path, fields)):
                 continue
@@ -1542,6 +1547,7 @@ def _file_question(record: QuestionRecord,
                         proof_id = details.proof_identity(identity)
                         with reply_proofs.publishing(proof_id, reply_proofs.NoteProof(reply=reply_proof)):
                             record_store.create_record_text(path, text)
+                        record_store.prepare_question_encoding(path)
                     except record_store.ReusedReviewRecord:
                         filed = read_review_question(path, record.owner)
                         if filed.owner != record.owner or not (saved_id := _numbered_question_id(filed)):
@@ -2094,11 +2100,13 @@ def _write_question_text(record: QuestionRecord, text: str | None,
             with sequence as locked, locked.write(record.path, identity, record.owner, preview=preview):
                 if not preview:
                     write(record.path, text)
+                    record_store.prepare_question_encoding(record.path)
         elif not preview:
             publication = (record_store.record_number_lock(record_store.RecordKind.QUESTION)
                            if numbers is None else nullcontext())
             with publication, record_store.keep_file_on_error(record.path):
                 write(record.path, text)
+                record_store.prepare_question_encoding(record.path)
         if not preview and record.status == "closed":
             committed.append(record.path)
 

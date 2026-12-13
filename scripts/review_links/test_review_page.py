@@ -20,12 +20,12 @@ import sys
 import tempfile
 import time
 import threading
-from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Buffer, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from datetime import date, datetime, timedelta, tzinfo
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Callable, ClassVar, Literal, Self, TextIO, cast
+from typing import BinaryIO, Callable, ClassVar, Literal, Self, TextIO, cast
 from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -4146,6 +4146,32 @@ function installCardTransport(view){
         self.assertIn(b'1 review for you', reviewed)
         self.assertEqual(reviewed, from_disk.partition(marker)[2].partition(b'</div>')[0])
 
+    def test_snapshot_uses_the_list_projection_and_reads_a_stale_row(self) -> None:
+        keeper, identity, key, _, _ = self.linked_question_copies()
+        path = the_list.folder(keeper) / f'{identity}.md'
+        original_open = Path.open
+        reads: list[Path] = []
+
+        def open_file(source: Path, mode: str = 'r', buffering: int = -1, encoding: str | None = None,
+                      errors: str | None = None, newline: str | None = None) -> TextIO | BinaryIO:
+            if source == path:
+                reads.append(source)
+            return cast(TextIO | BinaryIO, original_open(source, mode, buffering, encoding, errors, newline))
+
+        with patch.object(Path, 'open', open_file):
+            snapshot = review_page.build_snapshot(self.root)
+        self.assertIn(key, snapshot.list_detail_records)
+        self.assertIn(path, snapshot.source_stamps)
+        self.assertEqual(reads, [])
+
+        content = path.read_text()
+        _ = path.write_text(content.replace('Follow up on the question', 'Check the current question', 1))
+        with patch.object(Path, 'open', open_file):
+            snapshot = review_page.build_snapshot(self.root)
+        self.assertEqual(reads, [path])
+        self.assertIn(key, snapshot.list_detail_records)
+        self.assertEqual(snapshot.item_targets[int(identity[1:])].title, 'Check the current question')
+
     def test_snapshot_reuses_question_history_for_a_linked_done_copy(self) -> None:
         _, _, key, current, archive = self.linked_question_copies()
         update_registration.write_question_record(replace(current, status='closed'))
@@ -4918,15 +4944,16 @@ function installCardTransport(view){
         members = replace(snapshot.members, rows=(other, *(
             member for member in snapshot.members.rows if member.id != other.id)))
         body = self.card_body(snapshot, key, 'feedback', 'Keep this check.')
-        read_text = Path.read_text
+        original_open = Path.open
         documents: list[Path] = []
 
-        def read(path: Path, *args: str, **kwargs: str) -> str:
+        def open_document(path: Path, mode: str = 'r', buffering: int = -1, encoding: str | None = None,
+                          errors: str | None = None, newline: str | None = None) -> TextIO | BinaryIO:
             if path in (unrelated, self.fixture.production):
                 documents.append(path)
-            return read_text(path, *args, **kwargs)
+            return cast(TextIO | BinaryIO, original_open(path, mode, buffering, encoding, errors, newline))
 
-        with patch.object(Path, 'read_text', read), patch.object(staff, 'snapshot', return_value=members):
+        with patch.object(Path, 'open', open_document), patch.object(staff, 'snapshot', return_value=members):
             # Read the production document once to identify the fixture ledger.
             self.assertEqual(review_items.efficiency_ledger(self.fixture.production),
                              review_items.source_path(snapshot.records[key]))
@@ -5211,6 +5238,178 @@ function installCardTransport(view){
         snapshot = review_page.build_snapshot(self.root)
         self.assertIn(proposal, snapshot.records, 'F016: a malformed neighbor does not hide a proposal.')
         self.assertIn(bad, snapshot.source_stamps)
+
+    def test_snapshot_rebuild_reads_only_the_needed_parts_of_large_sources(self) -> None:
+        key = self.question()
+        question = self.question_path(key)
+        proposal, _ = self.decisions()
+        active = Path(proposal.removeprefix('proposal/'))
+        closed = active.with_name('P2.md')
+        padding = 'Unused body text. ' * 24_000
+        _ = closed.write_text(active.read_text().replace('status: open', 'status: closed').replace('P1', 'P2') + padding)
+        with question.open('a') as stream:
+            _ = stream.write('\n' + padding)
+        report = self.legacy_investigation()
+        _ = investigation.mark_read(report.owner, report.id)
+        completed = investigation.review_record_path(report.owner, report.id)
+        with completed.open('a') as stream:
+            _ = stream.write('\n' + padding)
+        removed_report = self.legacy_investigation()
+        removed_key = review_items.investigation_record_key(removed_report)
+        removed = investigation.review_record_path(removed_report.owner, removed_report.id)
+        with removed.open('a') as stream:
+            _ = stream.write('\n' + padding)
+        removed_text = removed.read_text()
+        if 'review_presence: ' in removed_text:
+            removed_text = re.sub(r'(?m)^review_presence: .*$', 'review_presence: "removed"', removed_text)
+        else:
+            removed_text = removed_text.replace('\n---\n\n', '\nreview_presence: "removed"\n---\n\n', 1)
+        _ = removed.write_text(removed_text)
+        hidden = investigation.read_review_record(removed)
+        self.assertEqual(hidden.review_presence, investigation.InvestigationReviewPresence.REMOVED)
+        self.assertEqual(hidden.state, investigation.InvestigationState.ANSWER_READY)
+        ledger = self.fixture.temporary / 'decision-efficiency.md'
+        with ledger.open('a') as stream:
+            _ = stream.write(('- 2026-11-02 Old check — done ' + 'history ' * 300 + '\n') * 200)
+            _ = stream.write('- 2026-11-03 Current check — proposed\n')
+        original_keys = {key, proposal, 'page-owner/C1', f'efficiency/{ledger}/201'}
+
+        listing = self.fixture.review_list
+        index = change_review._reviewed_ranges_path(listing)  # pyright: ignore[reportPrivateUsage]
+        index.unlink(missing_ok=True)
+        content = listing.read_text()
+        columns = next(line for line in content.split(change_review.REVIEWED, 1)[1].splitlines()
+                       if line.startswith('| # |')).strip('|').split('|')
+        rows: list[str] = []
+        for number in range(1001, 1101):
+            values = {'#': f'C{number}', 'Change': 'History ' * 600, 'Verdict': 'Works'}
+            rows.append('| ' + ' | '.join(values.get(column.strip(), '') for column in columns) + ' |\n')
+        large_list = content.rstrip() + '\n' + ''.join(rows)
+        _ = listing.write_text(large_list)
+        paths = (listing, question, closed, completed, removed, ledger)
+        measured = dict.fromkeys(paths, 0)
+        original_open = Path.open
+
+        class CountRead(io.FileIO):
+            def __init__(self, path: Path, measured: dict[Path, int]) -> None:
+                super().__init__(path, 'r')
+                self.path: Path = path
+                self.measured: dict[Path, int] = measured
+
+            @override
+            def readall(self) -> bytes:
+                data = super().readall()
+                self.measured[self.path] += len(data)
+                return data
+
+            @override
+            def read(self, size: int | None = -1, /) -> bytes:
+                if size is None or size < 0:
+                    return self.readall()
+                data = super().read(size)
+                self.measured[self.path] += len(data)
+                return data
+
+            @override
+            def readinto(self, buffer: Buffer, /) -> int | None:
+                count = super().readinto(buffer)
+                self.measured[self.path] += count or 0
+                return count
+
+        def open_file(path: Path, mode: str = 'r', buffering: int = -1, encoding: str | None = None,
+                      errors: str | None = None, newline: str | None = None) -> TextIO | BinaryIO:
+            if path not in measured or mode not in ('r', 'rb'):
+                return cast(TextIO | BinaryIO, original_open(path, mode, buffering, encoding, errors, newline))
+            if mode == 'rb' and buffering == 0:
+                return CountRead(path, measured)
+            reader = io.BufferedReader(CountRead(path, measured))
+            if mode == 'rb':
+                return reader
+            return io.TextIOWrapper(reader, encoding=encoding, errors=errors, newline=newline)
+
+        prepare = review_page.prepare_review_questions
+        build = review_page.build_snapshot
+        assemble = review_page.assemble_snapshot
+        prepared_reads: dict[Path, int] = {}
+        replace_before_assembly = False
+
+        def refresh_listing(path: Path, text: str) -> None:
+            change_review._write_review_table(path, text)  # pyright: ignore[reportPrivateUsage]
+
+        def measure_build(root: Path, *, prepared: review_page.PreparedReviewQuestions) -> review_page.ReviewSnapshot:
+            prepared_reads.update(measured)
+            if replace_before_assembly:
+                refresh_listing(listing, large_list.replace('History ', 'Earlier '))
+                measured.update(prepared_reads)
+            return build(root, prepared=prepared)
+
+        with (patch.object(Path, 'open', open_file), patch.object(review_page, 'build_snapshot', measure_build)):
+            cache = review_page.ReviewSnapshotCache(self.root, interval=TEST_HANG_GUARD_SECS, start_worker=False)
+            try:
+                cache.start()
+                for revision in ('cold', 'warm', 'stale index', 'changed after preparation'):
+                    with self.subTest(revision=revision):
+                        if revision == 'stale index':
+                            with listing.open('a') as stream:
+                                _ = stream.write('\n')
+                        if revision != 'cold':
+                            replace_before_assembly = revision == 'changed after preparation'
+                            measured.update(dict.fromkeys(paths, 0))
+                            cache.invalidate()
+                            cache.synchronize()
+                        snapshot = cache.get()
+                        self.assertTrue(original_keys <= snapshot.records.keys())
+                        self.assertNotIn(removed_key, snapshot.records)
+                        self.assertNotIn(f'proposal/{closed}', snapshot.records)
+                        self.assertIn(b'data-review-form', snapshot.body('page-owner/C1'))
+                        self.assertIn(key.encode(), snapshot.index_response())
+                        self.assertEqual(snapshot.records[f'efficiency/{ledger}/201'].title, 'Current check')
+                        self.assertEqual(snapshot.notices, ())
+                        self.assertTrue(index.is_file())
+                        if revision in ('cold', 'stale index'):
+                            self.assertEqual(prepared_reads[listing], listing.stat().st_size)
+                        if revision == 'cold':
+                            self.assertGreaterEqual(prepared_reads[question], question.stat().st_size)
+                        if revision == 'warm':
+                            for path, count in measured.items():
+                                with self.subTest(path=path.name):
+                                    self.assertLess(count, path.stat().st_size // 2)
+                        self.assertLess(measured[listing] - prepared_reads[listing], listing.stat().st_size // 2)
+            finally:
+                cache.close()
+            before, heading, history = listing.read_text().partition(change_review.REVIEWED)
+            pending_columns = next(line for line in before.splitlines() if line.startswith('| # |'))
+            pending_fields = pending_columns.strip('|').split('|')
+            unrelated = {'#': 'C2000', 'Change': padding}
+            pending_row = '| ' + ' | '.join(unrelated.get(column.strip(), '') for column in pending_fields) + ' |'
+            refresh_listing(listing, f'{before.rstrip()}\n{pending_row}\n\n{heading}{history}')
+            measured[listing] = 0
+            linked = review_page.read_linked_changes(self.root, {'page-owner/C1001'}, snapshot.members, zone=snapshot.zone)
+            self.assertEqual(linked['page-owner/C1001'].state, review_items.ReviewState.DONE)
+            self.assertTrue(linked['page-owner/C1001'].title.startswith('Earlier '))
+            self.assertLess(measured[listing], len(pending_row.encode()) // 2)
+
+        def replace_failed_source(root: Path, prepared: review_page.PreparedReviewQuestions) -> review_page.ReviewSnapshot:
+            if listing.read_bytes() == b'\xff':
+                refresh_listing(listing, content)
+            return assemble(root, prepared)
+
+        _ = listing.write_bytes(b'\xff')
+        prepared = prepare(self.root)
+        with patch.object(review_page, 'assemble_snapshot', replace_failed_source):
+            snapshot = review_page.build_snapshot(self.root, prepared=prepared)
+        self.assertIn('page-owner/C1', snapshot.records)
+        self.assertEqual(snapshot.notices, ())
+
+    def test_snapshot_keeps_the_unreadable_notice_for_a_damaged_question_body(self) -> None:
+        key = self.question()
+        path = self.question_path(key)
+        self.assertIn(key, review_page.build_snapshot(self.root).records)
+        with path.open('ab') as stream:
+            _ = stream.write(b'\n' + b'Valid body text. ' * 6000 + b'\xff')
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertNotIn(key, snapshot.records)
+        self.assertIn(f'Could not load {path}.', snapshot.notices)
 
     def test_snapshot_stamps_each_input_without_a_record_stamp(self) -> None:
         change = next(item for item in review_items.read(self.root) if isinstance(item.source, review_items.ChangeSource))

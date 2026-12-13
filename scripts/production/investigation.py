@@ -332,10 +332,16 @@ def review_owner(path: Path) -> staff.StaffId:
     return staff.StaffId(parts[0])
 
 
-def read_review_record(path: Path) -> Investigation:
+class InvestigationRead(Enum):
+    FROM_DISK = 'Read the Investigation from disk.'
+
+
+def read_review_record(path: Path, *, content: record_store.RecordText | InvestigationRead = InvestigationRead.FROM_DISK
+                       ) -> Investigation:
     store = _store(review_owner(path))
-    identity = store.field(path.stem, "id", path=path)
-    return _load(store, identity, path)
+    identity = (content.fields['id'] if isinstance(content, record_store.RecordText)
+                else store.field(path.stem, 'id', path=path))
+    return _load(store, identity, path, content=content)
 
 
 def open_review_investigations(owner: staff.StaffId) -> Iterator[tuple[Path, Investigation]]:
@@ -359,10 +365,12 @@ def find_review_submission(owner: staff.StaffId, kind: InvestigationKind, reques
     return None
 
 
-def _load(store: Investigations, identity: str, path: Path, *, sources: list[Path] | None = None) -> Investigation:
+def _load(store: Investigations, identity: str, path: Path, *, sources: list[Path] | None = None,
+          content: record_store.RecordText | InvestigationRead = InvestigationRead.FROM_DISK) -> Investigation:
     if not store.valid_id(identity):
         raise InvestigationError(f"{identity}: invalid investigation ID")
-    fields, body = store.read(identity, sources=sources, path=path)
+    fields, body = (content if isinstance(content, record_store.RecordText)
+                    else store.read(identity, sources=sources, path=path))
     try:
         submission = new_item_dialog.decode_submission(fields.get("review_submission", ""))
         kind = InvestigationKind(fields.get("kind", "investigation"))

@@ -9,7 +9,9 @@ import json
 import re
 import sys
 import zlib
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from enum import Enum, StrEnum
@@ -769,7 +771,11 @@ def read_evidence(value: object, limits: PageDataLimits | None = None) -> Eviden
         case "none":
             return NoEvidence()
         case "page-data":
-            limits = limits if limits is not None else _page_data_limits(conf.read("review_links").whole_upper_bound)
+            if limits is None:
+                settings = _submission_settings.get(None)
+                if settings is None:
+                    settings = conf.read("review_links")
+                limits = _page_data_limits(settings.whole_upper_bound)
             rows = tuple(_page_cells(row) for row in _entries(data.get("rows"), "Page rows", limits.rows))
             sections = tuple(
                 PageDataSection(_text(section.get("label"), "Page section", 240), _page_cells(section.get("columns")),
@@ -1061,11 +1067,31 @@ def _read_capture_intent(value: object) -> DeferredCaptureIntent:
     return DeferredCaptureIntent(key, draft, request)
 
 
+_submission_settings: ContextVar[conf.ConfigRead] = ContextVar("saved_submission_settings")
+
+
+@contextmanager
+def saved_submission_settings(settings: conf.ConfigRead) -> Generator[None]:
+    """Use one set of validation settings for a batch of saved submissions."""
+    scope = _submission_settings.set(settings)
+    try:
+        yield
+    finally:
+        _submission_settings.reset(scope)
+
+
+def _saved_submission_upper_bound(key: str) -> int:
+    settings = _submission_settings.get(None)
+    if settings is None:
+        settings = conf.read("review_links")
+    return settings.whole_upper_bound(key)
+
+
 def read_submission(value: object) -> ReviewSubmission:
     row = _mapping(value, "Review submission")
     image_rows = row.get("images")
     image_entries = () if image_rows in ((), []) else _entries(
-        image_rows, "Image references", conf.read("review_links").whole_upper_bound("new_item.max_images"))
+        image_rows, "Image references", _saved_submission_upper_bound("new_item.max_images"))
     images = tuple(read_image_reference(image) for image in image_entries)
     image_ids = {image.id for image in images}
     image_digests: list[tuple[str, str]] = []
@@ -1079,7 +1105,7 @@ def read_submission(value: object) -> ReviewSubmission:
     revision = read_reply_wait_revision(row)
     page_state: BugPageState | NoBugPageState = NoBugPageState()
     if row.get("page_state") is not None:
-        url_chars = conf.read("review_links").whole_upper_bound("new_item.max_page_url_chars")
+        url_chars = _saved_submission_upper_bound("new_item.max_page_url_chars")
         page_state = read_bug_page_state(row["page_state"], url_chars) or NoBugPageState()
     return ReviewSubmission(
         read_request_id(row.get("request_id")), _text(row.get("request_digest"), "Request digest", 64),

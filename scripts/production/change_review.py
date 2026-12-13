@@ -50,10 +50,10 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from enum import Enum, StrEnum
-from functools import cache, cached_property
+from functools import cache, cached_property, lru_cache
 from hashlib import sha256
 from importlib import import_module
-from itertools import combinations
+from itertools import accumulate, combinations
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, Protocol, TypedDict, TypeVar, cast
@@ -833,16 +833,17 @@ def visible(commits: list[Commit]) -> list[Visible]:
 
 
 def _line_value(doc: Path, *, sources: list[Path] | None = None,
-                lines: list[str] | None = None) -> str | None:
+                lines: Iterable[str] | None = None) -> str | None:
     """The path the doc's Change review line names: its first `quoted` part, else the words before
     any ` — ` note. None when the doc has no line."""
     if sources is not None:
         sources.append(doc)
-    for line in doc.read_text(encoding="utf-8").splitlines() if lines is None else lines:
-        if line.startswith(LIST_HEADER):
-            value = line.removeprefix(LIST_HEADER).strip()
-            quoted = re.match(r"`([^`]+)`", value)
-            return quoted.group(1).strip() if quoted else value.split(" — ")[0].strip()
+    with doc.open(encoding='utf-8') if lines is None else nullcontext(lines) as source:
+        for line in source:
+            if line.startswith(LIST_HEADER):
+                value = line.removeprefix(LIST_HEADER).strip()
+                quoted = re.match(r"`([^`]+)`", value)
+                return quoted.group(1).strip() if quoted else value.split(" — ")[0].strip()
     return None
 
 
@@ -857,17 +858,11 @@ class NoPublicationList(NamedTuple):
 def list_path(doc: Path, *,
               record: staff.StaffSnapshot | None = None, sources: list[Path] | None = None) -> Path | None:
     """Read the document and resolve its review list."""
-    try:
-        lines = doc.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeError):
-        if sources is not None:
-            sources.append(doc)
-        raise
-    result = list_path_from_lines(doc, lines, record=record, sources=sources)
+    result = list_path_from_lines(doc, None, record=record, sources=sources)
     return result.path if isinstance(result, ResolvedPublicationList) else None
 
 
-def list_path_from_lines(doc: Path, lines: list[str], *,
+def list_path_from_lines(doc: Path, lines: Iterable[str] | None, *,
                          record: staff.StaffSnapshot | None = None,
                          sources: list[Path] | None = None) -> ResolvedPublicationList | NoPublicationList:
     """Resolve the root showrunner's review list from the document lines.
@@ -1102,6 +1097,17 @@ class _ReadinessCommits:
 
 def _write_review_table(path: Path, text: str) -> None:
     write_text_atomic(path, text)
+    _refresh_reviewed_ranges(path)
+
+
+def _refresh_reviewed_ranges(path: Path) -> None:
+    # Prepare the offsets on the writer path so the next Review rebuild can skip history.
+    try:
+        with path.open("rb") as source:
+            stamp = record_store.stat_stamp(os.fstat(source.fileno()))
+            _ = _index_reviewed_ranges(path, source.read(), stamp)
+    except (OSError, UnicodeError, ChangeReviewError):
+        pass
 
 
 def _review_path_record(path: Path) -> Path:
@@ -1685,6 +1691,9 @@ def _publish_review_files(updates: Mapping[Path, bytes | None], source: Path) ->
             for parent in dict.fromkeys(path.parent for path in changed):
                 sync_folder(parent)
             yield
+            for path in replacements:
+                if path.name.startswith(PREFIX) and path.suffix == '.md':
+                    _refresh_reviewed_ranges(path)
         except BaseException as error:
             failures: list[str] = []
             for path in reversed(changed):
@@ -2211,7 +2220,7 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
             publication.path.parent.mkdir(parents=True, exist_ok=True)
             write_bytes_atomic(publication.path, json.dumps(journal).encode(), mode=0o600)
         try:
-            write_text_atomic(path, text)
+            _write_review_table(path, text)
         except AtomicDurabilityUnconfirmed as error:
             visible = [WrittenReviewRow(path, row) for row in [*filled, *pending_rows]]
             raise ReviewListDurabilityUnconfirmed(path, visible, error) from error
@@ -2380,11 +2389,11 @@ def _bind_written_items(path: Path, text: str, rows: list[str], production: Path
     return _PublishedItemBindings([linked.get(row_id(row), row) for row in rows], not errors, warnings)
 
 
-def image_path(identity: str) -> str:
+def image_path(identity: str, *, root: Path | None = None) -> str:
     """Return the public path of a change row's image, or an empty string."""
     if not identity:
         return ""
-    return image_store.change_image(change_routing.review_root(), identity)
+    return image_store.change_image(change_routing.review_root() if root is None else root, identity)
 
 
 def _require_row_image(identity: str, row: str) -> None:
@@ -5309,6 +5318,7 @@ def move_producer(previous: staff.StaffId, owner: staff.StaffId, *, write: bool)
             try:
                 for path, lines in updates.items():
                     write_bytes_atomic(path, "".join(lines).encode("utf-8"))
+                    _refresh_reviewed_ranges(path)
                     published.append(path)
             finally:
                 if published:
@@ -5344,11 +5354,215 @@ class ReviewListSnapshot:
     owner_rows: list[dict[str, str]] = field(default_factory=list)
 
 
+class ReviewedRowRange(NamedTuple):
+    first: int
+    end: int
+    identity: str
+    active: bool
+
+
+class ReviewedRanges(NamedTuple):
+    prefix_end: int
+    rows: tuple[ReviewedRowRange, ...]
+    pending: tuple[ReviewedRowRange, ...]
+
+
+ALL_REVIEW_ROWS: frozenset[str] = frozenset()
+
+
+def _reviewed_ranges_path(path: Path) -> Path:
+    name = sha256(os.fsencode(path.resolve())).hexdigest()
+    return record_store.state_root() / 'counts' / 'change-review-ranges-v2' / f'{name}.json'
+
+
+class ReviewedIndexStatus(Enum):
+    MISSING = "no index for this list"
+    STALE = "index for an older revision"
+    INVALID = "unreadable or malformed index"
+
+
+class PreparedReviewedList(NamedTuple):
+    revision: record_store.FileStamp
+    ranges: ReviewedRanges | Exception
+
+
+type PreparedReviewedRanges = dict[Path, PreparedReviewedList]
+_prepared_reviewed_ranges: ContextVar[PreparedReviewedRanges] = ContextVar('prepared_reviewed_ranges')
+
+
+@lru_cache(maxsize=128)
+def _prepare_reviewed_ranges(path: Path, stamp: record_store.FileStamp) -> ReviewedRanges:
+    ranges = _saved_reviewed_ranges(path, stamp)
+    if isinstance(ranges, ReviewedRanges):
+        return ranges
+    with path.open('rb') as source:
+        data = source.read()
+        if record_store.stat_stamp(os.fstat(source.fileno())) != stamp or record_store.file_stamp(path) != stamp:
+            raise record_store.ReviewSourceRevisionChanged(f'The Change Review list changed during indexing: {path}')
+        return _index_reviewed_ranges(path, data, stamp)
+
+
+def prepare_reviewed_ranges(paths: Iterable[Path]) -> PreparedReviewedRanges:
+    """Prepare the row positions or read failure for each list revision."""
+    prepared: PreparedReviewedRanges = {}
+    for path in paths:
+        stamp = record_store.MISSING_STAMP
+        try:
+            stamp = record_store.file_stamp(path)
+            if stamp != record_store.MISSING_STAMP:
+                prepared[path] = PreparedReviewedList(stamp, _prepare_reviewed_ranges(path, stamp))
+        except record_store.ReviewSourceRevisionChanged:
+            raise
+        except (OSError, UnicodeError, ChangeReviewError) as error:
+            if isinstance(error, FileNotFoundError) and stamp != record_store.MISSING_STAMP:
+                raise record_store.ReviewSourceRevisionChanged(str(path)) from error
+            prepared[path] = PreparedReviewedList(stamp, error)
+    return prepared
+
+
+@contextmanager
+def supplied_reviewed_ranges(prepared: PreparedReviewedRanges) -> Generator[None]:
+    token = _prepared_reviewed_ranges.set(prepared)
+    try:
+        yield
+    finally:
+        _prepared_reviewed_ranges.reset(token)
+
+
+def _saved_reviewed_ranges(path: Path, stamp: record_store.FileStamp) -> ReviewedRanges | ReviewedIndexStatus:
+    try:
+        saved = cast(object, json.loads(_reviewed_ranges_path(path).read_bytes()))
+    except FileNotFoundError:
+        return ReviewedIndexStatus.MISSING
+    except (OSError, ValueError, RecursionError):
+        return ReviewedIndexStatus.INVALID
+    if not isinstance(saved, list):
+        return ReviewedIndexStatus.INVALID
+    index = cast(list[object], saved)
+    if len(index) != 4:
+        return ReviewedIndexStatus.INVALID
+    recorded, prefix_end, rows, pending = index
+    size = stamp[3]
+    if not isinstance(recorded, list):
+        return ReviewedIndexStatus.INVALID
+    revision = cast(list[object], recorded)
+    if len(revision) != len(stamp) or any(type(value) is not int for value in revision):
+        return ReviewedIndexStatus.INVALID
+    if revision != list(stamp):
+        return ReviewedIndexStatus.STALE
+    if not isinstance(prefix_end, int) or not 0 <= prefix_end <= size:
+        return ReviewedIndexStatus.INVALID
+    reviewed_ranges = _read_row_ranges(rows, prefix_end, size)
+    pending_ranges = _read_row_ranges(pending, 0, prefix_end)
+    if isinstance(reviewed_ranges, ReviewedIndexStatus) or isinstance(pending_ranges, ReviewedIndexStatus):
+        return ReviewedIndexStatus.INVALID
+    return ReviewedRanges(prefix_end, reviewed_ranges, pending_ranges)
+
+
+def _read_row_ranges(rows: object, previous: int, size: int) -> tuple[ReviewedRowRange, ...] | ReviewedIndexStatus:
+    if not isinstance(rows, list):
+        return ReviewedIndexStatus.INVALID
+    result: list[ReviewedRowRange] = []
+    for row in cast(list[object], rows):
+        if not isinstance(row, list):
+            return ReviewedIndexStatus.INVALID
+        fields = cast(list[object], row)
+        if len(fields) != 4:
+            return ReviewedIndexStatus.INVALID
+        first, end, identity, active = fields
+        if (not isinstance(first, int) or not isinstance(end, int) or not previous <= first < end <= size
+                or not isinstance(identity, str) or not isinstance(active, bool)):
+            return ReviewedIndexStatus.INVALID
+        result.append(ReviewedRowRange(first, end, identity, active))
+        previous = end
+    return tuple(result)
+
+
+def _index_reviewed_ranges(path: Path, data: bytes, stamp: record_store.FileStamp) -> ReviewedRanges:
+    """Index row positions without storing the row contents."""
+    raw = data.splitlines(keepends=True)
+    lines = [line.decode('utf-8') for line in raw]
+    offsets = list(accumulate(map(len, raw), initial=0))
+    prefix_end = len(data)
+    reviewed: tuple[ReviewedRowRange, ...] = ()
+    if any(line.strip() == REVIEWED for line in lines):
+        columns, first, end = _table(path, lines, REVIEWED)
+        prefix_end = offsets[first]
+        reviewed = _table_row_ranges(lines, offsets, columns, first, end)
+    columns, first, end = _table(path, lines, SECTION)
+    pending = _table_row_ranges(lines, offsets, columns, first, end) if offsets[end] <= prefix_end else ()
+    ranges = ReviewedRanges(prefix_end, reviewed, pending)
+    if stamp[3] == len(data) and record_store.file_stamp(path) == stamp:
+        try:
+            write_bytes_atomic(_reviewed_ranges_path(path), json.dumps((stamp, *ranges)).encode(), mode=0o600)
+        except OSError:
+            pass
+    return ranges
+
+
+def _table_row_ranges(lines: list[str], offsets: list[int], columns: list[str],
+                      first: int, end: int) -> tuple[ReviewedRowRange, ...]:
+    result: list[ReviewedRowRange] = []
+    verdict = columns.index('Verdict') if 'Verdict' in columns else len(columns)
+    for index in range(first, end):
+        cells = _table_cells(lines[index], columns)
+        identity = _plain(cells[0]) if len(cells) == len(columns) else ''
+        has_verdict = verdict < len(cells) and bool(_plain(cells[verdict]))
+        result.append(ReviewedRowRange(offsets[index], offsets[index + 1], identity, not identity or not has_verdict))
+    return tuple(result)
+
+
+def _listed_review_text(path: Path, *, include_reviewed: bool, selected_rows: frozenset[str]) -> str:
+    """Read To review and the requested ranges of Reviewed."""
+    prepared = _prepared_reviewed_ranges.get(None)
+    try:
+        source = path.open('rb', buffering=0)
+    except FileNotFoundError:
+        if prepared is not None and path in prepared:
+            raise record_store.ReviewSourceRevisionChanged(str(path)) from None
+        return BODY
+    with source:
+        stamp = record_store.stat_stamp(os.fstat(source.fileno()))
+        if prepared is None:
+            ranges = _prepare_reviewed_ranges(path, stamp)
+        else:
+            saved = prepared.get(path)
+            if saved is None or saved.revision != stamp:
+                raise record_store.ReviewSourceRevisionChanged(str(path))
+            if isinstance(saved.ranges, Exception):
+                raise saved.ranges
+            ranges = saved.ranges
+        parts: list[bytes] = []
+        offset = 0
+        if selected_rows:
+            for row in ranges.pending:
+                if row.identity and row.identity not in selected_rows:
+                    parts.append(source.read(row.first - offset))
+                    offset = source.seek(row.end)
+        parts.append(source.read(ranges.prefix_end - offset))
+        for row in ranges.rows:
+            if _include_reviewed_range(row, include_reviewed, selected_rows):
+                _ = source.seek(row.first)
+                parts.append(source.read(row.end - row.first))
+        if record_store.stat_stamp(os.fstat(source.fileno())) != stamp or record_store.file_stamp(path) != stamp:
+            raise record_store.ReviewSourceRevisionChanged(str(path))
+    return b''.join(parts).decode('utf-8').replace('\r\n', '\n').replace('\r', '\n')
+
+
+def _include_reviewed_range(row: ReviewedRowRange, include_reviewed: bool, selected_rows: frozenset[str]) -> bool:
+    if not row.identity:
+        return True
+    return (not selected_rows or row.identity in selected_rows) if include_reviewed else row.active
+
+
 def review_snapshot(path: Path, *, include_reviewed: bool = True, collect_owners: bool = False,
-                    skipped_row: Callable[[str, ChangeReviewError], None] | None = None) -> ReviewListSnapshot:
+                    skipped_row: Callable[[str, ChangeReviewError], None] | None = None,
+                    selected_rows: frozenset[str] = ALL_REVIEW_ROWS) -> ReviewListSnapshot:
     """Read selected tables and retain only owner fields from excluded history."""
     owner_rows: list[dict[str, str]] = []
-    if include_reviewed or not path.exists():
+    if not collect_owners and (not include_reviewed or selected_rows):
+        text = _listed_review_text(path, include_reviewed=include_reviewed, selected_rows=selected_rows)
+    elif include_reviewed or not path.exists():
         text = read(path)
     else:
         lines: list[str] = []
@@ -7273,7 +7487,7 @@ def batch(file: Path) -> list[str]:
             except (ChangeReviewError, OSError, ValueError) as error:
                 raise ChangeReviewError(f"batch item {index}: {error}") from error
         for path, lines in changed.items():
-            write_text_atomic(path, "".join(lines))
+            _write_review_table(path, "".join(lines))
         owners: dict[str, int] = {}
         for item in items:
             owner = _owner(item.path)

@@ -469,7 +469,8 @@ def _refusal_answer_deliveries(questions: Mapping[Path, update_registration.Ques
 
 
 def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
-                           unavailable: list[UnavailableSource], status: DeliveryStatus | None) -> list[ForYouRow]:
+                           unavailable: list[UnavailableSource], status: DeliveryStatus | None, *,
+                           question_headers_only: bool = False) -> list[ForYouRow]:
     from scripts.production import the_list
 
     rows: list[ForYouRow] = []
@@ -477,7 +478,9 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
     now = the_list.now()
     for path in _refusal_question_paths(sources, unavailable):
         try:
-            question = update_registration.read_question_record(path, path.parent.parent.name)
+            owner = path.parent.parent.name
+            question = (update_registration.read_question_record(path, owner, index_only=True)
+                        if question_headers_only else update_registration.read_question_record(path, owner))
         except (OSError, ValueError, update_registration.RegistrationFailure) as error:
             unavailable.append(UnavailableSource(f"refusal question {path.name}", str(error), partial=True))
             continue
@@ -732,6 +735,7 @@ def read(config: Path | None = None, *,
          skipped_action: Callable[[Path, Exception], None] | None = None, for_console: bool = False,
          delivery_status: DeliveryStatus | None = None,
          read_only: bool = False,
+         question_headers_only: bool = False,
          ) -> ForYouSnapshot:
     """Read both stores and the comparison cache."""
     config = conf.path(rebuild_row.DEFAULT_CONFIG) if config is None else config
@@ -779,7 +783,8 @@ def read(config: Path | None = None, *,
     rows = [action_row(record, names.get(record.requested_by, record.requested_by)) for record in records]
     sources: list[Path] = []
     refusal_failures: list[UnavailableSource] = []
-    refusal_rows = _refusal_question_rows(names, sources, refusal_failures, delivery_status)
+    refusal_rows = _refusal_question_rows(names, sources, refusal_failures, delivery_status,
+                                         question_headers_only=question_headers_only)
     unavailable.extend(refusal_failures)
     if watch is not None:
         for path in sources:

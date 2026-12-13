@@ -28,7 +28,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, fields as data_fields, replace
 from datetime import UTC, date, datetime, time, timedelta, timezone, tzinfo
 from enum import Enum, StrEnum
-from functools import cache, partial
+from functools import cache, cached_property, partial
 from heapq import merge
 from importlib import import_module
 from itertools import chain, dropwhile, islice, takewhile
@@ -3541,6 +3541,13 @@ class ScannedListRow:
         return investigation.ListDestination(self.keeper, self.item.number)
 
 
+@dataclass(frozen=True)
+class ListReviewRow(ScannedListRow):
+    """Keep a List row and the Question link saved when it was added."""
+
+    original_question: str
+
+
 def display_list_records(*, include_closed: bool, sources: list[Path] | None = None,
                          aliases: dict[Path, list[staff.StaffId]] | None = None,
                          on_read_error: Callable[[Path, Exception], None] | None = None,
@@ -4046,6 +4053,92 @@ def list_projections(*, require_root: bool = False, sources: record_store.Record
     return _scan_projections(sources=sources, aliases=aliases, source_stamps=source_stamps)
 
 
+def display_list_review_rows(*, sources: list[Path], aliases: dict[Path, list[staff.StaffId]],
+                             on_read_error: Callable[[Path, Exception], None]) -> list[ListReviewRow]:
+    """Read Review links from the current List projections."""
+    zone = _kept_zone()
+    allowance = _projection_allowance_stamp()
+    sources.append(conf.path("the_list"))
+
+    def read_folder(keeper: staff.StaffId) -> list[ListReviewRow]:
+        store = _store(keeper)
+        physical = record_store.folder_identity(store.folder())
+
+        def read(identity: str) -> ListReviewRow | None:
+            path = physical / f"{identity}.md"
+            try:
+                if zone is not None:
+                    row, pending = _read_list_projection(store, path, allowance, zone.key, None)
+                    if isinstance(row, ListProjection) and not pending:
+                        return ListReviewRow(keeper, row.studio.display, row.studio.facts["question_review_key"])
+                item = _load(store, identity, zone)
+            except (OSError, ListError) as error:
+                on_read_error(store.folder() / path.name, error)
+                if isinstance(error, ListError):
+                    raise
+                return None
+            return ListReviewRow(keeper, item, original_question_link(item))
+
+        return sorted((row for row in store.records(read, sources=sources) if row is not None),
+                      key=lambda row: row.item.number)
+
+    return _display_list_folders(read_folder, sources=sources, aliases=aliases, on_read_error=on_read_error)
+
+
+@dataclass(frozen=True)
+class ReviewHandoffRow(ScannedListRow):
+    """Keep the revision that supplied the report and exchange fields."""
+
+    revision: record_store.FileStamp
+
+
+def read_review_handoff(keeper: staff.StaffId, identity: str, zone: ZoneInfo, *,
+                        exchange_keys: Collection[str] = (), sources: list[Path] | None = None) -> ReviewHandoffRow:
+    """Read exact exchange words only when a Review key needs them."""
+    store = _store(keeper)
+    saved = store.path(identity)
+    if sources is not None:
+        sources.append(saved)
+        sources.append(conf.path("the_list"))
+    path = record_store.folder_identity(saved.parent) / saved.name
+    stamps: dict[Path, record_store.FileStamp] = {}
+    projection, pending = _read_list_projection(store, path, _projection_allowance_stamp(), zone.key, stamps)
+    if not pending and isinstance(projection, ListProjection):
+        revision = stamps[path]
+        item = projection.studio.display
+        if all(exchange.source_key not in exchange_keys for exchange in item.filed_exchanges):
+            descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                if record_store.stat_stamp(os.fstat(descriptor)) != revision:
+                    raise record_store.ReviewSourceRevisionChanged(str(saved))
+            finally:
+                os.close(descriptor)
+            return ReviewHandoffRow(keeper, replace(item, filed_exchanges=()), revision)
+        if (exchanges := _read_current_exchanges(path, revision, exchange_keys)) is not None:
+            return ReviewHandoffRow(keeper, replace(item, filed_exchanges=exchanges), revision)
+    revision = record_store.file_stamp(saved)
+    item = _load(store, identity, zone, sources=sources)
+    if record_store.file_stamp(saved) != revision:
+        raise record_store.ReviewSourceRevisionChanged(str(saved))
+    report = item.report
+    if isinstance(report, ListReport):
+        report = replace(report, words="-")
+    exchanges = tuple(exchange for exchange in item.filed_exchanges if exchange.source_key in exchange_keys)
+    return ReviewHandoffRow(keeper, replace(item, report=report, filed_exchanges=exchanges), revision)
+
+
+def _read_current_exchanges(path: Path, revision: record_store.FileStamp, keys: Collection[str]
+                            ) -> tuple[list_exchange.FiledExchange, ...] | None:
+    with path.open(encoding="utf-8", newline="\n") as stream:
+        if record_store.stat_stamp(os.fstat(stream.fileno())) != revision:
+            return None
+        fields = issues.numbered_header_fields(issues.read_numbered_header(stream))
+        exchanges = list_exchange.decode(fields["filed_exchanges"].text)
+        if record_store.stat_stamp(os.fstat(stream.fileno())) != revision or record_store.file_stamp(path) != revision:
+            return None
+    return tuple(exchange for exchange in exchanges if exchange.source_key in keys)
+
+
 def list_record_keys() -> frozenset[str]:
     """Check current List names without reading any records or projections."""
     if not record_store.saved_path_exists(record_store.state_root()):
@@ -4315,6 +4408,40 @@ def handoff_list_records(keys: Collection[str], *, sources: list[Path] | None = 
     The status line reads and watches the one index file, not every List row (List 391).
     on_read_error gets each failed path, its error, and its match in the index that selected the row.
     """
+    return _handoff_list_records(keys, lambda keeper, identity: ScannedListRow(
+        keeper, load(keeper, identity, sources=sources)), sources=sources, on_read_error=on_read_error)
+
+
+class ReviewHandoffIndex:
+    """Give all Review lookups in one snapshot the same handoff index."""
+
+    @cached_property
+    def _current(self) -> tuple[HandoffIndex, tuple[tuple[Path, Exception, SavedHandoffMatch], ...]]:
+        failures: list[tuple[Path, Exception, SavedHandoffMatch]] = []
+        index = _current_handoff_index(lambda path, error, match: failures.append((path, error, match)))
+        return index, tuple(failures)
+
+    def read(self, on_read_error: HandoffReadErrorHandler) -> HandoffIndex:
+        index, failures = self._current
+        for path, error, match in failures:
+            on_read_error(path, error, match)
+        return index
+
+
+def review_handoff_list_records(keys: Collection[str], exchange_keys: Collection[str], zone: ZoneInfo, *,
+                                sources: list[Path] | None,
+                                on_read_error: HandoffReadErrorHandler,
+                                index: ReviewHandoffIndex) -> list[ReviewHandoffRow]:
+    return _handoff_list_records(keys, lambda keeper, identity: read_review_handoff(
+        keeper, identity, zone, exchange_keys=exchange_keys, sources=sources),
+        sources=sources, on_read_error=on_read_error, read_index=index.read)
+
+
+def _handoff_list_records[T: ScannedListRow](keys: Collection[str], read_row: Callable[[staff.StaffId, str], T], *,
+                                           sources: list[Path] | None,
+                                           on_read_error: HandoffReadErrorHandler | None,
+                                           read_index: Callable[[HandoffReadErrorHandler], HandoffIndex]
+                                           = _current_handoff_index) -> list[T]:
     if sources is not None:
         sources.append(handoff_index_path())
     if not record_store.saved_path_exists(record_store.state_root()):
@@ -4325,15 +4452,17 @@ def handoff_list_records(keys: Collection[str], *, sources: list[Path] | None = 
             on_read_error(path, error, match)
 
     wanted = set(keys)
-    found: list[ScannedListRow] = []
+    found: list[T] = []
     failures: list[tuple[Path, Exception]] = []
-    index = _current_handoff_index(report_read_error)
+    index = read_index(report_read_error)
     for row in index["rows"].values():
         if wanted.isdisjoint(row["exchange_keys"]) and wanted.isdisjoint(row["report_keys"]):
             continue
         keeper = staff.StaffId(row["keeper"])
         try:
-            found.append(ScannedListRow(keeper, load(keeper, row["id"], sources=sources)))
+            found.append(read_row(keeper, row["id"]))
+        except record_store.ReviewSourceRevisionChanged:
+            raise
         except (OSError, ListError) as error:
             failures.append((folder(keeper) / f"{row['id']}.md", error))
             print(f"List item {keeper}/{row['id']}: {error}", file=sys.stderr)
