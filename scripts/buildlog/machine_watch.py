@@ -243,11 +243,12 @@ def launch_evidence() -> NoLaunchEvidence | LaunchesWorking | LaunchesRefused:
     Only the rows from the newest good launch on decide the evidence. A fallback row counts only when no row anywhere
     requested its attempt, and a request row can come before that launch, so the index names the requested attempts.
     A read of every row took 256 MB and 2 s each minute on natedev (List 2734, Dec 13).
+    The reader checks only the index rows from the newest launch on, so a pass reads about 1 MB.
     """
     from scripts.aws_target import aws_page, ledger
     from scripts.build_targets.target_config import ssh_target_state_directory
 
-    history = ledger.GateSpendingReader(ssh_target_state_directory("aws")).read_launch_history()
+    history = ledger.GateSpendingReader(ssh_target_state_directory("aws")).read_recent_launch_history()
     newest = history.newest_launch_at()
     rows = [row for _, row in history.window(-math.inf if newest is None else newest, math.inf)]
     fallbacks = {attempt for row in rows if row.get("result") == "fallback" and isinstance(attempt := row.get("attempt"), str)}

@@ -6796,6 +6796,30 @@ class SpotPriceEvidenceTests(CostFixture):
             self.assertEqual(set(self.state.rglob('*')), paths)
             self.assertEqual(database.read_bytes(), damaged)
 
+    def test_recent_launch_reader_checks_only_the_rows_from_the_newest_launch(self) -> None:
+        path = ledger.CostLedger(self.state).launch_history_path
+        index_path = path.with_suffix('.index.sqlite')
+        old = {'time': 10, 'attempt': 'old', 'result': 'launched'}
+        newest = {'time': 20, 'attempt': 'new', 'result': 'launched'}
+        refused = {'time': 30, 'attempt': 'next', 'result': 'refused'}
+        for row in (old, newest, refused):
+            store.append_line(path, row)
+        _ = ledger.GateSpendingReader(self.state).read_ranking_launch_history(60, lambda: 30)
+        database = index_path.resolve()
+
+        def damage(position: int) -> None:
+            with closing(sqlite3.connect(database)) as connection, connection:
+                _ = connection.execute('UPDATE rows SET seal = seal + 1 WHERE position = ?', (position,))
+
+        damage(0)
+        recent = ledger.GateSpendingReader(self.state).read_recent_launch_history()
+        self.assertTrue(recent.reads_index(database))
+        self.assertEqual([row for _, row in recent.window(20, 30)], [newest, refused])
+        damage(2)
+        rebuilt = ledger.GateSpendingReader(self.state).read_recent_launch_history()
+        self.assertFalse(rebuilt.reads_index(database))
+        self.assertEqual(tuple(rebuilt.records), (old, newest, refused))
+
     def test_cap_pricing_publishes_index_updates_after_ledger_unlock(self) -> None:
         book = ledger.CostLedger(self.state)
         path = book.launch_history_path
