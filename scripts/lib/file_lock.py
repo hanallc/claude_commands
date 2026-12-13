@@ -46,12 +46,34 @@ def _inherited_fds() -> dict[str, int]:
     return _inherited
 
 
-def _open_for_lock(path: Path) -> TextIO:
-    """Open the path, or adopt the inherited descriptor that already holds its lock."""
+def _adopted(path: Path) -> int | None:
     inherited = _inherited_fds()
     if inherited and path.exists() and (descriptor := inherited.pop(device_key(path), None)) is not None:
-        return os.fdopen(descriptor, "a", encoding="utf-8")
-    return path.open("a", encoding="utf-8")
+        os.set_inheritable(descriptor, False)
+        return descriptor
+    return None
+
+
+def open_lock_file(path: Path) -> TextIO:
+    """Open the path, or adopt the inherited descriptor that already holds its lock."""
+    descriptor = _adopted(path)
+    return os.fdopen(descriptor, "a", encoding="utf-8") if descriptor is not None else path.open("a", encoding="utf-8")
+
+
+def open_lock_descriptor(path: Path, flags: int, mode: int) -> int:
+    """Open a raw lock descriptor, or adopt the inherited descriptor that already holds its lock."""
+    descriptor = _adopted(path)
+    return descriptor if descriptor is not None else os.open(path, flags, mode)
+
+
+@contextmanager
+def recorded(descriptor: int, path: Path) -> Generator[None]:
+    """Name a lock that the caller took with its own flock for HELD_FDS_ENV while the block runs."""
+    _held[descriptor] = path
+    try:
+        yield
+    finally:
+        _ = _held.pop(descriptor, None)
 
 
 def held_fds_value() -> str:
@@ -152,7 +174,7 @@ def take_exclusive(path: Path) -> ExclusiveLock | Literal[LockResult.BUSY]:
 def exclusive(path: Path, *, wait: bool = True) -> Generator[LockResult]:
     """Release an acquired lock when the operation ends."""
     deadline = _wait_deadline.get() if wait else None
-    with _open_for_lock(path) as stream:
+    with open_lock_file(path) as stream:
         try:
             if deadline is None:
                 fcntl.flock(stream.fileno(), fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
@@ -187,7 +209,7 @@ def _wait_until(descriptor: int, path: Path, deadline: float) -> None:
 def exclusive_within(path: Path, seconds: float) -> Generator[LockResult]:
     """Take the lock within `seconds`, or yield BUSY when a holder keeps it longer."""
     deadline = time.monotonic() + seconds
-    with _open_for_lock(path) as stream:
+    with open_lock_file(path) as stream:
         while True:
             try:
                 fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)

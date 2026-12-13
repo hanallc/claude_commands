@@ -88,7 +88,7 @@ from scripts.lib.process_start import Started, Unreadable, Zombie, process_start
 from scripts.copies import caller_env
 from scripts.herdr import pane_env
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
-from scripts.lib import build_folders, cancellation, conf, git_files, run_result, session_folder
+from scripts.lib import build_folders, cancellation, conf, file_lock, git_files, run_result, session_folder
 from scripts.lib.command_locks import COMMAND_LOCKS
 from scripts.lib.waiting_rows import matching_worktree_entries
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
@@ -1111,9 +1111,12 @@ def gate_operation_lock(repo: Path) -> Generator[int]:
     """Keep one operation lock file for each checkout."""
     directory = gate_run_directory(repo)
     directory.mkdir(parents=True, exist_ok=True)
-    descriptor = os.open(directory / "operation.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    path = directory / "operation.lock"
+    descriptor = file_lock.open_lock_descriptor(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
     try:
-        yield descriptor
+        # A gate that execs wait.sh keeps this descriptor; the resumed gate adopts it.
+        with file_lock.recorded(descriptor, path):
+            yield descriptor
     finally:
         os.close(descriptor)
 
@@ -3192,7 +3195,7 @@ def hold_checkout_code(mode: int) -> Generator[int]:
     from scripts.lib import waiting_rows
     lock_path = waiting_rows.journal_path().with_suffix(".lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a") as lock:
+    with file_lock.open_lock_file(lock_path) as lock, file_lock.recorded(lock.fileno(), lock_path):
         fcntl.flock(lock, mode)
         yield lock.fileno()
 
