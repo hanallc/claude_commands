@@ -11,6 +11,7 @@ from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_targets.target_config import CLOUD_GATE_OFF_REASON as CLOUD_GATE_OFF_REASON, MacSwitchCheck
 from scripts.mac_test.claim_state import ClaimScope, RepositoryScope
+from scripts.build_targets.target_config import AnyEligibleTarget, LocalRequired, StepRoute
 
 SubmittingSession = OwningSession | NoOwningSession
 
@@ -368,6 +369,8 @@ MacRunKind = Literal["shot", "install", "probe", "run"]
 CommandKind = StepCommandKind | MacRunKind
 STEP_COMMAND_KINDS: tuple[StepCommandKind, ...] = ("check", "lint", "doc", "test", "build", "example", "final")
 MAC_RUN_KINDS: tuple[MacRunKind, ...] = ("shot", "install", "probe", "run")
+# The command kind of a hand made run. The Mac takes it as a Mac run, and the guest line takes it as a gate step.
+HAND_MADE_KIND: MacRunKind = "run"
 
 
 @dataclass(frozen=True)
@@ -416,6 +419,8 @@ class PlacementConstraints:
     command_kind: CommandKind | CommandKindNotSent = CommandKindNotSent()
     cargo_folder: CargoFolder | NoCargoFolder = NoCargoFolder()
     hana_gpu_region: Pinned | Unpinned = UNPINNED
+    # The gate.py --box-type and --region pin (List 931): the run takes only AWS. The client sends it; the queue reads no argv (List 2760).
+    aws_only: GatePin = NO_PIN
 
 
 @dataclass(frozen=True)
@@ -528,6 +533,7 @@ class HostEvidenceKey:
     local_hold_owner: SubmittingOwner | NoLocalHoldOwner = NoLocalHoldOwner()
     command_kind: CommandKind | CommandKindNotSent = CommandKindNotSent()
     mac_switch_check: MacSwitchCheck = MacSwitchCheck.BEFORE_CLAIM
+    aws_only: GatePin = NO_PIN
 
 
 @dataclass(frozen=True)
@@ -702,3 +708,15 @@ def retry_decision(destination: PlacementDestination, reason: str | execution_id
 
 def copy_order(purpose: SpeculativeCopy, episode: str) -> tuple[float, str]:
     return purpose.call_started, episode
+
+
+def constrained_step_route(route: StepRoute, constraints: PlacementConstraints) -> StepRoute:
+    """Show the fixed local reason when every remote candidate is excluded."""
+    if not isinstance(route, AnyEligibleTarget):
+        return route
+    remote = tuple(candidate for candidate in constraints.candidates if candidate.destination.provider != "local")
+    if not remote or any(not isinstance(candidate.eligibility, FixedExclusion) for candidate in remote):
+        return route
+    reasons = dict.fromkeys(candidate.eligibility.reason for candidate in remote
+                            if isinstance(candidate.eligibility, FixedExclusion))
+    return LocalRequired("; ".join(reasons))

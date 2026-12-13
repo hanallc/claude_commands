@@ -12,6 +12,7 @@ from scripts.build_queue import admission_protocol as wire, admission_records as
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.build_targets import target_config
 
+from scripts.direct.verify_machine_pin_test_support import FIXTURE_PRODUCER
 from scripts.direct.verify_step_routes_test_support import VerifyStepRoutesFixture, TARGETS as TARGETS, RUNNER as RUNNER
 from scripts.lib.shell_test_support import shell_functions
 
@@ -123,7 +124,7 @@ class VerifyStepRoutesTests(VerifyStepRoutesFixture):
         self.assert_removed()
 
     def test_natedev_only_waits_for_release_before_running(self) -> None:
-        # A check is natedev_only only through --local; linux_only never keeps a check off the Mac.
+        # A check is natedev_only only through a producer's natedev pin; linux_only never keeps a check off the Mac.
         self.fixture.environment["TEST_MAC_ALLOWED"] = "0"
         admission = caller_admission(self.fixture, self.fixture.root, self.fixture.environment)
         previous = admission.server.handle_request
@@ -138,9 +139,9 @@ class VerifyStepRoutesTests(VerifyStepRoutesFixture):
         with mock.patch.object(admission.server, "handle_request", side_effect=handle):
             result = self.run_verify("check", "sample", "--local", "creates a Linux install")
         self.assertTrue(submitted)
-        self.assertTrue(all(request.route == target_config.LocalRequired("creates a Linux install")
+        self.assertTrue(all(request.route == target_config.LocalRequired(f"producer {FIXTURE_PRODUCER}: creates a Linux install")
                             for request in submitted))
-        facts = records.VerifyCall("check", "verify check sample --local 'creates a Linux install'", 1, 1)
+        facts = records.VerifyCall("check", "verify check sample", 1, 1)
         self.assertTrue(all(request.identity.verify == facts for request in submitted))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         commands = [cast(dict[str, object], json.loads(line))["command"] for line in self.events.read_text().splitlines()]

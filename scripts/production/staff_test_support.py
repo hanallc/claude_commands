@@ -1368,7 +1368,7 @@ class StaffTestCase(unittest.TestCase):
                                    expected=row.worktree)
         # Do not import the checkout's real showrunner registry into the fill.
         registry = Path(os.environ["CONF_DIR"]) / "showrunners.conf"
-        _ = write_config_fixture(registry, "always=\n")
+        _ = write_config_fixture(registry, "always=quota-notices\n")
         return doc
 
     def row_production(self) -> RowProductionFixture:

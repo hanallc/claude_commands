@@ -18,7 +18,6 @@ import subprocess
 import sys
 import time
 from typing import Literal, Protocol, override
-from uuid import uuid4
 
 from scripts.build_queue import admission_client, admission_records, admission_wire, execution_identity, named_machines
 from scripts.build_queue.placement import Pending, Settled
@@ -220,10 +219,8 @@ print(hardware, boot.strip())
                 del environment[name]
         environment["UNIT_DETACHED_RUN"] = "1"
         argv = command.argv
-        if command.target == "mac-linux":
-            environment["BUILDLOG_GATE_TARGETS"] = command.target
-        else:
-            argv = (*argv, "--mac", f"Mac restart proof {uuid4().hex}")
+        # Only a producer may name the machine; the queue refuses any other caller (List 2602).
+        environment["BUILDLOG_GATE_TARGETS"] = command.target
         process = subprocess.Popen(argv, cwd=command.repo, env=environment, start_new_session=True,
                                    stdin=subprocess.DEVNULL)
         _ = cleanup.callback(process_group.stop_process_group, process)

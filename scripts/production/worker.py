@@ -26,7 +26,6 @@ import math
 import os
 import re
 import selectors
-import shlex
 import stat
 import threading
 import time
@@ -3333,6 +3332,12 @@ def end(parent: StaffId, name: WorkerName, *,
                     print(f"{row.name}: {retained.blocker}", file=sys.stderr)
                     return ExitCode.KEPT
                 if isinstance(selected, RetainedStoppedPass):
+                    slot_completion = progress_history.hook_completion(passed)
+                    if isinstance(slot_completion, progress_history.HookCompletion) and not slot_completion.finished:
+                        instance = pass_recorder.string(passed.get("instance_id"))
+                        print(f"{row.name}: the completion hook for interrupted pass {instance} in {run} is unfinished",
+                              file=sys.stderr)
+                        return ExitCode.KEPT
                     run, passed = selected.run, selected.passed
                 delivery = pass_recorder.dispatch_delivery(passed)
                 completion = progress_history.hook_completion(passed)
@@ -3492,12 +3497,7 @@ def _detached_resume_context(row: staff.StaffRow, directories: Iterable[Path]) -
     lines: list[str] = []
     for directory in dict.fromkeys(directories):
         runs = directory / worker_lifecycle.DETACHED_RUNS_DIR
-        for record in detached_runs.live_runs_for_staff(runs, frozenset({row.id})):
-            result = runs / f"{record['run_id']}.json"
-            log = record["log"]
-            command = shlex.join(["cat", "--", str(result), log])
-            lines.append(f"Detached run {record['run_id']} remains live. Result: {result}; log: {log}. "
-                         + f"Read it with: `{command}`. Its result follows this worker after the move.")
+        lines.extend(detached_runs.resume_context_for_staff(runs, row.id))
     return "\n".join(lines)
 
 
@@ -3790,6 +3790,8 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
     outcome = ExitCode.OK
     launch_account = ((worker_panes.DestinationWorkerAccount(account) if account else
                        worker_panes.ConfiguredWorkerAccount.CURRENT) if isinstance(account, str) else account)
+    # The result list at the end shows only the selected workers.
+    listed = only
     observed = _read_workers(holder, record, only=only, scanned=runs)
     states = observed.states
     workers_held = quota_state.no_worker_mode()
@@ -4110,7 +4112,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
     if report is None:
         if outcome == ExitCode.OK:
             print(f"{holder.name}: workers {'restored' if changed else 'unchanged'}")
-        for result in _finished_worker_results(holder, record, held_runs):
+        for result in _finished_worker_results(holder, record, held_runs, only=listed):
             print(f"{result.worker}: phase {result.phase}; dispatch {result.dispatch_id}; reply {result.reply_path or 'unavailable'}")
     return outcome
 
@@ -4154,10 +4156,14 @@ class FinishedWorkerResult:
     finished_at: float
 
 
-def _finished_worker_results(holder: staff.StaffRow, record: staff.StaffSnapshot,
-                             runs: Iterable[Path]) -> list[FinishedWorkerResult]:
-    """List completed passes in open phases without changing the recorder."""
-    wanted = {str(row.id).encode(): row for row in record.find(kind="worker", parent=holder.id)}
+def _finished_worker_results(holder: staff.StaffRow, record: staff.StaffSnapshot, runs: Iterable[Path], *,
+                             only: frozenset[StaffId] | Literal["all"] = "all") -> list[FinishedWorkerResult]:
+    """List completed passes in open phases without changing the recorder.
+
+    A restore of selected workers lists only their passes (List 2730).
+    """
+    wanted = {str(row.id).encode(): row for row in record.find(kind="worker", parent=holder.id)
+              if only == "all" or row.id in only}
     results: dict[tuple[Path, str], FinishedWorkerResult] = {}
     for run in runs:
         try:

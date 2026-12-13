@@ -21,11 +21,19 @@ The configuration files remain the source for cap values.
 The spending guard reads the duty from `notification_recipient` and the time limit from `notification_timeout_s` for each notice.
 The ledger keeps the recipient and timeout from when the guard created the notice.
 Each notice names the day or month that reached the limit.
-A refused gate booking also saves and sends the notice, after the ledger lock is released.
+A placement refusal, booking refusal, or launch recheck saves the notice before delivery starts.
+Delivery runs after the ledger releases its lock.
+If the settings file changes before the send, the guard reads it again.
+`notification_settings_read_attempts` limits the total to three reads by default.
+The notice shows the estimate and limit to two decimal places.
+The ledger keeps the exact amounts.
 One notice is saved for each limit and period, so a second refusal on the same day sends nothing.
 The guard retries a failed notice after its saved retry deadline if the accounting period is still open.
+The account refresh attempts pending spending notices before it starts a Cost Explorer read.
+The tick uses one deadline for delivery and the paid read.
 The guard rounds the saved retry deadline up to a whole second for older readers.
-When a notice's period ends in `accounting_zone`, the guard marks the pending notice as expired on its next check.
+When the period ends in `accounting_zone`, the guard expires all pending notices for that period.
+The guard checks expiry before and after it saves the delivery attempt.
 The ledger records an expired notice as `"delivery": "delivered"` with `"expired": true`.
 Older readers treat the record as delivered.
 A retry after a recipient change can send the same notice to both recipients. A duplicate notice is safer than a lost notice.
@@ -233,13 +241,14 @@ The process uses the scaler profile to read self-owned images in each `cloud_gat
 Before each regional read, the worker checks for a refused key.
 A refused key stops queued reads and keeps the last complete result.
 Each region needs one available image with the description for the configured packages and the host's locked nixpkgs revision.
-An absent image or a failed AWS read sends one urgent `RED ALERT` to bob.
-The alert names the failed regions and tells bob to run the CPU gate image step.
+An absent image or a failed AWS read sends one urgent `RED ALERT` to the `aws-gate-faults` duty holder.
+The alert names the failed regions and asks the holder to run the CPU gate image step.
 
 `cpu_gate_image_check_interval_s` sets the check interval to 300 seconds.
 `cpu_gate_image_alert_repeat_s` sets the repeat interval to 900 seconds while any region fails.
 The worker repeats the latest known failures on the first tick at or after the repeat deadline.
-When every region passes again, the worker resets the repeat deadline and sends bob one recovery message if the switch is on.
+When every region passes again, the worker resets the repeat deadline.
+If the switch is on, it sends one recovery message to the `aws-gate-faults` duty holder.
 `cpu-gate-image-alert.json` records the check and alert times, the first failure time, and the failed regions.
 The AWS section of the Alerts page shows alert 68, `CPU gate images unavailable`.
 The row shows the configured intervals and turns red while a region fails.
@@ -478,22 +487,23 @@ The list can include other regions that the account policy permits.
 The gate ranks deployed types and public zones by the Spot USD per hour before launch.
 Equal prices retain the configured region, type, and zone order.
 Capacity refusals and unsupported types select the next variant.
-The queue sends a `claude_commands` gate or the nightly job to a configured target that is on and can take it.
-The registry supplies each target's provider (`local`, `ssh`, or `scaler`).
-The SSH gate uses the Mac Linux guest protocol.
-`--promote-only` uses the configured local provider to write the live checkout.
+The registry supplies each gate target's provider (`local`, `ssh`, or `scaler`).
+The SSH target uses the Mac Linux guest protocol.
+The queue keeps the configured gate targets and checks their switches and lanes on each pass.
+While AWS is on, an automatic gate waits for AWS.
+A request that names its targets does not get the AWS-first hold.
 The registry order decides between targets that can start in the same pass.
-While AWS is on, natedev and Mac Linux wait even if AWS cannot start the gate.
-If no target can start, the run keeps its place while the queue checks the switches and lanes again.
-The Builds page names the targets and their wait reasons.
-An AWS capacity or launch refusal can set a retry time. A backup can start the gate when AWS is off.
-The assignment record keeps the other candidates and their exclusion reasons.
+If no target can start, the run keeps its place in the queue.
+The Builds page and assignment record show the reasons for each candidate.
 
-Caller target lists (`copies.py run --targets` and `BUILDLOG_GATE_TARGETS`) and the AWS box pin serve only explicit hand measurement runs.
-Normal runs and the nightly job use the queue's target choice.
+A hand test or type check submits its commit through the prepared copy wrapper.
+The nightly requests placement for the fetched checkout before it starts the prepared child.
+The nightly uses the registry and ignores caller target lists and AWS pins.
+A direct gate cannot use an AWS assignment without a prepared handoff.
+`--promote-only` uses the configured local provider.
 
-Alert 66 includes the AWS wait reason.
-It sends at once for the daily limit or a retry limit when no backup can take the run.
+Alert 66 uses the `machine-outage-alerts` duty and includes the AWS wait reason.
+It sends at once for a daily or retry limit when no backup can start, even if another AWS step runs.
 When every gate target is off, Alert 66 reports waiting gates as blocked at once.
 When another gate target is on, a closed AWS switch clears the AWS notice.
 A capacity refusal uses `excluded_notice_seconds`.
@@ -512,6 +522,7 @@ The reader compares up to 4 KiB from the end of the cached journal with the same
 It reads only new journal rows when that check passes.
 It checks that the spending inputs still match the snapshot used for the decision.
 It refuses a booking when another booking starts or ends during the check.
+The legacy reader checks the file stamps for the ledger, launch journal, bills, and saved Spot prices.
 It reuses closed gate prices and compute intervals for the retired builder when their inputs match.
 It recalculates the current booking, open charges, and bill eligibility for each request.
 The worker reads launch history again before it checks a start or saves costs.
@@ -567,6 +578,10 @@ A second caller waits in its own process and uses the current caller's verified 
 The caller waits at `result_poll_s` intervals for up to the gate request lifetime.
 It releases the request lock and waits outside the checkout controller lock.
 `cloud_gate.py --check-request JOURNAL CLAIM_ID` checks the holder identity and result in the saved dispatch.
+The queue removes the journal after it forgets the ended episode.
+The waiter keeps the result path from its last journal read.
+A removed journal then gives the saved result, or `ended with no result`, and the second caller claims.
+`--result-file PATH` gives `--check-request` the saved result to read when the journal is gone.
 The second caller can start cleanup after the current caller exits.
 It launches only if the current caller has no result and the journal confirms closure.
 The queue syncs the ledger directory before it records closure.
@@ -596,10 +611,40 @@ The ledger can confirm termination after finding the instance by its launch toke
 Only a Spot log tied to the run's launch and source can supply passed modules to the next box.
 The route checks the attempt, commit, and tree again before it restores saved passes.
 The final fallback row includes the interruption count when retries or capacity choices end.
+
+### Short gate controller commands
+
+List 2710 part 1 adds commands that tests can run separately.
+The AWS user unit still starts `--worker`.
+The commands share the launch, observation, and termination logic of that worker.
+Use the worker's `--directory`, `--sidecar`, `--settings`, and placement journal arguments with the short commands.
+
+| Command | Effect | Exit status |
+| --- | --- | --- |
+| `cloud_gate.py --launch FOLDER` | Reserve spend, upload the inputs, launch the box, and save `poll-state.json`. | `0` to poll, `1` for a launch decline, or `11` if observation setup fails after launch. |
+| `cloud_gate.py --step FOLDER` | Read the saved state, observe the box and artifacts once, and save the updated state. | `0` to continue, `10` for a result, `11` for a lost box, or `12` at a deadline. |
+| `cloud_gate.py --finish FOLDER` | Publish `outcome.json` for the caller to import, terminate the box, and close its booking. | `0` when cleanup is confirmed, or `1` while cleanup is pending. |
+| `cloud_gate.py --cleanup FOLDER` | Clean up after a stop and write the receipt when cleanup is confirmed. | `0` when cleanup is confirmed, or `1` while cleanup is pending. |
+
+The launch records the parent process as the booking owner so the booking stays live between commands.
+The state file holds the deadlines, observation times, ETags, outage times, retry evidence, and outcome.
+The controller replaces the file atomically after each step.
+Finish writes the same invocation receipt as stop cleanup after it confirms the booking has closed.
+
+Run `busybox sh scripts/aws_target/gate_poll.sh FOLDER` with the same worker arguments after launch.
+The shell reads the intervals through `--poll-config` once.
+It uses `curl --aws-sigv4` to list the run's artifacts every `result_poll_s` seconds.
+It starts a step when an ETag changes or the next check is due.
+The next check follows `instance_check_s` and can move earlier for a saved deadline.
+The shell returns the terminal step status to its caller.
+Each curl call reads the `build-scaler` profile from `AWS_SHARED_CREDENTIALS_FILE` through a pipe.
+The shell sends the curl response only to the ETag comparison.
+
 An assigned gate exits 79 when the journal confirms no launch.
 It exits 75 when a known machine fault prevents a verdict and the AWS assignment cannot retry.
 A checkpoint without replacement placement stays blocked.
-It exits 80 when the route cannot classify the launch or the missing verdict. The route sends bob one alert per claim.
+It exits 80 when the route cannot classify the launch or the missing verdict.
+The route sends the `aws-gate-faults` duty holder one alert per claim.
 A complete gate failure keeps its failed result and gets no retry.
 An uncertain launch or termination keeps its cost reservation until reconciliation confirms the end.
 The route reports pending settlement to the queue while the launch remains uncertain.
@@ -607,13 +652,16 @@ A SIGTERM or SIGINT during permission or execution triggers settlement for the e
 The route keeps a validated verdict for that claim before it imports the record or prints the log.
 The worker saves the verdict before it requests termination.
 After a termination timeout, the worker checks the instance state and repeats the stop within the cleanup deadline.
-If termination remains unconfirmed, the worker keeps the verdict and sends bob one alert for that attempt.
+If termination remains unconfirmed, the worker keeps the verdict and sends the `aws-gate-faults` duty holder one alert for that attempt.
 If import or log output fails, the route prints the error and keeps the verdict.
 The route omits the fallback launch row when it has a validated verdict.
 The gate defers stop signals from the start of settlement through the report.
 The original interrupt continues after the report.
 A completed AWS run with open settlement keeps its verdict and prints one warning on standard error.
 The stop cleanup looks up an unknown instance by client token.
+When a start falls back before it sends a launch, the worker closes its booking as `absent` at the current time.
+This close releases the spending reserve. The worker can close the booking if it prepared the token and sent no launch.
+The worker keeps the booking open when the launch record shows a request that may have reached AWS.
 Cleanup accepts a saved termination for the same booking, region, and set of instances.
 An empty lookup proves absence only if the lookup starts at or after the booking expiry.
 If the reconciler cannot read a launch journal, it prints the file path and keeps that booking open.
@@ -750,6 +798,45 @@ The controller launches no retry box for that result.
 It marks the result as consumed so a new gate run can launch.
 If the result is missing or names another attempt, the controller treats the box as lost.
 
+### AWS launch problems
+
+The minute `buildlog sample` submits the AWS launch watch to the user service manager on natedev with `systemd-run --no-block`.
+The watch reads complete rows of `cloud-gate-launches.jsonl` in the AWS build-targets state folder.
+On the first run, the watch saves the end of the last complete row and skips the rows already in the journal.
+It skips `launched`, `finished` and `expired` rows.
+It skips cloud gate capacity errors, capacity fallbacks, `daily_limit` and `Spot capacity unavailable`.
+The result, error code and reason identify a cause.
+The cloud gate saves error codes from brackets or known AWS code words.
+For AWS CLI errors, the watch uses the operation as the reason and omits details such as request IDs and encoded messages.
+The watch replaces quoted values in the reason with `<word>`.
+
+`aws-launch-problems.json` saves the journal position, open causes, clear times and pending notices.
+The watch removes all pending notices from state that lacks `replay_after`.
+The first run and the upgrade save the current time in `replay_after`.
+The watch checks the journal inode and size.
+It hashes up to 4096 bytes before the saved position.
+If the inode changes, the size decreases, or the bytes differ, the watch reads from the start and counts unseen row occurrences.
+On this read, the watch skips rows at or before `replay_after`.
+The journal is append-only. The watch assumes that older rows stay fixed.
+Each open cause holds the count, first and last time, steps, a sample row, its unit when available and any mark.
+The watch removes AWS identifiers before it saves the cause and its sample.
+When Alert 70 is on, the first row of a new cause queues one notice for the duty in `aws_target.notification_recipient`.
+The default duty is `aws-notices`.
+If the duty has no holder, the watch sends the notice to the console owner when available.
+The notice omits the sample row.
+The service sends pending notices in order and uses the default delivery budget from `send.delivery_timeout`.
+The service checks that the cause is open and the notice token still matches before each send.
+The service releases the state lock before it sends the notice.
+The next watch retries failed sends.
+Repeats increase the count.
+
+1. Run `scripts/lib/py scripts/aws_target/launch_problems.py mark <key> --bug L<N>` to record a bug.
+2. Run `scripts/lib/py scripts/aws_target/launch_problems.py mark <key> --duplicate L<N>` to mark a duplicate.
+3. Run `scripts/lib/py scripts/aws_target/launch_problems.py clear <key>` to remove the cause.
+
+Only rows with a time later than the clear time can open a cleared cause.
+Causes stay open until someone clears them.
+
 ### Compact ledger staging
 
 The staged version 3 `cost-ledger.json` holds open bookings, quota refusals, and spending totals.
@@ -773,6 +860,8 @@ Launch counts affect pricing when a closed booking uses a share of billed S3 cos
 The worker takes `cloud-gate-launches.lock` before it takes `cost-ledger.lock`.
 If the ledger lock is busy, the worker releases the launch journal lock before it waits.
 It holds both locks during the version check and replacement.
+The final launch recheck holds both locks while it reads the snapshot, calculates costs, and saves any cap refusal.
+The worker releases both locks before it delivers notices or sends the AWS launch request.
 The launch journal lock protects launch appends and Spot snapshot replacements.
 The Spot refresh syncs the temporary file before it takes the launch journal lock.
 The check compares the bill and Hana provider directory versions without scanning their files under the ledger lock.
@@ -783,7 +872,8 @@ Before cleanup publishes, it also checks that the booking it closes still has th
 A retry keeps the first outcome for an unchanged booking.
 A history row can change only if the booking ID matches, the open booking changed, and the close revision is newer.
 A crash can leave a provisional absence in history while the booking stays open.
-The worker retries a conflicted close within the request or cleanup deadline.
+The worker tries to close an unsent booking even if the request deadline has passed.
+It retries a conflicted close within the request or cleanup deadline.
 After the deadline, the worker leaves settlement pending for reconciliation.
 The worker keeps the launch decline if settlement remains pending.
 Confirmed termination retries use the same termination evidence.
@@ -916,14 +1006,32 @@ The adjustment preserves query fees and any open gate allowances or reservations
 
 Each scheduled Cost Explorer read requests the last `cost_explorer_watch_days=45` completed UTC days.
 The watch must cover at least `cost_explorer_lookback_days=7`.
-The reader makes one scheduled query each day. Only the hourly account refresh reads; a gate start and a trial reconcile the saved bills and make no paid read.
-A failed read keeps the last good bill, and the next hourly refresh reads again.
+The account refresh makes one scheduled query each day.
+The setup probe shares the same limit for paid requests.
+A gate start and a trial reconcile the saved bills.
+A failed read keeps the last good bill.
+The next scheduled attempt waits for `price_refresh_seconds`, one hour by default.
 It saves the lookback days before it saves the older days.
 It logs a save error for an older day and continues with the other days.
 The query groups costs and quantities by usage type.
 AWS charges USD 0.01 for each page of the answer.
 The 45-day answer can take more than one page.
-The ledger records the actual fee for each read.
+The service stores the request count and fees in `cost-ledger.json`.
+Each page and retry counts separately.
+`cost_explorer_request_retries` allows one retry per request by default.
+The request count resets at 00:00 UTC.
+The request that reaches the cap starts one notice for that UTC day.
+Alert 73 reports a failed read once per streak.
+A successful read ends the streak and clears its pending notice.
+Alert 74 reports an overdue read after the read interval plus two refresh intervals.
+Both notices stay eligible across day and month boundaries.
+Before it calls the sender, the watch checks that the overdue notice still applies to the current read status.
+A new read result ends the old overdue streak. The watch marks a pending notice for that streak as done.
+Both alerts go to the holder of the duty in `notification_recipient`, which is `aws-notices`.
+The minute machine watch reads `cost-read-status.json` for the last attempt, last success, failure streak, and current UTC day count.
+The `cost-refresh.lock` modification time marks a status that needs replacement.
+The watch also sends alert 74 when the status is missing or stale.
+The watch reads the status while the refresh holds the lock.
 The watch derives the first settled amount from the first sequence of equal counted reads.
 The last section of the AWS page, `Late bill changes`, gives one summary line: the count of changed days, the total change and the largest change.
 Its day table lists each day with a different current amount and stays closed until it is opened.
@@ -962,6 +1070,10 @@ The flag is `gate.py --outside-daily-limit "<his words>"`; the words must not be
 The marked run can start when the day is at its limit.
 The monthly limit still counts the run.
 `merge_checkpoint.py` takes the same flag for a merge run: a single run, a `--batch` run or a `--from-child` hand-off (List 1095).
+`land_queue.py run-group <id>` takes the same flag for a group run, and a code reload of the run keeps the words (List 2683).
+Only a production named in `outside_daily_limit_productions` of `config/merge_checkpoint.conf` can use it. With no key, no production can.
+Each use needs `--approved-by <production>`: the showrunner of the group's production approves it.
+The group record saves the words, the approver and the time of each use before the run starts.
 It adds the flag and the words to each Merge tests command, so each gate, rerun, base check, batch probe and bump gate of the run carries them.
 Each Merge tests entry must be gate.py; if one is not, the run stops before any merge.
 
@@ -969,13 +1081,23 @@ Each Merge tests entry must be gate.py; if one is not, the run stops before any 
 2. Admission keeps one scaler reading and one spending answer for each scope type.
 3. `cloud_gate.run` writes the words in the worker request key `outside_daily_limit`.
 4. The worker books the run with the scope. The ledger saves `outside_daily_limit` on the reservation only for a marked run.
-5. The daily count of every check leaves out the charges of marked runs (source `gate:<attempt>`). The guard does the same for open runs.
+5. For estimated costs, the daily check excludes charges for marked runs, including open runs (source `gate:<attempt>`).
+
+On a billed day, the ledger matches Spot rows by region and machine type.
+It reserves matching billed hours for counted gates, builder compute, compute requests, and Hana compute first.
+The amount outside the daily limit uses the remaining hours.
+The ledger caps this amount at the billed cost of the observed runtime.
+The guard and the booking check use the same cap.
+The monthly count includes the full bill.
 
 The Builds page reads the words from the run owner's command line.
-A marked cloud row adds "outside the daily limit" to its status, and its tooltip gives the words.
-Each AWS page spend card shows two amounts side by side, at the same size, also at zero.
-The first is the cost inside the daily limit, and the second, in the warning color, is the machine time outside it.
-On a day with marked runs, its note gives the count of runs inside and outside, and its tooltip gives the words.
+A marked cloud row adds "outside the daily limit" to its status.
+Its tooltip shows the words.
+Each AWS day tile shows the cost inside the daily limit, the cost outside it, and the day total.
+The tile shows a run count below each amount and uses the same type size for all three amounts.
+The tile uses the warning color for the amount and run count outside the daily limit, including zero.
+The tooltip shows the words for marked runs.
+A billed day can show runs outside the daily limit with USD 0.00 outside when the bill supports no outside share.
 
 European deployment needs account and policy changes before the regional stacks can start.
 Enable `eu-south-1` and `eu-south-2` on the AWS Account page and wait until each status is `ENABLED`.
@@ -1148,19 +1270,29 @@ The published file stays `aws_prices.html`, so older links still open it.
 A launch alert above the Spend card shows only when AWS does not run the gates (user, 2026-11-30, List 928).
 It shows a red edge for a launch refusal, `enabled.claude-aws=off` or an invalid switch value.
 It does not show when launches work or when no launch is recorded.
-A Spend card at the top shows today, yesterday and the month to date, with the month forecast below them.
-Each card splits the cost inside the daily limit into Used, Fixed, Booked rest of running machines and Total (nate, List 1023, picture 58b35fc5f5fd).
-Used is machine time (Spot and On-Demand usage). Fixed is every other cost, and its Hana storage part shows under it.
-Booked is the rest of the open gate and Hana machine time that the reservations hold for that day.
-Yesterday shows the AWS bill so far when its bill has not settled, split by usage type, and the ledger estimate when there is no bill.
-Yesterday names the highest daily limit of that day from the git history of `aws_target.conf` (List 1042).
-Month to date is the sum of the day cards of the month; the monthly limit counts the amounts inside and outside the daily limit.
-`spend.read_spend` and `spend.month_spend` give these numbers; the buildlog report reads the same functions, so both show the same values. Read the spend on the console AWS page; the `/aws_spend` command was removed on 2026-11-16.
-The Machine sizes table marks the first choice for the next gate with **gate now**.
-The publisher applies the gate placement rules to saved Spot prices.
-The gate uses fresh Spot prices when it launches.
-The mark is absent when the gate is disabled or the saved prices give no eligible offer.
-The day is the UTC day.
+The Spend card shows Today, Yesterday, and Month to date (Lists 1023 and 1241).
+Each tile puts the UTC day or month at the upper right.
+The day tiles show Used, Fixed, Booked rest of running machines, and Total inside the daily limit (picture 58b35fc5f5fd).
+Used is Spot and On-Demand machine time. Fixed is the remaining cost and shows its Hana storage cost.
+Booked is the reserved gate and Hana machine time for the rest of the UTC day.
+The day total adds the displayed amounts inside and outside the daily limit, including booked machine time.
+Yesterday uses the AWS bill so far when available and the ledger estimate when there is no bill.
+Yesterday shows the highest daily limit from that day's `aws_target.conf` history (List 1042).
+The month tile sums both amounts for all days of the UTC month and shows the total run count.
+The month breakdown shows the amount outside the daily limit in the warning color and includes it in Total.
+The monthly limit counts spend inside and outside the daily limit.
+The run count includes each launch attempt once.
+Each tile with runs divides the unrounded total by its run count.
+The Today chart uses accrued charges inside the daily limit, and the month chart includes all accrued charges.
+Both charts include Cost Explorer fees.
+The month chart adds recorded fees to estimates and uses saved AWS bill totals as recorded.
+The charts show the limit and extend a forecast line from the last saved spend point.
+The Today forecast uses the fitted slope, with a minimum slope of zero.
+A forecast at or above the limit says "over the limit".
+The page shows each available tile's breakdown and note on load and refresh.
+The page hides the separate Month forecast line when a Spend chart appears.
+The buildlog report and the AWS page share `spend.read_spend` and `spend.month_spend`.
+Read spend on the AWS page. The user removed `/aws_spend` on 2026-11-16.
 The hourly buildlog run collects AWS readings and publishes the page.
 `/tune`, main synchronization, publish setup and promotion start the AWS page reader when they change its configuration.
 The reader uses saved data for the price, quota and spending tables.
@@ -1297,9 +1429,9 @@ Without a bill read, the recorded hours count every day in the window.
 `aws_target.hourly` checks the last `run_cost_days` days after its price read.
 `buildlog hourly` and `aws_target.py snapshot` both call it.
 The notices and the table use the same list of gate types.
-For each type, region, and UTC day above the limit, the check sends a message to bob's fixed staff ID.
+For each type, region, and UTC day above the limit, the check sends a message to the `aws-cost-changes` duty holder.
 The message gives the billed hours, ledger hours, gap, and limit.
-It asks bob to file an investigation and add it to the list.
+It asks the holder to file an investigation and add it to the list.
 The check saves the key `aws-hours-gap:<type>:<region>:<day>` in `hours-gap-notices.json` after `SENT`, `SKIPPED`, or `QUEUED`.
 After a failure or timeout, the next hourly run tries again.
 The check uses the sender's full time budget for the subprocess.
@@ -1381,7 +1513,10 @@ The Spend card lists finished runs by size for the last `run_cost_days` days.
 The table shows Test all, Test affected, Test named, and Total. Test all includes nightly runs.
 Each group shows its count, median box time, and the cost of that time at the cheapest deployed Spot price.
 The cell tooltips show the totals for the window. The Test all indicator turns green at `min_runs_per_instance_type`.
-The **gate now** mark identifies the first choice for the next gate.
+The Machine sizes table marks the first choice for the next gate with **gate now**.
+The publisher applies the gate placement rules to saved Spot prices.
+The gate uses fresh Spot prices when it launches.
+The mark is absent when the gate is disabled or the saved prices give no eligible offer.
 Runs without a recorded step supply no table data.
 Gate price estimates, the break-even report, and placement use the same full-run box times.
 Only `test-all` and `test-nightly` supply those times. The Both scope adds the targeted run times.
@@ -1506,6 +1641,10 @@ Reports and the AWS page read the checkpointed database when it is present and v
 They read newer rows from the journal and scan the journal if they cannot use the checkpoint.
 Reports and the AWS page never write to the state directory when reading launch history.
 The index selects recent rows by time and matches outcomes to launches by attempt ID.
+The index keeps one database row for each journal row, with its time, attempt, first launch and capacity fields.
+A read selects only the rows of its time window or its attempts through SQL.
+A run keeps no row in memory for each past start. It keeps only the journal rows after the indexed end.
+An index with the old layout fails the read, and the next ranking read rebuilds it from the journal.
 The index stores the file identity, end offset, and the offset and SHA-256 digest of the last complete indexed row.
 When the same file grows, the reader verifies that row before it decodes the new rows.
 The reader reads the source journal after a replacement, truncation, failed match, or index damage.
@@ -1956,10 +2095,11 @@ The Hana route reads the kind and cap from `needs.hana-gpu.*` and `cap.hana-gpu.
 If the live file lacks either key, the route uses the tested checkout's value.
 Each route chooses the cheapest live Spot offer within the cap of its lane.
 
-Run `verify.sh` with `--target hana-gpu` from the Hana checkout.
+A producer pins the run to hana-gpu with `admission_client.py allow-machine <member> hana-gpu --until <HH:MM> "<reason>"`.
+Then the member runs `verify.sh` from the Hana checkout.
 
 ```sh
-~/.claude/scripts/direct/verify.sh test hana_mimesis_tools --test shader_variants --target hana-gpu
+~/.claude/scripts/direct/verify.sh test hana_mimesis_tools --test shader_variants
 ```
 
 The target accepts the repository in `hana_gpu_repository`.
@@ -2022,7 +2162,7 @@ The GPU guest uses the G and VT Spot quota.
 The worker uses the selected nextest profile.
 The test step also accepts features and `--run-ignored only`.
 The command selects the tests that the box runs.
-`verify.sh test --target hana-gpu` omits the implicit workspace dev features.
+`verify.sh test` on a hana-gpu pin omits the implicit workspace dev features.
 The box checks that nextest reports a pass for each selected test across all test binaries.
 Plain test calls can pass with a warning if nextest selects no tests.
 The request carries the configured test environment to the nextest command on the box.

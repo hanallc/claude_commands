@@ -102,6 +102,9 @@ A measurement at or below the limit clears the crossing and permits a new notice
 
 Natedev sends the Claude low quota and expiry pushes.
 The quota check uses saved weekly readings from `~/.local/state/agent-notes/readings.jsonl`.
+The default log has a derived `readings.history-v1.json` cache with the decoded series.
+The reader reuses it only when the open log has the same file identity, size, and times.
+A missing or damaged cache causes a fresh log read.
 It divides the remaining percentage by the hourly usage rate from `run_out.py`.
 It adds that duration to the current time.
 The rate includes valid spans before and after a weekly reset and skips the refill span.
@@ -691,8 +694,8 @@ The refusal handler sets this flag independently of the first `NoRoomMove` entry
 On the refusal path, a failed move does not start no-worker mode while another account has allowance or permitted credits. On the credits-off zero path, a failed move counts as no room and can start the mode.
 The saved flag triggers one broadcast to showrunners and unit directors on both machines.
 `config/accounts.conf` supplies `no_worker_mode_on` and `no_worker_mode_off`; `quota-alert` identifies the sender.
-Each producer that `no_worker_mode_fyi` names (`morty dwight`) gets one copy of each notice through `send.py`.
-The copy begins `FYI, no action:`; producers direct no workers.
+The `no_worker_mode_fyi` setting selects the `no-worker-mode-notices` duty. Its holder gets one copy of each notice through `send.py`.
+The copy begins `FYI, no action:`. The holder gets the copy for information only.
 The ON notice directs directors to write code, run tests, and do reviews without assigning workers.
 Codex recovery clears the flag after the workers account can accept work.
 The state context saves each flag change and releases the lock before it starts a separate broadcast unit.
@@ -882,6 +885,12 @@ A second schedule caller prints `already claimed by <id>` and exits with code 0.
 The `board` comes from `accounts.status_board()`.
 The console uses its cells to build the Accounts and Roles tables.
 `accounts.models_board()` groups the same role counts by full model ID and effort.
+Herdr upkeep saves the account and session observations for the Accounts page.
+It refreshes the saved peer counts through the existing peer reader.
+The page reads current quota, role assignments, move progress, and settings with the saved observations.
+If the local observation is missing or unreadable, the page shows that it is unavailable.
+The render does not inspect credentials, account identity files, process environments, or transcripts.
+The render does not start a peer refresh.
 The live footer supplies the model and effort when it shows both values.
 `SessionModelReader` finds the pane of a session in the pane list of the shared herdr session.
 If the pane list has no session ID for a worker, the reader uses the pane that the staff scan matches to that worker.
@@ -890,17 +899,20 @@ If the pane list has no session ID for a worker, the reader uses the pane that t
 `set_model` and `clone_session` use the same parser.
 A Claude footer shows the model name and the effort. The full model ID is `claude-` and the model key.
 A Codex footer shows the model ID or its display name. The Codex models cache of the account gives the model ID.
-If the footer is unavailable, the reader checks complete transcript records from the end of the file.
-For Claude, the reader uses the model and effort from the latest complete assistant turn from the current launch.
+Herdr upkeep saves confirmed worker model pairs in `worker_models.json` under the Accounts state folder.
+Upkeep reads complete transcript records from the end of the file.
+For Claude, upkeep uses the model and effort from the latest complete assistant turn from the current launch.
 For Codex, a later record with a missing value keeps the last confirmed pair if its other values agree.
-The reader uses a worker's launch arguments when neither the footer nor the transcript supplies the pair.
+When the footer is unavailable, upkeep uses a transcript pair for the same account, conversation, and process start.
+Upkeep uses the launch arguments if it has no matching pair.
 The Models table counts the pair in the same row regardless of its source (List 2408).
 The reader verifies the conversation before it uses either source.
-Each status read that includes models reads each footer again.
-A `/model` or `/effort` change shows at the next read with a readable footer.
-The Accounts page reads at each refresh.
+The Accounts page uses the model, effort, and session counts from the last successful upkeep pass.
+A sign-in, session, model, or effort change appears after upkeep saves the change.
+Herdr upkeep runs every 120 seconds by default.
+CLI status reads can still inspect the live sessions and footers.
+The Accounts page reads the saved observations at each refresh.
 `page_refresh_seconds` in `config/review_links.conf` sets the refresh to 15 seconds.
-One screen read takes 1 ms to 4 ms on natedev. 72 sessions take 0.1 s to 0.3 s.
 A session gives `unknown` when the available evidence lacks a full model ID or a known effort.
 A paused or exited session has no live screen and gives `unknown`.
 The Models table uses local role counts, model counts, and session names.
@@ -928,6 +940,10 @@ The helper preserves the complete input rows for later sorts.
 The Accounts page shows a Lucide warning triangle or urgent octagon beside the weekly percentage.
 `accounts_quota_warning_percent` and `accounts_quota_urgent_percent` in `config/review_links.conf` start at 10 and 5.
 The warning value must be greater than the urgent value.
+The **left** and **Fable left** columns use the same two settings for their colors.
+The urgent boundary counts as yellow in these columns.
+The status board and the **empty at** forecast use the same bands for the stored weekly percentage.
+They show the blend range in yellow.
 The Accounts entry shows the most urgent active icon during the console count refresh.
 The row, the sidebar and Clear use stored weekly readings for accounts that are currently signed in.
 Select a row icon to read the alert and clear it for that account.
@@ -1226,8 +1242,9 @@ Local role counts read the registry, staff, pane launches, and worker records wi
 A pause record gives `paused`, even if the session runs.
 Live activity takes precedence over a saved exit.
 A busy or starting pane gives `busy`. A background shell or live detached work also gives `busy`.
-On Linux, live detached work comes from one /proc scan for `detached_runs.py supervise` processes.
-The read opens only the records that those supervisors name. Without /proc, it reads each record.
+On Linux, live detached work comes from one /proc scan for `detached_wait.sh` and legacy supervisors.
+The scan reads the records these processes name and the indexed records for commands that outlive their waiter.
+Without /proc, it reads each record.
 Without a live session, a saved exit gives `exited`.
 A missing session with no live detached work also gives `exited`.
 Other live activity gives `idle`.
@@ -1281,6 +1298,9 @@ It reports the peer as unavailable when no usable copy exists.
 `status --stored` reads saved usage, role maps, and peer counts.
 It does not wait for the detached counts fetch.
 Local session counts still use current local registry evidence.
+The count reads detached command records from each owner's open run, worker fallback run, and dispatch links.
+It also checks older run folders that contain a `detached_runs` entry.
+The count does not rank worker passes because it uses every candidate folder.
 The [console Accounts page](review-links.md#accounts-page) defines the display and refresh behavior.
 
 Pane scans keep proved startup quiet within the configured start limit.
@@ -1291,16 +1311,23 @@ When Codex still has no session identity at the limit, the scan reports unknown 
 Accounts records unknown row pane evidence and incomplete worker pane evidence from status diagnostics.
 It also recognizes the earlier row startup message.
 
-These warnings do not appear in Accounts Problems.
+These pane placement warnings do not appear in Accounts Problems.
+A failed pane list still appears as a read warning.
 `~/.local/state/accounts/launch_warnings.json` records the first example, first and last capture times, and read count for each warning kind.
 An example includes the fixed warning text and a validated pane or process identifier when one is available.
 The local record also keeps a fixed reason for unknown pane evidence when the reason is recognized.
+For a pane scan timeout, the record keeps the step, its time limit, and the elapsed scan time.
+It uses the time available when the scan starts for an inherited deadline.
+It uses the query limit when a pane list or process query times out.
+A captured timeout takes priority over other reasons for the same kind and UTC day.
 Each read counts each kind at most once.
 The first read of a new UTC day starts a new count.
 Existing reports keep their saved dates and delivery keys.
 The stream saves each warning under an fcntl lock as it captures it.
-A detached sender reports the first example of each kind to brain once per UTC day.
+A detached sender reports the first example of each kind to the `account-launch-warnings` duty holder once per UTC day.
 Each report includes the kind's read count at send time.
+The report includes the saved timeout reason when available.
+The Accounts page does not show the timing.
 The report shows the first capture time in the user's configured zone with its zone label.
 Delivery or durable acceptance clears a pending report.
 The sender writes failures to `launch_warnings.log` next to the record.
@@ -1448,7 +1475,8 @@ Set `ACCOUNTS_PROFILE_PILOT_REGISTRY` to the absolute path of the active registr
 The listener rejects the installed registry for pilot changes.
 
 **Next** in the Accounts table and **Move** on the Role profiles line open the same dialog for a pilot group of test members.
-An empty pilot group uses the same dialog with an empty member list.
+When the roster has no group members, **Next** opens the account form.
+The Role profiles **Move** control still opens the shared dialog with an empty member list.
 For groups outside the pilot, including groups with live members, **Next** opens the account form immediately.
 **Move** on the Role profiles line sends only test member requests for these groups.
 If Accounts cannot read the pilot data, **Next** opens the account form and shows the read error inside it.
@@ -1501,10 +1529,23 @@ For a reset trigger, the controller waits for a quota reading from after the res
 A lack of capacity or a busy staff row leaves the move pending for retry.
 This includes quota loss at the launch check.
 The profile queue uses the account queue's destination checks.
-If these checks refuse a destination before the move starts, the queue records the reason and ends the move.
+An account note read error leaves the move pending for retry.
+A Claude profile move checks the selected note again for read errors during sign-in validation.
+Sign-in validation refuses a destination when the login resolves to a different account.
+A lasting destination error, such as a removed account note, ends the move before it starts.
 **Queued profile moves** shows the pending reason or final refusal. **Cancel move** is available before the controller accepts the request.
+The queue saves the last nonempty line from a failed pass.
+A successful pass, a pass with no error text, or cancellation clears the reason.
 The queue runs and cancels each scope separately when profile requests share an ID.
-The queue log preserves invalid rows and repeated rows for the same ID and scope.
+The queue sets aside invalid profile rows and repeated profile rows with the same ID and scope.
+Each machine reports a set-aside row once during ordinary queue reads.
+`next add` skips set-aside warnings.
+The list shows the warning on each request, including requests from the other machine.
+The decoder can change the order of set-aside rows in `accounts.py next list`.
+Use `accounts.py next remove profile-moves <key>` to remove a set-aside row.
+Each key is a hash of the row contents.
+Identical rows share a key. Each removal deletes one row.
+The removal also clears one notice marker for that key on the queue host.
 An account move retains its ID if a profile move uses the same ID.
 
 ## Token end dates
@@ -1606,7 +1647,7 @@ A closed bug and the same fault again start a new hold. The new bug is related t
 A bug that cannot be read starts a new hold, and the new bug has no relation.
 Proven login expiry has the cause kind `signed out`, so it is a hand step.
 Its step says `Run <label> login in a terminal.`
-The status reader sets `StatusNote.login_state_unknown` when a generic probe failure leaves the login state unknown.
+The status reader sets `StatusNote.login_state_unknown` (`scripts/accounts/status_note.py`, a module with no imports) when a generic probe failure leaves the login state unknown.
 The fault watch skips these notes. It also recognizes the old wording in notes without this field.
 A note that names the Mac makes no fault while `mac_test.machine_switched_off("mac")` is true.
 `account_faults.active()` gives the faults whose last time equals `checked`, for the Accounts page Active faults dialog.

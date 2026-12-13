@@ -25,8 +25,11 @@ from scripts.build_queue.placement_test_support import (
 )
 from scripts.copies import copies
 from scripts.production import gate
+from scripts.copies.copies_test_support import CALLER_RUN_VARIABLES
 from scripts.lib import build_folders, conf
 from scripts.lib.build_copies import CopyQueuePosition
+from scripts.lib.checkout_test_support import copy_test_runner
+from scripts.lib.git_test_support import commit_repository
 from scripts.lib.build_steps import (
     CLAIM_FAILURE_SUFFIX, GATE_MACHINE_FAILURE_STATUS, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS,
     command_job,
@@ -160,6 +163,87 @@ class FirstStepTests(unittest.TestCase):
                       first_step.admitted_run(GATE_COMMAND, source, place_unnamed_gate=False)):
                     self.fail("The gate received admission without a live process identity")
                 process_start.assert_called_once_with(os.getpid())
+
+    def test_an_unplaced_named_module_run_goes_to_aws_while_the_natedev_lane_is_0(self) -> None:
+        # The py -c form of gate.run_named_modules has no place and no parent; the queue picks AWS (List 2602, 2754).
+        from scripts.aws_target import ledger as aws_ledger
+        from scripts.aws_target.ledger_test_support import account_fixture_path, install_aws_fixture_settings, install_cost_settings
+        from scripts.build_queue import admission_service as service
+        from scripts.build_queue.placement_test_support import ManualEvidenceWorker
+        from scripts.production import gate
+
+        real_run = subprocess.run
+        replies: list[tuple[wire.PlacementRequest, wire.Assignment]] = []
+        provider = mock.Mock(spec=service.CloudGateProvider, reconcile_dispatch=mock.Mock())
+        with (PlacementFixture(private_child_starts=True) as fixture,
+              mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker),
+              mock.patch.object(service, "scaler_provider", return_value=provider)):
+            source = gate_source(fixture, "claude_commands", enabled="off")
+            _ = write_config_fixture(fixture.root / "build_targets.conf", "lanes.natedev.claude_commands=0\n")
+            install_aws_fixture_settings(fixture.root)
+            install_cost_settings(account_fixture_path(fixture.root))
+            _ = register_scaler(fixture)
+            book = aws_ledger.CostLedger(target_config.ssh_target_state_directory("aws"))
+            book.record_inventory(aws_ledger.ResourceInventory(int(fixture.clock.now()), (), "fixture", builder_removed=True))
+
+            def grant(request: wire.PlacementRequest) -> wire.Assignment:
+                _ = publish_candidate(fixture, request)
+                reply, = fixture.server.handle_request(request)
+                assert isinstance(reply, wire.Assignment), reply
+                replies.append((request, reply))
+                return reply
+
+            def gate_step(argv: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+                if "gate-step" not in argv:
+                    return cast(subprocess.CompletedProcess[str], real_run(argv, **options))  # pyright: ignore[reportCallIssue, reportArgumentType]
+                with first_step.admitted_run(argv[argv.index("--") + 1:], source) as admitted:
+                    self.assertIsInstance(admitted.grant, first_step.GatePlacement)
+                return subprocess.CompletedProcess(argv, 0)
+
+            with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}),
+                  mock.patch.object(records, "process_start_time", return_value="123"),
+                  mock.patch.object(build_folders, "tool_folder", return_value=nullcontext(fixture.root)),
+                  mock.patch.object(first_step, "_placement_grant", side_effect=grant),
+                  mock.patch.object(queue_place, "request_place", side_effect=AssertionError("plain memory admission")),
+                  mock.patch.object(client, "cancel_placement", return_value=wire.Ok()),
+                  mock.patch.object(gate, "outer_reservation", return_value=client.NoOuterReservation()),
+                  mock.patch.object(subprocess, "run", side_effect=gate_step),
+                  forbid_admission_calls()):
+                _ = os.environ.pop("BUILDLOG_PLACEMENT_FILE", None)
+                run = gate.run_named_modules(source, ["fixture/test_ok.py"], gate.SuiteMode.GATE)
+            self.assertTrue(run.passed)
+            request, reply = replies[-1]
+            self.assertEqual(reply.assignment.destination.target, SCALER_TARGET_NAME)
+            # The natedev lane of 0 leaves natedev out of the request, so the run does not wait in its line.
+            self.assertEqual([candidate.destination.target for candidate in request.constraints.candidates],
+                             [SCALER_TARGET_NAME])
+
+    def test_hand_gate_uses_default_targets_despite_the_caller_environment(self) -> None:
+        from scripts.production import gate
+
+        with PlacementFixture() as fixture:
+            source = gate_source(fixture, "claude_commands")
+            cloud = register_scaler(fixture)
+            copy_test_runner(source)
+            _ = (source / ".gitignore").write_text("__pycache__/\n")
+            _ = commit_repository(source, "Install the gate test runner")
+            environment = {key: value for key, value in os.environ.items()
+                           if key not in (*CALLER_RUN_VARIABLES, "GATE_PARENT_PID", client.RESERVED_STEP_ENV)}
+            environment["BUILDLOG_GATE_TARGETS"] = "natedev"
+            with (mock.patch.dict(os.environ, environment, clear=True),
+                  mock.patch.object(copies, "caller_owner", return_value="fixture"),
+                  mock.patch.object(copies, "requested_source", return_value=nullcontext(source)),
+                  mock.patch.object(build_folders, "tool_folder", return_value=nullcontext(fixture.root)),
+                  mock.patch.object(first_step, "_placement_grant",
+                                    side_effect=first_step.FirstStepRefused("Fixture received the request")) as submit,
+                  forbid_admission_calls()):
+                self.assertEqual(gate.main(["--tests-only", "--repo", str(source)]), 2)
+            submit.assert_called_once()
+            request, = cast(tuple[wire.PlacementRequest], submit.call_args.args)
+            self.assertEqual(request.constraints.candidates, (cloud, mac_linux_candidate(), local_candidate(fixture)))
+            targets = request.identity.gate_targets
+            assert targets is not None
+            self.assertFalse(targets.caller_supplied)
 
     def test_gate_modes_submit_one_default_request(self) -> None:
         self.check_gate_mode_candidates(register_aws=True)
@@ -532,8 +616,8 @@ class FirstStepTests(unittest.TestCase):
 
             with (mock.patch.object(gate_targets, "outer_reservation", return_value=parent),
                   mock.patch.object(gate, "outer_reservation", return_value=parent),
+                  mock.patch.dict(os.environ, {client.RESERVED_STEP_ENV: "parent"}),
                   build_folders.use_build_root(fixture.root / "build"),
-                  mock.patch.object(gate, "checked_gate_target", return_value=gate.NO_GATE_ASSIGNMENT),
                   mock.patch.object(gate, "test_run_folder", return_value=nullcontext()),
                   mock.patch.object(gate, "run_tests_only", return_value=17),
                   mock.patch.object(copies, "run_prepared_gate", side_effect=run),
@@ -690,7 +774,9 @@ class FirstStepTests(unittest.TestCase):
                 self.assertEqual(candidate.destination.provider, "scaler")
                 self.assertEqual(candidate.settings, placement.ExplicitProviderSettings(fixture.root / "cloud_gate.conf"))
                 self.assertEqual(candidate.eligibility, placement.AllowedHost())
-                self.assertEqual(request.route, target_config.PinnedTarget("claude-aws"))
+                # The route names no machine; the caller's own targets are the asked field (List 2760).
+                self.assertEqual(request.route, target_config.ANY_ELIGIBLE_TARGET)
+                self.assertEqual(request.identity.asked, wire.AskedMachines(("claude-aws",)))
                 self.assertEqual(request.identity.gate_targets, placement.GateTargets(
                     ("claude-aws",), (("natedev", placement.GATE_CALLER_EXCLUSION),
                                       ("mac-linux", placement.GATE_CALLER_EXCLUSION)), caller_supplied=True))

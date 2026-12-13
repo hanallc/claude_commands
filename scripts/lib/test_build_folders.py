@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import ast
 from concurrent.futures import ThreadPoolExecutor
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Collection, Generator, Sequence
 from datetime import datetime, timezone
 import os
 import errno
@@ -6680,6 +6680,24 @@ os._exit(0)
         with folders.tool_folder("verify") as path:
             self.assertEqual(path, self.root / "verify-2")
         self.assertTrue((self.root / "verify").is_dir())
+
+    def test_a_name_made_between_the_check_and_the_lock_is_passed_over(self) -> None:
+        # Group 8 s50, Dec 12: another run made copies-source-3 after this run checked the name.
+        root = folders.build_root().resolve()
+        root.mkdir(parents=True, exist_ok=True)
+        made = root / "copies"
+        check_roots = folder_publication.check_publication_roots
+
+        def another_run_makes_the_folder(state: Path, names: Collection[folder_publication.VerifiedPublicationName], *,
+                                         bind: bool) -> None:
+            if not made.exists():
+                made.mkdir()
+            check_roots(state, names, bind=bind)
+
+        with (mock.patch.object(folder_publication, "check_publication_roots", another_run_makes_the_folder),
+              folders.tool_folder("copies", root) as path):
+            self.assertEqual(path, root / "copies-2")
+        self.assertTrue(made.is_dir())
 
     def test_a_folder_without_a_lease_record_is_kept_and_passed_over(self) -> None:
         held = self.root / "report"

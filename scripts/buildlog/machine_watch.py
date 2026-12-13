@@ -1,8 +1,8 @@
 """One watch for every build machine: one notice when a machine runs no work for too long.
 
-A machine whose switch enabled.<machine> is on sends one notice when, for longer than its notice time, it is
-unusable or steps wait for it and it runs none. Nate gets a phone push only when a natedev, Mac or mac-linux machine does not
-answer: only he can repair that. Every other notice is a session message to bob and the builds showrunner.
+A machine with enabled.<machine> on sends a notice when it runs no work past the notice time.
+Nate gets a phone push when a machine fails in a way that requires his action.
+Other outage notices go to the machine-outage-alerts duty holder.
 `buildlog sample` runs `watch_once` each minute on natedev.
 """
 
@@ -39,8 +39,6 @@ if TYPE_CHECKING:
 SCRIPTS = Path(__file__).resolve().parents[1]
 SENDER = "Machine watch"
 UNREACHABLE_TEXT = "machine_watch.unreachable"
-SESSION_RECEIVERS = ("bob", "builds")
-"""Bob and the builds showrunner repair a machine that takes no work. The receivers are code, not configuration."""
 
 
 @dataclass(frozen=True)
@@ -255,11 +253,20 @@ def nate_repairs(transport: Transport) -> bool:
 
 
 def launch_evidence() -> NoLaunchEvidence | LaunchesWorking | LaunchesRefused:
-    """Read the AWS launch evidence as the AWS page does. The read takes every row, about 90 ms on natedev."""
+    """Read the AWS launch evidence as the AWS page does, from the launch journal index.
+
+    Only the rows from the newest good launch on decide the evidence. A fallback row counts only when no row anywhere
+    requested its attempt, and a request row can come before that launch, so the index names the requested attempts.
+    A read of every row took 256 MB and 2 s each minute on natedev (List 2734, Dec 13).
+    """
     from scripts.aws_target import aws_page, ledger
     from scripts.build_targets.target_config import ssh_target_state_directory
 
-    return aws_page.launch_evidence(ledger.all_gate_launches(ssh_target_state_directory("aws")))
+    history = ledger.GateSpendingReader(ssh_target_state_directory("aws")).read_launch_history()
+    newest = history.newest_launch_at()
+    rows = [row for _, row in history.window(-math.inf if newest is None else newest, math.inf)]
+    fallbacks = {attempt for row in rows if row.get("result") == "fallback" and isinstance(attempt := row.get("attempt"), str)}
+    return aws_page.launch_evidence(rows, history.attempts_with_results(fallbacks, aws_page.LAUNCH_REQUEST_RESULTS))
 
 
 def refused_credential() -> Outage | Usable:
@@ -267,8 +274,8 @@ def refused_credential() -> Outage | Usable:
 
     The run of refusals starts at its oldest refusal after the newest good launch, so a run that is older than the
     notice time sends its notice at once. Only a credential code or BLOCKED counts as the newest refusal: another
-    code, such as a service error, can end by itself. The read takes every row, as the page does, because a fallback
-    row counts only when no row anywhere requested its attempt.
+    code, such as a service error, can end by itself. A fallback row counts only when no row anywhere requested its
+    attempt, as on the page.
     """
     from scripts.aws_target import aws_page
 
@@ -587,6 +594,7 @@ AWS_ALERT = 66
 def send_notice(target: RegisteredTarget, kind: NoticeKind, cause: Unusable | StepsWait | AwsStepsWait | UnreachableMacAlert,
                 since: float, now: float) -> bool:
     from scripts.build_targets.target_config import ScalerTarget
+    from scripts.production import duty_alert, staff
 
     if not switch.allowed(MACHINE_DOWN_ALERT) or isinstance(target, ScalerTarget) and not switch.allowed(AWS_ALERT):
         return True
@@ -598,9 +606,12 @@ def send_notice(target: RegisteredTarget, kind: NoticeKind, cause: Unusable | St
     status = "has blocked steps" if isinstance(cause, AwsStepsWait) and cause.needs_person else "has run no work"
     text = (f"Machine watch: {machine} {status} for {int((now - since) // 60)} min. {cause_text(cause)}\n"
             + f"Check {machine}. This message goes once for this outage.")
-    # Send to each receiver, then confirm all. A retry sends again, and the key stops a second delivery.
-    sent = [send_session(to, text, f"machine-watch-{machine}-{int(since)}") for to in SESSION_RECEIVERS]
-    return all(sent)
+    try:
+        recipient = duty_alert.recipient(staff.Duty.MACHINE_OUTAGE_ALERTS)
+    except (OSError, ValueError) as error:
+        print(f"Machine watch: cannot route the outage alert: {error}", file=sys.stderr)
+        return False
+    return send_session(recipient.address, recipient.message(text), f"machine-watch-{machine}-{int(since)}")
 
 
 def nate_ordered(block: PendingMacBlock | ActiveMacBlock, machine: str) -> bool:
@@ -625,11 +636,13 @@ def holder_showrunner(block: PendingMacBlock | ActiveMacBlock) -> Showrunner:
 
 
 def watch_idle_block(machine: str, paths: WatchPaths, now: float, notice: float) -> None:
-    """A unit block that holds the Mac with no Mac work past the notice time sends one message to each receiver.
+    """Report an idle Mac block after the notice time.
 
-    The receivers are bob and the holder's showrunner. A block that nate ordered sends none.
+    Send to the build queue duty holder and the block holder's showrunner.
+    A block that Nate ordered sends no alert.
     """
     from scripts.mac_test import mac_test
+    from scripts.production import duty_alert, staff
 
     if not switch.allowed(HELD_IDLE_ALERT):
         return
@@ -653,16 +666,23 @@ def watch_idle_block(machine: str, paths: WatchPaths, now: float, notice: float)
     if not isinstance(previous, NoSavedNotice) and int(previous["since"]) == int(since):
         notice_row["sent"] = previous["sent"]
     showrunner = holder_showrunner(block)
-    recipients = ("bob", showrunner.name) if isinstance(showrunner, mac_test.NamedShowrunner) else ("bob",)
     holder = display_field(block.holder)
     text = (f"Machine watch: {holder} has blocked the Mac for {int((now - since) // 60)} min, and the Mac ran no "
             + f"work in that time. Block reason: {display_field(block.reason)}.\n"
             + f"Ask {holder} to use the Mac or to remove the block with /build:mac unblock.")
-    for recipient in recipients:
-        if recipient in notice_row["sent"]:
-            continue
-        if send_session(recipient, text, f"machine-watch-{machine}-block-{int(since)}"):
-            notice_row["sent"].append(recipient)
+    key = f"machine-watch-{machine}-block-{int(since)}"
+    duty = staff.Duty.BUILD_QUEUE_ALERTS
+    if duty not in notice_row["sent"]:
+        try:
+            recipient = duty_alert.recipient(duty)
+            if send_session(recipient.address, recipient.message(text), key):
+                notice_row["sent"].append(duty.value)
+                mac_idle.write_record(path, notice_row)
+        except (OSError, ValueError) as error:
+            print(f"Machine watch: cannot send the idle block alert to {duty}: {error}", file=sys.stderr)
+    if isinstance(showrunner, mac_test.NamedShowrunner) and showrunner.name not in notice_row["sent"]:
+        if send_session(showrunner.name, text, key):
+            notice_row["sent"].append(showrunner.name)
             mac_idle.write_record(path, notice_row)
 
 
@@ -732,7 +752,15 @@ def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, setti
 
 
 def watch_once(paths: WatchPaths, now: float) -> None:
-    """Run the Mac idle watch, then the one rule for each machine."""
+    """Check AWS launch refusals, Mac idle state, build machines and overdue AWS cost reads."""
+    from scripts.aws_target import launch_watch
+    from scripts.aws_target.ledger import CostLedger
+    from scripts.build_targets.target_config import ssh_target_state_directory
+
+    try:
+        launch_watch.start(launch_watch.state_directory())
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"Machine watch: AWS launch watch failed: {error}", file=sys.stderr)
     try:
         mac_idle.watch_once(paths.mac, now)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -749,6 +777,10 @@ def watch_once(paths: WatchPaths, now: float) -> None:
                 watch_machine(target, paths, now, settings)
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 print(f"Machine watch: {target.name} check failed: {error}", file=sys.stderr)
+    try:
+        _ = CostLedger(ssh_target_state_directory('aws')).check_cost_read_overdue(conf.path('aws_target'), int(now))
+    except (OSError, ValueError, ArithmeticError, subprocess.SubprocessError) as error:
+        print(f"Machine watch: AWS cost read check failed: {error}", file=sys.stderr)
 
 
 def cleared(machine: str, since: float) -> bool:

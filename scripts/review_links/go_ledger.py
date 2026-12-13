@@ -43,6 +43,7 @@ class GoRecord(TypedDict):
     feedback: NotRequired[str]
     target_name: NotRequired[str]
     words_unconfirmed: NotRequired[list[str]]
+    copy_fallback: NotRequired[str]
 
 
 class GoCheckAnswer(TypedDict):
@@ -65,7 +66,7 @@ def _read(path: Path) -> GoRecord:
     value = cast(object, json.loads(path.read_text(encoding="utf-8")))
     fields = cast(dict[str, object], value) if isinstance(value, dict) else {}
     states = [fields.get(name) for name in ("sent", "reported")]
-    optional = {"origin", "feedback", "target_name", "tracks_request", "words_unconfirmed"}
+    optional = {"origin", "feedback", "target_name", "tracks_request", "words_unconfirmed", "copy_fallback"}
     words_unconfirmed = fields.get("words_unconfirmed", [])
     if (fields.keys() - optional != GoRecord.__annotations__.keys() - optional
             or ("origin" in fields and fields["origin"] != "Studio") or not isinstance(fields["used"], bool)
@@ -122,12 +123,15 @@ def closed_ask(entry: GoRecord) -> tuple[staff.StaffId, the_list.ListItem, the_l
 
 
 def record(root: Path, *, ask: the_list.Ask, item: str, recipients: Iterable[staff.StaffId], client: str, page: str,
-           moment: datetime, feedback: str = "", target_name: str = "") -> GoRecord:
+           moment: datetime, feedback: str = "", target_name: str = "",
+           copy_fallback: staff.StaffId | None = None) -> GoRecord:
     """Write the unused, unsent record before the List saves the Go."""
     entry: GoRecord = {"go_id": secrets.token_hex(16), "ask": ask.ask_id, "item": item, "target": ask.target,
                        "what": ask.what, "time": moment.isoformat(), "client": client, "page": page, "used": False,
                        "sent": dict.fromkeys(recipients, False), "reported": dict.fromkeys(recipients, False),
                        "origin": "Studio"}
+    if copy_fallback is not None:
+        entry["copy_fallback"] = copy_fallback
     if ask.kind is the_list.AskKind.GO:
         entry["tracks_request"] = True
     if feedback:

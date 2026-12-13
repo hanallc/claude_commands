@@ -30,7 +30,7 @@ from scripts.build_hold.owning_session import NoOwningSession
 from scripts.build_queue import admission_wire as wire, execution_identity, first_step, memory_feed, placement
 from scripts.build_queue.admission_client import OuterReservation
 from scripts.build_queue.placement_test_support import PlacementFixture
-from scripts.build_targets import build_targets, mac_linux
+from scripts.build_targets import build_targets, mac_linux, target_config
 from scripts.lib import build_folders, conf, machines
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.mac_test.claim_state import RepositoryScope
@@ -174,7 +174,7 @@ class Place:
 
 def refused_names() -> tuple[str, ...]:
     """Read the names to refuse: the home machine, its host names, and each configured host name."""
-    home = build_targets.local_target().name
+    home = target_config.local_target().name
     names = [home]
     for workstation in machines.workstations():
         names.extend(workstation.host_names)

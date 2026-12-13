@@ -25,7 +25,7 @@ from scripts.lib import conf, conf_fixture, machines
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.production.showrunner_registry_test_support import scratch_showrunner_registry
-from scripts.whoami import agent_accounts, run_out, usage_store
+from scripts.whoami import agent_accounts, note_file, run_out, usage_store
 from scripts.whoami import quota_alert, quota_alert_test_support
 from scripts.whoami.account_test_support import create_claude_account
 
@@ -206,23 +206,123 @@ class NextMovesTests(unittest.TestCase):
             self.assertEqual(next_moves.read_profile_next_moves(), ())
             self.assertEqual(next_moves.read_next_moves(), (account,))
 
-    def test_invalid_profile_row_stays_in_the_log_without_blocking_other_moves(self) -> None:
+    def test_set_aside_profile_keys_survive_removal_of_an_earlier_row(self) -> None:
         account = next_moves.ClaudeGroupMove("account", "units", 0, 0, "claude2", NOW)
         profile = self.profile_entry(next_moves.TargetReset(NOW))
         invalid = next_moves.encode_profile_next_move(replace(profile, id="invalid-profile"))
         invalid["when"] = {"reset": "invalid date"}
+        earlier = {**invalid, "id": "earlier-invalid-profile"}
+        later = {**invalid, "id": "later-invalid-profile"}
         path = next_moves.next_moves_file()
         path.parent.mkdir(parents=True)
         known = cast(list[dict[str, object]], json.loads(next_moves.encode_next_moves((account,))))
-        _ = path.write_text(json.dumps([invalid, *known, next_moves.encode_profile_next_move(profile)]))
+        _ = path.write_text(json.dumps([earlier, invalid, later, *known, next_moves.encode_profile_next_move(profile)]))
         with redirect_stderr(io.StringIO()) as errors:
             self.assertEqual(next_moves.read_next_moves(), (account,))
-        self.assertIn("skipped entries for unknown groups 'profile-moves'", errors.getvalue())
+            self.assertEqual(next_moves.read_next_moves(), (account,))
+        notices = errors.getvalue().splitlines()
+        self.assertEqual(len(notices), 3)
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(accounts.main(["next", "list"]), 0)
+        self.assertEqual(output.getvalue().splitlines()[-3:], notices)
+        first_key, selected_key, last_key = (line.rsplit(" ", 1)[-1].removesuffix(".") for line in notices)
+        self.assertEqual(len({first_key, selected_key, last_key}), 3)
         self.assertEqual(next_moves.read_profile_next_moves(), (profile,))
         with next_moves.next_moves_lock():
-            next_moves.write_next_moves(())
-        self.assertEqual(next_moves.read_profile_next_moves(), (profile,))
+            next_moves.write_next_moves((account,))
         self.assertIn(invalid, cast(list[dict[str, object]], json.loads(path.read_text())))
+        with redirect_stdout(io.StringIO()) as output:
+            for key in (first_key, selected_key):
+                self.assertEqual(accounts.main(["next", "remove", "profile-moves", key]), 0)
+        self.assertEqual(output.getvalue().splitlines(), [
+            f"removed profile-moves {first_key}", f"removed profile-moves {selected_key}",
+        ])
+        self.assertEqual(next_moves.read_next_moves(), (account,))
+        self.assertEqual(next_moves.read_profile_next_moves(), (profile,))
+        stored = cast(list[dict[str, object]], json.loads(path.read_text()))
+        self.assertNotIn(earlier, stored)
+        self.assertNotIn(invalid, stored)
+        self.assertIn(later, stored)
+
+    def test_removing_a_set_aside_profile_clears_one_notice_marker(self) -> None:
+        path = next_moves.next_moves_file()
+        path.parent.mkdir(parents=True)
+        invalid = {"kind": "profile", "id": "invalid-profile"}
+        both = json.dumps([invalid, invalid])
+        _ = path.write_text(both, encoding="utf-8")
+        with redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(next_moves.read_next_moves(), ())
+        first, second = errors.getvalue().splitlines()
+        self.assertEqual(first, second)
+        key = first.rsplit(" ", 1)[-1].removesuffix(".")
+        notices = path.with_suffix(".profile-notices")
+        self.assertEqual(sorted(item.name for item in notices.iterdir()), [f"{key}-1", f"{key}-2"])
+
+        next_moves.remove_set_aside_profile(key)
+
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), [invalid])
+        self.assertEqual([item.name for item in notices.iterdir()], [f"{key}-1"])
+        with redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(next_moves.read_next_moves(), ())
+            self.assertEqual(errors.getvalue(), "")
+            _ = path.write_text(both, encoding="utf-8")
+            self.assertEqual(next_moves.read_next_moves(), ())
+        self.assertEqual(errors.getvalue().splitlines(), [first])
+
+    def test_remote_next_list_shows_the_profile_warning_without_recording_a_notice(self) -> None:
+        path = next_moves.next_moves_file()
+        path.parent.mkdir(parents=True)
+        invalid = {"kind": "profile", "id": "invalid-profile"}
+        _ = path.write_text(json.dumps([invalid]), encoding="utf-8")
+
+        def remote(arguments: tuple[str, ...]) -> str:
+            with (patch.object(role_map, "is_role_map_host", return_value=True),
+                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(accounts.main(list(arguments)), 0)
+            self.assertEqual(errors.getvalue(), "")
+            return output.getvalue()
+
+        with (patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(role_map, "ssh_role_map", side_effect=remote) as transport):
+            listed = next_moves.list_next_moves()
+        transport.assert_called_once_with(("next", "list"))
+        self.assertIn("next: set aside profile row ", listed)
+        self.assertIn("Remove it with next remove profile-moves ", listed)
+        self.assertFalse(path.with_suffix(".profile-notices").exists())
+        with redirect_stderr(io.StringIO()) as warning:
+            self.assertEqual(next_moves.read_next_moves(), ())
+        self.assertEqual(listed.splitlines()[-1], warning.getvalue().strip())
+        self.assertEqual(next_moves.list_next_moves(), listed)
+
+    def test_next_add_leaves_set_aside_warnings_for_the_list(self) -> None:
+        path = next_moves.next_moves_file()
+        path.parent.mkdir(parents=True)
+        _ = path.write_text(json.dumps([{"kind": "profile", "id": "invalid-profile"}]), encoding="utf-8")
+        note = note_file.note_path("claude2")
+        note.parent.mkdir(parents=True)
+        _ = note.write_text("---\nlogin: fixture@example.invalid\n---\n", encoding="utf-8")
+
+        with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(accounts.main(["next", "add", "units", "25", "claude2"]), 0)
+        self.assertEqual(output.getvalue().strip(), "units 1: at 25% → claude2")
+        self.assertEqual(errors.getvalue(), "")
+        self.assertFalse(path.with_suffix(".profile-notices").exists())
+        self.assertIn("next: set aside profile row ", next_moves.list_next_moves())
+
+    def test_next_remove_reports_bad_positions_and_keys_with_remove_usage(self) -> None:
+        for group, key, message in (
+            ("units", "0", "position must be a positive integer"),
+            ("profile-moves", "bad-key", "use a profile row key from next list"),
+        ):
+            with self.subTest(group=group):
+                with redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as failure:
+                    _ = accounts.main(["next", "remove", group, key])
+                self.assertEqual(failure.exception.code, 2)
+                *usage, error = errors.getvalue().splitlines()
+                self.assertIn(" next remove ", usage[0])
+                self.assertTrue(" ".join(usage).endswith("GROUP POSITION_OR_KEY"))
+                self.assertTrue(error.endswith(message))
+        self.assertFalse(next_moves.next_moves_file().exists())
 
     def test_duplicate_profile_rows_do_not_block_account_or_profile_moves(self) -> None:
         account = next_moves.ClaudeGroupMove("account", "units", 0, 0, "claude2", NOW)
@@ -234,12 +334,12 @@ class NextMovesTests(unittest.TestCase):
         path = next_moves.next_moves_file()
         path.parent.mkdir(parents=True)
 
-        for rows in ([collision, account_row], [account_row, collision]):
+        for index, rows in enumerate(([collision, account_row], [account_row, collision])):
             with self.subTest(first=rows[0]["kind"] if "kind" in rows[0] else "account"):
                 _ = path.write_text(json.dumps([*rows, current, duplicate]))
                 with redirect_stderr(io.StringIO()) as errors:
                     self.assertEqual(next_moves.read_next_moves(), (account,))
-                self.assertIn("skipped entries for unknown groups 'profile-moves'", errors.getvalue())
+                self.assertEqual(len(errors.getvalue().splitlines()), 2 if index == 0 else 0)
                 self.assertEqual(next_moves.read_profile_next_moves(), (profile,))
                 with next_moves.next_moves_lock():
                     next_moves.write_next_moves(())
@@ -374,7 +474,70 @@ class NextMovesTests(unittest.TestCase):
             self.assertEqual(self.run_profile_queue(NOW), ["unit: Fixture row is busy."])
             self.assertEqual(next_moves.read_profile_next_moves(), (replace(entry, reason="Fixture row is busy."),))
 
-    def test_removed_profile_destination_ends_the_queued_move(self) -> None:
+    def test_profile_queue_saves_the_last_reason_and_clears_it_on_later_passes(self) -> None:
+        entry = self.profile_entry(next_moves.TargetReset(NOW))
+        next_moves.add_profile_next_move(entry)
+        failed = CompletedProcess([], 1, "", "Fixture diagnostic.\n  Fixture pending reason. \n\n")
+        quiet = CompletedProcess([], 1, "", " \n")
+        done = CompletedProcess([], 0, "", "Fixture success diagnostic.\n")
+        with patch.object(accounts, "_run_queued_profile_move", side_effect=[failed, quiet, failed, done]):
+            self.assertEqual(self.run_profile_queue(NOW), ["unit: Fixture pending reason."])
+            self.assertEqual(next_moves.read_profile_next_moves(), (replace(entry, reason="Fixture pending reason."),))
+            self.assertEqual(self.run_profile_queue(NOW), ["unit: The profile move is pending."])
+            self.assertEqual(next_moves.read_profile_next_moves(), (entry,))
+            _ = self.run_profile_queue(NOW)
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(accounts.main(["run-queued-profiles", entry.controller_request]), 0)
+            self.assertEqual(output.getvalue(), "")
+            self.assertEqual(next_moves.read_profile_next_moves(), (entry,))
+            self.assertEqual(self.run_profile_queue(NOW), ["unit: ran profile move to codex2"])
+        self.assertEqual(next_moves.read_profile_next_moves(include_finished=True), (replace(entry, outcome="completed"),))
+
+    def test_profile_cancel_clears_the_pending_reason(self) -> None:
+        entry = self.profile_entry(next_moves.TargetReset(NOW))
+        next_moves.add_profile_next_move(entry)
+        with next_moves.next_moves_lock():
+            next_moves.update_profile_next_move(entry, replace(entry, reason="Fixture quota error."))
+
+        next_moves.cancel_profile_next_move(entry.registry, entry.controller_request)
+
+        self.assertEqual(next_moves.read_profile_next_moves(include_finished=True),
+                         (replace(entry, outcome="cancelled"),))
+        with self.assertRaisesRegex(next_moves.NextMoveError, "^The queued move was cancelled[.]$"):
+            next_moves.add_profile_next_move(entry)
+
+    def test_profile_queue_retries_only_a_typed_stale_preview(self) -> None:
+        from types import SimpleNamespace
+
+        from scripts.agents import set_model
+        from scripts.lib import models_registry
+
+        entry = self.profile_entry(next_moves.TargetReset(NOW))
+        next_moves.add_profile_next_move(entry)
+        settings = models_registry.LaunchSettings("codex", "sol", "high", "")
+        snapshot = models_registry.ReadOnlyProfileSnapshot(entry.registry, "", (), frozen_catalog=True)
+        ready = accounts.PickReason(entry.target.account, accounts.NoWindow(), accounts.NoWindow(), "ready", True)
+        preview = {"preview_id": "first-preview", "eligible": True, "profile": {"family": "codex"}, "reason": ""}
+        first = SimpleNamespace(preview=preview)
+        changed = SimpleNamespace(preview={**preview, "preview_id": "changed-preview"})
+        reason = str(moves.StaleProfilePreview())
+
+        with (patch.object(moves, "is_profile_pilot_registry", return_value=True),
+              patch.object(next_moves, "profile_registry_host", return_value=entry.registry_host),
+              patch.object(models_registry, "preview_snapshot", return_value=snapshot),
+              patch.object(models_registry, "requested_model", return_value=settings),
+              patch.object(accounts, "scheduled_profile_destination", return_value=ready.label),
+              patch.object(accounts, "_profile_reset_usage_ready", return_value=True),
+              patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity(ready.label, (ready,))),
+              patch.object(set_model, "_prepare_profile_move", side_effect=[first, changed, first, ValueError(reason)]),
+              redirect_stderr(io.StringIO()) as errors):
+            command = ["run-queued-profile", entry.controller_request]
+            self.assertEqual(accounts.main(command), 1)
+            self.assertEqual(accounts.main(command), 3)
+        self.assertEqual(errors.getvalue().splitlines(), [reason, reason])
+        self.assertIsNone(moves.profile_submission_for_request(entry.controller_request))
+
+    def test_profile_destination_retries_read_failure_and_refuses_a_removed_note(self) -> None:
         from scripts.lib import models_registry
 
         entry = self.profile_entry(next_moves.TargetReset(NOW))
@@ -388,6 +551,14 @@ class NextMovesTests(unittest.TestCase):
                 status = accounts.main(command)
             return CompletedProcess(command, status, output.getvalue(), errors.getvalue())
 
+        note = note_file.note_path(entry.target.account)
+        read = Path.read_text
+
+        def cannot_read_note(path: Path, *args: str, **kwargs: str) -> str:
+            if path == note:
+                raise OSError("Fixture account note read failed.")
+            return read(path, *args, **kwargs)
+
         with (patch.object(moves, "is_profile_pilot_registry", return_value=True),
               patch.object(next_moves, "profile_registry_host", return_value=entry.registry_host),
               patch.object(models_registry, "preview_snapshot", return_value=snapshot),
@@ -395,6 +566,11 @@ class NextMovesTests(unittest.TestCase):
               patch.object(accounts, "_profile_reset_usage_ready") as reset,
               patch.object(accounts, "profile_account_capacity") as capacity,
               patch.object(accounts, "_run_queued_profile_move", side_effect=run_local)):
+            with patch.object(Path, "read_text", cannot_read_note):
+                reason = f"accounts: could not read {note}: Fixture account note read failed."
+                self.assertEqual(self.run_profile_queue(NOW), [f"unit: {reason}"])
+            (pending,) = next_moves.read_profile_next_moves()
+            self.assertIn("Fixture account note read failed.", pending.reason)
             self.assertEqual(len(self.run_profile_queue(NOW)), 1)
             reset.assert_not_called()
             capacity.assert_not_called()
@@ -402,6 +578,84 @@ class NextMovesTests(unittest.TestCase):
         (record,) = next_moves.read_profile_next_moves(include_finished=True)
         self.assertEqual(record.outcome, "refused")
         self.assertIn("codex2", record.reason)
+
+    def test_profile_launch_retries_claude_note_read_errors_at_each_check(self) -> None:
+        from scripts.lib import models_registry
+
+        original = self.profile_entry(next_moves.TargetReset(NOW))
+        entry = replace(original, family="claude", target=moves.ProfileMoveTarget("sonnet", "high", "claude2"))
+        next_moves.add_profile_next_move(entry)
+        settings = models_registry.LaunchSettings("claude", "sonnet", "high", "")
+        snapshot = models_registry.ReadOnlyProfileSnapshot(entry.registry, "", (), frozen_catalog=True)
+        preferred = accounts.PickReason(entry.target.account, accounts.NoWindow(), accounts.NoWindow(), "ready", True)
+        preview = {"preview_id": "fixture-preview", "eligible": True, "profile": {"family": "claude"}, "reason": ""}
+        note = note_file.note_path(entry.target.account)
+        note.parent.mkdir(parents=True)
+        _ = note.write_text("---\nlogin: fixture@example.invalid\n---\n", encoding="utf-8")
+        directory = accounts.account_dir(entry.target.account)
+        directory.mkdir()
+        _ = agent_accounts.claude_config_file(directory).write_text(
+            json.dumps({"oauthAccount": {"emailAddress": "fixture@example.invalid"}}), encoding="utf-8")
+        read = Path.read_text
+        fail_at = 0
+        note_reads = 0
+
+        def cannot_read_note(path: Path, *args: str, **kwargs: str) -> str:
+            nonlocal note_reads
+            if path == note:
+                note_reads += 1
+                if note_reads == fail_at:
+                    raise OSError("Fixture account note read failed.")
+            return read(path, *args, **kwargs)
+
+        def apply(*_args: object, **_kwargs: object) -> None:
+            with patch.object(Path, "read_text", cannot_read_note):
+                _ = accounts.check_profile_switch_account("claude", entry.target.account)
+
+        def run_local(request: next_moves.ProfileNextMove) -> CompletedProcess[str]:
+            command = ["run-queued-profile", request.controller_request]
+            with redirect_stderr(io.StringIO()) as errors:
+                status = accounts.main(command)
+            return CompletedProcess(command, status, "", errors.getvalue())
+
+        reason = f"accounts: could not read {note}: Fixture account note read failed."
+        with (patch.object(moves, "is_profile_pilot_registry", return_value=True),
+              patch.object(next_moves, "profile_registry_host", return_value=entry.registry_host),
+              patch.object(models_registry, "preview_snapshot", return_value=snapshot),
+              patch.object(models_registry, "requested_model", return_value=settings),
+              patch.object(accounts, "_profile_reset_usage_ready", return_value=True),
+              patch.object(accounts, "profile_account_capacity",
+                           return_value=accounts.ProfileAccountCapacity(preferred.label, (preferred,))),
+              patch.object(accounts, "preview_move", return_value=preview),
+              patch.object(accounts, "apply_move", side_effect=apply) as launch,
+              patch.object(accounts, "check_claude_launch_credit"),
+              patch.object(accounts, "_move_target_login_end", side_effect=AssertionError("Unexpected token read.")),
+              patch.object(accounts, "_run_queued_profile_move", side_effect=run_local)):
+            for fail_at in (1, 2):
+                with self.subTest(fail_at=fail_at):
+                    note_reads = 0
+                    self.assertEqual(self.run_profile_queue(NOW), [f"unit: {reason}"])
+                    self.assertEqual(note_reads, fail_at)
+                    self.assertEqual(next_moves.read_profile_next_moves(), (replace(entry, reason=reason),))
+            self.assertEqual(launch.call_count, 2)
+
+    def test_profile_sign_in_refuses_a_login_that_resolves_to_another_account(self) -> None:
+        login = "fixture@example.invalid"
+        note_file.notes_dir().mkdir()
+        for label in ("claude2", "claude4"):
+            _ = note_file.note_path(label).write_text(f"---\nlogin: {login}\n---\n", encoding="utf-8")
+        directory = accounts.account_dir("claude4")
+        directory.mkdir()
+        _ = agent_accounts.claude_config_file(directory).write_text(
+            json.dumps({"oauthAccount": {"emailAddress": login}}), encoding="utf-8")
+        destination = accounts.NamedAccount("claude4", directory)
+        self.assertEqual(accounts.account_identity(directory), agent_accounts.NumberedAccount("claude2", directory, login))
+        with patch.object(accounts, "_move_target_login_end", return_value=agent_accounts.LoginEndKnown(NOW + timedelta(days=1))) as token:
+            live = accounts.move_target_sign_in(destination, NOW)
+            profile = accounts.move_target_sign_in(destination, NOW, profile_move=True)
+        self.assertIsInstance(live, accounts.MoveRefused)
+        self.assertEqual(profile, live)
+        token.assert_not_called()
 
     def test_remote_profile_edits_go_to_the_queue_host(self) -> None:
         entry = replace(self.profile_entry(next_moves.TargetReset(NOW)), registry_host="registry-fixture")

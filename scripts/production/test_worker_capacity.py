@@ -130,7 +130,7 @@ class WorkerCapacityTests(StaffTestCase):
         _ = self.enterContext(mock.patch.object(herdr, "Herdr"))
         _ = self.enterContext(mock.patch.object(quota_state, "no_worker_mode", return_value=True))
         _ = self.enterContext(mock.patch.object(showrunners, "load_settings", return_value=showrunners.ShowrunnerSettings(
-            threshold_percent=1, stall_minutes=5, faults_to=staff.Duty.SHOWRUNNER_FAULTS, always=[])))
+            threshold_percent=1, stall_minutes=5, faults_to=staff.Duty.SHOWRUNNER_FAULTS, always=staff.Duty.QUOTA_NOTICES)))
 
     def stop(self, first: Sequence[worker_panes.WorkerPane], *later: worker_panes.WorkerPane, repeat: bool = False) -> int:
         self.first = list(first)

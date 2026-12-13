@@ -273,6 +273,13 @@ def finish(path: Path, *, discard: bool = False,
     if Path(record.path).resolve() != path:
         return worktrees.Kept(path, f"the worktree record names {record.path}")
     if os.path.lexists(path):
+        adopted = worktrees.adopt_head_branch(path, record)
+        if isinstance(adopted, worktrees.Kept):
+            return adopted
+        if adopted != record:
+            print(f"{path}: HEAD is on branch {adopted.branch}, not the recorded branch {record.branch}; "
+                  + f"the record now names {adopted.branch}, and branch {record.branch} stays")
+            record, revision = adopted, worktrees.worktree_record_revision(record_path)
         if (refusal := check_finish(path, record, discard=discard)) is not None:
             return refusal
         if (kept := remove_checkout(path, record, discard=discard)) is not None:
