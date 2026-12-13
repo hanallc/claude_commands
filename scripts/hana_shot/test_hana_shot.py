@@ -200,6 +200,7 @@ class Fake:
         self.ray_cast_backfaces_registered: bool = False
         self.fit_moves_camera: bool = False
         self.fit_animation_reads: int = 0
+        self.g_fit_radius: float = 4.0
         self.camera_yaw: float = 0.0
         self.camera_pitch: float = 0.3
         self.camera_radius: float = 6.0
@@ -254,6 +255,14 @@ class Fake:
                 self.camera_yaw = cast(float, fit["yaw"])
                 self.camera_pitch = cast(float, fit["pitch"])
                 self.camera_radius = 6.0 * (1.0 + cast(float, fit["margin"]))
+                self.camera_moving_reads = self.fit_animation_reads
+            if method == "world.mutate_components" and params.get("component") == ORBIT_CAM:
+                orbit = cast(hana_shot.OrbitCamValue, params["value"])
+                self.camera_yaw = orbit["orbit"]["current"]["yaw"]
+                self.camera_pitch = orbit["orbit"]["current"]["pitch"]
+                self.camera_radius = orbit["zoom"]["current"]
+            if method == "hana/invoke_command" and params.get("command") == "camera::focus_target":
+                self.camera_radius = self.g_fit_radius
                 self.camera_moving_reads = self.fit_animation_reads
             if method == "brp_extras/move_mouse":
                 if self.camera_moving_reads:
@@ -367,6 +376,8 @@ def query(fake: Fake, params: dict[str, object]) -> list[SceneEntityFixture]:
             {"entity": entity, "components": {path: {"id": tool_id, "definition": definition}}, "has": {AABB: False}}
             for entity, path, tool_id, definition in fake.tool_entities
         ]
+    elif hana_shot.SELECTED in with_types:
+        rows = [row for row in fake.named_entities if hana_shot.SELECTED in row["components"]]
     elif any(path in data.get("components", []) for path in (NAME, GLOBAL_TRANSFORM, CHILD_OF, hana_shot.DRAWN_BY_SHOW)):
         if fake.named_entity_snapshots:
             fake.named_entities = fake.named_entity_snapshots.pop(0)
@@ -654,6 +665,7 @@ class FaceShotTests(HanaShotTest):
 
     def test_face_fit_event_uses_target_axis_and_preserves_margin_and_record(self) -> None:
         self.fake.fit_moves_camera = True
+        self.fake.named_entities.append({"entity": 102, "components": {NAME: "Other", hana_shot.SELECTED: {}}})
         result = self.shot("--target", "name:Panel", "--face", "+z", "--mode", "fit", "--margin", "0.2")
 
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -662,10 +674,45 @@ class FaceShotTests(HanaShotTest):
         self.assertAlmostEqual(cast(float, event["yaw"]), math.pi / 4)
         self.assertAlmostEqual(cast(float, event["pitch"]), -math.asin(1 / math.sqrt(3)))
         self.assertEqual(event["margin"], 0.2)
+        self.assertEqual(self.fake.methods("hana/invoke_command"), [])
         [line] = self.timing_lines()
         self.assertEqual(line["face"], "+z")
         [attempt] = cast(list[dict[str, object]], line["attempts"])
         self.assertEqual(attempt["face"], "+z")
+
+    def test_selected_face_fit_sets_orbit_before_invoking_g(self) -> None:
+        self.fake.named_entities[0]["components"][hana_shot.SELECTED] = {}
+        self.fake.fit_animation_reads = 2
+        result = self.shot("--target", "name:Panel", "--face", "+z", "--margin", "0.2")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.fit_events(), [])
+        mutation, focus = [call for call in self.fake.calls
+                           if call["method"] in ("world.mutate_components", "hana/invoke_command")]
+        self.assertEqual(mutation["method"], "world.mutate_components")
+        self.assertEqual(mutation["params"]["component"], ORBIT_CAM)
+        pose = cast(hana_shot.OrbitCamValue, mutation["params"]["value"])
+        angles = pose["orbit"]["target"]
+        self.assertAlmostEqual(angles["yaw"], math.pi / 4)
+        self.assertAlmostEqual(angles["pitch"], -math.asin(1 / math.sqrt(3)))
+        self.assertEqual(pose["orbit"]["current"], angles)
+        self.assertEqual(pose["pan"]["current"], [0, 1, 0])
+        self.assertEqual(pose["zoom"]["current"], 6)
+        self.assertEqual(focus, {"method": "hana/invoke_command", "params": {"command": "camera::focus_target"}})
+        self.assertEqual(self.fake.camera_radius, self.fake.g_fit_radius)
+        self.assertEqual(len(self.fake.methods("brp_extras/screenshot")), 1)
+
+    def test_selected_fit_captures_when_g_already_holds_the_view(self) -> None:
+        self.fake.named_entities[0]["components"][hana_shot.SELECTED] = {}
+        self.fake.camera_radius = self.fake.g_fit_radius
+        self.fake.camera_pitch = 0.0
+        result = self.shot("--target", "name:Panel")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.fit_events(), [])
+        self.assertEqual(self.fake.methods("world.mutate_components"), [])
+        self.assertEqual(self.fake.methods("hana/invoke_command"), [{"command": "camera::focus_target"}])
+        self.assertEqual(len(self.fake.methods("brp_extras/screenshot")), 1)
 
     def test_face_pose_defaults_focus_to_translation_and_keeps_radius(self) -> None:
         result = self.shot("--target", "name:Panel", "--face", "-z", "--mode", "pose", "--radius", "9")
@@ -2264,10 +2311,10 @@ class LocateTests(HanaShotTest):
 
 class SelectorTests(HanaShotTest):
     def target_queries(self) -> list[dict[str, object]]:
+        other_filters = {EDITOR_CAMERA, PRIMARY_WINDOW, hana_shot.SELECTED}
         return [
             request for request in self.fake.methods("world.query")
-            if EDITOR_CAMERA not in cast(dict[str, list[str]], request.get("filter") or {}).get("with", [])
-            and PRIMARY_WINDOW not in cast(dict[str, list[str]], request.get("filter") or {}).get("with", [])
+            if other_filters.isdisjoint(cast(dict[str, list[str]], request.get("filter") or {}).get("with", []))
         ]
 
     def test_malformed_selectors_are_refused_before_any_call(self) -> None:
