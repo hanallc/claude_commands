@@ -16,6 +16,20 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
 class VerifyTokenCancellationTests(VerifyTokenOwnershipFixture):
+    def test_sigterm_during_the_final_watch_check_runs_the_stop_hook(self) -> None:
+        systemctl = self.root / "stubs/systemctl"
+        # Signal the waiter before the liveness check returns inactive.
+        _ = systemctl.write_text('#!/bin/sh\nkill -TERM "$PPID" || exit 1\nexit 3\n')
+        systemctl.chmod(0o755)
+        waiter = VERIFY.parent.parent / "lib" / "wait.sh"
+        result = subprocess.run(
+            ["bash", str(waiter), "--unit", "fixture", "--interval", str(TEST_HANG_GUARD_SECS),
+             "--on-stop", 'printf "%s\\n" "$WAIT_END"'],
+            env=self.environment, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS,
+        )
+        self.assertEqual(result.returncode, 128 + signal.SIGTERM, result.stderr)
+        self.assertEqual(result.stdout, "stopped TERM\n")
+
     def test_group_cleanup_ends_without_pidfd_support(self) -> None:
         child = self.enterContext(launch([sys.executable, "-c", "import signal; signal.pause()"],
                                          env=verify_test_environment()))

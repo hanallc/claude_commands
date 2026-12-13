@@ -5167,7 +5167,8 @@ class CostLedger:
         except OSError as error:
             print(f'aws_target: cannot save the cost read status: {error}', file=sys.stderr)
 
-    def _save_gate_account(self, state: LedgerEvidence, inputs: _GateStartInputs | None) -> None:
+    def _save_gate_account(self, state: LedgerEvidence, inputs: _GateStartInputs | None, *,
+                           journal_locked: bool = False) -> None:
         """Publish the account revision under the ledger lock and invalidate its totals."""
         record = state.gate_start_record
         if record is None:
@@ -5186,8 +5187,11 @@ class CostLedger:
         with ExitStack() as publication:
             def verify() -> None:
                 # The account lock is held. A busy journal lock must not wait here.
-                access = publication.enter_context(exclusive(self.directory / LAUNCH_JOURNAL_LOCK, wait=False))
-                if access is LockResult.BUSY or not _spending_versions_match(source.pricing):
+                if not journal_locked:
+                    access = publication.enter_context(exclusive(self.directory / LAUNCH_JOURNAL_LOCK, wait=False))
+                    if access is LockResult.BUSY:
+                        raise SpendingInputsChanged('Cost files changed during the account update')
+                if not _spending_versions_match(source.pricing):
                     raise SpendingInputsChanged('Cost files changed during the account update')
                 source.require_current_journal()
 
@@ -5456,16 +5460,21 @@ class CostLedger:
                           breach: LimitBreach, now: int) -> None:
         """Save a refusal only while its spending inputs match."""
         with self._locked() as state:
-            current = state.gate_start_record
-            if current is None:
-                raise SpendingInputsChanged('Cost files changed during the spending check')
-            current.require_same_spending(previous_record)
-            inputs.require_same_pricing(self.gate_start_inputs(settings_path))
-            previous = state.events.copy()
-            record_limit_event(state, read_settings(settings_path), breach.period, breach.key, breach.count,
-                               breach.limit, now)
-            if state.events != previous:
-                self._save(state, inputs=inputs)
+            self._record_gate_limit(state, settings_path, previous_record, inputs, breach, now)
+
+    def _record_gate_limit(self, state: LedgerEvidence, settings_path: Path, previous_record: _GateStartRecord,
+                           inputs: _GateStartInputs, breach: LimitBreach, now: int, *,
+                           journal_locked: bool = False) -> None:
+        current = state.gate_start_record
+        if current is None:
+            raise SpendingInputsChanged('Cost files changed during the spending check')
+        current.require_same_spending(previous_record)
+        inputs.require_same_pricing(self.gate_start_inputs(settings_path))
+        previous = state.events.copy()
+        record_limit_event(state, read_settings(settings_path), breach.period, breach.key, breach.count,
+                           breach.limit, now)
+        if state.events != previous:
+            self._save_gate_account(state, inputs, journal_locked=journal_locked)
 
     def reserve_gpu_closure_copy(self, settings_path: Path, request: GpuClosureCopy) -> GpuClosureCopy | GateCapReached:
         """Reserve the transfer before S3 receives the copy request."""
@@ -5683,18 +5692,31 @@ class CostLedger:
             self.start_limit_notice_delivery(settings_path, request.at)
         return breach_reason(breach)
 
-    def recheck_gate_booking(self, settings_path: Path, attempt: str, now: int) -> str:
+    def recheck_gate_booking(self, settings_path: Path, attempt: str, now: int, *, final: bool = False) -> str:
         """Check the pending booking against the current account bill."""
         if _GateBookingHistory(self.directory).path.is_file():
-            reader = GateSpendingReader(self.directory)
-            snapshot = reader.read_snapshot()
-            if snapshot.start_record is not None:
-                booking = self._launchable_gate(snapshot.evidence, attempt)
-                if not isinstance(booking.state, GateLaunchPending):
-                    raise LedgerUnavailable('The gate booking cannot launch a box')
-                if booking.expires <= now:
-                    raise _GateBookingExpired('The gate booking cannot launch a box')
-                return reader.recheck_start_record(snapshot, settings_path, booking, now)
+            with ExitStack() as locks:
+                if final:
+                    locks.enter_context(ledger_writer(self.directory))
+                    locks.enter_context(self._gate_start_publication_locks('until available'))
+                reader = GateSpendingReader(self.directory)
+                snapshot = reader.read_snapshot()
+                if (record := snapshot.start_record) is not None:
+                    booking = self._launchable_gate(snapshot.evidence, attempt)
+                    if not isinstance(booking.state, GateLaunchPending):
+                        raise LedgerUnavailable('The gate booking cannot launch a box')
+                    if booking.expires <= now:
+                        raise _GateBookingExpired('The gate booking cannot launch a box')
+                    check = reader.recheck_start_record(snapshot, settings_path, booking, now)
+                    if check.breach is not None and check.inputs is not None:
+                        if final:
+                            self._record_gate_limit(self._read(), settings_path, record, check.inputs, check.breach,
+                                                    now, journal_locked=True)
+                        else:
+                            self.record_gate_limit(settings_path, record, check.inputs, check.breach, now)
+                        locks.close()
+                        self.start_limit_notice_delivery(settings_path, now, daemon=False)
+                    return check.reason
         with self._locked() as state:
             event_count = len(state.events)
             reason, notice_pending = self._recheck_gate_booking(state, settings_path, attempt, now)
@@ -5779,7 +5801,7 @@ class CostLedger:
             with self._locked(gate_only=True) as state:
                 self._set_gate_region(state, attempt, region, client_token=client_token)
                 self._save(state)
-            yield self._gate_start_launch_steps(settings_path)
+            yield self._gate_start_launch_steps(settings_path, final=True)
             return
         notices: list[tuple[Path, int]] = []
         with self.transaction() as state:
@@ -5803,12 +5825,14 @@ class CostLedger:
         for settings_path, now in notices:
             self.start_limit_notice_delivery(settings_path, now, daemon=False)
 
-    def _gate_start_launch_steps(self, settings_path: Path | None) -> GateLaunchTransaction:
+    def _gate_start_launch_steps(self, settings_path: Path | None, *, final: bool = False) -> GateLaunchTransaction:
         def close(attempt: str, now: int) -> None:
             self.resolve_gate(attempt, GateAbsent(now), settings_path=settings_path)
 
         def check(path: Path, attempt: str, now: int) -> str:
             try:
+                if final:
+                    return self.recheck_gate_booking(path, attempt, now, final=True)
                 return _retry_gate_spending(partial(self.recheck_gate_booking, path, attempt, now))
             except _GateBookingExpired as error:
                 return str(error)
@@ -7791,6 +7815,40 @@ class _GateJournalIndex:
             position, stop = position + 1, end
         if position != count or stop != mark.version.size:
             raise ValueError('Incomplete launch index')
+        return self._read_history(mark, count, path, database, immutable=immutable)
+
+    def recent_history(self, mark: _GateJournalMark, count: int, path: Path, database: Path) -> GateLaunchHistory:
+        """Check only the index rows from the newest launch on, and the last row against the journal size.
+
+        Each launch evidence pass needs only these rows. A check of every row read 11 MB each minute (List 2734)."""
+        newest = cast(tuple[float, int] | None, self.connection.execute(
+            "SELECT at, position FROM rows WHERE position < ? AND at IS NOT NULL AND result = 'launched' "
+            + 'ORDER BY at DESC LIMIT 1', (count,)).fetchone())
+        first = count - 1 if newest is None else newest[1]
+        since = inf if newest is None else newest[0]
+        position, stop = first, None
+        # Two parts, so each uses its own index: the newest positions, and the rows timed from the newest launch.
+        for row in cast(Iterable[tuple[object, ...]], self.connection.execute(
+                f'SELECT {_LAUNCH_SELECT}, seal FROM rows WHERE position >= :first AND position < :count UNION '
+                + f'SELECT {_LAUNCH_SELECT}, seal FROM rows INDEXED BY rows_at WHERE at >= :since ORDER BY position',
+                {'first': first, 'count': count, 'since': since})):
+            entry, seal = row[:-1], row[-1]
+            if cast(int, entry[0]) >= count:
+                break
+            row_position, start, end = cast(int, entry[0]), cast(int, entry[1]), cast(int, entry[2])
+            if end <= start or _entry_seal(entry) != seal:
+                raise ValueError('Invalid launch index row')
+            if row_position >= first:
+                if row_position != position or (stop is not None and start != stop):
+                    raise ValueError('Invalid launch index row')
+                position, stop = position + 1, end
+        if count and (position != count or stop != mark.version.size):
+            raise ValueError('Incomplete launch index')
+        return self._read_history(mark, count, path, database, immutable=True)
+
+    @staticmethod
+    def _read_history(mark: _GateJournalMark, count: int, path: Path, database: Path, *, immutable: bool
+                      ) -> GateLaunchHistory:
         status = database.stat()
         version = mark.version
         base = _LaunchBase(database, (status.st_dev, status.st_ino), count, immutable)
@@ -7954,6 +8012,18 @@ class GateSpendingReader:
         saved = self._read_launch_history()
         return saved.value if isinstance(saved, _SpendingFileRead) else _EMPTY_GATE_HISTORY
 
+    def read_recent_launch_history(self) -> GateLaunchHistory:
+        """Read the journal when only the rows from the newest launch on decide the result.
+
+        The index check skips older rows. The read keeps no copy for other readers, which check every row."""
+        path = self._book.launch_history_path.absolute()
+        version = _spending_file_version(path)
+        if isinstance(version, _SpendingFileMissing):
+            return _EMPTY_GATE_HISTORY
+        saved = self._refresh_launch_history(path, version, None, keep_snapshot_on_append=False, for_ranking=False,
+                                             publish_index=False, recent_only=True)
+        return saved.history.value
+
     def read_pricing_launch_history(self) -> GateLaunchHistory:
         """Read the journal and prepare an index update for launch pricing."""
         saved = self._read_launch_history(publish_index=True)
@@ -8007,7 +8077,8 @@ class GateSpendingReader:
 
     @staticmethod
     def _refresh_launch_history(path: Path, version: _SpendingFileVersion, saved: _CachedGateJournal | None, *,
-                                keep_snapshot_on_append: bool, for_ranking: bool, publish_index: bool) -> _CachedGateJournal:
+                                keep_snapshot_on_append: bool, for_ranking: bool, publish_index: bool,
+                                recent_only: bool = False) -> _CachedGateJournal:
         index_path = path.with_suffix('.index.sqlite')
         base = None
         publish = publish_index
@@ -8030,6 +8101,7 @@ class GateSpendingReader:
                     if mark is not None and (mark.version == version or mark.append_matches(stream, version)):
                         history = (saved.history.value if saved is not None and saved.mark == mark
                                    and saved.history.value.reads_index(database)
+                                   else index.recent_history(mark, count, path, database) if recent_only
                                    else index.history(mark, count, path, database, immutable=not publish_index))
                         # Immutable reads use the checkpoint without creating WAL files. Discard a concurrent checkpoint.
                         if index_version is None or index_version == _spending_file_version(database):
@@ -8113,15 +8185,9 @@ class GateSpendingReader:
         return self._project_booking(snapshot, settings_path, request, save=False, checked_at=now).reason
 
     def recheck_start_record(self, snapshot: GateSpendingSnapshot, settings_path: Path,
-                             booking: GateReservation, now: int) -> str:
-        record = snapshot.start_record
-        if record is None:
-            raise LedgerUnavailable('the gate start record is unavailable')
-        projection = self._project_booking(snapshot, settings_path, booking, save=False, checked_at=now)
-        if projection.breach is not None and projection.inputs is not None:
-            self._book.record_gate_limit(settings_path, record, projection.inputs, projection.breach, now)
-            self._book.start_limit_notice_delivery(settings_path, now, daemon=False)
-        return projection.reason
+                             booking: GateReservation, now: int) -> _GateBookingProjection:
+        """Price the current booking with the supplied snapshot."""
+        return self._project_booking(snapshot, settings_path, booking, save=False, checked_at=now)
 
     def reserve_start_record(self, snapshot: GateSpendingSnapshot, settings_path: Path, request: GateReservation
                              ) -> GateReserved | GateCapReached | GateAttemptEnded:

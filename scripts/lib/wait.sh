@@ -80,9 +80,7 @@ watch_alive() {
     return 0
 }
 
-end="ended"
-status=0
-while :; do
+handle_stop_request() {
     if [[ -n "$stop_requested" ]] && (( ! stopped )); then
         stopped=1
         end="stopped $stop_requested"
@@ -95,6 +93,12 @@ while :; do
             WAIT_END="$end" eval "$on_stop"
         fi
     fi
+}
+
+end="ended"
+status=0
+while :; do
+    handle_stop_request
     print_new_lines
     if [[ -n "$step" ]]; then
         eval "$step"
@@ -114,6 +118,7 @@ while :; do
 done
 print_new_lines
 [[ -z "$follow_rest" ]] || printf '%s\n' "$follow_rest"
+handle_stop_request
 exec {pause_fd}<&-
 [[ -z "$follow_fd" ]] || exec {follow_fd}<&-
 trap - TERM INT HUP
