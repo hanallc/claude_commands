@@ -431,22 +431,22 @@ SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''(() => {
   frame?.dispatchEvent(new Event('for-you-snapshot',{bubbles:true}));
  }
  function apply(fresh){
-  const keepRefusal=card=>pending.has(card.dataset.action) ||
-   (!fresh && card.hasAttribute('data-refusal-delivery'));
+  const refusalsComplete=fresh?.hasAttribute('data-refusal-read-complete');
   const button=document.activeElement;
   const focused=button?.matches('[data-copy-code]') && button.closest('[data-action]')?.dataset.action;
   const old=new Map([...cards.querySelectorAll('[data-action]')].map(node=>[node.dataset.action,node]));
   const next=[...(fresh?.querySelectorAll('[data-action]') ?? [])].map(node=>{
    const previous=old.get(node.dataset.action);
    old.delete(node.dataset.action);
-   if(previous && (keepRefusal(previous) || previous.dataset.cardRevision===node.dataset.cardRevision)) return previous;
+   if(previous && (pending.has(previous.dataset.action) || previous.dataset.cardRevision===node.dataset.cardRevision)) return previous;
    previous?.replaceWith(node);
    return node;
   });
   for(const node of old.values()){
-   if(keepRefusal(node)) next.push(node);
+   const hasDelivery=node.hasAttribute('data-refusal-delivery');
+   if(pending.has(node.dataset.action) || (hasDelivery && !refusalsComplete)) next.push(node);
    else{
-    if(fresh?.hasAttribute('data-refusal-read-complete') && node.hasAttribute('data-refusal-delivery')) sent.hidden=false;
+    if(hasDelivery) sent.hidden=false;
     node.remove();
    }
   }
