@@ -2222,6 +2222,11 @@ def _worker_result_pending(delivery: str) -> bool:
                                 FAILED_RESULT_PUSH))
 
 
+def result_not_sent(delivery: str) -> bool:
+    """Read whether the result delivery is still waiting and typed nothing into the worker's conversation."""
+    return delivery.startswith((DEFERRED_WORKER_RESULT, FAILED_WORKER_SUBMISSION))
+
+
 def _result_delivery_accepted(delivery: str) -> bool:
     return delivery.startswith(("sent: ", "queued: ", "skipped: ", "kept: ", "already delivered: "))
 
