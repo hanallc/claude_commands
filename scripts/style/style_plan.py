@@ -4344,14 +4344,14 @@ def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: 
         reads: list[style_next_adapter.DecisionInput] = []
         unit = str(row.staff_id)
         effects = style_next_adapter.reply_list(reply, "effects")
+        status = reply.get("status")
         # At capacity, Rust can resume the first assigned ticket before it reads decisions.
-        assigned = ledger.assigned_ticket_ids(unit) if reply.get("status") == "resume" else ()
-        resumes_without_decisions = (
+        assigned = ledger.assigned_ticket_ids(unit) if status == "resume" else ()
+        no_decisions_to_read = (status == "merge_wait" and not effects) or (
             bool(assigned) and len(assigned) >= refill.limit and assigned[0] == reply.get("ticket")
-            and all(effect["kind"] in ("clear_sync_wait", "write_pending_sync", "delete_pending_sync")
-                    for effect in effects)
+            and all(effect["kind"] in ("clear_sync_wait", "write_pending_sync", "delete_pending_sync") for effect in effects)
         )
-        if not resumes_without_decisions:
+        if not no_decisions_to_read:
             families = refill.config.assignment(row.unit).families
             direct = (issue for ticket in ledger.queued_tickets(unit)
                       if ticket["family"] in families and ticket["kind"] == "proposal" and ticket["finding_ids"]
