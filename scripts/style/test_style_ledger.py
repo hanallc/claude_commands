@@ -14,10 +14,10 @@ import sqlite3
 import subprocess
 import sys
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from contextlib import closing, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, closing, contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from functools import lru_cache
 from typing import IO, cast, final
@@ -34,6 +34,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.direct import phase_reservation, recorder_state
 from scripts.lib import berth_board, unit_runs
 from scripts.lib.berth_board import read_board as read_berth_board
+from scripts.lib.file_lock import LockAvailability, probe_existing_exclusive
 from scripts.production import staff
 from scripts.style.style_plan_test_support import StylePlanFixture
 
@@ -227,6 +228,53 @@ class StyleLedgerRecordsTests(LedgerTestCase):
                     self.assertFalse(acquired.is_set(), "second worktree entered a held refill lock")
             contender.result(timeout=TEST_HANG_GUARD_SECS)
         self.assertTrue(acquired.is_set(), "refill lock was not released on context exit")
+
+    def test_record_waits_for_another_worktree_before_opening_the_ledger(self) -> None:
+        worktree = self.root / "other-checkout"
+        _ = self.git("worktree", "add", "-q", "-b", "other", str(worktree))
+        lock_path = style_ledger.ledger_location(self.repo).database.parent / "record.lock"
+        lock_path.parent.mkdir(parents=True)
+        flock = fcntl.flock
+
+        for verdict in ("clean", "removed"):
+            with self.subTest(verdict=verdict), ExitStack() as stack:
+                with lock_path.open("a") as lock:
+                    flock(lock, fcntl.LOCK_EX)
+                    holder = stack.enter_context(subprocess.Popen(
+                        [sys.executable, "-c", "import sys\nsys.stdin.read()"],
+                        stdin=subprocess.PIPE, pass_fds=(lock.fileno(),),
+                    ))
+                    _ = stack.callback(holder.kill)
+                record = mock.Mock()
+                record_removed = mock.Mock(return_value=style_ledger.removed_cell(
+                    "ticket", "rule", self.sources[0], self.initial_tip))
+                ledger = mock.Mock(spec=style_ledger.Ledger, record=record, record_removed=record_removed)
+
+                @contextmanager
+                def open_stub(*_args: object, **_kwargs: object) -> Generator[mock.Mock]:
+                    self.assertIs(probe_existing_exclusive(lock_path), LockAvailability.HELD)
+                    yield ledger
+                    self.assertIs(probe_existing_exclusive(lock_path), LockAvailability.HELD)
+
+                def observe_lock(descriptor: int, operation: int) -> None:
+                    if operation == fcntl.LOCK_EX:
+                        with self.assertRaises(BlockingIOError):
+                            flock(descriptor, operation | fcntl.LOCK_NB)
+                        opened.assert_not_called()
+                        _ = holder.communicate(timeout=TEST_HANG_GUARD_SECS)
+                    flock(descriptor, operation)
+
+                arguments = ["style_ledger.py", "record", "--repo", str(worktree), "--rule", "rule",
+                             "--path", self.sources[0], "--commit", self.initial_tip, "--ticket", "ticket",
+                             "--worker", "worker", "--verdict", verdict]
+                with (mock.patch.object(fcntl, "flock", side_effect=observe_lock),
+                      mock.patch.object(style_ledger, "open_ledger", side_effect=open_stub) as opened,
+                      mock.patch.object(sys, "argv", arguments), redirect_stdout(io.StringIO())):
+                    style_ledger.main()
+                self.assertEqual(holder.returncode, 0)
+                opened.assert_called_once()
+                (record if verdict == "clean" else record_removed).assert_called_once()
+                self.assertIs(probe_existing_exclusive(lock_path), LockAvailability.AVAILABLE)
 
     def assert_generation_backfill(
         self, rows: tuple[tuple[str, str, str, str], ...], expected: dict[str, str],

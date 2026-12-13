@@ -25,7 +25,7 @@ import tomllib
 import uuid
 from collections import Counter, OrderedDict, defaultdict, deque
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from enum import StrEnum
@@ -39,6 +39,7 @@ from typing import Concatenate, Literal, TypedDict, cast
 from scripts.production.issues import Issue, frontmatter
 from scripts.lib import berth_board, conf
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.file_lock import exclusive
 from scripts.lib.git_blob import git_blob_id
 from scripts.lib.user_zone import user_zone
 from scripts.production import staff, session_staff
@@ -11485,6 +11486,15 @@ def publication_lock(repo: Path) -> Generator[None]:
 
 
 @contextmanager
+def record_lock(repo: Path) -> Generator[None]:
+    """Run one record command at a time for the repository."""
+    folder = ledger_location(repo).database.parent
+    folder.mkdir(parents=True, exist_ok=True)
+    with exclusive(folder / "record.lock"):
+        yield
+
+
+@contextmanager
 def refill_lock(repo: Path) -> Generator[None]:
     """Retry merged claims and serialize selection before refill reads the board."""
     location = ledger_location(repo)
@@ -11823,7 +11833,9 @@ def main() -> None:
     try:
         access = (LedgerAccess.HELD_CORRECTION_PREVIEW
                   if args.command == "correct-clean-to-held" and args.dry_run else LedgerAccess.READ_WRITE)
-        with open_ledger(Path(args.repo), access=access) as ledger:
+        repo = Path(args.repo)
+        lock = record_lock(repo) if args.command == "record" else nullcontext()
+        with lock, open_ledger(repo, access=access) as ledger:
             if args.command == "migrate-staff-ids":
                 changes = ledger.migrate_staff_ids(references=tuple(args.references), stop_after_first=args.stop_after_first)
                 print("\n".join(changes) if changes else "unchanged")
