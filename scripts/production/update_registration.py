@@ -1276,6 +1276,8 @@ def find_review_question_in_folder(folder: QuestionFolder,
 
 def read_question_record(path: Path, owner: str = "", *, index_only: bool = False) -> QuestionRecord:
     """Read one question at its native path."""
+    if index_only:
+        record_store.verify_question_encoding(path)
     fields = (record_store.read_index_header(path, None) if index_only else record_store.read_header(path, strict=True))
     records = _question_records([Issue(path, fields)], legacy_owner=owner)
     if len(records) != 1:
@@ -1321,7 +1323,12 @@ def selected_question_records(paths: list[Path], statuses: tuple[str, ...], owne
         keys = keys | {"registration"}
     for path in paths:
         if index_only:
-            fields = record_store.read_index_header(path, sources, keys=keys, select=wanted)
+            def validated(issue: Issue) -> bool:
+                if issue.value("record_type") == "question":
+                    record_store.verify_question_encoding(path)
+                return wanted(issue)
+
+            fields = record_store.read_index_header(path, sources, keys=keys, select=validated)
         elif strict:
             fields = record_store.read_header(path, sources=sources, strict=True)
             if not wanted(Issue(path, fields)):

@@ -1425,6 +1425,19 @@ def investigation_items(members: staff.StaffSnapshot, *, owners: tuple[staff.Sta
                             try:
                                 header = issue_store.numbered_header_fields(issue_store.read_numbered_header(stream))
                                 number, state = header['id'].text, header['state'].text
+                                fields = {key: value.text for key, value in header.items()}
+                                kind = investigation.InvestigationKind(fields.get('kind', 'investigation'))
+                                recorded_owner = record_store.record_owner(record_store.RecordKind.INVESTIGATION,
+                                    Issue(path, {'owner': [fields['owner']]} if 'owner' in fields else {}), identity)
+                                if recorded_owner != identity:
+                                    raise ValueError('record identity differs from its path')
+                                presence = investigation.InvestigationReviewPresence(
+                                    fields.get('review_presence', investigation.InvestigationReviewPresence.LISTED))
+                                if (investigation_review_type(kind) not in kinds or (
+                                        presence is investigation.InvestigationReviewPresence.REMOVED
+                                        and not (isinstance(selection, ExactReviewRecord)
+                                                 and fields.get('list_destination')))):
+                                    continue
                                 if linked_ids is not None and number not in linked_ids[identity]:
                                     continue
                                 if state == investigation.InvestigationState.READ:
@@ -1439,8 +1452,7 @@ def investigation_items(members: staff.StaffSnapshot, *, owners: tuple[staff.Sta
                                     proof = new_item_dialog.saved_submission_proof_identity(encoded.text, number)
                                     if proof is not None:
                                         sources.append(reply_proofs.path_for(proof))
-                                content = record_store.RecordText({key: value.text for key, value in header.items()},
-                                                                  issue_store.read_numbered_body(stream))
+                                content = record_store.RecordText(fields, issue_store.read_numbered_body(stream))
                             except (ValueError, KeyError) as error:
                                 raise investigation.InvestigationError(f'{path}: {error}') from error
                         record = investigation.read_review_record(path, content=content)
@@ -1464,7 +1476,11 @@ def investigation_items(members: staff.StaffSnapshot, *, owners: tuple[staff.Sta
 
 
 def investigation_type(record: investigation.Investigation) -> ReviewType:
-    return ReviewType.BUG if record.kind == investigation.InvestigationKind.BUG else ReviewType.INVESTIGATION
+    return investigation_review_type(record.kind)
+
+
+def investigation_review_type(kind: investigation.InvestigationKind) -> ReviewType:
+    return ReviewType.BUG if kind is investigation.InvestigationKind.BUG else ReviewType.INVESTIGATION
 
 
 def on_list(item: ReviewItem) -> bool:
@@ -1898,7 +1914,8 @@ def split_efficiency_line(line: str) -> tuple[str, str, str]:
 def efficiency_ledger(doc: Path) -> Path | NoEfficiencyLedger:
     """Read the ledger path or name its absence."""
     try:
-        return Path(production_field(doc.read_text(encoding='utf-8').splitlines(), EFFICIENCY_LEDGER_FIELD)).expanduser()
+        with doc.open(encoding='utf-8') as source:
+            return Path(production_field((line.rstrip('\n') for line in source), EFFICIENCY_LEDGER_FIELD)).expanduser()
     except (Refusal, OSError, UnicodeError):
         return NoEfficiencyLedger()
 
@@ -1928,15 +1945,56 @@ def production_efficiency_ledgers(members: staff.StaffSnapshot, documents: tuple
         yield path, owner
 
 
+@dataclass(frozen=True)
+class EfficiencyLedgerRow:
+    index: int
+    offset: int
+    size: int
+    outcome: str
+
+
+@lru_cache(maxsize=128)
+def efficiency_ledger_index(path: Path, revision: record_store.FileStamp) -> tuple[EfficiencyLedgerRow, ...]:
+    """Index candidate rows and retain their original line numbers."""
+    rows: list[EfficiencyLedgerRow] = []
+    offset = 0
+    index = 0
+    with path.open('rb') as source:
+        for data in source:
+            for line in data.decode('utf-8').splitlines(keepends=True):
+                size = len(line.encode('utf-8'))
+                words = line.splitlines()[0]
+                if EFFICIENCY_LINE.match(words):
+                    result = split_efficiency_line(words)[2]
+                    # The state rule needs only the outcome, without the explanation.
+                    outcome = result.split(maxsplit=1)[0] if result else ''
+                    rows.append(EfficiencyLedgerRow(index, offset, size, outcome))
+                offset += size
+                index += 1
+        if record_store.status_stamp(os.fstat(source.fileno())) != revision:
+            raise OSError(f'The ledger changed during indexing: {path}')
+    return tuple(rows)
+
+
+class EfficiencyLedgerRead(Enum):
+    DISCOVER = 'Discover the ledgers named in the production documents.'
+
+
 def efficiency_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *, zone: ZoneInfo,
                      sources: list[Path] | None = None,
                      states: tuple[ReviewState, ...] = REVIEW_STATES,
                      owner_options: dict[staff.StaffId, str] | None = None,
                      shown_id: ReviewShownId | AllReviewRecords = ALL_RECORDS,
-                     selection: ReviewSelection = ALL_RECORDS) -> list[ReviewItem]:
+                     selection: ReviewSelection = ALL_RECORDS,
+                     prepared_ledgers: tuple[tuple[Path, staff.StaffId], ...] | EfficiencyLedgerRead
+                     = EfficiencyLedgerRead.DISCOVER) -> list[ReviewItem]:
     found: list[ReviewItem] = []
-    ledgers = (((selection.path, selection.owner),) if isinstance(selection, ExactReviewRecord)
-               else production_efficiency_ledgers(members, documents, sources))
+    if isinstance(selection, ExactReviewRecord):
+        ledgers = ((selection.path, selection.owner),)
+    elif isinstance(prepared_ledgers, EfficiencyLedgerRead):
+        ledgers = production_efficiency_ledgers(members, documents, sources)
+    else:
+        ledgers = prepared_ledgers
     for path, owner in ledgers:
         if not selection.includes(path):
             continue
@@ -1945,7 +2003,6 @@ def efficiency_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], 
         if sources is not None:
             sources.append(path)
         with guard_source(path, sources, skip=(FileNotFoundError,)):
-            lines = path.read_text(encoding='utf-8').splitlines()
             invalid: set[str] = set()
             def skip_review(source: Path, identity: str, error: Exception) -> None:
                 invalid.add(identity)
@@ -1957,19 +2014,23 @@ def efficiency_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], 
                     raise error
                 else:
                     logging.getLogger(__name__).warning('Review source %s (%s): %s', source, identity, error)
-            with guard_source(efficiency_reviews.path(path), sources):
+            with path.open('rb', buffering=0) as ledger, guard_source(efficiency_reviews.path(path), sources):
+                rows = efficiency_ledger_index(path, record_store.status_stamp(os.fstat(ledger.fileno())))
                 reviews = efficiency_reviews.read(path, sources, skipped=skip_review)
-                for index,line in enumerate(lines):
+                for row in rows:
+                    index = row.index
                     identity = f'E{index+1}'
                     if isinstance(shown_id, ReviewShownId) and identity.casefold() != shown_id.identity:
                         continue
                     with guard_record(path, sources, entry=identity) as readable:
                         if (not readable or not selection.includes(path, f'efficiency/{path}/{index}')
-                                or EFFICIENCY_LINE.match(line) is None or identity in invalid):
+                                or identity in invalid):
                             continue
                         review = reviews.get(identity, efficiency_reviews.EfficiencyReview())
-                        if efficiency_state(split_efficiency_line(line)[2], review) not in states:
+                        if efficiency_state(row.outcome, review) not in states:
                             continue
+                        _ = ledger.seek(row.offset)
+                        line = ledger.read(row.size).decode('utf-8').splitlines()[0]
                         item = efficiency_item(path, index, line, review, owner, members, zone)
                         if owner_options is not None:
                             owner_options[owner] = owner_name(owner, members)

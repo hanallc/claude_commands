@@ -29,6 +29,7 @@ from scripts.for_you.action import ActionStore, ActionStoreError, REVIEW_PATH
 from scripts.lib.user_zone import user_zone
 from scripts.production import change_review, change_routing, investigation, proposal_issue, proposals_table
 from scripts.production import delivery_state, list_exchange, producer_map, record_store, staff, the_list, update_registration
+from scripts.production.issues import source_paths
 from scripts.production.production_doc import Refusal as ProductionRefusal
 from scripts.production.record_store import FileStamp, state_root
 from scripts.rebuild import need
@@ -1251,7 +1252,8 @@ def numbered_review(item: ReviewItem) -> bool:
 
 
 def snapshot_review_records(root: Path, members: staff.StaffSnapshot, zone: ZoneInfo,
-                            sources: ReviewSourceStamps, *, questions: list[ReviewItem]) -> SnapshotReviewRecords:
+                            sources: ReviewSourceStamps, *, questions: list[ReviewItem],
+                            efficiency_ledgers: tuple[tuple[Path, staff.StaffId], ...]) -> SnapshotReviewRecords:
     """Use the prepared Questions for Review cards and List detail."""
     documents = review_items.local_review_documents(members)
     active = review_items.selected_states('active')
@@ -1261,7 +1263,8 @@ def snapshot_review_records(root: Path, members: staff.StaffSnapshot, zone: Zone
                                                history=list_publication.investigation_history)
     proposals = review_items.proposal_items(members, documents, zone=zone, states=active, sources=sources,
                                             include_registered=True)
-    efficiencies = review_items.efficiency_items(members, documents, zone=zone, states=active, sources=sources)
+    efficiencies = review_items.efficiency_items(members, documents, zone=zone, states=active, sources=sources,
+                                                 prepared_ledgers=efficiency_ledgers)
     items = review_items.with_later([*questions, *changes, *reports, *proposals, *efficiencies], sources, zone=zone)
     cards = review_items.ordered([item for item in items if item.state in active or moved_question(item)], sources, zone)
     for item in reports:
@@ -1466,12 +1469,14 @@ def saved_list_reviews(root: Path, snapshot: ReviewSnapshot, previous: Mapping[L
 
 @dataclass(frozen=True)
 class PreparedReviewQuestions:
-    """Keep the Questions and the staff and source data from that read."""
+    """Keep the Questions and the source indexes prepared before assembly."""
 
     questions: list[ReviewItem]
     sources: ReviewSourceStamps
     zone: ZoneInfo
     actions: for_you.ForYouSnapshot
+    change_ranges: change_review.PreparedReviewedRanges
+    efficiency_ledgers: tuple[tuple[Path, staff.StaffId], ...]
     started: float
     read_at: float
 
@@ -1479,7 +1484,7 @@ class PreparedReviewQuestions:
 def prepare_review_questions(root: Path, *,
                              question_queue: review_items.QuestionQueueCache | review_items.QuestionQueueRead
                              = review_items.QuestionQueueRead.FROM_DISK) -> PreparedReviewQuestions:
-    """Read the Question history before starting the snapshot build."""
+    """Read the Question history and prepare indexes before assembly."""
     started, read_at = time.perf_counter(), time.time()
     folder = root / change_page.CONSOLE_FOLDER
     sources = ReviewSourceStamps(review_save_bug.file_source_failure)
@@ -1495,7 +1500,17 @@ def prepare_review_questions(root: Path, *,
     questions = (question_queue.read(actions.members, documents, zone, sources)
                  if isinstance(question_queue, review_items.QuestionQueueCache)
                  else review_items.question_items(actions.members, documents, zone=zone, sources=sources))
-    return PreparedReviewQuestions(questions, sources, zone, actions, started, read_at)
+    change_folder = change_review.lists_directory()
+    ranges = change_review.prepare_reviewed_ranges(
+        source_paths(change_folder, change_review.PREFIX+'*.md', sources=sources))
+    ledgers: list[tuple[Path, staff.StaffId]] = []
+    for path, owner in review_items.production_efficiency_ledgers(actions.members, documents, sources):
+        with guard_source(path, sources, skip=(FileNotFoundError,)):
+            stamp = record_store.file_stamp(path)
+            if stamp != record_store.MISSING_STAMP:
+                _ = review_items.efficiency_ledger_index(path, stamp)
+                ledgers.append((path, owner))
+    return PreparedReviewQuestions(questions, sources, zone, actions, ranges, tuple(ledgers), started, read_at)
 
 
 @record_store.shared_record_folders()
@@ -1516,8 +1531,9 @@ def build_snapshot(root: Path, *, prepared: PreparedReviewQuestions | review_ite
     submission_keys: dict[str, str] = {}
     unavailable_cards: set[str] = set()
     status = change_page.DeliveryStatus(root)
-    items, numbered_reviews, list_publication = snapshot_review_records(
-        root, members, zone, sources, questions=prepared.questions)
+    with change_review.supplied_reviewed_ranges(prepared.change_ranges):
+        items, numbered_reviews, list_publication = snapshot_review_records(
+            root, members, zone, sources, questions=prepared.questions, efficiency_ledgers=prepared.efficiency_ledgers)
     track_list_folders(sources)
     notices_before_handoffs = len(sources.notices)
     keys = answer_sources.ReviewHandoffKeys.from_items(items, sources)
@@ -1563,7 +1579,8 @@ def build_snapshot(root: Path, *, prepared: PreparedReviewQuestions | review_ite
     later = record_table.park_settings(settings)
     title_limit = conf.read_or_repository('production').whole('question_title_max_chars')
     log_max_height = record_table.log_max_height_rem(settings)
-    list_records = publish_list_records(root, records, members, zone, sources, numbered_reviews, list_publication)
+    with change_review.supplied_reviewed_ranges(prepared.change_ranges):
+        list_records = publish_list_records(root, records, members, zone, sources, numbered_reviews, list_publication)
     notices = tuple(sources.notices.values())
     action_notices = tuple(review_items.utf8_display(f'{failure.source}: {failure.reason}') for failure in actions.unavailable)
     snapshot = ReviewSnapshot('',records,entries,members,

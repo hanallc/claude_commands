@@ -15,6 +15,7 @@ from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import StrEnum
+from functools import lru_cache
 from io import StringIO
 from itertools import chain
 from pathlib import Path
@@ -1121,6 +1122,32 @@ def number_fields(path: Path, keys: frozenset[str]) -> Issue:
     except (OSError, UnicodeError) as error:
         raise OSError(f"Cannot read record {path}: {error}") from error
     return record_text_fields(path, text, keys)
+
+
+class RecordEncoding(StrEnum):
+    VALID_UTF8 = 'valid UTF-8'
+    INVALID_UTF8 = 'invalid UTF-8'
+
+
+@lru_cache(maxsize=32768)
+def _record_encoding(path: Path, revision: FileStamp) -> RecordEncoding:
+    """Validate each new revision without keeping its body."""
+    with path.open(encoding='utf-8', newline='') as source:
+        try:
+            while source.read(65536):
+                pass
+        except UnicodeError:
+            return RecordEncoding.INVALID_UTF8
+        if status_stamp(os.fstat(source.fileno())) != revision:
+            raise OSError(f'The record changed during validation: {path}')
+    return RecordEncoding.VALID_UTF8
+
+
+def verify_question_encoding(path: Path) -> None:
+    """Keep the unreadable notice for a Question with damaged text."""
+    revision = file_stamp(path)
+    if _record_encoding(path, revision) is RecordEncoding.INVALID_UTF8:
+        raise OSError(f'Cannot read record {path}: invalid UTF-8')
 
 
 def read_index_header(path: Path, sources: list[Path] | None, *, keys: frozenset[str] = ALL_FIELDS,

@@ -32,6 +32,7 @@ import re
 import sys
 from dataclasses import replace
 from datetime import date, datetime
+from itertools import islice
 from pathlib import Path
 from typing import NamedTuple, cast
 
@@ -108,6 +109,21 @@ def read_lines(path: Path, *, sources: list[Path] | None = None) -> list[str]:
         return []
 
 
+def proposer_lines(path: Path, sources: list[Path] | None) -> list[str]:
+    """Read only the lines that can name the proposer."""
+    if sources is not None:
+        sources.append(path)
+    try:
+        with path.open('rb') as source:
+            return [line.decode('utf-8').rstrip('\r\n') for line in islice(source, 12)]
+    except FileNotFoundError:
+        return []
+    except (OSError, UnicodeError):
+        if sources is not None:
+            raise
+        return []
+
+
 def by_line(lines: list[str]) -> tuple[str, str]:
     """The proposer and date a doc states as `Proposed|Written <date> by <who>`, or two empty strings."""
     found = BY_LINE.search(" ".join(lines))
@@ -133,7 +149,7 @@ def ledger_rows(ledger: Path, *, sources: list[Path] | None = None) -> list[Row]
         if named is not None:
             title = title[: named.start()]
             file_name = named["file"] or f"{named['link']}.md"
-            proposer, _ = by_line(read_lines(backlog / file_name, sources=sources)[:12])
+            proposer, _ = by_line(proposer_lines(backlog / file_name, sources))
         rows.append(Row(proposer or "plan backlog", title, found["date"], BACKLOG_STATES[found["state"]]))
     return rows
 
