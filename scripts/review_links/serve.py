@@ -2054,10 +2054,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             media = "text/html; charset=utf-8"
             filed: dict[str, object] | None = None
             try:
-                copy = fields.get('list-copy')
-                list_copy: review_page.LinkedCardSelection = review_page.ListReviewCopySelection.BY_KEY
-                if copy and 'body' in fields and fields.get('view') == ['card']:
-                    list_copy = review_page.ListReviewCopy(copy[0])
                 snapshot = server.review_cache.get()
                 if 'filed' in fields:
                     item = fields['filed'][0]
@@ -2070,8 +2066,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     item = next((fields[name][0] for name in ('jump', 'item', 'body') if name in fields), '')
                     include_done_link = 'body' not in fields or fields.get('view') == ['card']
                     allow_shown_id = 'jump' not in fields and 'item' in fields and fields.get('item-kind') == ['id']
-                    if (item and fields.get('from') != ['studio-question']
-                            and list_copy is review_page.ListReviewCopySelection.BY_KEY):
+                    if item and fields.get('from') != ['studio-question']:
                         location = snapshot.filed_item_url(root, item, include_done=include_done_link,
                                                           allow_shown_id=allow_shown_id)
                         if not location and 'body' not in fields and change_page.change_review.split_row_key(item) is not None:
@@ -2086,12 +2081,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                             snapshot = review_page.refresh_card_owner(root, snapshot, key)
                             include_done = view is not review_page.ReviewBodyView.TABLE or fields.get('saved') == ['1']
                             legacy = fields.get('legacy', [''])[0]
-                            selection = list_copy
-                            if (view is review_page.ReviewBodyView.STUDIO_QUESTION
-                                    and list_copy is review_page.ListReviewCopySelection.BY_KEY and 'list-item' in fields):
-                                selection = self.list_review_selection(server, fields['list-item'][0], key)
+                            list_item = fields.get('list-item', [''])[0]
+                            selection = (self.list_review_selection(server, list_item, key)
+                                         if view is review_page.ReviewBodyView.STUDIO_QUESTION and list_item
+                                         else review_page.ListReviewCopySelection.BY_KEY)
                             content = (snapshot.linked_card(root, key, view=view, legacy=legacy, selection=selection,
-                                                               list_item=fields.get('list-item', [''])[0])
+                                                           list_item=list_item)
                                        if include_done else snapshot.body(key))
                         except LookupError as error:
                             status = 404
@@ -4012,7 +4007,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if not wanted:
             # Words are the only sign of this save in the log. An action with no words stays pending.
             return False
-        item = next((item for item in review_items.read(server.root, include_filed=True) if item.key == key), None)
+        members = staff.snapshot()
+        records = review_items.records_by_key(server.root, key, members)
+        item = review_page.pick_list_review(records, members)
         return item is not None and any(event.who == 'nate' and event.time >= since and wanted in ' '.join(event.words.split())
                                         for event in item.log)
 
@@ -5955,7 +5952,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             self.root, start_worker=False, initialize_on_start=initialize_review and mode is ServerMode.LIVE,
             staff_scope=self.staff_read_scope, report=journal_line if initialize_review and mode is ServerMode.LIVE
             else None)
-        self.list_review_cache: list_page.LinkedReviewCache = list_page.LinkedReviewCache()
+        self.list_review_cache: list_page.LinkedReviewCache = list_page.LinkedReviewCache(self.review_cache.question_queue)
         self.studio_cache: studio_cache.StudioPageCache = studio_cache.StudioPageCache(
             self.studio_build, self.studio_inputs, warm_start=initialize_review and mode is ServerMode.LIVE,
             report=journal_line if initialize_review and mode is ServerMode.LIVE else None)
