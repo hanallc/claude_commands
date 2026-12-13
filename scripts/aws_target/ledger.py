@@ -4089,6 +4089,12 @@ class GateBookingTransaction:
     check_launch_booking: _CheckGateLaunchBooking
 
 
+def _retry_gate_spending[Result](check: Callable[[], Result]) -> Result:
+    with suppress(SpendingInputsChanged):
+        return check()
+    return check()
+
+
 class CostLedger:
     def __init__(self, directory: Path) -> None:
         self.directory: Path = directory
@@ -5275,10 +5281,15 @@ class CostLedger:
 
             def refresh(path: Path) -> None:
                 _ = self.saved_charges(path)
-                self.refresh_gate_start(path, int(clock()))
+                # The cap check reads current evidence even if this cache update conflicts.
+                with suppress(SpendingInputsChanged):
+                    self.refresh_gate_start(path, int(clock()))
+
+            def reserve(path: Path, request: GateReservation) -> GateReserved | GateCapReached | GateAttemptEnded:
+                return _retry_gate_spending(partial(self.reserve_gate, path, request))
 
             launch = self._gate_start_launch_steps(settings_path)
-            yield GateBookingTransaction(refresh, self.reserve_gate, owner, launch.check_launch_booking)
+            yield GateBookingTransaction(refresh, reserve, owner, launch.check_launch_booking)
             return
         with self._locked() as state:
             def saved_charges(settings_path: Path) -> None:
@@ -5325,7 +5336,7 @@ class CostLedger:
 
         def check(path: Path, attempt: str, now: int) -> str:
             try:
-                return self.recheck_gate_booking(path, attempt, now)
+                return _retry_gate_spending(partial(self.recheck_gate_booking, path, attempt, now))
             except _GateBookingExpired as error:
                 return str(error)
 
