@@ -891,14 +891,32 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             state.observations.clear()
         check = ledger.GateSpendingReader.gate_booking_refusal
         writes: list[float] = []
+        started = threading.Event()
+        ready = threading.Event()
 
         def write_during_check(reader: ledger.GateSpendingReader, snapshot: ledger.GateSpendingSnapshot,
-                               settings_path: Path, request: ledger.GateReservation) -> str:
-            # Another process appends a launch row while this check runs.
+                               settings_path: Path, request: ledger.GateReservation, *,
+                               ledger_locked: bool) -> str:
+            # Write directly to test an append outside the lock protocol.
             row: dict[str, object] = {'time': self.now, 'result': 'launched', 'attempt': f'other-{len(writes)}'}
-            cloud_gate.append_launch(directory, row, gate_job=GATE_JOB_NOT_RECORDED)
+            store.append_line(directory / 'cloud-gate-launches.jsonl', row)
             writes.append(self.now)
-            return check(reader, snapshot, settings_path, request)
+            return check(reader, snapshot, settings_path, request, ledger_locked=ledger_locked)
+
+        def append_peer() -> LockAvailability:
+            self.assertTrue(started.wait(WATCHDOG_RESULT_TIMEOUT_SECS))
+            access = probe_existing_exclusive(directory / ledger.LAUNCH_JOURNAL_LOCK)
+            if access is LockAvailability.HELD:
+                ready.set()
+            row: dict[str, object] = {'time': self.now, 'result': 'finished', 'attempt': 'peer'}
+            cloud_gate.append_launch(directory, row, gate_job=GATE_JOB_NOT_RECORDED)
+            ready.set()
+            return access
+
+        def check_with_peer(*args: object, **kwargs: object) -> str:
+            started.set()
+            self.assertTrue(ready.wait(WATCHDOG_RESULT_TIMEOUT_SECS))
+            return check(*args, **kwargs)  # pyright: ignore[reportArgumentType]
 
         with (mock.patch.object(target_config, 'ssh_target_state_directory', return_value=directory),
               mock.patch.object(cloud_gate, 'account_settings_path', return_value=self.settings),
@@ -910,6 +928,11 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                     self.assertEqual(cloud_gate.availability(),
                                      placement.EvidenceNeeded('Cost files changed during the spending check'))
             self.assertEqual(len(writes), 3)
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                write = executor.submit(append_peer)
+                with mock.patch.object(ledger.GateSpendingReader, 'gate_booking_refusal', check_with_peer):
+                    self.assertIsInstance(cloud_gate.availability(), cloud_gate.Available)
+                self.assertIs(write.result(WATCHDOG_RESULT_TIMEOUT_SECS), LockAvailability.HELD)
             self.assertIsInstance(cloud_gate.availability(), cloud_gate.Available)
             numeric_settings(self.settings, {'daily_limit_usd': '0.01'})
             self.assertIn('daily_limit', self.unavailable_reason())
@@ -5126,9 +5149,10 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         recheck = self.book.recheck_gate_booking
         checks: list[tuple[bool, str]] = []
 
-        def conflict(settings_path: Path, booking_attempt: str, now: int, *, final: bool = False) -> str:
+        def conflict(settings_path: Path, booking_attempt: str, now: int) -> str:
             booking = self.book.read_gate_booking(booking_attempt)
             assert booking is not None
+            final = bool(booking.client_token)
             checks.append((final, booking.client_token))
             if not final:
                 return recheck(settings_path, booking_attempt, now)

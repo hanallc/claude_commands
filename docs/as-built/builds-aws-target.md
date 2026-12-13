@@ -495,6 +495,7 @@ The live registry has no AWS scaler entry.
 
 The queue checks slot availability and daily spending room before it grants AWS.
 The availability and spending checks use `GateSpendingReader`.
+The availability spending preview holds the ledger and journal locks while it reads and checks its spending snapshot.
 
 Each check runs in a child process of the admission service (`scripts/build_queue/scaler_reading.py`).
 A child without an answer within `api_timeout_s` ends, and the check shows "the AWS child process gave no answer in N s".
@@ -835,7 +836,6 @@ The backup stages the ledger before it takes an SQLite snapshot of the history.
 Backup and restore check that the snapshot contains the ledger's ended bookings.
 Other staged ledgers use grouped closed charges while the input revision and accounting day match.
 It reads the shared resource evidence from the start record when the evidence fits within the 32 KiB target.
-The worker prices refresh and cleanup inputs before it acquires `cost-ledger.lock`.
 Under the lock, it checks that bookings, spending totals, account evidence, and pricing inputs still match the projection.
 An open booking uses the same spending formula before and after launch.
 The worker accepts changes to the runtime facts of open bookings, including heartbeats and launch and cleanup details.
@@ -844,15 +844,14 @@ The worker accepts journal changes that preserve the launch times, instance type
 Launch counts affect pricing when a closed booking uses a share of billed S3 costs.
 The worker takes `cloud-gate-launches.lock` before it takes `cost-ledger.lock`.
 If the ledger lock is busy, the worker releases the launch journal lock before it waits.
-It holds both locks during the version check and replacement.
-During reserve and final launch recheck, both locks cover the input reads, cost calculation, and any booking or cap refusal write.
+Refresh, cleanup, reserve, both booking rechecks, and account pricing hold both locks through the spending decision and publication.
+Staging holds the source and target locks while it reads and publishes the staged record.
 The worker releases both locks before it delivers notices or sends the AWS launch request.
 The launch journal lock protects launch appends and Spot snapshot replacements.
 The Spot refresh syncs the temporary file before it takes the launch journal lock.
-The check compares the bill and Hana provider directory versions without scanning their files under the ledger lock.
+The publication check uses directory versions to detect replaced bills and Hana provider files.
 Cleanup writes the confirmed outcome to history before it replaces the start record.
-Another open booking's heartbeat can advance the ledger revision during cleanup.
-Cleanup keeps that heartbeat and records the confirmed outcome and the controller receipt.
+Cleanup keeps the recorded facts of other open bookings.
 Before cleanup publishes, it also checks that the booking it closes still has the same owner, instance, and runtime facts.
 A retry keeps the first outcome for an unchanged booking.
 A history row can change only if the booking ID matches, the open booking changed, and the close revision is newer.
@@ -863,6 +862,7 @@ After the deadline, the worker leaves settlement pending for reconciliation.
 The worker keeps the launch decline if settlement remains pending.
 Confirmed termination retries use the same termination evidence.
 `aws_target.py migrate-ledger` compares versions 2 and 3 in a temporary folder outside the live ledger folder.
+The dry run uses existing source locks while it copies the spending inputs.
 It checks the source locks to settle abandoned GPU copies in the comparison.
 It releases the reserve for an abandoned copy with no parts at risk.
 It reports the exact spending totals, admission decisions, and installed writers that need version 3 support.

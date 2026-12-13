@@ -456,7 +456,8 @@ def availability(mode: gate.SuiteMode = gate.SuiteMode.GATE, daily_limit: DailyL
         proposed = replace(ledger.gate_booking(values, 'placement-preview', now, now + values.whole('lifetime_minutes') * 60),
                            daily_limit=daily_limit)
         try:
-            reason = reader.gate_booking_refusal(snapshot, policy_path, proposed)
+            with reader.locked_snapshot() as spending:
+                reason = reader.gate_booking_refusal(spending, policy_path, proposed, ledger_locked=True)
         except ledger.SpendingInputsChanged:
             raise
         except (OSError, ValueError, ArithmeticError) as error:
