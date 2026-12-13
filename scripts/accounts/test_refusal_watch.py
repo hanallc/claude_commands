@@ -376,10 +376,11 @@ class RefusalWatchTests(unittest.TestCase):
 
     def authority_membership(self) -> staff.StaffSnapshot:
         record = self.membership()
+        installed = {identity for row in record.rows for identity in (row.id, row.current_session)}
         sessions = tuple(staff.StaffRow(staff.StaffId(owner["session_id"]), "session", owner["name"],
                                         staff.STAFF_ROOT, current_session=staff.StaffId(owner["session_id"]))
                          for owner in self.owners if owner["kind"] == "top-level"
-                         and record.by_current_session(owner["session_id"]) is None)
+                         and owner["session_id"] not in installed)
         return replace(record, rows=(*record.rows, *sessions))
 
     def process_dir(self, pid: int) -> account.ConfiguredClaudeFolder | account.ProcessEnvironmentUnread:

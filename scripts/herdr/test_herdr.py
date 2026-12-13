@@ -4651,7 +4651,7 @@ class HerdrTests(unittest.TestCase):
 
     def test_move_pane_socket_timeout_falls_back_to_one_cli_read(self) -> None:
         client = herdr.Herdr("fixture")
-        info = {"shell_pid": 12, "foreground_process_group_id": 12, "foreground_processes": []}
+        info: dict[str, object] = {"shell_pid": 12, "foreground_process_group_id": 12, "foreground_processes": []}
         limits: list[float] = []
 
         def socket_timeout(_method: str, **_params: object) -> dict[str, object]:
@@ -4659,7 +4659,7 @@ class HerdrTests(unittest.TestCase):
             raise TimeoutError("fixture socket timeout")
 
         with (patch.dict(os.environ, {"HERDR_BIN": ""}),
-              patch.object(herdr.time, "monotonic", return_value=2.0),
+              patch.object(time, "monotonic", return_value=2.0),
               patch.object(client, "socket_request", side_effect=socket_timeout) as request,
               patch.object(client, "run", return_value=json.dumps({"result": {"process_info": info}})) as command,
               herdr.observed_move_panes(herdr.MovePaneReads())):
