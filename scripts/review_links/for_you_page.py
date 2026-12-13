@@ -17,6 +17,7 @@ from scripts.lib.user_zone import shown_time, user_zone
 from scripts.production import producer_map, refused_actions, staff, the_list, update_registration
 from scripts.review_links import change_browser, change_page, for_you, item_links, page_frame, page_version, staff_names
 from scripts.review_links.for_you_rows import ForYouRow, machine_location
+from scripts.review_links.refusal_answer_index import RefusalAnswerFailed, RefusalAnswerSending
 
 PAGE_PATH = "/console/for-you.html"
 CLEAR_PATH = "/console/for-you-clear"
@@ -167,10 +168,11 @@ def card(row: ForYouRow, *,
     requested = _requested_time(row, zone)
     delivery_attr = ''
     delivery_status = ''
-    if row.refusal_delivery is not None:
+    delivery = row.refusal_delivery
+    if isinstance(delivery, (RefusalAnswerSending, RefusalAnswerFailed)):
         delivery_attr = ' data-refusal-delivery'
-        error = row.refusal_delivery.error
-        message = 'Sending answer.' if error is None else 'Answer saved. Delivery failed: ' + error
+        message = ('Answer saved. Delivery failed: ' + delivery.error
+                   if isinstance(delivery, RefusalAnswerFailed) else 'Sending answer.')
         delivery_status = f'<p data-refusal-status role="status">{html.escape(message)}</p>'
     if row.refusal is not None:
         if row.question_href:

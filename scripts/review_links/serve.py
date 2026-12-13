@@ -5997,6 +5997,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.image_answer_recovery: threading.Thread | None = None
         self.image_answer_retries: dict[tuple[str, str], images.FeedbackRetry] = {}
         self.alert_recovery: threading.Thread | None = None
+        self.refusal_index_recovery: threading.Thread | None = None
         self.next_code_check: float = time.monotonic() + settings.number("code_check_seconds")
         self.module_stamps: dict[Path, tuple[int, int] | ModuleStampUnavailable] = loaded_module_stamps()
         if mode is ServerMode.LIVE:
@@ -6543,6 +6544,10 @@ class ReviewLinksServer(ThreadingHTTPServer):
         if now >= self.next_code_check:
             settings = conf.read("review_links")
             self.next_code_check = now + settings.number("code_check_seconds")
+            if self.refusal_index_recovery is None or not self.refusal_index_recovery.is_alive():
+                self.refusal_index_recovery = threading.Thread(
+                    target=refusal_answer_index.maintain, args=(self.root,), daemon=True)
+                self.refusal_index_recovery.start()
             if self.image_answer_recovery is None or not self.image_answer_recovery.is_alive():
                 self.image_answer_recovery = threading.Thread(
                     target=images.recover_answers, args=(self.root, self.image_answer_retries), daemon=True)

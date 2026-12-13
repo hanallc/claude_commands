@@ -84,7 +84,7 @@ CURRENT_ASK_REPLY_HEADING = "\nAnswer the current question with this command:\n"
 SUPERSEDED_ASK_NOTICE = "\n\nA newer question superseded this question.\n"
 ASK_CLOSED_NOTICE = "\n\nThis question no longer accepts a reply."
 DELIVERY_ALERT_HANDOFF = "The user's answer is saved. Pass it on by hand."
-CLOSEOUT_PREFIX = ".review-link-closeout-alert-"
+CLOSEOUT_PREFIX = refusal_answer_index.CLOSEOUT_PREFIX
 IMAGE_QUESTION_ROW_PREFIX = "Images "
 # A question or words with Approved on a picture bring the changed picture when they imply a change.
 PICTURE_CHANGE_LINE = ("If the user's words imply a change, change the mockup and send the new picture with your answer. "
@@ -1439,13 +1439,15 @@ class DeliveryStatus:
 
     def discard_studio_delivery(self, page: ReviewPage, row: str) -> None:
         path = self.path(page, row)
-        path.unlink(missing_ok=True)
         if isinstance(page, UserQuestionPage) and _is_studio_refusal_answer(page, row):
-            try:
-                atomic_file.sync_folder(path.parent)
-                refusal_answer_index.discard(path, page.review_list)
-            except OSError as error:
-                print(f"review-links refusal answer index {row}: {error}", file=sys.stderr)
+            with refusal_answer_index.track(path, page.review_list):
+                path.unlink(missing_ok=True)
+                try:
+                    atomic_file.sync_folder(path.parent)
+                except OSError as error:
+                    print(f"review-links refusal answer delivery {row}: {error}", file=sys.stderr)
+        else:
+            path.unlink(missing_ok=True)
 
     def previous_submission_source(self, request: str, current: Path) -> Path:
         """Find a delivery saved before moves retained their original paths."""
@@ -1501,8 +1503,7 @@ class DeliveryStatus:
         return NoImageQuestionDispatch()
 
     def closeout_path(self, page: ReviewPage, row: str) -> Path:
-        name = self.path(page, row).name.removeprefix(DELIVERY_PREFIX)
-        return self.root / (CLOSEOUT_PREFIX + name + ".json")
+        return refusal_answer_index.closeout_path(self.path(page, row))
 
     def review_save_receipt(self, page: ReviewPage, row: str, intent: DeliveryIntent | None = None) -> Path:
         name = self.path(page, row).name.removeprefix(DELIVERY_PREFIX)
@@ -1584,7 +1585,12 @@ class DeliveryStatus:
 
     @staticmethod
     def write_closeout(path: Path, fields: StoredDeliveryCloseout) -> None:
-        atomic_file.write_bytes_atomic(path, (json.dumps(fields) + "\n").encode("utf-8"), mode=0o600)
+        question = Path(fields["review_list"])
+        row = fields["row"]
+        track = (refusal_answer_index.track(refusal_answer_index.delivery_path(path), question)
+                 if question.match(refusal_answer_index.SOURCE_PATTERN) and "/Studio/" in row else nullcontext())
+        with track:
+            atomic_file.write_bytes_atomic(path, (json.dumps(fields) + "\n").encode("utf-8"), mode=0o600)
 
     def start_review_dispatch_locked(self, delivery: MessageDelivery, slots: DeliverySlots,
                                      intent: DeliveryIntent, *, question: bool = False) -> bool:
@@ -1665,7 +1671,11 @@ class DeliveryStatus:
         else:
             _ = fields.pop("failed_delivery", None)
             if not fields["messages"] and dispatch is None and question is None and not fields.get("pending_alerts"):
-                path.unlink(missing_ok=True)
+                page, row = delivery.page, delivery.row
+                track = (refusal_answer_index.track(self.path(page, row), page.review_list)
+                         if isinstance(page, UserQuestionPage) and _is_studio_refusal_answer(page, row) else nullcontext())
+                with track:
+                    path.unlink(missing_ok=True)
                 return
         self.write_closeout(path, fields)
 
@@ -1891,9 +1901,6 @@ class DeliveryStatus:
             saved_question["kind"] = "feedback"
         path = self.path(page, row)
         refusal_answer = isinstance(page, UserQuestionPage) and _is_studio_refusal_answer(page, row)
-        if refusal_answer and isinstance(slots.verdict, DeliveryIntent):
-            refusal_answer_index.publish(path, page.review_list,
-                                         refusal_answer_index.PendingRefusalAnswer(row, slots.verdict.attempt))
         if fields and re.fullmatch(r"C\d+", row):
             saved_metadata = {} if new_handoff else saved_delivery_metadata(path)
             if new_handoff:
@@ -1919,7 +1926,8 @@ class DeliveryStatus:
             elif fields:
                 resume = (change_review.clear_change_later(page.review_list, row)
                           if new_handoff and "handed_at" in fields else nullcontext())
-                with resume:
+                track = refusal_answer_index.track(path, page.review_list) if refusal_answer else nullcontext()
+                with resume, track:
                     try:
                         atomic_file.write_bytes_atomic(path, (json.dumps(fields) + "\n").encode("utf-8"), mode=0o600)
                     except atomic_file.AtomicDurabilityUnconfirmed:

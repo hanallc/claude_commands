@@ -34,7 +34,7 @@ from scripts.rebuild import need
 from scripts.review_links import page_frame, refusal_answer_index, review_items
 from scripts.review_links.for_you_rows import (
     AWS_PRICE_CARD, GITHUB_ACCESS_CARD as GITHUB_ACCESS_CARD, MANUAL_CARD, REBUILD_CARD,
-    ActionRequesterName, CardKind, ForYouRow as ForYouRow, RebuildRequest, RefusalAnswerDelivery,
+    ActionRequesterName, CardKind, ForYouRow as ForYouRow, RebuildRequest,
 )
 from scripts.statusline import rebuild_row
 from scripts.whoami import github_unlock
@@ -433,8 +433,8 @@ def _refusal_question_paths(sources: list[Path], unavailable: list[UnavailableSo
 
 def _refusal_answer_deliveries(questions: Mapping[Path, update_registration.QuestionRecord],
                                sources: list[Path], unavailable: list[UnavailableSource],
-                               status: DeliveryStatus | None) -> dict[Path, RefusalAnswerDelivery]:
-    """Read the active attempts and failure records that Studio uses for retries."""
+                               status: DeliveryStatus | None) -> dict[Path, refusal_answer_index.RefusalAnswerDelivery]:
+    """Read the indexed status of active Studio deliveries."""
     from scripts.review_links import change_page
 
     try:
@@ -443,6 +443,11 @@ def _refusal_answer_deliveries(questions: Mapping[Path, update_registration.Ques
     except (OSError, ValueError) as error:
         unavailable.append(UnavailableSource("refusal answer delivery", str(error), partial=True))
         return {}
+    try:
+        if not refusal_answer_index.complete(status.root, sources):
+            unavailable.append(UnavailableSource("refusal answer delivery", "The index needs repair.", partial=True))
+    except OSError as error:
+        unavailable.append(UnavailableSource("refusal answer delivery", str(error), partial=True))
     entries: list[tuple[Path, Path]] = []
     for question_path in questions:
         try:
@@ -450,17 +455,12 @@ def _refusal_answer_deliveries(questions: Mapping[Path, update_registration.Ques
                            for entry in refusal_answer_index.entries(status.root, question_path, sources))
         except OSError as error:
             unavailable.append(UnavailableSource("refusal answer delivery", str(error), partial=True))
-    deliveries: dict[Path, RefusalAnswerDelivery] = {}
+    deliveries: dict[Path, refusal_answer_index.RefusalAnswerDelivery] = {}
     for entry, question_path in sorted(entries, key=lambda pair: pair[0].name):
         try:
             answer = refusal_answer_index.read_pending(status.root, entry, sources)
-            row = answer.row
-            page = change_page.ReviewPage(question_path, question_path.parent, (row,), "")
-            sources.append(status.closeout_path(page, row))
-            failure = status.closeout_fields(page, row).get("failed_delivery")
-            detail = failure["last_error"] if failure is not None and failure["attempt"] == answer.attempt else None
-            if detail is not None or question_path not in deliveries:
-                deliveries[question_path] = RefusalAnswerDelivery(detail)
+            if isinstance(answer, refusal_answer_index.RefusalAnswerFailed) or question_path not in deliveries:
+                deliveries[question_path] = answer
         except FileNotFoundError:
             continue
         except (OSError, ValueError, KeyError, TypeError) as error:
