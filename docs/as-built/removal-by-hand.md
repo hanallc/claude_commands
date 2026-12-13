@@ -11,13 +11,24 @@ Examples: a lint copy under `<target>/package/verify-lint-copy*`, a gate checkou
 This procedure does not apply to a numbered copy (`/build/<repo>/<unit>/<N>`) or to its lock and lease files.
 Remove those only with `copies.py remove --copy <path>` (see [Repository copies](copies.md)).
 
+## Pass-end lists
+
+At each worker pass close and at each phase end, `scratch.list_pass_end_folders` writes a `pass_end-<token>.jsonl` list in `~/.local/state/removal-lists`.
+The list names the unit's idle numbered copies and the scratch folders of its run folder. It removes nothing.
+A copy that a lease owner, a busy mark or a borrower holds stays off the list. A waiting run holds its lease.
+A scratch folder that a live process works in stays off the list. When the process scan fails, the list has no scratch folder.
+Each row is for review only: `removal_guard` never removes a `pass_end` row.
+
 ## When it applies
 
 This procedure applies when nate or a showrunner gives the yes. A showrunner approves a written list of exact paths. Each path on the list must lose no work: it has no uncommitted change, and each commit in it is on main. A path that fails this check goes to nate for review.
 
-## The four checks
+The unit that owns a path confirms its removal before the removal. The owner is the unit in the path, as in `/build/<repo>/<unit>/...`, or the unit of the worktree that made it.
+With no yes from the owning unit, the path stays.
 
-Do all four checks for each path. If one check fails, keep the folder and tell the showrunner.
+## The five checks
+
+Do all five checks for each path. If one check fails, keep the folder and tell the showrunner.
 
 1. **Typed path.** A session types the exact path in one command. Use no pattern, no glob, no variable, no script and no background job.
 2. **Real path.** `realpath <path>` prints the same path. No part of the path is a link.
@@ -28,6 +39,14 @@ Do all four checks for each path. If one check fails, keep the folder and tell t
      - the run log proves that no fix step ran on the copy;
      - the owner of the worktree says that the worktree does not need the content of the copy.
    - When `return-copy` failed, refused or withheld a fix, the folder stays until the third case applies.
+5. **Sweep checks.** For a path under the build root, run `~/.claude/scripts/lib/py ~/.claude/scripts/lint/sweep.py hand-check <path>`.
+   The command runs the sweep's checks and removes nothing. Exit 0 lets the path go. Exit 1 prints why the path stays.
+   - An output stays while its worktree exists, because the next phase of the unit builds there.
+   - A path stays while a waiting build step builds in it, in a child or in a parent (item 2795).
+     The check reads the waiting steps from the queue's published view, `admission/<view>.json` in the build queue store.
+     It matches each step's folder against the output names that Cargo recorded for that folder.
+     An unreadable view keeps the path.
+   - A path stays while a lease, a Cargo lock, a build hold or a live process uses it.
 
 ## The yes
 
@@ -45,7 +64,8 @@ Each removal adds one line to `~/.local/state/removal-lists/by-hand.log` on the 
 4. the result of check 2 (`realpath same`);
 5. the result of check 3 (`owner <pid> ended`, or the run id that ended);
 6. the result of check 4 (`return-copy ok`, `no fix step: <log path>`, or `owner said not needed: <who, when>`);
-7. who typed the removal (the session name);
-8. who gave the yes, and when.
+7. the result of check 5 (`hand-check ok`, or `outside the build root`);
+8. who typed the removal (the session name);
+9. who gave the yes, and when.
 
-Write the line in its own command, before the removal command. Remove the folder only when all four results pass.
+Write the line in its own command, before the removal command. Remove the folder only when all five results pass.
