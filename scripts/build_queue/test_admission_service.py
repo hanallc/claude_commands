@@ -3401,7 +3401,8 @@ class LandingTestTests(unittest.TestCase):
             local = local_candidate(fixture)
             candidates = (aws, local) if expired_cloud is not None else (local, aws)
             request = replace(request, route=ANY_ELIGIBLE_TARGET,
-                identity=replace(request.identity, step="gate", job=self.ALL_TESTS),
+                identity=replace(request.identity, step="gate", job=self.ALL_TESTS,
+                    asked=wire.AskedMachines((aws.destination.target, local.destination.target))),
                 profile=replace(request.profile, repo="claude_commands", step="gate"),
                 constraints=replace(request.constraints, candidates=candidates))
             if cloud_change != "placement_without_evidence":

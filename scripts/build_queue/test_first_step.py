@@ -214,9 +214,9 @@ class FirstStepTests(unittest.TestCase):
             self.assertTrue(run.passed)
             request, reply = replies[-1]
             self.assertEqual(reply.assignment.destination.target, SCALER_TARGET_NAME)
-            # The natedev lane of 0 leaves natedev out of the request, so the run does not wait in its line.
+            # The gate keeps the registered targets so a later pass can read a switch or lane change.
             self.assertEqual([candidate.destination.target for candidate in request.constraints.candidates],
-                             [SCALER_TARGET_NAME])
+                             [SCALER_TARGET_NAME, "mac-linux", "natedev"])
 
     def test_hand_gate_uses_default_targets_despite_the_caller_environment(self) -> None:
         from scripts.production import gate

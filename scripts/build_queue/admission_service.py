@@ -8375,8 +8375,9 @@ done
             try:
                 if isinstance(target_config.lane_limit(registry, destination.target, name, required=True),
                               target_config.ClosedLane):
-                    if destination.provider == "local" and self._has_other_place(request, destination):
-                        # A local lane of 0 is not an available place, so the step does not stand in its line (nate, Dec 6).
+                    if (destination.provider == "local" and request.identity.gate_targets is None
+                            and self._has_other_place(request, destination)):
+                        # A closed local lane keeps ordinary steps out of its line (List 2760).
                         return placement.FixedExclusion(
                             f"the {target_config.lane_repository_name(name)} lane on {destination.target} is 0")
                     return placement.TemporaryExclusion(closed)

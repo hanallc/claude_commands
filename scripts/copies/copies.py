@@ -4837,7 +4837,7 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
              assignments: Mapping[str, str] | None = None, wait_args: Sequence[str] | None = None,
              wait_for_gate: PreparedGateWait | None = None) -> int:
     """Run verify from a snapshot and other commands under a numbered copy lease."""
-    from scripts.build_queue import first_step
+    from scripts.build_queue import first_step, placement
     from scripts.build_queue.admission_protocol import NoParentReservation
     from scripts.build_targets.gate_targets import aws_first_holds, gate_reason_labels, parent_reservation
 
@@ -4863,6 +4863,9 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
     owner = checked_owner(args.owner) if args.owner else caller_owner()
     assignments = {**assignments, **item_environment(item)}
     check_source = gate_command_source_check(command, numbered_copy=True)
+    launcher = parse_command_program(command, keep_path=True)
+    installed_gate = (check_source is not None and not isinstance(launcher, OtherCommand)
+                      and Path(launcher[0]).is_absolute())
     nightly_launcher = first_step.nightly_launch_command(command)
     replaces = replaced_runs(args.replaces)
     if replaces and isinstance(verification, VerifyCommand):
@@ -4927,7 +4930,10 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
                 if targets is not None and targets.names and not prepares_gate:
                     direct = first_step.direct_gate_targets(targets.names)
                     other = tuple(name for name in targets.names if name not in direct)
-                    reason = "a gate outside the copy requires the local target or a Mac Linux guest"
+                    local = placement.LOCAL_GATE_REASON_LABEL
+                    with suppress(first_step.FirstStepRefused):
+                        local = first_step.local_gate_name()
+                    reason = f"a gate outside the copy requires {local} or {placement.GUEST_GATE_REASON_LABEL}"
                     if not direct or aws_first_holds(conf.read("build_targets"), first_step.asked_machines(targets), other):
                         raise CopyError(reason.capitalize())
                     targets = targets.restrict(direct, reason, retained_labels=gate_reason_labels(direct))
@@ -4977,7 +4983,7 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
             _ = child_environment.pop(PREPARED_GATE_FD, None)
             if NIGHTLY_REPLACES_ENV not in environment:
                 _ = child_environment.pop(NIGHTLY_REPLACES_ENV, None)
-            if nightly_launcher or check_source is None:
+            if nightly_launcher or not (installed_gate or first_step.canonical_gate_command(arguments, tree)):
                 return launch_command(arguments, cwd=tree, pass_fds=locks, env=child_environment, text=True)
             return run_prepared_gate(arguments, cwd=tree, descriptors=locks, environment=child_environment,
                                      wait=wait_for_gate)
