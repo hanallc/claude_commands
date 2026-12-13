@@ -50,6 +50,7 @@ class MemoryStopTests(unittest.TestCase):
         self.accepted: set[str] = set()
         self.refuse: set[str] = set()
         self.archived: set[str] = set()
+        self.user_entries: set[str] = set()
         self.journal_reads: list[list[str]] = []
 
     @override
@@ -78,6 +79,8 @@ class MemoryStopTests(unittest.TestCase):
             rows = [row for row in self.journal if int(row["__REALTIME_TIMESTAMP"]) <= float(until) * 1_000_000]
             if any(word.startswith("--file=") for word in command):
                 rows = [row for row in rows if row["__CURSOR"] not in self.archived]
+            if any(word.startswith("--file=") for word in command) or "--system" in command:
+                rows = [row for row in rows if row["__CURSOR"] not in self.user_entries]
             if "--lines=1" in command:
                 rows = rows[-1:]
             else:
@@ -336,6 +339,22 @@ class MemoryStopTests(unittest.TestCase):
         self.assertEqual([any(word.startswith("--file=") for word in read) for read in self.journal_reads], [True, False])
         self.assert_notice("Kernel global OOM killed cargo")
         self.assertEqual(self.cursor.read_text().strip(), "later")
+        self.journal_reads = []
+        self.at += 60
+        self.check_sample()
+        self.assertEqual([any(word.startswith("--file=") for word in read) for read in self.journal_reads], [True])
+
+    def test_a_user_journal_entry_never_becomes_the_cursor(self) -> None:
+        # List 2734, Dec 13: the read of all files saved a user journal cursor, so each pass read all files.
+        _ = self.open_journal()
+        self.start()
+        self.add_journal("stop", START + 10, GLOBAL, kernel=True)
+        self.add_journal("user", START + 20, "A user service entry.")
+        self.archived = {"old"}
+        self.user_entries = {"user"}
+        self.check_sample()
+        self.assert_notice("Kernel global OOM killed cargo")
+        self.assertEqual(self.cursor.read_text().strip(), "stop")
         self.journal_reads = []
         self.at += 60
         self.check_sample()
