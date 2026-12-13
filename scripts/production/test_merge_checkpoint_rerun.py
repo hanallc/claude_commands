@@ -312,6 +312,7 @@ exec {git} "$@"
                     self.executable(self.bin / "git", merge_wrapper.replace("__ON_MERGE__", 'kill -KILL "$PPID"'))
                 cause = "fatal: CI discovery failed after publication"
                 formatter_edit = "operator edit\n"
+                # The failure names a file of no row, so the whole group fails. A row's own file returns that row.
                 self.executable(self.bin / "validate_and_push.sh", STUB + f"""
 import signal
 first_attempt = state / "first-push-attempt"
@@ -325,7 +326,7 @@ else:
         Path({str(self.checkout / path)!r}).write_text({formatter_edit!r})
     print("=== STEP: taplo ===", flush=True)
     print("error: invalid TOML", file=sys.stderr, flush=True)
-    print("  ┌─ {path}:2:5", file=sys.stderr, flush=True)
+    print("  ┌─ src/unowned.toml:2:5", file=sys.stderr, flush=True)
     print("!!! VALIDATION FAILED at step: taplo !!!", flush=True)
 raise SystemExit(1)
 """)

@@ -4889,6 +4889,21 @@ def _group_part_merges(batch: _GroupBatch, group: merge_group_record.GroupRecord
                  for member in group.members_for_run_rows(action.rows))
 
 
+def _validation_owner(group: merge_group_record.GroupRecord,
+                      rows: tuple[tuple[merge_group_record.Member, MergeRequest, str], ...],
+                      error: ValidationPushFailed) -> land_queue.BatchCommit | None:
+    """The one pending row whose own files hold every file that the failed validation names."""
+    owners: set[land_queue.BatchCommit] = set()
+    for member, request, _head in rows:
+        own = {request.production.checkout / path
+               for path in _unit_paths(request, changed_paths(request, group.pinned.main_commit))}
+        if error.paths & own:
+            if not error.paths <= own or member.outcome is not merge_bisect.Outcome.PENDING:
+                return None
+            owners.add(member.row)
+    return next(iter(owners)) if len(owners) == 1 else None
+
+
 def _check_group_main(batch: _GroupBatch, group: merge_group_record.GroupRecord) -> None:
     production = batch.production
     published = fetch_gate_base(production, "push")
@@ -4927,16 +4942,23 @@ def _push_group_part(batch: _GroupBatch, group: merge_group_record.GroupRecord, 
         _check_group_main(batch, group)
         group = group.begin(merge_group_record.Step.PUSHING, tip=candidate)
 
+    log_folder = _group_log(group, "push").parent
     try:
         validated = git(checkout, "show-ref", "--verify", "--quiet",
                         f"refs/checkpoint-groups/{group.group_id}/validated/{action.commit}")
-        log_folder = _group_log(group, "push").parent
         if validated.returncode == 0:
             tip = publish_checkpoint(shared, log_folder, action.commit, before_publish=before_push, already_validated=True)
         else:
             tip = publish_checkpoint(shared, log_folder, action.commit, before_publish=before_push)
     except _ValidationChangedTree as error:
         return _regate_group_part(batch, group, action, error.tip, validated=True)
+    except ValidationPushFailed as error:
+        if (owner := _validation_owner(group, rows, error)) is None:
+            raise
+        # Group 52, Dec 13: the failure stopped the group at adding_entries, and each run failed the same way.
+        _remove_group_entries(batch, group)
+        return group.begin_validation_return(owner, str(log_folder / f"merge_{shared.commit[:7]}_push.log"),
+                                             f"The push validation failed in the files of this row: {error.detail}")
     with cancellation.defer_cleanup_signals():
         group = group.begin(merge_group_record.Step.PUSHED, tip=tip)
         _ = CHECKPOINT_PUBLISHED.set(True)
@@ -5351,8 +5373,12 @@ def _save_group_return(request: MergeRequest, group: merge_group_record.GroupRec
 
 
 def _requested_return(group: merge_group_record.GroupRecord) -> land_queue.BatchCommit | None:
-    """The first pending member that the line asks the group to return, between two steps (group 8, Dec 12)."""
-    if group.step not in (merge_group_record.Step.GATING, merge_group_record.Step.PLANNING) or group.plan is None:
+    """The first pending member that the line asks the group to return, between two steps (group 8, Dec 12).
+
+    A group that stopped at adding_entries also returns it (group 52, Dec 13).
+    """
+    if group.step not in (merge_group_record.Step.GATING, merge_group_record.Step.PLANNING,
+                          merge_group_record.Step.ADDING_ENTRIES) or group.plan is None:
         return None
     rows = land_queue.return_requests(group)
     returned = {entry.row for entry in group.returns}
@@ -5582,6 +5608,9 @@ def _run_group(batch: _GroupBatch, group: merge_group_record.GroupRecord, upstre
         group = _save_group_failure_receipts(batch, group)
         if (requested := _requested_return(group)) is not None:
             gates = group.plan.gates if group.plan is not None else ()
+            if group.step is merge_group_record.Step.ADDING_ENTRIES:
+                # Nothing is pushed before the pushing step, so the entries of the stopped push go first.
+                _remove_group_entries(batch, group)
             group = group.begin_requested_return(requested, str(_group_log(group, gates[-1].run_id)) if gates else "")
         if group.step in (merge_group_record.Step.CLAIMED, merge_group_record.Step.GATING,
                           merge_group_record.Step.PLANNING, merge_group_record.Step.ADDING_ENTRIES):
