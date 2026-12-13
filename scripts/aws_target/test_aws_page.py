@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -13,9 +13,10 @@ from pathlib import Path
 import re
 import os
 import shutil
+import sqlite3
 import subprocess
 import time
-from typing import cast, override
+from typing import BinaryIO, cast, override
 import unittest
 from unittest import mock
 
@@ -29,6 +30,7 @@ from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, StepJob
 from scripts.lib import conf, conf_reads
+from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.review_links.browser_test_support import Chrome, chrome_page_dom
 
@@ -224,7 +226,7 @@ class AwsPageHistoryTests(PageCostFixture):
                                      'instance_type': 'c7a.8xlarge', 'region': 'us-east-2', 'gate_s': 540},
                                      gate_job=StepJob('test-all'))
 
-    def test_publish_opens_outcomes_and_gate_configuration_once(self) -> None:
+    def test_publish_uses_saved_outcomes_and_opens_gate_configuration_once(self) -> None:
         self.configure_gate('spot_candidate_regions=us-east-2\n')
         directory = seed_publish_history(self.root, self.settings)
         self.append_finished_run(directory)
@@ -232,26 +234,27 @@ class AwsPageHistoryTests(PageCostFixture):
         outcome_opens: list[int] = []
         journal_path = ledger.CostLedger(directory).launch_history_path
         original_open = Path.open
-        read_outcomes = ledger.GateLaunchHistory.outcomes_with_launches
+        read_outcomes = ledger.GateLaunchHistory.page_run_rows
 
         def counted_open(path: Path, *args: object, **kwargs: object) -> object:
             opens.append(path)
             return cast(Callable[..., object], original_open)(path, *args, **kwargs)
 
-        def counted_outcomes(history: ledger.GateLaunchHistory, since: float, end: float, results: Sequence[str]
-                             ) -> Iterator[tuple[Mapping[str, object], Mapping[str, object]]]:
+        def counted_outcomes(history: ledger.GateLaunchHistory, since: float, end: float
+                             ) -> tuple[list[tuple[float, Mapping[str, object]]], dict[str, Mapping[str, object]]]:
             before = opens.count(journal_path)
-            yield from read_outcomes(history, since, end, results)
+            rows = read_outcomes(history, since, end)
             outcome_opens.append(opens.count(journal_path) - before)
+            return rows
 
         with (mock.patch.object(Path, 'open', autospec=True, side_effect=counted_open),
-              mock.patch.object(ledger.GateLaunchHistory, 'outcomes_with_launches', counted_outcomes),
-              mock.patch.object(ledger.GateSpendingReader, 'read_report_launch_history', autospec=True,
-                                side_effect=ledger.GateSpendingReader.read_report_launch_history) as read_journal,
+              mock.patch.object(ledger.GateLaunchHistory, 'page_run_rows', counted_outcomes),
+              mock.patch.object(ledger.GateSpendingReader, 'read_page_launch_history', autospec=True,
+                                side_effect=ledger.GateSpendingReader.read_page_launch_history) as read_journal,
               mock.patch.object(aws_config, 'cloud_gate_launch_switch', return_value=aws_page.GATE_SWITCH_ON)):
             data = self.publish_data(directory)
         read_journal.assert_called_once()
-        self.assertEqual(outcome_opens, [1])
+        self.assertEqual(outcome_opens, [0])
         self.assertEqual([path for path in opens if path.name == 'cloud_gate.conf'], [self.root / 'cloud_gate.conf'])
         self.assertEqual(data['spend']['unavailable'], '')
         sizes = data['spend'].get('machine_sizes')
@@ -272,6 +275,61 @@ class AwsPageHistoryTests(PageCostFixture):
             assert sizes is not None
             [size] = [row for row in sizes['rows'] if row['size'] == 'c7a.8xlarge']
             self.assertEqual(size['groups'][0]['runs'], runs)
+
+    @contextmanager
+    def journal_offsets(self) -> Generator[list[int]]:
+        offsets: list[int] = []
+        journal_lines = ledger._journal_lines  # pyright: ignore[reportPrivateUsage]
+
+        def record(stream: BinaryIO, start: int, end: int) -> Iterator[tuple[int, bytes]]:
+            offsets.append(start)
+            yield from journal_lines(stream, start, end)
+
+        with mock.patch.object(ledger, '_journal_lines', record):
+            yield offsets
+
+    def finished_runs(self, data: aws_page.PageData) -> int:
+        sizes = data['spend'].get('machine_sizes')
+        assert sizes is not None
+        [size] = [row for row in sizes['rows'] if row['size'] == 'c7a.8xlarge']
+        return size['groups'][0]['runs']
+
+    def test_publish_reads_only_the_appended_journal_rows(self) -> None:
+        directory = seed_publish_history(self.root, self.settings)
+        journal = ledger.CostLedger(directory).launch_history_path
+        self.assertEqual(self.finished_runs(self.publish_data(directory)), 1)
+        offset = journal.stat().st_size
+        self.append_finished_run(directory)
+        with self.journal_offsets() as offsets:
+            self.assertEqual(self.finished_runs(self.publish_data(directory)), 2)
+        self.assertEqual(offsets, [offset])
+        with self.journal_offsets() as offsets, ThreadPoolExecutor(max_workers=1) as worker:
+            data = worker.submit(self.publish_data, directory).result()
+        self.assertEqual(self.finished_runs(data), 2)
+        self.assertEqual(offsets, [])
+
+    def test_publish_rebuilds_the_outcomes_after_a_journal_or_mark_change(self) -> None:
+        for change in ('shorter', 'replacement', 'saved tail', 'index mark'):
+            with self.subTest(change=change):
+                directory = seed_publish_history(self.root / change, self.settings)
+                journal = ledger.CostLedger(directory).launch_history_path
+                self.assertEqual(self.finished_runs(self.publish_data(directory)), 1)
+                original = journal.read_text()
+                rewritten = original.replace('test-all', 'no-step!')
+                if change == 'shorter':
+                    _ = journal.write_text(rewritten.splitlines(keepends=True)[0])
+                elif change == 'replacement':
+                    write_text_atomic(journal, rewritten)
+                elif change == 'saved tail':
+                    _ = journal.write_text(rewritten.replace('Blocked', 'Changed'))
+                    self.append_finished_run(directory)
+                else:
+                    with closing(sqlite3.connect(journal.with_suffix('.index.sqlite'))) as db, db:
+                        db.execute('DELETE FROM report_outcomes WHERE position = -1').close()
+                expected = int(change in ('saved tail', 'index mark'))
+                with self.journal_offsets() as offsets:
+                    self.assertEqual(self.finished_runs(self.publish_data(directory)), expected)
+                self.assertEqual(offsets, [0])
 
 
 class AwsImageStorageTests(PageCostFixture):

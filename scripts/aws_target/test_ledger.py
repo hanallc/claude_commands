@@ -104,7 +104,9 @@ class LedgerTests(CostFixture):
         history_type = ledger._GateBookingHistory  # pyright: ignore[reportPrivateUsage]
 
         def full_history(history: ledger._GateBookingHistory, record: ledger._GateStartRecord,  # pyright: ignore[reportPrivateUsage]
-                         _since: int, _attempts: Sequence[str]) -> tuple[ledger._GateStartBooking, ...]:  # pyright: ignore[reportPrivateUsage]
+                         _since: int, _attempts: Sequence[str], *, page: object = None
+                         ) -> tuple[ledger._GateStartBooking, ...]:  # pyright: ignore[reportPrivateUsage]
+            self.assertIsNone(page)
             return history.read(record)
 
         with mock.patch.object(history_type, 'for_report', autospec=True, side_effect=full_history):
@@ -1559,7 +1561,10 @@ class LedgerTests(CostFixture):
     def test_billed_day_splits_counted_and_outside_spend(self) -> None:
         now = self.billed_day_with_outside_run(3600)
         settings = config.read_settings(self.settings)
-        day = next(row for row in self.book.spend_days(settings, now) if row.day == '2026-01-15')
+        days = self.book.spend_days(settings, now)
+        with mock.patch.object(ledger, '_gate_fits_settled_days', return_value=False):
+            self.assertEqual(days, self.book.spend_days(settings, now))
+        day = next(row for row in days if row.day == '2026-01-15')
         self.assertEqual(day.source, 'AWS bill')
         self.assertEqual(day.outside_daily_limit.usd, Decimal(2))
         self.assertEqual(day.usd - day.outside_daily_limit.usd, Decimal(10))

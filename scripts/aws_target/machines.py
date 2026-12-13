@@ -66,13 +66,19 @@ def _read_lists(configuration: conf.ConfigRead) -> dict[str, MachineSpec]:
     return rows
 
 
-_configuration = ContextVar[conf.ConfigRead | None]('machine_configuration', default=None)
+@dataclass
+class _MachineConfiguration:
+    values: conf.ConfigRead
+    entries: dict[str, MachineSpec] | None = None
+
+
+_configuration = ContextVar[_MachineConfiguration | None]('machine_configuration', default=None)
 
 
 @contextmanager
 def use_configuration(configuration: conf.ConfigRead) -> Generator[None]:
     """Use one configuration read for this operation."""
-    token = _configuration.set(configuration)
+    token = _configuration.set(_MachineConfiguration(configuration))
     try:
         yield
     finally:
@@ -81,20 +87,27 @@ def use_configuration(configuration: conf.ConfigRead) -> Generator[None]:
 
 def read_configuration() -> conf.ConfigRead:
     saved = _configuration.get()
-    return saved if saved is not None else conf.read_or_repository('cloud_gate')
+    return saved.values if saved is not None else conf.read_or_repository('cloud_gate')
+
+
+def _machine_entries(configuration: conf.ConfigRead | None) -> dict[str, MachineSpec]:
+    saved = _configuration.get()
+    if saved is not None and (configuration is None or configuration is saved.values):
+        if saved.entries is None:
+            saved.entries = _read_lists(saved.values)
+        return saved.entries
+    return _read_lists(configuration if configuration is not None else read_configuration())
 
 
 def spec(instance_type: str, configuration: conf.ConfigRead | None = None) -> MachineSpec | None:
     """Return the configured machine even if it is off. Return None for an unknown type."""
-    values = configuration if configuration is not None else read_configuration()
-    return _read_lists(values).get(instance_type)
+    return _machine_entries(configuration).get(instance_type)
 
 
 def listed(kind: MachineKind, configuration: conf.ConfigRead | None = None, *,
            list_name: ListName | None = None) -> tuple[str, ...]:
     """Return enabled types of this kind in configuration order."""
-    values = configuration if configuration is not None else read_configuration()
-    return tuple(name for name, machine in _read_lists(values).items()
+    return tuple(name for name, machine in _machine_entries(configuration).items()
                  if machine.enabled and machine.kind == kind and (list_name is None or machine.list_name == list_name))
 
 
