@@ -4965,8 +4965,7 @@ def run_on_gate_target[T: (int, GateRun)](target: GateTarget | DirectGatePlaceme
     return outcome
 
 
-DIRECT_GATE_TARGETS_ONLY = (f"direct gates require {placement.LOCAL_GATE_REASON_LABEL} or "
-                            f"{placement.GUEST_GATE_REASON_LABEL}")
+DIRECT_GATE_TARGETS_ONLY = "direct gates require the local target or a Mac Linux guest"
 
 
 def gate_placement_targets(args: GateArguments, source: Path, *, prepare_handoff: bool = False
@@ -4988,7 +4987,9 @@ def gate_placement_targets(args: GateArguments, source: Path, *, prepare_handoff
         return requested
     targets = first_step.direct_gate_targets(requested.names)
     if not targets:
-        raise GateAssignmentRefused(DIRECT_GATE_TARGETS_ONLY.capitalize())
+        configured = " or ".join(first_step.direct_gate_targets())
+        raise GateAssignmentRefused(f"Direct gates require {configured}" if configured
+                                    else "Direct gates require the local target or a Mac Linux guest")
     return requested.restrict(targets, DIRECT_GATE_TARGETS_ONLY, retained_labels=gate_reason_labels(targets))
 
 

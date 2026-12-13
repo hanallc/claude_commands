@@ -397,14 +397,16 @@ def asked_machines(targets: placement.GateTargets | None) -> wire.AskedMachines 
     return wire.AskedMachines(targets.names) if targets is not None and targets.caller_supplied else wire.NO_ASKED_MACHINE
 
 
-def direct_gate_targets(targets: tuple[str, ...]) -> tuple[str, ...]:
-    """Keep the targets that a gate without a prepared handoff can use."""
+def direct_gate_targets(targets: tuple[str, ...] | None = None) -> tuple[str, ...]:
+    """Read the targets that a gate without a prepared handoff can use."""
     from scripts.build_targets.gate_targets import caller_gate_registry
 
     registry = target_config.read_registry(repository_if_fixture_missing=True)
-    direct = {target.name for target in caller_gate_registry(registry)
-              if isinstance(target, target_config.LocalTarget) or target_config.is_gate_guest(target)}
-    return tuple(name for name in targets if name in direct)
+    configured = caller_gate_registry(registry)
+    local = tuple(target.name for target in configured if isinstance(target, target_config.LocalTarget))
+    guests = tuple(target.name for target in configured if target_config.is_gate_guest(target))
+    direct = local + guests
+    return direct if targets is None else tuple(name for name in targets if name in direct)
 
 
 def gate_module_mode_error(*, has_modules: bool, tests_only: bool, affected: bool) -> str:
