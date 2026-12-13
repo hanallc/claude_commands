@@ -27,7 +27,7 @@ from scripts.production.issues import Issue
 from scripts.production import record_store, staff
 from scripts.style import rules, unit_files
 from scripts.style import style_config, style_ledger, style_next_adapter, style_plan, style_proposals, style_reader, style_stage_times
-from scripts.style.ledger_test_support import LedgerTestCase, PARENT_FILE, ticket_owner_id
+from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, LedgerTestCase, PARENT_FILE, ticket_owner_id
 from scripts.style.style_plan_test_support import StylePlanFixture
 from scripts.style.style_next_adapter import NoLedgerRevision, Observation, PresentLedgerRevision, StaleSelection
 from scripts.style.style_reader_test_support import fixed_reader
@@ -632,6 +632,34 @@ class RefusedAssignmentTests(StylePlanFixture):
         self.assertEqual(output, "resume 1\n")
         self.assertEqual(self.sync_wait_rows(), [])
         self.assertTrue(issue.is_file())
+
+    def test_merge_wait_requires_empty_decision_reads(self) -> None:
+        self.style_units(tuple(replace(row, open_tickets=2) if row.unit == "names" else row
+                               for row in DEFAULT_STYLE_ASSIGNMENTS))
+        ticket = self.verification_ticket()
+        issue = self.approved_decision(self.rule("decision"), (), "rename")
+        reason = "no disjoint ticket available"
+        with (mock.patch.object(style_config, "refill_selection", return_value=style_config.ReaderSource.PYTHON),
+              mock.patch.object(berth_board, "read_board", return_value=self.board(*self.sources))):
+            python_result = self.run_next()
+        self.assertEqual(python_result, (5, f"waiting for merge: {ticket} checkpointed at {self.tip[:7]}; {reason}\n", ""))
+
+        reported = decision_reads(issue.parent, self.doc, issue)
+        for reads in ([], reported):
+            with self.subTest(decisions_read=reads):
+                with self.ledger() as ledger:
+                    reply = {"status": "merge_wait", "ticket": ticket, "checkpoint": self.tip, "reason": reason,
+                             "observed": self.reply_observation(ledger), "decisions_read": reads, "effects": []}
+                with (mock.patch.object(style_config, "refill_selection", return_value=style_config.ReaderSource.RUST),
+                      mock.patch.object(style_next_adapter, "run_cargo_style", return_value=reply),
+                      mock.patch.object(style_plan, "_refill_decisions") as read):
+                    code, output, errors = self.run_next()
+                read.assert_not_called()
+                if reads:
+                    self.assertEqual((code, output), (2, ""))
+                    self.assertIn("stale selection: cargo style decision reads differ from the current inputs", errors)
+                else:
+                    self.assertEqual((code, output, errors), python_result)
 
     def test_refused_rust_assignment_skips_the_ticket_and_selects_other_work(self) -> None:
         rule = self.rule("read")
