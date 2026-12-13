@@ -430,6 +430,7 @@ class FollowEffectTests(LedgerTestCase):
         ledger, effect, mutations = self.mixed_follow()
         baseline = self.root / "python.sqlite"
         style_ledger.backup_ledger(ledger.database, baseline)
+        before = {row[0]: row for row in self.held_rows(ledger.database)}
         identities = tuple(map(style_reader.json_text, style_reader.json_list(effect["finding_ids"])))
         tip = style_reader.json_text(effect["tip"])
         with mock.patch.object(style_ledger, "_now", return_value="2026-12-05T15:00:00+00:00"):
@@ -445,7 +446,21 @@ class FollowEffectTests(LedgerTestCase):
             writer.assert_called_once()
             args = cast(tuple[dict[str, object], str, object], writer.call_args.args)
             self.assertEqual(tuple(args[0]), mutations)
-        self.assertEqual(self.held_rows(ledger.database), self.held_rows(baseline))
+        after = self.held_rows(ledger.database)
+        self.assertEqual(after, self.held_rows(baseline))
+        self.assertEqual({row[0] for row in after if before[row[0]] != row}, set(mutations))
+
+    def test_follow_refuses_a_claim_missing_from_the_locked_read(self) -> None:
+        ledger, effect, mutations = self.mixed_follow()
+        plan = ledger.declaration_reading(mutations, style_proposals.approved_decision)
+        missing = replace(plan, outcomes=plan.outcomes[:-1])
+        context = style_next_adapter.EffectContext(ledger, self.repo)
+        before = self.held_rows(ledger.database)
+        with (mock.patch.object(ledger, "_declaration_reading", side_effect=[plan, missing]) as read,
+              self.assertRaisesRegex(StaleSelection, "different follow candidates"), ledger.selection_write()):
+            style_next_adapter.apply_effects(context, [effect])
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual(self.held_rows(ledger.database), before)
 
     def test_a_removed_rename_source_replays_without_a_declaration_anchor(self) -> None:
         ledger = self.ledger()

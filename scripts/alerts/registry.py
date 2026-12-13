@@ -31,6 +31,11 @@ class Setting:
     after: str = ""
 
 
+@dataclass(frozen=True, kw_only=True)
+class _IntervalWithTickGrace(Setting):
+    tick: Setting
+
+
 @dataclass(frozen=True)
 class Fixed:
     """A value that no config key holds; `source` names where it lives, if anywhere."""
@@ -180,7 +185,17 @@ def setting_text(part: Setting, configs: Configs) -> str:
     else:
         number = values.origin(part.key, float, use_file_limits=False)
         shown = "" if isinstance(number, conf.UnavailableValue) else shown_value(part.unit, number.value)
-    return part.before + shown + part.after if shown else "—"
+    if not shown:
+        return "—"
+    if isinstance(part, _IntervalWithTickGrace):
+        tick_config = configs.file(part.tick.file)
+        if tick_config is None:
+            return "—"
+        tick = tick_config.origin(part.tick.key, float, use_file_limits=False)
+        if isinstance(tick, conf.UnavailableValue):
+            return "—"
+        shown += f" + {shown_value(part.tick.unit, 2 * tick.value)}"
+    return part.before + shown + part.after
 
 
 def part_text(part: Part, configs: Configs) -> str:
@@ -192,7 +207,12 @@ def parts_text(parts: tuple[Part, ...], configs: Configs) -> str:
 
 
 def part_source(part: Part) -> str:
-    return f"{part.file}.conf {part.key}" if isinstance(part, Setting) else part.source
+    if isinstance(part, Fixed):
+        return part.source
+    source = f"{part.file}.conf {part.key}"
+    if isinstance(part, _IntervalWithTickGrace):
+        return f"{source} + 2 × {part_source(part.tick)}"
+    return source
 
 
 def parts_source(parts: tuple[Part, ...]) -> str:
@@ -360,8 +380,16 @@ SECTIONS: tuple[Section, ...] = (
               (Setting("aws_target", "cost_explorer_unchanged_reads", Unit.COUNT, after=" reads"),),
               DutyRoute("aws_target", "cost_explorer_change_recipient"),
               _fixed("Per change"), "—", LEDGER),
+        Alert(73, "Cost read failed", "A paid Cost Explorer read fails", NONE,
+              DutyRoute("aws_target", "notification_recipient"),
+              _fixed("Per streak"), "Next good read", LEDGER),
+        Alert(74, "Cost read overdue", "A Cost Explorer read is overdue",
+              (_IntervalWithTickGrace("aws_target", "cost_explorer_interval_seconds", Unit.SECONDS,
+                                      tick=_seconds("aws_target", "account_refresh_interval_seconds")),),
+              DutyRoute("aws_target", "notification_recipient"),
+              _fixed("Per streak"), "Next recorded read result", LEDGER),
         Alert(27, "Snapshot failed", "AWS refuses the hourly snapshot",
-              (_seconds("aws_target", "snapshot_notification_timeout_s"),), "Phone", _fixed("Once per streak"),
+              (_seconds("aws_target", "snapshot_notification_timeout_s"),), "Phone", _fixed("Per streak"),
               "Next snapshot", "scripts/aws_target/aws_target.py"),
         Alert(28, "State backup failed", "The AWS history copy to the Mac fails", NONE, "Phone", _fixed("Once"),
               "Next backup", "scripts/backup/state_backup.py"),
