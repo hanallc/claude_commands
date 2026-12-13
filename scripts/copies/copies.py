@@ -39,7 +39,7 @@ from urllib.parse import unquote, urlsplit
 
 from scripts.agents import worker_lifecycle
 from scripts.lib import (
-    build_folders, cancellation, conf, conf_reads, copy_record, file_lock, git_files, machines, process_start,
+    build_folders, cancellation, conf, conf_reads, copy_record, file_lock, git_files, process_start,
 )
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.command_locks import COMMAND_LOCKS as COMMAND_LOCKS
@@ -83,6 +83,7 @@ RSYNC_RECEIVER_WRITE_TIME_FLAGS = "-rlpc"
 LEGACY_WORKER_HOLD_REASON = "legacy crate worker"
 CLONE_STAGE = ".gate-clone"
 active_remote_leases: ContextVar[tuple[tuple[Path, str], ...]] = ContextVar("active_remote_leases", default=())
+NIGHTLY_REPLACES_ENV = "BUILDLOG_NIGHTLY_REPLACES"
 SUPERVISOR_VARIABLES = ("ADMISSION_SOCKET", "BUILDLOG_RUN")
 
 
@@ -2166,7 +2167,8 @@ def _command_copy(
                 check_source = None
                 policy = CommittedSource(commit_at(repo, "HEAD"))
                 merge = NO_MERGE
-            if isinstance(job, StepJob) and (named or isinstance(parent_reservation(tuple(command)), NoParentReservation)):
+            if (isinstance(job, StepJob) and not first_step.nightly_launch_command(command)
+                    and (named or isinstance(parent_reservation(tuple(command)), NoParentReservation))):
                 source = Path(repo).expanduser().resolve()
                 if release_source is None and (check_source is not None or named
                         or place_unnamed_gate and command_program(command) in GATE_SCRIPTS
@@ -4473,7 +4475,7 @@ def gate_program_start(command: Sequence[str]) -> int:
 def gate_assignments(prefix: Sequence[str]) -> dict[str, str]:
     """Read assignments from an env prefix."""
     assignments = dict(word.split("=", 1) for word in prefix[1:])
-    for key in (*CALLER_ROUTE_VARIABLES, *SUPERVISOR_VARIABLES):
+    for key in (*CALLER_ROUTE_VARIABLES, NIGHTLY_REPLACES_ENV, *SUPERVISOR_VARIABLES):
         if key != "BUILDLOG_GATE_TARGETS":
             _ = assignments.pop(key, None)
     return assignments
@@ -4525,13 +4527,9 @@ def absolute_gate_outputs(environment: Mapping[str, str]) -> tuple[Path, ...]:
     return (output,) if output.is_absolute() else ()
 
 
-type PreparedGateWait = Callable[[subprocess.Popen[str], Path, Callable[[], None]], int]
-
-
-def run_prepared_gate(command: Sequence[str], *, cwd: Path, descriptors: tuple[int, ...],
-                      environment: dict[str, str], wait: PreparedGateWait | None = None
-                      ) -> subprocess.CompletedProcess[str]:
-    """Bind the token to the child and finish its custom wait before release."""
+def start_prepared_gate(command: Sequence[str], *, cwd: Path, descriptors: tuple[int, ...],
+                        environment: dict[str, str], start_new_session: bool = False) -> subprocess.Popen[str]:
+    """Bind the prepared gate token to the child process."""
     with ExitStack() as pipes:
         reader, writer = os.pipe()
         _ = pipes.callback(os.close, reader)
@@ -4543,22 +4541,33 @@ def run_prepared_gate(command: Sequence[str], *, cwd: Path, descriptors: tuple[i
         build_folders.check_command_output_links(cwd, environment, command)
         environment["COPIES_COMMAND_LEASE_FDS"] = ",".join(map(str, inherited))
 
-        def start() -> subprocess.Popen[str]:
-            child = subprocess.Popen(command, cwd=cwd, pass_fds=(*inherited, reader), env=environment, text=True,
-                                     start_new_session=wait is not None)
-            try:
-                _ = os.write(writer, f"{child.pid}\n".encode("ascii"))
-                pipes.close()
-            except BaseException:
-                child.kill()
-                _ = child.wait()
-                raise
-            return child
+        child = subprocess.Popen(command, cwd=cwd, pass_fds=(*inherited, reader), env=environment, text=True,
+                                 start_new_session=start_new_session)
+        try:
+            _ = os.write(writer, f"{child.pid}\n".encode("ascii"))
+            pipes.close()
+        except BaseException:
+            child.kill()
+            _ = child.wait()
+            raise
+        return child
 
-        if wait is None:
-            return subprocess.CompletedProcess(command, wait_command_child(start))
-        status = wait_command_child(start, wait=lambda child, terminate: wait(child, cwd, terminate))
-        return subprocess.CompletedProcess(command, status)
+
+type PreparedGateWait = Callable[[subprocess.Popen[str], Path, Callable[[], None]], int]
+
+
+def run_prepared_gate(command: Sequence[str], *, cwd: Path, descriptors: tuple[int, ...],
+                      environment: dict[str, str], wait: PreparedGateWait | None = None
+                      ) -> subprocess.CompletedProcess[str]:
+    """Keep the copy until the prepared gate wait ends."""
+    def start() -> subprocess.Popen[str]:
+        return start_prepared_gate(command, cwd=cwd, descriptors=descriptors, environment=environment,
+                                   start_new_session=wait is not None)
+
+    if wait is None:
+        return subprocess.CompletedProcess(command, wait_command_child(start))
+    status = wait_command_child(start, wait=lambda child, terminate: wait(child, cwd, terminate))
+    return subprocess.CompletedProcess(command, status)
 
 
 def replaced_runs(values: Sequence[str]) -> tuple[admission_wire.RunIdentity, ...]:
@@ -4627,6 +4636,8 @@ class CopyRunWait:
         child_environment = {**os.environ, **self.assignments, **self.environment}
         _ = child_environment.pop(PREPARED_GATE_FD, None)
         _ = child_environment.pop("COPIES_RUN_PID", None)
+        if NIGHTLY_REPLACES_ENV not in self.environment:
+            _ = child_environment.pop(NIGHTLY_REPLACES_ENV, None)
         paths = command_write_paths(self.tree, child_environment)
         hold = build_folders.command_publication_hold(paths)
         child_fds = build_folders.command_publication_descriptors(paths, self.locks, hold)
@@ -4638,7 +4649,8 @@ class CopyRunWait:
             copy_wait.run(self.command, cwd=self.tree, environment=child_environment, child_fds=child_fds,
                           retained_fds=self.retained, state=admission_wire.encode_record(self), pin=self.pin,
                           original=self.original, original_args=self.arguments, status=self.status,
-                          prepared_gate=first_step.canonical_gate_command(self.command, self.tree))
+                          prepared_gate=(not first_step.nightly_launch_command(self.command)
+                                       and gate_command_source_check(self.command, numbered_copy=True) is not None))
 
 
 def save_copy_admission(admission: first_step.FirstStepAdmission) -> CopyAdmissionRelease | None:
@@ -4814,7 +4826,9 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
              assignments: Mapping[str, str] | None = None, wait_args: Sequence[str] | None = None,
              wait_for_gate: PreparedGateWait | None = None) -> int:
     """Run verify from a snapshot and other commands under a numbered copy lease."""
-    from scripts.build_queue import first_step
+    from scripts.build_queue import first_step, placement
+    from scripts.build_queue.admission_protocol import NoParentReservation
+    from scripts.build_targets.gate_targets import aws_first_holds, gate_reason_labels, parent_reservation
 
     assignments = assignments or {}
     command = rebase_gate_launcher(command)
@@ -4838,6 +4852,10 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
     owner = checked_owner(args.owner) if args.owner else caller_owner()
     assignments = {**assignments, **item_environment(item)}
     check_source = gate_command_source_check(command, numbered_copy=True)
+    launcher = parse_command_program(command, keep_path=True)
+    installed_gate = (check_source is not None and not isinstance(launcher, OtherCommand)
+                      and Path(launcher[0]).is_absolute())
+    nightly_launcher = first_step.nightly_launch_command(command)
     replaces = replaced_runs(args.replaces)
     if replaces and isinstance(verification, VerifyCommand):
         raise CopyError("--replace takes a gate or program run; a verify run takes its place in verify.sh")
@@ -4895,31 +4913,32 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
             if command_program(command) in GATE_SCRIPTS:
                 _ = scope.enter_context(hold_gate_publication(absolute_gate_outputs({**os.environ, **assignments})))
             source_arguments = [part.replace("{tree}", str(source)) for part in command]
+            prepares_gate = not nightly_launcher and check_source is not None
             with gate_target_environment(assignments):
-                targets = first_step.gate_targets(source_arguments, source, args.targets)
-                no_handoff = bool(targets.names) and not first_step.canonical_gate_command(source_arguments, source)
-                if no_handoff:
-                    from scripts.build_targets.gate_targets import aws_first_holds
-
+                targets = None if nightly_launcher else first_step.gate_targets(source_arguments, source, args.targets)
+                no_handoff = False
+                if targets is not None and targets.names and not prepares_gate:
+                    no_handoff = True
                     direct = first_step.direct_gate_targets(targets.names)
-                    scalers = [name for name in targets.names if name not in direct]
-                    try:
-                        local = next((host.alias for host in machines.workstations() if host.platform == "linux"), "Linux")
-                    except conf.Unusable:
-                        local = "Linux"
-                    reason = f"a gate outside the copy requires {local} or mac-linux"
-                    if not direct or (scalers and aws_first_holds(conf.read("build_targets"), first_step.asked_machines(targets), scalers)):
+                    other = tuple(name for name in targets.names if name not in direct)
+                    local = placement.LOCAL_GATE_REASON_LABEL
+                    with suppress(first_step.FirstStepRefused):
+                        local = first_step.local_gate_name()
+                    reason = f"a gate outside the copy requires {local} or {placement.GUEST_GATE_REASON_LABEL}"
+                    if not direct or aws_first_holds(conf.read("build_targets"), first_step.asked_machines(targets), other):
                         raise CopyError(reason.capitalize())
-                    targets = targets.restrict(direct, reason)
+                    targets = targets.restrict(direct, reason, retained_labels=gate_reason_labels(direct))
             prepared = scope.enter_context(_command_copy(owner, source, policy, command, merge=merge,
                                                          gate_targets=targets, no_handoff=no_handoff, check_source=check_source,
                                                          replaces=replaces, release_source=release_source,
+                                                         place_unnamed_gate=prepares_gate,
                                                          hold_command=True, assignments=assignments))
             tree = prepared.tree
             environment = {"PYTHONDONTWRITEBYTECODE": "1", "COPIES_STEP_OWNER": owner,
                            "BUILDLOG_PREPARED_COPY": str(tree)}
-            if args.targets and command_program(source_arguments) not in GATE_SCRIPTS:
-                # A program before gate.py hides the gate from placement, so a gate inside reads the named targets.
+            if (args.targets and not prepares_gate and not nightly_launcher
+                    and isinstance(parent_reservation(tuple(source_arguments)), NoParentReservation)):
+                # A gate that starts inside the command reads the caller's targets.
                 environment["BUILDLOG_GATE_TARGETS"] = args.targets
             target = tree / "target"
             locks = COMMAND_LOCKS.get()
@@ -4932,6 +4951,8 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
                 arguments[len(arguments) - len(options) - 1] = str(tree / "scripts/direct/verify.sh")
         environment["COPIES_COMMAND_LEASE_FDS"] = ",".join(map(str, locks))
         before = publication_candidates(tree, target, arguments, args.publish)
+        if nightly_launcher and replaces:
+            environment[NIGHTLY_REPLACES_ENV] = " ".join(f"{run.pid}:{run.start_time}" for run in replaces)
 
         if wait_args is not None:
             pin = Path.cwd().parent / "run-code"
@@ -4951,7 +4972,9 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
         def launch() -> subprocess.CompletedProcess[str]:
             child_environment = {**os.environ, **assignments, **environment}
             _ = child_environment.pop(PREPARED_GATE_FD, None)
-            if not first_step.canonical_gate_command(arguments, tree):
+            if NIGHTLY_REPLACES_ENV not in environment:
+                _ = child_environment.pop(NIGHTLY_REPLACES_ENV, None)
+            if nightly_launcher or not (installed_gate or first_step.canonical_gate_command(arguments, tree)):
                 return launch_command(arguments, cwd=tree, pass_fds=locks, env=child_environment, text=True)
             return run_prepared_gate(arguments, cwd=tree, descriptors=locks, environment=child_environment,
                                      wait=wait_for_gate)
@@ -5012,12 +5035,13 @@ def run_gate_step(args: CopyArguments, command: Sequence[str]) -> int:
             command = expanded
         with ExitStack() as placement_scope:
             admitted = None
-            with gate_target_environment(assignments):
-                targets = first_step.gate_targets(command, source, args.targets)
-                if targets.names or isinstance(parent_reservation(tuple(command)), NoParentReservation):
-                    _ = placement_scope.enter_context(admission_client.declared_step(admission_records.StepPlan(1, 1)))
-                    admitted = placement_scope.enter_context(first_step.admitted_run(command, source, targets=targets))
-                    admitted.handoff(source)
+            if not first_step.nightly_launch_command(command):
+                with gate_target_environment(assignments):
+                    targets = first_step.gate_targets(command, source, args.targets)
+                    if targets.names or isinstance(parent_reservation(tuple(command)), NoParentReservation):
+                        _ = placement_scope.enter_context(admission_client.declared_step(admission_records.StepPlan(1, 1)))
+                        admitted = placement_scope.enter_context(first_step.admitted_run(command, source, targets=targets))
+                        admitted.handoff(source)
             if admitted is None:
                 result = run()
             else:

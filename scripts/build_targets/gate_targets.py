@@ -1,7 +1,7 @@
 """Select the default build targets for an unassigned gate."""
-from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
+from collections.abc import Sequence
 
 from scripts.aws_target import gate_pin
 from scripts.build_hold.owning_session import NoOwningSession
@@ -13,16 +13,14 @@ from scripts.build_targets import target_config
 from scripts.direct.step_selection import Pinned
 from scripts.lib import build_folders, conf
 from scripts.lib.build_steps import (
-    OtherCommand, StepJob, command_job, gate_natedev_only_flag, gate_target_kind, parse_command_program,
+    OtherCommand, StepJob, command_job, gate_local_only_flag, parse_command_program,
 )
 from scripts.mac_test.claim_state import WHOLE_MAC
 
 PARENT_RESERVATION = "runs on the machine of its main run"
-# A switched-off scaler stays in a gate request; the queue reads its switch at each pass.
 SWITCH_OFF_REASONS = ("off", placement.CLOUD_GATE_OFF_REASON)
 TARGET_NOT_CONFIGURED = "the target is not configured"
-# List 2521: natedev and Mac Linux take Claude gates only while AWS is off. nate rejected the short form (Dec 9 15:30),
-# so the wait note keeps the text it had before the per-pass rule.
+# List 2521 uses this reason for AWS-first waits.
 AWS_FIRST_REASON = "AWS is on; natedev and Mac Linux take Claude gates only while AWS is off"
 # gate.py and copies.py send the no-handoff fact for a gate without a prepared handoff (L2760 C2).
 NO_HANDOFF_REASON = "a gate without a prepared handoff runs only on natedev or mac-linux"
@@ -46,6 +44,12 @@ def parent_reservation(command: tuple[str, ...]) -> wire.ParentReservation | wir
     return wire.ParentReservation(parent.reservation) if isinstance(parent, OuterReservation) else wire.NO_PARENT_RESERVATION
 
 
+def is_gate_scaler(registry: conf.ConfigRead, target: target_config.RegisteredTarget) -> bool:
+    """A scaler can take Claude gates when its registry entry has a Claude lane."""
+    return (isinstance(target, target_config.ScalerTarget)
+            and not target_config.lane_key_is_missing(registry, target_config.lane_key(target.name, "claude_commands")))
+
+
 def scaler_gate_exclusion(registry: conf.ConfigRead, target: target_config.ScalerTarget) -> str:
     """Read the reason when a scaler cannot start a gate."""
     from scripts.aws_target.config import AwsOn, cloud_gate_launch_switch, cloud_gate_off_reason
@@ -60,8 +64,14 @@ def scaler_gate_exclusion(registry: conf.ConfigRead, target: target_config.Scale
 
 
 def scaler_candidate(registry: conf.ConfigRead, target: target_config.ScalerTarget) -> placement.PlacementCandidate:
+    """Check whether the AWS provider can take a new request for this target."""
+    reason = (scaler_gate_exclusion(registry, target) if is_gate_scaler(registry, target)
+              else f"The AWS gate provider does not own the {target.name} target")
+    return _scaler_candidate(target, reason)
+
+
+def _scaler_candidate(target: target_config.ScalerTarget, reason: str) -> placement.PlacementCandidate:
     destination = placement.PlacementDestination("scaler", target.name, target.name, WHOLE_MAC)
-    reason = scaler_gate_exclusion(registry, target)
     return placement.PlacementCandidate(destination,
         placement.FixedExclusion(reason) if reason else placement.AllowedHost(),
         placement.ExplicitProviderSettings(target.settings))
@@ -77,12 +87,19 @@ def requested_scaler_candidate(registry: conf.ConfigRead, target: target_config.
 
 
 def configured_scaler_gate(registry: conf.ConfigRead, name: str) -> placement.PlacementCandidate:
-    """Read the named scaler in the current registry."""
+    """Read the live registry for an existing placement candidate or assignment."""
     for target in target_config.read_registered_targets(selected=name,
             purpose=target_config.RegistryRead.PLACEMENT, configuration=registry):
         if isinstance(target, target_config.ScalerTarget):
-            return scaler_candidate(registry, target)
+            return _scaler_candidate(target, scaler_gate_exclusion(registry, target))
     raise conf.Unusable(f"The scaler {name} is absent from the target registry")
+
+
+def gate_scalers(registry: conf.ConfigRead) -> tuple[target_config.ScalerTarget, ...]:
+    """Find the configured scalers that have a Claude gate lane."""
+    return tuple(target for target in target_config.read_registered_targets(
+        purpose=target_config.RegistryRead.PLACEMENT, configuration=registry)
+        if isinstance(target, target_config.ScalerTarget) and is_gate_scaler(registry, target))
 
 
 def aws_first_holds(registry: conf.ConfigRead, asked: wire.AskedMachines | wire.NoAskedMachine,
@@ -100,26 +117,64 @@ def aws_first_holds(registry: conf.ConfigRead, asked: wire.AskedMachines | wire.
         return False
 
 
-def natedev_only_flag(command: tuple[str, ...]) -> str | None:
+def local_only_flag(command: tuple[str, ...]) -> str | None:
     program = parse_command_program(command)
-    return None if isinstance(program, OtherCommand) else gate_natedev_only_flag(program[1])
+    return None if isinstance(program, OtherCommand) else gate_local_only_flag(program[1])
 
 
-def home_only_reason(flag: str) -> str:
-    return f"gate.py {flag} runs only on natedev"
+def local_gate_name() -> str:
+    """Name the configured local provider for a gate that runs here."""
+    registry = target_config.read_registry(repository_if_fixture_missing=True)
+    return target_config.local_gate_target(registry).name
+
+
+def local_only_reason(flag: str, local_name: str) -> str:
+    return f"gate.py {flag} runs only on {local_name}"
+
+
+def gate_reason_label(registry: conf.ConfigRead, target: target_config.RegisteredTarget) -> str | None:
+    """Label each provider that can run a gate in saved records."""
+    match target:
+        case target_config.LocalTarget():
+            return placement.LOCAL_GATE_REASON_LABEL
+        case target_config.ScalerTarget():
+            return placement.SCALER_GATE_REASON_LABEL if is_gate_scaler(registry, target) else None
+        # Other SSH targets do not implement the guest launch and settlement protocol.
+        case target_config.SshTarget():
+            return placement.GUEST_GATE_REASON_LABEL if target_config.is_gate_guest(target) else None
+
+
+def caller_gate_registry(registry: conf.ConfigRead) -> tuple[target_config.RegisteredTarget, ...]:
+    """Read the provider types for a caller's target names."""
+    try:
+        return target_config.read_registered_targets(purpose=target_config.RegistryRead.PLACEMENT,
+                                                     configuration=registry)
+    except (OSError, conf.Unusable):
+        return ()
+
+
+def direct_gate_targets(names: tuple[str, ...] | None = None, *,
+                        registry: conf.ConfigRead | None = None) -> tuple[str, ...]:
+    """Read the local and guest targets that can run a gate without a prepared handoff."""
+    if registry is None:
+        registry = target_config.read_registry(repository_if_fixture_missing=True)
+    configured = caller_gate_registry(registry)
+    local = tuple(target.name for target in configured if isinstance(target, target_config.LocalTarget))
+    guests = tuple(target.name for target in configured if target_config.is_gate_guest(target))
+    direct = local + guests
+    return direct if names is None else tuple(name for name in names if name in direct)
+
+
+def gate_reason_labels(names: tuple[str, ...]) -> frozenset[str]:
+    """Return the reason labels for the named targets in the registry."""
+    registry = target_config.read_registry(repository_if_fixture_missing=True)
+    return frozenset(label for target in caller_gate_registry(registry) if target.name in names
+                     if (label := gate_reason_label(registry, target)) is not None)
 
 
 def caller_gate_targets(names: tuple[str, ...]) -> placement.GateTargets:
-    machines = set(names)
-    if "aws" not in machines and machines.difference(placement.GATE_MACHINES):
-        try:
-            configured = target_config.read_registered_targets(purpose=target_config.RegistryRead.PLACEMENT)
-        except (OSError, conf.Unusable):
-            configured = ()
-        if any(isinstance(target, target_config.ScalerTarget) and target.name in machines for target in configured):
-            machines.add("aws")
-    return placement.GateTargets(names, tuple((machine, placement.GATE_CALLER_EXCLUSION)
-        for machine in placement.GATE_MACHINES if machine not in machines), caller_supplied=True)
+    return placement.GateTargets((), (), caller_supplied=True).restrict(names, placement.GATE_CALLER_EXCLUSION,
+                                                                       retained_labels=gate_reason_labels(names))
 
 
 def is_claude_gate_source(repo_root: Path) -> bool:
@@ -130,45 +185,41 @@ def is_claude_gate_source(repo_root: Path) -> bool:
 
 
 def eligible_gate_targets(repo_root: Path, command: tuple[str, ...]) -> placement.GateTargets | NoEnabledTarget:
-    """Select the enabled targets that can run a Claude gate.
-
-    The queue applies the AWS-first rule (List 2521) at each pass from the live switch, so a request keeps every target.
-    """
-    if (flag := natedev_only_flag(command)) is not None:
-        return placement.GateTargets((), tuple((machine, home_only_reason(flag))
-            for machine in placement.GATE_MACHINES if machine != "natedev"))
+    """Keep configured gate targets even when their switches are off."""
+    if (flag := local_only_flag(command)) is not None:
+        return placement.GateTargets((), ()).restrict((), local_only_reason(flag, local_gate_name()),
+            retained_labels=frozenset({placement.LOCAL_GATE_REASON_LABEL}))
     if not is_claude_gate_source(repo_root):
-        return placement.GateTargets((), tuple((machine, "repo") for machine in placement.GATE_MACHINES))
+        return placement.GateTargets((), ()).restrict((), "repo", retained_labels=frozenset())
     registry = conf.read("build_targets")
     builder = placement_constraint_builder()
     names: list[str] = []
     configuration_errors: list[str] = []
-    eligible: set[str] = set()
-    configured = target_config.read_registered_targets(purpose=target_config.RegistryRead.PLACEMENT,
+    available = False
+    configured = target_config.read_registered_targets(purpose=target_config.RegistryRead.STRICT_PLACEMENT,
                                                        configuration=registry)
-    entries = {name.strip() for name in registry.text("targets").split(",")}
-    reasons = {machine: placement.TARGET_READING_UNAVAILABLE if machine in entries else TARGET_NOT_CONFIGURED
-               for machine in placement.GATE_MACHINES}
+    labels = {label for target in configured if (label := gate_reason_label(registry, target)) is not None}
+    reasons = {label: placement.TARGET_READING_UNAVAILABLE if label in labels else TARGET_NOT_CONFIGURED
+               for label in placement.GATE_REASON_LABELS}
     for target in configured:
-        if isinstance(target, target_config.ScalerTarget):
-            if (reason := scaler_gate_exclusion(registry, target)) and reason not in SWITCH_OFF_REASONS:
-                reasons["aws"] = reason
-                configuration_errors.append(reason)
-            else:
-                names.append(target.name)
-                eligible.add("aws")
+        label = gate_reason_label(registry, target)
+        if label is None:
             continue
-        kind = gate_target_kind(target.name)
-        if kind is None:
+        if isinstance(target, target_config.ScalerTarget):
+            reason = scaler_gate_exclusion(registry, target)
+            if reason and reason not in SWITCH_OFF_REASONS:
+                reasons[label] = reason
+                configuration_errors.append(reason)
+                continue
+            names.append(target.name)
+            _ = reasons.pop(label, None)
+            available = available or not reason
             continue
         try:
             limit = target_config.enabled_lane_limit(registry, target.name, "claude_commands", required=True)
         except conf.Unusable as error:
-            reasons[kind] = str(error)
+            reasons[label] = str(error)
             configuration_errors.append(str(error))
-            continue
-        if isinstance(limit, target_config.ClosedLane):
-            reasons[kind] = "off"
             continue
         fixed = builder(repo_root, "", "final", command, NoOwningSession(),
             execution_identity.SourceKeyUnavailable("candidate check"), target_config.ANY_ELIGIBLE_TARGET,
@@ -178,14 +229,16 @@ def eligible_gate_targets(repo_root: Path, command: tuple[str, ...]) -> placemen
                 continue
             if isinstance(candidate.eligibility, placement.AllowedHost):
                 names.append(target.name)
-                if kind != "aws":
-                    eligible.add(kind)
+                _ = reasons.pop(label, None)
+                available = available or not isinstance(limit, target_config.ClosedLane)
                 break
-            reasons[kind] = candidate.eligibility.reason
-    if not names:
+            reasons[label] = candidate.eligibility.reason
+            if candidate.eligibility.reason in ("mac_linux_settings_unreadable", "state unreadable"):
+                configuration_errors.append(placement.PLACEMENT_REASON_TEXT.get(candidate.eligibility.reason,
+                                                                                 candidate.eligibility.reason))
+    if not names or (not available and configuration_errors):
         return NoEnabledTarget(". ".join(configuration_errors)) if configuration_errors else NoEnabledTarget()
-    return placement.GateTargets(tuple(names), tuple((machine, reason)
-        for machine, reason in reasons.items() if machine not in eligible))
+    return placement.GateTargets(tuple(names), tuple(reasons.items()))
 
 
 def aws_only_targets(selected: placement.GateTargets, pin: gate_pin.GatePin) -> placement.GateTargets | str:
@@ -193,12 +246,15 @@ def aws_only_targets(selected: placement.GateTargets, pin: gate_pin.GatePin) -> 
     if (refusal := gate_pin.read_pin_refusal(pin)) is not None:
         return refusal
     reason = f"gate.py {pin.words()} runs only on AWS"
-    previous = dict(selected.exclusions)
-    names = tuple(name for name in selected.names if gate_target_kind(name) not in ("natedev", "mac-linux"))
+    registry = target_config.read_registry(repository_if_fixture_missing=True)
+    scaler_names = {target.name for target in caller_gate_registry(registry) if is_gate_scaler(registry, target)}
+    names = tuple(name for name in selected.names if name in scaler_names)
     if not names:
-        return f"{reason}: {previous.get('aws', 'AWS is not a target of this run')}"
-    return placement.GateTargets(names, tuple((machine, previous.get(machine, reason))
-        for machine in placement.GATE_MACHINES if machine != "aws"), selected.caller_supplied)
+        previous = dict(selected.exclusions)
+        detail = previous.get(placement.SCALER_GATE_REASON_LABEL, "AWS is not a target of this run")
+        return f"{reason}: {detail}"
+    return selected.restrict(names, reason, retained_labels=frozenset({placement.SCALER_GATE_REASON_LABEL}))
+
 
 
 def gate_placement(source: Path, command: tuple[str, ...], targets: placement.GateTargets, session: SubmittingSession,
@@ -223,8 +279,8 @@ def gate_placement(source: Path, command: tuple[str, ...], targets: placement.Ga
         if not named:
             return f"gate target {name} is not configured"
         candidates.extend(named)
-    has_scaler = any(candidate.destination.provider == "scaler" for candidate in candidates)
-    exclusions = tuple((machine, reason) for machine, reason in targets.exclusions if machine != "aws" or not has_scaler)
+    has_scaler = any(is_gate_scaler(registry, target) for target in configured if target.name in ordered_names)
+    exclusions = tuple((machine, reason) for machine, reason in targets.exclusions if machine != placement.SCALER_GATE_REASON_LABEL or not has_scaler)
     return tuple(candidates), replace(targets, names=tuple(ordered_names), exclusions=exclusions)
 
 
@@ -234,14 +290,18 @@ def queue_gate_request(request: wire.PlacementRequest) -> wire.PlacementRequest 
     The asked field gives the caller's own targets. With none, the queue reads the enabled targets.
     The aws_only pin keeps only AWS. A local-only gate keeps natedev with the exclusions that its client sent.
     A gate under its parent's reservation keeps no target, as its client sent it.
-    A no-handoff gate keeps only natedev and mac-linux, because only they run a gate without a prepared handoff.
+    A no-handoff gate keeps only the local and guest targets.
     """
     targets, constraints, identity = request.identity.gate_targets, request.constraints, request.identity
     if targets is None or isinstance(identity.reservation, wire.ParentReservation):
         return request
     source = Path(constraints.repository)
     if "local-only" in identity.facts:
-        selected = placement.GateTargets(("natedev",), targets.exclusions)
+        try:
+            local = local_gate_name()
+        except (OSError, conf.Unusable) as error:
+            return f"the queue cannot read the local target: {error}"
+        selected = placement.GateTargets((local,), targets.exclusions)
     elif isinstance(identity.asked, wire.AskedMachines):
         selected = caller_gate_targets(identity.asked.names)
     else:
@@ -253,10 +313,16 @@ def queue_gate_request(request: wire.PlacementRequest) -> wire.PlacementRequest 
             return eligible.reason
         selected = eligible
     if "no-handoff" in identity.facts:
-        direct = tuple(name for name in selected.names if gate_target_kind(name) in ("natedev", "mac-linux"))
-        if not direct:
+        try:
+            registry = conf.read("build_targets")
+            direct = direct_gate_targets(selected.names, registry=registry)
+            direct_enabled = any(target_config.target_enabled(registry, name, missing=conf.UseConfiguredValue.CURRENT)
+                                 for name in direct)
+        except (OSError, conf.Unusable) as error:
+            return f"the queue cannot read the gate targets: {error}"
+        if not direct_enabled:
             return NO_HANDOFF_REASON.capitalize()
-        selected = selected.restrict(direct, NO_HANDOFF_REASON)
+        selected = selected.restrict(direct, NO_HANDOFF_REASON, retained_labels=gate_reason_labels(direct))
     if constraints.aws_only.pinned:
         pinned = aws_only_targets(selected, constraints.aws_only)
         if isinstance(pinned, str):

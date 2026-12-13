@@ -490,11 +490,27 @@ The list can include other regions that the account policy permits.
 The gate ranks deployed types and public zones by the Spot USD per hour before launch.
 Equal prices retain the configured region, type, and zone order.
 Capacity refusals and unsupported types select the next variant.
+The registry supplies each gate target's provider (`local`, `ssh`, or `scaler`).
+The SSH target uses the Mac Linux guest protocol.
+The queue keeps the configured gate targets and checks their switches and lanes on each pass.
+An automatic gate that can use AWS waits for AWS while it is on.
+A request with caller-chosen targets skips the AWS-first hold after the queue confirms producer authority.
+The registry order decides between targets that can start in the same pass.
+If no target can start, the run keeps its place in the queue.
+The Builds page and assignment record show the reasons for each candidate.
+
 A hand test or type check submits its commit through the prepared copy wrapper.
-The queue can assign the prepared gate to AWS.
-An unprepared checkpoint or nightly gate uses natedev or `mac-linux`.
-The queue offers AWS only when both the registry and the scaler settings enable it.
-The live registry has no AWS scaler entry.
+The nightly requests placement for the fetched checkout before it starts the prepared child.
+The nightly uses the registry and ignores caller target lists and AWS pins.
+The queue reads the registry and excludes AWS for a gate that sends the `no-handoff` fact.
+`--promote-only` uses the configured local provider.
+
+Alert 66 uses the `machine-outage-alerts` duty and includes the AWS wait reason.
+It sends at once for an off, daily limit or retry limit wait when no backup can start.
+This also applies while another step runs on the scaler.
+When every gate target is off, Alert 66 reports waiting gates as blocked at once.
+When another gate target is on, a closed AWS switch clears the AWS notice.
+A capacity refusal uses `excluded_notice_seconds`.
 
 The queue checks slot availability and daily spending room before it grants AWS.
 The availability and spending checks use `GateSpendingReader`.

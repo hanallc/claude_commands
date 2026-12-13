@@ -45,7 +45,7 @@ class MergeGateTypesTests(GateSuitesFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
-        _ = cast(object, self.enterContext(mock.patch.object(nightly_run, "send_push")))
+        _ = cast(object, self.enterContext(mock.patch.object(gate, "push_nightly_result")))
 
     def run_nightly(self, *, production: str = "", branch: str = "integration") -> subprocess.CompletedProcess[str]:
         arguments = ["--nightly", "--repo", str(self.checkout), "--merge-branch", branch]
@@ -157,7 +157,7 @@ class MergeGateTypesTests(GateSuitesFixture):
             gate_config = Path(self.environment["CONF_DIR"]) / "gate.conf"
             long_line = f"{source}:1:1 - error: " + "漢" * byte_limit
             for case in ("assigned", "unknown", "test red", "long report", "wide files", "notice failure",
-                         "unusable display limit", "recorded producer"):
+                         "unusable display limit", "AWS paths", "recorded producer"):
                 with self.subTest(case=case):
                     display_limit = 2 if case == "unusable display limit" else byte_limit
                     _ = write_config_fixture(gate_config, f"nightly.type_line_bytes={display_limit}\n")
@@ -174,7 +174,12 @@ class MergeGateTypesTests(GateSuitesFixture):
                         routed_lines.append(f"{hidden_source}:1:1 - error: omitted file")
                     if case == "wide files":
                         routed_lines.append(f"{wide_source}:1:1 - error: wide path")
-                    lines = [*routed_lines, fast_line]
+                    reported_fast_line = fast_line
+                    if case == "AWS paths":
+                        remote_root = "/var/lib/gate-trial/repo"
+                        routed_lines = [f"{remote_root}/{line}" for line in routed_lines]
+                        reported_fast_line = f"{remote_root}/{fast_line}"
+                    lines = [*routed_lines, reported_fast_line]
                     if case == "unknown":
                         lines.append(unknown_line)
                     output = "\n".join([*lines, f"{len(lines)} errors, 0 warnings, 0 notes"])
@@ -234,10 +239,10 @@ class MergeGateTypesTests(GateSuitesFixture):
                         self.assertEqual(recheck, f"Run `basedpyright {source}` to see every diagnostic in these files.")
                     self.assertEqual(shown, expected)
                     self.assertEqual(second_text.splitlines()[1:], [
-                        fast_line, "Run `basedpyright scripts/fast.py` to see every diagnostic in these files."])
+                        reported_fast_line, "Run `basedpyright scripts/fast.py` to see every diagnostic in these files."])
                     self.assertIn("Fix it in your next phase.", first_text)
                     heading = f"Sent to {expected_author.name}:"
-                    self.assertIn(heading + "\n" + "\n".join(receipt_lines), notice_text)
+                    self.assertIn(heading + "\n" + "\n".join(routed_lines[:len(receipt_lines)]), notice_text)
                     if case == "long report":
                         author_lines = notice_text[notice_text.index(heading):].splitlines()
                         self.assertEqual(author_lines, [heading, *shown[:limit - 1], "5 other diagnostic lines omitted."])
@@ -246,7 +251,7 @@ class MergeGateTypesTests(GateSuitesFixture):
                         self.assertNotIn(wide_source, notice_text)
                         self.assertIn("Sent to fast:\n" + fast_line, notice_text)
                     else:
-                        self.assertIn("Sent to fast:\n" + fast_line, notice_text)
+                        self.assertIn("Sent to fast:\n" + reported_fast_line, notice_text)
                     directory = Path(self.environment["GATE_STATE_DIR"]) / "nightly-red"
                     if case == "test red":
                         self.assertFalse(directory.exists())
@@ -437,7 +442,7 @@ class MergeGateTypesTests(GateSuitesFixture):
         self.assertEqual(type_call["args"], ["--pythonpath", str(python), "scripts"])
         self.assertEqual(self.module_events(), [])
         self.assertIn("basedpyright: OK", result.stdout)
-        push = cast(mock.MagicMock, nightly_run.send_push)
+        push = cast(mock.MagicMock, gate.push_nightly_result)
         push.assert_not_called()
         self.assertFalse((self.state / "runner/nightly-red").exists())
         self.assertEqual(self.git(self.origin, "rev-parse", "main"), self.base)
@@ -464,7 +469,7 @@ class MergeGateTypesTests(GateSuitesFixture):
         self.assertNotIn("full-required marker exists", message)
         # No test module ran, so the marker from an older run stays.
         self.assertEqual((self.state / "runner/full-required").read_text(), "older marker\n")
-        cast(mock.MagicMock, nightly_run.send_push).assert_not_called()
+        cast(mock.MagicMock, gate.push_nightly_result).assert_not_called()
         self.assertFalse((self.state / "runner/nightly-red").exists())
 
 
@@ -537,7 +542,10 @@ class NightlyPushTests(unittest.TestCase):
             return gate.launch_nightly(args)
 
     def daily(self) -> int:
-        return self.type_check()
+        args = gate.GateArguments(merge_branch="main", production="sdlc", types_only=True, prepared_copy=True,
+                                  nightly_report=True)
+        with mock.patch.object(named_machines, "in_service", return_value=True):
+            return gate.type_check(args, self.root, lambda: "natedev")
 
     def test_daily_push_describes_the_failed_type_check(self) -> None:
         from scripts.notify import push_texts
@@ -569,8 +577,8 @@ class NightlyPushTests(unittest.TestCase):
                 self.assertEqual(values, {"minutes": "30", "types": types, "tests": "not part of this check"})
                 rendered = push_texts.render("nightly.unassigned", **values)
                 self.assertEqual(rendered.posted_title, "Nightly check failed: no fix assigned")
-                self.assertEqual(rendered.message, f"No unit took the fix in 30 minutes.\n"
-                                 + f"Type check: {types}.\nTests: not part of this check.")
+                self.assertEqual(rendered.message, f"No unit took the fix in 30 minutes.\nType check: {types}.\n"
+                                 + "Tests: not part of this check.")
                 self.assertNotIn("--priority", command)
 
     def test_assignment_suppresses_each_daily_red_result(self) -> None:
@@ -741,7 +749,8 @@ class NightlyPushTests(unittest.TestCase):
             phone.assert_called_once()
             message = cast(send.Message, phone.call_args.args[0])
             self.assertEqual(message.summary, "Nightly check failed: no fix assigned")
-            self.assertIn("Type check: failed.", message.text)
+            self.assertEqual(message.text, "No unit took the fix in 30 minutes.\nType check: failed.\n"
+                             + "Tests: not part of this check.")
 
     def red_daily(self, finished: datetime) -> Path:
         NightlyClock.current = finished
@@ -1141,18 +1150,7 @@ class NightlyPushTests(unittest.TestCase):
                    branch: str = TYPE_CHECK_BRANCH) -> int:
         args = gate.GateArguments(repo=str(self.root), merge_branch=branch, production="sdlc",
                                   types_only=True, nightly_report=True)
-        with mock.patch.object(named_machines, "in_service", return_value=True):
-            return gate.type_check(args, self.root, target)
-
-    def test_successful_type_check_skips_test_modules_and_sends_no_push(self) -> None:
-        types = gate.GateJobResult("types", "basedpyright", 0, 0, "", kind=gate.GateJobKind.TYPE_CHECK)
-        with self.execution(gate.GateRun((types,), 0, 0)) as sent, redirect_stdout(io.StringIO()):
-            suites = cast(mock.MagicMock, gate.run_gate_suites)
-            self.assertEqual(self.daily(), 0)
-        suites.assert_called_once()
-        self.assertTrue(suites.call_args.kwargs["types_only"])
-        sent.assert_not_called()
-        self.assertFalse((self.root / "state/nightly-red").exists())
+        return gate.type_check(args, self.root, target)
 
     def type_failure(self) -> tuple[gate.GateRun, str]:
         path = self.root / "fixture.py"
@@ -1181,6 +1179,7 @@ class NightlyPushTests(unittest.TestCase):
         directory = self.root / "state/nightly-red"
         for branch in ("unit-board-fixture", TYPE_CHECK_BRANCH):
             with (self.subTest(branch=branch), self.execution(run) as sent,
+                  mock.patch.object(named_machines, "in_service", return_value=True),
                   mock.patch.object(showrunners, "send_to_address", return_value=showrunners.NoticeDelivery()) as author,
                   redirect_stdout(io.StringIO()) as output):
                 self.assertEqual(self.type_check(branch=branch), 1)
@@ -1199,8 +1198,19 @@ class NightlyPushTests(unittest.TestCase):
                 saved = [gate.read_nightly_red(row) for row in directory.glob("*.json")]
                 self.assertEqual([row.branch for row in saved], [TYPE_CHECK_BRANCH])
                 self.assertIs(saved[0].origin, gate.NightlyResultOrigin.NIGHTLY)
+                self.assertIsInstance(saved[0].delivery, gate.NightlyPushSuppressed)
                 self.assertIn(diagnostic, saved[0].failures)
                 self.assertIsInstance(saved[0].assignment, gate.NightlyFixAssigned)
+
+    def test_successful_type_check_skips_test_modules_and_sends_no_push(self) -> None:
+        types = gate.GateJobResult("types", "basedpyright", 0, 0, "", kind=gate.GateJobKind.TYPE_CHECK)
+        with self.execution(gate.GateRun((types,), 0, 0)) as sent, redirect_stdout(io.StringIO()):
+            suites = cast(mock.MagicMock, gate.run_gate_suites)
+            self.assertEqual(self.daily(), 0)
+        suites.assert_called_once()
+        self.assertTrue(suites.call_args.kwargs["types_only"])
+        sent.assert_not_called()
+        self.assertFalse((self.root / "state/nightly-red").exists())
 
     def test_check_skips_and_keeps_a_legacy_type_only_runner_failure(self) -> None:
         finished = datetime(2026, 11, 11, 8, 0, tzinfo=UTC)
@@ -1334,6 +1344,7 @@ class NightlyPushTests(unittest.TestCase):
         self.assertIn("The type check did not finish: runner/suite-run.", message)
         self.assertNotIn("full-required marker exists", message)
         sent.assert_not_called()
+        self.assertFalse((self.root / "state/nightly-red").exists())
 
     def test_types_only_refuses_test_options_and_nightly_reporting_needs_a_branch(self) -> None:
         for arguments, error in (

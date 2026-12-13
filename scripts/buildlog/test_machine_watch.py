@@ -182,7 +182,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
         owner = replace(OUTAGE_HOLDER, duties=())
         _ = write_config_fixture(conf.path("console"), f"owner.default={owner.id}\n")
         with mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((owner,))):
-            self.assertTrue(machine_watch.send_notice("hana-gpu", machine_watch.NoticeKind.MESSAGE,
+            self.assertTrue(machine_watch.send_notice(self.target("hana-gpu"), machine_watch.NoticeKind.MESSAGE,
                 machine_watch.StepsWait(1), START, START + 60))
         self.assertEqual(self.receivers(), [f"staff:{owner.id}"])
         self.assertTrue(self.texts[0].startswith("No staff row holds machine-outage-alerts;"))
@@ -298,14 +298,19 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.assertNotEqual(self.commands, [])
 
     def publish_view(self, waiting: tuple[float, ...], running: tuple[str, ...] = (), *,
-                     eligibility: placement.HostEligibility = QUOTA_WAIT, fresh_until: float = math.inf) -> None:
-        """Register claude-aws and publish a queue view: one claude-aws candidate for each wait start, and the target
-        of each running step. The config fixture leaves the scaler out of the targets."""
+                     eligibility: placement.HostEligibility = QUOTA_WAIT, backup_ready: bool = False,
+                     fresh_until: float = math.inf, local_only: bool = False) -> None:
+        """Register the scaler and publish a queue view with one row for each wait."""
         _ = write_config_fixture(self.root / "config/build_targets.conf",
                                  "targets=claude-aws,mac,mac-linux,natedev\n")
         candidate = SimpleNamespace(destination=SimpleNamespace(target="claude-aws"), eligibility=eligibility)
+        local = SimpleNamespace(destination=SimpleNamespace(target="natedev"),
+            eligibility=placement.AllowedHost() if backup_ready else placement.TemporaryExclusion("off"))
+        candidates = (local,) if local_only else (candidate, local)
+        gate_targets = placement.GateTargets(("natedev",), (), caller_supplied=True) if local_only else None
         view = SimpleNamespace(
-            waiting=tuple(SimpleNamespace(since=since, placement_candidates=(candidate,)) for since in waiting),
+            waiting=tuple(SimpleNamespace(since=since, placement_candidates=candidates, gate_targets=gate_targets)
+                          for since in waiting),
             running=tuple(SimpleNamespace(assignment_target=target) for target in running))
         published = SimpleNamespace(fresh_until=fresh_until, reading=SimpleNamespace(view=view))
         _ = self.enterContext(mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=published))
@@ -313,7 +318,8 @@ class MachineWatchTests(NotificationGuardedTestCase):
     def test_a_run_that_waits_for_aws_with_no_start_messages_the_outage_holder_once(self) -> None:
         """List 948: AWS started nothing while a run waited, and no notice went."""
         notice = self.notice("claude-aws")
-        self.publish_view((START, START + 60))
+        reason = "Spot capacity is unavailable in every configured region"
+        self.publish_view((START, START + 60), eligibility=placement.TemporaryExclusion(reason))
         for now in (START, START + notice - 1):
             self.watch("claude-aws", now)
         self.assertEqual(self.commands, [])
@@ -321,7 +327,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.watch("claude-aws", START + notice + 60)
         self.assertEqual(self.receivers(), [OUTAGE_ADDRESS])
         self.assertEqual(self.option("--key"), f"machine-watch-claude-aws-{int(START)}")
-        self.assertIn("2 steps wait for it, and nobody turned it off.", self.texts[-1])
+        self.assertIn(f"2 steps wait for it. AWS reports {reason}.", self.texts[-1])
 
     def test_the_aws_alert_switch_stops_only_the_aws_notice(self) -> None:
         """The Alerts row AWS off stops the claude-aws notice; another machine still sends its notice."""
@@ -353,9 +359,36 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.watch("claude-aws", START + 600 + notice)
         self.assertEqual(self.option("--key"), f"machine-watch-claude-aws-{int(START + 600)}")
 
-    def test_aws_switched_off_sends_nothing(self) -> None:
+    def test_aws_daily_limit_messages_at_once(self) -> None:
+        registry = self.root / "config/build_targets.conf"
+        _ = write_config_fixture(registry, "enabled.claude-aws=on\n")
+        for reason, words in (("daily_limit", "daily spending limit"),
+                              ("The Spot interruption retry limit is reached", "retry limit")):
+            with self.subTest(reason=reason):
+                (self.paths.state / "claude-aws.json").unlink(missing_ok=True)
+                self.commands.clear()
+                self.texts.clear()
+                self.publish_view((START,), eligibility=placement.TemporaryExclusion(reason), backup_ready=True)
+                self.watch("claude-aws", START)
+                self.assertEqual(self.commands, [])
+
+                self.publish_view((START,), eligibility=placement.TemporaryExclusion(reason))
+                self.watch("claude-aws", START)
+                self.watch("claude-aws", START + self.notice("claude-aws"))
+                self.assertEqual(self.receivers(), [OUTAGE_ADDRESS])
+                self.assertIn(words, self.texts[0].lower())
+                self.assertIn("0 min", self.texts[0])
+
+    def test_the_natedev_hold_does_not_switch_off_aws(self) -> None:
+        self.publish_view((START,), eligibility=placement.AllowedHost())
+        holds = self.root / "holds"
+        holds.mkdir()
+        _ = (holds / "nate").write_text("2026-11-23T00:00:00Z kernel update\n")
+        self.assertFalse(mac_test.machine_switched_off("claude-aws"))
+
+    def test_aws_switched_off_sends_nothing_while_a_backup_is_on(self) -> None:
         notice = self.notice("claude-aws")
-        self.publish_view((START,))
+        self.publish_view((START,), eligibility=placement.TemporaryExclusion("off"))
         self.assertFalse(mac_test.machine_switched_off("claude-aws"))
         _ = write_config_fixture(self.root / "config/build_targets.conf", "enabled.claude-aws=off\n")
         self.assertTrue(mac_test.machine_switched_off("claude-aws"))
@@ -363,6 +396,109 @@ class MachineWatchTests(NotificationGuardedTestCase):
             self.watch("claude-aws", now)
         self.assertEqual(self.commands, [])
         self.assertFalse((self.paths.state / "claude-aws.json").exists())
+
+    def test_all_gate_targets_off_sends_one_blocked_notice_per_receiver(self) -> None:
+        registry = self.root / "config/build_targets.conf"
+        notice = self.paths.state / "claude-aws.json"
+        for switch_closed in (True, False):
+            with self.subTest(switch_closed=switch_closed):
+                self.commands.clear()
+                self.texts.clear()
+                self.publish_view((START,), eligibility=placement.TemporaryExclusion("off"), local_only=not switch_closed)
+                _ = write_config_fixture(registry,
+                    "enabled.claude-aws=off\nenabled.natedev=off\nenabled.mac-linux=off\n" if switch_closed else
+                    "lanes.claude-aws.claude_commands=0\nlanes.natedev.claude_commands=0\nlanes.mac-linux.claude_commands=0\n"
+                    + "enabled.claude-aws=on\nenabled.natedev=on\nenabled.mac-linux=on\n")
+
+                self.watch("claude-aws", START)
+                self.watch("claude-aws", START + 60)
+                self.assertEqual(self.receivers(), [OUTAGE_ADDRESS])
+                self.assertIn("has blocked steps for 0 min", self.texts[0])
+                self.assertIn("All gate targets are off.", self.texts[0])
+                self.assertEqual(self.option("--key"), f"machine-watch-claude-aws-{int(START)}")
+
+                _ = write_config_fixture(registry,
+                    "enabled.claude-aws=off\nenabled.natedev=on\nlanes.natedev.claude_commands=1\n")
+                self.watch("claude-aws", START + 120)
+                self.assertEqual(self.receivers(), [OUTAGE_ADDRESS])
+                self.assertFalse(notice.exists())
+
+    def test_all_gate_targets_off_needs_a_fresh_wait(self) -> None:
+        registry = self.root / "config/build_targets.conf"
+        _ = write_config_fixture(registry, "enabled.claude-aws=off\nenabled.natedev=off\nenabled.mac-linux=off\n")
+        for waits, fresh_until in (((), math.inf), ((START,), START - 1)):
+            with self.subTest(waits=waits):
+                self.publish_view(waits, eligibility=placement.TemporaryExclusion("off"), fresh_until=fresh_until)
+                self.watch("claude-aws", START)
+                self.assertEqual(self.receivers(), [])
+
+    def test_alert_66_switch_stops_the_aws_capacity_notice(self) -> None:
+        config = self.root / "config"
+        _ = (config / "alerts.conf").write_text("off=66\n")
+        _ = write_config_fixture(config / "build_targets.conf", "enabled.claude-aws=on\n")
+        self.publish_view((START,), eligibility=placement.TemporaryExclusion(
+            "Spot capacity is unavailable in every configured region"))
+        self.watch("claude-aws", START + self.notice("claude-aws"))
+        self.assertEqual(self.receivers(), [])
+
+    def test_aws_daily_limit_messages_while_another_aws_gate_runs(self) -> None:
+        self.publish_view((START,), ("claude-aws",), eligibility=placement.TemporaryExclusion("daily_limit"))
+        self.watch("claude-aws", START)
+        self.assertEqual(self.receivers(), [OUTAGE_ADDRESS])
+        self.assertIn("daily spending limit", self.texts[0])
+
+    def test_switching_aws_off_suppresses_the_daily_limit_notice(self) -> None:
+        self.publish_view((START,), eligibility=placement.TemporaryExclusion("AWS daily limit reached"))
+        _ = write_config_fixture(self.root / "config/build_targets.conf", "enabled.claude-aws=off\n")
+        self.watch("claude-aws", START)
+        self.assertEqual(self.receivers(), [])
+
+    def test_switching_aws_off_during_capacity_backoff_ends_the_notice(self) -> None:
+        registry = self.root / "config/build_targets.conf"
+        path = self.paths.state / "claude-aws.json"
+        for already_sent in (False, True):
+            with self.subTest(already_sent=already_sent):
+                path.unlink(missing_ok=True)
+                self.commands.clear()
+                self.texts.clear()
+                _ = write_config_fixture(registry, "enabled.claude-aws=on\n")
+                self.publish_view((START,), eligibility=placement.TemporaryExclusion(
+                    "Spot capacity is unavailable in every configured region"))
+                self.write_launches({"time": START + 60, "result": "launched", "attempt": "earlier"})
+                now = START + 60 + (self.notice("claude-aws") if already_sent else 0)
+                expected_receivers = [OUTAGE_ADDRESS] if already_sent else []
+                self.watch("claude-aws", now)
+                self.assertEqual(self.receivers(), expected_receivers)
+                self.assertTrue(path.exists())
+                _ = write_config_fixture(registry, "enabled.claude-aws=off\n")
+                self.watch("claude-aws", now + 1)
+                self.assertEqual(self.receivers(), expected_receivers)
+                self.assertFalse(path.exists())
+                self.publish_view((START,), eligibility=placement.TemporaryExclusion("off"))
+                self.watch("claude-aws", now + 2)
+                self.assertEqual(self.receivers(), expected_receivers)
+
+    def test_another_launch_keeps_the_daily_limit_notice_key(self) -> None:
+        self.publish_view((START,), eligibility=placement.TemporaryExclusion("daily_limit"))
+        self.watch("claude-aws", START)
+        self.assertEqual(self.receivers(), [OUTAGE_ADDRESS])
+        key = self.option("--key")
+        self.write_launches({"time": START + 60, "result": "launched", "attempt": "outside-limit"})
+        self.watch("claude-aws", START + 61)
+        self.assertEqual(self.receivers(), [OUTAGE_ADDRESS])
+        self.assertEqual(self.option("--key"), key)
+
+    def test_a_stale_view_keeps_the_sent_aws_daily_limit_notice(self) -> None:
+        limit = placement.TemporaryExclusion("daily_limit")
+        self.publish_view((START,), eligibility=limit, fresh_until=START + 1)
+        self.watch("claude-aws", START)
+        notice = self.paths.state / "claude-aws.json"
+        saved = notice.read_bytes()
+        self.watch("claude-aws", START + 2)
+        self.assertEqual(notice.read_bytes() if notice.exists() else b"", saved)
+        self.publish_view((START,), eligibility=limit)
+        self.watch("claude-aws", START + 3)
+        self.assertEqual(self.receivers(), [OUTAGE_ADDRESS])
 
     def test_a_running_aws_gate_a_fixed_exclusion_or_a_stale_view_sends_nothing(self) -> None:
         notice = self.notice("claude-aws")
