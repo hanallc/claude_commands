@@ -1179,7 +1179,7 @@ class DirectGatePlacementTests(unittest.TestCase):
             retry.assert_called_once_with(failure)
             run.assert_called_once()
 
-    def test_direct_gate_retries_an_aws_decline_on_its_original_queue_request(self) -> None:
+    def test_prepared_gate_retries_an_aws_decline_on_its_original_queue_request(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             source = self.checkout(folder)
             arguments = ("--tests-only", "--repo", str(source))
@@ -1207,16 +1207,16 @@ class DirectGatePlacementTests(unittest.TestCase):
                 return self.placement_status(admitted)
 
             with (mock.patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True),
-                  mock.patch.object(first_step, "gate_targets", return_value=caller_gate_targets(("claude-aws", "natedev"))),
-                  mock.patch.object(first_step, "admitted_run", return_value=nullcontext(admitted)) as admit,
                   mock.patch.object(first_step, "_placement_grant", return_value=admission_wire.Assignment(backup)) as place,
                   mock.patch.object(admission_client, "placement_status", side_effect=current),
                   mock.patch.object(admission_client, "claim_failure", return_value=settled) as decline,
-                  mock.patch.object(gate, "run_tests_only", side_effect=run)):
-                self.assertEqual(gate.main(arguments), 0)
-            admit.assert_called_once()
-            decline.assert_called_once()
+                  mock.patch.object(gate, "run_tests_only", side_effect=run) as run_tests,
+                  redirect_stderr(io.StringIO()) as errors):
+                result = self.run_prepared_attempt(source, arguments, admitted)
+                self.assertEqual(result.returncode, 0, errors.getvalue())
+            decline.assert_called_once_with(admission_wire.ClaimFailure("fixture", aws, reason, claim))
             place.assert_called_once_with(request)
+            self.assertEqual(run_tests.call_count, 2)
 
     def test_wrapped_nightly_places_the_fetched_checkout(self) -> None:
         from scripts.production import nightly_run

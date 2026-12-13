@@ -170,13 +170,19 @@ os.execv(shim, [shim, "-c", {FIXTURE_GATE_RUNNER!r}, "--repo", checkout, *sys.ar
 @contextmanager
 def fixture_queue() -> Generator[None]:
     def place(request: admission_wire.PlacementRequest) -> admission_wire.Assignment | admission_wire.PlacementWait:
-        candidate, = request.constraints.candidates
-        destination = candidate.destination
-        if destination.target != "claude-aws" or destination.provider != "scaler":
-            raise AssertionError(f"Unexpected gate target: {destination}")
         targets = request.identity.gate_targets
-        if targets is None or targets.caller_supplied or targets.names != ("claude-aws",):
-            raise AssertionError(f"Expected the default AWS target: {targets}")
+        configured = {"claude-aws", "mac-linux", "natedev"}
+        if targets is None or targets.caller_supplied or not configured.issuperset(targets.names):
+            raise AssertionError(f"Expected the configured gate targets: {targets}")
+        if not isinstance(request.identity.asked, admission_wire.NoAskedMachine) or request.constraints.aws_only.pinned:
+            raise AssertionError("Expected automatic gate placement without an AWS pin")
+        candidates = request.constraints.candidates
+        if tuple(candidate.destination.target for candidate in candidates) != targets.names:
+            raise AssertionError(f"Expected candidates for the request's gate targets: {candidates}")
+        candidate = next((candidate for candidate in candidates if candidate.destination.target == "claude-aws"), None)
+        if candidate is None or candidate.destination.provider != "scaler":
+            raise AssertionError(f"Expected an AWS scaler candidate: {candidates}")
+        destination = candidate.destination
         if not isinstance(candidate.eligibility, placement.AllowedHost):
             raise AssertionError(f"The AWS target is not eligible: {candidate.eligibility}")
         control = Path(os.environ["FAST_TRACK_TEST_CONTROL"])
