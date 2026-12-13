@@ -170,7 +170,6 @@ from scripts.lib.atomic_file import write_text_atomic as write_atomic
 from scripts.notify import decision_priority
 from scripts.notify.push_catalog import NEEDS_GO_ASK, NEEDS_GO_TEXT
 from scripts.message import review_hold, send_budget
-from scripts.review_links.review_keys import is_review_ask
 from scripts.message.review_hold import (
     MESSAGE_LINE_BREAK, quote_sender_lines as quote_sender_lines, sent_line as sent_line,
 )
@@ -2118,7 +2117,7 @@ def log(message: Message, result: Result, at: datetime, route: Route = NO_CLAUDE
             repeat_guard.append_jsonl(STATE / "log.jsonl", entry,
                                       durable=message.key is not None and message.key.startswith("socket-recovery:"))
             # Before its first read, the Ask log does not exist; that read takes this entry from the message log.
-            if message.key is not None and is_review_ask(message.key, message.text) and asks.exists():
+            if review_hold.is_review_ask(message.text) and asks.exists():
                 repeat_guard.append_jsonl(asks, entry)
     except Exception as error:
         repeat_guard.warn(f"message accounting: {error}")

@@ -51,7 +51,7 @@ from scripts.production import change_routing, change_review, delivery_state, fo
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, production_staff_record
 from scripts.feature_log import feature_log
-from scripts.review_links import change_browser, change_page, serve, image_store, page_frame, review_events, review_keys, review_link
+from scripts.review_links import change_browser, change_page, serve, image_store, page_frame, review_events, review_link
 from scripts.review_links import answer_sources, list_page
 from scripts.review_links import new_item_dialog, question_path, question_record, reply_tokens, review_actions, review_items, review_page, review_submissions
 from scripts.review_links.server_test_support import started_review_server
@@ -723,7 +723,7 @@ class ChangePageTests(unittest.TestCase):
             entry["review_ask"] = reference
         # send.py adds a Review Ask to the Ask log once the first read has made that log.
         for log_path in (path, path.with_name(review_hold.REVIEW_ASK_LOG)):
-            if log_path == path or log_path.exists() and review_keys.is_review_ask(key, message):
+            if log_path == path or log_path.exists() and review_hold.is_review_ask(message):
                 with log_path.open("a", encoding="utf-8") as log:
                     _ = log.write(json.dumps(entry) + "\n")
 

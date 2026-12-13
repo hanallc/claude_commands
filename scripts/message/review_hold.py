@@ -32,7 +32,6 @@ from uuid import uuid4
 from scripts.lib import conf, file_lock, operation_deadline
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.lib.user_zone import user_zone
-from scripts.review_links.review_keys import is_review_ask
 
 if TYPE_CHECKING:
     from scripts.production.staff import Kind, StaffId, StaffRow
@@ -128,6 +127,12 @@ def lock_message_state(directory: Path) -> Generator[None]:
 
 
 REVIEW_ASK_LOG = "review-asks.jsonl"
+REVIEW_ASK_LEAD = "From the user (via Review), Ask question: "
+
+
+def is_review_ask(text: str) -> bool:
+    """Identify a Review Ask message by its first words."""
+    return " ".join(text.split()).startswith(REVIEW_ASK_LEAD)
 
 
 def review_ask_lines(directory: Path) -> list[str]:
@@ -155,7 +160,7 @@ def _logged_review_asks(log: Path) -> Generator[str]:
                 except ValueError:
                     continue
                 match entry:
-                    case {"key": str(key), "text": str(text)} if is_review_ask(key, text):
+                    case {"text": str(text)} if is_review_ask(text):
                         yield line if line.endswith("\n") else line + "\n"
                     case _:
                         pass
