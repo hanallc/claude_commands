@@ -16,9 +16,11 @@ from scripts.production import change_review, change_routing, delivery_state, is
 
 FOLDER = ".refusal-answer-deliveries"
 REPAIRS = ".refusal-answer-index-repairs"
-SCANNED = ".refusal-answer-index-v3-scanned"
+SCANNED = ".refusal-answer-index-v4-scanned"
 SOURCE_PATTERN = "question-*-refusal-*.md"
 CLOSEOUT_PREFIX = ".review-link-closeout-alert-"
+MAX_ERROR_SUMMARY_BYTES = 256
+MAX_INDEX_ENTRY_BYTES = 1_024
 
 
 @dataclass(frozen=True)
@@ -37,11 +39,19 @@ type RefusalAnswerDelivery = RefusalAnswerSending | RefusalAnswerFailed
 
 
 @dataclass(frozen=True)
-class IndexedAttempt:
-    attempt: str
+class RefusalAnswerIndexEntry:
+    path: Path
     revision: str
     closeout_revision: str
     delivery: RefusalAnswerDelivery
+
+
+@dataclass(frozen=True)
+class NoIndexEntryRequired:
+    revision: str
+
+
+type ExaminedDelivery = RefusalAnswerIndexEntry | NoIndexEntryRequired
 
 
 def _delivery_id(path: Path) -> str:
@@ -78,51 +88,78 @@ def _revision_or_absent(path: Path) -> str:
         return "absent"
 
 
+def _error_summary(error: str) -> str:
+    prefix = error[:MAX_ERROR_SUMMARY_BYTES]
+    summary = re.sub(r"[\x00-\x1f]", " ", prefix).encode("utf-8", errors="replace")
+    if len(error) == len(prefix) and len(summary) <= MAX_ERROR_SUMMARY_BYTES:
+        return summary.decode("utf-8")
+    ellipsis = "…"
+    return summary[:MAX_ERROR_SUMMARY_BYTES - len(ellipsis.encode())].decode("utf-8", errors="ignore") + ellipsis
+
+
 def _failure(path: Path, attempt: str, revision: str, question: Path, row: str) -> RefusalAnswerDelivery:
     if revision != "absent":
         failure = delivery_state.decode_delivery_failure(delivery_state.read_fields(path))
         if isinstance(failure, delivery_state.FailedDelivery) and failure.attempt == attempt:
             if failure.row != row or failure.review_list.resolve() != question.resolve():
                 raise ValueError("The failure names a different refusal answer.")
-            return RefusalAnswerFailed(failure.last_error)
+            return RefusalAnswerFailed(_error_summary(failure.last_error))
     return RefusalAnswerSending()
 
 
-def _reconcile(path: Path, *, previous_entry: Path | None = None) -> None:
+def _prepare_entry(path: Path) -> ExaminedDelivery:
     try:
         revision = _revision(path)
         fields = delivery_state.read_fields(path)
     except FileNotFoundError:
-        fields = {}
-        revision = "absent"
+        return NoIndexEntryRequired("absent")
     match fields.get("user_answer"):
         case {"kind": "answer", "source": str(source), "studio_delivery_row": str(row)}:
             question = Path(source)
-            intent = (delivery_state.decode_slot(fields.get("verdict"), "verdict", require_attempt=True)
-                      if question.match(SOURCE_PATTERN) else delivery_state.NoDelivery())
         case _:
-            question = Path()
-            row = ""
-            intent = delivery_state.NoDelivery()
-    if (not isinstance(intent, delivery_state.DeliveryIntent)
-            or change_routing.delivery_path(path.parent, question, row) != path):
-        if previous_entry is not None:
-            previous_entry.unlink(missing_ok=True)
-        return
+            return NoIndexEntryRequired(revision)
+    if not question.match(SOURCE_PATTERN) or change_routing.delivery_path(path.parent, question, row) != path:
+        return NoIndexEntryRequired(revision)
+    intent = delivery_state.decode_slot(fields.get("verdict"), "verdict", require_attempt=True)
+    if not isinstance(intent, delivery_state.DeliveryIntent):
+        return NoIndexEntryRequired(revision)
     closeout = closeout_path(path)
     closeout_revision = _revision_or_absent(closeout)
     delivery = _failure(closeout, intent.attempt, closeout_revision, question, row)
-    if revision != _revision(path) or closeout_revision != _revision_or_absent(closeout):
-        raise ValueError("The refusal answer delivery changed during indexing.")
+    return RefusalAnswerIndexEntry(_entry(path, question), revision, closeout_revision, delivery)
+
+
+def _write_entry(entry: RefusalAnswerIndexEntry) -> None:
+    delivery = entry.delivery
     state = ["failed", delivery.error] if isinstance(delivery, RefusalAnswerFailed) else ["sending"]
-    entry = _entry(path, question)
     atomic_file.write_text_atomic(
-        entry, json.dumps([3, intent.attempt, revision, closeout_revision, state], separators=(",", ":")) + "\n",
-        new_file_mode=0o600)
-    atomic_file.sync_folder(entry.parent.parent)
-    atomic_file.sync_folder(path.parent)
-    if previous_entry is not None and previous_entry != entry:
-        previous_entry.unlink(missing_ok=True)
+        entry.path, json.dumps([4, entry.revision, entry.closeout_revision, state],
+                               separators=(",", ":"), ensure_ascii=False) + "\n", new_file_mode=0o600)
+    atomic_file.sync_folder(entry.path.parent.parent)
+    atomic_file.sync_folder(entry.path.parent.parent.parent)
+
+
+def _reconcile(path: Path, *, previous_entry: Path | None = None, clear_receipt: bool = False) -> ExaminedDelivery:
+    entry = _prepare_entry(path)
+    if isinstance(entry, NoIndexEntryRequired) and previous_entry is None and not clear_receipt:
+        return entry
+    # Read the source files before taking the lock. Check their revisions again before writing.
+    with change_review.review_delivery_lock(path.parent, wait=False) as lock:
+        if lock is file_lock.LockResult.BUSY:
+            raise OSError("A delivery write is in progress.")
+        if entry.revision != _revision_or_absent(path):
+            raise ValueError("The refusal answer delivery changed during indexing.")
+        if isinstance(entry, RefusalAnswerIndexEntry):
+            if entry.closeout_revision != _revision_or_absent(closeout_path(path)):
+                raise ValueError("The refusal answer closeout changed during indexing.")
+            _write_entry(entry)
+            if previous_entry == entry.path:
+                previous_entry = None
+        if previous_entry is not None:
+            previous_entry.unlink(missing_ok=True)
+        if clear_receipt:
+            _repair_receipt(path).unlink(missing_ok=True)
+    return entry
 
 
 def _repair_receipt(path: Path) -> Path:
@@ -151,19 +188,9 @@ def track(path: Path, question: Path) -> Generator[None]:
         yield
     finally:
         try:
-            _reconcile(path, previous_entry=_entry(path, question))
-            _repair_receipt(path).unlink(missing_ok=True)
+            _ = _reconcile(path, previous_entry=_entry(path, question), clear_receipt=True)
         except (OSError, ValueError, RecursionError) as error:
             print(f"review-links refusal answer index {path.name}: {error}", file=sys.stderr)
-
-
-def _reconcile_outside_request(path: Path, *, previous_entry: Path | None = None) -> None:
-    # Use the write lock for one entry. Skip it if an answer uses the lock.
-    with change_review.review_delivery_lock(path.parent, wait=False) as lock:
-        if lock is file_lock.LockResult.BUSY:
-            raise OSError("A delivery write is in progress.")
-        _reconcile(path, previous_entry=previous_entry)
-        _repair_receipt(path).unlink(missing_ok=True)
 
 
 class RefusalAnswerIndexMaintenance:
@@ -171,48 +198,45 @@ class RefusalAnswerIndexMaintenance:
 
     def __init__(self, root: Path) -> None:
         self.root: Path = root
-        self._examined_revisions: dict[Path, str] = {}
+        self._examined: dict[Path, ExaminedDelivery] = {}
 
     def upgrade(self) -> None:
-        """Index legacy deliveries before the server starts."""
-        if not (self.root / SCANNED).is_file():
-            self._discover_deliveries("migration")
+        """Reconcile deliveries before the server reports a complete count."""
+        (self.root / SCANNED).unlink(missing_ok=True)
+        self._refresh("migration")
 
-    def _discover_deliveries(self, operation: str) -> None:
-        examined: dict[Path, str] = {}
+    def _discover_deliveries(self, operation: str) -> bool:
+        examined: dict[Path, ExaminedDelivery] = {}
         recorded = True
         for path in issues.source_paths(self.root, change_routing.DELIVERY_PREFIX + "*", sources=[]):
             try:
+                if _repair_receipt(path).is_file():
+                    continue
                 revision = _revision_or_absent(path)
                 if revision == "absent":
                     continue
-                # A repair receipt already tracks this revision for retry.
-                if self._examined_revisions.get(path) == revision or _repair_receipt(path).is_file():
-                    examined[path] = revision
-                    continue
-                # Read without the write lock. Readers check both revisions.
-                _reconcile(path)
-                examined[path] = revision
+                previous = self._examined.get(path)
+                if (previous is not None and previous.revision == revision
+                        and (isinstance(previous, NoIndexEntryRequired) or previous.path.is_file())):
+                    examined[path] = previous
+                else:
+                    examined[path] = _reconcile(path)
             except (OSError, ValueError, RecursionError) as error:
                 print(f"review-links refusal answer index {operation} {path.name}: {error}", file=sys.stderr)
                 recorded = _queue_repair(path) and recorded
-        self._examined_revisions = examined
-        if recorded:
-            scanned = self.root / SCANNED
-            if not scanned.is_file():
-                _ = atomic_file.create_text_atomic(scanned, "")
+        self._examined = examined
+        return recorded
 
     def _retry_writes(self) -> None:
         for receipt in issues.source_paths(self.root / REPAIRS, change_routing.DELIVERY_PREFIX + "*", sources=[]):
             path = self.root / receipt.name
             try:
-                revision = _revision_or_absent(path)
-                _reconcile_outside_request(path)
-                self._examined_revisions[path] = revision
+                self._examined[path] = _reconcile(path, clear_receipt=True)
             except (OSError, ValueError, RecursionError) as error:
                 print(f"review-links refusal answer index repair {receipt.name}: {error}", file=sys.stderr)
 
-    def _repair_stale_entries(self) -> None:
+    def _repair_stale_entries(self) -> bool:
+        recorded = True
         for entry in (self.root / FOLDER).glob("*/*"):
             if not _entry_name(entry):
                 continue
@@ -223,17 +247,24 @@ class RefusalAnswerIndexMaintenance:
                 if _repair_receipt(path).is_file():
                     continue
                 try:
-                    _reconcile_outside_request(path, previous_entry=entry)
+                    self._examined[path] = _reconcile(path, previous_entry=entry)
                 except (OSError, ValueError, RecursionError) as error:
                     print(f"review-links refusal answer index repair {entry.name}: {error}", file=sys.stderr)
-                    _ = _queue_repair(path)
+                    recorded = _queue_repair(path) and recorded
+        return recorded
+
+    def _refresh(self, operation: str) -> None:
+        discovered = self._discover_deliveries(operation)
+        repaired = self._repair_stale_entries()
+        scanned = self.root / SCANNED
+        if discovered and repaired and not scanned.is_file():
+            _ = atomic_file.create_text_atomic(scanned, "")
 
     def maintain(self) -> None:
         """Compare file metadata and read only new, changed, or damaged records."""
         try:
             self._retry_writes()
-            self._discover_deliveries("discovery")
-            self._repair_stale_entries()
+            self._refresh("discovery")
         except OSError as error:
             print(f"review-links refusal answer index maintenance: {error}", file=sys.stderr)
 
@@ -258,12 +289,16 @@ def entries(root: Path, question: Path, sources: list[Path]) -> Iterator[Path]:
     return (entry for entry in issues.source_paths(_bucket(root, question), "*", sources=sources) if _entry_name(entry))
 
 
-def _read_entry(entry: Path) -> IndexedAttempt:
-    match cast(object, json.loads(entry.read_text(encoding="utf-8"))):
-        case [3, str(attempt), str(revision), str(closeout), ["sending"]]:
-            return IndexedAttempt(attempt, revision, closeout, RefusalAnswerSending())
-        case [3, str(attempt), str(revision), str(closeout), ["failed", str(error)]]:
-            return IndexedAttempt(attempt, revision, closeout, RefusalAnswerFailed(error))
+def _read_entry(entry: Path) -> RefusalAnswerIndexEntry:
+    with entry.open("rb") as stream:
+        content = stream.read(MAX_INDEX_ENTRY_BYTES + 1)
+    if len(content) > MAX_INDEX_ENTRY_BYTES:
+        raise ValueError(f"{entry}: refusal answer index entry is too large")
+    match cast(object, json.loads(content)):
+        case [4, str(revision), str(closeout), ["sending"]]:
+            return RefusalAnswerIndexEntry(entry, revision, closeout, RefusalAnswerSending())
+        case [4, str(revision), str(closeout), ["failed", str(error)]]:
+            return RefusalAnswerIndexEntry(entry, revision, closeout, RefusalAnswerFailed(error))
         case _:
             raise ValueError(f"{entry}: invalid refusal answer entry")
 

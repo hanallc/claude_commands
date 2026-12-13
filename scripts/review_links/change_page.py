@@ -1779,7 +1779,7 @@ class DeliveryStatus:
                         self.write_closeout(path, fields)
         except FileNotFoundError:
             pass
-        except (OSError, ValueError, TypeError, KeyError) as error:
+        except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
             retry = retry or isinstance(error, OSError)
             print(f"review-links delivery alert {path.name}: {error}", file=sys.stderr)
         finally:
@@ -4122,7 +4122,7 @@ def recover_pending(status: DeliveryStatus, *,
                     show_delivery_result = intent.kind == "verdict" and test_delivery_recipient(routing.record, recipients)
                     deliver(MessageDelivery(page, row["#"], recipients, message, intent.attempt, alerts,
                                             show_delivery_result=show_delivery_result), status)
-            except (OSError, ValueError, KeyError, TypeError, StopIteration) as error:
+            except (OSError, ValueError, KeyError, TypeError, StopIteration, RecursionError) as error:
                 print(f"review-links recovery {path.name}: {error}", file=sys.stderr)
             finally:
                 status.release_owned_claims(recovered_attempts)
@@ -4189,7 +4189,7 @@ def recover_review_messages(status: DeliveryStatus) -> None:
             for intent in slots.intents():
                 deliver(MessageDelivery(page,row,intent.recipients,saved['message'],intent.attempt,
                                         (staff.StaffId(saved['owner']),)),status)
-        except (OSError,ValueError,KeyError,TypeError) as error:
+        except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
             print(f'review-links recovery {path.name}: {error}',file=sys.stderr)
         finally:
             status.release_owned_claims(claimed)
@@ -4250,7 +4250,7 @@ def recover_question_answers(status: DeliveryStatus) -> None:
                     if not studio_review_delivery(page):
                         raise
                     _defer_question_error(status, path, row, error, delivery=delivery)
-        except (OSError, ValueError, KeyError, TypeError, update_registration.RegistrationFailure,
+        except (OSError, ValueError, KeyError, TypeError, RecursionError, update_registration.RegistrationFailure,
                 update_registration.InputError) as error:
             print(f"review-links recovery {path.name}: {error}", file=sys.stderr)
         finally:
