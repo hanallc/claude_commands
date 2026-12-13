@@ -3749,7 +3749,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         path = run_out.READINGS_LOG
         snapshot = path.with_suffix(".page-history-v1")
         full_cache = path.with_suffix(".history-v1.json")
-        self.publish_rate_history([*([old] * 30_000), *recent])
+        self.publish_rate_history([*([old] * 34_000), *recent])
         _ = run_out.read_account_history(path)
         self.assertGreater(path.stat().st_size, 2_000_000)
         self.assertGreater(full_cache.stat().st_size, 1_000_000)

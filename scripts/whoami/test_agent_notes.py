@@ -2311,8 +2311,8 @@ class AgentNotesTests(unittest.TestCase):
         arrival = run_out.RoleArrival("units", note_file.NumberedAccountLabel("claude", 2),
                                       note_file.NumberedAccountLabel("claude", 1), now - timedelta(minutes=119))
         def source_rate(history: run_out.AccountReadingHistory) -> run_out.PageUsageRate:
-            return run_out.page_usage_rate("claude1", current, now, lookback=timedelta(hours=2),
-                last_rise_reach=timedelta(hours=3), histories=history.weekly,
+            return run_out.page_usage_rate("claude1", run_out.WeeklyReadingUnavailable(), now,
+                lookback=timedelta(hours=2), last_rise_reach=timedelta(hours=3), histories=history.weekly,
                 current_reset=note_file.NoResetKnown(), arrivals=(arrival,))
 
         rate = source_rate(full)
