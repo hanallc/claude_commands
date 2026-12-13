@@ -37,6 +37,17 @@ from scripts.style.style_plan_test_support import StylePlanFixture, unit_staff_i
 
 @final
 class StylePlanTests(StylePlanFixture):
+    def test_gate_accepts_a_rename_in_a_wrapped_signature(self) -> None:
+        original = "\npub(crate) fn normalize_lint_commands(g: &[String]) -> usize {\n    g.len()\n}\n"
+        ticket, _, finding, _, path = self.outer_binding_ticket(original)
+        wrapped = ("\npub(crate) fn normalize_lint_commands(\n    checkout_info: &[String],\n) -> usize {\n"
+                   "    checkout_info.len()\n}\n")
+        self.write(path, wrapped)
+        self.assertEqual(self.reference_gate(ticket), (0, "approved proposal\n"))
+
+        self.write(path, wrapped.replace("String", "Other"))
+        self.assertEqual(self.reference_gate(ticket), (1, f"review: {finding.finding_id}: finding text is absent in {path}\n"))
+
     def test_gate_proves_a_bare_inline_module_rename(self) -> None:
         path = "crates/alpha/src/crates_io.rs"
         reference = self.sources[0]
