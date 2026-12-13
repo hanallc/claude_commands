@@ -6,8 +6,10 @@ from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
+import os
 from pathlib import Path
 import re
+import sys
 
 from scripts.alerts import switch
 from scripts.build_hold.override_guard import SharedStateRefused, shared_state_access
@@ -19,8 +21,9 @@ from scripts.lib.display_text import display_field
 
 
 KERNEL_VICTIM = re.compile(r",task=(.*?),pid=([0-9]+)(?:,|$)")
-RECIPIENTS = ("bob", "builds")
 PROC = Path("/proc")
+MACHINE_ID = Path("/etc/machine-id")
+JOURNAL_ROOTS = (Path("/var/log/journal"), Path("/run/log/journal"))
 
 
 @dataclass(frozen=True)
@@ -196,8 +199,9 @@ def send_pane_stop(host: str, stop: MemoryStop, scope: Path) -> bool:
 
 
 def send_stop(host: str, stop: MemoryStop, directory: Path, killed: list[str] | HistoryUnreadable) -> bool:
-    """Tell each recipient about one memory stop. A switched-off alert counts as sent."""
+    """Report one memory stop. A switched-off alert counts as sent."""
     from scripts.build_queue.admission_service import send_admission_alert
+    from scripts.production import duty_alert, staff
 
     if not switch.allowed(MEMORY_STOP_ALERT):
         return True
@@ -216,15 +220,31 @@ def send_stop(host: str, stop: MemoryStop, directory: Path, killed: list[str] | 
     elif killed:
         text.append("Queue steps that ended as killed in this sample window:")
         text.extend(f"- {step}" for step in killed)
-    message = "\n".join(text)
-    # The sender reserves once-per-key keys across all recipients.
-    accepted = [send_admission_alert(recipient, message, once_key=f"memory-stop:{host}:{entry.boot_id}:{entry.cursor}:{recipient}")
-                for recipient in RECIPIENTS]
-    return all(accepted)
+    duty = staff.Duty.MACHINE_OUTAGE_ALERTS
+    try:
+        recipient = duty_alert.recipient(duty)
+    except (OSError, ValueError) as error:
+        print(f"Memory stop: cannot route the alert: {error}", file=sys.stderr)
+        return False
+    return send_admission_alert(recipient.address, recipient.message("\n".join(text)),
+                                once_key=f"memory-stop:{host}:{entry.boot_id}:{entry.cursor}:{duty}")
+
+
+def active_journal_files() -> list[Path]:
+    """Name the open system journal when this user can read it; kernel and earlyoom stops are there.
+
+    journalctl fails on a named file it cannot read, but skips unreadable files it finds itself.
+    """
+    try:
+        machine = MACHINE_ID.read_text(encoding="utf-8").strip()
+    except OSError:
+        return []
+    return [path for root in JOURNAL_ROOTS
+            if machine and (path := root / machine / "system.journal").is_file() and os.access(path, os.R_OK)]
 
 
 def watch_once(host: str, now: float) -> None:
-    """Advance the cursor after both recipients accept every stop in the batch."""
+    """Advance the cursor after the duty holder accepts every stop in the batch."""
     root = store.root()
     path = root / "memory-stop.cursor"
     if isinstance(shared_state_access(Path(__file__), "buildlog/memory_stop.py", (path,)), SharedStateRefused):
@@ -234,9 +254,13 @@ def watch_once(host: str, now: float) -> None:
     except FileNotFoundError:
         cursor = ""
     # Include the saved entry for its time. The first pass only reads the tail.
-    start = f"--cursor={cursor}" if cursor else "--lines=1"
-    entries = memory.journal_entries([start, f"--until=@{now:.6f}",
-                                      "--output-fields=MESSAGE,_SYSTEMD_UNIT,_TRANSPORT"])
+    args = [f"--cursor={cursor}" if cursor else "--lines=1", f"--until=@{now:.6f}",
+            "--output-fields=MESSAGE,_SYSTEMD_UNIT,_TRANSPORT"]
+    active = [f"--file={path}" for path in active_journal_files()]
+    entries = memory.journal_entries([*args, *active])
+    if active and cursor and isinstance(entries, list) and (not entries or entries[0].cursor != cursor):
+        # A rotation moved the saved entry into an archived file. Read all files once.
+        entries = memory.journal_entries(args)
     if isinstance(entries, memory.JournalReadFailure):
         raise ValueError(entries.reason)
     entries = [entry for entry in entries if entry.cursor and entry.at.timestamp() <= now]

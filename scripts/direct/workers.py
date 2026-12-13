@@ -20,7 +20,7 @@ from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Never, Protocol, cast
 
-from scripts.agents import detached_run_process, worker_lifecycle
+from scripts.agents import detached_runs, worker_lifecycle
 from scripts.direct import recorder_state
 from scripts.production import staff, worker_admission, session_staff
 from scripts.lib import unit_runs
@@ -115,12 +115,11 @@ def run_has_live_director(run: Path) -> bool | UnknownUnitDirector:
 
 
 def live_detached_runs(run: Path) -> tuple[tuple[Path, dict[str, object]], ...]:
-    """Recorded supervisors only; no process discovery by name."""
+    """Keep records with a live waiter, command group, or slice."""
     records: list[tuple[Path, dict[str, object]]] = []
     for path in sorted((run / "detached_runs").glob("*.json")):
         record = worker_lifecycle.read_json_object(path)
-        pid = record.get("pid")
-        if record.get("status") == "running" and isinstance(pid, int) and detached_run_process.supervises(pid, path):
+        if detached_runs.recorded_command_in_use(path, record):
             records.append((path, record))
     return tuple(records)
 

@@ -1716,6 +1716,18 @@ def backlog_review_rows(path: Path, sources: list[Path] | None, *, exact: bool) 
             yield proposals_table.Row('plan backlog', title, match['date'], proposals_table.REVIEW_STATE)
 
 
+def improvement_item(path: Path, row: proposals_table.Row, owner: staff.StaffId,
+                     members: staff.StaffSnapshot, zone: ZoneInfo, sources: list[Path] | None = None) -> ReviewItem:
+    since = proposals_table.day(row.date, sources=sources)
+    entry = urgency.Entry(f"{proposals_table.BACKLOG_KEY}{path}: {row.proposal}", row,
+                          since=since, value=(proposals_table.UNSCORED,))
+    filed = aware(since, zone) if since is not None else datetime(1970, 1, 1, tzinfo=zone)
+    return ReviewItem('proposal/'+entry.key,row.proposal,ReviewType.PROPOSAL,owner,owner,row.proposal,
+                      ReviewState.OPEN,ReviewTimes(filed,filed),(ReviewLog(filed,name(owner,members),'Proposed'),),(),
+                      ProposalLedgerSource(path),entry.urgency,queue='proposal-'+owner,
+                      queue_key=entry.key,value=entry.value,text=proposals_table.proposal_text(entry))
+
+
 def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                    sources: list[Path] | None = None, own: list[Issue] | None = None,
                    states: tuple[ReviewState, ...] = REVIEW_STATES,
@@ -1815,7 +1827,6 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
         for issue in own:
             add_issue(issue, scopes)
     for scope, owner in scopes.items():
-        queue = 'proposal-'+owner
         for issue in selected_issues[scope]:
             if not selection.includes(issue.path):
                 continue
@@ -1844,16 +1855,9 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                     with guard_record(path, sources, entry=row.proposal) as readable:
                         if not readable:
                             continue
-                        since = proposals_table.day(row.date, sources=sources)
-                        entry = urgency.Entry(f"{proposals_table.BACKLOG_KEY}{path}: {row.proposal}", row,
-                                              since=since, value=(proposals_table.UNSCORED,))
-                        filed = aware(since, zone) if since is not None else datetime(1970, 1, 1, tzinfo=zone)
-                        key = 'proposal/'+entry.key
-                        if ReviewState.OPEN in states and selection.includes(path, key) and key not in found:
-                            found[key] = ReviewItem(key,row.proposal,ReviewType.PROPOSAL,owner,owner,row.proposal,
-                                ReviewState.OPEN,ReviewTimes(filed,filed),(ReviewLog(filed,name(owner,members),'Proposed'),),(),
-                                ProposalLedgerSource(path),entry.urgency,queue=queue,
-                                queue_key=entry.key,value=entry.value,text=proposals_table.proposal_text(entry))
+                        item = improvement_item(path, row, owner, members, zone, sources)
+                        if ReviewState.OPEN in states and selection.includes(path, item.key) and item.key not in found:
+                            found[item.key] = item
     if owner_options is not None:
         for item in found.values():
             owner_options[item.owner] = owner_name(item.owner, members)
@@ -1862,6 +1866,18 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
 
 EFFICIENCY_LEDGER_FIELD = 'Efficiency ledger'
 EFFICIENCY_LINE = re.compile(r'^- \d{4}-\d\d-\d\d (?P<head>.*?) — (?P<status>.*)$')
+EFFICIENCY_OUTCOME = re.compile(
+    r' — (?=(?:proposed|deferred|accepted|declined|no proposal)\b'
+    + r'|(?:done|relayed)(?: \d{4}-\d\d-\d\d\b|$))')
+
+
+def split_efficiency_line(line: str) -> tuple[str, str, str]:
+    """Find the first outcome after the candidate title."""
+    match = EFFICIENCY_OUTCOME.search(line)
+    if match is None:
+        return line.partition(' — ')
+    return line[:match.start()], match[0], line[match.end():]
+
 
 
 def efficiency_ledger(doc: Path) -> Path | NoEfficiencyLedger:
@@ -1937,7 +1953,7 @@ def efficiency_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], 
                                 or EFFICIENCY_LINE.match(line) is None or identity in invalid):
                             continue
                         review = reviews.get(identity, efficiency_reviews.EfficiencyReview())
-                        if efficiency_state(line.partition(' — ')[2], review) not in states:
+                        if efficiency_state(split_efficiency_line(line)[2], review) not in states:
                             continue
                         item = efficiency_item(path, index, line, review, owner, members, zone)
                         if owner_options is not None:
@@ -1948,7 +1964,7 @@ def efficiency_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], 
 
 def efficiency_item(path: Path, index: int, line: str, review: efficiency_reviews.EfficiencyReview,
                     owner: staff.StaffId, members: staff.StaffSnapshot, zone: ZoneInfo) -> ReviewItem:
-    head, _, result = line.partition(' — ')
+    head, _, result = split_efficiency_line(line)
     state = efficiency_state(result, review)
     filed = moment(head[2:12], zone)
     candidates_found = candidates.entries([head+' — proposed'])

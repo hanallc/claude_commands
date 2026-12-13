@@ -71,13 +71,26 @@ def placement_request(fixture: AdmissionFixture, *, session: placement.Submittin
     local = replace(local, run=wire.RunIdentity(local.owner.pid, local.owner.start_time))
     destination = placement.PlacementDestination("mac", "mac", "fixture-mac", scope)
     constraints = placement.PlacementConstraints(execution_identity.SourceKeyKnown("source-a"), ("cargo", "nextest", "run"), "hana", "hana", session,
-                                                 (placement.PlacementCandidate(destination),))
+                                                 (placement.PlacementCandidate(destination),), command_kind="test")
     owner = placement.SubmittingOwner(fixture.server.host, local.owner.pid, local.owner.start_time)
     return wire.PlacementRequest(local.episode, owner, local.since, local.profile, constraints,
                                  identity=local.identity, run=local.run,
                                  local=wire.LocalAdmissionContext(constraints.command, local.cwd, local.sidecar,
                                      local.call, local.test_width, local.fresh_test),
                                  code_version=local.code_version)
+
+
+def with_route_fields(request: wire.PlacementRequest, route: target_config.StepRoute) -> wire.PlacementRequest:
+    """The request with the fields that give the route: a pin asks for its machine, a Mac-only route claims macOS.
+
+    The queue builds the route from the asked and facts fields, never from the route the caller sends (List 2760).
+    """
+    identity = request.identity
+    if isinstance(route, PinnedTarget):
+        identity = replace(identity, asked=wire.AskedMachines((route.target,)))
+    elif isinstance(route, target_config.MacOnly):
+        identity = replace(identity, facts=("macos",))
+    return replace(request, route=route, identity=identity)
 
 
 def mac_claim_request(fixture: AdmissionFixture) -> tuple[wire.PlacementRequest, Path]:

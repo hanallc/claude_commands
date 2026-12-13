@@ -189,6 +189,37 @@ class RunPlace:
 
 
 @dataclass(frozen=True)
+class AskedMachines:
+    """The machines that the caller's own word named: --targets, BUILDLOG_GATE_TARGETS or place-step --target (List 2760)."""
+    names: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class NoAskedMachine:
+    """The caller named no machine, so the queue assigns one (List 2760)."""
+
+
+NO_ASKED_MACHINE = NoAskedMachine()
+
+# What a step needs, from the code of the step: --needs, --writes-tree, --gpu-targets and the gate.py local-machine flags (List 2760).
+StepFactWord = Literal["macos", "linux-only", "gpu", "tree-write", "local-only"]
+
+
+@dataclass(frozen=True)
+class ParentReservation:
+    """The step runs under its parent's reservation: a named module of a gate that the parent placed (List 2760)."""
+    reservation: str
+
+
+@dataclass(frozen=True)
+class NoParentReservation:
+    """The step has no parent reservation (List 2760)."""
+
+
+NO_PARENT_RESERVATION = NoParentReservation()
+
+
+@dataclass(frozen=True)
 class Identity:
     """The caller identity holds its session, step, folder, and unit, and the caller's own text for the work."""
     session_id: str
@@ -200,6 +231,11 @@ class Identity:
     job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED
     what: str = field(default="", kw_only=True)
     gate_targets: placement.GateTargets | None = field(default=None, kw_only=True)
+    # The one field that says whether the caller asked for a machine; the queue infers nothing else (List 2760).
+    asked: AskedMachines | NoAskedMachine = field(default=NO_ASKED_MACHINE, kw_only=True)
+    # What the step needs, as the code of the step says it; the queue reads no fact from a route or argv (List 2760).
+    facts: tuple[StepFactWord, ...] = field(default=(), kw_only=True)
+    reservation: ParentReservation | NoParentReservation = field(default=NO_PARENT_RESERVATION, kw_only=True)
     # The waiting runs of the unit that this new run replaces; it takes the earliest of their places (List 590).
     replaces: tuple[RunIdentity, ...] = field(default=(), kw_only=True)
     item: ItemRecord | None = field(default=None, kw_only=True)
@@ -437,6 +473,38 @@ class MachinePermissionRequest(CallerCode):
 
 
 @dataclass(frozen=True)
+class MachineRefusalRequest(CallerCode):
+    """A producer refuses the machine that the waiting runs of one staff member ask for (List 2760)."""
+    request_id: str
+    member: str
+    words: str
+
+
+# The resource of a run that waits for its producer's answer to a machine ask (List 2760).
+PRODUCER_RESOURCE = "producer"
+
+
+@dataclass(frozen=True)
+class MachineAsk:
+    """A run that asks for a machine waits for its producer's answer: allow-machine or refuse-machine (List 2760).
+
+    The queue sends the producer one urgent message per ask. A run that ends takes its ask away.
+    """
+    episode: str
+    member_id: str
+    member: str
+    producer: str
+    machines: tuple[str, ...]
+    command: tuple[str, ...]
+    owner: RunIdentity
+    asked_at: float
+
+    def line(self) -> str:
+        """The wait line in nate's words (bob's answer 5)."""
+        return f"{self.member} asks for a machine: {', '.join(self.machines)}. Waits for producer {self.producer}."
+
+
+@dataclass(frozen=True)
 class MachinePinRequest(CallerCode):
     """verify.sh asks which machine a producer pinned the caller's next run to (List 2602)."""
     request_id: str
@@ -622,6 +690,13 @@ class Ok:
 
 
 @dataclass(frozen=True)
+class MachineRefused:
+    """The reply names the member and the count of waiting runs that the refusal ends."""
+    member: str
+    runs: int
+
+
+@dataclass(frozen=True)
 class MachinePermissionGranted:
     """The reply names the member, the machine and the time at which the permission ends if no run uses it."""
     member: str
@@ -679,9 +754,6 @@ class PlacementRequest(CallerCode):
     # Where the caller lets the step run. The queue stores it on the waiter for the Builds page.
     route: target_config.StepRoute = target_config.ANY_ELIGIBLE_TARGET
     plan: records.StepPlan | records.NoStepPlan = field(default_factory=lambda: records.NoStepPlan(), kw_only=True)
-    # True when the caller asked for any machine and the route is local only because the configuration excluded
-    # every other machine at the ask. The queue reads those machines again at each pass (List 2602).
-    local_from_configuration: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -887,12 +959,12 @@ Request = (VerifyRunSlotRequest | ServiceEstimateRequest | AdmitRequest | Launch
            | ReleaseRequest | WidthRequest | ParentGateTargets | ViewRequest
            | BuildHistoryRequest | ExplainRequest | MineRequest | PrioritySetRequest | PriorityClearRequest
            | QueueMoveRequest | QueueUndoRequest | KeptPlaceEndRequest | ServiceReloadRequest | RunWithdrawRequest
-           | MachinePermissionRequest | MachinePinRequest | TokenWaitRequest | EndStepPlanRequest
+           | MachinePermissionRequest | MachineRefusalRequest | MachinePinRequest | TokenWaitRequest | EndStepPlanRequest
            | PlacementRequest | PlacementStatusRequest | ClaimFailure | ConsumePermission | ExecutionReport
            | SettlementRequest | PrerequisiteReport | CancelPlacement)
 
 Reply = (VerifyRunSlotWaiting
-         | Wait | RunnerAdmitted | Admitted | LaunchAdmitted | Refused | Ok | MachinePermissionGranted | MachinePin | BuildHistoryReply
+         | Wait | RunnerAdmitted | Admitted | LaunchAdmitted | Refused | Ok | MachinePermissionGranted | MachineRefused | MachinePin | BuildHistoryReply
          | PlacementWait | Assignment | LocalPlacementGranted | FirstAuthorization | DispatchStatus | PlacementStatusReply
          | QueueMoved | QueueMoveConflict)
 
@@ -905,7 +977,8 @@ _REQUESTS: dict[str, type] = {
     "build_history": BuildHistoryRequest, "mine": MineRequest,
     "queue_move": QueueMoveRequest, "queue_undo": QueueUndoRequest, "kept_place_end": KeptPlaceEndRequest,
     "service_reload": ServiceReloadRequest, "run_withdraw": RunWithdrawRequest,
-    "machine_permission": MachinePermissionRequest, "machine_pin": MachinePinRequest,
+    "machine_permission": MachinePermissionRequest, "machine_refusal": MachineRefusalRequest,
+    "machine_pin": MachinePinRequest,
     "end_step_plan": EndStepPlanRequest,
     "priority_set": PrioritySetRequest, "priority_clear": PriorityClearRequest, "token_wait": TokenWaitRequest,
     "placement": PlacementRequest, "placement_status": PlacementStatusRequest, "claim_failure": ClaimFailure,
@@ -918,7 +991,8 @@ REPLY_TYPES: dict[str, type] = {
     "wait": Wait, "runner_admitted": RunnerAdmitted, "admitted": Admitted, "launch_admitted": LaunchAdmitted,
     "queue_moved": QueueMoved, "queue_move_conflict": QueueMoveConflict,
     "build_history": BuildHistoryReply, "refused": Refused, "ok": Ok,
-    "machine_permission_granted": MachinePermissionGranted, "machine_pin": MachinePin,
+    "machine_permission_granted": MachinePermissionGranted, "machine_refused": MachineRefused,
+    "machine_pin": MachinePin,
     "placement_wait": PlacementWait, "assignment": Assignment,
     "first_authorization": FirstAuthorization, "dispatch_status": DispatchStatus,
     "local_placement_granted": LocalPlacementGranted, "placement_status": PlacementStatusReply,
@@ -987,9 +1061,6 @@ def _write_wire_record(value: object) -> object:
         return record
     if record.get("plan") == {"kind": "NoStepPlan"}:
         del record["plan"]
-    # An older reader has no List 2602 mark; a route that the caller chose leaves it out.
-    if record.get("kind") == "PlacementRequest" and record.get("local_from_configuration") is False:
-        del record["local_from_configuration"]
     if (record.get("kind") in ("AdmitRequest", "ServiceEstimateRequest")
             and record.get("route") == codec.snapshot_value(records.DIRECT_CARGO)):
         del record["route"]

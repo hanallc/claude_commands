@@ -2156,7 +2156,8 @@ def _command_copy(
 ) -> Generator[AdmittedCommandCopy | DirectCommandCopy]:
     """Hold the copy and any first-step admission through the caller scope."""
     from scripts.build_queue import admission_client, admission_records, first_step
-    from scripts.build_targets.gate_targets import uses_parent_reservation
+    from scripts.build_queue.admission_protocol import NoParentReservation
+    from scripts.build_targets.gate_targets import parent_reservation
 
     job = current_command_job(command)
     label = step or (job.step if isinstance(job, StepJob) else "")
@@ -2170,7 +2171,7 @@ def _command_copy(
                 check_source = None
                 policy = CommittedSource(commit_at(repo, "HEAD"))
                 merge = NO_MERGE
-            if isinstance(job, StepJob) and (named or not uses_parent_reservation(tuple(command))):
+            if isinstance(job, StepJob) and (named or isinstance(parent_reservation(tuple(command)), NoParentReservation)):
                 source = Path(repo).expanduser().resolve()
                 if release_source is None and (check_source is not None or named
                         or place_unnamed_gate and command_program(command) in GATE_SCRIPTS
@@ -4662,7 +4663,7 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
                     except conf.Unusable:
                         local = "Linux"
                     reason = f"a gate outside the copy requires {local} or mac-linux"
-                    if not direct or (scalers and aws_first_holds(conf.read("build_targets"), targets, scalers)):
+                    if not direct or (scalers and aws_first_holds(conf.read("build_targets"), first_step.asked_machines(targets), scalers)):
                         raise CopyError(reason.capitalize())
                     targets = targets.restrict(direct, reason)
             prepared = scope.enter_context(_command_copy(owner, source, policy, command, merge=merge,
@@ -4721,7 +4722,8 @@ def run_gate_step(args: CopyArguments, command: Sequence[str]) -> int:
     """Place and run a gate in the caller's prepared checkout."""
     source = Path(args.repo or "").expanduser().absolute()
     from scripts.build_queue import admission_client, admission_records, first_step
-    from scripts.build_targets.gate_targets import uses_parent_reservation
+    from scripts.build_queue.admission_protocol import NoParentReservation
+    from scripts.build_targets.gate_targets import parent_reservation
 
     command, assignments = supervised_command(list(command))
     if command_program(command) not in GATE_SCRIPTS:
@@ -4766,7 +4768,7 @@ def run_gate_step(args: CopyArguments, command: Sequence[str]) -> int:
             admitted = None
             with gate_target_environment(assignments):
                 targets = first_step.gate_targets(command, source, args.targets)
-                if targets.names or not uses_parent_reservation(tuple(command)):
+                if targets.names or isinstance(parent_reservation(tuple(command)), NoParentReservation):
                     _ = placement_scope.enter_context(admission_client.declared_step(admission_records.StepPlan(1, 1)))
                     admitted = placement_scope.enter_context(first_step.admitted_run(command, source, targets=targets))
                     admitted.handoff(source)

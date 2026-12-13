@@ -38,6 +38,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.mac_test.claim_state import WHOLE_MAC
 from scripts.production import gate, nightly_run
+from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_routes import GateResultUnknown, ModuleCoverage
 from scripts.production.gate_test_support import (
     nightly_child_checkout, nightly_child_process, write_nightly_child_fixture,
@@ -1027,3 +1028,32 @@ class GateDefaultPlacementTests(unittest.TestCase):
             self.assertEqual(gate.main(['--promote-only', '--merge-branch', 'main']), 0)
         self.assertEqual(run.call_args.args[-1], 'natedev')
         admit.assert_not_called()
+
+    def test_unplaced_named_modules_ask_the_queue_through_gate_step(self) -> None:
+        repo = Path("/fixture/repo")
+        names = ["aws_target/test_ledger.py", "aws_target/test_cloud_gate.py"]
+        expected = [str(repo / "scripts/lib/py"), str(repo / "scripts/copies/copies.py"), "gate-step", "--repo", str(repo),
+                    "--", "./scripts/lib/py", "scripts/production/gate.py", "--tests-only", "--repo", "{tree}",
+                    "--module", names[0], "--module", names[1]]
+        with (mock.patch.dict(os.environ, clear=True),
+              mock.patch.object(gate, "outer_reservation", return_value=admission_client.NoOuterReservation()),
+              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(expected, 0)) as step,
+              mock.patch.object(gate, "run_suites") as local):
+            outcome = gate.run_named_modules(repo, names, gate.SuiteMode.GATE)
+        step.assert_called_once_with(expected, cwd=repo, check=False)
+        local.assert_not_called()
+        self.assertEqual([job.returncode for job in outcome.jobs], [0])
+
+    def test_named_modules_the_gate_put_on_natedev_do_not_ask_the_queue(self) -> None:
+        token = gate.GATE_CHOSE_NATEDEV.set(True)
+        try:
+            with (mock.patch.dict(os.environ, clear=True),
+                  mock.patch.object(gate, "outer_reservation", return_value=admission_client.NoOuterReservation()),
+                  mock.patch.object(gate, "run_named_modules_in_queue_place") as step,
+                  mock.patch.object(admission_records, "read_memory_config", side_effect=conf.Unusable("fixture")),
+                  self.assertRaises(GateRefused)):
+                # The local path reads the memory settings first; the fixture stops it there.
+                _ = gate.run_named_modules(Path("/fixture/repo"), ["lib/test_x.py"], gate.SuiteMode.GATE)
+        finally:
+            gate.GATE_CHOSE_NATEDEV.reset(token)
+        step.assert_not_called()
