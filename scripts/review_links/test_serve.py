@@ -388,6 +388,7 @@ class ReviewLinksServerTests(unittest.TestCase):
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
         self.review_posts: HandlerCalls = HandlerCalls()
+        self.list_posts: HandlerCalls = HandlerCalls()
         self.new_item_posts: HandlerCalls = HandlerCalls()
         self.new_item_deliveries: list[threading.Thread] = []
 
@@ -400,6 +401,7 @@ class ReviewLinksServerTests(unittest.TestCase):
         """Finish each write that can reach the state folders, so none reaches the live folders after the test."""
         self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS), "A held send did not finish.")
         self.assertTrue(self.review_posts.wait_until_none_run(), "A Review POST did not finish.")
+        self.assertTrue(self.list_posts.wait_until_none_run(), "A List POST did not finish.")
         self.assertTrue(self.new_item_posts.wait_until_none_run(), "A New item POST did not finish.")
         for delivery in self.new_item_deliveries:
             delivery.join(TEST_HANG_GUARD_SECS)
@@ -498,6 +500,7 @@ class ReviewLinksServerTests(unittest.TestCase):
         # Handler threads and held sends can outlive the test body. They finish before the state folders are restored.
         self.addCleanup(self.finish_background_writes)
         review_posts = self.review_posts
+        list_posts = self.list_posts
         new_item_posts = self.new_item_posts
         self.new_item_deliveries.clear()
         start_delivery = server.start_new_item_delivery
@@ -521,6 +524,11 @@ class ReviewLinksServerTests(unittest.TestCase):
             def review_delivery_retry_post(self, query: str) -> None:
                 with review_posts.running():
                     super().review_delivery_retry_post(query)
+
+            @override
+            def list_post(self, received: bytes | None = None) -> None:
+                with list_posts.running():
+                    super().list_post(received)
 
             @override
             def new_item_post(self) -> None:
@@ -18664,9 +18672,9 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                 fields = urlencode({"keeper": keeper.id, "id": item.id, "request": request, "token": token,
                                     "action": "works", "words": words, "until": ""})
                 code, reply = self.post(list_page.PAGE_PATH, fields, headers={send_hold.REPLAY_HEADER: "1"})
+                self.assertTrue(self.list_posts.wait_until_none_run(), "The List delivery did not finish.")
                 self.assertEqual(code, 200, reply)
                 self.assertIs(the_list.load(keeper.id, item.id).state, the_list.ItemState.CLOSED)
-                send.wait_until_called(timeout=5)
                 self.assertTrue(any(call.args[0] == recipient and words in call.args[2]
                                     for call in send.call_args_list), send.call_args_list)
                 if isinstance(assigned_owner, the_list.UnassignedOwner):
