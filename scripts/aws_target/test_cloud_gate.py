@@ -10177,7 +10177,7 @@ print('200', end='')
               mock.patch.dict(os.environ, {'AWS_TARGET_CONFIG': str(self.settings)}),
               mock.patch.object(store, 'host_name', return_value=fixture.server.host),
               mock.patch.object(fixture.server, '_dispatch_settlement_probe', return_value=None),
-              mock.patch.object(cloud_gate, 'subprocess', mock.Mock(wraps=subprocess,
+              mock.patch.object(cloud_gate_run, 'subprocess', mock.Mock(wraps=subprocess,
                   Popen=popen, PIPE=subprocess.PIPE, SubprocessError=subprocess.SubprocessError)),
               mock.patch.object(cloud_gate, 'AwsCli', side_effect=AssertionError('No AWS call may start'))):
             _ = os.environ.pop(process_stop.DETACHED_SLICE_ENV, None)
