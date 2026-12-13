@@ -4041,7 +4041,9 @@ def main(argv: list[str]) -> int:
     _ = commands.add_parser("renew").add_argument("path")
     _ = commands.add_parser("end").add_argument("--task", required=True)
     _ = commands.add_parser("list")
-    _ = commands.add_parser("pass-end").add_argument("--session-dir", required=True)
+    pass_end = commands.add_parser("pass-end")
+    _ = pass_end.add_argument("--session-dir", required=True)
+    _ = pass_end.add_argument("--unit", default="", help="the unit; the caller's staff row when omitted")
     handover = commands.add_parser("hand-over")
     _ = handover.add_argument("path")
     _ = handover.add_argument("--to", required=True)
@@ -4090,7 +4092,8 @@ def main(argv: list[str]) -> int:
         elif command == "pass-end":
             from scripts.copies import copies
 
-            if list_pass_end_folders(copies.caller_owner_row().name, Path(cast(str, arguments.session_dir))) is None:
+            unit = cast(str, arguments.unit) or copies.caller_owner_row().name
+            if list_pass_end_folders(unit, Path(cast(str, arguments.session_dir))) is None:
                 print("removal list: nothing to list")
         else:
             now = time.time()
