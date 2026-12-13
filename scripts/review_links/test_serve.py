@@ -23830,7 +23830,36 @@ class ServerAddressHealthTests(unittest.TestCase):
         self.assertTrue("changed" in diagnostic[0].lower() or "gone" in diagnostic[0].lower())
 
     def test_unchanged_tailscale_address_keeps_serving_and_checks_again_after_sixty_seconds(self) -> None:
-        with self.assertRaises(ServingObservationComplete):
+        release = threading.Event()
+        maintain = refusal_answer_index.RefusalAnswerIndexMaintenance.maintain
+        close = serve.ReviewLinksServer.server_close
+
+        def hold_repair(index: refusal_answer_index.RefusalAnswerIndexMaintenance) -> None:
+            if release.wait(TEST_HANG_GUARD_SECS):
+                maintain(index)
+
+        def close_with_pending_repair(server: serve.ReviewLinksServer) -> None:
+            worker = server.refusal_index_recovery
+            assert worker is not None
+            join = worker.join
+
+            def release_and_join(timeout: float | None = None) -> None:
+                release.set()
+                join(timeout)
+
+            try:
+                self.assertTrue(worker.is_alive(), "The refusal index repair must be active at shutdown.")
+                with patch.object(worker, "join", release_and_join):
+                    close(server)
+                self.assertFalse(worker.is_alive(), "The refusal index repair outlived server_close.")
+            finally:
+                release.set()
+                if worker.is_alive():
+                    join(TEST_HANG_GUARD_SECS)
+
+        with (patch.object(refusal_answer_index.RefusalAnswerIndexMaintenance, "maintain", hold_repair),
+              patch.object(serve.ReviewLinksServer, "server_close", close_with_pending_repair),
+              self.assertRaises(ServingObservationComplete)):
             _ = serve.main(["--port", "0"])
         self.assertEqual(self.address_checks, [100.0, 160.0, 220.0])
         self.assertEqual(self.stderr.getvalue(), "")

@@ -5979,6 +5979,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self._list_store_lock: threading.RLock = threading.RLock()
         self._list_projection_lock: threading.Lock = threading.Lock()
         self._list_projection_thread: threading.Thread | None = None
+        self._startup_workers: list[threading.Thread] = []
         self.delivered_draft_keys: DeliveredDraftKeys = DeliveredDraftKeys()
         self.next_list_projection_check: float = time.monotonic() + 5
         self.bound_address: str = address[0]
@@ -6088,11 +6089,15 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 recover("List Go", partial(recover_goes, self.store_folder))
                 recover("List feedback", partial(recover_list, self.store_folder, send_notice=self.deliver_list_notice))
                 recover("Scheduled notice", partial(new_item.recover_scheduled_notices, self.root))
-        threading.Thread(target=recover_pending, daemon=True).start()
+        startup_recovery = threading.Thread(target=recover_pending, name="Review startup recovery", daemon=True)
+        startup_recovery.start()
+        self._startup_workers.append(startup_recovery)
         self.review_cache.start()
         self.studio_cache.start()
         try:
-            threading.Thread(target=self.recover_page_captures, daemon=True).start()
+            capture_recovery = threading.Thread(target=self.recover_page_captures, name="Capture recovery", daemon=True)
+            capture_recovery.start()
+            self._startup_workers.append(capture_recovery)
         except (OSError, RuntimeError) as error:
             print(f"review-links capture recovery worker: {error}", file=sys.stderr)
 
@@ -6504,10 +6509,14 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
     @override
     def server_close(self) -> None:
+        # The serve loop has stopped. Finish the maintenance passes before closing the caches.
+        for worker in (*self._startup_workers, self._list_projection_thread, self.refusal_index_recovery,
+                       self.image_answer_recovery, self.question_recovery, self.alert_recovery,
+                       self.studio_notice_recovery):
+            if worker is not None:
+                worker.join()
         self.review_cache.close()
         self.studio_cache.close()
-        if self._list_projection_thread is not None:
-            self._list_projection_thread.join()
         super().server_close()
 
     @contextmanager
@@ -6618,7 +6627,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             self.next_code_check = now + settings.number("code_check_seconds")
             if self.refusal_index_recovery is None or not self.refusal_index_recovery.is_alive():
                 self.refusal_index_recovery = threading.Thread(
-                    target=self.refusal_index.maintain, daemon=True)
+                    target=self.refusal_index.maintain, name="Refusal answer index repair", daemon=True)
                 self.refusal_index_recovery.start()
             if self.image_answer_recovery is None or not self.image_answer_recovery.is_alive():
                 self.image_answer_recovery = threading.Thread(
