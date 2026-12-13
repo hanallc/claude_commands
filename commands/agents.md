@@ -149,6 +149,7 @@ When resume selects a running conversation, it prints `unchanged` and returns st
 A closed tab uses the existing restore path.
 An empty current pane can resume its own saved session.
 Resume restores retained workers with their native conversations.
+Resume of a worker row with no machine of its own restores that worker under its parent, on the parent's machine, as `worker.py restore` does.
 In no-worker mode, resume brings back the director alone and keeps every Codex worker stopped.
 The director's resume message then carries the no-worker notice and no worker lines.
 Resume of a Codex worker row is refused in no-worker mode.

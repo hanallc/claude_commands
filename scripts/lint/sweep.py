@@ -1284,7 +1284,7 @@ def holder_sessions(pids: Sequence[int]) -> dict[int, str]:
     """Find each process's session or the director of its detached worker."""
     if not pids:
         return {}
-    from scripts.agents import worker_lifecycle
+    from scripts.agents import detached_run_process, worker_lifecycle
     from scripts.message import process_table
     from scripts.message.sessions import live_sessions
     from scripts.production import staff
@@ -1333,10 +1333,8 @@ def holder_sessions(pids: Sequence[int]) -> dict[int, str]:
                 arguments = shlex.split(process.arguments)
             except ValueError:
                 arguments = []
-            records = [Path(arguments[index + 2]) for index, argument in enumerate(arguments[:-2])
-                       if Path(argument).name == "detached_runs.py" and arguments[index + 1] == "supervise"]
-            if records:
-                owner = detached_owner(process.pid, records[0])
+            if (record := detached_run_process.supervisor_record(arguments)) is not None:
+                owner = detached_owner(process.pid, record)
                 if owner:
                     found[pid] = owner
                 break
@@ -5883,6 +5881,19 @@ def sweep_unused_folders_all_machines() -> int:
     return status
 
 
+def sweep_scratch_folders() -> int:
+    """List idle scratch once a day and send the list to each scratch-folder-cleaner (List 749)."""
+    from scripts.lint import tmp_sweep
+
+    try:
+        settings = conf.read("lint")
+    except conf.Unusable as error:
+        print(f"lint sweep: {error}", file=sys.stderr)
+        return 2
+    return report_assessment(lambda: tmp_sweep.run_if_due(False, lint_settings=settings, notify_cleaners=True),
+                             TemporarySweepFailureScope(), False, settings)
+
+
 class UnusedFolderArguments(argparse.Namespace):
     all_machines: bool = False
     dry_run: bool = False
@@ -5898,7 +5909,8 @@ def unused_folders_main(argv: list[str]) -> int:
     if args.all_machines:
         if args.dry_run or args.repo is not None:
             parser.error("--all-machines cannot be used with --dry-run or --repo")
-        return sweep_unused_folders_all_machines()
+        status = sweep_unused_folders_all_machines()
+        return sweep_scratch_folders() or status
     try:
         scope: finished_output.SweepScope = finished_output.ALL_SWEEP_FOLDERS
         if args.repo is not None:

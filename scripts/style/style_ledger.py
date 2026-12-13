@@ -387,7 +387,7 @@ class DuplicateOf:
 
 @dataclass(frozen=True)
 class DeclarationGone:
-    """No file at the synced commit declares the finding's subject any more."""
+    """The finding lost its declaration or file rename source at the synced tip."""
 
     commit: str
 
@@ -1196,10 +1196,10 @@ class DeclarationMoved:
 
 @dataclass(frozen=True)
 class DeclarationRemoved:
-    """No file declares the finding's subject at the synced tip. The finding is unfiled, or its file is gone there, so it is withdrawn."""
+    """Withdraw a finding whose declaration or rename source is gone at the synced tip."""
 
     finding: HeldFinding
-    declaration: Declaration
+    declaration: Declaration | str
     evidence: NoOutsideEvidence | OutsideRenameNotProven = NoOutsideEvidence()
 
 
@@ -9036,6 +9036,24 @@ class Ledger:
                   asdict(finding.follow), asdict(self._finding_history(finding)))
         return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
+    def _kept_for_open_build(self, finding: HeldFinding) -> KeptForOpenBuild | None:
+        if isinstance(finding.build_ticket, BuildTicket):
+            ticket = self._ticket(finding.build_ticket.ticket)
+            if ticket["state"] not in FINAL_TICKET_STATES:
+                return KeptForOpenBuild(finding, ticket["id"])
+        return None
+
+    @staticmethod
+    def _file_rename_sources(finding: HeldFinding) -> tuple[str, ...]:
+        judged_path = (finding.follow.from_path if isinstance(finding.follow, FollowedDeclaration)
+                       and finding.follow.from_path else finding.path)
+        return approved_renames.file_rename_sources(judged_path, finding.before, finding.after)
+
+    def _missing_file_rename_source(self, finding: HeldFinding, tip: RepositoryTip) -> str | None:
+        if finding.kind != "rename":
+            return None
+        return next((path for path in self._file_rename_sources(finding) if path not in tip.blobs), None)
+
     def _declaration_unread(self, finding: HeldFinding) -> bool:
         if not isinstance(finding.state, (Unfiled, Filed)) or PurePosixPath(finding.path).suffix != ".rs":
             return True
@@ -9050,6 +9068,9 @@ class Ledger:
                              built_findings: tuple[HeldFinding, ...]) -> DeclarationOutcome:
         if self._declaration_unread(finding):
             return DeclarationNotRead(finding)
+        if (missing := self._missing_file_rename_source(finding, tip)) is not None:
+            kept = self._kept_for_open_build(finding)
+            return kept if kept is not None else DeclarationRemoved(finding, missing)
         anchor = self.finding_anchor(finding)
         if isinstance(anchor, NeedsJudgment):
             return DeclarationNotRead(finding)
@@ -9096,10 +9117,8 @@ class Ledger:
                 return DeclaredInAnotherCrate(finding, declaration, path,
                                               self._outside_refusal_evidence(finding, read, old_file, old, tip, changed))
         # The open build holds the finding whatever the rename check would find, so the check does not run.
-        if isinstance(finding.build_ticket, BuildTicket):
-            ticket = self._ticket(finding.build_ticket.ticket)
-            if ticket["state"] not in FINAL_TICKET_STATES:
-                return KeptForOpenBuild(finding, ticket["id"])
+        if (kept := self._kept_for_open_build(finding)) is not None:
+            return kept
         if found:
             path, items = next(iter(found.items()))
             item, = items
@@ -9544,12 +9563,21 @@ class Ledger:
         return tuple(findings[identity] if identity in findings else self._held(identity) for identity in finding_ids)
 
     @staticmethod
-    def _unchanged_follow_identity(path: str, tip: RepositoryTip, encoded: str,
-                                   catalog: str, locale: tuple[str, ...]) -> tuple[str, str, tuple[str, ...], str, str]:
-        entry = tip.entries.get(path)
+    def _follow_identity(finding: HeldFinding, tip: RepositoryTip, catalog: str,
+                         locale: tuple[str, ...]) -> tuple[str, str, str, tuple[str, ...], *tuple[str, ...]]:
+        version = ("file-rename-follow",) if finding.kind == "rename" else ()
+        return encode_proof(finding), tip.commit, catalog, locale, *version
+
+    def _unchanged_follow_identity(self, finding: HeldFinding, tip: RepositoryTip, encoded: str,
+                                   catalog: str, locale: tuple[str, ...]) -> tuple[object, ...]:
+        entry = tip.entries.get(finding.path)
         # Include the mode, since the declaration reader treats a mode change as a path change.
         mode, object_id = (entry.mode, entry.object) if entry is not None else ("", "")
-        return encoded, catalog, locale, mode, object_id
+        identity = (encoded, catalog, locale, mode, object_id)
+        if finding.kind != "rename":
+            return identity
+        presence = tuple((path, path in tip.blobs) for path in self._file_rename_sources(finding))
+        return (*identity, "file-rename-follow", presence)
 
     def _quiet_follow_site_inputs(self, tip: RepositoryTip, paths: tuple[str, ...],
                                   scope: tuple[CellInputScope, str] | None) -> str:
@@ -9590,7 +9618,7 @@ class Ledger:
         groups: dict[tuple[str, ...], list[str]] = {}
         for finding in findings:
             history = histories.get(finding.finding_id)
-            if history is None:
+            if history is None or self._missing_file_rename_source(finding, tip) is not None:
                 groups.setdefault((), []).append(finding.finding_id)
                 continue
             if self._declaration_unread(finding):
@@ -9632,7 +9660,10 @@ class Ledger:
         pending: dict[str, None] = {}
         for finding in findings:
             finding_id = finding.finding_id
-            identity = (encode_proof(finding), tip.commit, catalog, locale)
+            if self._missing_file_rename_source(finding, tip) is not None:
+                pending[finding_id] = None
+                continue
+            identity = self._follow_identity(finding, tip, catalog, locale)
             if self._follow_outcomes_only:
                 stored = results.load_follow_outcome(finding_id, identity, self._judgment_objects_available, approved)
                 if isinstance(stored, UnstoredFact):
@@ -9641,15 +9672,14 @@ class Ledger:
                     if isinstance(compact, StoredFindingProof):
                         stored = replace(compact, result=cast(str, json.loads(compact.result)))
                 if isinstance(stored, UnstoredFact):
-                    unchanged = results.load(finding_id, "follow_unchanged",
-                                             self._unchanged_follow_identity(finding.path, tip, identity[0], catalog, locale),
+                    portable_identity = self._unchanged_follow_identity(finding, tip, identity[0], catalog, locale)
+                    unchanged = results.load(finding_id, "follow_unchanged", portable_identity,
                                              self._judgment_objects_available, lambda _: False)
                     if (isinstance(unchanged, StoredFindingProof)
                             and self._read_ancestry(cast(str, json.loads(unchanged.result)), tip.commit)):
                         outcomes[finding_id] = DeclarationInPlace(finding)
                     else:
-                        scoped = results.load(finding_id, "follow_quiet",
-                                              self._unchanged_follow_identity(finding.path, tip, identity[0], catalog, locale),
+                        scoped = results.load(finding_id, "follow_quiet", portable_identity,
                                               self._judgment_objects_available, approved)
                         quiet = self._reuse_quiet_follow(scoped, finding, tip)
                         if quiet is None:
@@ -9690,11 +9720,11 @@ class Ledger:
             def store_quiet(outcome: DeclarationInPlace | DeclarationNotRead, objects: tuple[str, ...], *,
                             unchanged: bool = False) -> None:
                 finding = outcome.finding
-                identity = (encode_proof(finding), tip.commit, catalog, locale)
+                identity = self._follow_identity(finding, tip, catalog, locale)
                 kind = "in_place" if isinstance(outcome, DeclarationInPlace) else "not_read"
                 if unchanged:
                     results.store(finding.finding_id, "follow_unchanged",
-                                  self._unchanged_follow_identity(finding.path, tip, identity[0], catalog, locale),
+                                  self._unchanged_follow_identity(finding, tip, identity[0], catalog, locale),
                                   tip.commit, versions, (("held_findings", finding.finding_id, ""),
                                                          ("tickets", finding.ticket, "")), objects, ())
                 else:
@@ -9728,7 +9758,7 @@ class Ledger:
                                 quiet.explicit_paths, quiet.scope,
                                 self._quiet_follow_site_inputs(tip, quiet.explicit_paths, quiet.scope))
                             results.store(finding.finding_id, "follow_quiet",
-                                          self._unchanged_follow_identity(finding.path, tip, encode_proof(finding), catalog, locale),
+                                          self._unchanged_follow_identity(finding, tip, encode_proof(finding), catalog, locale),
                                           proof, versions, self._finding_edges(finding), objects, tuple(approvals.items()))
                     if self._follow_outcomes_only:
                         approvals.clear()
@@ -9743,7 +9773,7 @@ class Ledger:
                         if isinstance(results.facts.input_fact("finding_declarations", blob, 1), UnstoredFact):
                             results.facts.publish_input("finding_declarations", blob, 1,
                                                         encode_proof(self._declared_files[(tip.commit, path)]))
-                    identity = (encode_proof(finding), tip.commit, catalog, locale)
+                    identity = self._follow_identity(finding, tip, catalog, locale)
                     results.store(finding.finding_id, "synced", identity,
                                   (outcome, evidence, anchor, metadata), versions, self._finding_edges(finding),
                                   objects, tuple(approvals.items()), crate=tip.crate(finding.path))

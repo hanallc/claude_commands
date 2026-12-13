@@ -1230,6 +1230,73 @@ class StyleLedgerSitesTests(LedgerTestCase):
         self.assertEqual(states, {unfiled: style_ledger.Unfiled(), filed: style_ledger.Built(self.root / "decision.md")})
 
 
+    def test_an_already_followed_file_rename_checks_the_judged_folder(self) -> None:
+        ledger = self.ledger()
+        parent = "crates/alpha/src/rate_limit.rs"
+        original = "crates/alpha/src/rate_limit/quotas.rs"
+        _ = self.commit_tip(ledger, {original: PARENT})
+        _, (identity,) = self.judge_parent(ledger, ((1, "pub struct Parent {"),),
+                                          before="change this file name", after="Rename quotas.rs to github.rs.",
+                                          path=original)
+        tip = self.commit_tip(ledger, {original: None, parent: PARENT, "crates/alpha/src/quotas.rs": TWIN})
+        with closing(sqlite3.connect(ledger.database)) as connection, connection:
+            _ = connection.execute("UPDATE held_findings SET path=?,followed_from=?,followed_from_line=1,followed_at=? "
+                                   + "WHERE finding_id=?", (parent, original, tip, identity))
+        removed, = self.follow_approved(ledger, [identity])
+        self.assertIsInstance(removed, style_ledger.DeclarationRemoved)
+        assert isinstance(removed, style_ledger.DeclarationRemoved)
+        self.assertEqual(removed.declaration, original)
+        withdrawn, = ledger.named_held((identity,))
+        self.assertEqual((withdrawn.path, withdrawn.state),
+                         (parent, style_ledger.Withdrawn(self.root / "decision.md", style_ledger.DeclarationGone(tip))))
+
+    def test_removing_a_companion_rename_source_invalidates_a_quiet_result(self) -> None:
+        ledger = self.ledger()
+        source = "crates/alpha/src/quotas.rs"
+        _ = self.commit_tip(ledger, {PARENT_FILE: PARENT, source: TWIN})
+        rule, ids = self.judge_parent(ledger, ((1, "pub struct Parent {"),), before="a.rs",
+                                      after="Rename a.rs to renamed.rs. Rename quotas.rs to limits.rs.")
+        ledger.ticket_add("1", ticket_owner_id("names"), "proposal", "names", "crates/alpha", [PARENT_FILE],
+                          [rule], proposal=str(self.root / "decision.md"), finding_ids=ids)
+        ledger.ticket_assign("1", "main")
+        with ledger.follow_outcomes():
+            initial = ledger.declaration_reading(ids, lambda _: True)
+        self.assertIsInstance(initial.outcomes[0], style_ledger.DeclarationInPlace)
+        with closing(sqlite3.connect(ledger.database)) as connection:
+            stored = cast(tuple[int] | None, connection.execute(
+                "SELECT 1 FROM refill_findings WHERE finding_id=? AND view='follow_unchanged'", ids).fetchone())
+        self.assertEqual(stored, (1,))
+        tip = self.commit_tip(ledger, {source: None})
+        reader = self.ledger()
+        finding, = reader.named_held(ids)
+        with reader.follow_outcomes():
+            kept = reader.declaration_reading(ids, lambda _: True)
+        self.assertEqual(kept, style_ledger.DeclarationReading(tip, (style_ledger.KeptForOpenBuild(finding, "1"),)))
+        ledger.ticket_drop("1")
+        finding, = reader.named_held(ids)
+        with reader.follow_outcomes():
+            removed = reader.declaration_reading(ids, lambda _: True)
+        self.assertEqual(removed, style_ledger.DeclarationReading(tip, (style_ledger.DeclarationRemoved(finding, source),)))
+
+    def test_a_missing_rename_file_stays_filed_while_an_open_build_holds_it(self) -> None:
+        ledger = self.ledger()
+        _ = self.commit_tip(ledger, {PARENT_FILE: PARENT})
+        _, (finding_id,) = self.judge_parent(ledger, ((1, "pub struct Parent {"),),
+                                            before="a.rs", after="Rename a.rs to quotas.rs.")
+        issue = self.root / "decision.md"
+        ledger.ticket_add("1", ticket_owner_id("names"), "proposal", "names", "crates/alpha", [PARENT_FILE],
+                          [self.rule("names")], proposal=str(issue), finding_ids=(finding_id,))
+        ledger.ticket_assign("1", "main")
+        tip = self.commit_tip(ledger, {PARENT_FILE: None, MOVED_FILE: PARENT})
+        row, = ledger.named_held((finding_id,))
+        kept, = self.follow_approved(ledger, [finding_id])
+        self.assertEqual(kept, style_ledger.KeptForOpenBuild(row, "1"))
+        ledger.ticket_drop("1")
+        removed, = self.follow_approved(ledger, [finding_id])
+        self.assertIsInstance(removed, style_ledger.DeclarationRemoved)
+        withdrawn, = ledger.named_held((finding_id,))
+        self.assertEqual(withdrawn.state, style_ledger.Withdrawn(issue, style_ledger.DeclarationGone(tip)))
+
     def test_a_renamed_finding_that_an_open_build_ticket_holds_is_kept(self) -> None:
         ledger = self.ledger()
         finding_id = self.renamed_parent(ledger)

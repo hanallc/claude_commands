@@ -164,7 +164,7 @@ class GateRouteSuitesTests(GateSuitesFixture):
         return execution_identity.SourceKeyKnown(key)
 
     def gate_assignment(self, target: str, *,
-                        provider: Literal["ssh", "scaler"] = "ssh") -> placement.PlacementAssignment:
+                        provider: Literal["local", "ssh", "scaler"] = "ssh") -> placement.PlacementAssignment:
         pid = os.getpid()
         start = admission_records.process_start_time(pid)
         assert start is not None
@@ -953,11 +953,13 @@ class GateRouteSuitesTests(GateSuitesFixture):
         local.assert_not_called()
 
     @gate_suites("lib")
-    def test_unassigned_gate_cli_runs_all_modules_locally(self) -> None:
+    def test_local_gate_cli_runs_all_modules(self) -> None:
         self.commit_one_affected_module(LIB_FIRST)
         script = str(gate.__file__)
-        with (mock.patch.dict(os.environ, {"BUILDLOG_PREPARED_COPY": str(self.checkout)}),
-              mock.patch.object(copies, "take_prepared_gate_handoff", return_value=True),
+        assignment = self.gate_assignment("natedev", provider="local")
+        path = self.write_gate_assignment(assignment)
+        self.set_placement_status(assignment, placement.CurrentAssignment())
+        with (mock.patch.dict(os.environ, {"BUILDLOG_PLACEMENT_FILE": str(path)}),
               mock.patch.object(mac_linux, "route") as guest,
               mock.patch.object(sys, "argv", [script, "--tests-only", "--repo", str(self.checkout)]),
               self.assertRaises(SystemExit) as exited):
@@ -968,10 +970,12 @@ class GateRouteSuitesTests(GateSuitesFixture):
         self.cloud_route.assert_not_called()
 
     @gate_suites("lib")
-    def test_unassigned_targeted_test_cli_runs_the_whole_selection_locally(self) -> None:
+    def test_local_targeted_test_cli_runs_the_whole_selection(self) -> None:
         self.commit_one_affected_module(LIB_FIRST)
-        with (mock.patch.dict(os.environ, {"BUILDLOG_PREPARED_COPY": str(self.checkout)}),
-              mock.patch.object(copies, "take_prepared_gate_handoff", return_value=True),
+        assignment = self.gate_assignment("natedev", provider="local")
+        path = self.write_gate_assignment(assignment)
+        self.set_placement_status(assignment, placement.CurrentAssignment())
+        with (mock.patch.dict(os.environ, {"BUILDLOG_PLACEMENT_FILE": str(path)}),
               mock.patch.object(mac_linux, "route") as guest):
             status = gate.main(["--affected", "--repo", str(self.checkout)])
         self.assertEqual(status, 0, self.output.getvalue())
