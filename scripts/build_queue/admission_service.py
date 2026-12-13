@@ -8182,6 +8182,13 @@ done
             == (request.episode, request.owner, request.since, request.constraints.source_key, destination)
             for saved in self.assignments.values())
 
+    def _has_other_place(self, request: wire.PlacementRequest, destination: placement.PlacementDestination) -> bool:
+        """Tell whether a candidate other than this destination is not excluded for good."""
+        current = self._current_fixed_eligibility(request)
+        return any(candidate.destination != destination
+                   and not isinstance(current.get(candidate.destination.target, candidate.eligibility), placement.FixedExclusion)
+                   for candidate in request.constraints.candidates)
+
     def _lane_eligibility(self, request: wire.PlacementRequest, destination: placement.PlacementDestination
                           ) -> placement.AllowedHost | placement.FixedExclusion | placement.TemporaryExclusion:
         """Check the current lane and the switch for new work."""
@@ -8217,6 +8224,10 @@ done
             try:
                 if isinstance(target_config.lane_limit(registry, destination.target, name, required=True),
                               target_config.ClosedLane):
+                    if destination.provider == "local" and self._has_other_place(request, destination):
+                        # A local lane of 0 is not an available place, so the step does not stand in its line (nate, Dec 6).
+                        return placement.FixedExclusion(
+                            f"the {target_config.lane_repository_name(name)} lane on {destination.target} is 0")
                     return placement.TemporaryExclusion(closed)
             except conf.Unusable as error:
                 return placement.TemporaryExclusion(f"{closed}. {error}")
@@ -10845,8 +10856,14 @@ done
                             connection: Connection | NoConnection) -> wire.Ok | wire.Refused:
         record = next((row for row in self.reservations.values() if row.reservation_id == request.reservation), None)
         if (record is None or not isinstance(record.place, wire.LocalPlace)
-                or not isinstance(record.ending, NotEnding) or not isinstance(connection, Connection)):
+                or not isinstance(record.ending, NotEnding)
+                or not isinstance(record.finalization, NoFinalizationIntent) or not isinstance(connection, Connection)):
             return wire.Refused("The parent reservation is unavailable")
+        key = self.current_assignments.get(record.episode)
+        saved = self.assignments.get(key) if key is not None else None
+        if (saved is None or saved.assignment.destination.provider != "local"
+                or not isinstance(self._assignment_state(saved), placement.CurrentAssignment)):
+            return wire.Refused("The parent reservation has no current queue placement")
         credentials = connection.socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
         pid, uid, _ = struct.unpack("3i", credentials)
         if ((uid != os.getuid() and self._account(record.owner) != uid)

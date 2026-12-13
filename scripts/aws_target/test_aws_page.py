@@ -156,6 +156,7 @@ class AwsImageStorageTests(PageCostFixture):
     def setUp(self) -> None:
         super().setUp()
         _ = self.enterContext(mock.patch.object(aws_reads, 'send_notice', return_value=True))
+        _ = self.enterContext(mock.patch.object(aws_reads, '_live_state_directory', return_value=self.state))
 
     def fixture_images(self, *, failing_regions: set[str] | None = None,
                        denied_snapshots: set[str] | None = None) -> tuple[int, AwsCli, list[tuple[str, ...]]]:
@@ -750,6 +751,25 @@ class AwsPageSpendCardTests(unittest.TestCase):
             ('Booked rest of running machines', '$0.25', ''), ('Total', '$2.25', 'total')])
         self.assertEqual(tile['note'], 'UTC 2026-11-30, estimate of the $10.00 daily limit. 4 runs.')
         self.assertNotIn('title', tile)
+        self.assertEqual(tile.get('period'), '2026-11-30')
+        small = replace(day, groups=(ledger.SpendGroupCost('compute', Decimal('.008')),), runs=1,
+                        parts=ledger.SpendParts(Decimal('.004')))
+        split = replace(day, groups=(ledger.SpendGroupCost('compute', Decimal('45.408')),), runs=3,
+                        parts=ledger.SpendParts(Decimal('45.408')),
+                        outside_daily_limit=ledger.OutsideDailyLimitSpend(1, Decimal('1.884')))
+        for row, inside, outside, total, per_run in (
+                (day, '$2.25', '$0.00', '$2.25', '$0.562'),
+                (small, '$0.00', '$0.00', '$0.00', '$0.008'),
+                (split, '$43.52', '$1.88', '$45.40', '$15.136')):
+            with self.subTest(total=total):
+                shown = aws_page.day_tile('Today', row.day, aws_spend.Spend((row,), Decimal(10), Decimal(400)))
+                self.assertEqual(shown['usd'], inside)
+                self.assertEqual(shown.get('outside'), {'usd': outside, 'label': 'outside the daily limit'})
+                outside_runs = row.outside_daily_limit.runs
+                self.assertEqual(shown.get('readout'), {
+                    'kind': 'day', 'inside_runs': row.runs - outside_runs, 'outside_runs': outside_runs,
+                    'runs': row.runs, 'total_usd': total, 'per_run': per_run,
+                })
 
     def test_outside_runs_count_machine_time_only_and_keep_nate_words(self) -> None:
         day = ledger.DailySpend('2026-11-30', 'estimate', (ledger.SpendGroupCost('compute', Decimal(2)),), 4,
@@ -763,6 +783,8 @@ class AwsPageSpendCardTests(unittest.TestCase):
         self.assertEqual(tile['note'], 'UTC 2026-11-30, estimate of the $10.00 daily limit. 2 runs inside the limit,'
                                        + ' 2 outside.')
         self.assertEqual(tile.get('title'), 'Outside the daily limit: run the ten box trials; compare the box types')
+        self.assertEqual(tile.get('readout'), {'kind': 'day', 'inside_runs': 2, 'outside_runs': 2,
+                                           'runs': 4, 'total_usd': '$2.50', 'per_run': '$0.625'})
 
     def test_yesterday_shows_the_bill_so_far_and_the_highest_limit_of_that_day(self) -> None:
         day = ledger.DailySpend('2026-11-30', 'estimated from the newest bill',
@@ -780,6 +802,8 @@ class AwsPageSpendCardTests(unittest.TestCase):
                          ('$37.62', ['$35.83', '$1.79', '$0.00', '$0.00', '$37.62']))
         self.assertEqual(tile['note'], 'UTC 2026-11-30, AWS bill so far (it can still change), of the $70.00 daily limit'
                                        + ' (the highest limit that day). 967 runs.')
+        self.assertEqual(tile.get('readout'), {'kind': 'day', 'inside_runs': 967, 'outside_runs': 0,
+                                           'runs': 967, 'total_usd': '$37.62', 'per_run': '$0.039'})
         # Today keeps the estimate of the same day.
         self.assertEqual(aws_page.day_tile('Today', '2026-11-30', spend)['usd'], '$64.65')
         self.assertEqual([aws_spend.highest_daily_limit(changes, Decimal(20), day) for day in
@@ -794,12 +818,245 @@ class AwsPageSpendCardTests(unittest.TestCase):
             return ledger.DailySpend(name, 'AWS bill', (ledger.SpendGroupCost('compute', Decimal(usd)),), 1,
                                      outside_daily_limit=ledger.OutsideDailyLimitSpend(1, Decimal(outside)),
                                      parts=ledger.SpendParts(Decimal(machine)))
-        days = (day('2026-12-02', '3', '2', '1'), day('2026-12-01', '2', '1.5'), day('2026-11-30', '9', '8'))
-        card = aws_spend.month_card(days, datetime(2026, 12, 2, tzinfo=UTC).date())
-        self.assertEqual(card, aws_spend.CardSpend(Decimal('2.5'), Decimal('1.5'), Decimal(0), Decimal(0), Decimal(1)))
+        today = datetime(2026, 12, 2, tzinfo=UTC).date()
+        now = ledger_test_support.instant('2026-12-02T18:00:00Z')
+        current = day('2026-12-02', '3', '2', '1')
+        past = day('2026-12-01', '2', '1.5')
+        previous_month = day('2026-11-30', '9', '8')
+        current_with_read = replace(current, source='estimate',
+                                    bill_so_far=ledger.BillSoFar(Decimal(10), Decimal(2)),
+                                    parts=replace(current.parts, booked_outside=Decimal('.30')))
+        past_with_read = replace(past, source='estimate', bill_so_far=ledger.BillSoFar(Decimal('4.006'), Decimal('1.5')))
+        small = (day('2026-12-02', '.004', '.004', '.004'), day('2026-12-01', '.004', '0'), previous_month)
+        for case, days, past_total, today_total, expected_parts, per_run in (
+            ('settled bills', (current, past, previous_month), '2', '3', ('2.5', '1.5', '0', '0', '1'), '$2.500'),
+            ('unsettled reads', (current_with_read, previous_month, past_with_read),
+             '4.01', '3.30', ('2.50', '3.51', '0', '0', '1.30'), '$3.653'),
+            ('subcent amounts', small, '0', '0', ('0', '0', '0', '0', '0'), '$0.004'),
+        ):
+            with self.subTest(case=case):
+                card = aws_spend.month_card(days, today)
+                self.assertEqual(card, aws_spend.CardSpend(*map(Decimal, expected_parts)))
+                shown = aws_spend.month_days(days, today)
+                self.assertEqual([(row.day, row.card.total()) for row in shown],
+                                 [('2026-12-01', Decimal(past_total)), ('2026-12-02', Decimal(today_total))])
+                self.assertEqual(card.total(), sum((row.card.total() for row in shown), Decimal(0)))
+                spend = aws_spend.Spend(days, Decimal(20), Decimal(400))
+                today_tile, past_tile, month_tile = aws_page.spend_data(spend, now, 3)['tiles']
+                today_readout, past_readout = today_tile.get('readout'), past_tile.get('readout')
+                assert today_readout is not None and past_readout is not None
+                self.assertEqual(today_readout['total_usd'], f'${Decimal(today_total):.2f}')
+                self.assertEqual(past_readout['total_usd'], f'${Decimal(past_total):.2f}')
+                self.assertEqual(month_tile.get('period'), '2026-12')
+                self.assertNotIn('inside', month_tile)
+                self.assertEqual(month_tile.get('readout'), {
+                    'kind': 'month', 'total_usd': f'${card.total():.2f}', 'runs': 2, 'per_run': per_run})
+
+    def test_spend_chart_uses_inside_charges_for_today_and_all_charges_for_the_month(self) -> None:
+        start = ledger_test_support.instant('2026-12-01T00:00:00Z')
+        now = start + 12 * 3600
+        day = ledger.DailySpend('2026-12-01', 'estimate', (ledger.SpendGroupCost('compute', Decimal(18)),), 0,
+                                intervals=(ledger.ChargedInterval(start, now, Decimal(12), 'gate:inside', 'instance'),
+                                           ledger.ChargedInterval(start, now, Decimal(6), 'gate:outside', 'instance')))
+        billed = ledger.DailySpend('2026-11-30', 'AWS bill', (ledger.SpendGroupCost('compute', Decimal(2)),), 1)
+        spend = aws_spend.Spend((day, billed), Decimal(20), Decimal(400), frozenset({'gate:outside'}))
+        today_tile, yesterday_tile, month_tile = aws_page.spend_data(spend, now, 3)['tiles']
+        readout = today_tile.get('readout')
+        assert readout is not None
+        self.assertEqual(readout['per_run'], '')
+        self.assertNotIn('chart', yesterday_tile)
+        daily_chart, monthly_chart = today_tile.get('chart'), month_tile.get('chart')
+        assert daily_chart is not None and monthly_chart is not None
+        self.assertEqual((daily_chart['points'][1], daily_chart['points'][-1]), ((1, 1), (12, 12)))
+        self.assertEqual((daily_chart['limit'], daily_chart['forecast']),
+                         (20, 'Forecast $24.00 at 24:00 UTC, over the limit'))
+        self.assertEqual((monthly_chart['points'][1], monthly_chart['points'][-1]), ((1, 1.5), (12, 18)))
+        self.assertEqual((monthly_chart['limit'], monthly_chart['forecast']),
+                         (400, 'Forecast $62.00 at Dec 31'))
+        start_usd = monthly_chart['trend_start']
+        end_usd = monthly_chart['trend_end']
+        self.assertAlmostEqual(start_usd + (end_usd - start_usd) * 12 / monthly_chart['end_hour'], 18)
+        for hours, inside_usd, daily_limit, monthly_limit, day_words, month_words in (
+                (12, '12', '25', '63', 'Forecast $24.00 inside the limit at 24:00 UTC', 'Forecast $62.00 at Dec 31'),
+                (12, '12', '24', '62', 'Forecast $24.00 at 24:00 UTC, over the limit', 'Forecast $62.00 at Dec 31, over the limit'),
+                (1, '.7625', '18.30', '1000', 'Forecast $18.30 at 24:00 UTC, over the limit', 'Forecast $62.00 at Dec 31')):
+            with self.subTest(daily_limit=daily_limit, monthly_limit=monthly_limit):
+                end = start + hours * 3600
+                inside, outside = day.intervals
+                today = replace(day, intervals=(replace(inside, end=end, usd=Decimal(inside_usd)),
+                                                replace(outside, end=end, usd=Decimal(hours) / 2)))
+                with_limits = replace(spend, days=(today, billed), daily_limit=Decimal(daily_limit),
+                                      monthly_limit=Decimal(monthly_limit))
+                day_tile, _, month_tile = aws_page.spend_data(with_limits, end, 3)['tiles']
+                daily_chart, monthly_chart = day_tile.get('chart'), month_tile.get('chart')
+                assert daily_chart is not None and monthly_chart is not None
+                self.assertEqual(daily_chart['forecast'], day_words)
+                self.assertEqual(monthly_chart['forecast'], month_words)
+        for source, saved_usd, bill_so_far, fee, historic_fee, prior_total, day_forecast, month_forecast in (
+                ('AWS bill', '2', None, '0', '0', '2', '$24.00', '$62.00'),
+                ('estimate', '2', None, '2', '.25', '2.25', '$28.77', '$62.25'),
+                ('estimate', '2', ledger.BillSoFar(Decimal('2.25'), Decimal(0)),
+                 '2', '.25', '2.25', '$28.77', '$66.00'),
+                ('AWS bill', '2.25', None, '2', '.25', '2.25', '$28.77', '$66.00')):
+            with self.subTest(source=source, bill_so_far=bill_so_far, fee=fee):
+                fee_at = start + 86400 + 6 * 3600
+                today = replace(day, day='2026-12-02', query_usd=Decimal(fee),
+                                parts=ledger.SpendParts(machine=Decimal(18)),
+                                outside_daily_limit=ledger.OutsideDailyLimitSpend(usd=Decimal(6)), intervals=(
+                    *(replace(charge, start=charge.start + 86400, end=charge.end + 86400) for charge in day.intervals),
+                    ledger.ChargedInterval(fee_at, fee_at, Decimal(fee), 'query', 'explorer')))
+                yesterday = replace(billed, day='2026-12-01', source=source, query_usd=Decimal(historic_fee),
+                                    bill_so_far=bill_so_far,
+                                    groups=(ledger.SpendGroupCost('compute', Decimal(saved_usd)),))
+                month_spend = replace(spend, days=(today, yesterday, billed))
+                day_tile, yesterday_tile, month_tile = aws_page.spend_data(month_spend, now + 86400, 3)['tiles']
+                daily_chart, monthly_chart = day_tile.get('chart'), month_tile.get('chart')
+                assert daily_chart is not None and monthly_chart is not None
+                day_end = 12 + Decimal(fee)
+                self.assertEqual(daily_chart['points'][-1], (12, day_end))
+                self.assertEqual(daily_chart['forecast'], f'Forecast {day_forecast} at 24:00 UTC, over the limit')
+                amounts = [amount for _, amount in monthly_chart['points']]
+                self.assertEqual(amounts, sorted(amounts))
+                self.assertEqual(monthly_chart['points'][1], (24, Decimal(prior_total)))
+                month_total = Decimal(prior_total) + day_end + 6
+                self.assertEqual(monthly_chart['points'][-1], (36, month_total))
+                today_readout, month_readout = day_tile.get('readout'), month_tile.get('readout')
+                assert today_readout is not None and month_readout is not None
+                self.assertEqual(month_readout['total_usd'], f'${month_total:.2f}')
+                self.assertEqual(today_readout['total_usd'], f'${day_end + 6:.2f}')
+                self.assertEqual(day_tile['usd'], f'${day_end:.2f}')
+                self.assertEqual(yesterday_tile['usd'], f'${Decimal(prior_total):.2f}')
+                self.assertEqual(monthly_chart['forecast'], f'Forecast {month_forecast} at Dec 31')
+        falling = [(0, Decimal('10.50')), (12 * 3600, Decimal('9.94'))]
+        for end_hour, end_label, month_forecast in ((24, '24:00 UTC', None), (31 * 24, 'Dec 31', Decimal('9.94'))):
+            with self.subTest(end_label=end_label):
+                chart = aws_page.spend_chart(falling, end_hour, Decimal('9.94'), end_label, month_forecast=month_forecast)
+                self.assertEqual(chart['trend_start'], 9.94)
+                self.assertEqual(chart['trend_end'], chart['points'][-1][1])
+                self.assertTrue(chart['over_limit'])
+                self.assertEqual(chart['forecast'], f'Forecast $9.94 at {end_label}, over the limit')
+        empty = aws_page.spend_data(aws_spend.NO_SPEND, now, 3)['tiles']
+        self.assertEqual([(tile.get('period'), tile.get('status')) for tile in empty],
+                         [('2026-12-01', 'no spend day yet'), ('2026-11-30', 'no spend day yet'),
+                          ('2026-12', 'no billed day yet')])
+
+    def test_month_chart_rounds_each_accrued_amount_to_cents(self) -> None:
+        start = ledger_test_support.instant('2026-12-01T00:00:00Z')
+        end, now = start + 2 * 3600, start + 4 * 3600
+        used, fixed, fee = Decimal('1.004'), Decimal('.004'), Decimal('.01')
+        today = ledger.DailySpend('2026-12-01', 'estimate', (
+            ledger.SpendGroupCost('compute', used), ledger.SpendGroupCost('storage', fixed),
+        ), 0, query_usd=fee, parts=ledger.SpendParts(machine=used), intervals=(
+            ledger.ChargedInterval(start, start + 3600, Decimal('.504'), 'gate:inside', 'instance'),
+            ledger.ChargedInterval(start + 3600, end, Decimal('.500'), 'gate:inside', 'instance'),
+            ledger.ChargedInterval(start, start + 3600, fixed, 'storage', 'fixed'),
+            ledger.ChargedInterval(start + 1, start + 1, fee, 'query', 'explorer'),
+        ))
+        billed = ledger.DailySpend('2026-11-30', 'AWS bill', (ledger.SpendGroupCost('compute', Decimal(2)),), 1)
+        spend = aws_spend.Spend((today, billed), Decimal(20), Decimal(400))
+
+        _, _, month = aws_page.spend_data(spend, now, 3)['tiles']
+        chart = month.get('chart')
+        readout = month.get('readout')
+        assert chart is not None and readout is not None
+        self.assertEqual(readout['total_usd'], '$1.01')
+        self.assertEqual(chart['points'], [(0, 0), (1, .51), (2, 1.01), (3, 1.01), (4, 1.01)])
+
+    def test_forecast_uses_the_newest_past_days_with_a_bill(self) -> None:
+        def day(name: str, source: str, usd: str, compute: str = '0') -> ledger.DailySpend:
+            return ledger.DailySpend(name, source, (
+                ledger.SpendGroupCost(ledger.SPEND_GROUPS[0], Decimal(compute)),
+                ledger.SpendGroupCost('storage', Decimal(usd) - Decimal(compute)),
+            ), 0)
+
+        now = ledger_test_support.instant('2026-12-05T12:00:00Z')
+        today = day('2026-12-05', 'AWS bill', '150', '30')
+        estimate = day('2026-12-04', 'estimate', '5', '2')
+        settled_zero = day('2026-12-03', 'AWS bill', '0')
+        unsettled_zero = replace(day('2026-12-02', 'estimate', '8', '5'),
+                                 bill_so_far=ledger.BillSoFar(Decimal(0), Decimal(0)))
+        december = day('2026-12-01', 'estimate', '17.55', '10')
+        unsettled = replace(december, bill_so_far=ledger.BillSoFar(Decimal('45.41'), Decimal('14.27')))
+        settled = day('2026-11-30', 'AWS bill', '14.59', '8')
+        older = day('2026-11-29', 'AWS bill', '40', '12')
+        small_bill = replace(december, bill_so_far=ledger.BillSoFar(Decimal(4), Decimal(2)))
+        december_days = (today, estimate, settled_zero, unsettled_zero)
+        outside = replace(day('2026-12-31', 'estimate', '25'),
+                          outside_daily_limit=ledger.OutsideDailyLimitSpend(1, Decimal('19.50')),
+                          parts=ledger.SpendParts(machine=Decimal('19.50'), booked_outside=Decimal('10.50')))
+        for case, instant, days, forecast, pace, share, sample in (
+            ('mixed bills', now, (*december_days, unsettled, settled, older),
+             '860.41', '30.00', '30%', 'last 2 days with a bill'),
+            ('one bill', now, (*december_days, small_bill), '159.00', '4.00', '100%', 'last day with a bill'),
+            ('outside booking', ledger_test_support.instant('2026-12-31T12:00:00Z'), (outside, settled),
+             '35.50', '14.59', '55%', 'last day with a bill'),
+        ):
+            with self.subTest(case=case):
+                data = aws_page.spend_data(aws_spend.Spend(days, Decimal(20), Decimal(400)), instant, 2)
+                self.assertEqual(data['forecast'], f'Month forecast: ${forecast} at ${pace} a day, the average of the {sample}. '
+                                 + f'32-CPU gate compute is {share} of the spend on the {sample}.')
+                chart = data['tiles'][2].get('chart')
+                assert chart is not None
+                self.assertEqual(chart['trend_end'], float(forecast))
+                self.assertGreaterEqual(chart['trend_end'], chart['points'][-1][1])
 
 
 class AwsPageSettledAmountsTests(ledger_test_support.CostFixture):
+    def test_month_to_date_uses_past_bills_and_todays_estimate(self) -> None:
+        self.replace('cost_explorer_interval_seconds', '1')
+        self.replace('cost_explorer_lookback_days', '3')
+        self.replace('cost_explorer_watch_days', '3')
+        december = ledger_test_support.instant('2026-12-01T00:00:00Z')
+        today = ledger_test_support.instant('2026-12-02T00:00:00Z')
+        now = ledger_test_support.instant('2026-12-02T12:00:00Z')
+        zero = Decimal(0)
+        book = ledger.CostLedger(self.state)
+        book.record_inventory(ledger.ResourceInventory(december - 86400, (), 'fixture', builder_removed=True))
+        path = self.state / 'charges' / '2026-12-01.json'
+
+        for settled, prior_storage, machine, api, storage, day_totals, month_total, amounts in (
+            (False, '17.55', '14.27', '30.84', '.30', ('$0.30', '$45.41'), '$45.71', ('45.71', '45.41', '1407.71')),
+            (True, '17.55', '14.27', '30.84', '.30', ('$0.30', '$45.41'), '$45.71', ('45.71', '45.41', '1407.71')),
+            (False, '.006', '.008', '0', '.006', ('$0.01', '$0.02'), '$0.03', ('.03', '.02', '.62')),
+        ):
+            with self.subTest(settled=settled, storage=storage):
+                november_bill = ledger.ChargeRead(
+                    '2026-11-30', december + 1, december - 86400, december, Decimal(3) + Decimal(prior_storage), zero, zero, (
+                        ledger.UsageTypeCost('USE1-SpotUsage:m7a.8xlarge', Decimal(3)),
+                        ledger.UsageTypeCost('USE1-EBS:VolumeUsage.gp3', Decimal(prior_storage)),
+                    ))
+                ledger_test_support.write_settled_bill(self.state, november_bill, self.settings)
+                december_bill = ledger.ChargeRead(
+                    '2026-12-01', today + 1, december, today, Decimal(machine) + Decimal(api) + Decimal(storage),
+                    Decimal(prior_storage), zero, (
+                        ledger.UsageTypeCost('USE1-SpotUsage:m7a.8xlarge', Decimal(machine)),
+                        ledger.UsageTypeCost('USE1-APIRequest', Decimal(api)),
+                        ledger.UsageTypeCost('USE1-EBS:VolumeUsage.gp3', Decimal(storage)),
+                    ))
+                if settled:
+                    ledger_test_support.write_settled_bill(self.state, replace(december_bill, provisional=False), self.settings)
+                else:
+                    _ = path.write_text(json.dumps(ledger.charge_record(december_bill)))
+                spend = aws_spend.read_spend(self.settings, self.state, now, '2026-12-02')
+                assert isinstance(spend, aws_spend.Spend), spend
+                past = next(day for day in spend.days if day.day == december_bill.day)
+                self.assertEqual((past.usd, past.bill_so_far), (december_bill.actual_usd, None) if settled else (
+                    december_bill.estimated_usd, ledger.BillSoFar(december_bill.actual_usd, Decimal(machine))))
+                data = aws_page.spend_data(spend, now, 1)
+                today_tile, yesterday_tile, month_tile = data['tiles']
+                self.assertEqual((today_tile['usd'], yesterday_tile['usd']), day_totals)
+                with self.subTest(check='month card'):
+                    self.assertEqual(month_tile['usd'], month_total)
+                    self.assertGreaterEqual(Decimal(month_tile['usd'].removeprefix('$')),
+                                            Decimal(yesterday_tile['usd'].removeprefix('$')))
+                month = aws_spend.month_spend(spend.days, datetime.fromtimestamp(now, UTC).date(), pace_days=1)
+                assert month is not None
+                with self.subTest(check='month forecast'):
+                    self.assertEqual((month.to_date, month.pace, month.forecast),
+                                     tuple(map(Decimal, amounts)))
+                    self.assertEqual(month.to_date, month.card.total())
+                    self.assertGreaterEqual(month.forecast, month.to_date)
+
     def test_malformed_charge_file_keeps_the_page_and_valid_billed_hours(self) -> None:
         self.replace('cost_explorer_interval_seconds', '1')
         now = ledger_test_support.instant('2026-01-15T12:00:00Z')
@@ -987,6 +1244,53 @@ class AwsCombinedTableTests(PageCostFixture):
         page = self.fixture_page(blocked=blocked, quota_history=quota_history, no_offer=no_offer,
                                  extra_regions=extra_regions)
         check_aws_page_in_browser(page, query, checks, window_size)
+
+    def test_spend_tiles_show_the_breakdown_and_limit_notes(self) -> None:
+        start = ledger_test_support.instant('2026-01-15T00:00:00Z')
+        today = ledger.DailySpend(
+            '2026-01-15', 'estimate', (ledger.SpendGroupCost('compute', Decimal(2)),), 4,
+            intervals=(ledger.ChargedInterval(start, start + 43200, Decimal('1.5'), 'gate:fixture', 'instance'),),
+            outside_daily_limit=ledger.OutsideDailyLimitSpend(1, Decimal('.5')),
+            parts=ledger.SpendParts(Decimal('1.5'), Decimal('.2'), Decimal('.25')))
+        yesterday = ledger.DailySpend(
+            '2026-01-14', 'estimate', (ledger.SpendGroupCost('compute', Decimal(4)),), 2,
+            bill_so_far=ledger.BillSoFar(Decimal('3.62'), Decimal(3)))
+        spend = aws_spend.Spend((today, yesterday), Decimal(20), Decimal(400))
+        limit_changes = (aws_spend.LimitChange(start - 3600, Decimal(70), Decimal(20)),)
+        with (mock.patch.object(aws_spend, 'read_spend', return_value=spend),
+              mock.patch.object(aws_spend, 'daily_limit_changes', return_value=limit_changes)):
+            self.run_browser_checks('', """
+    const [today, yesterday, month] = document.querySelectorAll("#spend-tiles .tile");
+    const breakdown = tile => [...tile.querySelectorAll(".tile-row")]
+      .map(row => [...row.children].map(cell => cell.innerText).join(" ")).join("|");
+    const note = tile => tile.querySelector(".tile-note").innerText;
+    check(breakdown(today) === "Used $1.00|Fixed $0.50|Hana storage $0.20|Booked rest of running machines $0.25|Total $1.75",
+          "Today shows the cost breakdown inside the limit");
+    check(breakdown(yesterday) === "Used $3.00|Fixed $0.62|Hana storage $0.00|Booked rest of running machines $0.00|Total $3.62",
+          "Yesterday shows the AWS bill breakdown");
+    check(breakdown(month) === "Used $4.00|Fixed $1.12|Hana storage $0.20|Booked rest of running machines $0.25|"
+          + "outside the daily limit $0.50|Total $5.87", "The month breakdown includes the outside spend");
+    const cents = cell => Math.round(Number(cell.innerText.slice(1)) * 100);
+    const monthCosts = [...month.querySelectorAll(".tile-row:not(.sub, .total) .n")].map(cents);
+    const monthTotal = cents(month.querySelector(".tile-row.total .n"));
+    check(monthCosts.reduce((sum, cost) => sum + cost, 0) === monthTotal, "The month costs add up to the Total row");
+    check(monthTotal === cents(month.querySelector(".tile-total .tile-usd")), "The month Total row matches the headline");
+    const monthLabels = [...month.querySelectorAll(".tile-parts .tile-part")].map(label => label.innerText);
+    check(monthLabels.join("|") === "6 runs", "The month headline shows the run count without a daily limit label");
+    check(note(today).includes("estimate of the $20.00 daily limit"), "Today gives the estimate and daily limit");
+    check(note(yesterday).includes("AWS bill so far (it can still change), of the $70.00 daily limit (the highest limit that day)"),
+          "Yesterday gives the bill so far and that day's highest limit");
+    check(note(month).includes("The monthly limit counts both amounts."), "The month explains its limit");
+    const todayOutside = today.querySelector(".tile-outside .tile-usd");
+    const monthOutside = month.querySelector(".tile-row.outside .n");
+    check(todayOutside.innerText === "$0.50", "Today shows the outside spend");
+    check(getComputedStyle(monthOutside).color === getComputedStyle(todayOutside).color,
+          "The month and day use the same color for outside spend");
+    for (const tile of [today, month]) {
+      check(tile.querySelector(".tile-note + .spend-chart .spend-forecast-line"), "The note appears above the chart");
+    }
+    check(document.getElementById("spend-note").hidden, "The separate Month forecast line hides when a chart appears");
+""")
 
     def test_a_column_header_sorts_the_price_rows_and_a_second_click_reverses_them(self) -> None:
         self.run_browser_checks('?show=spot', """
@@ -1671,7 +1975,8 @@ class AwsPagePlacementScoresTests(ledger_test_support.CostFixture):
             aws_reads.record(self.state, observed_reads)
             aws_reads.deliver(self.state, conf.read(self.settings))
 
-        with mock.patch.object(aws_reads, 'send_notice', side_effect=send):
+        with (mock.patch.object(aws_reads, '_live_state_directory', return_value=self.state),
+              mock.patch.object(aws_reads, 'send_notice', side_effect=send)):
             publish_reads((failed,))
             publish_reads((failed, other_sample))
             self.assertEqual(len(notices), 1)

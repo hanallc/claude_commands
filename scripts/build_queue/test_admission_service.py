@@ -5972,7 +5972,7 @@ class ReplyPublicationTests(unittest.TestCase):
             order = [row.row_id for row in again.line.members]
             self.assertEqual(order.index(moving.row_id), order.index(neighbor) + 1)
 
-    def test_the_parent_row_shows_nested_gate_targets_until_the_wrapper_closes(self) -> None:
+    def test_a_parent_without_placement_cannot_report_nested_gate_targets(self) -> None:
         with AdmissionFixture() as fixture:
             owner = fixture.fixture_owner(4101, "123")
             write_process(fixture.proc.path, os.getpid(), parent=owner.pid)
@@ -5991,10 +5991,7 @@ class ReplyPublicationTests(unittest.TestCase):
 
             self.assertIsNone(selection())
             peer = fixture.connect(report)
-            self.assertEqual(peer.replies(), [wire.Ok()])
-            self.assertEqual(selection(), targets)
-            peer.close()
-            fixture.server.run_once(0)
+            self.assertEqual(peer.replies(), [wire.Refused("The parent reservation has no current queue placement")])
             self.assertIsNone(selection())
 
     def test_nested_gate_replaces_the_parent_placement_candidates_until_it_closes(self) -> None:
@@ -15583,6 +15580,18 @@ class VerifyRunSlotTests(unittest.TestCase):
                 "The lane is missing. Set lanes.natedev.fixture in build_targets.conf."))
             self.assertNotIn(request.episode, fixture.server.reservations)
 
+    def test_a_zero_local_lane_with_no_other_place_keeps_the_wait(self) -> None:
+        with AdmissionFixture() as fixture:
+            _ = (fixture.root / "build_targets.conf").write_text(
+                "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+                + "enabled.natedev=on\nlanes.natedev.fixture=0\n")
+            request = self.verify_step(fixture)
+            reply, = fixture.connect(request).replies()
+            self.assertIsInstance(reply, wire.PlacementWait)
+            self.assertNotIn(request.episode, fixture.server.reservations)
+            local, = fixture.server.placement_eligibility[request.episode]
+            self.assertEqual(local.eligibility, placement.TemporaryExclusion(placement.LANE_CLOSED))
+
     def grant(self, fixture: AdmissionFixture, request: wire.PlacementRequest) -> wire.LocalPlacementGranted:
         fixture.allow_next_start()
         reply, = fixture.connect(request).replies()
@@ -15623,6 +15632,59 @@ class VerifyRunSlotTests(unittest.TestCase):
             self.assertEqual(slot.owner, wire.Owner(peer.owner.pid, peer.owner.start_time))
             self.assertEqual(slot.repository, "fixture")
             self.assertEqual(slot.use, service.PendingVerifyGrants(frozenset({local.grant.reservation})))
+
+    def test_a_zero_local_lane_sends_the_run_to_another_place(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, placement_request, publish_candidate
+
+        with PlacementFixture() as fixture:
+            self.configure(fixture, 0)
+            peer = self.verify_step(fixture)
+            mac, = placement_request(fixture).constraints.candidates
+            _ = publish_candidate(fixture, replace(peer, constraints=replace(peer.constraints, candidates=(mac,))))
+            peer = replace(peer, constraints=replace(peer.constraints, candidates=(*peer.constraints.candidates, mac)))
+            reply, = fixture.connect(peer).replies()
+            assert isinstance(reply, wire.Assignment), reply
+            self.assertEqual(reply.assignment.destination, mac.destination)
+            self.assertNotIn(peer.episode, fixture.server.reservations)
+
+    def test_a_zero_local_lane_is_not_a_line_while_the_other_place_is_busy(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, placement_request, publish_candidate
+
+        with PlacementFixture() as fixture:
+            self.configure(fixture, 0)
+            peer = self.verify_step(fixture)
+            mac, = placement_request(fixture).constraints.candidates
+            _ = publish_candidate(fixture, replace(peer, constraints=replace(peer.constraints, candidates=(mac,))),
+                                  placement.TemporaryExclusion("busy"))
+            peer = replace(peer, constraints=replace(peer.constraints, candidates=(*peer.constraints.candidates, mac)))
+            reply, = fixture.connect(peer).replies()
+            self.assertIsInstance(reply, wire.PlacementWait)
+            eligibility = {candidate.destination.target: candidate.eligibility
+                           for candidate in fixture.server.placement_eligibility[peer.episode]}
+            self.assertEqual(eligibility["natedev"], placement.FixedExclusion("the fixture lane on natedev is 0"))
+            self.assertNotIn(peer.episode, fixture.server.reservations)
+
+    def test_a_zero_local_lane_sends_the_gate_to_aws(self) -> None:
+        from scripts.build_queue.placement_test_support import (
+            SCALER_TARGET_NAME, ManualEvidenceWorker, PlacementFixture, assignment_for, publish_candidate, scaler_gate_request,
+        )
+
+        provider = mock.Mock(spec=service.CloudGateProvider, reconcile_dispatch=mock.Mock())
+        with (PlacementFixture(private_child_starts=True) as fixture,
+              mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker),
+              mock.patch.object(service, "scaler_provider", return_value=provider)):
+            self.configure(fixture, 0)
+            request = scaler_gate_request(fixture)
+            candidates = tuple(candidate for candidate in request.constraints.candidates
+                               if candidate.destination.provider in ("scaler", "local"))
+            self.assertEqual({candidate.destination.provider for candidate in candidates}, {"scaler", "local"})
+            request = replace(request, constraints=replace(request.constraints, candidates=candidates))
+            _ = publish_candidate(fixture, request)
+            assignment = assignment_for(fixture, request)
+            self.assertEqual(assignment.destination.target, SCALER_TARGET_NAME)
+            eligibility = {candidate.destination.provider: candidate.eligibility
+                           for candidate in fixture.server.placement_eligibility[request.episode]}
+            self.assertEqual(eligibility["local"], placement.FixedExclusion("the fixture lane on natedev is 0"))
 
     def test_mac_can_take_a_run_held_by_its_natedev_limit(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, placement_request, publish_candidate

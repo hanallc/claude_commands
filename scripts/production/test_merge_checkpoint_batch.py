@@ -2577,6 +2577,33 @@ class GroupBatchFixture(MergeCheckpointFixture):
 
 @final
 class MergeGroupBatchTests(GroupBatchFixture):
+    def test_next_group_publishes_rows_after_a_review_scan_failure(self) -> None:
+        alpha = self.row("alpha", 1)
+        with (self.gate(lambda _: self.red()),
+              patch.object(merge_checkpoint, "_run_review_publisher",
+                           return_value="publication exceeded its 120-second deadline") as publisher):
+            first = self.batch(alpha)
+
+        self.assertEqual(first.returncode, 0, self.last_batch_output)
+        publisher.assert_called_once()
+        notices = [line for line in first.stdout.splitlines() if line.startswith("change review: deferred")]
+        self.assertEqual(notices, [f"change review: deferred — {self.review}: publication exceeded its 120-second deadline. "
+                                   + "The next scan for this branch adds the remaining rows."])
+        done = self.group()
+        self.assertIs(done.step, merge_group_record.Step.DONE)
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED)
+        self.assertEqual(done.members[0].published_tip, self.origin_tip())
+        self.assertNotIn("Change alpha", [row["Change"] for row in change_review.pending(self.review)])
+        beta = self.row("beta", 2)
+
+        with self.gate(lambda _: self.red()):
+            second = self.batch(beta)
+
+        self.assertEqual(second.returncode, 0, self.last_batch_output)
+        self.assertNotEqual(done.members[0].published_tip, self.origin_tip())
+        self.assertCountEqual([row["Change"] for row in change_review.pending(self.review)], ["Change alpha", "Change beta"])
+        self.assert_group_entries(alpha, beta)
+
     def test_group_member_saves_the_explicit_list_item_from_the_queue(self) -> None:
         alpha = self.row("alpha", 2467, names_item=False)
         beta = self.row("beta", 2468)
@@ -2623,6 +2650,26 @@ class MergeGroupBatchTests(GroupBatchFixture):
         self.assertEqual([(member.row.commit, member.item) for member in self.group().members],
                          [(alpha.commit, alpha.item), (beta.commit, beta.item)])
         self.assert_group_entries(alpha, beta)
+
+    def test_direct_batch_lands_the_other_rows_after_returning_a_bad_review_trial(self) -> None:
+        alpha, beta, delta = self.row("alpha", 1), self.row("beta", 2), self.row("delta", 3)
+        self.queue_rows(alpha, beta, delta)
+        bad_trial = "review trial: none (docs only, director-written)"
+        with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}), land_queue.edited() as rows:
+            saved_beta = rows[1]
+            self.assertEqual(saved_beta["commits"], [beta.commit])
+            invocation = saved_beta.get("invocation", "")
+            saved_beta["invocation"] = invocation.replace(shlex.quote(TRIAL), shlex.quote(bad_trial))
+
+        with self.gate(lambda _: self.red()):
+            result = self.batch(alpha, beta, delta, approve=False)
+
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        self.assertIn(f"send beta: phase 2 ({beta.commit[:12]}): --review-trial must read:", result.stderr)
+        tested, = self.gates
+        self.assertEqual(tested.present, frozenset({"alpha", "delta"}))
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, delta=merge_bisect.Outcome.MERGED)
+        self.assert_group_entries(alpha, delta)
 
     def test_direct_batch_claim_skips_invalid_invocations_and_lists_the_reasons(self) -> None:
         alpha, beta = self.row("alpha", 1), self.row("beta", 2)
@@ -3453,6 +3500,35 @@ if not changed.exists():
         self.assertTrue(self.gates)
         self.assertTrue(all(call.present == frozenset({"alpha", "delta"}) for call in self.gates))
         self.assertNotIn(beta.path, group.scope)
+
+    def test_a_requested_return_takes_one_claimed_row_out_and_the_rest_merge(self) -> None:
+        # Group 8 (Dec 12): the line asks the running group to return beta. The group returns it after its step.
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2)
+        delta = self.row("delta", 3)
+
+        def gate(call: GroupGateCall) -> tuple[int, str]:
+            if len(self.gates) == 1:
+                with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+                    _ = land_queue.return_member("beta 2")
+            return self.red(GROUP_X) if "beta" in call.present else self.red()
+
+        with self.gate(gate):
+            _ = self.batch(alpha, beta, delta)
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK,
+                      delta=merge_bisect.Outcome.MERGED)
+        self.assert_group_entries(alpha, delta)
+        group = self.group()
+        returned, = group.returns
+        self.assertEqual((returned.row.commit, returned.failures, returned.receipt, returned.requested),
+                         (beta.commit, (), beta.commit, True))
+        detail = f"The land line asked the group to return this row. Group {group.group_id}."
+        self.assertIn(f"send beta: phase 2 ({beta.commit[:12]}). List item {beta.item}. {detail}", self.last_batch_output)
+        with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            self.assertEqual(land_runs.last_results()[beta.commit]["state"], "returned")
+            self.assertEqual(land_queue.read_items(), [])
+        self.assertEqual(self.gates[0].present, frozenset({"alpha", "beta", "delta"}))
+        self.assertTrue(all(call.present == frozenset({"alpha", "delta"}) for call in self.gates[1:]))
 
     def test_refused_merge_record_returns_one_row_and_merges_the_rest(self) -> None:
         alpha = self.row("alpha", 1)

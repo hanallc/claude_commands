@@ -1,8 +1,9 @@
 """Run a granted step as a transient user unit, and read its result from systemd (List 2681).
 
 The shell starts the granted command with
-`systemd-run --user --pipe --wait -p RemainAfterExit=yes --unit <name>`. The queue reads the
-unit's ExecStart and its main exit status itself, then removes the unit. So the step result that a
+`systemd-run --user --pipe --wait -p 'ExecStopPost=/bin/sh -c "exit 1"' --unit <name>`. The failed
+stop-post command keeps the ended unit loaded as failed. The queue reads the unit's ExecStart and
+its main exit status itself, then removes the unit. So the step result that a
 later step fact rests on comes from systemd, not from a status that the caller reports.
 """
 from __future__ import annotations

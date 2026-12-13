@@ -53,11 +53,11 @@ from scripts.production import record_store, staff, the_list, unit_names
 from scripts.review_links import decision_items, review_items
 from scripts.review_links.decision_items import file_proposal
 
-from scripts.style.style_reader_test_support import oracle_reader
+from scripts.style.style_reader_test_support import python_reader
 
 
 def setUpModule() -> None:
-    _ = unittest.enterModuleContext(oracle_reader())
+    _ = unittest.enterModuleContext(python_reader())
 
 # Each crate declares the new name of the fixture rename, so a merge finds it applied, and still declares
 # Size and Rate, so the renames of those variants are not applied.

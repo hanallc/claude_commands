@@ -14,6 +14,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 from zoneinfo import ZoneInfo
 from typing import TYPE_CHECKING, Protocol, cast, override
@@ -38,6 +39,7 @@ from scripts.for_you.action import ActionStore
 from scripts.review_links.question_path import NoLaterTime as NoLaterTime
 from scripts.review_links import question_path, efficiency_reviews, new_item_dialog, review_events, review_later, review_submissions
 from scripts.review_links import reply_proofs
+from scripts.review_links.review_keys import split_row_key
 from scripts.review_links.for_you_rows import ForYouRow
 from scripts.review_links.review_events import ReviewLog as ReviewLog, ReviewMark
 from scripts.review_links.validation_log import (
@@ -125,6 +127,67 @@ class ReviewSourceStamps(record_store.DerivedSources):
     def extend(self, paths: Iterable[Path], /) -> None:
         for path in paths:
             self.append(path)
+
+    def include_read(self, read: ReviewSourceStamps) -> None:
+        """Keep the source stamps that supplied a reused read."""
+        self.include_stamps(read.before_read)
+        for path, entries in read.entries.items():
+            _ = self.entries.setdefault(path, entries)
+        self.derived.extend(read.derived)
+        self.notices.update(read.notices)
+
+    def include_stamps(self, stamps: Mapping[Path, record_store.FileStamp]) -> None:
+        """Carry verified inputs into the current read."""
+        super().extend(stamps)
+        for path, stamp in stamps.items():
+            _ = self.before_read.setdefault(path, stamp)
+
+
+class QuestionQueueSources(ReviewSourceStamps):
+    """Track Question store discovery and file searches by owner."""
+
+    def __init__(self, failure_filer: SourceFailureFiler | None) -> None:
+        super().__init__(failure_filer)
+        self.stores: dict[staff.StaffId, set[Path]] = {}
+        self.searches: dict[staff.StaffId, set[Path]] = {}
+        self.settings: tuple[Path, ...] = (conf.path('production'), conf.path('machines'), conf.path('names'))
+        self.extend(self.settings)
+
+    def capture(self, index: dict[staff.StaffId, set[Path]], owners: Iterable[staff.StaffId], start: int) -> None:
+        for owner in owners:
+            index.setdefault(owner, set()).update(self[start:])
+
+    def linked_inputs(self, owner: staff.StaffId, copies: Iterable[Path], destination: ReviewSourceStamps
+                      ) -> frozenset[Path]:
+        """Check one owner's stores once for all links with a single copy."""
+        if owner not in self.stores:
+            return frozenset()
+        searched = self.searches.get(owner, set())
+        by_name: dict[str, set[Path]] = {}
+        roots = {*self.settings, *self.stores[owner]}
+        for path in searched:
+            stamp = self.before_read[path]
+            if stamp == record_store.MISSING_STAMP or stat.S_ISDIR(stamp[0]):
+                roots.add(path)
+            else:
+                by_name.setdefault(path.name, set()).add(path)
+        stamps = {path: self.before_read[path] for path in roots}
+        try:
+            if not all(record_store.file_stamp(path) == stamp for path, stamp in stamps.items()):
+                return frozenset()
+            selected: set[Path] = set()
+            for path in copies:
+                if by_name.get(path.name) != {path} or record_store.file_stamp(path) != self.before_read[path]:
+                    continue
+                fields = record_store.read_header(path, keys=frozenset(('production_id',)), strict=True)
+                if Issue(path, fields).value('production_id') == owner:
+                    selected.add(path)
+                    stamps[path] = self.before_read[path]
+        except (OSError, ValueError):
+            return frozenset()
+        if selected:
+            destination.include_stamps(stamps)
+        return frozenset(selected)
 
 
 @lru_cache(maxsize=4096)
@@ -564,6 +627,22 @@ class ReviewRecordPaths:
 
 type ReviewSelection = AllReviewRecords | ReviewRecordPath | ReviewRecordPaths
 ALL_RECORDS = AllReviewRecords()
+
+
+@dataclass(frozen=True)
+class ReviewShownId:
+    """Select an ID as displayed on a card, including its owner when present."""
+
+    owner: str
+    identity: str
+
+    @classmethod
+    def parse(cls, reference: str) -> ReviewShownId:
+        owner, _, identity = reference.casefold().rpartition('/')
+        return cls(owner, identity)
+
+    def matches_owner(self, owner: staff.StaffId, members: staff.StaffSnapshot) -> bool:
+        return not self.owner or name(owner, members).casefold() == self.owner
 
 
 def moment(value: str, zone: ZoneInfo | None = None) -> datetime:
@@ -1038,7 +1117,8 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                    selection: ReviewSelection = ALL_RECORDS, retain_moved_questions: bool = False,
                    count_shared_legacy: bool = False,
                    history_scope: record_store.HistoryScope = record_store.HistoryScope.ALL,
-                   linked_questions: Mapping[staff.StaffId, set[str]] | None = None,
+                   selected_questions: Mapping[staff.StaffId, set[str]] | None = None,
+                   lookup: ReviewShownId | AllReviewRecords = ALL_RECORDS,
                    document_lines: Mapping[Path, list[str]] | None = None) -> list[ReviewItem]:
     selected = owners or tuple(member for member in members.rows if member.kind == 'producer' or
         member.kind == 'showrunner' and (include_unowned or
@@ -1052,7 +1132,7 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                          else states != (ReviewState.DONE,)))
 
     def append(record: update_registration.QuestionRecord, *, unowned: bool = False) -> None:
-        if linked_questions is not None and record.owner not in linked_questions:
+        if selected_questions is not None and record.owner not in selected_questions:
             return
         if question_state(record) not in states and not (
                 retain_moved_questions and any(list_move_event(event)
@@ -1073,6 +1153,7 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
     other_archives: set[Path] = set()
 
     def add_owner(index: dict[Path, list[staff.StaffId]], identity: staff.StaffId, document: Path | None) -> None:
+        start = len(sources) if isinstance(sources, QuestionQueueSources) else 0
         location = document if document is not None else state_root()
         current: tuple[Path, ...] = ()
         if document is not None:
@@ -1086,9 +1167,15 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                                                      document=document, strict=sources is not None, sources=sources,
                                                      history_scope=history_scope):
                 index.setdefault(folder, []).append(identity)
+        if isinstance(sources, QuestionQueueSources):
+            sources.capture(sources.stores, (identity,), start)
 
     def index_owner(identity: staff.StaffId, document: Path | None) -> None:
-        if linked_questions is None or identity in linked_questions:
+        if isinstance(lookup, ReviewShownId):
+            wanted = lookup.matches_owner(identity, members)
+        else:
+            wanted = selected_questions is None or identity in selected_questions
+        if wanted:
             add_owner(scopes, identity, document)
         elif history_scope is record_store.HistoryScope.ALL:
             other_owners[identity] = document
@@ -1110,10 +1197,13 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
     def index_paths(whole_queues: set[staff.StaffId]) -> dict[Path, list[staff.StaffId]]:
         paths: dict[Path, list[staff.StaffId]] = {}
         for folder, identities in scopes.items():
-            names = None if linked_questions is None or not whole_queues.isdisjoint(identities) else {
-                name for owner in identities for name in linked_questions[owner]}
+            start = len(sources) if isinstance(sources, QuestionQueueSources) else 0
+            names = None if selected_questions is None or not whole_queues.isdisjoint(identities) else {
+                name for owner in identities for name in selected_questions[owner]}
             for path in store_paths((folder,), sources, names=names):
                 paths.setdefault(path, []).extend(identities)
+            if isinstance(sources, QuestionQueueSources):
+                sources.capture(sources.searches, identities, start)
         return paths
 
     if isinstance(selection, ExactReviewRecord):
@@ -1137,23 +1227,24 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                         unowned_ids.add(identity)
                         index_owner(identity, None)
         paths = index_paths(set())
-        if linked_questions is not None:
-            if history_scope is record_store.HistoryScope.ALL:
-                for folder, identities in scopes.items():
-                    for archive in record_store.archive_folders((folder,)):
-                        archive_owners.setdefault(archive, set()).update(identities)
-            matches = {owner: set[str]() for owner in linked_questions}
+        if history_scope is record_store.HistoryScope.ALL and (
+                selected_questions is not None or not isinstance(lookup, AllReviewRecords)):
+            for folder, identities in scopes.items():
+                for archive in record_store.archive_folders((folder,)):
+                    archive_owners.setdefault(archive, set()).update(identities)
+        if selected_questions is not None:
+            matches = {owner: set[str]() for owner in selected_questions}
             duplicates: set[staff.StaffId] = set()
             for path, identities_in_path in paths.items():
                 for owner in dict.fromkeys(identities_in_path):
-                    if path.name in linked_questions.get(owner, ()):
+                    if path.name in selected_questions.get(owner, ()):
                         if path.name in matches[owner]:
                             duplicates.add(owner)
                         matches[owner].add(path.name)
             # Use the whole owner queue when a second copy can change the order.
             if duplicates:
                 paths = {path: ids for path, ids in index_paths(duplicates).items() if any(
-                    owner in duplicates or path.name in linked_questions[owner] for owner in ids)}
+                    owner in duplicates or path.name in selected_questions[owner] for owner in ids)}
     for path, identities_in_path in paths.items():
         with guard_record(path, sources, skip=(FileNotFoundError,)) as readable:
             if not readable:
@@ -1161,7 +1252,7 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
             allowed = tuple(dict.fromkeys(identities_in_path))
             # Another ref can link this store to a second owner.
             legacy_owner = allowed[0] if len(allowed) == 1 and history_scope is record_store.HistoryScope.ALL else ''
-            if legacy_owner and linked_questions is not None:
+            if legacy_owner and (selected_questions is not None or not isinstance(lookup, AllReviewRecords)):
                 fields = record_store.read_header(path, sources=sources, keys=frozenset(('record_type', 'production_id')),
                                                   strict=sources is not None)
                 header = Issue(path, fields)
@@ -1171,7 +1262,8 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
             shared = count_shared_legacy and len(allowed) > 1
             for record in update_registration.selected_question_records(
                     [path], statuses, identities_found, sources, legacy_owner, strict=sources is not None,
-                    allowed_owners=(*allowed, staff.StaffId('')) if shared else allowed):
+                    allowed_owners=(*allowed, staff.StaffId('')) if shared else allowed,
+                    shown_id=lookup.identity if isinstance(lookup, ReviewShownId) else ''):
                 if not record.owner and history_scope is record_store.HistoryScope.CHECKOUT:
                     continue
                 if shared and not record.owner:
@@ -1184,6 +1276,95 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
             member = members.by_id(identity)
             owner_options[identity] = owner_name(identity, members) if member is not None else OWNER_UNAVAILABLE
     return found
+
+
+class QuestionQueueRead(Enum):
+    FROM_DISK = 'Read the Question stores from disk.'
+
+
+@dataclass(frozen=True)
+class QuestionQueueProjection:
+    """Keep the complete Question queue and its read inputs."""
+
+    members: staff.StaffSnapshot
+    zone: ZoneInfo
+    records: tuple[ReviewItem, ...]
+    sources: QuestionQueueSources
+
+    def applies(self, members: staff.StaffSnapshot, zone: ZoneInfo) -> bool:
+        return self.members == members and self.zone == zone and not self.sources.notices
+
+    def current(self, members: staff.StaffSnapshot, zone: ZoneInfo) -> bool:
+        if not self.applies(members, zone):
+            return False
+        try:
+            return all(record_store.file_stamp(path) == stamp for path, stamp in self.sources.before_read.items())
+        except OSError:
+            return False
+
+
+@dataclass(frozen=True)
+class CompletedQuestionLinks:
+    """Keep the selected keys and the records needed to order duplicate copies."""
+
+    keys: frozenset[str] = frozenset()
+    candidates: tuple[ReviewItem, ...] = ()
+
+
+class QuestionQueueCache:
+    """Share a complete Question read across snapshot builds and linked reads."""
+
+    def __init__(self) -> None:
+        self._projection: QuestionQueueProjection | QuestionQueueRead = QuestionQueueRead.FROM_DISK
+
+    def read(self, members: staff.StaffSnapshot, documents: tuple[Path, ...], zone: ZoneInfo,
+             sources: ReviewSourceStamps) -> list[ReviewItem]:
+        saved = self._projection
+        if isinstance(saved, QuestionQueueProjection) and saved.current(members, zone):
+            sources.include_read(saved.sources)
+            return [self.refresh_legacy_route(item, members) for item in saved.records]
+        inputs = QuestionQueueSources(sources.failure_filer)
+        records = question_items(members, documents, zone=zone, sources=inputs)
+        sources.include_read(inputs)
+        self._projection = QuestionQueueProjection(members, zone, tuple(records), inputs)
+        return records
+
+    @staticmethod
+    def refresh_legacy_route(item: ReviewItem, members: staff.StaffSnapshot) -> ReviewItem:
+        source = item.source
+        if (isinstance(source, QuestionSource) and item.type is ReviewType.QUESTION
+                and item.state is ReviewState.WAITING and (pending := source.record.item.get('followup')) is not None
+                and 'recipient' not in pending and 'review_submission' not in source.record.item):
+            return replace(item, question_answer_due=pending_question_answer(source.record, pending, members))
+        return item
+
+    def completed_links(self, members: staff.StaffSnapshot, zone: ZoneInfo, keys: frozenset[str],
+                        sources: ReviewSourceStamps) -> CompletedQuestionLinks:
+        """Supply closed Question links when the complete read proves there is no open copy."""
+        saved = self._projection
+        if not isinstance(saved, QuestionQueueProjection) or not saved.applies(members, zone):
+            return CompletedQuestionLinks()
+        copies: dict[str, list[ReviewItem]] = {}
+        for item in saved.records:
+            if item.key in keys:
+                copies.setdefault(item.key, []).append(item)
+        closed = {key: candidates for key, candidates in copies.items()
+                  if all(item.state is ReviewState.DONE for item in candidates)}
+        by_owner: dict[staff.StaffId, dict[Path, str]] = {}
+        for key, candidates in closed.items():
+            item = candidates[0]
+            member = members.by_id(item.owner)
+            if len(candidates) == 1 and member is not None and member.kind in ('producer', 'showrunner'):
+                by_owner.setdefault(item.owner, {})[source_path(item)] = key
+        completed = {links[path] for owner, links in by_owner.items()
+                     for path in saved.sources.linked_inputs(owner, links, sources)}
+        duplicates: set[staff.StaffId] = set()
+        if closed.keys() - completed and saved.current(members, zone):
+            sources.include_read(saved.sources)
+            completed.update(closed)
+            duplicates.update(closed[key][0].owner for key in completed if len(closed[key]) > 1)
+        return CompletedQuestionLinks(frozenset(completed), tuple(
+            item for item in saved.records if item.key in completed or item.owner in duplicates))
 
 
 class AllInvestigationHistory(Enum):
@@ -1233,12 +1414,15 @@ def investigation_items(members: staff.StaffSnapshot, *, owners: tuple[staff.Sta
                         continue
                     if (isinstance(sources, ReviewSourceStamps) or isinstance(history, LinkedInvestigationHistory)
                             or linked_ids is not None):
-                        with path.open(encoding='utf-8', newline='\n') as stream:
-                            header = issue_store.numbered_header_fields(issue_store.read_numbered_header(stream))
-                        number = header['id'].text
+                        try:
+                            with path.open(encoding='utf-8', newline='\n') as stream:
+                                header = issue_store.numbered_header_fields(issue_store.read_numbered_header(stream))
+                            number, state = header['id'].text, header['state'].text
+                        except (ValueError, KeyError) as error:
+                            raise investigation.InvestigationError(f'{path}: {error}') from error
                         if linked_ids is not None and number not in linked_ids[identity]:
                             continue
-                        if header['state'].text == investigation.InvestigationState.READ:
+                        if state == investigation.InvestigationState.READ:
                             if ReviewState.DONE not in states:
                                 continue
                             if (isinstance(history, LinkedInvestigationHistory)
@@ -1550,6 +1734,7 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                    owner_options: dict[staff.StaffId, str] | None = None,
                    include_registered: bool = False,
                    selection: ReviewSelection = ALL_RECORDS, zone: ZoneInfo | None = None,
+                   shown_id: ReviewShownId | AllReviewRecords = ALL_RECORDS,
                    history_scope: record_store.HistoryScope = record_store.HistoryScope.ALL) -> list[ReviewItem]:
     zone = zone or user_zone()
     found: dict[str, ReviewItem] = {}
@@ -1574,6 +1759,8 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                     scopes[owner] = owner
         for row in members.find(kind='producer'):
             _ = scopes.setdefault(row.id, row.id)
+    if isinstance(shown_id, ReviewShownId):
+        scopes = {scope: owner for scope, owner in scopes.items() if shown_id.matches_owner(owner, members)}
 
     paths_by_scope: dict[Path, list[Path | staff.StaffId]] = {}
     if own is None:
@@ -1623,7 +1810,8 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
             if not proposal_belongs_to(issue, owner, proposers[owner], members, sent=sent):
                 continue
             references[scope].setdefault(issue.path.stem, set()).add(issue.path)
-            if proposal_state(issue) in states:
+            if proposal_state(issue) in states and (not isinstance(shown_id, ReviewShownId)
+                    or (issue.value('proposal_id') or issue.path.stem).casefold() == shown_id.identity):
                 selected_issues[scope].append(issue)
 
     if own is None:
@@ -1729,12 +1917,15 @@ def efficiency_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], 
                      sources: list[Path] | None = None,
                      states: tuple[ReviewState, ...] = REVIEW_STATES,
                      owner_options: dict[staff.StaffId, str] | None = None,
+                     shown_id: ReviewShownId | AllReviewRecords = ALL_RECORDS,
                      selection: ReviewSelection = ALL_RECORDS) -> list[ReviewItem]:
     found: list[ReviewItem] = []
     ledgers = (((selection.path, selection.owner),) if isinstance(selection, ExactReviewRecord)
                else production_efficiency_ledgers(members, documents, sources))
     for path, owner in ledgers:
         if not selection.includes(path):
+            continue
+        if isinstance(shown_id, ReviewShownId) and not shown_id.matches_owner(owner, members):
             continue
         if sources is not None:
             sources.append(path)
@@ -1755,6 +1946,8 @@ def efficiency_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], 
                 reviews = efficiency_reviews.read(path, sources, skipped=skip_review)
                 for index,line in enumerate(lines):
                     identity = f'E{index+1}'
+                    if isinstance(shown_id, ReviewShownId) and identity.casefold() != shown_id.identity:
+                        continue
                     with guard_record(path, sources, entry=identity) as readable:
                         if (not readable or not selection.includes(path, f'efficiency/{path}/{index}')
                                 or EFFICIENCY_LINE.match(line) is None or identity in invalid):
@@ -2003,6 +2196,80 @@ def read(root: Path, *, members: staff.StaffSnapshot | None = None,
 def local_review_documents(members: staff.StaffSnapshot) -> tuple[Path, ...]:
     return tuple(dict.fromkeys(doc for member in members.rows if isinstance(member.doc, staff.LiveDoc)
                                if (doc := record_store.local_document(member)) is not None))
+
+
+def records_by_key(root: Path, key: str, members: staff.StaffSnapshot, *,
+                   states: tuple[ReviewState, ...] = REVIEW_STATES,
+                   kinds: tuple[ReviewType, ...] = REVIEW_TYPES) -> list[ReviewItem]:
+    """Read the copies that can match a saved Review key."""
+    zone = user_zone()
+    kind, _, value = key.partition('/')
+    owner, _, filename = value.partition('/')
+    items: list[ReviewItem] = []
+    if kind == 'question' and filename and Path(filename).name == filename:
+        questions = tuple(each for each in kinds if each in QUESTION_TYPES)
+        if not questions:
+            return []
+        items = question_items(members, (), zone=zone, states=states, kinds=questions,
+                               selected_questions={staff.StaffId(owner): {filename}})
+        return [item for item in ordered(with_later(items, zone=zone), None, zone) if item.key == key]
+    elif kind == 'investigation' and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', owner) and filename:
+        reports = tuple(each for each in kinds if each in INVESTIGATION_TYPES)
+        if reports:
+            identity = staff.StaffId(owner)
+            items = investigation_items(members, owners=(identity,), states=states, kinds=reports, zone=zone,
+                                        linked_ids={identity: {filename}})
+    elif (change := split_row_key(key)) is not None and ReviewType.CHANGE in kinds and '\\' not in change[0]:
+        path = change_review.list_file(change[0])
+        if path.is_file():
+            selection = ReviewRecordPaths({path: frozenset({key})})
+            items = change_items(root, members, zone=zone, states=states, selection=selection)
+    elif kind in ('proposal', 'efficiency') and (review_type := ReviewType(kind)) in kinds:
+        path, _, index = value.rpartition('/')
+        if kind == 'proposal':
+            path = (value.removeprefix(proposals_table.BACKLOG_KEY).split(': ', 1)[0]
+                    if value.startswith(proposals_table.BACKLOG_KEY) else value)
+        elif not index.isdecimal():
+            return []
+        if (source_path := Path(path)).is_absolute():
+            return project(root, members, (review_type,), states, None, None,
+                           ReviewRecordPaths({source_path: frozenset({key})}), zone)
+    return ordered(with_later([item for item in items if item.key == key], zone=zone), None, zone)
+
+
+def completed_records_by_shown_id(root: Path, reference: str, members: staff.StaffSnapshot,
+                                  kinds: tuple[ReviewType, ...]) -> list[ReviewItem]:
+    """Read completed records with the requested displayed ID."""
+    shown_id = ReviewShownId.parse(reference)
+    if not shown_id.identity:
+        return []
+    zone = user_zone()
+    states = (ReviewState.DONE,)
+    items: list[ReviewItem] = []
+    questions = tuple(kind for kind in kinds if kind in QUESTION_TYPES)
+    if questions and shown_id.owner:
+        items.extend(question_items(members, (), zone=zone, states=states, kinds=questions, lookup=shown_id))
+    reports = tuple(kind for kind in kinds if kind in INVESTIGATION_TYPES)
+    if reports and re.fullmatch(r'i[0-9]+', shown_id.identity):
+        owners = tuple(sorted(owner for owner in record_store.store_owners(record_store.RecordKind.INVESTIGATION)
+                              if shown_id.matches_owner(owner, members)))
+        if owners:
+            items.extend(investigation_items(members, owners=owners, states=states, kinds=reports, zone=zone,
+                                             linked_ids={owner: {shown_id.identity.upper()} for owner in owners}))
+    if ReviewType.CHANGE in kinds and re.fullmatch(r'c[0-9]+', shown_id.identity):
+        row = shown_id.identity.upper()
+        paths = source_paths(change_review.lists_directory(), change_review.PREFIX+'*.md')
+        selection = ReviewRecordPaths({path: frozenset({path.stem.removeprefix(change_review.PREFIX)+'/'+row})
+                                       for path in paths})
+        items.extend(change_items(root, members, zone=zone, states=states, selection=selection))
+    if ReviewType.PROPOSAL in kinds or ReviewType.EFFICIENCY in kinds:
+        documents = local_review_documents(members)
+        if ReviewType.PROPOSAL in kinds:
+            items.extend(proposal_items(members, documents, zone=zone, states=states, include_registered=True,
+                                        shown_id=shown_id))
+        if ReviewType.EFFICIENCY in kinds and re.fullmatch(r'e[0-9]+', shown_id.identity):
+            items.extend(efficiency_items(members, documents, zone=zone, states=states, shown_id=shown_id))
+    return items
 
 
 def project(root: Path, members: staff.StaffSnapshot, kinds: tuple[ReviewType, ...], states: tuple[ReviewState, ...],

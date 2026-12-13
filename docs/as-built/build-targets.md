@@ -49,16 +49,18 @@ A held target admits only work that its hold rules permit.
 A gate from the claude repository reads the targets in registry order.
 It omits targets with `enabled.<target>=off` and applies the fixed placement rules to the rest.
 Standalone named module tests use the same default targets as full gates.
-Direct gates can use natedev or `mac-linux`.
-The prepared gate wrappers can also use AWS when the queue grants an AWS assignment.
+Hand gate runs use the prepared copy handoff.
+The queue can place the prepared gate on natedev, `mac-linux` or AWS.
 Named module tests on `mac-linux` use `run.time_limit_seconds` for each module and the full run.
 The controller writes a gate record for a full or `--affected` guest run in the `mac-linux` folder of Buildlog.
 The record selection is `full` or `affected`, as on natedev. A named run writes no record.
 The record includes module times and Mac load at the start and end.
-A nested named gate reuses its live parent reservation on natedev.
-Copy wrappers apply this rule before target overrides.
+A nested gate reuses its parent's placement and runs one job at a time.
+On natedev, the gate checks the live parent reservation.
+In a guest, it checks the parent gate process proof.
 Promotion without tests uses natedev.
-Explicit targets take precedence over `BUILDLOG_GATE_TARGETS`, which takes precedence over the default.
+A hand test or type check uses the configured targets even when `BUILDLOG_GATE_TARGETS` is set.
+For a copy command that accepts named targets, explicit targets take precedence over `BUILDLOG_GATE_TARGETS`.
 Only a producer session can ask for named machines (List 845, List 2602). A unit asks its producer to run the command.
 A named-machine request is a `--targets` list or `BUILDLOG_GATE_TARGETS`. `verify.sh` has no flag that names a machine.
 A gate whose configuration leaves one target is sent with that target as its route. The configuration chose it, so it names no machine.
@@ -82,6 +84,7 @@ A natedev permission whose words name a reservation (reserve, hold, blocked, cla
 A machine reservation of the pinned run that fails after the `--until` time ends the permission. The run's next request gets the one-line refusal, so the run stops, and the producer gets one notice.
 The service log names the producer each time a run takes a permission.
 A direct Codex call gets no permission. A detached Codex run uses the staff row in its run record.
+The record must be in the detached runs folder of that row's open run. A worker's record can also be in the open run folder of the unit it reports to (List 2762).
 `verify.sh` asks the queue for the caller's waiting permission. No variable sets the pin. A fixture queue answers a test with the test's `FIXTURE_MACHINE_PIN`.
 A Mac pin makes a Mac-only run. A natedev pin makes a local run with the reason `producer <name>: <reason>`.
 A pin to another machine pins the movable steps to that machine.
@@ -119,8 +122,10 @@ A step that names `linux-only` is proved when an earlier lint step of its run fa
 The second proof is for every step kind: `run_step` in `verify.sh` gives each Mac step of a Linux-only package its natedev follow-up.
 An earlier step proves a fact only for its own run: the run's process (pid and start time) must be on the caller's chain.
 A natedev lint step runs as a transient user unit, `build-step-<hash of episode and attempt>.service` (List 2681).
-`invoke.sh` starts it with `systemd-run --user --pipe --wait -p RemainAfterExit=yes` when the grant names the unit.
-The unit runs the step wrapper around the granted command, and it takes the caller's environment with `-E`.
+`invoke.sh` starts it with `systemd-run --user --pipe --wait -p 'ExecStopPost=/bin/sh -c "exit 1"'` when the grant names the unit.
+The failed stop-post command keeps the ended unit loaded as failed. `RemainAfterExit=yes` keeps the unit active, and then `systemd-run --wait` never returns.
+`systemd-run` then exits 1 for each step, so `invoke.sh` reads the step status from the unit's `ExecMainCode` and `ExecMainStatus`.
+The unit runs the step wrapper around the granted command, and it takes the caller's exported variables with `-E`. `invoke.sh` reads their names with `env -0`, because the bash of `nix develop` has no `compgen`.
 At the step report, the queue reads the unit's ExecStart argv and its main exit status from the user manager, then removes the unit.
 The queue records the step only when the argv is the wrapper around the granted command and the main process exited by itself.
 The status in the caller's `finish-step` report does not count for a natedev lint step. A report from another process records nothing.
@@ -807,8 +812,8 @@ If the root has no `Cargo.toml`, Verify prints `verify.sh: <root> has no Cargo.t
 If the root has `scripts/copies/copies.py`, Verify also prints the `copies.py run` command on stderr.
 This refusal precedes environment setup and Cargo calls.
 
-A direct `gate.py --affected` call prints the `copies.py run` command with the Git worktree root and its current `HEAD`.
-The gate exits with status 1 before it requests placement.
+`gate.py --affected` submits the worktree's current `HEAD` through `copies.run_copy`.
+Commit changes before you start the gate.
 
 In a Claude session, use a detached run for the `claude_commands` affected gate.
 Set `RUN_FOLDER` as shown in [Targeted tests](merge-gate-and-test-speed.md#targeted-tests).
@@ -817,8 +822,7 @@ Run this command from the worktree root.
 ```sh
 ~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py start \
   --session-dir "${RUN_FOLDER}" --kind python-tests --label "Affected gate" -- \
-  ~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run \
-  --repo . --commit HEAD -- ./scripts/lib/py scripts/production/gate.py --affected
+  ./scripts/lib/py scripts/production/gate.py --affected
 ```
 
 Add `--module <module>` after `--affected` to select a module.

@@ -2218,9 +2218,11 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
         renewal: list[Callable[[], None]] = []
         intervals: list[float] = []
         stamps: list[float] = []
+        errors = io.StringIO()
         end = threading.Event()
         stamp = 1_700_000_000
         now = float(stamp)
+        utime = os.utime
 
         def start_thread(*, target: Callable[[], None], daemon: bool) -> Mock:
             self.assertTrue(daemon)
@@ -2228,18 +2230,24 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
 
         def wait(interval: float) -> bool:
             nonlocal now
-            if end.is_set() or intervals:
+            if end.is_set() or len(intervals) == 2:
                 return True
             intervals.append(interval)
             now += interval
             return False
 
+        def touch(path: Path, times: tuple[float, float]) -> None:
+            if len(intervals) == 1:
+                raise RuntimeError("Fixture renewal failed once.")
+            utime(path, times)
+
         def exit_during_stop(*_args: object, **_kwargs: object) -> None:
             claim_file, = moves.member_move_claim_folder().glob("native-*")
-            os.utime(claim_file, (stamp, stamp))
-            with patch.object(time, "time", side_effect=lambda: now):
-                for renew in renewal:
-                    renew()
+            utime(claim_file, (stamp, stamp))
+            renew, = renewal
+            with (patch.object(time, "time", side_effect=lambda: now), patch.object(os, "utime", new=touch),
+                  redirect_stderr(errors)):
+                renew()
             stamps.append(claim_file.stat().st_mtime)
             raise SystemExit("Fixture exit during the stop.")
 
@@ -2250,9 +2258,10 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
               self.assertRaisesRegex(SystemExit, "Fixture exit during the stop")):
             _ = fixture.move("claude2")
 
-        self.assertEqual(intervals, [10])
-        self.assertEqual(stamps, [stamp + 10])
+        self.assertEqual(intervals, [10, 10])
+        self.assertEqual(stamps, [stamp + 20])
         self.assertTrue(end.is_set())
+        self.assertIn("could not refresh the admitted move claim: Fixture renewal failed once.", errors.getvalue())
 
     def test_account_moves_race_a_new_workers_selection(self) -> None:
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
