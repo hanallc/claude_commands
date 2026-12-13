@@ -461,7 +461,6 @@ def scaler_reading(target: ScalerTarget, now: float, *, blocked_scalers: tuple[s
     A running step clears waits that can recover without a person. A stale view keeps the saved state.
     """
     from scripts.build_queue import admission_protocol, placement, queue_snapshot
-    from scripts.build_queue.memory_feed import candidate_reason_words
 
     try:
         published = queue_snapshot.read_view_snapshot(store.root() / "admission")
@@ -498,7 +497,7 @@ def scaler_reading(target: ScalerTarget, now: float, *, blocked_scalers: tuple[s
             reason = state.reason if not isinstance(state, placement.AllowedHost) else ""
             off = reason in ("off", placement.PLACEMENT_REASON_TEXT["off"],
                              placement.LANE_CLOSED) or placement.CLOUD_GATE_OFF_REASON in reason
-            words = candidate_reason_words(reason)
+            words = placement.candidate_reason_words(reason)
             limit = any(value in words.casefold() for value in ("daily limit", "daily spending limit", "retry limit"))
             immediate = not backup_ready and (off or limit)
             if off and backup_ready or running and not immediate:
