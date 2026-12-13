@@ -6755,6 +6755,30 @@ class ReplyPublicationTests(unittest.TestCase):
                 _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
 
 
+    def test_a_new_reply_encodes_only_its_own_ledger_entry(self) -> None:
+        """builds, Dec 13: the live ledger held 2,581 replies (1.75 MB), and each new reply encoded all of them again."""
+        with AdmissionFixture() as fixture:
+            server = fixture.server
+            for index in range(3):
+                server.ledger[f"fixture-{index}"] = service.ReplayEntry(wire.Ok(), fixture.clock.now())
+            server.persist()
+            encode = wire.encode_record
+            seen: list[object] = []
+
+            def observe(value: object) -> str:
+                seen.append(value)
+                return encode(value)
+
+            added = service.ReplayEntry(wire.Ok(), fixture.clock.now())
+            server.ledger["fixture-new"] = added
+            with mock.patch.object(wire, "encode_record", side_effect=observe):
+                server.persist()
+            self.assertEqual([value for value in seen if isinstance(value, service.ReplayEntry)], [added])
+            self.assertFalse([value for value in seen if isinstance(value, dict) and "fixture-new" in value])
+            saved = cast(dict[str, dict[str, object]], json.loads((fixture.state_dir / "state.json").read_text()))
+            self.assertEqual(saved["ledger"], json.loads(encode(dict(server.ledger))))
+
+
 class RunnerAuthorizationTests(unittest.TestCase):
     def test_imported_mutations_validate_shared_state_and_each_reservation_path(self) -> None:
         operations = ("construction", "restart", "registration", "persist", "admission", "cancellation", "release", "token return",
