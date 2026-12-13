@@ -63,6 +63,7 @@ HASHED_DIRS = (".fingerprint", "build", "deps", "examples")
 INCREMENTAL_DIR = "incremental"
 DAY_SECONDS = 86_400
 NANOSECONDS_PER_SECOND = 1_000_000_000
+BIRTH_TIME_BATCH_BYTES = 64 * 1024
 
 
 class SweepFailureKind(Enum):
@@ -761,10 +762,10 @@ def form_folder_use(path: Path, guard: removal_guard.RemovalGuard,
         paths = tmp_sweep.removal_process_paths(str(root))
         if reason := _process_scan_keep_reason(_build_process_scan_verdict(paths), (root,)):
             return reason
-        assert isinstance(paths, tmp_sweep.ProcessUsesKnown)
-        for name, pid, how in paths.paths:
-            if Path(name).is_relative_to(root) and (pid != os.getpid() or how == tmp_sweep.WORKS_IN):
-                return f"pid {pid} {how} {name}"
+        if isinstance(paths, tmp_sweep.ProcessUsesKnown):
+            for name, pid, how in paths.paths:
+                if Path(name).is_relative_to(root) and (pid != os.getpid() or how == tmp_sweep.WORKS_IN):
+                    return f"pid {pid} {how} {name}"
     if use := (read_linux_uses([target]) if uses is None else uses).get(target):
         return f"pid {use.pid} {use.how}"
     return ""
@@ -1131,32 +1132,65 @@ class FolderTimeUnavailable(Enum):
     UNREADABLE = "unreadable"
 
 
-def _folder_creation_times(paths: Collection[Path]) -> dict[Path, int | FolderTimeUnavailable]:
-    """Read birth times in one call. Use ctime where birth time is unavailable."""
+def _confirmed_absent(path: Path) -> bool:
+    try:
+        _ = path.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
+def _birth_time_batches(paths: Collection[Path], budget: int) -> Iterator[list[str]]:
+    batch: list[str] = []
+    remaining = budget
+    for path in paths:
+        # Count the encoded argument, its terminator, and its pointer.
+        size = len(os.fsencode(path)) + 9
+        if size > budget:
+            continue
+        if size > remaining:
+            yield batch
+            batch = []
+            remaining = budget
+        batch.append(str(path))
+        remaining -= size
+    if batch:
+        yield batch
+
+
+def _read_folder_birth_times(batch: list[str], env: dict[str, str]) -> Iterator[tuple[Path, int]]:
     try:
         result = subprocess.run(
-            ["stat", r"--printf=%n\0%.9W %.9Z\0", "--", *map(str, paths)],
-            env={**os.environ, "LC_ALL": "C"}, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
+            ["stat", r"--printf=%n\0%.9W\0", "--", *batch],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
         )
-        fields = result.stdout.split(b"\0")[:-1]
     except (OSError, subprocess.SubprocessError):
-        fields = []
-    times: dict[Path, int | FolderTimeUnavailable] = {}
-    for name, timestamps in zip(fields[::2], fields[1::2]):
+        return
+    fields = result.stdout.split(b"\0")[:-1]
+    for name, timestamp in zip(fields[::2], fields[1::2]):
         try:
-            birth, change = (int(value.replace(b".", b"")) for value in timestamps.split())
+            seconds, fraction = timestamp.split(b".")
+            birth = int(seconds) * NANOSECONDS_PER_SECOND + int(fraction)
         except ValueError:
             continue
-        times[Path(os.fsdecode(name))] = birth if birth > 0 else change
+        if len(fraction) == 9 and birth > 0:
+            yield Path(os.fsdecode(name)), birth
+
+
+def _folder_birth_times(paths: Collection[Path]) -> dict[Path, int | FolderTimeUnavailable]:
+    """Read birth times in batches within the command argument limit."""
+    env = {**os.environ, "LC_ALL": "C"}
+    env_bytes = sum(len(os.fsencode(key)) + len(os.fsencode(value)) + 10 for key, value in env.items())
+    # Reserve space for the command, its fixed arguments, and the executable path.
+    budget = min(BIRTH_TIME_BATCH_BYTES, os.sysconf("SC_ARG_MAX") - env_bytes - 4096)
+    times: dict[Path, int | FolderTimeUnavailable] = {}
+    for batch in _birth_time_batches(paths, budget):
+        times.update(_read_folder_birth_times(batch, env))
     for path in paths:
-        if path in times:
-            continue
-        try:
-            times[path] = path.stat().st_ctime_ns
-        except FileNotFoundError:
-            times[path] = FolderTimeUnavailable.ABSENT
-        except OSError:
-            times[path] = FolderTimeUnavailable.UNREADABLE
+        if path not in times:
+            times[path] = FolderTimeUnavailable.ABSENT if _confirmed_absent(path) else FolderTimeUnavailable.UNREADABLE
     return times
 
 
@@ -1177,7 +1211,7 @@ class KeepNewerThan:
 
     def kept_paths(self, paths: Collection[Path]) -> tuple[Path, ...]:
         return tuple(
-            path for path, created in _folder_creation_times(paths).items()
+            path for path, created in _folder_birth_times(paths).items()
             if created is FolderTimeUnavailable.UNREADABLE
             or (isinstance(created, int) and created <= self.latest_start_ns)
         )
@@ -1186,8 +1220,14 @@ class KeepNewerThan:
 type BuildScanVerdict = ScanPermits | KeepAll | KeepNewerThan
 
 
+def _process_scan_kept_paths(verdict: KeepAll | KeepNewerThan, paths: Collection[Path]) -> tuple[Path, ...]:
+    if isinstance(verdict, KeepAll):
+        return tuple(path for path in paths if not _confirmed_absent(path))
+    return verdict.kept_paths(paths)
+
+
 def _process_scan_keep_reason(verdict: BuildScanVerdict, paths: Collection[Path]) -> str:
-    if isinstance(verdict, KeepAll) or (isinstance(verdict, KeepNewerThan) and verdict.kept_paths(paths)):
+    if not isinstance(verdict, ScanPermits) and _process_scan_kept_paths(verdict, paths):
         return removal_guard.single_line(verdict.reason)
     return ""
 
@@ -1284,7 +1324,8 @@ def copy_removal_use(paths: tuple[Path, ...], root: Path, held: ExitStack, ignor
     )
     if reason := _process_scan_keep_reason(_build_process_scan_verdict(uses), paths):
         return reason
-    assert isinstance(uses, tmp_sweep.ProcessUsesKnown)
+    if not isinstance(uses, tmp_sweep.ProcessUsesKnown):
+        return ""
     for name, pid, how in uses.paths:
         if any(Path(name).is_relative_to(path) for path in paths):
             return f"pid {pid} {how} {name}"
@@ -1354,14 +1395,17 @@ def unprotected_output_folders(paths: tuple[Path, ...], root: Path, *,
 
     uses = tmp_sweep.removal_process_paths(str(root) + os.sep, read_runner_uses=read_runner_uses)
     verdict = _build_process_scan_verdict(uses)
-    if isinstance(verdict, KeepAll):
-        print(f"kept, not listed: {root} ({removal_guard.single_line(verdict.reason)})", file=sys.stderr)
-        return ()
-    if isinstance(verdict, KeepNewerThan):
+    if not isinstance(verdict, ScanPermits):
         reason = removal_guard.single_line(verdict.reason)
-        for location in verdict.kept_paths(candidates.keys()):
-            print(f"kept, not listed: {candidates.pop(location)} ({reason})", file=sys.stderr)
-    assert isinstance(uses, tmp_sweep.ProcessUsesKnown)
+        kept = _process_scan_kept_paths(verdict, candidates.keys())
+        if kept and isinstance(verdict, KeepAll):
+            print(f"kept, not listed: {root} ({reason})", file=sys.stderr)
+        for location in kept:
+            path = candidates.pop(location)
+            if isinstance(verdict, KeepNewerThan):
+                print(f"kept, not listed: {path} ({reason})", file=sys.stderr)
+    if not isinstance(uses, tmp_sweep.ProcessUsesKnown):
+        return tuple(candidates.values())
     for name, pid, how in uses.paths:
         location = Path(name)
         for parent in (location, *location.parents):

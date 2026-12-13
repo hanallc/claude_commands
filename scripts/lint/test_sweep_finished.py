@@ -216,10 +216,8 @@ class FinishedFolderTests(unittest.TestCase):
 
         def read(args: Sequence[str] | str, **_options: object) -> object:
             if not isinstance(args, str) and args[0] == "stat":
-                if args[1] == "--printf=%.9W":
-                    return subprocess.CompletedProcess(args, 0, timestamps[args[-1]], "")
                 data = b"".join(
-                    os.fsencode(path) + b"\0" + f"{timestamps[path]} {timestamps[path]}\0".encode()
+                    os.fsencode(path) + b"\0" + f"{timestamps[path]}\0".encode()
                     for path in args[3:]
                 )
                 return subprocess.CompletedProcess(args, 0, data)
@@ -254,6 +252,47 @@ class FinishedFolderTests(unittest.TestCase):
                         self.assertEqual(reason, "")
                     self.assertEqual(folder.is_dir(), keep)
         self.assertTrue(older.is_dir())
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
+    def test_failed_birth_time_reads_keep_the_same_folder_in_both_checks(self) -> None:
+        folder = self.finished_output_for_removal()
+        newer = output(self.build, "newer")
+        second = 1_700_000_000
+        process = self.kernel_hidden_process(folder, started_at=second)
+        budget = max(len(os.fsencode(path)) + 9 for path in (folder, newer))
+
+        for case in ("batch read failed", "birth time missing", "split batch"):
+            with self.subTest(case=case):
+                def read(args: Sequence[str] | str, **_options: object) -> object:
+                    if isinstance(args, str) or args[0] != "stat":
+                        return cast(object, mock.DEFAULT)
+                    paths = args[3:]
+                    if len(paths) > 1 and case != "birth time missing":
+                        raise OSError(errno.E2BIG, "fixture argument limit")
+                    data = b""
+                    for path in paths:
+                        birth = second + 60 if path == str(newer) else second - 60
+                        if case == "birth time missing":
+                            birth = 0
+                        timestamp = f"{birth}.000000000"
+                        if "%.9Z" in args[1]:
+                            timestamp += f" {second + 60}.000000000"
+                        data += os.fsencode(path) + b"\0" + timestamp.encode() + b"\0"
+                    return subprocess.CompletedProcess(args, 0, data)
+
+                with (self.unreadable_cwd(process), mock.patch.object(os, "kill", return_value=None),
+                      mock.patch.object(subprocess, "run", wraps=subprocess.run, side_effect=read),
+                      mock.patch.object(finished_output, "BIRTH_TIME_BATCH_BYTES",
+                                        budget if case == "split batch" else 64 * 1024, create=True),
+                      redirect_stderr(errors := io.StringIO())):
+                    self.assessed.clear()
+                    _ = self.sweep()
+                    reason = finished_worktrees.remove_output(folder)
+                expected = [(newer, finished_output.FINISHED_REASON)] if case == "split batch" else []
+                self.assertEqual(self.assessed, expected)
+                self.assertIn("pid 17 (fixture-capable)", reason)
+                self.assertIn(f"kept, not listed: {folder} ({reason})", errors.getvalue())
+                self.assertTrue(folder.is_dir())
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
     def test_sweep_and_removal_allow_a_folder_after_the_hidden_process_exits(self) -> None:
@@ -1288,18 +1327,33 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertNotIn('"copy release"', self.records())
 
     def test_saved_removal_resumes_after_a_stopped_delete(self) -> None:
-        path = self.idle_copy(1)
-        stage = interrupt_copy_after_staging(path)
-        # A delete that stopped in the middle leaves the staged checkout with deleted files.
-        (stage / "source.txt").unlink()
-        with mock.patch.object(sweep, "send_sweep_keep") as send:
-            status, printed = self.run_sweep("remove")
-        self.assertEqual(status, 0, printed)
-        self.assertNotIn(f"kept {str(path)!r}", printed)
-        self.assertIn(f"removed numbered copy {str(path)!r}\n", printed)
-        self.assertFalse(stage.exists())
-        send.assert_not_called()
-        self.assertIn('"copy release"', self.records())
+        cases = ["partial stage"]
+        if sys.platform == "linux":
+            cases.extend(("stage newer than hidden process", "absent stage with unreadable start"))
+        for number, case in enumerate(cases, start=1):
+            with self.subTest(case=case):
+                path = self.idle_copy(number)
+                record = build_folders.numbered_copy_record(path)
+                assert isinstance(record, build_folders.NumberedCopySource)
+                stage = interrupt_copy_after_staging(path)
+                self.assertFalse(path.exists())
+                scan: AbstractContextManager[object] = nullcontext()
+                if case == "partial stage":
+                    (stage / "source.txt").unlink()
+                elif case == "stage newer than hidden process":
+                    scan = self.hidden_process_scan(int(self.now) - 60)
+                else:
+                    shutil.rmtree(stage)
+                    scan = self.hidden_process_scan(None)
+                with scan, mock.patch.object(sweep, "send_sweep_keep") as send:
+                    status, printed = self.run_sweep("remove")
+                self.assertEqual(status, 0, printed)
+                self.assertNotIn(f"kept {str(path)!r}", printed)
+                self.assertIn(f"removed numbered copy {str(path)!r}\n", printed)
+                self.assertFalse(stage.exists())
+                self.assertFalse(record.git_directory.exists())
+                send.assert_not_called()
+                self.assertIn('"copy release"', self.records())
 
     def test_saved_removal_keeps_a_staged_checkout_with_a_live_process(self) -> None:
         path = self.idle_copy(1)
@@ -1311,15 +1365,16 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertIn(f"kept {str(path)!r}: a process works in the checkout", printed)
         self.assertTrue(stage.is_dir())
 
-    def hidden_process_scan(self, started_at: int) -> ExitStack:
+    def hidden_process_scan(self, started_at: int | None) -> ExitStack:
         proc = self.root / "proc"
-        proc.mkdir()
-        _ = (proc / "stat").write_text(f"btime {started_at}\n")
+        proc.mkdir(exist_ok=True)
+        _ = (proc / "stat").write_text(f"btime {started_at if started_at is not None else int(self.now)}\n")
         uses = tmp_sweep.ProcessUsesKnown([], kernel_hidden=(tmp_sweep.KernelHiddenProcess(17, "fixture-capable"),))
         stack = ExitStack()
         _ = stack.enter_context(mock.patch.object(tmp_sweep, "PROC_DIR", str(proc)))
         _ = stack.enter_context(mock.patch.object(tmp_sweep, "linux_process_stat",
-                                                  return_value=tmp_sweep.LinuxProcessStat("S", 1, 0)))
+                                                  return_value=tmp_sweep.LinuxProcessStat("S", 1, 0),
+                                                  side_effect=PermissionError if started_at is None else None))
         _ = stack.enter_context(mock.patch.object(tmp_sweep, "removal_process_paths", return_value=uses))
         return stack
 
@@ -1336,17 +1391,6 @@ class FinishedNumberedCopyTests(unittest.TestCase):
                 _ = build_copies.remove_numbered_copy(path)
             self.assertIn(refusal, str(error.exception))
         self.assertTrue(path.is_dir())
-
-    @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
-    def test_a_hidden_process_from_before_the_stage_allows_saved_copy_removal(self) -> None:
-        path = self.idle_copy(1)
-        stage = interrupt_copy_after_staging(path)
-        self.assertFalse(path.exists())
-        with self.hidden_process_scan(int(self.now) - 60):
-            status, printed = self.run_sweep("remove")
-        self.assertEqual(status, 0, printed)
-        self.assertIn(f"removed numbered copy {str(path)!r}\n", printed)
-        self.assertFalse(stage.exists())
 
     def test_saved_removal_with_no_started_delete_keeps_the_git_checks(self) -> None:
         # The hand command and the unit release save a removal with no Git check.
