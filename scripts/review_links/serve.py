@@ -6006,6 +6006,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.question_recovery: threading.Thread | None = None
         self.image_answer_recovery: threading.Thread | None = None
         self.image_answer_retries: dict[tuple[str, str], images.FeedbackRetry] = {}
+        self.image_answer_maintenance: image_store.AnswerMaintenance = image_store.AnswerMaintenance()
         self.alert_recovery: threading.Thread | None = None
         self.refusal_index_recovery: threading.Thread | None = None
         self.next_code_check: float = time.monotonic() + settings.number("code_check_seconds")
@@ -6028,6 +6029,10 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self._image_requests_started: deque[str] = deque(maxlen=256)
         with self.list_store_access(wait=True):
             self.send_holds.recover()
+            try:
+                _ = self.image_answer_maintenance.refresh(images.images_root(self.root))
+            except (OSError, ValueError) as error:
+                print(f"review-links Mockups feedback: {error}", file=sys.stderr)
         if mode is ServerMode.LIST_FIXTURE:
             return
         self.expire_review_attempts(settings)
@@ -6560,7 +6565,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 self.refusal_index_recovery.start()
             if self.image_answer_recovery is None or not self.image_answer_recovery.is_alive():
                 self.image_answer_recovery = threading.Thread(
-                    target=images.recover_answers, args=(self.root, self.image_answer_retries), daemon=True)
+                    target=images.recover_answers,
+                    args=(self.root, self.image_answer_retries, self.image_answer_maintenance), daemon=True)
                 self.image_answer_recovery.start()
             stamps = loaded_module_stamps()
             for path, stamp in stamps.items():
