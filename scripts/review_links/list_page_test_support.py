@@ -2321,6 +2321,7 @@ window.fixtureRefreshList=async()=>{
         # Item 753: only a record from before the type field has no type.
         path = the_list.folder(MORTY.id) / f"{item.id}.md"
         _ = path.write_text(re.sub(r"^item_type: .*\n", "", path.read_text(), count=1, flags=re.MULTILINE))
+        the_list.publish_list_replacements((path,))
         return the_list.load(MORTY.id, item.id)
 
     def fixture_items(self) -> list[the_list.ListItem]:
