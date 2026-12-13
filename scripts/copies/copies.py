@@ -2154,6 +2154,7 @@ def _command_copy(
     release_source: Callable[[Path], None] | None = None,
     hold_command: bool = False,
     assignments: Mapping[str, str] | None = None,
+    no_handoff: bool = False,
 ) -> Generator[AdmittedCommandCopy | DirectCommandCopy]:
     """Hold the copy and any first-step admission through the caller scope."""
     from scripts.build_queue import admission_client, admission_records, first_step
@@ -2180,8 +2181,8 @@ def _command_copy(
                     source = scope.enter_context(requested_source(source, policy, merge, validate=check_source))
                     policy = CommittedSource(commit_at(source, "HEAD"))
                     merge = NO_MERGE
-                admission = first_step.admitted_run(command, source, targets=gate_targets,
-                                                    place_unnamed_gate=place_unnamed_gate, replaces=replaces)
+                admission = first_step.admitted_run(command, source, targets=gate_targets, place_unnamed_gate=place_unnamed_gate,
+                                                    replaces=replaces, no_handoff=no_handoff)
                 if not isinstance(verify_command(command), VerifyCommand):
                     plan = admission_client.caller_step_plan()
                     if isinstance(plan, admission_records.NoStepPlan):
@@ -4908,7 +4909,8 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
             source_arguments = [part.replace("{tree}", str(source)) for part in command]
             with gate_target_environment(assignments):
                 targets = first_step.gate_targets(source_arguments, source, args.targets)
-                if targets.names and not first_step.canonical_gate_command(source_arguments, source):
+                no_handoff = bool(targets.names) and not first_step.canonical_gate_command(source_arguments, source)
+                if no_handoff:
                     from scripts.build_targets.gate_targets import aws_first_holds
 
                     direct = first_step.direct_gate_targets(targets.names)
@@ -4922,7 +4924,7 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
                         raise CopyError(reason.capitalize())
                     targets = targets.restrict(direct, reason)
             prepared = scope.enter_context(_command_copy(owner, source, policy, command, merge=merge,
-                                                         gate_targets=targets, check_source=check_source,
+                                                         gate_targets=targets, no_handoff=no_handoff, check_source=check_source,
                                                          replaces=replaces, release_source=release_source,
                                                          hold_command=True, assignments=assignments))
             tree = prepared.tree

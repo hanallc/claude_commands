@@ -998,6 +998,8 @@ class RunCopyTests(unittest.TestCase):
                 prepare.assert_called_once()
                 targets = cast(placement.GateTargets, prepare.call_args.kwargs["gate_targets"])
                 self.assertEqual(targets.names, expected)
+                # Only a gate outside the copy has no prepared handoff; its request says so (L2760 C2).
+                self.assertEqual(prepare.call_args.kwargs["no_handoff"], script == "gate.py")
             else:
                 self.assertIn("A gate outside the copy requires natedev or mac-linux", errors.getvalue())
                 self.assertNotEqual(status, 0)

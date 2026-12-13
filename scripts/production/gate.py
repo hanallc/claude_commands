@@ -4832,7 +4832,7 @@ def gate_suite_target(args: GateArguments, source: Path, target: GateTarget) -> 
         return
     with gate_cleanup_scope() as cleanup:
         _ = cleanup.enter_context(admission_client.declared_step(admission_records.StepPlan(1, 1)))
-        admitted = cleanup.enter_context(first_step.admitted_run(args.command, source, targets=targets))
+        admitted = cleanup.enter_context(first_step.admitted_run(args.command, source, targets=targets, no_handoff=True))
         grant = admitted.grant
         if not isinstance(grant, first_step.GatePlacement):
             raise GateAssignmentRefused("The queue returned no gate placement")

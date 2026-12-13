@@ -24,6 +24,8 @@ TARGET_NOT_CONFIGURED = "the target is not configured"
 # List 2521: natedev and Mac Linux take Claude gates only while AWS is off. nate rejected the short form (Dec 9 15:30),
 # so the wait note keeps the text it had before the per-pass rule.
 AWS_FIRST_REASON = "AWS is on; natedev and Mac Linux take Claude gates only while AWS is off"
+# gate.py and copies.py send the no-handoff fact for a gate without a prepared handoff (L2760 C2).
+NO_HANDOFF_REASON = "a gate without a prepared handoff runs only on natedev or mac-linux"
 
 
 SSH_CONNECT_TIMEOUT_SECONDS = 8
@@ -232,6 +234,7 @@ def queue_gate_request(request: wire.PlacementRequest) -> wire.PlacementRequest 
     The asked field gives the caller's own targets. With none, the queue reads the enabled targets.
     The aws_only pin keeps only AWS. A local-only gate keeps natedev with the exclusions that its client sent.
     A gate under its parent's reservation keeps no target, as its client sent it.
+    A no-handoff gate keeps only natedev and mac-linux, because only they run a gate without a prepared handoff.
     """
     targets, constraints, identity = request.identity.gate_targets, request.constraints, request.identity
     if targets is None or isinstance(identity.reservation, wire.ParentReservation):
@@ -249,6 +252,11 @@ def queue_gate_request(request: wire.PlacementRequest) -> wire.PlacementRequest 
         if isinstance(eligible, NoEnabledTarget):
             return eligible.reason
         selected = eligible
+    if "no-handoff" in identity.facts:
+        direct = tuple(name for name in selected.names if gate_target_kind(name) in ("natedev", "mac-linux"))
+        if not direct:
+            return NO_HANDOFF_REASON.capitalize()
+        selected = selected.restrict(direct, NO_HANDOFF_REASON)
     if constraints.aws_only.pinned:
         pinned = aws_only_targets(selected, constraints.aws_only)
         if isinstance(pinned, str):
