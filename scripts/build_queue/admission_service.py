@@ -3578,6 +3578,8 @@ class AdmissionServer:
         self._persisted_state_prefix: str = ""
         self._guest_reconcile_starts_pending: bool = False
         self.durable_encodings: dict[tuple[str, str], DurableRecordEncoding] = {}
+        # Each replay ledger keeps the encoding of each entry, so a new reply encodes one entry, not the whole ledger.
+        self.replay_entry_encodings: dict[str, dict[str, tuple[ReplayEntry, str]]] = {}
         self.published: PublishedReplies | NoPass = NoPass()
         self.system_reader: SystemReader | NoSystemReader = NoSystemReader()
         self.trace_policy: memory_trace.MemoryTracePolicy | memory_trace.TracesOff = trace_policy
@@ -3934,7 +3936,7 @@ class AdmissionServer:
                 previous = self.durable_encodings.get((member.name, ""))
                 if previous is None or previous.value != value.revision:
                     changed = True
-                    previous = DurableRecordEncoding(value.revision, wire.encode_record(dict(value)), "")
+                    previous = DurableRecordEncoding(value.revision, self._encoded_replay_ledger(member.name, value), "")
                 encodings[member.name, ""] = previous
                 encoded_value = previous.encoded
             elif isinstance(value, dict):
@@ -3957,6 +3959,17 @@ class AdmissionServer:
         self.durable_encodings = encodings
         self._submit_source_alert_jobs()
         self._drain_lifecycle()
+
+    def _encoded_replay_ledger(self, name: str, ledger: ReplayLedger) -> str:
+        """Encode a replay ledger as wire.encode_record does, and encode again only the entries that changed."""
+        saved = self.replay_entry_encodings.get(name, {})
+        current: dict[str, tuple[ReplayEntry, str]] = {}
+        for key, entry in ledger.items():
+            kept = saved.get(key)
+            current[key] = (kept if kept is not None and kept[0] is entry
+                            else (entry, json.dumps(key, ensure_ascii=False) + ":" + wire.encode_record(entry)))
+        self.replay_entry_encodings[name] = current
+        return "{" + ",".join(text for _, text in current.values()) + "}"
 
     def _write_service_state(self, prefix: str) -> bool:
         """Write the queue snapshot and reconcile times under the state write lock."""
