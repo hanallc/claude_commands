@@ -6402,6 +6402,15 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
             evidence_key = fixture.server.host_evidence_key(request, assignment.destination)
 
             class FirstProbeWorker(service.HostEvidenceWorker):
+                # A probe call past its limit ends as unreachable. The hang guard limit keeps this probe blocked until finish.
+                def __init__(self, key: placement.HostEvidenceKey,
+                             probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence],
+                             clock: service.Clock, wake: int, interval: float, *, timeout: float,
+                             launch_gate: offload.CaptureLaunchGate | None = None) -> None:
+                    del timeout
+                    super().__init__(key, probe, clock, wake, interval, timeout=TEST_HANG_GUARD_SECS,
+                                     launch_gate=launch_gate)
+
                 @override
                 def _probe(self, key: placement.HostEvidenceKey, subscription: object) -> bool:
                     if key == evidence_key and entered.is_set():
