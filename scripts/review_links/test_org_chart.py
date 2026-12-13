@@ -185,7 +185,8 @@ class OrgChartTests(ListPageFixture):
 
     def test_list_read_routes_skip_large_unneeded_sections(self) -> None:
         large = self.item("A large List item", ALPHA)
-        _ = the_list.update(MORTY.id, large.id, {"evidence": "é" * 600_000}, source=MORTY.name)
+        _ = the_list.update(MORTY.id, large.id, {"evidence": "é" * 600_000, "description": "x" * 600_000},
+                            source=MORTY.name)
         legacy = self.item("A large legacy List item", ALPHA)
         _ = the_list.update(MORTY.id, legacy.id, {"evidence": "a" * 1_100_000}, source=MORTY.name)
         _ = the_list.start_item(MORTY.id, legacy.id, {}, source=MORTY.name)
@@ -204,11 +205,12 @@ class OrgChartTests(ListPageFixture):
             _ = the_list.file_exchanges(source, (replace(exchange, source_key=park_key),), exchange.question,
                                         linked=replace(destination, number=parked.number),
                                         owner=ALPHA.id, members=staff.snapshot())
-        closed = self.item("A small Closed item", ALPHA)
-        _ = the_list.update(MORTY.id, closed.id, {"related_to": (large.number,)}, source=MORTY.name)
+        closed = self.item("A large Closed item", ALPHA)
+        _ = the_list.update(MORTY.id, closed.id, {"related_to": (large.number,), "evidence": "z" * 600_000},
+                            source=MORTY.name)
         _ = the_list.close(MORTY.id, closed.id, "The checks passed.", source="nate")
         damaged = self.item("A damaged item", BETA)
-        unclosed = self.item("An item with an unclosed header", BETA)
+        empty_log = self.item("An item with an empty log", BETA)
         folder = the_list.folder(MORTY.id)
         parked_path = folder / f"{parked.id}.md"
         receipt = the_list.PageRequest("parked", "park", "Wait for delivery.", parked_until=the_list.ParkUntilDelivered.DELIVERED)
@@ -216,19 +218,25 @@ class OrgChartTests(ListPageFixture):
         _ = parked_path.write_text(saved.rstrip("\n") + "\n- " + json.dumps({
             "time": NOW.isoformat(), "source": the_list.PAGE_SOURCE, "receipt": the_list.request_fields(receipt)}))
         legacy_path = folder / f"{legacy.id}.md"
-        _ = legacy_path.write_text(legacy_path.read_text().replace('state: "Working"', 'state: "Waiting for nate"', 1))
+        legacy_text = legacy_path.read_text().replace('state: "Working"', 'state: "Answered"', 1)
+        _ = legacy_path.write_text(legacy_text.rstrip("\n") + "\n- " + json.dumps({
+            "time": NOW.isoformat(), "source": MORTY.name, "note": "Long legacy log. " * 60_000}))
         question_path = folder / f"{identity}.md"
         header, _, body = question_path.read_text().partition("\n---\n\n")
         header = re.sub(r'^evidence_length: "\d+"$', 'evidence_length: "550000"', header, flags=re.M)
-        _ = question_path.write_text(header + "\n---\n\n" + body.replace(
-            "\n\n## Evidence\n\n", "\n\n## Evidence\n\n" + "é" * 550_000, 1))
+        question_text = header + "\n---\n\n" + body.replace(
+            "\n\n## Evidence\n\n", "\n\n## Evidence\n\n" + "é" * 550_000, 1)
+        _ = question_path.write_text(question_text.rstrip("\n") + "\n- " + json.dumps({
+            "time": NOW.isoformat(), "source": MORTY.name, "note": "Long Question log. " * 60_000}))
         damaged_path = folder / f"{damaged.id}.md"
-        _ = damaged_path.write_text(damaged_path.read_text().replace("## Next step", "## Missing", 1))
-        unclosed_path = folder / f"{unclosed.id}.md"
-        _ = unclosed_path.write_text(unclosed_path.read_text().replace("\n---\n\n", "\n", 1) + "x" * 1_100_000)
+        saved_damaged = damaged_path.read_text()
+        _ = damaged_path.write_text(saved_damaged.replace("## Evidence", "## Missing", 1))
+        empty_log_path = folder / f"{empty_log.id}.md"
+        saved_log = empty_log_path.read_text()
+        _ = empty_log_path.write_text(saved_log.split("\n\n## Log\n\n", 1)[0] + "\n\n## Log\n\n")
         root = self.root / "reviews"
 
-        guarded = {folder / f"{item}.md" for item in (legacy.id, large.id, identity, unclosed.id)}
+        guarded = {folder / f"{item}.md" for item in (legacy.id, large.id, identity, closed.id, damaged.id, empty_log.id)}
         reads: Counter[Path] = Counter()
         limit = 64 * 1024
         open_path = Path.open
@@ -259,15 +267,17 @@ class OrgChartTests(ListPageFixture):
               patch.object(serve, "loaded_module_stamps", return_value={}),
               patch.object(studio_cache.StudioPageCache, "start"),
               started_review_server(("127.0.0.1", 0), root) as server):
-            def request(path: str, *, body: str = "") -> bytes:
+            def request(path: str, *, body: str = "", legacy_refresh: bool = False, status: int = 200) -> bytes:
                 reads.clear()
                 with closing(HTTPConnection("127.0.0.1", server.server_port, timeout=10)) as connection:
-                    connection.request("POST" if body else "GET", path, body, headers={
-                        "Content-Type": "application/x-www-form-urlencoded"} if body else {})
+                    headers = {"Content-Type": "application/x-www-form-urlencoded"} if body else {}
+                    if legacy_refresh:
+                        headers["Accept"] = "*/*"
+                    connection.request("POST" if body else "GET", path, body, headers=headers)
                     reply = connection.getresponse()
                     result = reply.read()
-                self.assertLessEqual(max(reads.values(), default=0), limit, reads)
-                self.assertEqual(reply.status, 200, result)
+                self.assertEqual(reply.status, status, result)
+                self.assertFalse(any(reads.values()), reads)
                 return result
 
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
@@ -283,7 +293,7 @@ class OrgChartTests(ListPageFixture):
                             if person:
                                 self.assertIn(f'data-org-row="{large.id}"'.encode(), html)
                                 self.assertIn(f'data-org-row="{legacy.id}"'.encode(), html)
-                                self.assertIn(b"Needs me", html)
+                                self.assertIn(b"New answer", html)
                                 signed = re.search(
                                     rf'data-org-row="{large.id}"[^>]* data-request="([^"]+)" data-token="([^"]+)"',
                                     html.decode())
@@ -299,12 +309,23 @@ class OrgChartTests(ListPageFixture):
                         html = request("/console/studio.html?closed-rows=1")
                         self.assertIn(f'data-key="{MORTY.id}/{closed.id}"'.encode(), html)
                         self.assertNotIn(f'data-key="{MORTY.id}/{large.id}"'.encode(), html)
+                    with self.subTest(route="incomplete delivered"):
+                        html = request(serve.LEGACY_DELIVERED_PATH, legacy_refresh=True, status=503)
+                        self.assertNotIn(b"data-script-version", html)
+                _ = damaged_path.write_text(saved_damaged)
+                _ = empty_log_path.write_text(saved_log)
+                the_list.refresh_list_projections()
+                with patch.object(Path, "open", counted_open):
+                    html = request(serve.LEGACY_DELIVERED_PATH, legacy_refresh=True)
+                    self.assertIn(f'data-delivered-key="{MORTY.id}/{large.id}"'.encode(), html)
+                    self.assertIn(f'data-delivered-key="{MORTY.id}/{closed.id}"'.encode(), html)
                 saved = question_path.read_text()
                 saved = re.sub(r'^state: "[^"]+"$', 'state: "Closed"', saved, count=1, flags=re.M)
                 saved = saved.replace('closed: ""', f'closed: "{NOW.isoformat()}"', 1)
                 saved = re.sub(r'^unread_since: "[^"]+"$', 'unread_since: ""', saved, count=1, flags=re.M)
                 saved = saved.replace('closing_words: ""', 'closing_words: "The checks passed."', 1)
                 _ = question_path.write_text(saved)
+                the_list.refresh_list_projections()
                 with (patch.object(server, "news_items", console.NewsItemCache(root)),
                       patch.object(Path, "open", counted_open)):
                     _ = request("/console/news", body="open=studio")
@@ -317,6 +338,14 @@ class OrgChartTests(ListPageFixture):
             finally:
                 server.shutdown()
                 thread.join(10)
+
+    def test_closed_projection_keeps_a_row_with_no_unread_linked_change_reply(self) -> None:
+        item = self.item("Show the Closed row", ALPHA)
+        _, _, status = self.linked_change_records(item)
+        _ = the_list.close(MORTY.id, item.id, "The checks passed.", source="nate")
+        content = list_page.render_closed_rows(status.root)
+        self.assertIn(f'data-key="{MORTY.id}/{item.id}"'.encode(), content)
+        self.assertIn(b"sdlc/C1", content)
 
     def test_an_empty_queue_says_so(self) -> None:
         context = org_chart.QueueContext({}, staff_names.StaffNames(MEMBERS), MEMBERS, "", NOW)

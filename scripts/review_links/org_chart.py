@@ -273,7 +273,7 @@ def fragment(root: Path, open_id: str) -> str:
     """Read the chart counts and the selected owner's queue."""
     members = staff.snapshot()
     names = staff_names.StaffNames(members)
-    summaries = sorted(the_list.list_summaries(the_list.ListSummaryUse.QUEUE, open_owner=open_id), key=the_list.order)
+    summaries = sorted((row.summary for row in the_list.list_projections().rows), key=the_list.order)
     owners = {str(row.owner) for row in summaries if row.state is not the_list.ItemState.CLOSED}
     open_rows = {(str(row.owner), row.id): row for row in summaries if row.state is not the_list.ItemState.CLOSED
                  and row.kind is not the_list.ItemType.QUESTION}

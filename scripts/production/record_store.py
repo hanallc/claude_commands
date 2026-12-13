@@ -19,7 +19,7 @@ from io import StringIO
 from itertools import chain
 from pathlib import Path
 from threading import Lock, local
-from typing import BinaryIO, Literal, NamedTuple, cast
+from typing import Literal, NamedTuple, cast
 
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, existing_writer_lock, prepared_replacement, sync_folder, write_bytes_atomic, write_text_atomic
 from scripts.lib.file_lock import LockResult, exclusive
@@ -187,6 +187,11 @@ def file_stamp(path: Path) -> FileStamp:
         status = path.stat()
     except (FileNotFoundError, NotADirectoryError):
         return MISSING_STAMP
+    return stat_stamp(status)
+
+
+def stat_stamp(status: os.stat_result) -> FileStamp:
+    """Give the same revision for a path and its open file."""
     return (status.st_mode, status.st_dev, status.st_ino, status.st_size,
             status.st_mtime_ns, status.st_ctime_ns)
 
@@ -1642,37 +1647,6 @@ class NumberedRecords:
             if record.fields["id"] != identity:
                 raise ValueError("record ID differs from the selected ID")
             return record
-        except (ValueError, KeyError) as error:
-            raise self.invalid(identity, error) from None
-
-    @contextmanager
-    def open_header(self, identity: str) -> Generator[tuple[dict[str, str], BinaryIO]]:
-        """Read the numbered header and leave the stream at the start of the body."""
-        try:
-            with self.path(identity).open("rb", buffering=1024) as stream:
-                if not re.fullmatch(rb"---\r*\n", stream.readline(16)):
-                    raise ValueError("missing frontmatter")
-                fields: dict[str, str] = {}
-                while prefix := stream.readline(1024):
-                    if prefix.rstrip(b"\r\n") == b"---":
-                        break
-                    key, separator, value = prefix.partition(b": ")
-                    if not separator or key.decode() in fields:
-                        raise ValueError("invalid or duplicate numbered field")
-                    if not value.lstrip().startswith(b'"') and value.strip():
-                        raise ValueError("invalid field")
-                    if not prefix.endswith(b"\n"):
-                        value += stream.readline()
-                    fields[key.decode()] = issues.decode_numbered_field(value.decode())
-                else:
-                    raise ValueError("missing frontmatter")
-                if fields["id"] != identity:
-                    raise ValueError("record ID differs from the selected ID")
-                if stream.readline(2) not in (b"\n", b"\r\n"):
-                    raise ValueError("missing blank line after frontmatter")
-                yield fields, stream
-        except FileNotFoundError:
-            raise self.error_type(f"{identity}: no {self.noun} for owner {self.owner}") from None
         except (ValueError, KeyError) as error:
             raise self.invalid(identity, error) from None
 

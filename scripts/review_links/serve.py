@@ -1908,14 +1908,20 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     and self.headers.get("Sec-Fetch-Mode") != "navigate"):
                 try:
                     with server.list_store_access(), server.staff_read_scope():
-                        rows = the_list.scan_list_records(require_root=True)
+                        scan = the_list.list_projections(require_root=True)
+                    if scan.unindexed and not scan.unreadable:
+                        server.refresh_list_projections().result()
+                        with server.list_store_access(), server.staff_read_scope():
+                            scan = the_list.list_projections(require_root=True)
+                    if scan.unindexed or scan.unreadable:
+                        raise the_list.IncompleteListScan("The List is not fully readable.")
                 except (OSError, ValueError, RecursionError) as error:
                     print(f"review-links Delivered refresh: {error}", file=sys.stderr)
                     self.send_error(503)
                     return None
                 # The old script checks these keys for drafts before it reloads.
-                keys = "".join(f'<span data-delivered-key="{html.escape(f"{row.keeper}/{row.item.id}")}"></span>'
-                               for row in rows)
+                keys = "".join(f'<span data-delivered-key="{html.escape(row.summary.key)}"></span>'
+                               for row in scan.rows)
                 self.html_response(200, ('<!doctype html><title>Studio</title>'
                                          f'<meta http-equiv="refresh" content="0; url={STUDIO_DELIVERED_PLACE}">'
                                          '<meta data-page-status data-script-version="studio-delivered">'
@@ -5947,6 +5953,9 @@ class ReviewLinksServer(ThreadingHTTPServer):
         # Use relative paths in the fixture process so a request cannot recreate the store after removal.
         self.root: Path = Path(".") if mode is ServerMode.LIST_FIXTURE else self.store_folder
         self._list_store_lock: threading.RLock = threading.RLock()
+        self._list_projection_lock: threading.Lock = threading.Lock()
+        self._list_projection_refresh: Future[None] | None = None
+        self.next_list_projection_check: float = time.monotonic()
         self.bound_address: str = address[0]
         self.verified_tailscale_address: str = ""
         self._tailscale_address_lock: threading.Lock = threading.Lock()
@@ -6013,6 +6022,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self._image_requests_started: deque[str] = deque(maxlen=256)
         with self.list_store_access(wait=True):
             self.send_holds.recover()
+            the_list.refresh_list_projections()
         if mode is ServerMode.LIST_FIXTURE:
             return
         self.expire_review_attempts(settings)
@@ -6502,8 +6512,33 @@ class ReviewLinksServer(ThreadingHTTPServer):
         except OSError as error:
             print(f"review-links Review receipt expiry: {error}", file=sys.stderr)
 
+    def refresh_list_projections(self) -> Future[None]:
+        """Share one repair of the List index between the server and draft checks."""
+        with self._list_projection_lock:
+            active = self._list_projection_refresh
+            if active is not None and not active.done():
+                return active
+            refresh: Future[None] = Future()
+            self._list_projection_refresh = refresh
+
+        def rebuild() -> None:
+            try:
+                with self.list_store_access(wait=True):
+                    the_list.refresh_list_projections()
+            except Exception as error:
+                refresh.set_exception(error)
+            else:
+                refresh.set_result(None)
+
+        threading.Thread(target=rebuild, name="List projection repair", daemon=True).start()
+        return refresh
+
     @override
     def service_actions(self) -> None:
+        now = time.monotonic()
+        if now >= self.next_list_projection_check:
+            self.next_list_projection_check = now + 5
+            _ = self.refresh_list_projections()
         if self.mode is ServerMode.LIST_FIXTURE:
             try:
                 present = self.root.samefile(self.store_folder)
@@ -6512,7 +6547,6 @@ class ReviewLinksServer(ThreadingHTTPServer):
             if not present:
                 raise FixtureStoreRemoved()
             return
-        now = time.monotonic()
         if now >= self.next_attachment_retry:
             self.next_attachment_retry = now + PAGE_ATTACHMENT_RETRY_SECONDS
             self.retry_page_attachments()
