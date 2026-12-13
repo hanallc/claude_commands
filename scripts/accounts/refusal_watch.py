@@ -909,7 +909,7 @@ def _refusal_owner_rows(only: frozenset[str]) -> list[tuple[sessions.SessionReco
                   else observation.details.get("kind") == "bg")
         if worker or not session.get("procStart") or not sessions.live_session(session):
             continue
-        owners.append((session, row.name if row is not None else ""))
+        owners.append((session, row.name if row is not None else session["name"]))
     return owners
 
 

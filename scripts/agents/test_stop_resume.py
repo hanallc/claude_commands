@@ -10761,6 +10761,7 @@ class MoveNowTests(unittest.TestCase):
             {"pane_id": f"pane-{identity}", "workspace_id": "workspace", "session_id": identity}
             for identity in (alpha, beta)]
         with (patch.dict(os.environ, {"HERDR_BIN": ""}),
+              patch.object(herdr, "herdr_binary", return_value=MISSING_HERDR_BIN),
               patch.object(herdr.Herdr, "panes", return_value=reported) as panes,
               patch.object(herdr.Herdr, "socket_request", return_value={"process_info": {
                   "shell_pid": 10, "foreground_process_group_id": 20,
