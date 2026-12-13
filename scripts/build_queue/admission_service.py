@@ -3628,6 +3628,7 @@ class AdmissionServer:
         self.epoll.register(self.config_events, select.EPOLLIN)
 
         self._restore()
+        self._remove_unheld_aws_gate_files()
         _ = self.run_pass()
 
     def _settle_priority(self) -> bool:
@@ -7608,6 +7609,24 @@ done
         self._write_probe_backoff(destination.target, config)
         return execution_identity.ExecutionEvidenceUnavailable("remote execution remains unresolved", self.clock.now())
 
+    def _remove_unheld_aws_gate_files(self) -> None:
+        """Remove the AWS gate files of each claim no saved assignment holds (List 2718).
+
+        Every atomic write in the state folder reads the whole folder, so each file left there slows each pass.
+        """
+        from scripts.aws_target import gate_dispatch
+
+        held = {placement.assigned_claim_reference(saved.assignment).claim_id for saved in self.assignments.values()
+                if saved.assignment.destination.provider == "scaler"}
+        try:
+            removed = gate_dispatch.remove_unheld_files(self.state_dir, held)
+        except OSError as error:
+            print(f"memory admission: AWS gate file removal failed: {error}", file=sys.stderr, flush=True)
+            return
+        if removed:
+            print(f"memory admission: removed the AWS gate files of {removed} claims with no saved assignment",
+                  file=sys.stderr, flush=True)
+
     def _prune_ended_placements(self, cutoff: float) -> None:
         """Remove the request and closed attempts of an episode whose owner ended before the cutoff."""
         last: dict[str, float] = {episode: request.since for episode, request in self.placement_requests.items()}
@@ -7627,23 +7646,20 @@ done
         if not ended:
             return
         self.input_event_count += 1
-        from scripts.aws_target import gate_dispatch
-
+        ended_scaler = False
         for saved in self.assignments.values():
             if saved.assignment.episode not in ended:
                 continue
             if saved.assignment.destination.provider == "scaler":
-                # No reader needs the journal of a forgotten episode (List 2718).
-                try:
-                    _ = gate_dispatch.GateDispatchJournal(self._aws_gate_journal(saved.assignment)).remove()
-                except OSError as error:
-                    print(f"AWS gate journal removal failed: {error}", file=sys.stderr, flush=True)
+                ended_scaler = True
             # A lint step whose owner ended with no report can leave its unit; the queue removes it (List 2681).
             elif (isinstance(saved.terminal_report, placement.NoTerminalReport)
                     and (unit := self._lint_step_unit(saved.assignment)) is not None):
                 step_unit.remove(unit.name)
         self.assignments = {key: saved for key, saved in self.assignments.items()
                             if saved.assignment.episode not in ended}
+        if ended_scaler:
+            self._remove_unheld_aws_gate_files()
         for episode in ended:
             if (request := self.placement_requests.get(episode)) is not None:
                 self._end_placement_rank(request)
