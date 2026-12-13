@@ -1710,7 +1710,7 @@ class DeliveryStatus:
             self.deferred_alerts.discard(path)
         retry = False
         try:
-            saved = cast(StoredDeliveryCloseout, json.loads(path.read_text(encoding="utf-8")))
+            saved = cast(StoredDeliveryCloseout, stored_record(path))
             for alert in saved.get("pending_alerts", []):
                 message = alert["message"]
                 if "failed_recipient" in alert:
@@ -1770,7 +1770,7 @@ class DeliveryStatus:
                     retry = retry or retry_alert
                     continue
                 with self.locked():
-                    fields = cast(StoredDeliveryCloseout, json.loads(path.read_text(encoding="utf-8")))
+                    fields = cast(StoredDeliveryCloseout, stored_record(path))
                     alerts = fields.get("pending_alerts", [])
                     if alert in alerts:
                         alerts.remove(alert)
@@ -1793,7 +1793,7 @@ class DeliveryStatus:
         if alert.get("journaled"):
             return
         with self.locked():
-            fields = cast(StoredDeliveryCloseout, json.loads(path.read_text(encoding="utf-8")))
+            fields = cast(StoredDeliveryCloseout, stored_record(path))
             alerts = fields.get("pending_alerts", [])
             if alert in alerts:
                 print(f"review-links Studio delivery alert with no team route {alert['key']}: "
@@ -4128,6 +4128,11 @@ def recover_pending(status: DeliveryStatus, *,
                 status.release_owned_claims(recovered_attempts)
 
 
+def stored_record(path: Path) -> object:
+    """Read a delivery file that holds one JSON object; raise ValueError for any other value."""
+    return delivery_state.read_fields(path)
+
+
 def recover_deferred_questions(status: DeliveryStatus) -> None:
     """Retry the saved attempts after the current sender releases its claim."""
     for path, delivery in status.take_deferred_questions().items():
@@ -4156,7 +4161,7 @@ def recover_review_messages(status: DeliveryStatus) -> None:
             with status.locked():
                 if any(owner.row_file == path for owner in status.request_attempts.values()):
                     continue
-                fields = cast(StoredDeliverySlots,json.loads(path.read_text()))
+                fields = cast(StoredDeliverySlots, stored_record(path))
                 saved = fields.get('review_message')
                 if saved is None:
                     continue
@@ -4203,7 +4208,7 @@ def recover_question_answers(status: DeliveryStatus) -> None:
             with status.locked():
                 if any(owner.row_file == path for owner in status.request_attempts.values()):
                     continue
-                fields = cast(StoredDeliverySlots, json.loads(path.read_text()))
+                fields = cast(StoredDeliverySlots, stored_record(path))
                 saved = fields.get("user_answer")
                 if saved is None:
                     continue
