@@ -238,11 +238,20 @@ def nate_repairs(transport: Transport) -> bool:
 
 
 def launch_evidence() -> NoLaunchEvidence | LaunchesWorking | LaunchesRefused:
-    """Read the AWS launch evidence as the AWS page does. The read takes every row, about 90 ms on natedev."""
+    """Read the AWS launch evidence as the AWS page does, from the launch journal index.
+
+    Only the rows from the newest good launch on decide the evidence. A fallback row counts only when no row anywhere
+    requested its attempt, and a request row can come before that launch, so the index names the requested attempts.
+    A read of every row took 256 MB and 2 s each minute on natedev (List 2734, Dec 13).
+    """
     from scripts.aws_target import aws_page, ledger
     from scripts.build_targets.target_config import ssh_target_state_directory
 
-    return aws_page.launch_evidence(ledger.all_gate_launches(ssh_target_state_directory("aws")))
+    history = ledger.GateSpendingReader(ssh_target_state_directory("aws")).read_launch_history()
+    newest = history.newest_launch_at()
+    rows = [row for _, row in history.window(-math.inf if newest is None else newest, math.inf)]
+    fallbacks = {attempt for row in rows if row.get("result") == "fallback" and isinstance(attempt := row.get("attempt"), str)}
+    return aws_page.launch_evidence(rows, history.attempts_with_results(fallbacks, aws_page.LAUNCH_REQUEST_RESULTS))
 
 
 def refused_credential() -> Outage | Usable:
@@ -250,8 +259,8 @@ def refused_credential() -> Outage | Usable:
 
     The run of refusals starts at its oldest refusal after the newest good launch, so a run that is older than the
     notice time sends its notice at once. Only a credential code or BLOCKED counts as the newest refusal: another
-    code, such as a service error, can end by itself. The read takes every row, as the page does, because a fallback
-    row counts only when no row anywhere requested its attempt.
+    code, such as a service error, can end by itself. A fallback row counts only when no row anywhere requested its
+    attempt, as on the page.
     """
     from scripts.aws_target import aws_page
 
