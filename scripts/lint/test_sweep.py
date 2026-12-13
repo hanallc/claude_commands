@@ -99,6 +99,8 @@ fixture_send_phone_push = sweep.send_phone_push
 fixture_send_holder_message = sweep.send_holder_message
 FLOOR_HOLDER = duty_holder_fixture(staff.Duty.DISK_FLOOR_ALERTS)
 FLOOR_ADDRESS = f"staff:{FLOOR_HOLDER.id}"
+OUTAGE_HOLDER = duty_holder_fixture(staff.Duty.MACHINE_OUTAGE_ALERTS, "outage-holder")
+OUTAGE_ADDRESS = f"staff:{OUTAGE_HOLDER.id}"
 DELIVERED_NATEDEV_ALERT = sweep.FloorChannelOutcome.DELIVERED
 FAILED_NATEDEV_ALERT = sweep.FloorChannelOutcome.FAILED
 
@@ -298,7 +300,7 @@ class SweepCase(unittest.TestCase):
         # A run inside a build slot carries that slot's Cargo cache; a test gate must lease its own.
         _ = os.environ.pop("CARGO_BUILD_BUILD_DIR", None)
         _ = self.enterContext(mock.patch.object(staff, "snapshot",
-            return_value=staff.StaffSnapshot((FLOOR_HOLDER,))))
+            return_value=staff.StaffSnapshot((FLOOR_HOLDER, OUTAGE_HOLDER))))
         skip_host_ci_targets(state)
         self.declare_output_root(self.output_root)
 
@@ -5526,6 +5528,25 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
                     "natedev checks your choice before it deletes anything.",
                 ]
                 self.assertEqual(message.splitlines(), lines)
+
+    def test_floor_check_sends_one_outage_notice_per_low_disk_episode(self) -> None:
+        with self.crossing_delivery({OUTAGE_ADDRESS: []}) as delivery:
+            _ = write_config_fixture(conf.path("lint"), "sweep_phone_rearm_gib=5\nsweep_phone_rearm_minutes=0\n")
+            # Six passes 600 s apart stay low, one pass rises above the rearm line, then the disk falls again.
+            for free, expected in ((140, 1), (130, 1), (120, 1), (100, 1), (149, 1), (152, 1), (160, 1), (140, 2)):
+                with self.subTest(free=free), mock.patch.object(sweep, "free_bytes", return_value=free * GIB):
+                    sweep.check_floor(lint_settings=conf.read("lint"))
+                    self.assertEqual(len(delivery.attempts), expected)
+        self.assertEqual({attempt.recipient for attempt in delivery.attempts}, {OUTAGE_ADDRESS})
+        lines = delivery.attempts[0].text.splitlines()
+        self.assertIn("Free disk space fell below the 150.0 GiB alert line. 140.0 GiB remains.", lines[0])
+        self.assertNotIn("The cleanup run freed nothing.", lines)
+
+    def test_floor_check_above_the_line_sends_nothing(self) -> None:
+        with (self.crossing_delivery({}) as delivery,
+              mock.patch.object(sweep, "free_bytes", return_value=200 * GIB)):
+            sweep.check_floor(lint_settings=conf.read("lint"))
+        self.assertEqual(delivery.attempts, [])
 
     def test_crossing_recommends_one_measured_choice_that_frees_the_shortfall(self) -> None:
         for machine, links in (("natedev", "none"), ("Mac", "none"),
