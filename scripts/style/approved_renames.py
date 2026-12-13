@@ -1769,6 +1769,20 @@ def classify_rename(path: str, before: str, after: str) -> FileRenamePlan | Item
     return FileRenamePlan(moves[0], tuple(moves[1:]))
 
 
+def file_rename_sources(path: str, before: str, after: str) -> tuple[str, ...]:
+    """Read the source paths of a file rename at its judged site."""
+    if FIRST_FILE_RENAME.match(after.strip()):
+        plan = classify_rename(path, before, after)
+        if isinstance(plan, FileRenamePlan):
+            return tuple(move.old for move in plan.moves)
+    name = before.strip()
+    if not RUST_FILE_SIDE.fullmatch(name):
+        return ()
+    name = name.strip("`")
+    folder = PurePosixPath(path).parent
+    return (path if path == name or path.endswith("/" + name) else str(folder / name),)
+
+
 def reused_file_rename_paths(moves: Iterable[FileRename]) -> frozenset[str]:
     """Return paths that occur in more than one move."""
     seen: set[str] = set()

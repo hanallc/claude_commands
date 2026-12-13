@@ -381,7 +381,7 @@ class DuplicateOf:
 
 @dataclass(frozen=True)
 class DeclarationGone:
-    """No file at the synced commit declares the finding's subject any more."""
+    """The finding lost its declaration or file rename source at the synced tip."""
 
     commit: str
 
@@ -1185,10 +1185,10 @@ class DeclarationMoved:
 
 @dataclass(frozen=True)
 class DeclarationRemoved:
-    """No file declares the finding's subject at the synced tip. The finding is unfiled, or its file is gone there, so it is withdrawn."""
+    """Withdraw a finding whose declaration or rename source is gone at the synced tip."""
 
     finding: HeldFinding
-    declaration: Declaration
+    declaration: Declaration | str
     evidence: NoOutsideEvidence | OutsideRenameNotProven = NoOutsideEvidence()
 
 
@@ -8792,6 +8792,13 @@ class Ledger:
                   asdict(finding.follow), asdict(self._finding_history(finding)))
         return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
+    def _kept_for_open_build(self, finding: HeldFinding) -> KeptForOpenBuild | None:
+        if isinstance(finding.build_ticket, BuildTicket):
+            ticket = self._ticket(finding.build_ticket.ticket)
+            if ticket["state"] not in FINAL_TICKET_STATES:
+                return KeptForOpenBuild(finding, ticket["id"])
+        return None
+
     def _declaration_outcome(self, finding: HeldFinding, tip: RepositoryTip, rust_files: frozenset[str],
                              approved: Callable[[Path], bool], renames: tuple[BuiltRename, ...],
                              built_findings: tuple[HeldFinding, ...]) -> DeclarationOutcome:
@@ -8802,6 +8809,13 @@ class Ledger:
                 "SELECT state FROM tickets WHERE id=?", (finding.ticket,)).fetchall())
             if judging and judging[0][0] in ("assigned", "checkpointed"):
                 return DeclarationNotRead(finding)
+        if finding.kind == "rename":
+            judged_path = (finding.follow.from_path if isinstance(finding.follow, FollowedDeclaration)
+                           and finding.follow.from_path else finding.path)
+            sources = approved_renames.file_rename_sources(judged_path, finding.before, finding.after)
+            if missing := next((path for path in sources if path not in tip.blobs), ""):
+                kept = self._kept_for_open_build(finding)
+                return kept if kept is not None else DeclarationRemoved(finding, missing)
         anchor = self.finding_anchor(finding)
         if isinstance(anchor, NeedsJudgment):
             return DeclarationNotRead(finding)
@@ -8845,10 +8859,8 @@ class Ledger:
                 return DeclaredInAnotherCrate(finding, declaration, path,
                                               self._outside_refusal_evidence(finding, read, old_file, old, tip, changed))
         # The open build holds the finding whatever the rename check would find, so the check does not run.
-        if isinstance(finding.build_ticket, BuildTicket):
-            ticket = self._ticket(finding.build_ticket.ticket)
-            if ticket["state"] not in FINAL_TICKET_STATES:
-                return KeptForOpenBuild(finding, ticket["id"])
+        if (kept := self._kept_for_open_build(finding)) is not None:
+            return kept
         if found:
             path, items = next(iter(found.items()))
             item, = items
@@ -9295,7 +9307,9 @@ class Ledger:
         catalog = input_identity(tuple((rule.rule_id, rule.blob, rule.judgment_identity, encode_proof(rule.reach))
                                        for rule in self._catalog))
         locale = self._search_locale()
-        identities = {finding.finding_id: (encode_proof(finding), tip.commit, catalog, locale) for finding in findings}
+        identities = {finding.finding_id: (encode_proof(finding), tip.commit, catalog, locale,
+                                           *(("file-rename-follow",) if finding.kind == "rename" else ()))
+                      for finding in findings}
         outcomes: dict[str, DeclarationOutcome] = {}
         pending: list[str] = []
         for finding in findings:
