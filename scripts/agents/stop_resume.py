@@ -1261,6 +1261,33 @@ class MoveBatchProgress:
     references: dict[str, str]
 
 
+@final
+class MovePaneObservation:
+    @cached_property
+    def panes(self) -> list[herdr.PaneIdentity]:
+        with herdr.observation_snapshot():
+            return herdr.Herdr(herdr.shared_session()).panes()
+
+    @cached_property
+    def reported(self) -> dict[str, list[herdr.PaneIdentity]]:
+        by_session: dict[str, list[herdr.PaneIdentity]] = {}
+        for pane in self.panes:
+            if identity := pane["session_id"]:
+                by_session.setdefault(identity, []).append(pane)
+        return by_session
+
+    def __init__(self) -> None:
+        self.fallback: tuple[StaffSnapshot, pane_launch.NativePaneEvidence] | None = None
+
+    def scan(self, record: StaffSnapshot, client: herdr.Herdr) -> pane_launch.NativePaneEvidence:
+        if self.fallback is None or self.fallback[0] is not record:
+            panes = [dict(pane) for pane in self.panes]
+            with herdr.observation_snapshot(), herdr.observed_process_candidates(frozenset()):
+                scan = client.scan_row_panes(record, panes)
+            self.fallback = (record, pane_launch.NativePaneEvidence(panes, scan))
+        return self.fallback[1]
+
+
 @dataclass
 class MoveBatch:
     members: dict[str, ResolvedMoveMember]
@@ -1283,6 +1310,7 @@ class MoveBatch:
     source_accounts: dict[str, str] = field(default_factory=dict)
     saved_retries: dict[str, moves.SavedMoveRequestKey] = field(default_factory=dict)
     superseded_groups: dict[str, moves.MemberMoveRequest] = field(default_factory=dict)
+    panes: MovePaneObservation = field(default_factory=MovePaneObservation)
 
     def preserves_saved_request(self) -> bool:
         return isinstance(self.origin, moves.PendingMoveRequest) and self.request_id == self.origin.request.request_id
@@ -1293,6 +1321,7 @@ class MoveBatch:
 
 _NEW_MOVE_REQUEST = NewMoveRequest()
 _move_batch: ContextVar[MoveBatch] = ContextVar("move_batch")
+_move_panes: ContextVar[tuple[MovePaneObservation, StaffSnapshot] | None] = ContextVar("move_panes", default=None)
 
 
 @contextmanager
@@ -1309,7 +1338,9 @@ def _tab_of(session: str, *, names: LaunchNames | LaunchNamesNotRead = _UNREAD_N
     """Find an existing pane and retain its saved conversation when the herdr id is stale."""
     client = herdr.Herdr(herdr.shared_session())
     entries = pane_record.read(client.session)
-    membership = (LaunchNames.read() if isinstance(names, LaunchNamesNotRead) else names).tab_record
+    observed = _move_panes.get()
+    membership = (observed[1] if observed is not None else
+                  (LaunchNames.read() if isinstance(names, LaunchNamesNotRead) else names).tab_record)
     references = pane_launch.named_references(session, membership, entries)
     if not references:
         try:
@@ -1317,12 +1348,22 @@ def _tab_of(session: str, *, names: LaunchNames | LaunchNamesNotRead = _UNREAD_N
         except staff.StaffRefused:
             return SessionNotFound(session)
         references.add(pane_launch.NativeLaunchReference(session))
+    if observed is not None and len(references) == 1:
+        reference = next(iter(references))
+        owner = membership.by_id(reference.id) if isinstance(reference, pane_launch.StaffLaunchReference) else None
+        identity = str(owner.current_session) if owner is not None else (
+            reference.session if isinstance(reference, pane_launch.NativeLaunchReference) else "")
+        candidates = observed[0].reported.get(identity, ())
+        if len(candidates) == 1 and client.matches_move_pane(candidates[0]["pane_id"], identity):
+            pane = candidates[0]
+            return herdr.TabSession(pane["pane_id"], pane.get("label") or "", pane["workspace_id"], identity)
+    evidence = observed[0].scan(membership, client) if observed is not None else pane_launch.ReadNativePanes.CURRENT
     tabs: dict[str, herdr.TabSession] = {}
     for reference in references:
         owner = membership.by_id(reference.id) if isinstance(reference, pane_launch.StaffLaunchReference) else None
         identity = str(owner.current_session) if owner is not None else (
             reference.session if isinstance(reference, pane_launch.NativeLaunchReference) else "")
-        for pane in pane_launch.reference_panes(reference, membership, client, entries):
+        for pane in pane_launch.reference_panes(reference, membership, client, entries, evidence=evidence):
             pane_id = str(pane["pane_id"])
             tabs[pane_id] = herdr.TabSession(pane_id, str(pane.get("label") or ""),
                 str(pane.get("workspace_id", "")), identity)
@@ -4923,7 +4964,12 @@ def _read_move_source(member: ResolvedMoveMember, identity: str, record: StaffSn
                     kind = pane_launch.current_kind(owner)
                 except ValueError:
                     pass  # The stop still requires exact native process proof.
-        tab = _tab_of(member.reference)
+        batch = _move_batch.get(None)
+        token = _move_panes.set((batch.panes, record) if batch is not None else None)
+        try:
+            tab = _tab_of(member.reference)
+        finally:
+            _move_panes.reset(token)
         running = running_on_account(identity, tab.pane_id if isinstance(tab, herdr.TabSession) else "",
                                      kind=kind, capture_generation=True)
         if isinstance(running, ResumeFailed):

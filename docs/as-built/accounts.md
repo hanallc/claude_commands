@@ -555,10 +555,17 @@ The [producer launch contract](shutdown-and-restart.md#producer-launch-and-admis
 An empty group can still select its account.
 The preview and move report an incomplete member list when the Claude registry is unreadable.
 The move saves the group selection and limits session moves to members with live evidence.
+Group discovery uses the staff and session records and skips board activity.
+Source preparation reads the Herdr pane list once for the batch.
+It checks each reported Claude pane with a direct Unix socket query.
+It uses a shared full scan when the pane report cannot prove the match.
+The stop checks the current process, its start time, and its source again.
 Each member has an independent result.
 The group command prints moved, pending, and failed members by staff name.
 A retry of the selected destination reuses the group transition ID.
 The refusal watcher skips members whose staff rows are busy.
+The watcher resolves refusing owners from staff rows and live registry records.
+The owner lookup checks the PID and start time and skips the account inventory.
 An automatic move does not wait for a busy row; that member's move fails at once.
 The next refusal pass after the row is free moves that member to the group account.
 The watcher uses one read of the move journal for all members.

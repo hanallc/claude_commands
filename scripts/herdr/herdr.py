@@ -2034,6 +2034,26 @@ class Herdr:
         """Send one request to this session's socket."""
         return session_socket_request(self.session, method, **params)
 
+    def matches_move_pane(self, pane: str, identity: str) -> bool:
+        """Prove the reported Claude conversation from the foreground and registry."""
+        if os.environ.get("HERDR_BIN"):
+            return False
+        try:
+            with operation_deadline.within(time.monotonic() + PROGRAM_TIMEOUT_SECONDS):
+                reply = self.socket_request("pane.process_info", pane_id=pane)
+            info = json_object(reply.get("process_info"), "move pane process info")
+            _ = _pane_process_ids(info, "move pane process info")
+            candidates: list[int] = []
+            for process in _foreground_processes(info):
+                arguments = _reported_foreground_arguments(process)
+                if not arguments or is_codex_process(arguments):
+                    return False
+                if is_claude_process(arguments):
+                    candidates.append(_foreground_pid(process))
+            return len(candidates) == 1 and staff.runtime_id(candidates[0]) == identity
+        except (OSError, ValueError, staff.StaffRefused, HerdrFailure, subprocess.SubprocessError):
+            return False
+
     def listed(self, kind: str, *arguments: str, deadline: float = math.inf) -> list[dict[str, object]]:
         return [json_object(item, f"herdr {kind}").copy() for item in json_items(
             self.result(kind, "list", *arguments, **({"deadline": deadline} if deadline != math.inf else {})).get(f"{kind}s"), f"herdr {kind} list")]

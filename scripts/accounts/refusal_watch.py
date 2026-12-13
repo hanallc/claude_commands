@@ -36,6 +36,7 @@ from scripts.lib.transcripts import open_transcript, transcript_fields, transcri
 from scripts.lib.user_zone import user_zone
 from scripts.accounts import accounts, moves, next_moves, refusals, role_map
 from scripts.agents import stop_results
+from scripts.message import session_records
 from scripts.production import showrunners, staff
 from scripts.whoami import account
 from scripts.whoami import agent_accounts
@@ -53,11 +54,9 @@ from scripts.whoami.quota_alert import (RefusedAt, _refusal_window, blocked_next
                          TargetAccountUnavailable as TargetAccountUnavailable)
 
 if TYPE_CHECKING:
-    from scripts.agents import inventory as inventory_module
     from scripts.herdr import herdr
     from scripts.message import sessions
 else:
-    inventory_module = import_module("scripts.agents.inventory")
     sessions = import_module('scripts.message.sessions')
     herdr = import_module("scripts.herdr.herdr")
 
@@ -889,17 +888,60 @@ def _action_group_members() -> dict[accounts.ClaudeGroup, list[accounts.LiveGrou
     return accounts.live_group_members()
 
 
+class RefusalOwner(TypedDict):
+    session_id: str
+    name: str
+    config_dir: str
+
+
+def _refusal_owner_rows(only: frozenset[str]) -> list[tuple[sessions.SessionRecord, str]]:
+    membership = staff.local_snapshot()
+    retired = {identity for row in membership.rows if isinstance(row.worktree, staff.RemovedWorktree)
+               for identity in (str(row.id), str(row.current_session))}
+    owners: list[tuple[sessions.SessionRecord, str]] = []
+    registry = session_records.read_registry()
+    for observation in sorted(registry.entries, key=lambda item: item.record["updatedAt"], reverse=True):
+        session = observation.record
+        identity = session["sessionId"]
+        if (only and identity not in only) or identity in retired:
+            continue
+        row = membership.by_current_session(identity)
+        worker = (row.kind == "worker" if row is not None and row.kind != "session"
+                  else observation.details.get("kind") == "bg")
+        if worker or not session.get("procStart") or not sessions.live_session(session):
+            continue
+        owners.append((session, row.name if row is not None else ""))
+    return owners
+
+
 @herdr.process_action()
-def live_owners(*, only: frozenset[str] = NO_SESSION_FILTER) -> list[inventory_module.Session]:
-    owners: dict[str, inventory_module.Session] = {}
+def live_owners(*, only: frozenset[str] = NO_SESSION_FILTER) -> list[RefusalOwner]:
+    return _attribute_refusal_accounts(_refusal_owner_rows(only))
+
+
+def _attribute_refusal_accounts(rows: list[tuple[sessions.SessionRecord, str]]) -> list[RefusalOwner]:
+    if not rows:
+        return []
     home_state = account.home_account_state()
-    logins = {identity.login for session in sessions.live_sessions()
-              if not only or session["sessionId"] in only
-              if (identity := account.account_of(session["pid"], home_state=home_state)) is not None}
-    for login in sorted(logins):
-        for session in inventory_module.inventory(login, only)["sessions"]:
-            if session["kind"] != "worker":
-                owners[session["session_id"]] = session
+    attributed: list[tuple[str, RefusalOwner]] = []
+    for session, name in rows:
+        try:
+            setting = account.process_account_directory(account.process_config_dir(session["pid"]), home_state=home_state)
+            if not isinstance(setting, account.ConfiguredClaudeFolder):
+                continue
+            directory = setting.path
+            if directory == accounts.main_config_dir():
+                identity = home_state.account if isinstance(home_state, account.LegacyHomeLogin) else None
+            else:
+                identity = account.claude_account(directory)
+        except (OSError, UnicodeError, ValueError, TypeError):
+            continue
+        if identity is not None:
+            attributed.append((identity.login, RefusalOwner(
+                session_id=session["sessionId"], name=name, config_dir=str(directory))))
+    owners: dict[str, RefusalOwner] = {}
+    for _, owner in sorted(attributed, key=lambda item: item[0]):
+        owners[owner["session_id"]] = owner
     return list(owners.values())
 
 
@@ -1063,7 +1105,7 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
                 and datetime.fromisoformat(entry["reset"]) <= now and not dry_run):
             moves.append_move(moves.WaitEndedMove(kind="wait ended", at=now.isoformat(), tool="claude",
                 subject=entry["subject"], move_id=entry["move_id"]))
-    groups: dict[str, list[tuple[inventory_module.Session, TranscriptRefusal | ProofRefusal, refusals.AccountRefusal]]] = {}
+    groups: dict[str, list[tuple[RefusalOwner, TranscriptRefusal | ProofRefusal, refusals.AccountRefusal]]] = {}
     lines: list[str] = []
     selected_groups = accounts.GroupAccounts() if proof_group else accounts.group_accounts()
     selection_checks = {group: _group_selection(selected_groups, group) for group in
@@ -2179,7 +2221,7 @@ def main(argv: list[str] | None = None, *, account_config: conf.ConfigRead | acc
         from scripts.production import staff
         record = staff.initial_snapshot()
         owners = live_owners()
-        selected: dict[str, inventory_module.Session] = {}
+        selected: dict[str, RefusalOwner] = {}
         for probe in [name, *(args.proof_group or [])]:
             matching = [session for session in owners if session["session_id"] == probe
                         or (member.name if (member := record.by_current_session(session["session_id"]))

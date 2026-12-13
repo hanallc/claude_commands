@@ -295,6 +295,10 @@ class RefusalWatchTests(unittest.TestCase):
         _ = self.enterContext(patch.object(accounts, "datetime", WatchTime))
         _ = self.enterContext(patch.object(sessions, "live_sessions",
             side_effect=lambda: self.running_registry_records(self.read_session_registry())))
+        _ = self.enterContext(patch.object(sessions, "live_session",
+            side_effect=lambda row: any((owner["session_id"], owner["pid"], owner["proc_start"])
+                                        == (row["sessionId"], row["pid"], row.get("procStart"))
+                                        for owner in self.owners)))
         _ = self.enterContext(patch.object(status_sessions, "read_registry", side_effect=self.read_session_registry))
         _ = self.enterContext(patch.object(status_sessions, "running_sessions", side_effect=self.running_registry_sessions))
         _ = self.enterContext(patch.object(status_sessions, "running_records", side_effect=self.running_registry_records))
@@ -430,7 +434,7 @@ class RefusalWatchTests(unittest.TestCase):
             owner = inventory.TopLevelSession(**fields, kind="top-level", host=where)
         self.owners.append(owner)
         self.live.append(sessions.SessionRecord(pid=owner["pid"], sessionId=identity, name=owner["name"],
-            messagingSocketPath="/fixture.sock", updatedAt=1, tmux="", formerNames=[]))
+            messagingSocketPath="/fixture.sock", updatedAt=1, tmux="", formerNames=[], procStart=owner["proc_start"]))
         return owner
 
     def transcript(self, identity: str, text: str = "weekly limit", *, at: datetime = REFUSAL_AT,
@@ -5067,6 +5071,15 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertEqual(self.notifications, [])
         self.assertEqual(moves.read_moves(), [])
         self.assertEqual(refusals.load(), {})
+
+    def test_refusal_owners_use_the_current_staff_and_registry_without_inventory(self) -> None:
+        _ = self.owner("unit", host="unit")
+        _ = self.owner("reused", host="unit")
+        self.live[-1]["procStart"] = "another-start"
+        with patch.object(inventory, "inventory", side_effect=AssertionError("inventory was read")):
+            owners = refusal_watch.live_owners(only=frozenset({"unit", "reused"}))
+        self.assertEqual(owners, [{"session_id": "unit", "name": "owner unit",
+                                  "config_dir": str(accounts.account_dir("claude1"))}])
 
     def test_large_last_entries_and_trailing_blanks_preserve_refusal_detection(self) -> None:
         _ = self.owner("large-refusal")

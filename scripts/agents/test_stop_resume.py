@@ -10624,6 +10624,7 @@ class StopResumeTests(unittest.TestCase):
 
 REAL_PREPARE_MOVE = stop_resume._prepare_move  # pyright: ignore[reportPrivateUsage]
 REAL_MOVE_NOW = stop_resume._move_now  # pyright: ignore[reportPrivateUsage]
+REAL_TAB_OF = stop_resume._tab_of  # pyright: ignore[reportPrivateUsage]
 REAL_HUNG_ROW_HOLDER = stop_resume._hung_row_holder  # pyright: ignore[reportPrivateUsage]
 # A slow step waits for the deadline to end the holders. Under a load of 60 that takes more than 5 s.
 # This bound only stops a test that hangs; the deadline under test stays 0.5 s.
@@ -10753,6 +10754,30 @@ class MoveNowTests(unittest.TestCase):
         assert isinstance(failure, moves.MemberMoveFailed)
         self.assertEqual((failure.target, failure.reason), ("claude3", "Fixture start failed."))
         self.assertFalse(final.active)
+
+    def test_move_prepares_multiple_members_with_one_pane_list(self) -> None:
+        alpha, beta = str(uuid4()), str(uuid4())
+        reported: list[herdr.PaneIdentity] = [
+            {"pane_id": f"pane-{identity}", "workspace_id": "workspace", "session_id": identity}
+            for identity in (alpha, beta)]
+        with (patch.dict(os.environ, {"HERDR_BIN": ""}),
+              patch.object(herdr.Herdr, "panes", return_value=reported) as panes,
+              patch.object(herdr.Herdr, "socket_request", return_value={"process_info": {
+                  "shell_pid": 10, "foreground_process_group_id": 20,
+                  "foreground_processes": [{"pid": 20, "name": "claude", "argv": ["claude"]}],
+              }}) as socket_request,
+              patch.object(staff, "runtime_id", side_effect=(alpha, beta)),
+              patch.object(herdr.Herdr, "scan_row_panes", side_effect=AssertionError("full scan for a known pane")),
+              patch.object(stop_resume, "_tab_of", wraps=REAL_TAB_OF),
+              patch.object(stop_resume, "running_on_account", return_value=sessions.SessionNotLive()) as account_read):
+            self.assertEqual(stop_resume.move_sessions([alpha, beta], "claude3", why="fixture", cause="auto"),
+                             [self.up(alpha), self.up(beta)])
+        panes.assert_called_once_with()
+        self.assertEqual(socket_request.call_args_list, [
+            call("pane.process_info", pane_id=f"pane-{alpha}"), call("pane.process_info", pane_id=f"pane-{beta}")])
+        self.assertEqual(account_read.call_args_list, [
+            call(alpha, f"pane-{alpha}", kind="claude", capture_generation=True),
+            call(beta, f"pane-{beta}", kind="claude", capture_generation=True)])
 
     def test_move_progress_marks_each_member_stopped_before_any_start(self) -> None:
         from threading import Lock

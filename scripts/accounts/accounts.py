@@ -3745,8 +3745,8 @@ class LiveGroupMember:
 
 
 def live_group_members() -> dict[ClaudeGroup, list[LiveGroupMember]]:
-    """Share the board's staff membership and live process accounts."""
-    return _read_local_role_sessions(GroupAccounts(), include_workers=False).members
+    """Read group membership and live accounts without board activity."""
+    return _read_local_role_sessions(GroupAccounts(), include_workers=False, include_activity=False).members
 
 
 @dataclass(frozen=True)
@@ -3866,7 +3866,7 @@ def group_move_members(group: ClaudeGroup) -> GroupMoveMembers:
     # Read the row locks before the registry can observe a stopped member.
     busy = frozenset(row.id for row in candidates.values()
                      if not isinstance(staff.row_activity(row.id), staff.RowAvailable))
-    observed = _read_local_role_sessions(GroupAccounts(), include_workers=False)
+    observed = _read_local_role_sessions(GroupAccounts(), include_workers=False, include_activity=False)
     live = tuple(LiveStaffMoveMember(owner, replace(member, name=owner.name)) for member in observed.members[group]
                  if (owner := candidates.get(member.session_id)) is not None)
     running = observed.running_claude_sessions.union(member.session_id for member in observed.members[group])
@@ -10472,6 +10472,7 @@ def _moving_role_suffix(role: str, label: str, groups: GroupAccounts) -> str:
 @settings_report_scope()
 def _read_local_role_sessions(groups: GroupAccounts, *, include_workers: bool = True,
                               include_models: bool = False, include_session_starts: bool = False,
+                              include_activity: bool = True,
                               worker_models: WorkerModelRecorder | None = None) -> LocalRoleSessions:
     """Read local membership, processes, and activity for counts and moves."""
     from scripts.herdr import herdr
@@ -10479,7 +10480,7 @@ def _read_local_role_sessions(groups: GroupAccounts, *, include_workers: bool = 
     # One pane and process read serves every member in this read.
     with herdr.observation_snapshot():
         return _observed_role_sessions(groups, include_workers=include_workers, include_models=include_models,
-                                       include_session_starts=include_session_starts,
+                                       include_session_starts=include_session_starts, include_activity=include_activity,
                                        model_reader=SessionModelReader(worker_models))
 
 
@@ -10549,7 +10550,8 @@ def _observe_worker_panes(reader: AccountPaneReader, parents: Sequence[staff.Sta
 
 
 def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, include_models: bool,
-                            model_reader: SessionModelReader, include_session_starts: bool = False) -> LocalRoleSessions:
+                            model_reader: SessionModelReader, include_session_starts: bool = False,
+                            include_activity: bool = True) -> LocalRoleSessions:
     from scripts.agents import code_mode
     from scripts.message import sessions
     from scripts.herdr import herdr, pane_launch
@@ -10575,7 +10577,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
         if not isinstance(error.__cause__, FileNotFoundError):
             print(f"accounts: unit counts are incomplete: {error}", file=sys.stderr)
         membership = staff.StaffSnapshot(())
-    detached = session_state.running_detached_work(membership)
+    detached = session_state.running_detached_work(membership) if include_activity else session_state.NO_DETACHED_WORK
     inputs.update(detached.inputs)
     for path in pane_launch.record_directory().glob("*.json"):
         inputs.add(path)
@@ -10749,7 +10751,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
         session_lines.append(f"session {identity} ({session['name']}): {label}{suffix}")
         if role in CLAUDE_GROUPS and directory is not None:
             members[role].append(LiveGroupMember(identity, session["name"], role, directory))
-        if role and directory is not None:
+        if include_activity and role and directory is not None:
             member_row = member.row if isinstance(member, session_staff.MemberFound) else owner
             if role == "workers":
                 state = session_state.classify(owner if owner is not None else session_state.UnrecordedStaff(),
@@ -10773,6 +10775,9 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                 claude_workers[identity] = directory
             else:
                 record_claude_model(directory, identity)
+    if not include_activity:
+        return LocalRoleSessions({}, members, (), tuple(session_lines), (), bool(registry.unreadable), frozenset(live),
+                                 native_account_problems=tuple(native_account_problems), staff_unreadable=staff_unreadable)
     stopped_producers = [member for member in producers.values()
                          if member.id not in test_producers and legacy_producer_family() == "claude"]
     for member in (*directors, *stopped_producers):
