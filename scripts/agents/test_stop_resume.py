@@ -10625,6 +10625,7 @@ class StopResumeTests(unittest.TestCase):
 REAL_PREPARE_MOVE = stop_resume._prepare_move  # pyright: ignore[reportPrivateUsage]
 REAL_MOVE_NOW = stop_resume._move_now  # pyright: ignore[reportPrivateUsage]
 REAL_TAB_OF = stop_resume._tab_of  # pyright: ignore[reportPrivateUsage]
+REAL_CURRENT_KIND = pane_launch.current_kind
 REAL_HUNG_ROW_HOLDER = stop_resume._hung_row_holder  # pyright: ignore[reportPrivateUsage]
 # A slow step waits for the deadline to end the holders. Under a load of 60 that takes more than 5 s.
 # This bound only stops a test that hangs; the deadline under test stays 0.5 s.
@@ -10757,19 +10758,37 @@ class MoveNowTests(unittest.TestCase):
 
     def test_move_prepares_multiple_members_with_one_pane_list(self) -> None:
         alpha, beta = str(uuid4()), str(uuid4())
+        rows = staff.StaffSnapshot(tuple(
+            staff.StaffRow(staff.StaffId(str(uuid4())), "session", name, staff.STAFF_ROOT,
+                           current_session=staff.StaffId(identity))
+            for name, identity in (("alpha", alpha), ("beta", beta))))
         reported: list[herdr.PaneIdentity] = [
             {"pane_id": f"pane-{identity}", "workspace_id": "workspace", "session_id": identity}
             for identity in (alpha, beta)]
+        identities = {20: alpha, 21: beta}
+
+        def socket_reply(method: str, *, pane_id: str) -> dict[str, object]:
+            self.assertEqual(method, "pane.process_info")
+            pid = next(pid for pid, identity in identities.items() if f"pane-{identity}" == pane_id)
+            return {"process_info": {"shell_pid": 10, "foreground_process_group_id": pid,
+                    "foreground_processes": [{"pid": pid, "name": "claude", "argv": ["claude"]}]}}
+
+        def native_process(pid: int, kind: str) -> herdr.NativeAgentProcess:
+            self.assertEqual(kind, "claude")
+            return herdr.NativeAgentProcess(herdr.EnvironmentThread(identities[pid]), "fixture", {})
+
         with (patch.dict(os.environ, {"HERDR_BIN": ""}),
               patch.object(herdr, "herdr_binary", return_value=MISSING_HERDR_BIN),
               patch.object(herdr.Herdr, "panes", return_value=reported) as panes,
-              patch.object(herdr.Herdr, "socket_request", return_value={"process_info": {
-                  "shell_pid": 10, "foreground_process_group_id": 20,
-                  "foreground_processes": [{"pid": 20, "name": "claude", "argv": ["claude"]}],
-              }}) as socket_request,
-              patch.object(staff, "runtime_id", side_effect=(alpha, beta)),
+              patch.object(herdr.Herdr, "socket_request", side_effect=socket_reply) as socket_request,
+              patch.object(herdr.Herdr, "run", side_effect=AssertionError("Herdr CLI used for source preparation")),
+              patch.object(staff, "initial_snapshot", return_value=rows),
+              patch.object(staff, "runtime_id", side_effect=identities.__getitem__),
               patch.object(pane_record, "read_strict", return_value={}),
+              patch.object(pane_record, "publication_for_session", return_value=None),
               patch.object(herdr.Herdr, "scan_row_panes", side_effect=AssertionError("full scan for a known pane")),
+              patch.object(herdr, "native_process", side_effect=native_process) as native,
+              patch.object(pane_launch, "current_kind", wraps=REAL_CURRENT_KIND),
               patch.object(stop_resume, "_tab_of", wraps=REAL_TAB_OF),
               patch.object(stop_resume, "running_on_account", return_value=sessions.SessionNotLive()) as account_read):
             results = stop_resume.move_sessions([alpha, beta], "claude3", why="fixture", cause="auto")
@@ -10778,6 +10797,7 @@ class MoveNowTests(unittest.TestCase):
         panes.assert_called_once_with()
         self.assertEqual(socket_request.call_args_list, [
             call("pane.process_info", pane_id=f"pane-{alpha}"), call("pane.process_info", pane_id=f"pane-{beta}")])
+        self.assertEqual(native.call_args_list, [call(20, "claude"), call(21, "claude")])
         self.assertEqual(account_read.call_args_list, [
             call(alpha, f"pane-{alpha}", kind="claude", capture_generation=True),
             call(beta, f"pane-{beta}", kind="claude", capture_generation=True)])

@@ -568,8 +568,9 @@ The preview and move report an incomplete member list when the Claude registry i
 The move saves the group selection and limits session moves to members with live evidence.
 Group discovery uses the staff and session records and skips board activity.
 Source preparation reads the Herdr pane list once for the batch.
-It checks each reported Claude pane with a direct Unix socket query.
-It uses a shared full scan when the pane report cannot prove the match.
+Backend detection and pane matching use the same pane list.
+They share a direct Unix socket reply when they check the same pane for a member.
+Pane matching uses a shared full scan when the pane report cannot prove the match.
 The stop checks the current process, its start time, and its source again.
 Each member has an independent result.
 The group command prints moved, pending, and failed members by staff name.

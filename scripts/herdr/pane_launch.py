@@ -398,6 +398,24 @@ class NativePaneReader(Protocol):
     def codex_resume_thread(self, pid: int) -> str: ...
 
 
+class NativeKindPanes(Protocol):
+    def reported_panes(self, identity: str) -> Sequence[Mapping[str, object]]: ...
+    def process_info(self, pane: str) -> object: ...
+
+
+_native_kind_panes: ContextVar[NativeKindPanes | None] = ContextVar("native_kind_panes", default=None)
+
+
+@contextmanager
+def observed_kind_panes(panes: NativeKindPanes) -> Generator[None]:
+    """Use the move's pane reports for backend detection."""
+    token = _native_kind_panes.set(panes)
+    try:
+        yield
+    finally:
+        _native_kind_panes.reset(token)
+
+
 def native_sessions(client: NativePaneServer, pane: Mapping[str, object]) -> set[str]:
     return _native_sessions(_process_info(client, pane), pane)
 
@@ -481,14 +499,24 @@ def native_kind(row: staff.StaffRow) -> str:
     """Read the current backend from its proved pane owner or process registry."""
     reader = cast(NativePaneReader, cast(object, import_module("scripts.herdr.herdr")))
     try:
-        client = reader.Herdr(reader.shared_session())
-        for pane in client.panes():
+        observed = _native_kind_panes.get()
+        if observed is None:
+            client = reader.Herdr(reader.shared_session())
+            panes = client.panes()
+
+            def process_info(pane: str) -> object:
+                return client.result("pane", "process-info", "--pane", pane).get("process_info")
+
+            read_process = process_info
+        else:
+            panes = observed.reported_panes(row.current_session)
+            read_process = observed.process_info
+        for pane in panes:
             report = pane.get("agent_session")
             identity = pane.get("session_id", cast(dict[str, object], report).get("value") if isinstance(report, dict) else "")
             if identity != row.current_session:
                 continue
-            reply = client.result("pane", "process-info", "--pane", str(pane["pane_id"]))
-            conversation = reader.foreground_pane_conversation(reply.get("process_info"), pane)
+            conversation = reader.foreground_pane_conversation(read_process(str(pane["pane_id"])), pane)
             if isinstance(conversation, ProvedPaneConversation) and conversation.identity == row.current_session:
                 return conversation.kind
     except (OSError, ValueError, herdr_types.HerdrFailure):

@@ -2034,14 +2034,24 @@ class Herdr:
         """Send one request to this session's socket."""
         return session_socket_request(self.session, method, **params)
 
-    def matches_move_pane(self, pane: str, identity: str) -> bool:
-        """Prove the reported Claude conversation from the foreground and registry."""
+    def move_pane_process_info(self, pane: str) -> dict[str, object] | None:
+        """Read one candidate pane through its session socket."""
         if os.environ.get("HERDR_BIN"):
-            return False
+            return None
         try:
             with operation_deadline.within(time.monotonic() + PROGRAM_TIMEOUT_SECONDS):
                 reply = self.socket_request("pane.process_info", pane_id=pane)
             info = json_object(reply.get("process_info"), "move pane process info")
+            return self._pane_process_info(info, pane, math.inf)
+        except (OSError, ValueError, HerdrFailure, subprocess.SubprocessError):
+            return None
+
+    @staticmethod
+    def matches_move_pane(info: dict[str, object] | None, identity: str) -> bool:
+        """Prove the reported Claude conversation from the foreground and registry."""
+        if info is None:
+            return False
+        try:
             _ = _pane_process_ids(info, "move pane process info")
             candidates: list[int] = []
             for process in _foreground_processes(info):

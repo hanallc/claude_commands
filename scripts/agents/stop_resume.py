@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
-from collections.abc import Callable, Collection, Generator, Mapping
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from contextvars import ContextVar, copy_context
 from io import StringIO, TextIOWrapper
@@ -1265,9 +1265,13 @@ class MoveBatchProgress:
 @final
 class MovePaneObservation:
     @cached_property
+    def client(self) -> herdr.Herdr:
+        return herdr.Herdr(herdr.shared_session())
+
+    @cached_property
     def panes(self) -> list[herdr.PaneIdentity]:
         with herdr.observation_snapshot():
-            return herdr.Herdr(herdr.shared_session()).panes()
+            return self.client.panes()
 
     @cached_property
     def reported(self) -> dict[str, list[herdr.PaneIdentity]]:
@@ -1276,6 +1280,9 @@ class MovePaneObservation:
             if identity := pane["session_id"]:
                 by_session.setdefault(identity, []).append(pane)
         return by_session
+
+    def reported_panes(self, identity: str) -> Sequence[herdr.PaneIdentity]:
+        return self.reported.get(identity) or ()
 
     def __init__(self) -> None:
         self.fallback: tuple[StaffSnapshot, pane_launch.NativePaneEvidence] | None = None
@@ -1287,6 +1294,27 @@ class MovePaneObservation:
                 scan = client.scan_row_panes(record, panes)
             self.fallback = (record, pane_launch.NativePaneEvidence(panes, scan))
         return self.fallback[1]
+
+
+@dataclass
+class MoveSourcePanes:
+    panes: MovePaneObservation
+    membership: StaffSnapshot
+    replies: dict[str, dict[str, object] | None] = field(default_factory=dict)
+
+    def reported_panes(self, identity: str) -> Sequence[herdr.PaneIdentity]:
+        return self.panes.reported_panes(identity)
+
+    def socket_info(self, pane: str) -> dict[str, object] | None:
+        if pane not in self.replies:
+            self.replies[pane] = self.panes.client.move_pane_process_info(pane)
+        return self.replies[pane]
+
+    def process_info(self, pane: str) -> object:
+        info = self.socket_info(pane)
+        if info is not None:
+            return info
+        return self.panes.client.result("pane", "process-info", "--pane", pane).get("process_info")
 
 
 @dataclass
@@ -1329,7 +1357,7 @@ class MoveBatch:
 
 _NEW_MOVE_REQUEST = NewMoveRequest()
 _move_batch: ContextVar[MoveBatch] = ContextVar("move_batch")
-_move_panes: ContextVar[tuple[MovePaneObservation, StaffSnapshot] | None] = ContextVar("move_panes", default=None)
+_move_panes: ContextVar[MoveSourcePanes | None] = ContextVar("move_panes", default=None)
 
 
 @contextmanager
@@ -1344,10 +1372,10 @@ def detached_moves() -> Generator[None]:
 
 def _tab_of(session: str, *, names: LaunchNames | LaunchNamesNotRead = _UNREAD_NAMES) -> herdr.TabSession | SessionNotFound:
     """Find an existing pane and retain its saved conversation when the herdr id is stale."""
-    client = herdr.Herdr(herdr.shared_session())
-    entries = pane_record.read(client.session)
     observed = _move_panes.get()
-    membership = (observed[1] if observed is not None else
+    client = observed.panes.client if observed is not None else herdr.Herdr(herdr.shared_session())
+    entries = pane_record.read(client.session)
+    membership = (observed.membership if observed is not None else
                   (LaunchNames.read() if isinstance(names, LaunchNamesNotRead) else names).tab_record)
     references = pane_launch.named_references(session, membership, entries)
     if not references:
@@ -1361,11 +1389,11 @@ def _tab_of(session: str, *, names: LaunchNames | LaunchNamesNotRead = _UNREAD_N
         owner = membership.by_id(reference.id) if isinstance(reference, pane_launch.StaffLaunchReference) else None
         identity = str(owner.current_session) if owner is not None else (
             reference.session if isinstance(reference, pane_launch.NativeLaunchReference) else "")
-        candidates = observed[0].reported.get(identity, ())
-        if len(candidates) == 1 and client.matches_move_pane(candidates[0]["pane_id"], identity):
+        candidates = observed.reported_panes(identity)
+        if len(candidates) == 1 and client.matches_move_pane(observed.socket_info(candidates[0]["pane_id"]), identity):
             pane = candidates[0]
             return herdr.TabSession(pane["pane_id"], pane.get("label") or "", pane["workspace_id"], identity)
-    evidence = observed[0].scan(membership, client) if observed is not None else pane_launch.ReadNativePanes.CURRENT
+    evidence = observed.panes.scan(membership, client) if observed is not None else pane_launch.ReadNativePanes.CURRENT
     tabs: dict[str, herdr.TabSession] = {}
     for reference in references:
         owner = membership.by_id(reference.id) if isinstance(reference, pane_launch.StaffLaunchReference) else None
@@ -4986,29 +5014,33 @@ def _read_move_source(member: ResolvedMoveMember, identity: str, record: StaffSn
                                        moves.RETRY_COMMAND if identity else "")
     try:
         publication = pane_record.publication_for_session(identity, record=record)
-        if owner is not None and owner.kind == "producer":
-            if is_test_role(owner.name):
-                configuration = models_registry.launch_snapshot()
-                kind = models_registry.producer_launch_settings(name=owner.name, configuration=configuration).kind
-                if models_registry.producer_profile_is_bound(owner.name, configuration):
-                    observed = _producer_current_kind(owner, publication.entry if publication is not None else None)
-                    if isinstance(observed, str):
-                        kind = observed
-            else:
-                kind = models_registry.producer_launch_settings().kind
-        elif publication is not None:
-            kind = pane_launch.agent_kind(publication.entry, record=record)
-        else:
-            kind = "claude"
-            if owner is not None:
-                try:
-                    kind = pane_launch.current_kind(owner)
-                except ValueError:
-                    pass  # The stop still requires exact native process proof.
         batch = _move_batch.get(None)
-        token = _move_panes.set((batch.panes, record) if batch is not None else None)
+        source_panes = MoveSourcePanes(batch.panes, record) if batch is not None else None
+        token = _move_panes.set(source_panes)
         try:
-            tab = _tab_of(member.reference)
+            with ExitStack() as scope:
+                if source_panes is not None:
+                    _ = scope.enter_context(pane_launch.observed_kind_panes(source_panes))
+                if owner is not None and owner.kind == "producer":
+                    if is_test_role(owner.name):
+                        configuration = models_registry.launch_snapshot()
+                        kind = models_registry.producer_launch_settings(name=owner.name, configuration=configuration).kind
+                        if models_registry.producer_profile_is_bound(owner.name, configuration):
+                            observed = _producer_current_kind(owner, publication.entry if publication is not None else None)
+                            if isinstance(observed, str):
+                                kind = observed
+                    else:
+                        kind = models_registry.producer_launch_settings().kind
+                elif publication is not None:
+                    kind = pane_launch.agent_kind(publication.entry, record=record)
+                else:
+                    kind = "claude"
+                    if owner is not None:
+                        try:
+                            kind = pane_launch.current_kind(owner)
+                        except ValueError:
+                            pass  # The stop still requires exact native process proof.
+                tab = _tab_of(member.reference)
         finally:
             _move_panes.reset(token)
         running = running_on_account(identity, tab.pane_id if isinstance(tab, herdr.TabSession) else "",
