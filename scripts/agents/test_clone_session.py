@@ -474,7 +474,7 @@ class CloneCommandTests(StaffTestCase):
                                       roster.NoShowrunner(), roster.NoDirector(), roster.NotAWorker(),
                                       session=roster.ClaudeSession(row.current_session)) for row in members]
         cast(Mock, roster.roster).return_value = roster.Roster(entries, [])
-        with patch.object(broadcast, "_send", return_value=("sent", "")) as deliver:
+        with patch.object(broadcast, "_send", return_value=broadcast.SendAttempt("sent", "")) as deliver:
             self.assertEqual(broadcast.main(["--here", "--from", "nate", "--producers", "Review update."]), 0)
         message = "Review update.\n\nSent directly to producers on this machine; do not pass it on."
         self.assertCountEqual(deliver.call_args_list, [

@@ -5,7 +5,7 @@ try:
 except FileNotFoundError:
     pass
 
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Collection, Generator, Iterable, Mapping, Sequence
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -55,7 +55,9 @@ from scripts.build_queue import admission_records as records
 from scripts.build_queue import ci_job_start
 from scripts.build_queue import named_machines
 from scripts.build_queue import placement
+from scripts.build_queue import stack_sampler
 from scripts.build_queue import step_estimator
+from scripts.build_queue import step_unit
 from scripts.build_queue import progress_profile as progress
 from scripts.build_queue import remote_use
 from scripts.build_queue import memory_trace
@@ -3465,6 +3467,8 @@ class AdmissionServer:
         self.configuration: gate.UsableAdmissionConfiguration | gate.UnusableAdmissionConfiguration = gate.UnusableAdmissionConfiguration("configuration not read")
         self.last_usable_configuration: records.MemoryConfig | NoPass = NoPass()
         self.request_slow_seconds: float = float("inf")
+        # Started at the first request that a finite slow limit times; it names where a slow request spends its time.
+        self.stack_sampler: stack_sampler.StackSampler | None = None
         self.caller_versions: dict[str, str] = {}
         self.slots: dict[str, records.RunSlot] = {}
         self.ended_step_plans: dict[str, wire.RunIdentity] = {}
@@ -7540,6 +7544,21 @@ done
         if not ended:
             return
         self.input_event_count += 1
+        from scripts.aws_target import gate_dispatch
+
+        for saved in self.assignments.values():
+            if saved.assignment.episode not in ended:
+                continue
+            if saved.assignment.destination.provider == "scaler":
+                # No reader needs the journal of a forgotten episode (List 2718).
+                try:
+                    _ = gate_dispatch.GateDispatchJournal(self._aws_gate_journal(saved.assignment)).remove()
+                except OSError as error:
+                    print(f"AWS gate journal removal failed: {error}", file=sys.stderr, flush=True)
+            # A lint step whose owner ended with no report can leave its unit; the queue removes it (List 2681).
+            elif (isinstance(saved.terminal_report, placement.NoTerminalReport)
+                    and (unit := self._lint_step_unit(saved.assignment)) is not None):
+                step_unit.remove(unit.name)
         self.assignments = {key: saved for key, saved in self.assignments.items()
                             if saved.assignment.episode not in ended}
         for episode in ended:
@@ -8163,6 +8182,13 @@ done
             == (request.episode, request.owner, request.since, request.constraints.source_key, destination)
             for saved in self.assignments.values())
 
+    def _has_other_place(self, request: wire.PlacementRequest, destination: placement.PlacementDestination) -> bool:
+        """Tell whether a candidate other than this destination is not excluded for good."""
+        current = self._current_fixed_eligibility(request)
+        return any(candidate.destination != destination
+                   and not isinstance(current.get(candidate.destination.target, candidate.eligibility), placement.FixedExclusion)
+                   for candidate in request.constraints.candidates)
+
     def _lane_eligibility(self, request: wire.PlacementRequest, destination: placement.PlacementDestination
                           ) -> placement.AllowedHost | placement.FixedExclusion | placement.TemporaryExclusion:
         """Check the current lane and the switch for new work."""
@@ -8198,6 +8224,10 @@ done
             try:
                 if isinstance(target_config.lane_limit(registry, destination.target, name, required=True),
                               target_config.ClosedLane):
+                    if destination.provider == "local" and self._has_other_place(request, destination):
+                        # A local lane of 0 is not an available place, so the step does not stand in its line (nate, Dec 6).
+                        return placement.FixedExclusion(
+                            f"the {target_config.lane_repository_name(name)} lane on {destination.target} is 0")
                     return placement.TemporaryExclusion(closed)
             except conf.Unusable as error:
                 return placement.TemporaryExclusion(f"{closed}. {error}")
@@ -8479,10 +8509,12 @@ done
         from scripts.aws_target.config import account_settings_path
 
         claim = placement.assigned_claim_reference(assignment)
-        journal = self.state_dir / f"aws-gate-{claim.claim_id}.json"
         directory = target_config.ssh_target_state_directory("aws").resolve()
-        return gate_dispatch.GateDispatchBinding(claim, journal, directory, conf.path("build_targets").resolve(),
-                                               account_settings_path().resolve())
+        return gate_dispatch.GateDispatchBinding(claim, self._aws_gate_journal(assignment), directory,
+                                               conf.path("build_targets").resolve(), account_settings_path().resolve())
+
+    def _aws_gate_journal(self, assignment: placement.PlacementAssignment) -> Path:
+        return self.state_dir / f"aws-gate-{placement.assigned_claim_reference(assignment).claim_id}.json"
 
     def _require_enabled_scaler(self, request: wire.PlacementRequest, destination: placement.PlacementDestination,
                                 registry: Path) -> None:
@@ -10283,11 +10315,16 @@ done
                                                          self._decline_wait_seconds(), outcome.decline_kind)
                     self.assignments[key] = replace(saved, terminal_report=terminal, provider=request.claim,
                                                     retry=retry, aws_refusal=aws_refusal)
+                    unit = self._lint_step_unit(assignment)
                     if isinstance(outcome, placement.AttemptCompleted):
-                        self._record_step(assignment, outcome.status)
+                        # List 2681: systemd gives the status of a local lint step; the reported status proves nothing.
+                        self._record_step(assignment, outcome.status if unit is None
+                                          else step_unit.granted_status(unit.name, unit.command))
                     elif isinstance(outcome, (placement.AttemptDeclined, placement.PrelaunchRefused)):
                         # A decline ends an expired pin, the same as a claim failure (bob 16:14, E1 point 7).
                         self._end_failed_pin(assignment, outcome.reason)
+                    if unit is not None:
+                        step_unit.remove(unit.name)
                     self._refresh_after_mac_busy_refusal(assignment.destination, terminal)
                 elif previous.outcome == outcome:
                     terminal = (replace(previous, path=path)
@@ -10451,10 +10488,25 @@ done
         lineage = build_targets.read_caller_lineage(self.proc.path, peer, started)
         return isinstance(build_targets.blocking_hold(holds, own_key, lineage), build_hold.Holder)
 
-    def _record_step(self, assignment: placement.PlacementAssignment, status: int) -> None:
-        """Keep the completed step of a run, so a later step of the run can prove a step fact (List 2602)."""
+    def _lint_step_unit(self, assignment: placement.PlacementAssignment) -> step_unit.StepUnit | None:
+        """The unit that runs a local lint step (List 2681); other steps run with no unit."""
+        request = self.placement_requests.get(assignment.episode)
+        if (request is None or assignment.destination.provider != "local"
+                or not target_config.command_is_lint(request.constraints.command)):
+            return None
+        return step_unit.StepUnit(step_unit.unit_name(assignment), request.constraints.command)
+
+    def _record_step(self, assignment: placement.PlacementAssignment, status: int | None) -> None:
+        """Keep the completed step of a run, so a later step of the run can prove a step fact (List 2602).
+
+        A None status is a lint step whose unit does not prove its result; the queue records no step for it.
+        """
         request = self.placement_requests.get(assignment.episode)
         if request is None or not isinstance(request.run, wire.RunIdentity):
+            return
+        if status is None:
+            print(f"memory admission: the lint step unit of {assignment.episode} does not prove its result; no step recorded",
+                  file=sys.stderr, flush=True)
             return
         destination = assignment.destination
         target = named_machines.local_machine() if destination.provider == "local" else destination.target
@@ -10771,26 +10823,47 @@ done
         if self.stopped or isinstance(self.pending_reload, PendingReload):
             return []
         started, cpu_started = self.clock.monotonic(), time.thread_time()
+        sampler = self._begin_stack_sample()
         try:
             replies = self._handle_request(request, connection)
             return [] if self.stopped else replies
         finally:
+            stacks = sampler.end() if sampler is not None else Counter[tuple[str, ...]]()
             if not self.stopped:
-                self._log_request_timing(request, started, cpu_started)
+                self._log_request_timing(request, started, cpu_started, stacks)
 
-    def _log_request_timing(self, request: wire.Request, started: float, cpu_started: float) -> None:
+    def _begin_stack_sample(self) -> stack_sampler.StackSampler | None:
+        """Watch the outermost request when a slow limit is set; a nested request keeps the outer watch."""
+        if math.isinf(self.request_slow_seconds):
+            return None
+        if self.stack_sampler is None:
+            self.stack_sampler = stack_sampler.StackSampler()
+        if self.stack_sampler.watch is not None:
+            return None
+        self.stack_sampler.begin(self.request_slow_seconds)
+        return self.stack_sampler
+
+    def _log_request_timing(self, request: wire.Request, started: float, cpu_started: float,
+                            stacks: Counter[tuple[str, ...]]) -> None:
         wall = self.clock.monotonic() - started
         if wall > self.request_slow_seconds:
             cpu = time.thread_time() - cpu_started
-            print(f"admission request {type(request).__name__}: wall={wall:.3f}s cpu={cpu:.3f}s",
+            samples = f" samples {stacks.total()}: {stack_sampler.sample_summary(stacks)}" if stacks else ""
+            print(f"admission request {type(request).__name__}: wall={wall:.3f}s cpu={cpu:.3f}s{samples}",
                   file=sys.stderr, flush=True)
 
     def _report_parent_gate(self, request: status_wire.ParentGateTargets,
                             connection: Connection | NoConnection) -> wire.Ok | wire.Refused:
         record = next((row for row in self.reservations.values() if row.reservation_id == request.reservation), None)
         if (record is None or not isinstance(record.place, wire.LocalPlace)
-                or not isinstance(record.ending, NotEnding) or not isinstance(connection, Connection)):
+                or not isinstance(record.ending, NotEnding)
+                or not isinstance(record.finalization, NoFinalizationIntent) or not isinstance(connection, Connection)):
             return wire.Refused("The parent reservation is unavailable")
+        key = self.current_assignments.get(record.episode)
+        saved = self.assignments.get(key) if key is not None else None
+        if (saved is None or saved.assignment.destination.provider != "local"
+                or not isinstance(self._assignment_state(saved), placement.CurrentAssignment)):
+            return wire.Refused("The parent reservation has no current queue placement")
         credentials = connection.socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
         pid, uid, _ = struct.unpack("3i", credentials)
         if ((uid != os.getuid() and self._account(record.owner) != uid)
@@ -11953,6 +12026,8 @@ done
             recoveries = tuple(self.mac_disk_recoveries.values())
         self.stopped = True
         self.alerts.close()
+        if self.stack_sampler is not None:
+            self.stack_sampler.close()
         for worker in self.host_targets.values():
             worker.close()
         self.scaler_reader.close()

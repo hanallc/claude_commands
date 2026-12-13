@@ -880,6 +880,7 @@ class Message:
     acceptance: SendAcceptance = field(default=OrdinarySendAcceptance(), compare=False, repr=False)
     review_ask: str = ""
     review_queue_recipient: str = ""
+    relay_membership: staff.StaffSnapshot | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if not self.shown_sender:
@@ -4552,7 +4553,8 @@ def _registry_name_matches(to: str, entries: list[roster.RosterEntry]) -> list[r
 
 def _matched_recipient(
     to: str, matches: list[roster.RosterEntry], destination: LocalOnly | NamedMachine,
-) -> SessionRecipient | RemoteDelivery:
+    *, roster_worker: bool = False,
+) -> SessionRecipient | RemoteDelivery | RecipientLookupFailed:
     from scripts.message import roster
 
     if len(matches) > 1:
@@ -4560,6 +4562,8 @@ def _matched_recipient(
     entry = matches[0]
     if isinstance(entry.reach, roster.CannotReceiveMessages):
         _cannot_receive_message(entry)
+    if roster_worker and to.startswith(WORKER_PREFIX):
+        return _roster_worker_recipient(entry)
     if isinstance(entry.thread, roster.CodexThread) and to == f"session:{entry.thread.thread_id}":
         if isinstance(destination, NamedMachine):
             return RemoteDelivery(destination.host, f"codex:{entry.thread.thread_id}")
@@ -4571,6 +4575,27 @@ def _matched_recipient(
             return RemoteDelivery(destination.host, f"session:{entry.session.session_id}", selected_conversation=True)
         return RemoteDelivery(destination.host, entry.reach.address)
     return _messageable_recipient(entry)
+
+
+def _roster_worker_recipient(entry: roster.RosterEntry) -> SessionRecipient | RecipientLookupFailed:
+    from scripts.herdr import herdr
+    from scripts.message import roster
+
+    status, _, pane_id = entry.status.partition("; pane ")
+    if (entry.role != "worker" or roster.is_closed_worker(entry)
+            or status not in ("running", "working", "idle", "done", "unknown")):
+        return RecipientLookupFailed(f"{entry.name}: the roster does not verify a running worker")
+    if address := roster.native_session_address(entry):
+        return ClaudeRecipient(address)
+    if isinstance(entry.thread, roster.CodexThread) and entry.thread.thread_id:
+        address = f"codex:{entry.thread.thread_id}"
+        pane = entry.pane
+        if pane_id and isinstance(pane, roster.NoHerdrPane) and isinstance(entry.daemon, roster.NotDaemonSession):
+            # The roster reports worker panes in the shared herdr session.
+            pane = HerdrPlace(herdr.shared_session(), pane_id)
+        if isinstance(pane, HerdrPlace) or isinstance(entry.daemon, codex_daemon.CodexDaemon):
+            return _messageable_recipient(replace(entry, reach=roster.Messageable(address), pane=pane))
+    return RecipientLookupFailed(f"{entry.name}: the roster does not verify a native delivery route")
 
 
 def _closed_codex_worker(entry: roster.RosterEntry) -> bool:
@@ -4699,7 +4724,7 @@ def _peer_has_live_session(host: str, address: str) -> bool:
 def resolve_recipient(
     target: str | FixedStaffLookup, scope: RecipientResolutionScope, observed: roster.Roster, *,
     membership: staff.StaffSnapshot | None = None, records: list[sessions.SessionRecord] | None = None,
-    skip_closed: bool = False,
+    skip_closed: bool = False, roster_worker: bool = False,
 ) -> DeliveryRoute:
     """Resolve locally first and require a current staff row for a fixed staff lookup."""
     from scripts.message import roster
@@ -4786,7 +4811,7 @@ def resolve_recipient(
                     if isinstance(result.destination, NamedMachine):
                         return RemoteDelivery(result.destination.host, staff_queue_key(member.id))
                     return ClaudeRecipient(f"session:{member.current_session}")
-            route = _matched_recipient(to, result.entries, result.destination)
+            route = _matched_recipient(to, result.entries, result.destination, roster_worker=roster_worker)
             if (isinstance(route, RemoteDelivery) and route.selected_conversation
                     and isinstance(member, staff.StaffRow)):
                 return RemoteDelivery(route.host, staff_queue_key(member.id))
@@ -5844,7 +5869,10 @@ def _staff_relay_fallback() -> accounts.ClaudeLaunchAccount | accounts.LegacyHom
 def _relay_account(message: Message) -> accounts.ClaudeLaunchAccount | accounts.LegacyHomeLaunch:
     from scripts.accounts import accounts, role_map
 
-    member = _relay_sender_row(message.stamp)
+    membership = message.relay_membership
+    if membership is None and message.message_kind is review_hold.SessionMessageKind.USER_ANNOUNCEMENT:
+        membership = staff.StaffSnapshot(())
+    member = _relay_sender_row(message.stamp, membership)
     if isinstance(member, NoStaffSender):
         return accounts.account_for_unscoped_launch(os.environ)
 
@@ -7679,6 +7707,15 @@ def _send_once_attempt(options: Options, key: str) -> Result:
     return result
 
 
+def _roster_announcement(options: Options) -> bool:
+    return (options.message_kind is review_hold.SessionMessageKind.USER_ANNOUNCEMENT
+            and isinstance(options.scope, LocalOnly)
+            and isinstance(options.selection, RosterLookup)
+            and options.to.startswith((SESSION_PREFIX, CODEX_PREFIX, SOCKET_PREFIX, WORKER_PREFIX))
+            and not (options.key or options.owner_generation or options.delivery_id
+                     or options.broadcast_retry or options.director_release))
+
+
 def send_with_membership(options: Options) -> Result:
     try:
         membership = (staff.snapshot() if options.to != USER
@@ -7686,7 +7723,9 @@ def send_with_membership(options: Options) -> Result:
     except staff.StaffUnreadable as error:
         reason = f"staff lookup for {options.to!r}: {error}"
         print(f"send.py: {reason}", file=sys.stderr)
-        raise RecipientStaffLookupFailed(reason) from error
+        if not _roster_announcement(options):
+            raise RecipientStaffLookupFailed(reason) from error
+        membership = staff.StaffSnapshot((), completeness=staff.StaffCompleteness.INCOMPLETE)
     if not isinstance(options.recipient_identity, LogicalRecipientIdentity):
         return _send(options, membership=membership)
     identity = Message(options.recipient_identity.name, options.sender or default_sender(),
@@ -7956,6 +7995,21 @@ def worker_result_input_matches(worker: staff.StaffRow, membership: staff.StaffS
     return False
 
 
+def worker_result_turn_ended(worker: staff.StaffRow, membership: staff.StaffSnapshot,
+                             expected: worker_panes.TranscriptCursor) -> bool:
+    """Tell if the worker transcript shows a turn end after the result input at the cursor."""
+    from scripts.herdr import worker_panes
+
+    source = _result_transcript_source(worker, membership)
+    if isinstance(source, NoResultTranscript):
+        return False
+    stream = worker_panes.transcript_stream(worker, source)
+    if stream != expected.stream:
+        return False
+    return any(cursor.position > expected.position and worker_panes.transcript_turn_boundary(entry)
+               for entry, cursor in _result_transcript_cursors(source, stream))
+
+
 class OrdinaryWorkerMessage(Enum):
     SEND = "send a message without a detached run receipt"
 
@@ -7971,6 +8025,7 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                         review_text: str = "", skip_closed: bool = False,
                         batch_prompt: LegacyWorkerBatchPrompt | OrdinaryWorkerPrompt = OrdinaryWorkerPrompt.SEND,
                         acceptance: SendAcceptance = ORDINARY_SEND_ACCEPTANCE,
+                        announcement: bool = False,
                         ) -> Result | WorkerResultHolderRelay | WorkerResultSubmitted:
     """Deliver to a proved pane or retain the message through its holder."""
     from scripts.herdr import worker_panes
@@ -8001,6 +8056,8 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
             transcript: WorkerResultTranscript | UnverifiedWorkerResultTranscript = (
                 UnverifiedWorkerResultTranscript.UNAVAILABLE)
             ordinary_states = (herdr.AgentStatus.WORKING, herdr.AgentStatus.IDLE, herdr.AgentStatus.DONE)
+            # The prompt still checks the worker's native identity when the status is unknown.
+            open_with_unknown_status = announcement and state.status is herdr.AgentStatus.UNKNOWN
 
             def check_readiness() -> None:
                 try:
@@ -8029,9 +8086,10 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                 attempting_input = True
 
             def check_message_status() -> None:
-                status = prompt_client.readiness(state.pane)["agent_status"]
-                if status not in ordinary_states:
-                    raise herdr_types.HerdrFailure(f"worker is {status.value}")
+                if not open_with_unknown_status:
+                    status = prompt_client.readiness(state.pane)["agent_status"]
+                    if status not in ordinary_states:
+                        raise herdr_types.HerdrFailure(f"worker is {status.value}")
                 if isinstance(acceptance, StaffTransportAcceptance):
                     acceptance.start()
 
@@ -8044,7 +8102,7 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                 on_submission = result_submission
             else:
                 wait_for_idle = False
-                can_prompt = state.status in ordinary_states
+                can_prompt = state.status in ordinary_states or open_with_unknown_status
                 on_submission = submission
 
             if can_prompt:
@@ -8553,7 +8611,9 @@ def queue_director_batch(mailbox: StaffClaudeRecipient, batch: review_hold.Reser
         if staff.authority_snapshot().by_id(row.id) != row:
             return Result("retry", "the director changed during group release")
         reason = f"the group is queued for {address}"
-        enqueue(message, reason, started, mailbox=mailbox, director_group=True)
+        # The group is kept like a message after a busy lock: the next unlock for the director sends it.
+        review_hold.mark_kept(row.id)
+        enqueue(message, reason, started, mailbox=mailbox, director_group=True, kept_after_busy=True)
         receipt = director_batch_receipt(batch, session, row.id, director_kind=row.kind)
         if isinstance(receipt, RepeatAccepted):
             return Result("queued", reason, receiver=address)
@@ -9165,17 +9225,27 @@ def deliver_kept(identity: staff.StaffId) -> int:
             # The mark goes before the claim loop. A keeper after this point writes a new mark,
             # and this run starts the next run when it frees the lock.
             review_hold.clear_kept_mark(identity)
-            return _deliver_kept_locked(identity)
+            code = _deliver_kept_locked(identity)
     except TimeoutError:
         return 0
+    if code != 0:
+        # The mark goes after the unlock, so this run starts no new run. The next holder's unlock
+        # starts one, so a message kept for a director that cannot take it now is not left behind.
+        review_hold.mark_kept(identity)
+    return code
 
 
 def _deliver_kept_locked(identity: staff.StaffId) -> int:
-    if staff.authority_snapshot().by_id(identity) is None:
+    member = staff.authority_snapshot().by_id(identity)
+    if member is None:
         return 0
     if isinstance(current_director_hold(identity), review_hold.DirectorPauseHold):
         # The pause transfer takes the queued messages with the continuation.
         return 0
+    if not isinstance(sessions.session_liveness(str(member.current_session)), sessions.LiveSessionProcess):
+        # A send now would only queue the message again; the next unlock tries again.
+        print(f"deliver-kept: {member.name}: the director's session is not live", file=sys.stderr)
+        return EXIT["failed"]
     # The keeper writes to the queue of the address it resolved, which can be a session queue.
     # The stable recipient names the member in each of them.
     owner = staff_queue_key(identity)
@@ -9210,12 +9280,33 @@ def _deliver_kept_locked(identity: staff.StaffId) -> int:
                 if delivered:
                     # The entry is gone, so its once key protects nothing. A queued copy keeps its own key.
                     _forget_kept_receipts_locked([receipt])
+                elif result.outcome == "queued":
+                    # The send queued a plain copy under the receipt key: keep it in the kept set.
+                    _keep_queued_copy_locked(folder, owner, receipt)
+            if result.outcome == "queued":
+                failures += 1
         else:
             # No new run starts: a new mark would start a run at each unlock, also this run's own unlock.
             # The message waits for the next kept message or send.py pending.
             failures += 1
             print(f"deliver-kept: {receipt}: {result.outcome}: {result.detail}", file=sys.stderr)
     return EXIT["failed"] if failures else 0
+
+
+def _keep_queued_copy_locked(folder: Path, owner: str, receipt: str) -> None:
+    for path in sorted(folder.glob("*.jsonl")):
+        rows = _read_queue_rows(path)
+        updated: list[QueueRow] = []
+        for row in rows:
+            if (isinstance(row, ReadableQueueRow) and row.message.get("key") == receipt
+                    and row.message.get("stable_recipient") == owner and not row.message.get("kept_after_busy")):
+                entry = row.message.copy()
+                entry["kept_after_busy"] = True
+                row = _new_queue_row(entry)
+            updated.append(row)
+        if updated != rows:
+            _rewrite_queue(path, updated)
+    sync_folder(folder)
 
 
 def _forget_kept_receipts_locked(receipts: list[str]) -> None:
@@ -9232,7 +9323,7 @@ def _send_kept(entry: QueuedMessage, receipt: str) -> Result:
     # The conversation lock is a local file, so the recipient is on this machine.
     # The queue keeps the text without its sender header: the relay adds the header once.
     # The first send recorded the original key and its once state, so only the receipt key goes here.
-    # A kept message has no review_batch (a group release fails instead) and no reference (a user push only).
+    # A kept director group goes again as one plain send of its text. A kept message has no reference (a user push only).
     options = parse(["--here", "--to", entry["to"], "--from", entry["from"], "--summary", entry["summary"],
                      "--text", entry["text"], "--key", receipt, "--once-per-key"])
     if entry.get("urgent"):
@@ -9521,7 +9612,16 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
         elif isinstance(stamp, CodexSender):
             identities.add(stamp.thread_id)
         participants = roster.MessageParticipants(frozenset(identities))
-    observed = (roster.roster(os.environ, roster.ThisMachine(), membership=membership, registry=registry,
+    roster_worker = (target.startswith(WORKER_PREFIX) and _roster_announcement(options)
+                     and membership.completeness is staff.StaffCompleteness.INCOMPLETE)
+    roster_membership = membership
+    if roster_worker:
+        # Use retained rows to find live workers. Route each send with the roster evidence.
+        try:
+            roster_membership = staff.local_snapshot()
+        except staff.StaffUnreadable:
+            pass
+    observed = (roster.roster(os.environ, roster.ThisMachine(), membership=roster_membership, registry=registry,
                              participants=participants) if needs_recipient_roster or needs_sender_roster
                 else roster.Roster([], []))
     raw_socket = not fixed and target.startswith("uds:")
@@ -9558,7 +9658,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
         try:
             selected = options.selection if isinstance(options.selection, FixedStaffLookup) else target
             route = resolve_recipient(selected, options.scope, observed, membership=membership, records=running,
-                                      skip_closed=options.skip_closed)
+                                      skip_closed=options.skip_closed, roster_worker=roster_worker)
         except RecipientNameMissing as error:
             from scripts.message import failed_lookup
 
@@ -9970,7 +10070,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
             result = deliver_worker_text(route.row, membership, agent_text(message),
                                          sender=message.sender, timeout=options.timeout, selection=options.selection,
                                          skip_closed=options.skip_closed, batch_prompt=batch_prompt,
-                                         acceptance=message.acceptance)
+                                         acceptance=message.acceptance, announcement=announcement)
             assert isinstance(result, Result)
         else:
             claude_started = time.monotonic()
@@ -10036,7 +10136,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
             else:
                 assert isinstance(plan, RelayAttempt)
                 live = records
-                relay_message = replace(message, to=plan.message.to, claude_attempt=plan.message.claude_attempt)
+                relay_message = replace(message, to=plan.message.to, claude_attempt=plan.message.claude_attempt,
+                                        relay_membership=membership if announcement else None)
                 postmaster_recipient = _postmaster_recipient(plan, live, membership)
                 entry_id = postmaster.new_entry_id()
                 try:

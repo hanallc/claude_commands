@@ -85,16 +85,18 @@ The assignment must match the gate's placement episode and submitting process.
 The queue must confirm that the saved attempt is current.
 The gate checks a supplied assignment at startup.
 For `--tests-only` and `--affected`, the assignment source key must match the resolved `--repo` checkout.
-Without a supplied assignment, a direct gate asks `first_step.admitted_run` to place the test checkout.
-The queue offers natedev and the Mac Linux guest for eligible direct gates.
-A direct integrate job asks after it creates the merge tree.
-The nightly gate asks after it prepares the fetched checkout.
+Hand runs of `--tests-only`, `--module`, `--types-only` and `--affected` use `copies.run_copy` for placement.
+A checkpoint gate requests placement after it creates the merge tree.
+The nightly gate requests placement after it prepares the fetched checkout.
 The gate keeps merge writes, validation, push, promotion and nightly publication on natedev.
 The local runner keeps the queue grant until the suites end.
 The suites publish progress to the sidecar from the granted request.
 Standalone named module tests use the same default targets as full gates.
-A nested named gate reuses its live parent reservation on natedev.
-Copy wrappers apply this rule before target overrides.
+A nested gate runs one job at a time under its parent placement.
+On natedev, the queue must confirm the parent reservation and its current placement.
+In an AWS or Mac Linux guest, `GATE_GUEST_PARENT_PID` names the parent gate.
+The nested gate requires the existing module launch proof for that exact parent process.
+An independent gate in a copy requests its own placement.
 `--promote-only` runs on natedev.
 Named module results supply no pass certificate.
 If the gate cannot verify a supplied assignment, it reports the reason and starts no runner.
@@ -441,11 +443,11 @@ The launcher fixture replaces non-Git commands; the formatter still runs real ta
 It tests all modules before it pushes the merge.
 It discovers every `scripts/**/test_*.py` module outside `__pycache__`.
 In a Claude session, start a unit's affected gate as a [detached run](#targeted-tests).
-A direct `--affected` call prints the `copies.py run` command on standard error and exits with status 1.
-The command uses the Git worktree root and its current `HEAD` commit.
-The inner gate command always has one `--repo '{tree}'` option for the prepared checkout.
-This option replaces any `--repo` or `--checkout` options from the direct call.
-The gate requires a handoff from `copies.py run` or `copies.py gate-step` before it starts placement or tests.
+Start `--tests-only`, `--module`, `--types-only` or `--affected` from a clean worktree.
+The gate submits the worktree's `HEAD` through `copies.run_copy` and returns the run's exit status.
+The gate asks you to commit first if the worktree has uncommitted changes.
+The submitted command uses `--repo '{tree}'` for the prepared checkout.
+`copies.py run` uses the prepared checkout's gate when the command names an installed gate script.
 `./scripts/lib/py -m scripts.production.gate` accepts the same options.
 `build_steps.command_job` reads these command forms for the memory feed and copy lease names.
 It names integration, promotion, nightly tests, all tests, affected tests, or selected modules from the arguments.
@@ -563,14 +565,13 @@ The gate result stays in buildlog `gate_runs`: the commit, tree, status, selecti
 A Claude session uses this form: a unit director, a showrunner or a worker.
 Set `RUN_FOLDER` to the unit director's `SESSION_DIR` or the showrunner's `STATE_DIR`.
 A worker's run always uses its own run folder, so `--session-dir` has no effect for it.
-A terminal caller runs the inner `copies.py run` command directly.
+A terminal caller can run `./scripts/lib/py scripts/production/gate.py --affected` directly.
 Run this command from the `claude_commands` worktree root.
 
 ```sh
 ~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py start \
   --session-dir "${RUN_FOLDER}" --kind python-tests --label "Affected gate" -- \
-  ~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run \
-  --repo . --commit HEAD -- ./scripts/lib/py scripts/production/gate.py --affected
+  ./scripts/lib/py scripts/production/gate.py --affected
 ```
 
 `SuiteMode.TARGETED` enables selection and takes the `test-affected` admission step.
@@ -1279,6 +1280,8 @@ Git, executable stand-ins, and selected unit and child-handoff cases retain real
 
 The land line claims, tests and merges a row with no producer go.
 `add --approved-by` and `approve --by` still record a go for an exact commit; a group member keeps it only for that commit.
+`add` and `migrate` refuse an invalid review trial line before they save the request.
+`claim-group` returns an eligible saved request with an invalid review trial line. It prints the `send` notice to stderr and continues with the other requests.
 `list` shows why a row cannot enter a group. It shows no `waits for approve` reason.
 `migrate` converts a free old row into one request per commit under the queue lock.
 Each request gets a stable ID when it enters the line.
@@ -1290,6 +1293,8 @@ A group ID holds the claim second and the first row's commit. When that ID exist
 Run `take-bump` again to recover the arguments if dispatch stops.
 One worker holds the bump execution lock from input validation through completion.
 A refusal releases that worker's claim and returns the same request ID without approval.
+A failed run whose merge is on its destination branch completes the claim, so `take-bump` takes the next bump.
+The next promotion carries that merge to main.
 The queue refuses approval or migration for a checkpoint with a live bump claim.
 A group skips checkpoints with live bump claims.
 `claim-group` selects compatible approved rows in line order by destination, branch, and policy.
@@ -1360,6 +1365,8 @@ The text entry uses the line of the commit, or "No visible change: <why>", or th
 The scan reads the merges of its own run first, then the older merges.
 The scan starts no new older merge after half the publication deadline.
 It reports the number of older merges that it left for the next merge run.
+After the merges of its own run, the scan commits the lists and saves its record, then tells the merge run so.
+A deadline after that point is a warning, not a failure: the merge run finishes, and the next merge run reads the older merges.
 A review list that was not written, a failed fetch of main or an item link that was not saved fails the publication. The merge run does not finish.
 Before the push, the group stops when a saved item has no delivery record.
 A row that main got through another delivery completes only after each of its saved items has a delivery record and an entry.
@@ -1394,6 +1401,7 @@ A main check has no rows, so it cannot find such a conflict.
 Then the planner checks the new main.
 A row that failed alone on any tree in the group is a candidate after the move.
 The planner confirms each such candidate on the new main before it tests the other rows.
+A candidate that never failed alone runs first, so it can publish before main moves again.
 The split parts of the other pending rows stay, so the bisect does not start again.
 The planner uses the saved ledger when it already has the necessary test evidence.
 The subset search limit is `merge_groups.subset_run_limit`. Its default is 30.
@@ -1413,6 +1421,8 @@ A checkpoint that passes on main but fails with published changes goes back for 
 The group checks that published history does not contain a checkpoint before it returns it.
 A checkpoint with a returned ancestor stays held on that ancestor.
 A red main, a missing verdict or a search limit holds the undecided checkpoints.
+`land_queue.py return-member "<label>"` asks the claiming group to return one claimed checkpoint.
+The group returns it after its current step and tests the other rows again.
 A filing failure holds the undecided checkpoints before publication.
 The group records a return separately from a delivery.
 
@@ -1422,6 +1432,8 @@ The runner reuses the saved gate result unless the base or gate policy changed.
 It retains the merge lock across this reload.
 A resumed publication checks origin before it retries a push.
 An accepted push resumes at promotion or completion.
+A change review scan failure leaves completed checkpoints done and lets the next group claim proceed.
+The next scan for that branch adds the remaining review rows from merged history.
 A search limit resumes from the saved position when main and the base are the same.
 The group files its remaining intermittent and unexplained failures before it archives the completed record.
 The gate logs stay with the group evidence.
@@ -1490,6 +1502,8 @@ A failure that does not reproduce by itself leaves other merges eligible.
 A test that fails on main holds every pending row in the group.
 Release a held row only after every blocking item closes.
 A fix for an open blocking item goes ahead of ordinary rows, after fixes already in the line.
+`take-bump` takes such a red fix first, ahead of bump rows, as a bump. The row needs no `--bump` and no stop order (nate, Dec 11).
+`land_queue.py list` shows it as `red fix: next for take-bump`.
 If filing fails, hold the row and notify the merge unit.
 Retry filing on the next claim.
 
