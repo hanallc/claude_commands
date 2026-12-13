@@ -1,8 +1,8 @@
 """Wait for a copy command after the owner replaces Python with Bash."""
 from __future__ import annotations
 
-from collections.abc import Sequence
-from contextlib import ExitStack
+from collections.abc import Generator, Sequence
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
@@ -34,6 +34,37 @@ def read_status(path: Path) -> int:
     if not 0 <= status <= 255:
         raise ValueError("invalid copy command status")
     return status
+
+
+@contextmanager
+def resume_command(state: str, pin: Path, original_args: Sequence[str]) -> Generator[tuple[str, int]]:
+    with TemporaryFile() as state_file:
+        write_entry(state_file, state)
+        descriptor = state_file.fileno()
+        resume = [f"{RESUME_FD}={descriptor}"]
+        if "BASH_ENV" in os.environ:
+            resume.append(f"BASH_ENV={os.environ['BASH_ENV']}")
+        yield shlex.join(("env", *resume, sys.executable, "-IB", str(pin / "copies/copies.py"), *original_args)), descriptor
+
+
+def exec_wait(command: str, original: Path, original_args: Sequence[str], retained: Sequence[int]) -> NoReturn:
+    with TemporaryFile() as loader:
+        fd = loader.fileno()
+        write_entry(loader, shell_entry(command, fd))
+        for descriptor in (*retained, fd):
+            os.set_inheritable(descriptor, True)
+        owner_env = {**os.environ, "BASH_ENV": f"/dev/fd/{fd}"}
+        _ = owner_env.pop("SHELLOPTS", None)
+        try:
+            os.execvpe("bash", ("bash", "-s", "--", str(original), *original_args), owner_env)
+        finally:
+            for descriptor in retained:
+                os.set_inheritable(descriptor, False)
+
+
+def place(command: Sequence[str], *, original: Path, original_args: Sequence[str], retained: Sequence[int]) -> NoReturn:
+    # Retain the copies.py command line while Bash runs the queue's wait script.
+    exec_wait("source " + shlex.join(command[1:]), original, original_args, retained)
 
 
 def launch_command() -> NoReturn:
@@ -68,8 +99,6 @@ def run(arguments: Sequence[str], *, cwd: Path, environment: dict[str, str], chi
     born = process_start.process_start(os.getpid())
     if not isinstance(born, process_start.Started):
         raise OSError("the copy owner has no live process identity")
-    entry = pin / "copies/copies.py"
-    python = (sys.executable, "-IB", str(entry))
     with ExitStack() as files:
         def keep(descriptor: int) -> int:
             _ = files.callback(os.close, descriptor)
@@ -83,9 +112,6 @@ def run(arguments: Sequence[str], *, cwd: Path, environment: dict[str, str], chi
         out, err = keep(os.dup(1)), keep(os.dup(2))
         child_loader = files.enter_context(TemporaryFile())
         launch_file = files.enter_context(TemporaryFile())
-        state_file = files.enter_context(TemporaryFile())
-        waiter_loader = files.enter_context(TemporaryFile())
-        write_entry(state_file, state)
         supervisor = original.parent.parent / "direct/verify_wait_child.sh"
         flags = ("--watch-owner", str(os.getpid()), born.start, str(status), "0", str(out), str(err))
         source = pin / "direct/verify_wait_child.sh"
@@ -115,20 +141,11 @@ def run(arguments: Sequence[str], *, cwd: Path, environment: dict[str, str], chi
                      f'exec {start_writer}>&-; copy_started=1; fi')
             stop = (f'exec {start_writer}>&-; copy_started=1; stop_signal="${{WAIT_END#stopped }}"; '
                     f'[[ "$stop_signal" != INT ]] || stop_signal=KILL; kill -s "$stop_signal" {pid} 2>/dev/null || true')
-            resume = [f"{RESUME_FD}={state_file.fileno()}"]
-            if "BASH_ENV" in os.environ:
-                resume.append(f"BASH_ENV={os.environ['BASH_ENV']}")
-            finish = shlex.join(("env", *resume, *python, *original_args))
+            finish, state_fd = files.enter_context(resume_command(state, pin, original_args))
             wait_args = ("--pid", str(child.pid), "--step", start, "--on-stop", stop, "--finish", finish)
             wait = (f"source {shlex.quote(str(source))}; source {shlex.quote(str(pin / 'lib/wait.sh'))}"
                     f' --interval "$verify_wait_interval" {shlex.join(wait_args)}')
-            fd = waiter_loader.fileno()
-            write_entry(waiter_loader, shell_entry(wait, fd))
-            for descriptor in (*retained_fds, start_writer, state_file.fileno(), fd):
-                os.set_inheritable(descriptor, True)
-            owner_env = {**os.environ, "BASH_ENV": f"/dev/fd/{fd}"}
-            _ = owner_env.pop("SHELLOPTS", None)
-            os.execvpe("bash", ("bash", "-s", "--", str(original), *original_args), owner_env)
+            exec_wait(wait, original, original_args, (*retained_fds, start_writer, state_fd))
         finally:
             # An error before exec closes the start pipe before cleanup resumes.
             start_pipe.close()

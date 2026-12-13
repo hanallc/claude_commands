@@ -59,7 +59,7 @@ from scripts.build_queue.admission_records import (
 from scripts.production import item_refs
 from scripts.production.staff import CopyOwner, RoleCopyOwner, StaffCopyOwner, StaffRow, copy_owner
 from scripts.lib.build_steps import (
-    GATE_PRELAUNCH_REFUSED_STATUS, GATE_SCRIPTS,
+    GATE_MACHINE_FAILURE_STATUS, GATE_PRELAUNCH_REFUSED_STATUS, GATE_SCRIPTS, GATE_UNSETTLED_LAUNCH_STATUS,
     TYPE_CHECK_BRANCH, OtherCommand, StepJob, VerifyCommand, build_call_arguments, command_job, command_program,
     current_command_job,
     parse_command_program, read_step_names, type_check_command, verify_command,
@@ -4593,6 +4593,13 @@ class CopyPublicationHold:
 
 
 @dataclass(frozen=True)
+class CopyPlacementRetry:
+    previous_attempt: str
+    gate_status: int
+    notice: str
+
+
+@dataclass(frozen=True)
 class CopyRunWait:
     owner: int
     original: Path
@@ -4610,6 +4617,7 @@ class CopyRunWait:
     releases: tuple[build_folders.FolderRelease, ...]
     admission: CopyAdmissionRelease | None
     publication: CopyPublicationHold | None
+    retry: CopyPlacementRetry | None = None
 
     def start(self) -> NoReturn:
         from scripts.build_queue import admission_wire, first_step
@@ -4689,7 +4697,7 @@ def finish_copy_result(result: subprocess.CompletedProcess[str], scope: ExitStac
 
 
 def finish_copy_run(args: CopyArguments, descriptor: int) -> int:
-    from scripts.build_queue import admission_wire, first_step
+    from scripts.build_queue import admission_wire, first_step, placement, queue_place
     from scripts.copies import copy_wait
 
     if descriptor < 3:
@@ -4732,26 +4740,70 @@ def finish_copy_run(args: CopyArguments, descriptor: int) -> int:
             raise RunTerminated
         if end in ("stopped INT", "stopped HUP"):
             return 130 if end == "stopped INT" else 129
-        if end != "ended":
-            raise CopyError(f"invalid copy wait result: {end}")
-        if (error := state.status.with_suffix(".error")).exists():
-            raise CopyError(error.read_text())
-        try:
-            result = subprocess.CompletedProcess(state.command, copy_wait.read_status(state.status), stderr="")
-        except (OSError, ValueError) as error:
-            raise CopyError(f"cannot read the copy command status: {error}") from error
+        if state.retry is not None:
+            if admission is None or not isinstance(admission.grant, first_step.OwnedGatePlacement):
+                raise CopyError("the placement retry has no original gate request")
+            request = admission.grant.request
+            files = queue_place.PlaceOnceFiles(state.status.with_suffix(".request"), admission.assignment_file)
+            try:
+                grant = queue_place.read_placement_end(files, end)
+                if not isinstance(grant, (admission_wire.Assignment, admission_wire.LocalPlacementGranted)):
+                    raise admission_wire.AdmissionUnavailable("the caller left before first-step admission")
+                if (not first_step.assignment_matches_request(grant.assignment, request)
+                        or grant.assignment.attempt == state.retry.previous_attempt):
+                    raise admission_wire.AdmissionUnavailable("the queue did not provide a replacement assignment")
+            except (OSError, ValueError, admission_wire.AdmissionUnavailable) as error:
+                status = state.retry.gate_status
+                if status in (GATE_MACHINE_FAILURE_STATUS, GATE_UNSETTLED_LAUNCH_STATUS):
+                    message = f"Gate placement blocked during launch settlement. {error}\n"
+                else:
+                    status = GATE_PRELAUNCH_REFUSED_STATUS
+                    message = f"Gate placement blocked. {error}\n"
+                result = subprocess.CompletedProcess(state.command, status, stderr=message)
+            else:
+                admission.grant = first_step.OwnedGatePlacement(grant, request)
+                admission.handoff(state.tree)
+                if state.retry.notice:
+                    print(state.retry.notice, flush=True)
+                replace(state, admission=save_copy_admission(admission), retry=None).start()
+        else:
+            if end != "ended":
+                raise CopyError(f"invalid copy wait result: {end}")
+            if (error_file := state.status.with_suffix(".error")).exists():
+                raise CopyError(error_file.read_text())
+            try:
+                result = subprocess.CompletedProcess(state.command, copy_wait.read_status(state.status), stderr="")
+            except (OSError, ValueError) as error:
+                raise CopyError(f"cannot read the copy command status: {error}") from error
+            if admission is not None and isinstance(admission.grant, first_step.OwnedGatePlacement):
+                assignment_file = admission.assignment_file
+                gate_result = result
+
+                def place_again(request: admission_wire.PlacementRequest) -> NoReturn:
+                    previous = admission_wire.read_assignment(assignment_file).assignment
+                    notice = ""
+                    if gate_result.returncode == GATE_PRELAUNCH_REFUSED_STATUS:
+                        refusal = first_step.read_gate_claim_failure(assignment_file, request)
+                        reason = {
+                            placement.MAC_LINUX_NO_ANSWER: "did not answer",
+                            placement.MAC_LINUX_START_UNCONFIRMED: "did not confirm a start",
+                        }.get(refusal.reason, refusal.reason)
+                        destination = previous.destination
+                        notice = (f"placement: retry — {destination.host} ({destination.target}) {reason}. "
+                                  "Received a replacement assignment.")
+                    retry = CopyPlacementRetry(previous.attempt, gate_result.returncode, notice)
+                    saved = replace(state, retry=retry)
+                    files = queue_place.PlaceOnceFiles(state.status.with_suffix(".request"), assignment_file)
+                    with copy_wait.resume_command(admission_wire.encode_record(saved), state.pin, state.arguments) as (finish, fd):
+                        command = queue_place.placement_wait_command(
+                            files, request, "the caller left before first-step admission", finish, team_hint=True)
+                        copy_wait.place(command, original=state.original, original_args=state.arguments,
+                                        retained=(*state.retained, fd))
+
+                result = first_step.run_gate_with_placement(lambda: gate_result, assignment_file,
+                                                            admission.grant.request, place_again)
         if admission is not None:
-            admitted = admission
-            finished = iter((result,))
-
-            def launch() -> subprocess.CompletedProcess[str]:
-                previous = next(finished, None)
-                if previous is not None:
-                    return previous
-                replace(state, admission=save_copy_admission(admitted)).start()
-
-            # List 2710 leaves the placement retry in the existing queue code.
-            result = admitted.run_gate(launch)
+            admission.preserve_exit_status = first_step.is_gate_placement_exit(result.returncode)
         before: list[PublicationCandidates] = [{Path(name): PublicationState[value] if value in PublicationState.__members__
                                                else bytes.fromhex(value) for name, value in group.items()}
                                                for group in state.before]

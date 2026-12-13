@@ -1388,7 +1388,12 @@ verify_helper() {
         [[ -f "$script" ]] || return 0
         # A restarted helper keeps the lock file of the stopped helper.
         [[ -n "${VERIFY_HELPER_LOCK:-}" ]] || VERIFY_HELPER_LOCK="$(mktemp 2>/dev/null)" || return 0
-        coproc VERIFY_CALLS { exec "$VERIFY_START_DIR/../lib/py" "$script" "$VERIFY_HELPER_LOCK"; } 2>/dev/null
+        coproc VERIFY_CALLS {
+            # The copy owner exits when Verify closes its pipe.
+            if [[ -n "${DOC_COPY_LEASE_FD:-}" ]]; then eval "exec $DOC_COPY_LEASE_FD>&-"; fi
+            if [[ -n "${VERIFY_SESSION_TEMP_FD:-}" ]]; then eval "exec $VERIFY_SESSION_TEMP_FD<&-"; fi
+            exec "$VERIFY_START_DIR/../lib/py" "$script" "$VERIFY_HELPER_LOCK"
+        } 2>/dev/null
         VERIFY_HELPER_PID=${VERIFY_CALLS_PID:-}
         input=${VERIFY_CALLS[1]:-}
         output=${VERIFY_CALLS[0]:-}
@@ -1860,7 +1865,11 @@ remove_step_record() {
 # One classifier preserves signal retries and checks the failed crate for silent exits.
 memory_kill_in_journal() {
     local started=$1 ended=$2 log=$3
-    "$PY" "$VERIFY_START_DIR/memory_kill.py" "$started" "$ended" "$log"
+    if [[ -n "${VERIFY_HELPER_INPUT:-}" ]]; then
+        verify_helper "$VERIFY_START_DIR/memory_kill.py" "$started" "$ended" "$log"
+    else
+        "$PY" "$VERIFY_START_DIR/memory_kill.py" "$started" "$ended" "$log"
+    fi
 }
 
 step_was_killed_for_memory() {
@@ -2206,6 +2215,7 @@ run_step() {
                 eval "exec $step_ready_fd<&- $step_stdout_fd>&- $step_stderr_fd>&-"
                 step_ready_fd=""
             else
+                if [[ "$BASH_SUBSHELL" == 0 && -n "${VERIFY_HELPER_PID:-}" ]]; then stop_verify_helper; fi
                 set -m
                 (run_local_step_child "$step_log" "$@") &
                 RUN_STEP_PID=$!
@@ -2231,6 +2241,7 @@ run_step() {
             else
                 wait_for_verify_child "$RUN_STEP_PID" || status=$?
             fi
+            if [[ "$BASH_SUBSHELL" == 0 && -n "${VERIFY_HELPER_LOCK:-}" ]]; then verify_helper --start; fi
         fi
         finish_local_step_wait "$VERIFY_COPY_SOURCE" "$VERIFY_COPY_TREE"
         if [[ "$status" == 0 ]]; then
@@ -3010,17 +3021,17 @@ collect_hold_wait() {
 # A signal to the verify process group also stops the helper, and a request that
 # the signal cuts leaves its reply for the next request. One new helper runs all
 # cleanup requests: a new Python process for each request made the exit slow.
-restart_verify_helper() {
+stop_verify_helper() {
     if [[ -n "${VERIFY_HELPER_PID:-}" ]]; then
-        local killed=0
-        kill -KILL "$VERIFY_HELPER_PID" 2>/dev/null && killed=1
+        kill -KILL "$VERIFY_HELPER_PID" 2>/dev/null || true
         wait "$VERIFY_HELPER_PID" 2>/dev/null || true
-        if [[ "$killed" == 1 && -t "${VERIFY_EXIT_STDERR_FD:-2}" ]]; then
-            printf '\n' >&2 || true
-        fi
     fi
     exec 70>&- 71<&-
     VERIFY_HELPER_INPUT="" VERIFY_HELPER_OUTPUT="" VERIFY_HELPER_PID="" VERIFY_HELPER_STARTED=0
+}
+
+restart_verify_helper() {
+    stop_verify_helper
     verify_helper --start
 }
 
@@ -4465,6 +4476,8 @@ continue_verify_wait() {
     if [[ -n "$VERIFY_WAIT_HELPER_INPUT" ]]; then
         exec 70>&"$VERIFY_WAIT_HELPER_INPUT" 71<&"$VERIFY_WAIT_HELPER_OUTPUT"
         eval "exec $VERIFY_WAIT_HELPER_INPUT>&- $VERIFY_WAIT_HELPER_OUTPUT<&-"
+    else
+        verify_helper --start
     fi
     VERIFY_RESUMED=1
     if [[ "$end" == stopped\ * && "$VERIFY_WAIT_KIND" == token-* ]]; then
@@ -4513,7 +4526,7 @@ exec_verify_wait() {
     local VERIFY_WAIT_KIND=$1 VERIFY_WAIT_STATUS_PATH=$3 VERIFY_WAIT_SAMPLE_PATH=${4:-} VERIFY_WAIT_PENDING_PATH=${5:-}
     local VERIFY_WAIT_HELPER_INPUT="" VERIFY_WAIT_HELPER_OUTPUT=""
     # Bash closes its coprocess descriptors at exec. Open a new copy of each pipe.
-    if [[ -n "${VERIFY_HELPER_INPUT:-}" && -n "${VERIFY_HELPER_OUTPUT:-}" ]]; then
+    if [[ "$VERIFY_WAIT_KIND" == placement-request && -n "${VERIFY_HELPER_INPUT:-}" && -n "${VERIFY_HELPER_OUTPUT:-}" ]]; then
         VERIFY_WAIT_HELPER_INPUT=$(first_free_fd 74)
         if ! eval "exec $VERIFY_WAIT_HELPER_INPUT> "'"/dev/fd/$VERIFY_HELPER_INPUT"'; then
             rm -f -- "$state_file"
@@ -4537,12 +4550,20 @@ exec_verify_wait() {
             "${VERIFY_REPO_ROOT:-$PWD}" "$HOLD_WAIT_DIR" "${PHASE_WAIT_SESSION:-}" "${TREE_WATCH_DIR:-}" \
             "${STEP_RECORD_PATH:-}" "${STEP_STATE_PATH:-}" "${TOKEN_WAITER_FILE:-}" \
             "${VERIFY_SESSION_TEMP_FD:+$VERIFY_SESSION_STEP_TEMP}" \
-            "${BOARD_DIR:-}" "${BOARD_SLOT:-}" "${MAC_RESULT_FILE:-}") ||
-        ! save_verify_wait_state "$state_file"; then
+            "${BOARD_DIR:-}" "${BOARD_SLOT:-}" "${MAC_RESULT_FILE:-}"); then
         if [[ -n "$VERIFY_WAIT_HELPER_INPUT" ]]; then
             eval "exec $VERIFY_WAIT_HELPER_INPUT>&- $VERIFY_WAIT_HELPER_OUTPUT<&-"
         fi
         rm -f -- "$state_file"
+        return 1
+    fi
+    if [[ "$VERIFY_WAIT_KIND" != placement-request ]]; then stop_verify_helper; fi
+    if ! save_verify_wait_state "$state_file"; then
+        if [[ -n "$VERIFY_WAIT_HELPER_INPUT" ]]; then
+            eval "exec $VERIFY_WAIT_HELPER_INPUT>&- $VERIFY_WAIT_HELPER_OUTPUT<&-"
+        fi
+        rm -f -- "$state_file"
+        verify_helper --start
         return 1
     fi
     printf -v finish '%q ' env "WAIT_RESUME=$state_file" "$BASH" \
@@ -4846,17 +4867,22 @@ start_routing_wait() {
 }
 
 wait_for_placement() {
-    local wait_kind=resource wait_target=hold
-    # Only the first empty reply of an episode wakes at the next pass. Later empty
-    # replies wait the interval, so waiters cannot wake each other through state.json.
-    if [[ -z "$PHASE_RESOURCE_WAIT" && "${PLACEMENT_WAIT_MEMORY:-0}" == 0
-            && "${PLACEMENT_EVIDENCE_EPISODE:-}" != "$PLACEMENT_EPISODE" ]]; then
-        wait_kind=evidence
-        PLACEMENT_EVIDENCE_EPISODE=$PLACEMENT_EPISODE
-    fi
-    if [[ "${PLACEMENT_WAIT_MEMORY:-0}" == 0 ]]; then start_routing_wait; fi
-    if [[ "$PHASE_RESOURCE_WAIT" != "natedev:build hold" ]] && build_hold_nothing_held; then
-        wait_target=assignment
+    local wait_kind=${1:-resource} wait_target=${2:-hold}
+    if (( $# == 0 )); then
+        # Only the first empty reply of an episode wakes at the next pass.
+        if [[ -z "$PHASE_RESOURCE_WAIT" && "${PLACEMENT_WAIT_MEMORY:-0}" == 0
+                && "${PLACEMENT_EVIDENCE_EPISODE:-}" != "$PLACEMENT_EPISODE" ]]; then
+            wait_kind=evidence
+            PLACEMENT_EVIDENCE_EPISODE=$PLACEMENT_EPISODE
+        fi
+        if [[ "${PLACEMENT_WAIT_MEMORY:-0}" == 0 ]]; then start_routing_wait; fi
+        if [[ "$PHASE_RESOURCE_WAIT" != "natedev:build hold" ]] && build_hold_nothing_held; then
+            wait_target=assignment
+        fi
+        if [[ "${verify_can_handoff:-0}" == 1 ]]; then
+            wait_for_verify_placement_release "$wait_kind" "$wait_target"
+            return $?
+        fi
     fi
     # No program stays open in the wait: one short check per change, and a shell loop between checks.
     local poll=${BUILD_TARGETS_POLL_S:-15} fraction=000000 deadline output line stamp status
@@ -4948,6 +4974,48 @@ wait_for_claim_recovery() {
     return "$status"
 }
 
+collect_placement_release_status() {
+    local release_status=$2
+    HOLD_WAITER_PID="" PLACEMENT_CLIENT_ACTIVE=0
+    if [[ -r "$1" ]] && read -r release_status < "$1" && [[ "$release_status" =~ ^[0-9]+$ ]]; then
+        rm -f -- "$1" || true
+        return "$release_status"
+    fi
+    return "$2"
+}
+
+wait_for_verify_placement_release() {
+    local status=0 monitor=0 file="$HOLD_WAIT_DIR/placement-release-$PLACEMENT_CALL_NUMBER"
+    local placement_previous_job_pid=${!:-} release
+    local VERIFY_WAIT_GATE_READ="" VERIFY_WAIT_GATE_WRITE=""
+    open_verify_wait_gate "$file.start" || return $?
+    release=$(declare -f wait_for_placement placement_wait_stamp placement_wait_clock wait_placement_step placement_wait_sleep)
+    release+=$'\n'$(printf 'HOLD_WAIT_DIR=%q PY=%q LOCAL_RELEASE_WAIT_SCRIPT=%q\n' \
+        "$HOLD_WAIT_DIR" "$PY" "$LOCAL_RELEASE_WAIT_SCRIPT")
+    release+=$'\n'$(printf 'BUILDLOG_CALL_ID=%q PLACEMENT_EPISODE=%q BUILD_TARGETS_POLL_S=%q\n' \
+        "$BUILDLOG_CALL_ID" "$PLACEMENT_EPISODE" "${BUILD_TARGETS_POLL_S:-15}")
+    release+=$'\n''VERIFY_EXIT_STDERR_FD=""'
+    release+=$'\n''IFS= read -r -u "$3" _ || exit 2'
+    release+=$'\n''release_fd=$3; exec {release_fd}<&-'
+    release+=$'\n''wait_for_placement "$1" "$2"'
+    PLACEMENT_CLIENT_ACTIVE=1
+    [[ $- != *m* ]] || monitor=1
+    set -m
+    (
+        eval "exec $VERIFY_WAIT_GATE_WRITE>&-"
+        [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
+        exec "$BASH" "$VERIFY_START_DIR/verify_wait_child.sh" "$file" 0 3 4 \
+            "$BASH" -c "$release" placement-release "$@" "$VERIFY_WAIT_GATE_READ" 3>&1 4>&2 >/dev/null
+    ) <&0 &
+    HOLD_WAITER_PID=$!
+    eval "exec $VERIFY_WAIT_GATE_READ<&-"
+    if [[ "$monitor" == 0 ]]; then set +m; fi
+    exec_verify_wait placement-release "$HOLD_WAITER_PID" "$file" || release_verify_wait_gate
+    wait "$HOLD_WAITER_PID" || status=$?
+    verify_helper --start
+    collect_placement_release_status "$file" "$status"
+}
+
 take_local_placement() {
     if [[ "$STEP_ASSIGNED_TARGET" == natedev && "${VERIFY_WAIT_RESTORING:-0}" != 1 ]]; then
         local form_status=0
@@ -4998,6 +5066,10 @@ route_test() {
     local last_decline="" wait_reason="" wait_holder="" name eligibility reason settings platform refresh_source=0
     if [[ "${VERIFY_WAIT_RESTORING:-0}" == 1 ]]; then
         eval "$VERIFY_WAIT_ROUTE"
+        if [[ "$VERIFY_WAIT_KIND" == placement-release ]]; then
+            VERIFY_WAIT_RESTORING=0
+            collect_placement_release_status "$VERIFY_WAIT_STATUS_PATH" 2 || return $?
+        fi
     else
         while IFS=$'\t' read -r name eligibility reason settings platform; do
             if [[ "$eligibility" == excluded && "$settings" != - && "$platform" == macos && "${VERIFY_NATEDEV_FOLLOWUP:-0}" == 0 ]]; then
@@ -5041,7 +5113,10 @@ route_test() {
             placement_once "$refresh_source" placement_wait_folder || placement_status=$?
             refresh_source=0
             if (( placement_status == 69 )); then
-                placement_wait_sleep "${PLACEMENT_OUTAGE_WAIT_S:-1}" || return $?
+                if [[ "$BASH_SUBSHELL" == 0 ]]; then stop_verify_helper; fi
+                placement_wait_sleep "${PLACEMENT_OUTAGE_WAIT_S:-1}" || placement_status=$?
+                if [[ "$BASH_SUBSHELL" == 0 ]]; then verify_helper --start; fi
+                (( placement_status == 69 )) || return "$placement_status"
                 continue
             fi
             if (( placement_status == 78 )); then
@@ -5073,7 +5148,11 @@ route_test() {
                 if [[ "${verify_can_handoff:-0}" == 1 ]]; then
                     VERIFY_WAIT_ROUTE=$(declare -p last_decline wait_reason wait_holder refresh_source)
                 fi
-                wait_for_placement || return $?
+                if [[ "$BASH_SUBSHELL" == 0 && "${verify_can_handoff:-0}" != 1 ]]; then stop_verify_helper; fi
+                local release_status=0
+                wait_for_placement || release_status=$?
+                if [[ "$BASH_SUBSHELL" == 0 ]]; then verify_helper --start; fi
+                (( release_status == 0 )) || return "$release_status"
                 continue
             fi
             (( placement_status == 0 )) || return "$placement_status"
