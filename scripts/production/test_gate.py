@@ -1429,10 +1429,12 @@ Path({str(marker)!r}).write_text(merge)
             return gate.GateRun((), 0, 0, tests_reused=True)
 
         @contextmanager
-        def admit(command: Sequence[str], source: Path, *, targets: placement.GateTargets) -> Generator[object]:
+        def admit(command: Sequence[str], source: Path, *, targets: placement.GateTargets,
+                  no_handoff: bool) -> Generator[object]:
             self.assertEqual(command[0], 'gate.py')
             self.assertEqual(source, self.checkout)
             self.assertEqual(targets.names, ("natedev",))
+            self.assertTrue(no_handoff)
             self.assertEqual(os.environ[admission_records.BUILDLOG_UNIT], "fixture")
             self.assertEqual(self.git(source, 'rev-parse', 'HEAD^2'), self.checkpoint)
             yield mock.Mock(spec=first_step.FirstStepAdmission, grant=first_step.InheritedGatePlacement(assignment))
