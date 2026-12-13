@@ -12,7 +12,7 @@ from unittest import mock
 from uuid import uuid4
 
 from scripts.aws_target import cloud_gate_run
-from scripts.build_queue import admission_protocol as wire, queue_place
+from scripts.build_queue import admission_client, admission_protocol as wire, admission_records, placement, queue_place
 from scripts.lib import file_lock, process_stop, waits
 
 
@@ -109,6 +109,20 @@ class GateWaitTests(unittest.TestCase):
             cloud_gate_run.finish_resumed_controller(other)
             self.assertEqual(os.environ[waits.WAIT_RESUME_ENV], str(controller.record))
         self.assertTrue(controller.record.exists())
+
+
+class ResumedAuthorizationTests(unittest.TestCase):
+    def test_a_resumed_gate_keeps_its_launch_permission_and_asks_no_second_time(self) -> None:
+        dispatch = cast(cloud_gate_run.AssignedCloudGate, mock.Mock())
+        environment = {waits.WAIT_RESUME_ENV: "/fixture/attempt/record.controller",
+                       cloud_gate_run.AUTHORIZED_ITEM_ENV: '{"item": "L2710", "source": "SUBMITTED"}'}
+        with (mock.patch.dict(os.environ, environment),
+              mock.patch.object(admission_client, "consume_permission",
+                                side_effect=AssertionError("a second permission request")) as consume):
+            cloud_gate_run.authorize_assigned_gate(cast(placement.PlacementAssignment, object()), dispatch)
+            self.assertNotIn(cloud_gate_run.AUTHORIZED_ITEM_ENV, os.environ)
+        consume.assert_not_called()
+        self.assertEqual(dispatch.item, admission_records.ItemRecord("L2710", "SUBMITTED"))
 
 
 class HeldGrantTests(unittest.TestCase):

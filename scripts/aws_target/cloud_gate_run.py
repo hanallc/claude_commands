@@ -23,7 +23,7 @@ import sys
 import tempfile
 from threading import Lock
 import time
-from typing import BinaryIO, Literal, cast, override
+from typing import BinaryIO, Literal, cast, get_args, override
 from uuid import uuid4
 
 from scripts.aws_target import gate_box, gate_dispatch, gate_source, key_refusal, ledger
@@ -1339,7 +1339,7 @@ def run_gate_controller(command: Sequence[str], unit: str, folder: Path, stop_ti
         registration = [f'--setenv={process_stop.GATE_CONTROLLER_ENV}={controller.record}',
                         f'--description={controller.description}']
         if service is run_user_service and '--wait' in command:
-            return wait_in_shell(controller, [*command[:2], *registration, *command[2:]])
+            return wait_in_shell(controller, [*command[:2], *registration, *command[2:]], dispatch)
         return service([*command[:2], *registration, *command[2:]])
 
     return process_stop.GateController.submit(unit, stop_timeout, folder, start, registration=registration())
@@ -1348,7 +1348,12 @@ def run_gate_controller(command: Sequence[str], unit: str, folder: Path, stop_ti
 NO_SCALER_RESULT = 'The scaler service has no final result'
 
 
-def wait_in_shell(controller: process_stop.GateController, command: Sequence[str]) -> int:
+# The resumed gate already has its AWS launch permission; the queue answers a second request with "consumed".
+AUTHORIZED_ITEM_ENV = 'WAIT_AWS_AUTHORIZED_ITEM'
+
+
+def wait_in_shell(controller: process_stop.GateController, command: Sequence[str],
+                  dispatch: AssignedCloudGate | cloud_gate.UnassignedCloudGate) -> int:
     """Start the controller unit, then replace this gate with wait.sh until the unit ends.
 
     No python process stays alive during the wait. The pid and its start time stay the same, so the queue,
@@ -1364,6 +1369,8 @@ def wait_in_shell(controller: process_stop.GateController, command: Sequence[str
     environment = {**os.environ, 'XDG_RUNTIME_DIR': process_stop.user_systemd_environment()['XDG_RUNTIME_DIR'],
                    waits.WAIT_RESUME_ENV: str(controller.record), file_lock.HELD_FDS_ENV: file_lock.held_fds_value(),
                    queue_place.HELD_GRANTS_ENV: queue_place.held_grants_value()}
+    if isinstance(dispatch, AssignedCloudGate):
+        environment[AUTHORIZED_ITEM_ENV] = json.dumps(dispatch.item.payload())
     waits.exec_wait(['--interval', f'{waits.read(waits.WaitSize.FAST).seconds:g}', '--unit', controller.unit,
                      '--follow', str(log), '--on-stop', shlex.join(['systemctl', '--user', 'stop', controller.unit])],
                     [sys.executable, *sys.orig_argv[1:]], environment)
@@ -1516,6 +1523,14 @@ def begin_assigned_gate(assignment: placement.PlacementAssignment) -> AssignedCl
 
 def authorize_assigned_gate(assignment: placement.PlacementAssignment, dispatch: AssignedCloudGate) -> None:
     claim = dispatch.binding.claim
+    authorized = os.environ.pop(AUTHORIZED_ITEM_ENV, None)
+    if authorized is not None and os.environ.get(waits.WAIT_RESUME_ENV):
+        payload = cast(dict[str, str], json.loads(authorized))
+        source = payload['source']
+        if source not in get_args(admission_records.ItemSource):
+            raise gate.AwsGateTookNoRun(f'The resumed AWS gate has an invalid List item source: {source}')
+        dispatch.item = admission_records.ItemRecord(payload['item'], cast(admission_records.ItemSource, source))
+        return
     try:
         authorization = admission_client.consume_permission(
             wire.ConsumePermission(admission_client.request_id(), assignment, claim, dispatch.holder))
