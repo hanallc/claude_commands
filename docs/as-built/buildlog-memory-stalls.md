@@ -214,8 +214,8 @@ Removed Cargo folders provide no build evidence.
 - A sample's `filesystem` records measured `total`, `used`, `free`, `device`,
   `device_name` and `path`, or unavailable. `filesystem.filesystem_usage()` obtains
   total from `f_blocks * f_frsize`; used plus free omits reserved blocks.
-  `BUILDLOG_TARGET_FILESYSTEM`, then `CARGO_TARGET_DIR`, then `~/rust` selects
-  the target filesystem. Its `st_dev` maps through `/sys/dev/block` to its top
+  `BUILDLOG_TARGET_FILESYSTEM`, else the build root, selects the target
+  filesystem. A sample pass runs no `cargo` process (item 2734). Its `st_dev` maps through `/sys/dev/block` to its top
   device. IO reports only that device, never stacked children or zram swap.
 - A sample's `jobserver` keeps builds and CI `free_pool_tokens`, measured by
   `stevie -t` and `stevie -s /dev/steve-ci -t` with a 0.5 s timeout each, or
