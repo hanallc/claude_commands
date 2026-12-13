@@ -175,10 +175,12 @@ def _page_series[T](rows: list[T], since: datetime, *, at: Callable[[T], datetim
                     plateau: Callable[[T], float] | None = None) -> list[T]:
     """Keep the previous time group and the start of the unchanged quota."""
     previous = bisect_left(rows, since, key=at) - 1
-    if previous < 0:
-        return rows
-    kept = rows[bisect_left(rows, at(rows[previous]), hi=previous, key=at):]
-    if plateau is not None:
+    start = bisect_left(rows, at(rows[previous]), hi=previous, key=at) if previous >= 0 else 0
+    kept: list[T] = []
+    for row in rows[start:]:
+        if not kept or row != kept[-1]:
+            kept.append(row)
+    if previous >= 0 and plateau is not None:
         first = previous
         used = plateau(rows[previous])
         while first > 0 and plateau(rows[first - 1]) == used:
