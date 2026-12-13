@@ -6276,6 +6276,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         content = list_page.render(self.root, include_counts=live, defer_counts=True,
                                    status=self.delivery_status, query=query,
                                    rows_from=list_page.StudioRows.PUBLISHED,
+                                   source_stamps=studio_cache.source_stamps(),
                                    held_unlinks=self.send_holds.sequence_unlinks(),
                                    review_records=(list_page.LinkedReviewRead.AFTER_RENDER
                                                    if reviews is list_page.LinkedReviewRead.FROM_DISK

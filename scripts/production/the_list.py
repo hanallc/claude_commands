@@ -3749,8 +3749,11 @@ def _projection_path(folder: Path, identity: str) -> Path:
 
 
 def _read_list_projection(store: record_store.NumberedRecords, path: Path, allowance_stamp: record_store.FileStamp,
-                          zone: str) -> tuple[ListProjection | InvalidListRevision | UnindexedListRevision, bool]:
+                          zone: str, source_stamps: dict[Path, record_store.FileStamp] | None
+                          ) -> tuple[ListProjection | InvalidListRevision | UnindexedListRevision, bool]:
     stamp = record_store.file_stamp(path)
+    if source_stamps is not None:
+        _ = source_stamps.setdefault(path, stamp)
     if stamp == record_store.MISSING_STAMP or not stat.S_ISREG(stamp[0]):
         return InvalidListRevision.REJECTED, False
     if _projection_rejections.get(path) == (stamp, allowance_stamp, zone):
@@ -3981,7 +3984,8 @@ def _write_projected_list_item(store: record_store.NumberedRecords, identity: st
 
 
 def _projected_list_folder(keeper: staff.StaffId, *, repair: bool = False,
-                           sources: record_store.RecordReadFailures | None = None) -> ListProjectionScan:
+                           sources: record_store.RecordReadFailures | None = None,
+                           source_stamps: dict[Path, record_store.FileStamp] | None = None) -> ListProjectionScan:
     store = _store(keeper)
     folder = record_store.folder_identity(store.folder())
     rows: list[ListProjection] = []
@@ -3992,10 +3996,13 @@ def _projected_list_folder(keeper: staff.StaffId, *, repair: bool = False,
         if not store.valid_id(path.stem):
             continue
         try:
-            row, pending = _read_list_projection(store, path, allowance, zone)
+            row, pending = _read_list_projection(store, path, allowance, zone, source_stamps)
             if repair and pending:
                 _project_list_revision(store, path, allowance, zone)
-                row, pending = _read_list_projection(store, path, allowance, zone)
+                row, pending = _read_list_projection(store, path, allowance, zone, source_stamps)
+            if pending and source_stamps is not None:
+                # Check the row again after the validator accepts or rejects this revision.
+                source_stamps[path] = record_store.MISSING_STAMP
             unindexed |= pending
         except (OSError, ValueError, RecursionError) as error:
             unreadable = True
@@ -4019,9 +4026,11 @@ def refresh_list_projections() -> ListProjectionScan:
 
 
 def _scan_projections(*, repair: bool = False, sources: record_store.RecordReadFailures | None = None,
-                      aliases: dict[Path, list[staff.StaffId]] | None = None) -> ListProjectionScan:
+                      aliases: dict[Path, list[staff.StaffId]] | None = None,
+                      source_stamps: dict[Path, record_store.FileStamp] | None = None) -> ListProjectionScan:
     failures = record_store.RecordReadFailures() if sources is None else sources
-    folders = _display_list_folders(lambda keeper: [_projected_list_folder(keeper, repair=repair, sources=failures)],
+    folders = _display_list_folders(lambda keeper: [_projected_list_folder(
+                                        keeper, repair=repair, sources=failures, source_stamps=source_stamps)],
                                     sources=failures, aliases=aliases)
     return ListProjectionScan(tuple(row for folder in folders for row in folder.rows),
                               any(folder.unindexed for folder in folders),
@@ -4029,11 +4038,12 @@ def _scan_projections(*, repair: bool = False, sources: record_store.RecordReadF
 
 
 def list_projections(*, require_root: bool = False, sources: record_store.RecordReadFailures | None = None,
-                     aliases: dict[Path, list[staff.StaffId]] | None = None) -> ListProjectionScan:
+                     aliases: dict[Path, list[staff.StaffId]] | None = None,
+                     source_stamps: dict[Path, record_store.FileStamp] | None = None) -> ListProjectionScan:
     """Read published rows and mark revisions that still need validation."""
     if require_root and not record_store.saved_path_exists(record_store.state_root()):
         raise IncompleteListScan(f"{record_store.state_root()}: missing List root")
-    return _scan_projections(sources=sources, aliases=aliases)
+    return _scan_projections(sources=sources, aliases=aliases, source_stamps=source_stamps)
 
 
 def list_record_keys() -> frozenset[str]:

@@ -6383,6 +6383,7 @@ window.fetch=()=>new Promise(resolve=>{
             self.assertFalse(list_page.waiting_updates(news))
 
         _ = path.write_text(working)
+        the_list.publish_list_replacements((path,))
 
         with self.subTest(question="from nate"):
             key = "submission/question/read-field-updates"
