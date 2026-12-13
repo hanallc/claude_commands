@@ -6014,8 +6014,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         with self.list_store_access(wait=True):
             self.send_holds.recover()
             try:
-                # Read older answer files before the server accepts Mockups requests.
-                _ = images.page_feedback(images.images_root(self.root), images.console_token(self.root))
+                image_store.repair_page_answer_indexes(images.images_root(self.root))
             except (OSError, ValueError) as error:
                 print(f"review-links Mockups feedback: {error}", file=sys.stderr)
         if mode is ServerMode.LIST_FIXTURE:

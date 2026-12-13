@@ -1,7 +1,9 @@
 """Test image registration, the Mockups page, deletes and feedback in private folders."""
 from __future__ import annotations
 
+import builtins
 import html
+import io
 import json
 import os
 import re
@@ -12,7 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
-from collections.abc import Callable, Iterator
+from collections.abc import Buffer, Callable, Iterator
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -42,6 +44,33 @@ from scripts.review_links.server_test_support import started_review_server
 
 SEND_MESSAGE = change_page.send_message
 PNG = bytes.fromhex('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63606060f80f00010401005fe5c34b0000000049454e44ae426082')
+
+
+class CountedAnswerReader(io.FileIO):
+    """Count bytes at the raw file layer for text and binary readers."""
+
+    def __init__(self, path: Path, counts: dict[Path, int]) -> None:
+        super().__init__(path, "rb")
+        self.path: Path = path
+        self.counts: dict[Path, int] = counts
+
+    @override
+    def read(self, size: int | None = -1, /) -> bytes:
+        data = super().read(size) or b""
+        self.counts[self.path] += len(data)
+        return data
+
+    @override
+    def readall(self) -> bytes:
+        data = super().readall()
+        self.counts[self.path] += len(data)
+        return data
+
+    @override
+    def readinto(self, buffer: Buffer, /) -> int | None:
+        size = super().readinto(buffer)
+        self.counts[self.path] += size or 0
+        return size
 
 
 class ImagesFixture(unittest.TestCase):
@@ -4912,10 +4941,12 @@ function refreshImages() {
             self.assertIn(identity, images.page_feedback(directory, token)[0].pending)
             read.assert_called_once_with(directory, identity)
 
-    def test_mockups_gets_skip_the_delivery_body_on_cold_reads(self) -> None:
+    def test_picture_routes_do_not_read_answer_files_when_the_index_changes(self) -> None:
+        keeper, _, item = self.list_item()
         current = self.register("Current picture")
         directory = images.images_root(self.root)
         older = "0123456789ab"
+        _ = the_list.update(keeper.id, item.id, {"evidence": f"See {images.PAGE_PATH}#image={older}"}, source="nate")
         saved = image_store.new_answers(current)
         saved["id"] = older
         saved["replaced_by"] = current["id"]
@@ -4927,28 +4958,67 @@ function refreshImages() {
             "confirmed": [],
         }
         path = directory / f".review-link-image-answers-{older}.json"
-        read_text = Path.read_text
-        full_reads: list[int] = []
+        index = directory / f".review-link-image-page-answers-{older}.json"
+        studio = "/console/studio.html?" + urlencode({"item": f"{keeper.id}/{item.id}", "detail": "1"})
+        counts = dict.fromkeys((path, index), 0)
+        real_open = io.open
 
-        def track_read(source: Path, encoding: str | None = None, errors: str | None = None) -> str:
-            if source == path:
-                full_reads.append(source.stat().st_size)
-            return read_text(source, encoding=encoding, errors=errors)
+        def track_open(file: int | str | Path, mode: str = "r", buffering: int = -1, encoding: str | None = None,
+                       errors: str | None = None, newline: str | None = None, closefd: bool = True,
+                       opener: Callable[[str, int], int] | None = None) -> object:
+            if not isinstance(file, int) and (opened := Path(file)) in counts and mode in ("r", "rt", "rb"):
+                raw = CountedAnswerReader(opened, counts)
+                if buffering == 0:
+                    return raw
+                buffer = io.BufferedReader(raw)
+                if mode == "rb":
+                    return buffer
+                return io.TextIOWrapper(buffer, encoding=encoding, errors=errors, newline=newline)
+            return real_open(file, mode, buffering, encoding, errors, newline, closefd, opener)
 
-        for query, expected in (
-            ("", b'data-linked-image=""'),
-            (f"?image={older}", f'data-linked-image="{current["id"]}"'.encode()),
-            ("?after-answer=first@previous", b'data-handled-answers="first"'),
-        ):
-            with self.subTest(query=query):
-                image_store.write_answers(directory, saved)
-                full_reads.clear()
-                with patch.object(Path, "read_text", track_read):
-                    status, _, page = self.http("GET", images.PAGE_PATH + query)
-                self.assertEqual(status, 200, page)
-                self.assertIn(b"Keep the border.", page)
-                self.assertIn(expected, page)
-                self.assertEqual(full_reads, [])
+        def check_routes(state: str, *, shown: bool, cold: bool = True) -> None:
+            for route, expected in (
+                (images.PAGE_PATH, b"Keep the border."),
+                (f"{images.PAGE_PATH}?image={older}", f'data-linked-image="{current["id"]}"'.encode()),
+                (f"{images.PAGE_PATH}?after-answer=first@previous", b"Keep the border."),
+                (studio, b"item-picture-thumbnails"),
+            ):
+                with self.subTest(state=state, route=route):
+                    if cold:
+                        (index if index.exists() else path).touch()
+                    counts.update(dict.fromkeys(counts, 0))
+                    with patch.object(io, "open", track_open), patch.object(builtins, "open", track_open):
+                        status, _, page = self.http("GET", route)
+                    self.assertEqual(status, 200, page)
+                    self.assertEqual(expected in page, shown)
+                    if route.endswith("first@previous"):
+                        self.assertIn(b'data-handled-answers="first"', page)
+                    self.assertEqual(counts[path], 0)
+                    if shown and cold:
+                        self.assertEqual(counts[index], index.stat().st_size)
+                    print(f"{state} {urlsplit(route).path} {urlsplit(route).query}: "
+                          + f"{counts[path]} answer bytes, {counts[index]} index bytes")
+
+        image_store.write_answers(directory, saved)
+        with patch.object(io, "open", track_open), patch.object(builtins, "open", track_open):
+            self.assertEqual(len(path.read_bytes()), counts[path])
+        check_routes("written", shown=True)
+        index.unlink()
+        check_routes("cold legacy", shown=False)
+        image_store.repair_page_answer_indexes(directory)
+        check_routes("indexed legacy", shown=True)
+        _ = index.write_bytes(b"{bad index")
+        check_routes("damaged index", shown=False)
+        image_store.repair_page_answer_indexes(directory)
+        check_routes("repaired index", shown=True)
+        self.assertIn(b"Keep the border.", self.http("GET", images.PAGE_PATH)[2])
+        with path.open("r+b") as source:
+            _ = source.truncate(path.stat().st_size - 1)
+        with self.assertRaises(ValueError):
+            _ = image_store.read_answers(directory, older)
+        check_routes("truncated answer", shown=False, cold=False)
+        image_store.repair_page_answer_indexes(directory)
+        check_routes("truncated answer after repair", shown=False)
 
     def test_server_loads_legacy_feedback_before_a_mockups_request(self) -> None:
         record = self.register()
@@ -4980,7 +5050,7 @@ function refreshImages() {
         real_read = image_store.read_page_answers
         accessible = False
 
-        def read(folder: Path, picture: str) -> image_store.ImageAnswers:
+        def read(folder: Path, picture: str) -> image_store.MockupsFeedback:
             if picture == identity and not accessible:
                 raise PermissionError("Fixture denies the answer read.")
             return real_read(folder, picture)
