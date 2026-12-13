@@ -3562,7 +3562,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 with file_lock.exclusive(path), redirect_stderr(io.StringIO()) as error:
                     expected = send.EXIT["retry"] if lock == "delivery" else send.EXIT["failed"]
                     self.assertEqual(send.main(callback.callback), expected, lock)
-                    self.assertIn("Retry after 43 seconds.", error.getvalue(), lock)
+                    self.assertEqual("Retry every 43 seconds." in error.getvalue(), lock == "message", lock)
                     self.assertEqual(timers.active_callbacks(), [callback])
                     self.assertEqual(self.relayed, [])
 
@@ -3573,7 +3573,9 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             self.assertIn("--on-unit-inactive=43s", callback.arguments)
             with send.key_states() as states:
                 del states[batch.receipt]
-            self.assertEqual(send.main(callback.callback), send.EXIT["sent"])
+            with redirect_stderr(io.StringIO()) as error:
+                self.assertEqual(send.main(callback.callback), send.EXIT["sent"])
+            self.assertIn("the wait for the busy lock ended after 0 seconds: sent.", error.getvalue())
         self.assertEqual(timers.active_callbacks(), [])
         self.assertEqual(len(self.relayed), 1)
 

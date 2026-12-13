@@ -8529,10 +8529,43 @@ def release_batch_from_timer(key: review_hold.BatchRecipientKey, unit: str) -> R
         result = DirectorBatchLockBusy("failed", str(error))
     else:
         result = release_producer_batch(key, report_limit_stdout=True)
-    if isinstance(result, DirectorBatchLockBusy):
-        print(f"director group timer: {result.detail}. Retry after {review_hold.batch_retry_seconds()} seconds.",
-              file=sys.stderr, flush=True)
+    report_group_wait(f"director group timer for {key.value}", result,
+                      f"Retry every {review_hold.batch_retry_seconds()} seconds.")
     return result
+
+
+def _group_wait_note(subject: str) -> Path:
+    return STATE / "director-group-waits" / (hashlib.sha256(subject.encode()).hexdigest() + ".txt")
+
+
+def report_group_wait(subject: str, result: Result, retry: str = "") -> None:
+    """Write one line when a director group starts to wait for a busy lock, and one line when the wait ends.
+
+    The timer tries again at each retry time. One line for each try filled the journal (List 2785).
+    """
+    note = _group_wait_note(subject)
+    if isinstance(result, DirectorBatchLockBusy):
+        note.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            descriptor = os.open(note, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            return
+        with os.fdopen(descriptor, "w") as handle:
+            _ = handle.write(now().isoformat())
+        line = (f"{subject}: {one_line(result.detail)}.", retry, "The next line comes when the wait ends.")
+        print(" ".join(part for part in line if part), file=sys.stderr, flush=True)
+        return
+    if result.outcome not in ("sent", "queued", "kept", "skipped"):
+        return
+    try:
+        started = datetime.fromisoformat(note.read_text())
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError):
+        started = None
+    note.unlink(missing_ok=True)
+    waited = "an unknown time" if started is None else f"{round((now() - started).total_seconds())} seconds"
+    print(f"{subject}: the wait for the busy lock ended after {waited}: {result.outcome}.", file=sys.stderr, flush=True)
 
 
 def is_director_queue_entry(row: QueueRow, receipt: str) -> bool:
