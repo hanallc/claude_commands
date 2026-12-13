@@ -10,7 +10,27 @@ import json
 import os
 from pathlib import Path
 import sys
-from typing import cast
+from typing import Final, cast
+
+# The modules this command may load (List 2708); test_module_budget checks a full run against it.
+MODULES: Final = frozenset({
+    "scripts.agents.detached_run_record", "scripts.agents.worker_lifecycle", "scripts.alerts.switch",
+    "scripts.build_hold.build_hold", "scripts.build_hold.override_guard", "scripts.build_hold.owning_session",
+    "scripts.build_hold.shared_state_defaults", "scripts.build_targets.execution_transport",
+    "scripts.build_targets.target_config", "scripts.build_targets.targets", "scripts.buildlog.repository",
+    "scripts.buildlog.store", "scripts.lib.atomic_file", "scripts.lib.build_folder_names", "scripts.lib.cancellation",
+    "scripts.lib.conf", "scripts.lib.conf_reads", "scripts.lib.file_lock", "scripts.lib.git_files",
+    "scripts.lib.proc_text", "scripts.lib.process_failure", "scripts.lib.process_lineage", "scripts.lib.process_start",
+    "scripts.lib.process_stat", "scripts.lib.process_stop", "scripts.lib.user_zone", "scripts.lib.verify_script_pin",
+    "scripts.mac_test.cargo_manifest", "scripts.mac_test.eligibility", "scripts.mac_test.mirror_root",
+    "scripts.message.send_result", "scripts.message.session_send", "scripts.production.hold_words",
+    "argparse", "array", "ast", "base64", "binascii", "bisect", "bz2", "contextlib", "contextvars", "copy", "ctypes",
+    "dataclasses", "datetime", "dis", "enum", "fcntl", "fnmatch", "gettext", "glob", "grp", "hashlib", "hmac",
+    "inspect", "ipaddress", "json", "locale", "lzma", "math", "mmap", "ntpath", "opcode", "pathlib", "pwd", "random",
+    "re", "secrets", "select", "selectors", "shlex", "shutil", "signal", "socket", "string", "struct", "subprocess",
+    "tempfile", "textwrap", "threading", "token", "tokenize", "tomllib", "traceback", "typing", "urllib", "uuid",
+    "warnings", "weakref", "zlib", "zoneinfo",
+})
 
 
 def episode_is_assigned(state_file: Path, episode: str) -> bool:
