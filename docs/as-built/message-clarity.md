@@ -215,7 +215,9 @@ An earlier pending group delays a later group.
 The timer stops when the batch has no waiting group, reserved group, or pause transfer that needs recovery.
 A busy lock, a pending receipt or an unreadable receipt keeps the timer active.
 After a failed try, the timer tries again after `director_batch_retry_seconds`.
-A busy lock prints one `director group timer:` line to stderr.
+The first try that finds a busy lock prints one line to stderr. Later busy tries print nothing.
+The delivery after the wait prints one line with the wait time.
+The staff recovery timer (`shutdown.py _recover-director-groups`) prints the same two lines.
 A timer start failure reports an error and keeps the saved groups.
 A normal send checks for a due group before it saves the new message.
 

@@ -193,7 +193,9 @@ class VerifyWaitRecoveryTests(VerifyStepRoutesFixture):
         owner = int(wait["owner"]), wait["start"]
         self.assertIn(owner, owners)
         with admission.loop_turn():
-            _ = admission.server.run_pass()
+            self.assertFalse(service.owner_may_be_live(admission.proc.owner_start(owner[0]), owner[1]))
+            # Handle the ready pidfd event before checking the saved place.
+            admission.server.run_once(0)
             live = {(row.owner.pid, row.owner.start_time) for row in admission.server.places.values()}
         self.assertNotIn(owner, live)
         self.check_next_call(record)

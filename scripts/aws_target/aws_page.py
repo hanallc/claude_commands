@@ -244,6 +244,9 @@ LAUNCH_REFUSAL_REASONS = {
 }
 
 
+LAUNCH_REQUEST_RESULTS = ('launched', 'refused')
+
+
 class LaunchRowEvidence(Enum):
     LAUNCHED = 'launched'
     NO_ATTEMPT = 'no attempt'
@@ -762,16 +765,23 @@ def launch_state(records: Sequence[Mapping[str, object]], gate_switch: aws_confi
         return {'kind': 'off', 'reason': f'no lane set for {gate_switch.key} in build_targets.conf'}
     if isinstance(gate_switch, aws_config.AwsSwitchUnusable):
         return {'kind': 'invalid'}
-    return launch_evidence(records)
+    return launch_evidence(records, launch_requests(records))
 
 
-def launch_evidence(records: Sequence[Mapping[str, object]]) -> NoLaunchEvidence | LaunchesWorking | LaunchesRefused:
+def launch_requests(records: Sequence[Mapping[str, object]]) -> Set[str]:
+    """Name the attempts with a launch request row."""
+    return {attempt for row in records if row.get('result') in LAUNCH_REQUEST_RESULTS
+            and isinstance(attempt := row.get('attempt'), str) and attempt}
+
+
+def launch_evidence(records: Sequence[Mapping[str, object]], requested_attempts: Set[str]
+                    ) -> NoLaunchEvidence | LaunchesWorking | LaunchesRefused:
     """Read the rows newest first. The newest good launch ends the read; the refusals after it are the current run.
 
-    A capacity or price refusal does not end the run. The run starts at its oldest refusal and shows the newest code.
+    The records must hold every row from the newest good launch on. requested_attempts names every attempt with a
+    launch request row anywhere in the journal. A capacity or price refusal does not end the run. The run starts at
+    its oldest refusal and shows the newest code.
     """
-    requested_attempts = {attempt for row in records if row.get('result') in ('launched', 'refused')
-                          and isinstance(attempt := row.get('attempt'), str) and attempt}
     latest_attempt_at: float | None = None
     last_good_at: float | None = None
     refusals: list[tuple[float, OtherLaunchRefusal, object]] = []
