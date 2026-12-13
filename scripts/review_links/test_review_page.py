@@ -4550,9 +4550,7 @@ function installCardTransport(view){
 
     def test_closing_one_of_two_open_investigations_keeps_the_other_copy(self) -> None:
         owner = self.fixture.unit.id
-        report = investigation.file(owner, 'Original cause', 'Why did it stop?',
-                                    waiting_why='The owner must complete the investigation.')
-        _ = investigation.answer(owner, report.id, 'The cause is known.')
+        report = self.legacy_investigation()
         current = investigation.review_record_path(owner, report.id)
         archive = current.parent / 'archive' / 'second-copy.md'
         archive.parent.mkdir()
@@ -4561,6 +4559,7 @@ function installCardTransport(view){
         key = review_items.investigation_record_key(report)
         item = the_list.add(keeper, 'Follow up on the investigation', owner=owner, source='test', changes={})
         _ = the_list.link(keeper, item.id, (key,), source='test')
+        address = f'{keeper}/{item.id}'
 
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
         self.addCleanup(cache.close)
@@ -4572,13 +4571,21 @@ function installCardTransport(view){
         assert isinstance(source, review_items.InvestigationSource)
         self.assertIn(source.path, (current, archive))
         remaining = archive if source.path == current else current
-        _ = investigation.review_action(owner, report.id, 'read', '',
-                                        path=investigation.InvestigationReviewCopy(source.path, source.record))
-        closed = review_items.read_current(self.root, selected, before.members)
+        copy = review_page.list_review_copy(selected)
+        card = before.linked_card(self.root, key, view=review_page.ReviewBodyView.STUDIO_QUESTION,
+                                 selection=copy, list_item=address)
+        self.assertIn(b'value="read"', card)
+        revision = re.search(rb'name="revision" value="([^"]+)"', card)
+        assert revision is not None
+        body = self.body(key, 'read') + '&' + urlencode({
+            'revision': revision[1].decode(), 'list_copy': copy, 'list_item': address})
 
         with patch.object(review_page, 'read_requested_list_reviews',
                           side_effect=AssertionError('A close read the Review history.')):
-            saved = cache.publish_item(before, key, closed, before.members, selected=selected)
+            result = cache.save(body, self.status)
+        self.assertEqual(result.answer, 'marked read')
+        self.assertIs(investigation.read_review_record(source.path).state, investigation.InvestigationState.READ)
+        saved = cache.get()
         for record in (saved.records[key], saved.list_detail_records[key]):
             self.assertEqual(review_items.source_path(record), remaining)
             self.assertIs(record.state, review_items.ReviewState.OPEN)
