@@ -1324,12 +1324,13 @@ def _control_reply(request: wire.Request, retry: AcquisitionRetry,
                 reconnect.disconnected(restarted=restarted)
             if restarted:
                 continue
-            if (_no_retry is not None and bound_outage and isinstance(request, wire.PlacementRequest)
+            outage: _NoRetry | None = _no_retry
+            if (outage is not None and bound_outage and isinstance(request, wire.PlacementRequest)
                     and not isinstance(configuration, wire.CleanupTiming)):
-                since = _no_retry.since if _no_retry.since is not None else time.time()
+                since: float = outage.since if outage.since is not None else time.time()
                 if time.time() - since >= configuration.unreachable_limit_seconds:
                     return deadline_reply(AcquisitionDeadline.UNREACHABLE)
-                noticed = _no_retry.noticed if _no_retry.noticed is not None else since
+                noticed: float = outage.noticed if outage.noticed is not None else since
                 # The first line of an outage prints before since is read; the outage starts at that line.
                 raise OutageHandOff(min(since, noticed), configuration.reconnect_seconds, noticed)
             CLOCK.sleep(retry.bound(configuration.reconnect_seconds))
