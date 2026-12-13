@@ -3522,7 +3522,7 @@ MAC_FIX_RESULT=""
 # The local lint fix pass runs on a private copy in a repository that cargo-berth
 # configures (lint_copy_begin). LINT_COPY_MODE is empty until the first pass asks.
 LINT_COPY_MODE="" LINT_COPY_DIR="" LINT_COPY_TREE="" LINT_COPY_TARGET="" LINT_COPY_REPO=""
-LINT_COPY_ALLOCATION=""
+LINT_COPY_ALLOCATION="" LINT_COPY_IDENTITY=""
 LINT_COPY_ARGS=()
 
 forward_mac_runner_signal() {
@@ -6788,6 +6788,7 @@ lint_copy_begin() {
         read -r manifest
         read -r LINT_COPY_TARGET
         read -r LINT_COPY_ALLOCATION
+        read -r LINT_COPY_IDENTITY || true
     } <<< "$answer"
     LINT_COPY_ARGS=(--manifest-path "$manifest")
 }
@@ -6817,10 +6818,12 @@ lint_rewrite() {
 lint_copy_return() {
     [[ -n "${LINT_COPY_DIR:-}" ]] || return 0
     local folder="$LINT_COPY_DIR" allocation_id="$LINT_COPY_ALLOCATION" status
-    LINT_COPY_DIR="" LINT_COPY_TREE="" LINT_COPY_ALLOCATION=""
+    local -a identity=()
+    if [[ -n "$LINT_COPY_IDENTITY" ]]; then identity=(--copy-identity "$LINT_COPY_IDENTITY"); fi
+    LINT_COPY_DIR="" LINT_COPY_TREE="" LINT_COPY_ALLOCATION="" LINT_COPY_IDENTITY=""
     LINT_COPY_ARGS=()
     verify_helper "$FIX_RETURN_SCRIPT" return-copy \
-        --repo-root "$LINT_COPY_REPO" --folder "$folder" --allocation-id "$allocation_id" || {
+        --repo-root "$LINT_COPY_REPO" --folder "$folder" --allocation-id "$allocation_id" "${identity[@]}" || {
         status=$?
         LINT_FIX_INCOMPLETE=1
         return "$status"
@@ -6831,9 +6834,13 @@ fi
 lint_copy_drop() {
     [[ -n "${LINT_COPY_DIR:-}" ]] || return 0
     local folder="$LINT_COPY_DIR"
-    LINT_COPY_DIR="" LINT_COPY_TREE="" LINT_COPY_ALLOCATION=""
+    local -a identity=()
+    if [[ -n "$LINT_COPY_IDENTITY" ]]; then
+        identity=(--allocation-id "$LINT_COPY_ALLOCATION" --copy-identity "$LINT_COPY_IDENTITY")
+    fi
+    LINT_COPY_DIR="" LINT_COPY_TREE="" LINT_COPY_ALLOCATION="" LINT_COPY_IDENTITY=""
     LINT_COPY_ARGS=()
-    verify_helper "$FIX_RETURN_SCRIPT" drop-copy --repo-root "$LINT_COPY_REPO" --folder "$folder" || true
+    verify_helper "$FIX_RETURN_SCRIPT" drop-copy --repo-root "$LINT_COPY_REPO" --folder "$folder" "${identity[@]}" || true
 }
 
 # The clippy fix loop stops when its tree stops changing: the copy or the worktree.
