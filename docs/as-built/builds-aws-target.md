@@ -835,7 +835,7 @@ The backup stages the ledger before it takes an SQLite snapshot of the history.
 Backup and restore check that the snapshot contains the ledger's ended bookings.
 Other staged ledgers use grouped closed charges while the input revision and accounting day match.
 It reads the shared resource evidence from the start record when the evidence fits within the 32 KiB target.
-The worker prepares spending before it acquires `cost-ledger.lock`.
+The worker prices refresh and cleanup inputs before it acquires `cost-ledger.lock`.
 Under the lock, it checks that bookings, spending totals, account evidence, and pricing inputs still match the projection.
 An open booking uses the same spending formula before and after launch.
 The worker accepts changes to the runtime facts of open bookings, including heartbeats and launch and cleanup details.
@@ -845,7 +845,7 @@ Launch counts affect pricing when a closed booking uses a share of billed S3 cos
 The worker takes `cloud-gate-launches.lock` before it takes `cost-ledger.lock`.
 If the ledger lock is busy, the worker releases the launch journal lock before it waits.
 It holds both locks during the version check and replacement.
-The final launch recheck holds both locks while it reads the snapshot, calculates costs, and saves any cap refusal.
+During reserve and final launch recheck, both locks cover the input reads, cost calculation, and any booking or cap refusal write.
 The worker releases both locks before it delivers notices or sends the AWS launch request.
 The launch journal lock protects launch appends and Spot snapshot replacements.
 The Spot refresh syncs the temporary file before it takes the launch journal lock.
