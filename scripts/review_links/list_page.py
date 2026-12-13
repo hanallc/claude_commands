@@ -465,32 +465,40 @@ def awaits_check(item: the_list.ListItem) -> bool:
     return item.state is the_list.ItemState.DELIVERED and isinstance(item.report, the_list.ListReport)
 
 
-def parked_for_delivery(item: the_list.ListItem) -> bool:
+def parked_for_delivery(item: the_list.ListItem | the_list.ListSummary) -> bool:
     return (item.parked_until is the_list.ParkUntilDelivered.DELIVERED
             and item.state is not the_list.ItemState.CLOSED)
 
 
 def waiting_updates(request: console.NewsRequest) -> frozenset[str]:
     """Identify each unread update by its record and time."""
-    entries = records(include_closed=True)
-    keys = {key for entry in entries if entry.item.state is not the_list.ItemState.CLOSED
-            for key in entry.item.reviews if change_review.split_row_key(key) is not None}
+    rows = the_list.list_summaries()
+    keys = {key for row in rows if row.state is not the_list.ItemState.CLOSED
+            for key in row.reviews if change_review.split_row_key(key) is not None}
     changes: ReviewRecords = (review_page.read_linked_changes(request.root, keys, staff.snapshot(), zone=user_zone())
                               if keys else {})
     updates: set[str] = set()
-    for entry in entries:
-        item = entry.item
-        replies = the_list.unread_answer_ids(item)
-        if isinstance(item.native_question, the_list.NativeQuestionItem) and replies:
+    for row in rows:
+        item: the_list.ListSummary | the_list.ListItem = row
+        replies: frozenset[the_list.UnreadAnswerId] = frozenset()
+        if row.has_native_question or (row.has_answer_sources and parked_for_delivery(row)
+                                       and isinstance(row.unread_since, datetime)):
+            saved = the_list.load_summary_item(row)
+            if saved is None:
+                continue
+            item = saved
+            replies = the_list.unread_answer_ids(saved)
+        if isinstance(item, the_list.ListItem) and isinstance(item.native_question, the_list.NativeQuestionItem) and replies:
             if isinstance(moment := item.unread_at, datetime):
-                updates.add(f"{entry.key}/{moment.isoformat()}")
+                updates.add(f"{row.key}/{moment.isoformat()}")
         elif (item.state not in (the_list.ItemState.CLOSED, the_list.ItemState.SCHEDULED)
-              and isinstance(item.unread_since, datetime)
-              and (not parked_for_delivery(item) or replies or the_list.question_read_kept_updates(item))):
-            updates.add(f"{entry.key}/{item.unread_since.isoformat()}")
+              and isinstance(item.unread_since, datetime) and (not parked_for_delivery(item) or replies
+                   or isinstance(item, the_list.ListItem) and the_list.question_read_kept_updates(item))):
+            updates.add(f"{row.key}/{item.unread_since.isoformat()}")
         if changes and item.state is not the_list.ItemState.CLOSED:
-            for reply in unread_item_replies(item, item_changes(entry, changes)).linked:
-                updates.add(f"{entry.key}/{reply.change.key}/{reply.answer.time.isoformat()}")
+            for change, _ in _linked_changes(row.keeper, item, changes).items:
+                for answer in review_page.unread_linked_change_answers(change):
+                    updates.add(f"{row.key}/{change.key}/{answer.time.isoformat()}")
     return frozenset(updates)
 
 
@@ -2736,9 +2744,14 @@ def render_item_changes(item: the_list.ListItem, changes: ItemChangesSection, br
 
 
 def item_changes(entry: ListRecord, changes: ReviewRecords) -> ItemChangesSection:
+    return _linked_changes(entry.keeper, entry.item, changes)
+
+
+def _linked_changes(keeper: staff.StaffId, item: the_list.ListItem | the_list.ListSummary,
+                    changes: ReviewRecords) -> ItemChangesSection:
     return ItemChangesSection(tuple(
-        (change, target) for key in entry.item.reviews if (change := changes.get(key)) is not None
-        if (target := review_actions.linked_change_target(entry.keeper, entry.item, change)) is not None))
+        (change, target) for key in item.reviews if (change := changes.get(key)) is not None
+        if (target := review_actions.linked_change_target(keeper, item, change)) is not None))
 
 
 def change_card_browser(root: Path) -> change_page.ReviewBrowser | None:

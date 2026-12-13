@@ -8,11 +8,12 @@ from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from typing import override
+from unittest.mock import patch
 from urllib.parse import urlencode
 
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import staff, the_list
-from scripts.review_links import change_page, list_page, org_chart, review_actions, staff_names
+from scripts.production import record_store, staff, the_list
+from scripts.review_links import change_page, console, list_page, org_chart, review_actions, staff_names
 from scripts.review_links.list_page_test_support import DWIGHT, MORTY, NOW, OTHER, OWNER, ListPageFixture
 
 
@@ -175,6 +176,35 @@ class OrgChartTests(ListPageFixture):
         self.assertEqual(re.findall(r'data-org-action="([a-z-]+)"', rows[new.id]),
                          ["queue-bottom", "queue-top", "queue-start"])
         self.assertNotIn('class="org-queue"', org_chart.fragment(self.root / "reviews", ""))
+
+    def test_chart_and_news_leave_large_list_bodies_unread(self) -> None:
+        large = self.item("A large List item", ALPHA)
+        _ = the_list.update(MORTY.id, large.id, {"evidence": "a" * 1_100_000}, source=MORTY.name)
+        shown = self.item("A queue item", BETA)
+        root = self.root / "reviews"
+        read = record_store.NumberedRecords.text
+
+        def reject_large_read(store: record_store.NumberedRecords, identity: str, *,
+                              sources: list[Path] | None = None, path: Path | None = None) -> str:
+            self.assertNotEqual((store.collection, identity), ("list", large.id), "Read the whole large List record")
+            return read(store, identity, sources=sources, path=path)
+
+        with patch.object(record_store.NumberedRecords, "text", reject_large_read):
+            with self.subTest(route="Org chart"):
+                markup = org_chart.fragment(root, "")
+                self.assertIn(f'data-org-person="{ALPHA.id}"', markup)
+                self.assertIn('<span class="org-count">1</span>', markup)
+            with self.subTest(route="Org chart with a queue"):
+                markup = org_chart.fragment(root, BETA.id)
+                self.assertIn(f'data-org-row="{shown.id}"', markup)
+                self.assertNotIn(f'data-org-row="{large.id}"', markup)
+            with self.subTest(route="Console news"):
+                self.assertEqual(list_page.waiting_updates(console.NewsRequest(root)),
+                                 {f"{MORTY.id}/{item.id}/{NOW.isoformat()}" for item in (large, shown)})
+        _ = the_list.park(MORTY.id, large.id, the_list.ParkUntilDelivered.DELIVERED, source=MORTY.name)
+        with patch.object(record_store.NumberedRecords, "text", reject_large_read):
+            self.assertEqual(list_page.waiting_updates(console.NewsRequest(root)),
+                             {f"{MORTY.id}/{shown.id}/{NOW.isoformat()}"})
 
     def test_an_empty_queue_says_so(self) -> None:
         context = org_chart.QueueContext({}, staff_names.StaffNames(MEMBERS), MEMBERS, "", NOW)

@@ -19,7 +19,7 @@ from io import StringIO
 from itertools import chain
 from pathlib import Path
 from threading import Lock, local
-from typing import Literal, NamedTuple, cast
+from typing import BinaryIO, Literal, NamedTuple, cast
 
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, existing_writer_lock, prepared_replacement, sync_folder, write_bytes_atomic, write_text_atomic
 from scripts.lib.file_lock import LockResult, exclusive
@@ -1642,6 +1642,23 @@ class NumberedRecords:
             if record.fields["id"] != identity:
                 raise ValueError("record ID differs from the selected ID")
             return record
+        except (ValueError, KeyError) as error:
+            raise self.invalid(identity, error) from None
+
+    @contextmanager
+    def open_header(self, identity: str) -> Generator[tuple[dict[str, str], BinaryIO]]:
+        """Read the numbered header and leave the stream at the start of the body."""
+        try:
+            with self.path(identity).open("rb", buffering=1024) as stream:
+                header = issues.numbered_header_fields(issues.read_numbered_header(line.decode("utf-8") for line in stream))
+                fields = {key: value.text for key, value in header.items()}
+                if fields["id"] != identity:
+                    raise ValueError("record ID differs from the selected ID")
+                if stream.readline() not in (b"\n", b"\r\n"):
+                    raise ValueError("missing blank line after frontmatter")
+                yield fields, stream
+        except FileNotFoundError:
+            raise self.error_type(f"{identity}: no {self.noun} for owner {self.owner}") from None
         except (ValueError, KeyError) as error:
             raise self.invalid(identity, error) from None
 

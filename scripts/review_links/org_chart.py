@@ -275,20 +275,33 @@ def queues(items: Iterable[the_list.ListItem], owners: Iterable[str],
 
 
 def fragment(root: Path, open_id: str) -> str:
-    """Read the List once and render the chart, and the queue of the open person when one is open."""
+    """Read queue counts from the headers and load items for the open queue."""
     members = staff.snapshot()
     names = staff_names.StaffNames(members)
-    entries = list_page.records()
-    owners = {str(entry.item.owner) for entry in entries}
-    everyone = people(chart(members, {}, owners))
-    read = queues((entry.item for entry in entries), everyone, members)
-    columns = chart(members, {owner: len(queue["items"]) for owner, queue in read.items()}, owners)
+    summaries = sorted(the_list.list_summaries(), key=the_list.order)
+    owners = {str(row.owner) for row in summaries if row.state is not the_list.ItemState.CLOSED}
+    open_rows = {(str(row.owner), row.id): row for row in summaries if row.state is not the_list.ItemState.CLOSED
+                 and row.kind is not the_list.ItemType.QUESTION}
+    counts: dict[str, int] = {}
+    queue_ids: set[str] = set()
+    for (owner, identity), row in open_rows.items():
+        if row.state not in (the_list.ItemState.WORKING, the_list.ItemState.QUEUED, the_list.ItemState.NEW):
+            continue
+        counts[owner] = counts.get(owner, 0) + 1
+        if owner == open_id:
+            queue_ids.add(identity)
+    columns = chart(members, counts, owners)
     pictures = studio_page.avatar_root()
     body = chart_html(columns, names, open_id, pictures)
-    if (person := everyone.get(open_id)) is not None:
+    if (person := people(columns).get(open_id)) is not None:
+        entries = [list_page.ListRecord(row.keeper, item) for row in summaries if row.id in queue_ids
+                   and row.state is not the_list.ItemState.CLOSED
+                   and (item := the_list.load_summary_item(row)) is not None
+                   and item.state is not the_list.ItemState.CLOSED]
+        queue = queues((entry.item for entry in entries), [open_id], members)[open_id]
         context = QueueContext({entry.item.id: entry for entry in entries}, names, members, list_page.form_secret(root),
                                the_list.now().astimezone(user_zone()))
-        body += queue_html(person, read[open_id], context, pictures)
+        body += queue_html(person, queue, context, pictures)
     return body
 
 

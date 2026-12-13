@@ -3532,7 +3532,18 @@ def display_list_records(*, include_closed: bool, sources: list[Path] | None = N
     """Read each available List folder once for display."""
     if only_items is not AllItems.INCLUDED and not only_items:
         return []
-    found: list[ScannedListRow] = []
+
+    def read_rows(keeper: staff.StaffId) -> list[ScannedListRow]:
+        return [ScannedListRow(keeper, item) for item in records(
+            keeper, include_closed=include_closed, sources=sources, on_read_error=on_read_error, only_items=only_items)]
+
+    return _display_list_folders(read_rows, sources=sources, aliases=aliases, on_read_error=on_read_error)
+
+
+def _display_list_folders[T](read: Callable[[staff.StaffId], list[T]], *, sources: list[Path] | None = None,
+                             aliases: dict[Path, list[staff.StaffId]] | None = None,
+                             on_read_error: Callable[[Path, Exception], None] | None = None) -> list[T]:
+    found: list[T] = []
     seen: set[Path] = set()
     root = record_store.state_root()
     if sources is not None:
@@ -3564,8 +3575,7 @@ def display_list_records(*, include_closed: bool, sources: list[Path] | None = N
                 aliases.setdefault(physical, []).append(keeper)
             if physical in seen:
                 continue
-            items = records(keeper, include_closed=include_closed, sources=sources,
-                            on_read_error=on_read_error, only_items=only_items)
+            items = read(keeper)
         except (OSError, ValueError) as error:
             print(f"List folder {path}: {error}", file=sys.stderr)
             if on_read_error is not None:
@@ -3574,8 +3584,94 @@ def display_list_records(*, include_closed: bool, sources: list[Path] | None = N
                 sources.unavailable.add(path)
             continue
         seen.add(physical)
-        found.extend(ScannedListRow(keeper, item) for item in items)
+        found.extend(items)
     return found
+
+
+@dataclass(frozen=True)
+class ListSummary:
+    """Give the saved fields needed for queue counts and news."""
+
+    keeper: staff.StaffId
+    number: int
+    owner: ItemOwner
+    producer: staff.StaffId
+    state: ItemState
+    next_check: NextCheck
+    unread_since: Timestamp
+    parked_until: Parking
+    marks: frozenset[ItemMark]
+    reviews: tuple[str, ...]
+    kind: ItemType | NoItemType
+    has_native_question: bool
+    has_answer_sources: bool
+
+    @property
+    def id(self) -> str:
+        return f"L{self.number}"
+
+    @property
+    def key(self) -> str:
+        return f"{self.keeper}/{self.id}"
+
+
+def _list_summary(store: record_store.NumberedRecords, identity: str) -> ListSummary:
+    with store.open_header(identity) as (fields, body):
+        number = int(fields["number"])
+        if identity != f"L{number}":
+            raise ListError("the item number must match its path")
+        _ = _line(fields["title"], "title")
+        state = _stored_state(fields["state"])
+        native = ("question_source_key" in fields
+                  and isinstance(_read_native_question(fields, list_exchange.decode(fields.get("filed_exchanges", "[]"))),
+                                 NativeQuestionItem))
+        # An answer has a saved question or filed exchange.
+        has_answer_sources = "questions" in fields or "filed_exchanges" in fields
+        saved_kind = _read_item_type(fields["item_type"]) if "item_type" in fields else NoItemType.ABSENT
+        report = _read_report(fields.get("report", ""), fields.get("report_review_key", ""))
+        kind = saved_kind
+        if kind is NoItemType.ABSENT:
+            if isinstance(report, ListReport):
+                kind = TYPE_BY_REPORT[report.kind]
+            elif native:
+                kind = ItemType.QUESTION
+            elif "question_kind" not in fields and title_type(fields["title"]) is ItemType.BUG:
+                kind = ItemType.BUG
+        # Some old states need the log to recover the previous work state.
+        if isinstance(state, LegacyWaitState) or state is ItemState.ANSWERED and kind is not ItemType.QUESTION:
+            item = _read_item(store, identity, fields, body.read().decode("utf-8"))
+            return ListSummary(store.owner, item.number, item.owner, item.producer, item.state, item.next_check,
+                               item.unread_since, item.parked_until, item.marks, item.reviews, item_type(item),
+                               isinstance(item.native_question, NativeQuestionItem), has_answer_sources)
+        owner_word = fields["owner"]
+        owner = UnassignedOwner(owner_word) if owner_word in UnassignedOwner else staff_id(owner_word, "owner")
+        producer = staff_id(fields.get("producer", store.owner), "producer")
+        marks = _read_marks(cast(object, json.loads(fields.get("marks", "[]"))))
+        if state in (ItemState.DELIVERED, ItemState.CLOSED):
+            marks = NO_ITEM_MARKS
+        return ListSummary(store.owner, number, owner, producer, state, next_check_value(fields["next_check"]),
+                           time_value(fields["unread_since"]), parking_value(fields["parked_until"]),
+                           marks, _review_keys(cast(object, json.loads(fields.get("reviews", "[]")))),
+                           kind, native, has_answer_sources)
+
+
+def list_summaries() -> list[ListSummary]:
+    """Read the fields for the queue counts and news without reading each List body."""
+    def read_rows(keeper: staff.StaffId) -> list[ListSummary]:
+        store = _store(keeper)
+        rows = store.records(lambda identity: _list_summary(store, identity), sources=record_store.RecordReadFailures())
+        return sorted(rows, key=lambda row: row.number)
+
+    return _display_list_folders(read_rows)
+
+
+def load_summary_item(summary: ListSummary) -> ListItem | None:
+    """Read a selected item that can move or disappear after its summary was read."""
+    try:
+        return load(summary.keeper, summary.id)
+    except (OSError, ListError, RecursionError) as error:
+        print(f"List item {summary.key}: {error}", file=sys.stderr)
+        return None
 
 
 class HandoffIndexRow(TypedDict):
@@ -11143,7 +11239,7 @@ def feedback_notice_time(item: ListItem) -> Timestamp:
     return NoTimestamp.UNSET
 
 
-def order(item: ListItem) -> tuple[bool, bool, float, int]:
+def order(item: ListItem | ListSummary) -> tuple[bool, bool, float, int]:
     """Put user decisions first, unread updates next, and early checks before late checks."""
     return (ItemMark.NEEDS_ME not in item.marks, not isinstance(item.unread_since, datetime),
             item.next_check.timestamp() if isinstance(item.next_check, datetime) else float("inf"), item.number)
