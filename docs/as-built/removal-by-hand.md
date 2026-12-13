@@ -11,6 +11,14 @@ Examples: a lint copy under `<target>/package/verify-lint-copy*`, a gate checkou
 This procedure does not apply to a numbered copy (`/build/<repo>/<unit>/<N>`) or to its lock and lease files.
 Remove those only with `copies.py remove --copy <path>` (see [Repository copies](copies.md)).
 
+## Pass-end lists
+
+At each worker pass close and at each phase end, `scratch.list_pass_end_folders` writes a `pass_end-<token>.jsonl` list in `~/.local/state/removal-lists`.
+The list names the unit's idle numbered copies and the scratch folders of its run folder. It removes nothing.
+A copy that a lease owner, a busy mark or a borrower holds stays off the list. A waiting run holds its lease.
+A scratch folder that a live process works in stays off the list. When the process scan fails, the list has no scratch folder.
+Each row is for review only: `removal_guard` never removes a `pass_end` row.
+
 ## When it applies
 
 This procedure applies when nate or a showrunner gives the yes. A showrunner approves a written list of exact paths. Each path on the list must lose no work: it has no uncommitted change, and each commit in it is on main. A path that fails this check goes to nate for review.

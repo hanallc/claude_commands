@@ -536,6 +536,11 @@ def _finish_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path, p
         if diagnostic not in completion.details:
             completion = replace(completion, details=(*completion.details, diagnostic))
             progress_history.save_hook_completion(run, instance, completion)
+    try:
+        _ = scratch.list_pass_end_folders(parent.name, run)
+    except Exception as error:
+        # The list is advice for removal by hand. A failure never changes the pass result.
+        print(f"pass end removal list failed for {parent.name}: {' '.join(str(error).splitlines())}", file=sys.stderr)
     reply = _completion_reply(completion)
 
     decision = _prepare_notice(row.name, parent, run, {**passed, "hook_completion": asdict(completion)},
