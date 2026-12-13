@@ -62,6 +62,7 @@ LOCK_NAMES = (".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock")
 HASHED_DIRS = (".fingerprint", "build", "deps", "examples")
 INCREMENTAL_DIR = "incremental"
 DAY_SECONDS = 86_400
+NANOSECONDS_PER_SECOND = 1_000_000_000
 
 
 class SweepFailureKind(Enum):
@@ -758,8 +759,8 @@ def form_folder_use(path: Path, guard: removal_guard.RemovalGuard,
     if not process_paths_checked:
         root = path.resolve()
         paths = tmp_sweep.removal_process_paths(str(root))
-        if failure := _build_process_scan_failure(paths, keep_kernel_hidden=True):
-            return removal_guard.single_line(failure)
+        if reason := _process_scan_keep_reason(_build_process_scan_verdict(paths), (root,)):
+            return reason
         assert isinstance(paths, tmp_sweep.ProcessUsesKnown)
         for name, pid, how in paths.paths:
             if Path(name).is_relative_to(root) and (pid != os.getpid() or how == tmp_sweep.WORKS_IN):
@@ -1125,40 +1126,127 @@ def staff_home_output_use(path: Path, root: Path) -> str:
         return removal_guard.single_line(error)
 
 
-def _build_process_scan_failure(uses: tmp_sweep.ProcessUsesKnown | tmp_sweep.ProcessUsesUnavailable, *,
-                                keep_kernel_hidden: bool = False) -> str:
-    """Keep unreadable processes unless Linux confirms they exited."""
+class FolderTimeUnavailable(Enum):
+    ABSENT = "absent"
+    UNREADABLE = "unreadable"
+
+
+def _folder_creation_times(paths: Collection[Path]) -> dict[Path, int | FolderTimeUnavailable]:
+    """Read birth times in one call. Use ctime where birth time is unavailable."""
+    try:
+        result = subprocess.run(
+            ["stat", r"--printf=%n\0%.9W %.9Z\0", "--", *map(str, paths)],
+            env={**os.environ, "LC_ALL": "C"}, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
+        )
+        fields = result.stdout.split(b"\0")[:-1]
+    except (OSError, subprocess.SubprocessError):
+        fields = []
+    times: dict[Path, int | FolderTimeUnavailable] = {}
+    for name, timestamps in zip(fields[::2], fields[1::2]):
+        try:
+            birth, change = (int(value.replace(b".", b"")) for value in timestamps.split())
+        except ValueError:
+            continue
+        times[Path(os.fsdecode(name))] = birth if birth > 0 else change
+    for path in paths:
+        if path in times:
+            continue
+        try:
+            times[path] = path.stat().st_ctime_ns
+        except FileNotFoundError:
+            times[path] = FolderTimeUnavailable.ABSENT
+        except OSError:
+            times[path] = FolderTimeUnavailable.UNREADABLE
+    return times
+
+
+@dataclass(frozen=True)
+class ScanPermits:
+    """The process scan permits removal."""
+
+
+@dataclass(frozen=True)
+class KeepAll:
+    reason: str
+
+
+@dataclass(frozen=True)
+class KeepNewerThan:
+    reason: str
+    latest_start_ns: int
+
+    def kept_paths(self, paths: Collection[Path]) -> tuple[Path, ...]:
+        return tuple(
+            path for path, created in _folder_creation_times(paths).items()
+            if created is FolderTimeUnavailable.UNREADABLE
+            or (isinstance(created, int) and created <= self.latest_start_ns)
+        )
+
+
+type BuildScanVerdict = ScanPermits | KeepAll | KeepNewerThan
+
+
+def _process_scan_keep_reason(verdict: BuildScanVerdict, paths: Collection[Path]) -> str:
+    if isinstance(verdict, KeepAll) or (isinstance(verdict, KeepNewerThan) and verdict.kept_paths(paths)):
+        return removal_guard.single_line(verdict.reason)
+    return ""
+
+
+def _build_process_scan_verdict(
+        uses: tmp_sweep.ProcessUsesKnown | tmp_sweep.ProcessUsesUnavailable,
+) -> BuildScanVerdict:
+    """Find the scan result that keeps the most folders."""
     from scripts.lint import tmp_sweep
 
     failure = tmp_sweep.removal_process_scan_failure(uses)
     if sys.platform != "linux" or not isinstance(uses, tmp_sweep.ProcessUsesKnown):
-        return failure
-    unreadable = {
-        process.pid: f"{tmp_sweep.PROCESS_SCAN_INCOMPLETE}: pid {process.pid} ({process.comm}): the kernel denies access"
-        for process in (uses.kernel_hidden if keep_kernel_hidden else ())
-    }
-    if failure:
-        for pid in (*uses.unreadable_cwd_pids, *uses.unreadable_process_pids):
-            _ = unreadable.setdefault(pid, failure)
-    if not unreadable:
-        return ""
+        return KeepAll(failure) if failure else ScanPermits()
+    hidden = {process.pid: process for process in uses.kernel_hidden}
+    unreadable = set(uses.unreadable_process_pids)
+    unreadable.update(pid for pid in uses.unreadable_cwd_pids if pid not in hidden)
+    if not unreadable and not hidden:
+        return ScanPermits()
 
     # A PID from proc must name the same process in the caller's namespace.
+    proc = Path(tmp_sweep.PROC_DIR)
     try:
-        status = (Path(tmp_sweep.PROC_DIR) / "self/status").read_text(encoding="ascii", errors="replace").splitlines()
+        status = (proc / "self/status").read_text(encoding="ascii", errors="replace").splitlines()
     except OSError:
         status = []
-    if not any(line.split() == ["NSpid:", str(os.getpid())] for line in status if line.startswith("NSpid:")):
-        return next(iter(unreadable.values()))
-    for pid, reason in unreadable.items():
+    can_probe = any(line.split() == ["NSpid:", str(os.getpid())] for line in status if line.startswith("NSpid:"))
+
+    @cache
+    def start_clock() -> tuple[int, int]:
+        with (proc / "stat").open(encoding="ascii") as stats:
+            boot = next(int(line.split()[1]) for line in stats if line.startswith("btime "))
+        return boot, os.sysconf("SC_CLK_TCK")
+
+    latest: ScanPermits | KeepNewerThan = ScanPermits()
+    for pid in unreadable.union(hidden):
+        if can_probe:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                continue
+            except OSError:
+                pass
+        if pid in unreadable:
+            return KeepAll(failure)
+        process = hidden[pid]
+        reason = f"{tmp_sweep.PROCESS_SCAN_INCOMPLETE}: pid {pid} ({process.comm}): the kernel denies access"
         try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            continue
-        except OSError:
-            pass
-        return reason
-    return ""
+            boot, ticks_per_second = start_clock()
+            ticks = tmp_sweep.linux_process_stat(proc / str(pid)).start_ticks
+            if boot <= 0 or ticks < 0 or ticks_per_second <= 0:
+                return KeepAll(reason)
+            # Allow for one second of boot time precision and one clock tick.
+            latest_start_ns = (boot + 1) * NANOSECONDS_PER_SECOND
+            latest_start_ns += (ticks + 1) * NANOSECONDS_PER_SECOND // ticks_per_second
+        except (OSError, ValueError, IndexError, StopIteration):
+            return KeepAll(reason)
+        if isinstance(latest, ScanPermits) or latest_start_ns > latest.latest_start_ns:
+            latest = KeepNewerThan(reason, latest_start_ns)
+    return latest
 
 
 def copy_removal_use(paths: tuple[Path, ...], root: Path, held: ExitStack, ignored_fds: frozenset[int]) -> str:
@@ -1194,8 +1282,8 @@ def copy_removal_use(paths: tuple[Path, ...], root: Path, held: ExitStack, ignor
         prefix, ignored_self_fds=frozenset(descriptors),
         read_runner_uses=partial(_record_runner_use, owners, runner_uses, numbered_copies=True),
     )
-    if failure := _build_process_scan_failure(uses):
-        return removal_guard.single_line(failure)
+    if reason := _process_scan_keep_reason(_build_process_scan_verdict(uses), paths):
+        return reason
     assert isinstance(uses, tmp_sweep.ProcessUsesKnown)
     for name, pid, how in uses.paths:
         if any(Path(name).is_relative_to(path) for path in paths):
@@ -1265,9 +1353,14 @@ def unprotected_output_folders(paths: tuple[Path, ...], root: Path, *,
         return ()
 
     uses = tmp_sweep.removal_process_paths(str(root) + os.sep, read_runner_uses=read_runner_uses)
-    if failure := _build_process_scan_failure(uses, keep_kernel_hidden=True):
-        print(f"kept, not listed: {root} ({removal_guard.single_line(failure)})", file=sys.stderr)
+    verdict = _build_process_scan_verdict(uses)
+    if isinstance(verdict, KeepAll):
+        print(f"kept, not listed: {root} ({removal_guard.single_line(verdict.reason)})", file=sys.stderr)
         return ()
+    if isinstance(verdict, KeepNewerThan):
+        reason = removal_guard.single_line(verdict.reason)
+        for location in verdict.kept_paths(candidates.keys()):
+            print(f"kept, not listed: {candidates.pop(location)} ({reason})", file=sys.stderr)
     assert isinstance(uses, tmp_sweep.ProcessUsesKnown)
     for name, pid, how in uses.paths:
         location = Path(name)

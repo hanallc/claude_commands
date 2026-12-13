@@ -194,39 +194,71 @@ class FinishedFolderTests(unittest.TestCase):
         self.assertIn("permission denied", reason)
         self.assertTrue(folder.is_dir())
 
-    def kernel_hidden_process(self, folder: Path) -> Path:
+    def kernel_hidden_process(self, folder: Path, *, started_at: int | None = None) -> Path:
         (self.proc / "self").mkdir()
         _ = (self.proc / "self/status").write_text(f"CapPrm:\t0000000000000000\nNSpid:\t{os.getpid()}\n")
         process = self.process(17, uid=os.geteuid(), cwd=folder, capabilities=1)
         _ = (process / "comm").write_text("fixture-capable\n")
+        boot = (int(time.time()) if started_at is None else started_at) - 10
+        _ = (self.proc / "stat").write_text(f"btime {boot}\n")
+        if started_at is not None:
+            ticks = 10 * os.sysconf("SC_CLK_TCK")
+            _ = (process / "stat").write_text("17 (fixture-capable) S 1" + " 0" * 17 + f" {ticks}\n")
         return process
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
-    def test_a_kernel_hidden_process_of_the_current_user_keeps_the_finished_folder(self) -> None:
+    def test_hidden_process_start_limits_finished_folder_removal(self) -> None:
         folder = self.finished_output_for_removal()
+        older = output(self.build, "older")
+        second = 1_700_000_000
         process = self.kernel_hidden_process(folder)
-        with self.unreadable_cwd(process), mock.patch.object(os, "kill", return_value=None):
+        timestamps = {str(folder): f"{second}.500000000", str(older): f"{second - 60}.000000000"}
+
+        def read(args: Sequence[str] | str, **_options: object) -> object:
+            if not isinstance(args, str) and args[0] == "stat":
+                if args[1] == "--printf=%.9W":
+                    return subprocess.CompletedProcess(args, 0, timestamps[args[-1]], "")
+                data = b"".join(
+                    os.fsencode(path) + b"\0" + f"{timestamps[path]} {timestamps[path]}\0".encode()
+                    for path in args[3:]
+                )
+                return subprocess.CompletedProcess(args, 0, data)
+            return cast(object, mock.DEFAULT)
+
+        refusal = "process use scan is incomplete: pid 17 (fixture-capable)"
+        ticks = 10 * os.sysconf("SC_CLK_TCK")
+        with (self.unreadable_cwd(process), mock.patch.object(os, "kill", return_value=None),
+              mock.patch.object(subprocess, "run", wraps=subprocess.run, side_effect=read)):
             scan = tmp_sweep.removal_process_paths(str(folder))
             assert isinstance(scan, tmp_sweep.ProcessUsesKnown)
             self.assertEqual(scan.kernel_hidden, (tmp_sweep.KernelHiddenProcess(17, "fixture-capable"),))
-            reason = finished_worktrees.remove_output(folder)
-        self.assertIn("process use scan is incomplete: pid 17 (fixture-capable)", reason)
-        self.assertTrue(folder.is_dir())
-
-    @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
-    def test_sweep_does_not_list_a_folder_while_a_hidden_process_exists(self) -> None:
-        folder = self.finished_output_for_removal()
-        process = self.kernel_hidden_process(folder)
-        with (self.unreadable_cwd(process), mock.patch.object(os, "kill", return_value=None),
-              redirect_stderr(errors := io.StringIO())):
-            _ = self.sweep()
-        self.assertEqual(self.assessed, [])
-        self.assertIn("process use scan is incomplete: pid 17 (fixture-capable)", errors.getvalue())
+            for case, start, keep in (
+                ("unreadable", None, True),
+                ("after", second + 1, True),
+                ("within one second", second, True),
+                ("clearly before", second - 3, False),
+            ):
+                with self.subTest(case=case), redirect_stderr(errors := io.StringIO()):
+                    if start is not None:
+                        _ = (self.proc / "stat").write_text(f"btime {start - 10}\n")
+                        _ = (process / "stat").write_text("17 (fixture-capable) S 1" + " 0" * 17 + f" {ticks}\n")
+                    self.assessed.clear()
+                    _ = self.sweep()
+                    self.assertEqual(self.assessed, [] if keep else [(folder, finished_output.FINISHED_REASON)])
+                    self.assertIn(refusal, errors.getvalue())
+                    self.assertIn(refusal, finished_worktrees.remove_output(older))
+                    reason = finished_worktrees.remove_output(folder)
+                    if keep:
+                        self.assertIn(refusal, reason)
+                    else:
+                        self.assertEqual(reason, "")
+                    self.assertEqual(folder.is_dir(), keep)
+        self.assertTrue(older.is_dir())
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
     def test_sweep_and_removal_allow_a_folder_after_the_hidden_process_exits(self) -> None:
         folder = self.finished_output_for_removal()
-        process = self.kernel_hidden_process(folder)
+        process = self.kernel_hidden_process(folder, started_at=int(time.time()) + 60)
         with (self.unreadable_cwd(process),
               mock.patch.object(os, "kill", side_effect=ProcessLookupError("pid exited")) as probe):
             _ = self.sweep()
@@ -1278,6 +1310,43 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertEqual(status, 0, printed)
         self.assertIn(f"kept {str(path)!r}: a process works in the checkout", printed)
         self.assertTrue(stage.is_dir())
+
+    def hidden_process_scan(self, started_at: int) -> ExitStack:
+        proc = self.root / "proc"
+        proc.mkdir()
+        _ = (proc / "stat").write_text(f"btime {started_at}\n")
+        uses = tmp_sweep.ProcessUsesKnown([], kernel_hidden=(tmp_sweep.KernelHiddenProcess(17, "fixture-capable"),))
+        stack = ExitStack()
+        _ = stack.enter_context(mock.patch.object(tmp_sweep, "PROC_DIR", str(proc)))
+        _ = stack.enter_context(mock.patch.object(tmp_sweep, "linux_process_stat",
+                                                  return_value=tmp_sweep.LinuxProcessStat("S", 1, 0)))
+        _ = stack.enter_context(mock.patch.object(tmp_sweep, "removal_process_paths", return_value=uses))
+        return stack
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
+    def test_hidden_process_keeps_a_numbered_copy_in_the_sweep_and_direct_removal(self) -> None:
+        path = self.idle_copy(1)
+        with self.hidden_process_scan(int(self.now) + 60), redirect_stderr(errors := io.StringIO()):
+            status, printed = self.run_sweep("remove")
+            self.assertEqual(status, 0, printed)
+            self.assertNotIn(f"listed for removal: {path}", printed)
+            refusal = "process use scan is incomplete: pid 17 (fixture-capable)"
+            self.assertIn(refusal, errors.getvalue())
+            with self.assertRaises(build_copies.BuildFolderInUse) as error:
+                _ = build_copies.remove_numbered_copy(path)
+            self.assertIn(refusal, str(error.exception))
+        self.assertTrue(path.is_dir())
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
+    def test_a_hidden_process_from_before_the_stage_allows_saved_copy_removal(self) -> None:
+        path = self.idle_copy(1)
+        stage = interrupt_copy_after_staging(path)
+        self.assertFalse(path.exists())
+        with self.hidden_process_scan(int(self.now) - 60):
+            status, printed = self.run_sweep("remove")
+        self.assertEqual(status, 0, printed)
+        self.assertIn(f"removed numbered copy {str(path)!r}\n", printed)
+        self.assertFalse(stage.exists())
 
     def test_saved_removal_with_no_started_delete_keeps_the_git_checks(self) -> None:
         # The hand command and the unit release save a removal with no Git check.
