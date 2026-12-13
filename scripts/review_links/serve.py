@@ -1945,6 +1945,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if self.tailscale_refusal() or not self.same_origin():
                 self.send_error(403)
                 return None
+            if (reference := parse_qs(route.query, keep_blank_values=True).get("answer-failure")) is not None:
+                try:
+                    error = refusal_answer_index.failure_detail(server.delivery_status.root, reference[0])
+                except (OSError, ValueError, RecursionError):
+                    self.send_error(404)
+                else:
+                    self.json_response(200, {"error": error})
+                return None
             try:
                 with server.staff_read_scope():
                     content = for_you_page.render(clear_token=server.new_item_token, delivery_status=server.delivery_status)

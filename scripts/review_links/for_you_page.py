@@ -171,9 +171,12 @@ def card(row: ForYouRow, *,
     delivery = row.refusal_delivery
     if isinstance(delivery, (RefusalAnswerSending, RefusalAnswerFailed)):
         delivery_attr = ' data-refusal-delivery'
-        message = ('Answer saved. Delivery failed: ' + delivery.error
-                   if isinstance(delivery, RefusalAnswerFailed) else 'Sending answer.')
-        delivery_status = f'<p data-refusal-status role="status">{html.escape(message)}</p>'
+        if isinstance(delivery, RefusalAnswerFailed):
+            reference = html.escape(delivery.reference, quote=True)
+            delivery_status = (f'<p data-refusal-status data-refusal-failure="{reference}" role="status">'
+                               'Answer saved. Delivery failed.</p>')
+        else:
+            delivery_status = '<p data-refusal-status role="status">Sending answer.</p>'
     if row.refusal is not None:
         if row.question_href:
             tools = ('<div class="refusal-tools">' + question_link(row, label='Ask question', control='ask')
@@ -393,6 +396,28 @@ SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''(() => {
  const notice=document.querySelector('[data-for-you-notice]');
  const sent=document.querySelector('[data-for-you-answer-sent]');
  const pending=new Set(),cleared=new Set();
+ const loadingFailures=new WeakSet();
+ async function readFailure(status){
+  if(loadingFailures.has(status)) return;
+  loadingFailures.add(status);
+  const query=new URLSearchParams({'answer-failure':status.dataset.refusalFailure});
+  try{
+   const response=await fetch(location.pathname+'?'+query,{cache:'no-store',signal:pageRequestSignal()});
+   if(!response.ok) return;
+   const {error}=await response.json();
+   if(status.isConnected && typeof error==='string'){
+    status.textContent='Answer saved. Delivery failed: '+error;
+    status.removeAttribute('data-refusal-failure');
+   }
+  }catch{
+   // Keep the failure notice visible. Try the detail again after the next refresh.
+  }finally{
+   loadingFailures.delete(status);
+  }
+ }
+ function readFailures(){
+  for(const status of cards.querySelectorAll('[data-refusal-failure]')) void readFailure(status);
+ }
  function drawCards(){
   let hidden=0;
   for(const card of cards.querySelectorAll('[data-clear-id]')){
@@ -445,6 +470,7 @@ SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''(() => {
    cards.querySelector('[data-action="'+CSS.escape(focused)+'"] [data-copy-code]')?.focus({preventScroll:true});
   }
   drawCards();
+  if(fresh) readFailures();
  }
  async function clearCard(button){
   const card=button.closest('[data-clear-id]'),id=card.dataset.clearId;
@@ -579,6 +605,7 @@ SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''(() => {
      (event.source===parent || event.source===bugFrame.contentWindow)) live.refresh(true);
  });
  drawCards();
+ readFailures();
 })();'''
 
 SCRIPT_VERSION = page_version.script_version(change_page.DOCUMENT_ASSETS, STYLE, READ_ERROR, PARTIAL_READ,

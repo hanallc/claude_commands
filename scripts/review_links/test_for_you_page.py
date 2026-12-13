@@ -605,31 +605,31 @@ card.querySelector('[data-refusal-answer="Keep it"]').click();
             with browser.single_origin_page(url, 1440, 900, dark=True, reduced_motion=True):
                 browser.wait_for_load(url)
                 probe = r"""
-const done=arguments[0], cards=document.querySelector('[data-for-you-cards]');
+const send=arguments[0],done=arguments[1],cards=document.querySelector('[data-for-you-cards]');
 const snapshot=()=>{
  const card=cards.querySelector('[data-action^="question/"]');
  return {status:card?.querySelector('[data-refusal-status]')?.textContent,
   disabled:card?.querySelector('[data-refusal-answer="Keep it"]').disabled,count:cards.dataset.count};
 };
 const timer=setTimeout(finish,10000);
-const observer=new MutationObserver(()=>{
- if(snapshot().status?.includes('Delivery failed')) finish();
-});
+const observer=new MutationObserver(check);
+function check(){if(snapshot().status?.includes('Delivery failed:')) finish();}
 function finish(){clearTimeout(timer);observer.disconnect();done(snapshot());}
 observer.observe(cards,{attributes:true,childList:true,subtree:true});
-cards.querySelector('[data-refusal-answer="Keep it"]').click();
+if(send) cards.querySelector('[data-refusal-answer="Keep it"]').click();
+check();
 """
                 result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
-                                                                {"args": [], "script": probe}))
+                                                                {"args": [True], "script": probe}))
                 self.assertEqual(result["value"], {
                     "status": "Answer saved. Delivery failed: The owner is offline.",
                     "disabled": True, "count": "1",
                 })
                 _ = browser.command("WebDriver:Navigate", {"url": url})
                 browser.wait_for_load(url)
-                self.assertEqual(browser.script(
-                    "return document.querySelector('[data-refusal-status]')?.textContent ?? null;", []),
-                    "Answer saved. Delivery failed: The owner is offline.")
+                reloaded = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
+                                                                  {"args": [False], "script": probe}))
+                self.assertEqual(reloaded["value"], result["value"])
                 send.side_effect = None
                 send.return_value = "sent"
                 change_page.recover_deferred_questions(cast(change_page.DeliveryStatus, defer.call_args.args[0]))

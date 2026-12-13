@@ -16243,7 +16243,18 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             closeout = status.closeout_path(page, row)
             self.assertGreater(closeout.stat().st_size, 100_000)
             self.assertEqual(status.closeout_fields(page, row).get("failed_delivery", {}).get("last_error"), error)
-            check_routes(b"Answer saved. Delivery failed: The owner is offline.", 1, measure_index=True)
+            failed_notice = b"Answer saved. Delivery failed."
+            check_routes(failed_notice, 1, measure_index=True)
+            page = self.request(for_you_page.PAGE_PATH).body
+            self.assertNotIn(b"The owner is offline.", page)
+            reference = re.search(rb'data-refusal-failure="([^"]+)"', page)
+            assert reference is not None
+            detail_route = for_you_page.PAGE_PATH + "?" + urlencode({"answer-failure": reference[1].decode()})
+            with patch.object(delivery_state, "read_fields", wraps=delivery_state.read_fields) as read_detail:
+                detail = self.request(detail_route)
+            self.assertEqual(detail.status, 200)
+            self.assertEqual(json.loads(detail.body), {"error": error})
+            read_detail.assert_called_once_with(closeout)
 
             good_closeout = closeout.read_bytes()
             _ = closeout.write_text(json.dumps({"failed_delivery": {"attempt": attempt, "last_error": "Bad record."}}))
@@ -16251,9 +16262,12 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                 index.maintain()
             self.assertIn("Invalid delivery field review_list", log.getvalue())
             check_routes(for_you_page.PARTIAL_READ.encode(), 0, expect_partial=True)
+            with patch.object(delivery_state, "read_fields", wraps=delivery_state.read_fields) as read_stale:
+                self.assertEqual(self.request(detail_route).status, 404)
+            read_stale.assert_not_called()
             _ = closeout.write_bytes(good_closeout)
             index.maintain()
-            check_routes(b"Answer saved. Delivery failed: The owner is offline.", 1)
+            check_routes(failed_notice, 1)
 
             # Restore a completed delivery at the same path, with its original modification time.
             pending_delivery = canonical.read_bytes()
@@ -16271,7 +16285,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             os.utime(restored, ns=(original.st_atime_ns, original.st_mtime_ns))
             _ = restored.replace(canonical)
             index.maintain()
-            check_routes(b"Answer saved. Delivery failed: The owner is offline.", 1)
+            check_routes(failed_notice, 1)
             with patch.object(delivery_state, "read_fields", wraps=delivery_state.read_fields) as unchanged:
                 index.maintain()
             unchanged.assert_not_called()
@@ -16285,7 +16299,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             check_routes(for_you_page.PARTIAL_READ.encode(), 0, expect_partial=True)
             index.maintain()
             self.assertTrue(entry.is_file())
-            check_routes(b"Answer saved. Delivery failed: The owner is offline.", 1, measure_index=True)
+            check_routes(failed_notice, 1, measure_index=True)
 
     def test_for_you_routes_keep_action_count_when_the_observed_needs_lock_path_is_invalid(self) -> None:
         _ = write_config_fixture(conf.path("statusline"), "rebuild.cache=/\n")

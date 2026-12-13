@@ -8,6 +8,7 @@ import sys
 from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from typing import cast
 
@@ -16,11 +17,14 @@ from scripts.production import change_review, change_routing, delivery_state, is
 
 FOLDER = ".refusal-answer-deliveries"
 REPAIRS = ".refusal-answer-index-repairs"
-SCANNED = ".refusal-answer-index-v4-scanned"
+SCANNED = ".refusal-answer-index-v5-scanned"
 SOURCE_PATTERN = "question-*-refusal-*.md"
 CLOSEOUT_PREFIX = ".review-link-closeout-alert-"
-MAX_ERROR_SUMMARY_BYTES = 256
-MAX_INDEX_ENTRY_BYTES = 1_024
+
+
+class RefusalAnswerState(StrEnum):
+    SENDING = "sending"
+    FAILED = "failed"
 
 
 @dataclass(frozen=True)
@@ -30,9 +34,9 @@ class RefusalAnswerSending:
 
 @dataclass(frozen=True)
 class RefusalAnswerFailed:
-    """A saved answer with a delivery error for its active attempt."""
+    """A saved answer with an error available for the indexed revision."""
 
-    error: str
+    reference: str
 
 
 type RefusalAnswerDelivery = RefusalAnswerSending | RefusalAnswerFailed
@@ -43,7 +47,11 @@ class RefusalAnswerIndexEntry:
     path: Path
     revision: str
     closeout_revision: str
-    delivery: RefusalAnswerDelivery
+    state: RefusalAnswerState
+
+    def failure_reference(self) -> str:
+        version = hashlib.sha256(f"{self.revision}/{self.closeout_revision}".encode()).hexdigest()
+        return f"{self.path.parent.name}/{self.path.name}/{version}"
 
 
 @dataclass(frozen=True)
@@ -88,23 +96,14 @@ def _revision_or_absent(path: Path) -> str:
         return "absent"
 
 
-def _error_summary(error: str) -> str:
-    prefix = error[:MAX_ERROR_SUMMARY_BYTES]
-    summary = re.sub(r"[\x00-\x1f]", " ", prefix).encode("utf-8", errors="replace")
-    if len(error) == len(prefix) and len(summary) <= MAX_ERROR_SUMMARY_BYTES:
-        return summary.decode("utf-8")
-    ellipsis = "…"
-    return summary[:MAX_ERROR_SUMMARY_BYTES - len(ellipsis.encode())].decode("utf-8", errors="ignore") + ellipsis
-
-
-def _failure(path: Path, attempt: str, revision: str, question: Path, row: str) -> RefusalAnswerDelivery:
+def _delivery_state(path: Path, attempt: str, revision: str, question: Path, row: str) -> RefusalAnswerState:
     if revision != "absent":
         failure = delivery_state.decode_delivery_failure(delivery_state.read_fields(path))
         if isinstance(failure, delivery_state.FailedDelivery) and failure.attempt == attempt:
             if failure.row != row or failure.review_list.resolve() != question.resolve():
                 raise ValueError("The failure names a different refusal answer.")
-            return RefusalAnswerFailed(_error_summary(failure.last_error))
-    return RefusalAnswerSending()
+            return RefusalAnswerState.FAILED
+    return RefusalAnswerState.SENDING
 
 
 def _prepare_entry(path: Path) -> ExaminedDelivery:
@@ -125,16 +124,14 @@ def _prepare_entry(path: Path) -> ExaminedDelivery:
         return NoIndexEntryRequired(revision)
     closeout = closeout_path(path)
     closeout_revision = _revision_or_absent(closeout)
-    delivery = _failure(closeout, intent.attempt, closeout_revision, question, row)
-    return RefusalAnswerIndexEntry(_entry(path, question), revision, closeout_revision, delivery)
+    state = _delivery_state(closeout, intent.attempt, closeout_revision, question, row)
+    return RefusalAnswerIndexEntry(_entry(path, question), revision, closeout_revision, state)
 
 
 def _write_entry(entry: RefusalAnswerIndexEntry) -> None:
-    delivery = entry.delivery
-    state = ["failed", delivery.error] if isinstance(delivery, RefusalAnswerFailed) else ["sending"]
     atomic_file.write_text_atomic(
-        entry.path, json.dumps([4, entry.revision, entry.closeout_revision, state],
-                               separators=(",", ":"), ensure_ascii=False) + "\n", new_file_mode=0o600)
+        entry.path, json.dumps([5, entry.revision, entry.closeout_revision, entry.state],
+                               separators=(",", ":")) + "\n", new_file_mode=0o600)
     atomic_file.sync_folder(entry.path.parent.parent)
     atomic_file.sync_folder(entry.path.parent.parent.parent)
 
@@ -240,10 +237,10 @@ class RefusalAnswerIndexMaintenance:
         for entry in (self.root / FOLDER).glob("*/*"):
             if not _entry_name(entry):
                 continue
+            path = self.root / (change_routing.DELIVERY_PREFIX + entry.name)
             try:
-                _ = read_pending(self.root, entry, [])
+                _ = _checked_entry(path, entry)
             except (OSError, ValueError, RecursionError):
-                path = self.root / (change_routing.DELIVERY_PREFIX + entry.name)
                 if _repair_receipt(path).is_file():
                     continue
                 try:
@@ -290,17 +287,22 @@ def entries(root: Path, question: Path, sources: list[Path]) -> Iterator[Path]:
 
 
 def _read_entry(entry: Path) -> RefusalAnswerIndexEntry:
-    with entry.open("rb") as stream:
-        content = stream.read(MAX_INDEX_ENTRY_BYTES + 1)
-    if len(content) > MAX_INDEX_ENTRY_BYTES:
-        raise ValueError(f"{entry}: refusal answer index entry is too large")
-    match cast(object, json.loads(content)):
-        case [4, str(revision), str(closeout), ["sending"]]:
-            return RefusalAnswerIndexEntry(entry, revision, closeout, RefusalAnswerSending())
-        case [4, str(revision), str(closeout), ["failed", str(error)]]:
-            return RefusalAnswerIndexEntry(entry, revision, closeout, RefusalAnswerFailed(error))
+    match cast(object, json.loads(entry.read_bytes())):
+        case [5, str(revision), str(closeout), str(state)]:
+            return RefusalAnswerIndexEntry(entry, revision, closeout, RefusalAnswerState(state))
         case _:
             raise ValueError(f"{entry}: invalid refusal answer entry")
+
+
+def _checked_entry(path: Path, entry: Path) -> RefusalAnswerIndexEntry:
+    indexed = _read_entry(entry)
+    _check_revisions(indexed, path)
+    return indexed
+
+
+def _check_revisions(indexed: RefusalAnswerIndexEntry, path: Path) -> None:
+    if indexed.revision != _revision(path) or indexed.closeout_revision != _revision_or_absent(closeout_path(path)):
+        raise ValueError(f"{indexed.path}: refusal answer index needs repair")
 
 
 def read_pending(root: Path, entry: Path, sources: list[Path]) -> RefusalAnswerDelivery:
@@ -308,8 +310,23 @@ def read_pending(root: Path, entry: Path, sources: list[Path]) -> RefusalAnswerD
     path = root / (change_routing.DELIVERY_PREFIX + entry.name)
     closeout = closeout_path(path)
     sources.extend((path, closeout, entry))
-    revision = _revision(path)
-    attempt = _read_entry(entry)
-    if attempt.revision != revision or attempt.closeout_revision != _revision_or_absent(closeout):
-        raise ValueError(f"{entry}: refusal answer index needs repair")
-    return attempt.delivery
+    indexed = _checked_entry(path, entry)
+    if indexed.state is RefusalAnswerState.FAILED:
+        return RefusalAnswerFailed(indexed.failure_reference())
+    return RefusalAnswerSending()
+
+
+def failure_detail(root: Path, reference: str) -> str:
+    """Read the error for one failed answer at the requested revision."""
+    if not re.fullmatch(r"[a-f0-9]{64}/[a-f0-9]{64}/[a-f0-9]{64}", reference):
+        raise FileNotFoundError("Invalid refusal answer reference.")
+    bucket, delivery_id, _ = reference.split("/")
+    path = root / (change_routing.DELIVERY_PREFIX + delivery_id)
+    indexed = _checked_entry(path, root / FOLDER / bucket / delivery_id)
+    if indexed.state is not RefusalAnswerState.FAILED or indexed.failure_reference() != reference:
+        raise FileNotFoundError("The refusal answer failure changed.")
+    failure = delivery_state.decode_delivery_failure(delivery_state.read_fields(closeout_path(path)))
+    _check_revisions(indexed, path)
+    if not isinstance(failure, delivery_state.FailedDelivery):
+        raise ValueError("The indexed refusal answer has no error.")
+    return failure.last_error
