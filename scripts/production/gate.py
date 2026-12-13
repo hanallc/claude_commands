@@ -129,7 +129,7 @@ from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, FirstStepR
 
 if TYPE_CHECKING:
     # Only some gate paths use these modules, so each such function imports them; tests that load gate skip the cost.
-    from scripts.build_queue.queue_place import HeldReservation, QueuePlace
+    from scripts.build_queue.queue_place import QueuePlace
     from scripts.lib.test_container import ContainerLaunch
     from scripts.production import change_review, promotion, showrunners, staff
 
@@ -2380,6 +2380,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                 local_grant: LocalGateAssignment | NoLocalGateGrant, selected: AllModules | SelectedModules | NamedModules,
                 imports: tuple[str, ...],
                 time_limit: gate_record.GateTimeLimit | gate_record.NoGateTimeLimit | gate_record.ReadGateTimeLimit) -> GateRun:
+    from scripts.build_queue.queue_place import HeldReservation
     from scripts.build_queue.step_estimator import TYPE_PEAKS_FILE
     from scripts.build_queue.step_estimator import read_measures
     from scripts.build_queue.step_estimator import type_check_reservation_mib
