@@ -373,6 +373,9 @@ Guest expiry and the AWS expiry function remain independent termination controls
 AWS failures can delay termination beyond the configured expiry and confirmation timeout.
 Gate units also use `ExecStopPost` with `cloud_gate --cleanup`.
 Trials and gate runs use the same attempt cleanup code in `cloud_gate.py`.
+The gate process routes a run through `cloud_gate_run.py`.
+The worker, cleanup and reconcile units run `cloud_gate.py`, which does not import the gate process code.
+The `scaler_reading` child reads availability from `gate_availability.py`, which imports only the code of that check.
 The caller records the exact unit name before it submits a worker or a cleanup command.
 A plain file in the attempt folder stores the registration.
 A detached run keeps a link to the registration in its runtime directory.
@@ -562,7 +565,7 @@ A request has one current AWS dispatch across worktrees.
 A second caller waits in its own process and uses the current caller's verified result.
 The caller waits at `result_poll_s` intervals for up to the gate request lifetime.
 It releases the request lock and waits outside the checkout controller lock.
-`cloud_gate.py --check-request JOURNAL CLAIM_ID` checks the holder identity and result in the saved dispatch.
+`cloud_gate_run.py --check-request JOURNAL CLAIM_ID` checks the holder identity and result in the saved dispatch.
 The queue removes the journal after it forgets the ended episode.
 The waiter keeps the result path from its last journal read.
 A removed journal then gives the saved result, or `ended with no result`, and the second caller claims.
@@ -826,6 +829,15 @@ Causes stay open until someone clears them.
 
 The staged version 3 `cost-ledger.json` holds open bookings, quota refusals, and spending totals.
 `cost-ledger-history.sqlite` stores ended bookings by booking ID and the account evidence for each ledger epoch.
+The spend-day reader uses the saved account evidence and the open bookings in `cost-ledger.json`.
+It uses the booking index to read closed boxes that can affect the spend days.
+It also looks up attempts by ID when a launch in that window can change a booking's priced start time.
+The AWS publisher reads bookings for the accounting month and for bill periods that overlap it.
+It keeps bookings for the current UTC day when the accounting month starts later.
+The next-size estimate reads open bookings and quota refusals. The image card reads saved account inventory.
+The `booking_box_hours_end` index selects closed boxes by observed end time or, for older bookings, their recorded end time.
+The hours reader scans an older compact ledger until a booking or account write adds the index.
+The publisher reads a version 1 or 2 ledger as one JSON document because it holds the bookings in that file.
 `CostLedger.migrate_gate_start_copy` reads a legacy ledger and its pricing inputs from a source folder.
 It publishes both files together in a new scratch folder after it checks that the source revision still matches.
 It keeps the original booking facts and uses the saved pricing inputs to calculate the spending totals.
@@ -1064,7 +1076,7 @@ Each Merge tests entry must be gate.py; if one is not, the run stops before any 
 
 1. `first_step` puts the gate words in the placement request. Admission reads the scope from those words, so the wire does not change.
 2. Admission keeps one scaler reading and one spending answer for each scope type.
-3. `cloud_gate.run` writes the words in the worker request key `outside_daily_limit`.
+3. `cloud_gate_run.run` writes the words in the worker request key `outside_daily_limit`.
 4. The worker books the run with the scope. The ledger saves `outside_daily_limit` on the reservation only for a marked run.
 5. For estimated costs, the daily check excludes charges for marked runs, including open runs (source `gate:<attempt>`).
 
@@ -1624,6 +1636,11 @@ They read the latest committed version of `cloud-gate-launches.index.sqlite` thr
 The updater skips a write if `cloud-gate-launches.index.lock` is busy.
 Reports and the AWS page read the checkpointed database when it is present and valid.
 They read newer rows from the journal and scan the journal if they cannot use the checkpoint.
+The AWS publisher checks the source record and the last indexed row.
+It queries launch counts and run evidence by time, and pricing facts by attempt ID.
+The launch alert reads request and fallback rows from the newest good launch on.
+It looks up earlier requests for the fallback attempts. Without a good launch, all recorded requests can affect the alert.
+The regular publish, Read now, and quota Save use these reads.
 Reports and the AWS page never write to the state directory when reading launch history.
 The index selects recent rows by time and matches outcomes to launches by attempt ID.
 The index keeps one database row for each journal row, with its time, attempt, first launch and capacity fields.

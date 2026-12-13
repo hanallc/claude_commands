@@ -21,7 +21,7 @@ from scripts.build_targets import target_config
 from scripts.buildlog import store, treekey
 from scripts.lib import build_folders, conf
 from scripts.lib.build_copies import CopyQueuePosition
-from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, StepJob
+from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, FirstStepRefused as FirstStepRefused, StepJob
 from scripts.build_queue.admission_wire import (
     DEFAULT_ADMISSION_SOCKET, KnownPlacementStatus, ParentGateTargets, read_assignment,
 )
@@ -59,14 +59,6 @@ def _gate_pin_module() -> _GatePinModule:
     # gate_pin reaches this module through run_cost and copies, so a static import makes a cycle.
     # The Hana guest runs this module without gate_pin.py, so only a pin command loads it.
     return cast(_GatePinModule, cast(object, import_module('scripts.aws_target.gate_pin')))
-
-
-class FirstStepRefused(RuntimeError):
-    """The command did not receive permission to take a copy."""
-
-    def __init__(self, reason: str, exit_code: int = 2) -> None:
-        super().__init__(reason)
-        self.exit_code: int = exit_code
 
 
 @dataclass(frozen=True)
@@ -456,7 +448,8 @@ def report_parent_gate_targets(parent: client.OuterReservation) -> Generator[Non
 
 def _gate_request(command: Sequence[str], source: Path, targets: placement.GateTargets,
                   owner: wire.Owner, position: CopyQueuePosition, run: wire.RunIdentity,
-                  sidecar: Path, replaces: tuple[wire.RunIdentity, ...] = ()) -> wire.PlacementRequest:
+                  sidecar: Path, replaces: tuple[wire.RunIdentity, ...] = (), *, no_handoff: bool = False
+                  ) -> wire.PlacementRequest:
     from scripts.build_targets.gate_targets import gate_placement, home_only_reason, natedev_only_flag, parent_reservation
 
     arguments = tuple(command)
@@ -479,8 +472,13 @@ def _gate_request(command: Sequence[str], source: Path, targets: placement.GateT
     # The client sends the pin of its own gate.py flags; the queue reads no argv (List 2760).
     constraints = placement.PlacementConstraints(source_key, arguments, str(source), '', session,
         candidates, command_kind='final', aws_only=cast('GatePin', _gate_pin_module().command_pin(arguments)))
-    identity = replace(local.identity, gate_targets=targets,
-                       asked=asked_machines(targets), facts=("local-only",) if flag is not None else (),
+    facts: list[wire.StepFactWord] = []
+    if flag is not None:
+        facts.append("local-only")
+    if no_handoff:
+        # The queue keeps only the targets that run a gate without a prepared handoff (L2760 C2).
+        facts.append("no-handoff")
+    identity = replace(local.identity, gate_targets=targets, asked=asked_machines(targets), facts=tuple(facts),
                        reservation=parent_reservation(arguments))
     # The candidates hold the targets; the route names no machine (List 2760).
     route = target_config.ANY_ELIGIBLE_TARGET
@@ -536,10 +534,12 @@ def checked_gate_assignment(command: Sequence[str], source: Path, file: Path, ta
 def admitted_run(command: Sequence[str], source: Path, *,
                  targets: placement.GateTargets | tuple[str, ...] | None = None,
                  place_unnamed_gate: bool = True,
-                 replaces: tuple[wire.RunIdentity, ...] = ()) -> Generator[FirstStepAdmission]:
+                 replaces: tuple[wire.RunIdentity, ...] = (),
+                 no_handoff: bool = False) -> Generator[FirstStepAdmission]:
     """Admit the first step before any caller takes or prepares a copy.
 
     replaces names waiting runs of the caller's unit; this run takes the earliest of their places (List 590).
+    no_handoff asks the queue for a target that runs a gate without a prepared handoff (L2760 C2).
     """
     gate = command_program(command) in GATE_SCRIPTS
     from scripts.build_targets.gate_targets import caller_gate_targets, is_claude_gate_source, natedev_only_flag
@@ -596,7 +596,7 @@ def admitted_run(command: Sequence[str], source: Path, *,
                 grant = _placement_grant(request)
             elif selection is not None and selection.names:
                 gate_request = _gate_request(command, source, selection, owner, position, run,
-                                             folder / 'placement.cgroup', replaces)
+                                             folder / 'placement.cgroup', replaces, no_handoff=no_handoff)
                 grant = OwnedGatePlacement(_placement_grant(gate_request), gate_request)
             else:
                 grant = _program_grant(command, source, owner, position, run, selection if gate else None, replaces)

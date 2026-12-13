@@ -81,6 +81,27 @@ class MeasurementTests(MeasurementFixture):
                 result = narrow(self, measurement.daily_usage(self.settings, self.state, day, NOW), measurement.DailyUsage)
                 self.assertEqual(result.usd, ledger.period_cost(full.intervals, start, end))
 
+    def test_spend_measurement_keeps_bookings_for_a_reconciliation_across_months(self) -> None:
+        self.text_setting('accounting_zone', 'UTC')
+        month = instant('2026-02-01T00:00:00Z')
+        boundary = month - 3600
+        now = month + 7200
+        book = self.book()
+        with book.transaction() as state:
+            state.inventories.append(ledger.ResourceInventory(MIDNIGHT, (), 'fixture', builder_removed=True))
+            state.reconciliations.append(ledger.CostReconciliation(now, boundary, month + 3600, Decimal(3), 'actual'))
+            for attempt, at in (('old', MIDNIGHT), ('reconciled', boundary)):
+                state.gate_reservations.append(ledger.GateReservation(attempt, at, at + 1800, Decimal(1), Decimal(0),
+                    ledger.GateTerminated(at + 1800, 'i-' + attempt), instance_type='c7a.4xlarge', region='us-east-2'))
+        compact = self.root / 'compact'
+        book.stage_gate_start(compact, self.settings, now)
+        full = measurement.read_status_measurement(self.settings, compact, now)
+        inputs = measurement.read_inputs(self.settings, compact, spend_at=now)
+        self.assertEqual([row.attempt for row in inputs.state.gate_reservations], ['reconciled'])
+        bounded = measurement.read_status_measurement(self.settings, compact, now, inputs=inputs)
+        self.assertIsInstance(narrow(self, bounded, measurement.AwsStatusMeasurement).costs, ledger.CostEstimate)
+        self.assertEqual(full, bounded)
+
     def test_concurrent_charge_refresh_uses_one_query_and_one_reconciliation(self) -> None:
         self.seed_previous_day()
         fetch = self.charge_fetch(Decimal(2))

@@ -255,26 +255,29 @@ class ClaimSnapshot:
             return UnknownClaimHolder()
 
 
-def read_claims(timeout: float) -> ClaimSnapshot:
-    """Read both claim sources within one timeout or the enclosing operation deadline."""
+def read_claims(timeout: float, *, mirror_host: str = "") -> ClaimSnapshot:
+    """Read each required claim source before the deadline."""
     from scripts.agents import worker_lifecycle
+    from scripts.buildlog.store import host_name
 
     deadline = worker_lifecycle.effective_deadline(time.monotonic() + timeout)
     names: set[str] = set()
     mirrors: list[HeldMirror] = []
     holders: dict[str, RepositoryClaimHolder] = {}
-    remote_source = Path(__file__).read_text().replace(
-        "from __future__ import annotations",
-        "from __future__ import annotations\n"
-        + "__file__ = __import__('os').path.expanduser('~/.claude/scripts/mac_test/floor_claims.py')",
-        1,
-    )
-    commands = (
-        [str(Path(__file__).resolve().parents[1] / "lib/py"), str(Path(__file__).resolve()), "--serve"],
-        ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={max(1, int(timeout))}",
-         "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=1", "natedev",
-         "~/.claude/scripts/lib/py -c " + shlex.quote(remote_source)],
-    )
+    script = Path(__file__).resolve()
+    commands = [[str(script.parents[1] / "lib/py"), str(script), "--serve"]]
+    claim_host = "natedev"
+    if host_name() != claim_host or mirror_host not in ("localhost", claim_host):
+        remote_source = script.read_text().replace(
+            "from __future__ import annotations",
+            "from __future__ import annotations\n"
+            + "__file__ = __import__('os').path.expanduser('~/.claude/scripts/mac_test/floor_claims.py')",
+            1,
+        )
+        commands.append(
+            ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={max(1, int(timeout))}",
+             "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=1", claim_host,
+             "~/.claude/scripts/lib/py -c " + shlex.quote(remote_source)])
     try:
         for command in commands:
             value = claim_reader_reply(command, deadline)
