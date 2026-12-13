@@ -27,7 +27,7 @@ from scripts.production.issues import Issue
 from scripts.production import record_store, staff
 from scripts.style import rules, unit_files
 from scripts.style import style_config, style_ledger, style_next_adapter, style_plan, style_proposals, style_reader, style_stage_times
-from scripts.style.ledger_test_support import LedgerTestCase, PARENT_FILE, ticket_owner_id
+from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, LedgerTestCase, PARENT_FILE, ticket_owner_id
 from scripts.style.style_plan_test_support import StylePlanFixture
 from scripts.style.style_next_adapter import NoLedgerRevision, Observation, PresentLedgerRevision, StaleSelection
 from scripts.style.style_reader_test_support import fixed_reader
@@ -632,6 +632,69 @@ class RefusedAssignmentTests(StylePlanFixture):
         self.assertEqual(output, "resume 1\n")
         self.assertEqual(self.sync_wait_rows(), [])
         self.assertTrue(issue.is_file())
+
+    def test_merge_wait_after_selection_matches_python(self) -> None:
+        self.style_units(tuple(replace(row, open_tickets=2) if row.unit == "names" else row
+                               for row in DEFAULT_STYLE_ASSIGNMENTS))
+        ticket = self.verification_ticket()
+        issue = self.approved_decision(self.rule("decision"), (), "rename")
+        reason = "no disjoint ticket available"
+        with (mock.patch.object(style_config, "refill_selection", return_value=style_config.ReaderSource.PYTHON),
+              mock.patch.object(berth_board, "read_board", return_value=self.board(*self.sources))):
+            python_result = self.run_next()
+        self.assertEqual(python_result, (5, f"waiting for merge: {ticket} checkpointed at {self.tip[:7]}; {reason}\n", ""))
+
+        with self.ledger() as ledger:
+            reply: dict[str, object] = {
+                "status": "merge_wait", "ticket": ticket, "checkpoint": self.tip, "reason": reason,
+                "observed": self.reply_observation(ledger), "changed": {"status": "known", "paths": []},
+                "decisions_read": decision_reads(issue.parent, self.doc, issue), "effects": [],
+            }
+        with (mock.patch.object(style_config, "refill_selection", return_value=style_config.ReaderSource.RUST),
+              mock.patch.object(style_next_adapter, "run_cargo_style", return_value=reply)):
+            self.assertEqual(self.run_next(), python_result)
+
+    def test_waits_check_decisions_at_the_same_stage_as_rust(self) -> None:
+        rule = self.rule("read")
+        issue = self.approved_decision(rule, (), "rename")
+        unit = ticket_owner_id("names")
+        self.sync()
+        reported = decision_reads(issue.parent, self.doc, issue)
+        known: dict[str, object] = {"status": "known", "paths": []}
+        unknown = {"status": "unknown", "reason": "branch point cannot be resolved"}
+        wait = [{"kind": "wait_for_sync", "unit": unit}]
+        merge: dict[str, object] = {"status": "merge_wait", "ticket": "1", "checkpoint": self.tip,
+                                    "reason": "two waiting checkpoints", "changed": {"status": "unread"}}
+        sync_wait = {"status": "sync_wait", "count": 0, "changed": known, "effects": wait}
+        unavailable: dict[str, object] = {"status": "unavailable", "changed": known,
+                                          "prerequisite": {"kind": "board", "reason": "board down"}}
+        cases: tuple[tuple[str, dict[str, object], int], ...] = (
+            ("merge wait before selection", merge, 5),
+            ("merge wait with unknown main changes", {**merge, "changed": unknown, "reason": "footprint unknown"}, 5),
+            ("merge wait before selection with extra reads", {**merge, "decisions_read": reported}, 2),
+            ("initial board unavailable", unavailable, 4),
+            ("second board unavailable", {**unavailable, "effects": wait, "decisions_read": reported}, 4),
+            ("main changes unknown", {**sync_wait, "changed": unknown, "reason": "touched set unknown"}, 3),
+            ("pending sync", {**sync_wait, "reason": "queued main sync"}, 3),
+            ("main moved", {**sync_wait, "reason": "main moved while tickets are assigned",
+                            "effects": [{"kind": "write_pending_sync", "target": self.tip}, *wait]}, 3),
+            ("selection found no work", {**sync_wait, "reason": "", "decisions_read": reported}, 3),
+        )
+        for name, fields, expected_code in cases:
+            with self.subTest(name=name):
+                with self.ledger() as ledger:
+                    reply: dict[str, object] = {
+                        "observed": self.reply_observation(ledger), "decisions_read": [], "effects": [], **fields,
+                    }
+                with (mock.patch.object(style_config, "refill_selection", return_value=style_config.ReaderSource.RUST),
+                      mock.patch.object(style_next_adapter, "run_cargo_style", return_value=reply),
+                      mock.patch.object(style_next_adapter, "apply_effects")):
+                    code, _, errors = self.run_next()
+                self.assertEqual(code, expected_code, errors)
+                if expected_code == 2:
+                    self.assertIn("stale selection: cargo style decision reads differ from the current inputs", errors)
+                else:
+                    self.assertEqual(errors, "")
 
     def test_refused_rust_assignment_skips_the_ticket_and_selects_other_work(self) -> None:
         rule = self.rule("read")

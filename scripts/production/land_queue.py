@@ -951,6 +951,11 @@ def claim_group(*, retry_filing: RetryFiling | None = None, destination: tuple[s
                     eligible.append((row, claim))
         # Each destination claims its own first eligible rows; a row of another destination holds none of them.
         candidates = [(row, claim) for row, claim in eligible if destination is None or _target(row)[:2] == destination]
+        if destination is None:
+            # A destination with an open group holds only its own rows; the claim takes the next destination (group 52, Dec 14).
+            blocked = {place for place in {_target(row)[:2] for row, _ in candidates}
+                       if _recoverable_group(groups, place) is not None}
+            candidates = [(row, claim) for row, claim in candidates if _target(row)[:2] not in blocked] or candidates
         target = _target(candidates[0][0]) if candidates else ("", "", "")
         rows = [(row, claim) for row, claim in candidates if _target(row) == target]
         selected: set[BatchCommit] = {claim.entry.row for _, claim in rows} if destination == target[:2] else set()
