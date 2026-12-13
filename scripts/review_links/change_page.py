@@ -52,7 +52,8 @@ from scripts.production.delivery_state import (
     NoSavedListKeeper, NoQuestionSendOwner, NoQuestionSendReceipt, QuestionAttempt, QuestionAttemptMissing,
     QuestionSendOwner, QuestionSendReceipt, QuestionSendState, QuestionSource,
     AnsweredQuestion as AnsweredQuestion, DeliveryIntent as DeliveryIntent, DeliverySlots as DeliverySlots,
-    NoDelivery as NoDelivery, NoQuestion as NoQuestion, OpenQuestion as OpenQuestion,
+    FailedDelivery as FailedDelivery, NoDelivery as NoDelivery, NoFailedDelivery as NoFailedDelivery,
+    NoQuestion as NoQuestion, OpenQuestion as OpenQuestion,
     ValidationRequested as ValidationRequested,
 )
 from scripts.lib import atomic_file, conf, urgency
@@ -302,22 +303,6 @@ class StoredFailedDelivery(TypedDict):
     row: str
     last_error: str
     change_verdict: NotRequired[Literal[True]]
-
-
-@dataclass(frozen=True)
-class FailedDelivery:
-    """The last attempt failed after all retries. A later success clears this result."""
-
-    attempt: str
-    review_list: Path
-    row: str
-    last_error: str
-    change_verdict: bool = False
-
-
-@dataclass(frozen=True)
-class NoFailedDelivery:
-    """This row has no saved delivery failure."""
 
 
 NO_FAILED_DELIVERY = NoFailedDelivery()
@@ -1567,15 +1552,14 @@ class DeliveryStatus:
 
     def failed_delivery(self, page: ReviewPage, row: str) -> FailedDelivery | NoFailedDelivery:
         """Read a failure unless an earlier send may have reached the owner."""
-        failed = self.closeout_fields(page, row).get("failed_delivery")
-        if failed is None:
-            return NoFailedDelivery()
+        failed = delivery_state.decode_delivery_failure(self.closeout_fields(page, row))
+        if isinstance(failed, NoFailedDelivery):
+            return failed
         dispatch = self.image_question_dispatch(page, row)
         if not isinstance(dispatch, NoImageQuestionDispatch) and (
-                dispatch["state"] != "started" or dispatch["attempt"] != failed["attempt"]):
+                dispatch["state"] != "started" or dispatch["attempt"] != failed.attempt):
             return NoFailedDelivery()
-        return FailedDelivery(failed["attempt"], Path(failed["review_list"]), failed["row"], failed["last_error"],
-                              change_verdict=failed.get("change_verdict", False))
+        return failed
 
     def closeout_fields(self, page: ReviewPage, row: str) -> StoredDeliveryCloseout:
         try:

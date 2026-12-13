@@ -4,6 +4,7 @@ from __future__ import annotations
 from scripts.console_text.test_support import accepting_console_text
 from scripts.lint.memory_test_support import write_config_fixture
 
+import builtins
 import contextlib
 import errno
 import fcntl
@@ -16077,7 +16078,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         question = case.file_refusal(case.fixture.unit)
         snapshot = review_page.build_snapshot(case.root)
         key = review_items.question_record_key(question)
-        refusal_answer_index.upgrade(case.root)
+        index = refusal_answer_index.RefusalAnswerIndexMaintenance(case.root)
+        index.upgrade()
         folder = case.root / refusal_answer_index.FOLDER
         _ = folder.write_text("The index folder cannot be created.")
 
@@ -16098,7 +16100,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             partial = cast(dict[str, object], json.loads(self.request("/console/for-you.json?view=count").body))
             self.assertIs(partial.get("partial"), True)
             folder.unlink()
-            refusal_answer_index.maintain(case.root)
+            index.maintain()
             self.assertIn(b"Sending answer.", self.request(for_you_page.PAGE_PATH).body)
             self.assertEqual(json.loads(self.request("/console/for-you.json?view=count").body)["count"], 1)
 
@@ -16120,10 +16122,13 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         slots = change_page.DeliverySlots(change_page.NoDelivery(), intent)
         delivery = change_page.MessageDelivery(page, row, (), "Move it", attempt)
         canonical = status.path(page, row)
-        unreadable = case.root / (change_page.DELIVERY_PREFIX + "0")
+        unreadable = case.root / (change_page.DELIVERY_PREFIX + "-")
         _ = unreadable.write_text(json.dumps({"history": "x" * 100_000}))
+        damaged = case.root / (change_page.DELIVERY_PREFIX + "!")
+        index = refusal_answer_index.RefusalAnswerIndexMaintenance(case.root)
 
         if legacy:
+            _ = damaged.write_text('{"history":' + "[" * 20_000 + "0" + "]" * 20_000 + "}")
             _ = canonical.write_text(json.dumps({"user_answer": saved, "verdict": {"attempt": attempt, "state": "pending"}}))
             read_fields = delivery_state.read_fields
 
@@ -16136,39 +16141,47 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                   patch.object(change_page, "recover_pending"),
                   redirect_stderr(StringIO()) as log,
                   started_review_server(("127.0.0.1", 0), case.root) as restarted):
-                self.assertEqual([call.args[0] for call in migration.call_args_list][:2], [unreadable, canonical])
+                self.assertEqual([call.args[0] for call in migration.call_args_list][:3], [damaged, unreadable, canonical])
                 self.assertIn("index migration", log.getvalue())
+                self.assertIn("recursion", log.getvalue().lower())
                 status = restarted.delivery_status
+                index = restarted.refusal_index
         else:
-            refusal_answer_index.upgrade(case.root)
+            index.upgrade()
             with status.locked():
                 status.write_slots(page, row, slots)
 
-        open_path = Path.open
+        builtin_open = cast(Callable[..., IO[str] | BinaryIO], builtins.open)
+        io_open = cast(Callable[..., IO[str] | BinaryIO], io.open)
         prefixes = (change_page.DELIVERY_PREFIX, change_page.CLOSEOUT_PREFIX)
+        root = case.root.resolve()
 
-        def check_routes(message: bytes, count: int, *, partial: bool = False) -> None:
+        def check_routes(message: bytes, count: int, *, expect_partial: bool = False) -> None:
             for route in (for_you_page.PAGE_PATH, "/console/for-you.json?view=console",
                           "/console/for-you.json?view=count"):
                 reads: dict[str, int] = {}
                 with self.subTest(route=route, count=count), ExitStack() as probes:
-                    def open_file(path: Path, mode: str = "r", buffering: int = -1,
-                                  encoding: str | None = None, errors: str | None = None,
-                                  newline: str | None = None) -> IO[str] | BinaryIO:
-                        stream = cast(IO[str] | BinaryIO, open_path(path, mode, buffering, encoding, errors, newline))
-                        if path.parent == case.root and path.name.startswith(prefixes):
-                            reads[path.name] = 0
-                            read = stream.read
+                    def observe_open(original: Callable[..., IO[str] | BinaryIO], file: object,
+                                     *args: object, **kwargs: object) -> IO[str] | BinaryIO:
+                        if not isinstance(file, (str, bytes, os.PathLike)):
+                            return original(file, *args, **kwargs)
+                        path = Path(os.fsdecode(file))
+                        if not path.name.startswith(prefixes) or path.resolve().parent != root:
+                            return original(file, *args, **kwargs)
+                        _ = reads.setdefault(path.name, 0)
+                        stream = original(file, *args, **kwargs)
+                        read = stream.read
 
-                            def count_read(size: int = -1) -> str | bytes:
-                                data = read(size)
-                                reads[path.name] += len(data.encode("utf-8") if isinstance(data, str) else data)
-                                return data
+                        def count_read(size: int = -1) -> str | bytes:
+                            data = read(size)
+                            reads[path.name] += len(data.encode("utf-8") if isinstance(data, str) else data)
+                            return data
 
-                            _ = probes.enter_context(patch.object(stream, "read", side_effect=count_read))
+                        _ = probes.enter_context(patch.object(stream, "read", side_effect=count_read))
                         return stream
 
-                    _ = probes.enter_context(patch.object(Path, "open", autospec=True, side_effect=open_file))
+                    _ = probes.enter_context(patch.object(builtins, "open", side_effect=partial(observe_open, builtin_open)))
+                    _ = probes.enter_context(patch.object(io, "open", side_effect=partial(observe_open, io_open)))
                     reply = self.request(route)
                     self.assertEqual(reply.status, 200, reply.body[-1000:])
                     self.assertEqual(sum(reads.values()), 0, reads)
@@ -16179,9 +16192,9 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                         result = cast(dict[str, object], json.loads(reply.body))
                         if route.endswith("view=console"):
                             parts = cast(list[str], result.get("kept_parts", []))
-                            self.assertEqual(for_you.ForYouCountPart.REFUSAL_QUESTIONS in parts, partial, result)
+                            self.assertEqual(for_you.ForYouCountPart.REFUSAL_QUESTIONS in parts, expect_partial, result)
                             self.assertEqual(result["count"], count)
-                        elif partial:
+                        elif expect_partial:
                             self.assertIs(result.get("partial"), True)
                             self.assertIs(result["available"], False)
                             self.assertEqual(result["other_count"], count)
@@ -16195,27 +16208,54 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
               patch.object(rebuild_row, "read", return_value=rebuild),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1")):
             if legacy:
-                check_routes(b"Sending answer.", 1, partial=True)
-                with patch.object(delivery_state, "read_fields", wraps=delivery_state.read_fields) as repair:
-                    refusal_answer_index.maintain(case.root)
-                self.assertEqual([call.args[0] for call in repair.call_args_list], [unreadable])
+                check_routes(b"Sending answer.", 1, expect_partial=True)
+                with (patch.object(delivery_state, "read_fields", wraps=delivery_state.read_fields) as repair,
+                      redirect_stderr(StringIO()) as log):
+                    index.maintain()
+                self.assertEqual([call.args[0] for call in repair.call_args_list], [damaged, unreadable])
+                self.assertIn("recursion", log.getvalue().lower())
+                check_routes(b"Sending answer.", 1, expect_partial=True)
+                _ = damaged.write_text("{}")
+                index.maintain()
             check_routes(b"Sending answer.", 1)
             with status.locked():
                 status.record_studio_failure_locked(
                     delivery, [change_page.DeliveryFailure(question.owner, "The owner is offline.")],
                     1, message="x" * 100_000)
-            self.assertGreater(status.closeout_path(page, row).stat().st_size, 100_000)
+            closeout = status.closeout_path(page, row)
+            self.assertGreater(closeout.stat().st_size, 100_000)
+            check_routes(b"Answer saved. Delivery failed: The owner is offline.", 1)
+
+            good_closeout = closeout.read_bytes()
+            _ = closeout.write_text(json.dumps({"failed_delivery": {"attempt": attempt, "last_error": "Bad record."}}))
+            with redirect_stderr(StringIO()) as log:
+                index.maintain()
+            self.assertIn("Invalid delivery field review_list", log.getvalue())
+            check_routes(for_you_page.PARTIAL_READ.encode(), 0, expect_partial=True)
+            _ = closeout.write_bytes(good_closeout)
+            index.maintain()
             check_routes(b"Answer saved. Delivery failed: The owner is offline.", 1)
 
             # Restore a completed delivery at the same path, with its original modification time.
+            pending_delivery = canonical.read_bytes()
             original = canonical.stat()
             restored = canonical.with_suffix(".restored")
             _ = restored.write_text(json.dumps({"user_answer": saved}))
             os.utime(restored, ns=(original.st_atime_ns, original.st_mtime_ns))
             _ = restored.replace(canonical)
-            check_routes(for_you_page.PARTIAL_READ.encode(), 0, partial=True)
-            refusal_answer_index.maintain(case.root)
+            check_routes(for_you_page.PARTIAL_READ.encode(), 0, expect_partial=True)
+            index.maintain()
             check_routes(b'data-count="0"', 0)
+
+            # Restore the pending record after maintenance removes the index entry.
+            _ = restored.write_bytes(pending_delivery)
+            os.utime(restored, ns=(original.st_atime_ns, original.st_mtime_ns))
+            _ = restored.replace(canonical)
+            index.maintain()
+            check_routes(b"Answer saved. Delivery failed: The owner is offline.", 1)
+            with patch.object(delivery_state, "read_fields", wraps=delivery_state.read_fields) as unchanged:
+                index.maintain()
+            unchanged.assert_not_called()
 
     def test_for_you_routes_keep_action_count_when_the_observed_needs_lock_path_is_invalid(self) -> None:
         _ = write_config_fixture(conf.path("statusline"), "rebuild.cache=/\n")

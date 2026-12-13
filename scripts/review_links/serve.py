@@ -5952,6 +5952,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self._tailscale_address_lock: threading.Lock = threading.Lock()
         self.news_items: console.NewsItemCache = console.NewsItemCache(self.root)
         self.delivery_status: change_page.DeliveryStatus = change_page.DeliveryStatus(self.root)
+        self.refusal_index: refusal_answer_index.RefusalAnswerIndexMaintenance = (
+            refusal_answer_index.RefusalAnswerIndexMaintenance(self.root))
         self._item_deliveries: dict[str, threading.Event] = {}
         self._repair_deliveries: dict[list_page.RepairFeedbackDelivery, Future[change_page.DeliveryOutcome]] = {}
         self._saved_repairs: dict[str, dict[str, object]] = {}
@@ -5973,7 +5975,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             except (OSError, ValueError) as error:
                 print(f"review-links move recovery: {error}", file=sys.stderr)
             try:
-                refusal_answer_index.upgrade(self.root)
+                self.refusal_index.upgrade()
             except (OSError, ValueError) as error:
                 print(f"review-links refusal answer index: {error}", file=sys.stderr)
         self.accounts_cache: AccountsPageCache = AccountsPageCache()
@@ -6546,7 +6548,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             self.next_code_check = now + settings.number("code_check_seconds")
             if self.refusal_index_recovery is None or not self.refusal_index_recovery.is_alive():
                 self.refusal_index_recovery = threading.Thread(
-                    target=refusal_answer_index.maintain, args=(self.root,), daemon=True)
+                    target=self.refusal_index.maintain, daemon=True)
                 self.refusal_index_recovery.start()
             if self.image_answer_recovery is None or not self.image_answer_recovery.is_alive():
                 self.image_answer_recovery = threading.Thread(

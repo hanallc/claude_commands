@@ -463,7 +463,7 @@ def _refusal_answer_deliveries(questions: Mapping[Path, update_registration.Ques
                 deliveries[question_path] = answer
         except FileNotFoundError:
             continue
-        except (OSError, ValueError, KeyError, TypeError) as error:
+        except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
             unavailable.append(UnavailableSource("refusal answer delivery", str(error), partial=True))
     return deliveries
 
