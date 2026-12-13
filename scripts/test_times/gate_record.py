@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import suppress
+from contextlib import AbstractContextManager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum, auto
@@ -15,10 +15,11 @@ import re
 import sqlite3
 import stat
 import statistics
+from importlib import import_module
 from pathlib import Path
 import sys
 import time
-from typing import Final, Literal, NotRequired, TypedDict, cast, get_args
+from typing import Final, Literal, NotRequired, Protocol, TypedDict, cast, get_args
 
 from scripts.buildlog.store import CLOUD_GATE_SOURCE
 from scripts.lib import conf
@@ -856,11 +857,15 @@ def history_time_limit(connection: sqlite3.Connection, vcpus: int, modules: Sequ
     return NoGateTimeLimit(f"no passing module history for {vcpus} vCPUs")
 
 
+class _GateHistoryIndex(Protocol):
+    def gate_history_reader(self) -> AbstractContextManager[sqlite3.Connection]: ...
+
+
 def read_time_limit(vcpus: int, modules: Sequence[str], jobs: int,
                     targeted: bool) -> GateTimeLimit | NoGateTimeLimit:
     """Read the report index and rebuild an index without the vCPU column."""
-    from scripts.buildlog import index
-
+    # index imports this module for the read-set and config-read records, so a static import makes a cycle.
+    index = cast(_GateHistoryIndex, cast(object, import_module('scripts.buildlog.index')))
     with index.gate_history_reader() as connection:
         return history_time_limit(connection, vcpus, modules, jobs, targeted)
 
