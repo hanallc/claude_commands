@@ -942,6 +942,25 @@ def recorded_worktree_change(path: Path, repo: Path, branch: str, *, discard: bo
     return ""
 
 
+def adopt_head_branch(path: Path, record: WorktreeRecord) -> WorktreeRecord | Kept:
+    """Record the branch at HEAD when a clean checkout changed its branch after make and HEAD is on main.
+
+    The recorded branch stays as it is, so no work on it is lost.
+    """
+    head = git(path, "symbolic-ref", "-q", "HEAD", check=False)
+    ref = head.stdout.strip()
+    if head.returncode or not ref.startswith("refs/heads/") or ref == f"refs/heads/{record.branch}":
+        return record
+    if isinstance(dirty_check(path, all_untracked=True), Kept) or isinstance(ignored_files_check(path), Kept):
+        return record
+    adopted = replace(record, branch=ref.removeprefix("refs/heads/"))
+    found = main_cleanup_tips(adopted, merged_branch.AdvertisedHeads())
+    if isinstance(found, (NotOnMain, Kept)):
+        return Kept(path, f"HEAD is {ref}, not the recorded branch {record.branch}: {found.reason}")
+    write_record(adopted)
+    return adopted
+
+
 def remote_saved_branches(machine: str, paths: list[Path]) -> list[str]:
     """Read the saved branches from the machine that holds the worktrees."""
     from scripts.agents import remote
