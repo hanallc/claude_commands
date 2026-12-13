@@ -5338,13 +5338,18 @@ def run_named_modules_in_queue_place(repo: Path, names: Sequence[str], mode: Sui
     return GateRun((job,), job.seconds, 0.0, coverage=ModuleCoverage.SUBSET)
 
 
+def _caller_address(session_id: str) -> str:
+    """Address the caller's conversation: a Codex thread is a codex: address, and send.py reads session: as Claude."""
+    return f"codex:{session_id}" if session_id == os.environ.get("CODEX_THREAD_ID") else f"session:{session_id}"
+
+
 def run_tests_only(args: GateArguments, mode: SuiteMode, target: GateTarget) -> int:
     try:
         repo = Path(args.repo).expanduser().resolve()
         with gate_cleanup_scope(scratch.copy_lock(repo)) as cleanup:
             caller = admission_records.request_owner("")
             if isinstance(caller, admission_records.QueueCaller):
-                owner = (f"session:{caller.session_id}" if caller.session_id else caller.name) or copies.source_owner(repo)
+                owner = (_caller_address(caller.session_id) if caller.session_id else caller.name) or copies.source_owner(repo)
             else:
                 owner = copies.source_owner(repo)
             _ = cleanup.enter_context(gate_recovery(repo))
