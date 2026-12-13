@@ -4912,6 +4912,61 @@ function refreshImages() {
             self.assertIn(identity, images.page_feedback(directory, token)[0].pending)
             read.assert_called_once_with(directory, identity)
 
+    def test_mockups_gets_skip_the_delivery_body_on_cold_reads(self) -> None:
+        current = self.register("Current picture")
+        directory = images.images_root(self.root)
+        older = "0123456789ab"
+        saved = image_store.new_answers(current)
+        saved["id"] = older
+        saved["replaced_by"] = current["id"]
+        saved["attempts"]["pending"] = {
+            "message": "Delivery-only words " * 4096,
+            "words": "Keep the border.",
+            "answered": [],
+            "recipients": [],
+            "confirmed": [],
+        }
+        path = directory / f".review-link-image-answers-{older}.json"
+        read_text = Path.read_text
+        full_reads: list[int] = []
+
+        def track_read(source: Path, encoding: str | None = None, errors: str | None = None) -> str:
+            if source == path:
+                full_reads.append(source.stat().st_size)
+            return read_text(source, encoding=encoding, errors=errors)
+
+        for query, expected in (
+            ("", b'data-linked-image=""'),
+            (f"?image={older}", f'data-linked-image="{current["id"]}"'.encode()),
+            ("?after-answer=first@previous", b'data-handled-answers="first"'),
+        ):
+            with self.subTest(query=query):
+                image_store.write_answers(directory, saved)
+                full_reads.clear()
+                with patch.object(Path, "read_text", track_read):
+                    status, _, page = self.http("GET", images.PAGE_PATH + query)
+                self.assertEqual(status, 200, page)
+                self.assertIn(b"Keep the border.", page)
+                self.assertIn(expected, page)
+                self.assertEqual(full_reads, [])
+
+    def test_server_loads_legacy_feedback_before_a_mockups_request(self) -> None:
+        record = self.register()
+        directory = images.images_root(self.root)
+        saved = image_store.new_answers(record)
+        saved["attempts"]["pending"] = {
+            "message": "Keep the old border.", "answered": [], "recipients": [], "confirmed": [],
+        }
+        path = directory / f".review-link-image-answers-{record['id']}.json"
+        _ = path.write_text(json.dumps(saved), encoding="utf-8")
+        with (patch.object(change_page, "recover_pending"),
+              started_review_server(("127.0.0.1", 0), self.root) as server):
+            other = self.register("Another picture")
+            image_store.write_answers(directory, image_store.new_answers(other))
+            with patch.object(image_store, "read_answers", side_effect=AssertionError("Whole answer read")):
+                page = images.render(server.delivery_status)
+        self.assertIn(b"Keep the old border.", page)
+
     def test_removed_feedback_scan_retries_unreadable_answers_and_skips_completed_answers(self) -> None:
         completed = self.register("Completed picture")
         self.assertEqual(self.http("POST", images.PAGE_PATH, self.feedback_body(completed, "Delivered."))[0], 200)

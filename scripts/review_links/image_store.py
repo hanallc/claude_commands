@@ -10,7 +10,7 @@ import shutil
 import stat
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from dataclasses import dataclass
 from enum import Enum
@@ -33,6 +33,10 @@ DRAFT_PREFIX = ".review-link-draft-"
 SUFFIXES = frozenset((".png", ".jpg", ".jpeg", ".gif", ".webp"))
 IDENTITY = re.compile(r"[0-9a-f]{12}")
 _ANSWERS_PREFIX = ".review-link-image-answers-"
+_PAGE_INDEX_START = b'{"mockups_page_bytes":"'
+_PAGE_INDEX_FIELD = b'","mockups_page":'
+_PAGE_INDEX_LENGTH_WIDTH = 20
+_PAGE_INDEX_HEADER_SIZE = len(_PAGE_INDEX_START) + _PAGE_INDEX_LENGTH_WIDTH + len(_PAGE_INDEX_FIELD)
 _LIST_ITEM_ID = re.compile(r"L[1-9][0-9]*")
 LOCK = ".review-link-images.lock"
 # The first line of a Mockups page answer message is this prefix and then the answer.
@@ -194,7 +198,10 @@ def _review_brief(value: object) -> ImageReviewBrief:
 
 def read_answers(directory: Path, identity: str) -> ImageAnswers:
     """Read the saved picture reference and answer attempts."""
-    fields = delivery_state.read_fields(_answers_path(directory, identity))
+    return _answer_fields(delivery_state.read_fields(_answers_path(directory, identity)), identity)
+
+
+def _answer_fields(fields: dict[str, object], identity: str) -> ImageAnswers:
     attempts = fields.get("attempts")
     if not isinstance(attempts, dict):
         raise ValueError(f"{identity}: invalid image answer record")
@@ -245,7 +252,7 @@ def read_answers(directory: Path, identity: str) -> ImageAnswers:
 
 
 def read_page_answers(directory: Path, identity: str) -> ImageAnswers:
-    """Reuse the page's view of an unchanged answer file."""
+    """Read the saved page fields and reuse them while the file stays the same."""
     info = _answers_path(directory, identity).stat(follow_symlinks=False)
     if not stat.S_ISREG(info.st_mode):
         raise ValueError(f"{identity}: not a regular image answer record")
@@ -255,6 +262,19 @@ def read_page_answers(directory: Path, identity: str) -> ImageAnswers:
 
 @lru_cache(maxsize=2048)
 def _read_page_answers(directory: Path, identity: str, _stamp: tuple[int, ...]) -> ImageAnswers:
+    path = _answers_path(directory, identity)
+    with path.open("rb", buffering=0) as source:
+        header = source.read(_PAGE_INDEX_HEADER_SIZE)
+        if header.startswith(_PAGE_INDEX_START) and header.endswith(_PAGE_INDEX_FIELD):
+            try:
+                length = int(header[len(_PAGE_INDEX_START):-len(_PAGE_INDEX_FIELD)])
+                if 0 < length < os.fstat(source.fileno()).st_size - len(header):
+                    fields = cast(object, json.loads(source.read(length)))
+                    if isinstance(fields, dict):
+                        return _answer_fields(cast(dict[str, object], fields), identity)
+            except (ValueError, RecursionError):
+                # A damaged index can still have valid saved answers.
+                pass
     return read_answers(directory, identity)
 
 
@@ -275,21 +295,24 @@ class PictureRecordReadError(OSError):
         self.identity: str = folder.name
 
 
-def picture_replacement_chain(directory: Path, identity: str) -> Iterator[str]:
+def picture_replacement_chain(directory: Path, identity: str, *,
+                              read_saved: Callable[[Path, str], ImageAnswers] = read_answers) -> Iterator[str]:
     """Yield each picture ID before reading its answers for the next ID."""
     seen: set[str] = set()
     while identity and identity not in seen:
         seen.add(identity)
         yield identity
         try:
-            identity = read_answers(directory, identity).get("replaced_by", "")
+            identity = read_saved(directory, identity).get("replaced_by", "")
         except (FileNotFoundError, ValueError):
             return
 
 
-def picture_link_destination(directory: Path, identity: str) -> LivePicture | PictureUnavailable:
+def picture_link_destination(directory: Path, identity: str, *,
+                             read_saved: Callable[[Path, str], ImageAnswers] = read_answers
+                             ) -> LivePicture | PictureUnavailable:
     """Find the first picture with a readable record in the replacement chain."""
-    for current in picture_replacement_chain(directory, identity):
+    for current in picture_replacement_chain(directory, identity, read_saved=read_saved):
         folder = directory / current
         # Replacement saves the answers before it removes the picture folder.
         try:
@@ -325,7 +348,21 @@ def approved_at(identity: str) -> datetime | None:
 
 
 def write_answers(directory: Path, answers: ImageAnswers) -> None:
-    atomic_file.write_bytes_atomic(_answers_path(directory, answers["id"]), json.dumps(answers).encode(), mode=0o600)
+    # Publish the page index with the answers so both describe the same write.
+    page_attempts: dict[str, ImageAnswer] = {}
+    for key, attempt in answers["attempts"].items():
+        page_attempt = attempt.copy()
+        _ = page_attempt.pop("redirected", None)
+        _ = page_attempt.pop("pending", None)
+        if "words" in attempt:
+            page_attempt["message"] = ""
+        page_attempts[key] = page_attempt
+    page: ImageAnswers = {**answers, "attempts": page_attempts}
+    index = json.dumps(page, separators=(",", ":")).encode()
+    length = f"{len(index):0{_PAGE_INDEX_LENGTH_WIDTH}d}".encode()
+    complete = json.dumps(answers).encode()
+    data = _PAGE_INDEX_START + length + _PAGE_INDEX_FIELD + index + b"," + complete[1:]
+    atomic_file.write_bytes_atomic(_answers_path(directory, answers["id"]), data, mode=0o600)
 
 
 def _sequence(value: object, record: ImageRecord) -> list[SequenceImage]:

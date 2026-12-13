@@ -876,7 +876,8 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
     linked_destination = ""
     if linked_request:
         try:
-            destination = image_store.picture_link_destination(directory, linked_request)
+            destination = image_store.picture_link_destination(directory, linked_request,
+                                                              read_saved=image_store.read_page_answers)
         except image_store.PictureRecordReadError as error:
             linked_destination = error.identity
             unreadable.add(error.identity)
