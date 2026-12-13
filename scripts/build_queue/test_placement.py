@@ -58,7 +58,7 @@ from scripts.message.unit_labels import UnitLabels
 from scripts.lib import atomic_file, conf, free_space, process_start
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.build_queue.queue_fixture import write_memory_config, write_process
-from scripts.build_queue.placement_test_support import adopt_assignment, ALLOWED_HOST, assignment_for, authorize_mac, aws_gate_request, confirm_scaler_absent, consume_guest_permission, consume_permission, coordinator_holder, dispatch_probe_pending, FIXTURE_GUEST_ROUTE, FIXTURE_MAC_SCOPE, guest_gate, HANA_REPOSITORY, local_candidate, local_cargo_request, mac_claim_request, mac_linux_and_natedev_request, mac_linux_candidate, mac_linux_fixture, mac_outage_report, ManualEvidenceWorker, placement_request, PlacementFixture, publish_candidate, read_aws_gate_evidence, register_scaler, scaler_gate_request, scaler_launch, scoped_cargo_request, SUBMITTING_SESSION, with_cargo_folder, write_guest_launch, write_guest_no_start_proof, write_guest_proof
+from scripts.build_queue.placement_test_support import adopt_assignment, ALLOWED_HOST, assignment_for, authorize_mac, aws_gate_request, confirm_scaler_absent, consume_guest_permission, consume_permission, coordinator_holder, dispatch_probe_pending, FIXTURE_GUEST_ROUTE, FIXTURE_MAC_SCOPE, guest_gate, HANA_REPOSITORY, local_candidate, local_cargo_request, mac_claim_request, mac_linux_and_natedev_request, mac_linux_candidate, mac_linux_fixture, mac_outage_report, ManualEvidenceWorker, placement_request, PlacementFixture, publish_candidate, read_aws_gate_evidence, register_scaler, scaler_gate_request, scaler_launch, scoped_cargo_request, SUBMITTING_SESSION, with_cargo_folder, with_route_fields, write_guest_launch, write_guest_no_start_proof, write_guest_proof
 from scripts.build_queue.test_snapshot_codec import OLDER_CLIENTS, pinned_snapshot_reader
 from scripts.build_targets.target_config import ANY_ELIGIBLE_TARGET, LOCAL_CALLER, PinnedTarget, mac_linux_end_proof_journal
 from scripts.message.session_send_test_support import forbid_real_sender
@@ -1700,7 +1700,7 @@ class PlacementTests(unittest.TestCase):
                 with self.subTest(pin="--box-type"):
                     # List 931: a pinned run reads only its own rows, so it never shares the reading of an unpinned run.
                     availability.reset_mock()
-                    _ = fixture.read_host_evidence(replace(first, command=(*first.command, "--box-type", "c7a.8xlarge")))
+                    _ = fixture.read_host_evidence(replace(first, aws_only=gate_pin("c7a.8xlarge", "")))
                     availability.assert_called_once_with(mode=SuiteMode.GATE, daily_limit=COUNTED_IN_DAILY_LIMIT,
                                                          pin=gate_pin("c7a.8xlarge", ""))
 
@@ -2924,11 +2924,11 @@ class PlacementTests(unittest.TestCase):
             local = placement_request(fixture, since=fixture.clock.now() - 60)
             mac = local.constraints.candidates[0]
             local = replace(local, prerequisite=placement.TokenNotRequired(), route=LOCAL_CALLER,
+                identity=replace(local.identity, asked=wire.AskedMachines(("natedev",))),
                 constraints=replace(local.constraints, candidates=(local_candidate(fixture),
                     replace(mac, eligibility=placement.FixedExclusion(LOCAL_CALLER.reason)))))
             pinned = placement_request(fixture, since=fixture.clock.now() - 30)
-            pinned = replace(pinned, route=PinnedTarget("natedev"),
-                constraints=replace(pinned.constraints, candidates=(local_candidate(fixture),)))
+            pinned = with_route_fields(pinned, PinnedTarget("mac"))
             routed = placement_request(fixture, since=fixture.clock.now() - 10)
             routed = replace(routed, constraints=replace(routed.constraints,
                 candidates=(local_candidate(fixture), replace(mac, eligibility=placement.FixedExclusion("linux_only")))))
@@ -2937,8 +2937,8 @@ class PlacementTests(unittest.TestCase):
             view, = fixture.connect(wire.ViewRequest()).replies()
             assert isinstance(view, wire.ViewReply)
             self.assertEqual([(row.pid, row.route) for row in view.reading.view.waiting],
-                             [(local.owner.pid, LOCAL_CALLER), (pinned.owner.pid, PinnedTarget("natedev")),
-                              (routed.owner.pid, ANY_ELIGIBLE_TARGET)])
+                             [(local.owner.pid, LOCAL_CALLER), (pinned.owner.pid, PinnedTarget("mac")),
+                              (routed.owner.pid, target_config.LocalRequired("linux_only"))])
             fixture.free(60 * GIB)
             write_pressure_reading(fixture.root / "pressure")
             _ = fixture.run_pass()
@@ -5387,8 +5387,11 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                 request = placement_request(fixture)
                 assert isinstance(request.profile, records.StepProfile)
                 destination = placement.PlacementDestination("mac", "box", "fixture-box", RepositoryScope("hana"))
+                # Only a saved record has no command kind; the reader then reads the kind from the step name.
+                kind = placement.CommandKindNotSent() if step == "unknown" else request.constraints.command_kind
                 request = replace(request, profile=replace(request.profile, step=step), constraints=replace(
-                    request.constraints, repository=str(repository), candidates=(placement.PlacementCandidate(destination),)))
+                    request.constraints, repository=str(repository), candidates=(placement.PlacementCandidate(destination),),
+                    command_kind=kind))
                 key = fixture.server.host_evidence_key(request, destination)
                 fixture.server.host_requests[key] = request
 
@@ -7210,7 +7213,7 @@ class MacOrderTests(unittest.TestCase):
                            answer: MacProbeAnswer, selection: placement.HostSelection,
                            route: target_config.StepRoute) -> wire.PlacementRequest:
         request = placement_request(fixture, session=OwningSession(name), since=fixture.clock.now() - age)
-        request = replace(request, route=route, constraints=replace(request.constraints, selection=selection))
+        request = replace(with_route_fields(request, route), constraints=replace(request.constraints, selection=selection))
         fixture.answers[request.constraints.session] = answer
         self.assertIsInstance(fixture.connect(request).replies()[-1], wire.PlacementWait)
         _ = fixture.run_pass()

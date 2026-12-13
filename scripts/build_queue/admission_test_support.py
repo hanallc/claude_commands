@@ -146,13 +146,18 @@ class ObservedAdmissionServer(service.AdmissionServer):
                  job_start_reader: Callable[[wire.Owner], records.CiJobStart] | None = None,
                  caller_role: Callable[[int], named_machines.CallerRole] | None = None,
                  member_row: Callable[[str], staff.StaffRow | None] | None = None,
-                 linux_only_after_mac: Callable[[str, placement.PlacementConstraints], bool] | None = None) -> None:
+                 member_producer: Callable[[str], staff.StaffRow | None] | None = None,
+                 linux_only_after_mac: Callable[[str, placement.PlacementConstraints], bool] | None = None,
+                 step_candidates: service.StepCandidates | None = None,
+                 gate_request: service.GateRequestMaker | None = None) -> None:
         self.check_access: Callable[[str], None] = check_access
         self.before_admission: Callable[[], None] = before_admission
         self.wake_lock: threading.Lock = threading.Lock()
         super().__init__(state_dir, clock, readings, proc, fault=fault, socket_path=socket_path, host_probe=host_probe,
                          job_start_reader=job_start_reader, caller_role=caller_role,
-                         member_row=member_row, linux_only_after_mac=linux_only_after_mac)
+                         member_row=member_row, member_producer=member_producer,
+                         linux_only_after_mac=linux_only_after_mac, step_candidates=step_candidates,
+                         gate_request=gate_request)
 
     @override
     def close(self) -> None:
@@ -552,6 +557,12 @@ class AdmissionFixture(ExitStack):
                 lambda pid: named_machines.ProducerCaller("fixture producer"))
             # The test reads no live staff record; a test of a machine permission sets its own rows (List 2602).
             self.member_row: Callable[[str], staff.StaffRow | None] = lambda reference: None
+            # The test reads no producer map; a test of a machine ask sets its own producer (List 2760).
+            self.member_producer: Callable[[str], staff.StaffRow | None] = lambda member_id: None
+            # The queue builds candidates and gate targets from its configuration (List 2760). A fixture keeps the
+            # test's own candidates and targets; a test of the queue's reading sets the real function.
+            self.step_candidates: service.StepCandidates = lambda request, pin: request.constraints.candidates
+            self.gate_request: service.GateRequestMaker = lambda request: request
             # The test reads no live Mac settings; a test of a Linux-only proof sets its own answer (List 2602).
             self.linux_only_after_mac: Callable[[str, placement.PlacementConstraints], bool] = (
                 lambda target, constraints: False)
@@ -568,6 +579,9 @@ class AdmissionFixture(ExitStack):
                                          job_start_reader=self.read_job_start,
                                          caller_role=lambda pid: self.caller_role(pid),
                                          member_row=lambda reference: self.member_row(reference),
+                                         member_producer=lambda member_id: self.member_producer(member_id),
+                                         step_candidates=lambda request, pin: self.step_candidates(request, pin),
+                                         gate_request=lambda request: self.gate_request(request),
                                          linux_only_after_mac=lambda target, constraints: self.linux_only_after_mac(
                                              target, constraints))
         if start:

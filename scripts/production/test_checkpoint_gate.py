@@ -380,7 +380,10 @@ class CheckpointGateTests(unittest.TestCase):
             requested = ""
 
             def grant(request: admission_wire.PlacementRequest) -> admission_wire.Assignment:
-                self.assertEqual(request.route, target_config.PinnedTarget("natedev"))
+                # The route names no machine; only BUILDLOG_GATE_TARGETS sets the asked field (List 2760).
+                self.assertEqual(request.route, target_config.ANY_ELIGIBLE_TARGET)
+                self.assertEqual(request.identity.asked, admission_wire.AskedMachines(("natedev",)) if requested
+                                 else admission_wire.NO_ASKED_MACHINE)
                 self.assertEqual(request.constraints.candidates, (local,))
                 self.assertEqual(request.identity.gate_targets, expected[requested])
                 return admission_wire.Assignment(placement.PlacementAssignment(request.episode, "attempt",
