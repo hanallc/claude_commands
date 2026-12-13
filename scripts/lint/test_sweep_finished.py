@@ -215,6 +215,10 @@ class FinishedFolderTests(unittest.TestCase):
         paths = (older, newer)
         timestamps = {newer: f"{second}.500000000", older: f"{second - 60}.000000000"}
         single_path_budget = max(len(os.fsencode(path)) + 9 for path in paths)
+        env = {**os.environ, "LC_ALL": "C"}
+        env_bytes = sum(len(os.fsencode(key)) + len(os.fsencode(value)) + 10 for key, value in env.items())
+        single_path_arg_max = single_path_budget + env_bytes + 4096
+        sysconf = os.sysconf
         refusal = "process use scan is incomplete: pid 17 (fixture-capable)"
         ticks = 10 * os.sysconf("SC_CLK_TCK")
         with self.unreadable_cwd(process), mock.patch.object(os, "kill", return_value=None):
@@ -261,9 +265,13 @@ class FinishedFolderTests(unittest.TestCase):
                         )
                         return subprocess.CompletedProcess(args, int(partial_read), data)
 
-                    budget = single_path_budget if case == "split batch" else finished_output.BIRTH_TIME_BATCH_BYTES
+                    def read_sysconf(name: str | int) -> int:
+                        if name == "SC_ARG_MAX" and case == "split batch":
+                            return single_path_arg_max
+                        return sysconf(name)
+
                     with (mock.patch.object(subprocess, "run", wraps=subprocess.run, side_effect=read),
-                          mock.patch.object(finished_output, "BIRTH_TIME_BATCH_BYTES", budget),
+                          mock.patch.object(os, "sysconf", side_effect=read_sysconf),
                           redirect_stderr(errors := io.StringIO())):
                         self.assessed.clear()
                         _ = self.sweep()

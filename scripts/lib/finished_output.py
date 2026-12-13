@@ -63,7 +63,6 @@ HASHED_DIRS = (".fingerprint", "build", "deps", "examples")
 INCREMENTAL_DIR = "incremental"
 DAY_SECONDS = 86_400
 NANOSECONDS_PER_SECOND = 1_000_000_000
-BIRTH_TIME_BATCH_BYTES = 64 * 1024
 
 
 class SweepFailureKind(Enum):
@@ -1197,7 +1196,7 @@ def _folder_birth_times(paths: Collection[Path]) -> dict[Path, int | FolderTimeU
     env = {**os.environ, "LC_ALL": "C"}
     env_bytes = sum(len(os.fsencode(key)) + len(os.fsencode(value)) + 10 for key, value in env.items())
     # Reserve space for the command, its fixed arguments, and the executable path.
-    budget = min(BIRTH_TIME_BATCH_BYTES, os.sysconf("SC_ARG_MAX") - env_bytes - 4096)
+    budget = os.sysconf("SC_ARG_MAX") - env_bytes - 4096
     times: dict[Path, int | FolderTimeUnavailable] = {}
     for batch in _birth_time_batches(paths, budget):
         times.update(_read_folder_birth_times(batch, env))
