@@ -15,6 +15,7 @@ import sys
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from enum import Enum
+from functools import cached_property
 from importlib import import_module
 from pathlib import Path
 from typing import NamedTuple, TypedDict, cast, override
@@ -533,12 +534,44 @@ def send_to_address(address: str, key: str, text: str, *, recipient: str,
 def deliver(production_name: str, key: str, text: str, *, sender: str = "showrunners",
             delivery_id: str = "") -> NoticeDelivery:
     """Resolve a production's current address and report whether its notice failed."""
-    address = current_address(production_name)
+    return _deliver_to_address(current_address(production_name), production_name, key, text,
+                               sender=sender, delivery_id=delivery_id)
+
+
+def _deliver_to_address(address: str, production_name: str, key: str, text: str, *, sender: str,
+                        delivery_id: str = "") -> NoticeDelivery:
     if not address:
         return NoticeDelivery((f"{production_name} is not running: tell it when it starts",))
     if delivery_id:
         return send_to_address(address, key, text, recipient=production_name, sender=sender, delivery_id=delivery_id)
     return send_to_address(address, key, text, recipient=production_name, sender=sender)
+
+
+class NoticeBatch:
+    """Reuse owner addresses and defer unavailable owners for one pass."""
+
+    def __init__(self) -> None:
+        self._addresses: dict[str, str] = {}
+        self._unavailable: set[str] = set()
+
+    @cached_property
+    def _runners(self) -> ShowrunnerDiscovery:
+        return registered_showrunners()
+
+    def tell(self, production_name: str, key: str, text: str, *, sender: str = "showrunners") -> str | None:
+        if production_name in self._unavailable:
+            return None
+        try:
+            if production_name not in self._addresses:
+                self._addresses[production_name] = _address_in(production_name, require_complete(self._runners))
+            address = self._addresses[production_name]
+            delivery = _deliver_to_address(address, production_name, key, text, sender=sender)
+        except (OSError, subprocess.SubprocessError):
+            self._unavailable.add(production_name)
+            raise
+        if not address or delivery.failed:
+            self._unavailable.add(production_name)
+        return delivery.lines[0]
 
 
 def tell(production_name: str, key: str, text: str, *, sender: str = "showrunners") -> str:

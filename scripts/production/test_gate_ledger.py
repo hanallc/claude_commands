@@ -685,6 +685,10 @@ class MergeGateLedgerTests(MergeGateFixture):
                   mock.patch.object(gate, "nightly_owner", return_value="quiet"),
                   mock.patch.object(gate, "nightly_owner_name", return_value="quiet"),
                   mock.patch.object(showrunners, "tell", return_value="told quiet") as notice,
+                  mock.patch.object(showrunners, "registered_showrunners", return_value=showrunners.ShowrunnerDiscovery([
+                      showrunners.Showrunner(name="quiet", session="quiet", socket="/fixture.sock", zone="", doc="")])) as discovery,
+                  mock.patch.object(showrunners, "send_to_address",
+                                    return_value=showrunners.NoticeDelivery(("told quiet",))),
                   mock.patch.object(push_texts, "user_send_argv", return_value=[
                       sys.executable, "-c", "print('SENT: fixture')"]) as send,
                   redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
@@ -727,10 +731,10 @@ class MergeGateLedgerTests(MergeGateFixture):
                                         now=mock.Mock(return_value=now + timedelta(hours=1)))
                 with mock.patch.object(gate, "datetime", clock):
                     if case == "unassigned":
-                        notice.side_effect = OSError("Owner unavailable")
+                        discovery.side_effect = OSError("Owner unavailable")
                         self.assertEqual(gate.check_nightly_assignments(), 1)
                         send.assert_called_once()
-                        notice.side_effect = None
+                        discovery.side_effect = None
                     self.assertEqual(gate.check_nightly_assignments(), 0)
                     self.assertEqual(gate.check_nightly_assignments(), 0)
                 if case == "unassigned":

@@ -68,7 +68,7 @@ from scripts.accounts.refusals import (  # noqa: E402
 )
 
 from scripts.accounts import next_moves
-from scripts.agents import member_launch, remote, stop_results
+from scripts.agents import member_launch, remote, stop_results, worker_lifecycle
 from scripts.message import send_result, session_send
 from scripts.accounts.role_map import (  # noqa: E402
     RoleMap as RoleMap, RoleMapChange as RoleMapChange,
@@ -9196,6 +9196,34 @@ class DiagnosticStream(io.StringIO):
         return self.terminal.isatty()
 
 
+_QUERY_LIMIT_SECONDS = r"[0-9]+(?:\.[0-9]+)?(?:e[+-][0-9]+)?"
+_PANE_QUERY_LIMIT = re.compile(rf"herdr pane (list|process-info): no answer after ({_QUERY_LIMIT_SECONDS}) s")
+_PANE_SCAN_TIMEOUT_REASON = re.compile(
+    r"(?:The Herdr pane scan|The Herdr pane list query|A Herdr pane process query) reached its time limit of"
+    + r" [0-9]+\.[0-9]{3} s\. Elapsed scan time was [0-9]+\.[0-9]{3} s\."
+)
+
+
+@dataclass(frozen=True)
+class _PaneScanTiming:
+    started: float
+    deadline: float
+
+    def timeout_reason(self, reason: str) -> str:
+        if reason == "deadline passed" and math.isfinite(self.deadline):
+            limit = max(0.0, self.deadline - self.started)
+            step = "The Herdr pane scan"
+        elif (match := _PANE_QUERY_LIMIT.fullmatch(reason)) is not None:
+            limit = float(match[2])
+            if not math.isfinite(limit):
+                return ""
+            step = "The Herdr pane list query" if match[1] == "list" else "A Herdr pane process query"
+        else:
+            return ""
+        elapsed = time.monotonic() - self.started
+        return f"{step} reached its time limit of {limit:.3f} s. Elapsed scan time was {elapsed:.3f} s."
+
+
 class LaunchWarningKind(Enum):
     ROW_PANE_STARTING = (r"herdr (?P<location>[^:\s]+:\S+): pane is starting", "pane is starting")
     ROW_PANE_EVIDENCE_UNKNOWN = (
@@ -9203,7 +9231,9 @@ class LaunchWarningKind(Enum):
         "pane evidence is unknown; row placement retained",
     )
     WORKER_PANE_EVIDENCE_INCOMPLETE = (
-        r"anomaly: [^:\r\n]+: pane evidence is incomplete; absence is unproved; correct the evidence and retry",
+        r"anomaly: [^:\r\n]+: (?:pane evidence is incomplete; absence is unproved"
+        + rf"|(?P<reason>deadline passed|herdr pane list: no answer after {_QUERY_LIMIT_SECONDS} s))"
+        + r"; correct the evidence and retry",
         "pane evidence is incomplete; absence is unproved; correct the evidence and retry",
     )
 
@@ -9223,9 +9253,13 @@ class LaunchWarningKind(Enum):
         return self.example(location)
 
     def local_reason(self, value: object) -> str:
-        if self is not LaunchWarningKind.ROW_PANE_EVIDENCE_UNKNOWN or not isinstance(value, str):
+        if not isinstance(value, str):
             return ""
         # Error text can contain local data. Keep only fixed reasons from the pane scan.
+        if self is not LaunchWarningKind.ROW_PANE_STARTING and _PANE_SCAN_TIMEOUT_REASON.fullmatch(value):
+            return value
+        if self is not LaunchWarningKind.ROW_PANE_EVIDENCE_UNKNOWN:
+            return ""
         reason = value.partition(". Foreground programs are ")[0]
         if reason in {
             "agent argv is unavailable",
@@ -9260,8 +9294,11 @@ class DailyLaunchWarning:
     reason: str = ""
 
     def include_capture(self, example: str, reason: str, seen_at: datetime, *, first_in_read: bool) -> DailyLaunchWarning:
+        prior_timeout = _PANE_SCAN_TIMEOUT_REASON.fullmatch(self.reason) is not None
+        timeout = _PANE_SCAN_TIMEOUT_REASON.fullmatch(reason) is not None
+        use_reason = bool(reason) and (timeout if prior_timeout != timeout else not self.reason or seen_at < self.first_seen)
         return replace(self, first_line=example if seen_at < self.first_seen else self.first_line,
-                       reason=reason if reason and (not self.reason or seen_at < self.first_seen) else self.reason,
+                       reason=reason if use_reason else self.reason,
                        first_seen=min(self.first_seen, seen_at), last_seen=max(self.last_seen, seen_at),
                        read_count=self.read_count + int(first_in_read))
 
@@ -9292,6 +9329,16 @@ class LaunchWarningStream(DiagnosticStream):
         self._counted: set[LaunchWarningReportKey] = set()
         self._record_errors: list[OSError] = []
         self._partial: str = ""
+        self._pane_scan: _PaneScanTiming | None = None
+
+    @contextmanager
+    def pane_scan(self) -> Generator[None]:
+        previous = self._pane_scan
+        self._pane_scan = _PaneScanTiming(time.monotonic(), worker_lifecycle.effective_deadline())
+        try:
+            yield
+        finally:
+            self._pane_scan = previous
 
     @override
     def write(self, text: str) -> int:
@@ -9313,10 +9360,15 @@ class LaunchWarningStream(DiagnosticStream):
             match = kind.pattern.fullmatch(line)
             if match is None:
                 continue
-            seen_at = _launch_warning_now()
-            self.launch_lines.add(line)
             fields = match.groupdict()
-            reason = kind.local_reason(fields.get("reason"))
+            raw_reason = fields.get("reason") or ""
+            timing = self._pane_scan.timeout_reason(raw_reason) if self._pane_scan is not None and raw_reason else ""
+            if kind is LaunchWarningKind.WORKER_PANE_EVIDENCE_INCOMPLETE and raw_reason and not timing:
+                continue
+            seen_at = _launch_warning_now()
+            if kind is not LaunchWarningKind.WORKER_PANE_EVIDENCE_INCOMPLETE or not raw_reason:
+                self.launch_lines.add(line)
+            reason = timing or kind.local_reason(raw_reason)
             example = kind.example(fields.get("location", ""))
             try:
                 _record_launch_warning(self._record_path, kind, example, reason, seen_at, self._counted)
@@ -9434,9 +9486,11 @@ def _launch_warning_report(key: LaunchWarningReportKey, item: DailyLaunchWarning
     name = key.kind.name.lower().replace("_", " ")
     stamp = item.first_seen.astimezone(user_zone()).strftime("%Y-%m-%d %H:%M:%S %Z")
     reads = "read" if item.read_count == 1 else "reads"
+    timing = f"{item.reason} " if _PANE_SCAN_TIMEOUT_REASON.fullmatch(item.reason) else ""
     return LaunchWarningReport(key,
         "accounts to brain: bug to track (Accounts page launch warning, item 483): "
         + f"{name} seen; example: {item.first_line}; first seen {stamp}. "
+        + timing
         + f"Observed in {item.read_count} status {reads}. The page shows no launch warning. "
         + "The record ~/.local/state/accounts/launch_warnings.json has the first time and the count for each kind.")
 
@@ -10440,6 +10494,13 @@ def record_accounts_page_observation() -> None:
         warnings.finish()
 
 
+def _observe_worker_panes(reader: AccountPaneReader, parents: Sequence[staff.StaffRow],
+                          membership: staff.StaffSnapshot) -> dict[staff.StaffId, list[AccountWorkerActivity]]:
+    warnings = sys.stderr
+    with warnings.pane_scan() if isinstance(warnings, LaunchWarningStream) else nullcontext():
+        return reader.observe_parents(parents, membership)
+
+
 def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, include_models: bool,
                             model_reader: SessionModelReader, include_session_starts: bool = False) -> LocalRoleSessions:
     from scripts.agents import code_mode
@@ -10735,7 +10796,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
     if include_workers and (parents := session_staff.pane_parents(membership)):
         worker_panes = cast(AccountPaneReader, cast(object, import_module("scripts.herdr.worker_panes")))
 
-        for states in worker_panes.observe_parents(parents, membership).values():
+        for states in _observe_worker_panes(worker_panes, parents, membership).values():
             for state in states:
                 if isinstance(state, worker_panes.OpenWorker):
                     worker_pane_ids[state.row.current_session] = state.pane
