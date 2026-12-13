@@ -414,10 +414,19 @@ def main(argv: list[str]) -> int:
     if command == "disk":
         from scripts.buildlog import disk
 
+        from scripts.lib import conf
+        from scripts.lint import sweep
+
         try:
             disk.write_snapshot(disk.snapshot())
         except disk.InvalidFloor as error:
             print(f"buildlog disk: {error}", file=sys.stderr)
+            return 1
+        # The floor alert reads the new measurement for its folder list. The check removes nothing.
+        try:
+            sweep.check_floor()
+        except (conf.Unusable, OSError) as error:
+            print(f"buildlog disk: floor check: {error}", file=sys.stderr)
             return 1
         return 0
     if command == "sample":
