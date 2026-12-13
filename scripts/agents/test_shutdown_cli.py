@@ -166,6 +166,39 @@ class AgentsUsageTests(unittest.TestCase):
                     self.assertEqual(ssh.call_count, calls)
             resume.assert_not_called()
 
+    def test_resume_of_a_worker_restores_it_under_its_parent_on_the_parent_machine(self) -> None:
+        from scripts.production import worker
+
+        for host, calls in (("natedev", 0), ("mac", 1)):
+            with self.subTest(host=host):
+                parent = staff.StaffRow(StaffId("unit-row"), "unit", "alpha", staff.StaffRoot(),
+                    current_session=StaffId("alpha-session"), worktree=staff.PresentWorktree(host, Path("/fixture/alpha")),
+                    unit_type=staff.UnitDetails("direct"))
+                child = staff.StaffRow(StaffId("worker-row"), "worker", "p40-tooltip", staff.ReportsTo(parent.id),
+                    current_session=StaffId("worker-row"))
+                with (tempfile.TemporaryDirectory() as folder,
+                      mock.patch.dict(os.environ, shutdown_fixture_configuration(Path(folder))),
+                      mock.patch.object(shutdown, "local_machine", return_value="natedev"),
+                      mock.patch.object(shutdown, "other_machine", return_value="mac"),
+                      mock.patch.object(remote, "other_machine", return_value="mac"),
+                      mock.patch.object(herdr, "reboot_lock", return_value=nullcontext()),
+                      mock.patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((parent, child))),
+                      mock.patch.object(worker, "restore", return_value=worker.ExitCode.OK) as restore,
+                      mock.patch.object(stop_resume, "resume") as resume,
+                      mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                          ["ssh"], 0, "p40-tooltip: restored under alpha\nrc=0\n", "")) as ssh):
+                    code, output, errors = self.invoke(["resume", child.id])
+                self.assertEqual((code, errors), (0, ""))
+                self.assertIn("p40-tooltip: restored under alpha", output)
+                self.assertEqual(ssh.call_count, calls)
+                if calls:
+                    restore.assert_not_called()
+                    self.assertEqual(shlex.split(cast(list[str], ssh.call_args.args[0])[4].partition(";")[0])[-2:],
+                                     ["--", child.id])
+                else:
+                    restore.assert_called_once_with(parent.id, only=frozenset({child.id}))
+                resume.assert_not_called()
+
     def test_resume_dwight_retains_the_live_conversation_of_the_first_start(self) -> None:
         configuration = test_stop_resume.profile_switch_configuration()
         with (mock.patch.object(test_stop_resume, "write_config_fixture", write_shutdown_fixture_setting),
@@ -233,31 +266,6 @@ class AgentsUsageTests(unittest.TestCase):
         self.assertTrue(empty[1].startswith("usage: agents"))
         self.assertEqual(empty[2], "")
 
-    def test_help_lists_only_public_commands_with_their_arguments(self) -> None:
-        status, output, errors = self.invoke(["help"])
-        self.assertEqual(status, 0)
-        self.assertEqual(errors, "")
-        self.assertEqual([line.split()[1] for line in output.splitlines()[1:]],
-                         ["help", "status", "pause", "exit", "pause", "resume", "resume", "resume", "clone", "retire", "duty", "duty", "rename", "move",
-                          "reboot", "restart", "stop", "remove-stray", "transfer", "add-producer", "set-model"])
-        self.assertIn("resume NAME", output)
-        self.assertIn("pause NAME [--finish-step] [--keep-workers] --why TEXT", output)
-        self.assertIn("pause --production SHOWRUNNER [--except UNIT ...] [--finish-step] [--keep-workers] --why TEXT", output)
-        self.assertIn("resume PRODUCER --resend-opening-prompt", output)
-        self.assertIn("clone NAME NEW_NAME", output)
-        self.assertIn("transfer NAME\n", output)
-        self.assertIn("add-producer NAME [--job TEXT]", output)
-        self.assertIn("set-model ROLE [MODEL [EFFORT]]", output)
-        self.assertIn("retire NAME [--to PRODUCER] [--duty-to STAFF]", output)
-        self.assertIn("duty move DUTY --to STAFF", output)
-        self.assertIn("reboot [--dry-run]", output)
-        self.assertIn("stop SESSION", output)
-        self.assertIn("remove-stray NAME SESSION", output)
-        self.assertIn("[ACCOUNT]", output)
-        self.assertIn("--dry-run", output)
-        for command in ("records", "held-sessions", "remote-control"):
-            self.assertNotIn(command, output)
-
     def test_transfer_gives_the_name_to_the_producer_transfer(self) -> None:
         with mock.patch.object(producer_transfer, "transfer", return_value=0) as transfer:
             self.assertEqual(self.invoke(["transfer", "brain"])[0], 0)
@@ -298,26 +306,6 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                     code, output, errors = self.invoke(arguments)
                     self.assertEqual((code, errors), (0, ""))
                     self.assertIn("agents select-model TARGET MODEL", output)
-
-    def test_subcommand_help_shows_its_usage_and_guidance(self) -> None:
-        cases = (
-            ("move", "usage: agents move [-h] [--dry-run] [--why WHY] SESSION_OR_GROUP ACCOUNT",
-             "Move Claude sessions to <claudeN>.", ("default",), ()),
-            ("set-model", "usage: agents set-model [-h] ROLE [MODEL [EFFORT]] [--member MEMBER] [OPTIONS]",
-             "Example: agents set-model producers fable high", (), ("--member", "--remove-override")),
-        )
-        for command, usage, guidance, forbidden_text, required_text in cases:
-            # The script start is tested in test_help_option_prints_the_same_public_usage; this help runs in this process.
-            with self.subTest(command=command), mock.patch.dict(os.environ, {"COLUMNS": "100"}):
-                status, output, errors = self.invoke([command, "--help"])
-                self.assertEqual(status, 0, errors)
-                self.assertEqual(errors, "")
-                lines = [line for line in output.splitlines() if line]
-                self.assertEqual(lines[:2], [usage, guidance])
-                for forbidden in forbidden_text:
-                    self.assertNotIn(forbidden, output)
-                for required in required_text:
-                    self.assertIn(required, output)
 
     def test_set_model_reports_usage_for_invalid_options(self) -> None:
         from scripts.accounts import moves

@@ -106,12 +106,12 @@ from scripts.production import gate
 from scripts.production.gate_modules import FAST_TRACK_IMPORTS, read_import_paths
 from scripts.test_times.gate_record import NoGateTimeLimit
 
-def checked_gate_target(args):
-    assert args.prepared_copy
+def current_gate_placement(mode, gate_job, *, source):
+    assert source == Path(os.environ["BUILDLOG_PREPARED_COPY"])
     assert FAST_TRACK_IMPORTS not in os.environ
-    assignment = admission_wire.read_assignment(Path(os.environ["BUILDLOG_PLACEMENT_FILE"])).assignment
-    assert assignment.episode == os.environ["BUILDLOG_PLACEMENT_EPISODE"]
-    return gate.AwsGateAssignment(assignment)
+    placed = admission_wire.read_assignment(Path(os.environ["BUILDLOG_PLACEMENT_FILE"]))
+    assert placed.assignment.episode == os.environ["BUILDLOG_PLACEMENT_EPISODE"]
+    return placed
 
 def run_guest(repo, *, assignment, selected, mode, module_time_limit_s, **options):
     destination = assignment.destination
@@ -155,7 +155,7 @@ def stall_gate(repo, control):
     raise AssertionError("The gate outlasted its cleanup limit")
 
 cloud_gate.route = run_guest
-gate.checked_gate_target = checked_gate_target
+gate.current_gate_placement = current_gate_placement
 raise SystemExit(gate.main())
 '''
 GATE_FIXTURE = f'''import os

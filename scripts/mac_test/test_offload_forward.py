@@ -79,7 +79,8 @@ class OffloadForwardTests(OffloadCommandFixture):
         words = shlex.split(remote)
         forwarded_start = words.index(f"SHOT_OUTPUT={value}")
         self.assertEqual(words[forwarded_start:forwarded_start + 3], [f"SHOT_OUTPUT={value}", f"PATH={self.environment['PATH']}", f"SHOT_OUTPUT={value}"])
-        self.assertEqual(words[forwarded_start + 3], "PATH=$HOME/.claude/scripts/mac_test/cargo_gate/bin:$HOME/.cargo/bin:$PATH")
+        self.assertEqual(words[forwarded_start + 3], "PATH=$HOME/.claude/scripts/mac_test/cargo_gate/bin:"
+                         + "$HOME/.claude/scripts/mac_test/run_token_bin:$HOME/.cargo/bin:$PATH")
         self.assertIn("MACOSX_DEPLOYMENT_TARGET=14.0", words)
         self.assertNotIn("UNNAMED_PRIVATE_VALUE", remote)
         self.assertNotIn("never sent", remote)

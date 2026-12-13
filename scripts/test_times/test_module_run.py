@@ -1643,6 +1643,29 @@ class FixtureCPU(unittest.TestCase):
                     self.assertEqual([row["test"] for row in read_times(output)["tests"]],
                                      ["PackageImport.test_package_name"])
 
+    def test_a_test_process_that_ends_inside_a_test_fails_the_module(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            copy_test_runner(root)
+            folder = root / "scripts" / "fixture"
+            folder.mkdir(parents=True)
+            _ = (folder / "test_early_end.py").write_text(
+                "import os, unittest\n"
+                + "class EarlyEnd(unittest.TestCase):\n"
+                + "    def test_a_passes(self):\n"
+                + "        pass\n"
+                + "    def test_b_ends_the_process(self):\n"
+                + "        os._exit(0)\n"
+                + "    def test_c_fails(self):\n"
+                + "        self.fail('never runs')\n", encoding="utf-8")
+            result = subprocess.run(
+                [str(root / "scripts/lib/py"), str(root / "scripts/test_times/module_run.py"), str(folder),
+                 "test_early_end.py"],
+                cwd=root, env=direct_test_fixture_environment(root), capture_output=True, text=True,
+                timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("module_run.py: the test process ended before its tests finished", result.stderr)
+
     def test_each_parent_has_one_outcome_with_error_precedence(self) -> None:
         rows = self.outcomes.times["tests"]
         by_name = {row["test"]: row for row in rows}

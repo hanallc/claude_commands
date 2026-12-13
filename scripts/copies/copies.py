@@ -39,7 +39,7 @@ from urllib.parse import unquote, urlsplit
 
 from scripts.agents import worker_lifecycle
 from scripts.lib import (
-    build_folders, cancellation, conf, conf_reads, copy_record, file_lock, git_files, process_start,
+    build_folders, cancellation, conf, conf_reads, copy_record, file_lock, git_files, machines, process_start,
 )
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.command_locks import COMMAND_LOCKS as COMMAND_LOCKS
@@ -61,6 +61,7 @@ from scripts.production.staff import CopyOwner, RoleCopyOwner, StaffCopyOwner, S
 from scripts.lib.build_steps import (
     GATE_PRELAUNCH_REFUSED_STATUS, GATE_SCRIPTS,
     TYPE_CHECK_BRANCH, OtherCommand, StepJob, VerifyCommand, build_call_arguments, command_job, command_program,
+    current_command_job,
     parse_command_program, read_step_names, type_check_command, verify_command,
 )
 from scripts.lib.conf import UseConfiguredValue
@@ -79,7 +80,6 @@ LEGACY_WORKER_HOLD_REASON = "legacy crate worker"
 CLONE_STAGE = ".gate-clone"
 active_remote_leases: ContextVar[tuple[tuple[Path, str], ...]] = ContextVar("active_remote_leases", default=())
 PREPARED_GATE_FD = "BUILDLOG_PREPARED_GATE_FD"
-OUTSIDE_GATE_TARGETS_ONLY = "a gate outside the copy requires natedev or mac-linux"
 # A gate reads its placement from these. The gate takes them from its own first step.
 CALLER_PLACEMENT_VARIABLES = ("BUILDLOG_PLACEMENT_FILE", "BUILDLOG_PLACEMENT_EPISODE", "BUILDLOG_PLACEMENT_SIDECAR")
 # copies.py run and a first step export these to their command. A gate that sees them routes
@@ -2071,10 +2071,18 @@ except SystemExit as error:
 """
 
 
-def launches_copy_gate(command: Sequence[str]) -> bool:
-    """Check that a copy run starts the copy's own gate script, the one launch that takes the prepared handoff."""
+def rebase_gate_launcher(command: Sequence[str]) -> Sequence[str]:
+    """Use the prepared checkout's gate in place of an installed gate."""
     program = parse_command_program(command, keep_path=True)
-    return not isinstance(program, OtherCommand) and Path(program[0]) in (Path(GATE_SCRIPT), Path("{tree}") / GATE_SCRIPT)
+    if isinstance(program, OtherCommand):
+        return command
+    script, arguments = program
+    if not {"--tests-only", "--affected", "--types-only"}.intersection(arguments):
+        return command
+    path = Path(script)
+    if not path.is_absolute() or path.parts[-3:] != Path(GATE_SCRIPT).parts or path.resolve() != path:
+        return command
+    return (*command[:len(command) - len(arguments) - 1], GATE_SCRIPT, *arguments)
 
 
 def gate_command_source_check(command: Sequence[str], *,
@@ -2150,7 +2158,7 @@ def _command_copy(
     from scripts.build_queue import admission_client, admission_records, first_step
     from scripts.build_targets.gate_targets import uses_parent_reservation
 
-    job = command_job(command)
+    job = current_command_job(command)
     label = step or (job.step if isinstance(job, StepJob) else "")
     named = gate_targets is not None and bool(gate_targets.names)
     try:
@@ -4515,7 +4523,7 @@ def absolute_gate_outputs(environment: Mapping[str, str]) -> tuple[Path, ...]:
 
 def take_prepared_gate_handoff() -> bool:
     """Consume the pipe token passed to the prepared gate."""
-    # The pipe skips placement. Only the queue can confirm an AWS assignment.
+    # The pipe binds the checkout handoff to the child. The gate checks placement separately.
     try:
         reader = int(os.environ.pop(PREPARED_GATE_FD, "0"))
         if reader < 3 or not stat.S_ISFIFO(os.fstat(reader).st_mode):
@@ -4582,6 +4590,7 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
     from scripts.build_queue import first_step
 
     assignments = assignments or {}
+    command = rebase_gate_launcher(command)
     program = parse_command_program(command)
     if not isinstance(program, OtherCommand) and program[0] in GATE_SCRIPTS:
         arguments = program[1]
@@ -4652,15 +4661,19 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
             source_arguments = [part.replace("{tree}", str(source)) for part in command]
             with gate_target_environment(assignments):
                 targets = first_step.gate_targets(source_arguments, source, args.targets)
-                if targets.names and not launches_copy_gate(command):
-                    # Only the copy's own gate script takes the prepared handoff, so another gate cannot take AWS.
+                if targets.names and not first_step.canonical_gate_command(source_arguments, source):
                     from scripts.build_targets.gate_targets import aws_first_holds
 
                     direct = first_step.direct_gate_targets(targets.names)
                     scalers = [name for name in targets.names if name not in direct]
+                    try:
+                        local = next((host.alias for host in machines.workstations() if host.platform == "linux"), "Linux")
+                    except conf.Unusable:
+                        local = "Linux"
+                    reason = f"a gate outside the copy requires {local} or mac-linux"
                     if not direct or (scalers and aws_first_holds(conf.read("build_targets"), targets, scalers)):
-                        raise CopyError(OUTSIDE_GATE_TARGETS_ONLY.capitalize())
-                    targets = targets.restrict(direct, OUTSIDE_GATE_TARGETS_ONLY)
+                        raise CopyError(reason.capitalize())
+                    targets = targets.restrict(direct, reason)
             prepared = scope.enter_context(_command_copy(owner, source, policy, command, merge=merge,
                                                          gate_targets=targets, check_source=check_source,
                                                          replaces=replaces, release_source=release_source,

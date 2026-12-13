@@ -134,6 +134,17 @@ class GateDispatchJournal:
     def lock(self, *, wait: bool = True) -> AbstractContextManager[LockResult]:
         return exclusive(self.path.with_suffix('.lock'), wait=wait)
 
+    def remove(self) -> bool:
+        """Remove the journal and its lock file of a closed dispatch; False while another process holds the lock."""
+        lock_path = self.path.with_suffix('.lock')
+        with self.lock(wait=False) as access:
+            if access is LockResult.BUSY:
+                return False
+            self.path.unlink(missing_ok=True)
+            # exclusive() opens the path again when its holder removed the file, so the lock stays safe.
+            lock_path.unlink(missing_ok=True)
+        return True
+
     def register(self, claim: placement.ProviderClaimReference, holder: placement.ClaimHolderIdentity,
                  folder: Path) -> None:
         """Persist a service folder before the service can start."""
@@ -143,7 +154,11 @@ class GateDispatchJournal:
                 write_text_atomic(self.path, _gate_dispatch_text(replace(record, folders=(*record.folders, folder))))
 
     def previous_dispatch_closed(self, binding: GateDispatchBinding) -> bool:
-        record = self.read()
+        try:
+            record = self.read()
+        except FileNotFoundError:
+            # The queue removes a journal only after it forgets the closed episode.
+            return True
         if record.binding != binding:
             raise LedgerUnavailable('The saved AWS request names a different dispatch')
         if record.state == "prelaunch":

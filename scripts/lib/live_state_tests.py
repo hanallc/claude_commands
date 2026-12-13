@@ -99,6 +99,11 @@ def kept_sites(path: str, access: Access, effect: Effect, reason: str,
 
 
 KEPT_PLACES: tuple[KeptPlace, ...] = (
+    *kept_sites("scripts/agents/test_detached_wait.py", Access.PROCESS, Effect.READ,
+                "Read only the children of the fixture waiter whose PID start returned.", (
+        ("test_the_waiter_keeps_only_the_command_and_finishes_without_a_staff_row",
+         'return Path(f"/proc/{pid}/task/{pid}/children").read_text().split()'),
+    )),
     *kept_sites("scripts/agents/test_shutdown.py", Access.CONFIG, Effect.READ,
                 "Read the shutdown fixture’s production settings.", (
         ("test_stop_selects_the_producer_process_with_duplicate_or_unreported_panes",
@@ -153,6 +158,8 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
         ("test_nested_reserved_step_refuses_before_it_can_wait",
          'pid = os.getppid()'),
         ("test_reservation_pending_release_does_not_skip_admission",
+         'pid = os.getppid()'),
+        ("test_in_reservation_needs_the_scope_that_the_sidecar_names",
          'pid = os.getppid()'),
     )),
     *kept_sites("scripts/build_queue/test_admission_service.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
