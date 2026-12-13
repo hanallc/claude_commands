@@ -46,7 +46,8 @@ from scripts.lib import cargo_target_config
 from scripts.lib import file_lock
 from scripts.message import send_budget, session_send
 from scripts.message.session_send_test_support import forbid_real_sender
-from scripts.lib import atomic_file, build_folders, conf, copy_record, finished_output, process_group, removal_guard, waits
+from scripts.lib import (atomic_file, build_folders, conf, copy_record, finished_output, process_group, removal_guard,
+                         target_leftovers, waits)
 from scripts.lib.cargo_output import CargoOutputRoots
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
 from scripts.lib.process_start import Gone, ProcessStart, Started, proc_table_start
@@ -9997,6 +9998,36 @@ class HandCheckTests(unittest.TestCase):
     def test_a_relative_path_is_refused(self) -> None:
         with redirect_stderr(io.StringIO()):
             self.assertEqual(sweep.main(["hand-check", "build/hana"]), 2)
+
+    def test_a_kept_target_lists_its_leftover_parts(self) -> None:
+        part = target_leftovers.Leftover(Path("/build/hana/x/y/debug/deps"), target_leftovers.Kind.OLD_LAYOUT, 2 * GIB)
+        printed = io.StringIO()
+        with (mock.patch.object(finished_output, "hand_removal_use", return_value="the worktree still exists"),
+              mock.patch.object(target_leftovers, "leftovers", return_value=(part,)),
+              mock.patch.object(os.path, "realpath", side_effect=str), redirect_stdout(printed)):
+            status = sweep.main(["hand-check", "/build/hana/x/y"])
+        self.assertEqual(status, 1)
+        self.assertIn(f"part /build/hana/x/y/debug/deps: {part.kind.value}, 2.0 GiB\n", printed.getvalue())
+
+    def test_a_listed_part_of_a_live_worktree_may_go(self) -> None:
+        path = Path("/build/hana/x/y/debug/deps")
+        part = target_leftovers.Leftover(path, target_leftovers.Kind.OLD_LAYOUT, GIB)
+        printed = io.StringIO()
+        with (mock.patch.object(finished_output, "output_folder_use", return_value=""),
+              mock.patch.object(target_leftovers, "typed_leftover", return_value=part),
+              mock.patch.object(os.path, "realpath", side_effect=str), redirect_stdout(printed)):
+            status = sweep.main(["hand-check", str(path)])
+        self.assertEqual(status, 0)
+        self.assertTrue(printed.getvalue().startswith(f"may remove {path}: kind 1"))
+
+    def test_a_part_in_a_busy_folder_stays(self) -> None:
+        printed = io.StringIO()
+        with (mock.patch.object(finished_output, "output_folder_use", return_value="pid 7 works in /build/hana/x/y"),
+              mock.patch.object(os.path, "realpath", side_effect=str), redirect_stdout(printed)):
+            status = sweep.main(["hand-check", "/build/hana/x/y/debug/.fingerprint"])
+        self.assertEqual(status, 1)
+        self.assertEqual(printed.getvalue(),
+                         "keep /build/hana/x/y/debug/.fingerprint: pid 7 works in /build/hana/x/y\n")
 
 
 if __name__ == "__main__":

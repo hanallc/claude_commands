@@ -1029,6 +1029,18 @@ def hand_removal_use(path: Path) -> str:
     return result.reason if isinstance(result, removal_guard.Kept) else ""
 
 
+def output_folder_use(path: Path) -> str:
+    """Give the reason that the build folder around one path is in use. The worktree can still exist."""
+    try:
+        guard = removal_guard.read()
+        found = _containing_form(path, guard.root.resolve())
+        if found is None:
+            return "the path is in no build folder form"
+        return form_folder_use(found[0], guard)
+    except (OSError, removal_guard.Refused, ValueError, conf.Unusable) as error:
+        return removal_guard.single_line(error)
+
+
 @dataclass(frozen=True)
 class FinishedNumberedCopy:
     """A numbered copy selected for the guarded removal check."""
