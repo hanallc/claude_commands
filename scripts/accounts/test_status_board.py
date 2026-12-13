@@ -161,21 +161,26 @@ class StatusBoardTests(unittest.TestCase):
             self.assertIsInstance(result.first_next_moves, accounts.NextMovesUnavailable)
 
     def test_tones_mark_access_and_low_quota(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"),
+                                 "accounts_quota_warning_percent=10\naccounts_quota_urgent_percent=5\n")
         rows = {text(line["cells"]["label"]): line for line in accounts.status_board(fixture())["rows"]}
         self.assertEqual({label: line["cells"]["dot"][0]["tone"] for label, line in rows.items() if line["cells"]["dot"]},
                          {"aLpha": "success", "beta": "error", "Charlie": "success", "Delta": "success", "Echo": "error",
                           "Foxtrot": "success", "Gamma": "success"})
         self.assertEqual({label: line["cells"]["left"][0]["tone"] for label, line in rows.items() if line["cells"]["left"]},
-                         {"aLpha": "success", "beta": "warning", "Charlie": "error", "Delta": "success", "Echo": "default",
+                         {"aLpha": "success", "beta": "warning", "Charlie": "warning", "Delta": "success", "Echo": "default",
                           "Foxtrot": "success", "Gamma": "success"})
         self.assertEqual(rows["total"]["cells"]["label"], [accounts.BoardSpan(text="total", tone="default", kind="bold")])
 
     def test_quota_boundaries_color_the_left_cell_and_keep_the_dot(self) -> None:
-        rows = tuple(row(f"Level {value:02}", ("workers",), (counts(0, 0, 0, 0),), value, None, None) for value in (9, 10, 24, 25))
+        _ = write_config_fixture(conf.path("review_links"),
+                                 "accounts_quota_warning_percent=12\naccounts_quota_urgent_percent=7\n")
+        rows = tuple(row(f"Level {value:02}", ("workers",), (counts(0, 0, 0, 0),), value, None, None)
+                     for value in (6, 7, 12, 24, 25))
         board = accounts.status_board(accounts.StatusReading(rows, (), (), ZONE, NOW))
         cells = [line["cells"] for line in board["rows"][:-1]]
         self.assertEqual([(text(cell["left"]), cell["left"][0]["tone"]) for cell in cells],
-                         [("9%", "error"), ("10%", "warning"), ("24%", "warning"), ("25%", "success")])
+                         [("6%", "error"), ("7%", "warning"), ("12%", "warning"), ("24%", "warning"), ("25%", "success")])
         self.assertEqual({cell["dot"][0]["tone"] for cell in cells}, {"success"})
 
     def test_reset_text_is_the_clock_the_weekday_or_the_date_in_the_zone(self) -> None:
