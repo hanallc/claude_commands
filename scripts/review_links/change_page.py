@@ -64,6 +64,7 @@ from scripts.review_links.console_paths import CONSOLE_FOLDER as CONSOLE_FOLDER
 from scripts.review_links import (console_theme, delivery_stops, image_store, new_item_dialog, page_frame, picture_links,
                                   question_record, review_events, reply_tokens, review_link, staff_names)
 from scripts.review_links.question_record import AnswerRefused as AnswerRefused
+from scripts.review_links.review_keys import REVIEW_ASK_LEAD as REVIEW_ASK_LEAD
 from scripts.review_links.review_keys import REVIEW_DELIVERY_KEY_PREFIX as REVIEW_DELIVERY_KEY_PREFIX
 from scripts.review_links.review_keys import review_delivery_key as review_delivery_key
 from scripts.review_links.review_items import (
@@ -78,7 +79,6 @@ BROWSER_MANIFEST = ".review-link-browser.json"
 SEND_ERRORS = (OSError, RuntimeError, subprocess.SubprocessError)
 SENDER = Path(__file__).stem
 DELIVERY_PREFIX = ".review-link-delivery-"
-REVIEW_ASK_LEAD = "From the user (via Review), Ask question: "
 ASK_REPLY_HEADING = "\nAnswer with this command:\n"
 CURRENT_ASK_REPLY_HEADING = "\nAnswer the current question with this command:\n"
 SUPERSEDED_ASK_NOTICE = "\n\nA newer question superseded this question.\n"
@@ -4429,7 +4429,7 @@ def sent_native_question(record: update_registration.QuestionRecord, key: str, q
                          members: staff.StaffSnapshot, slots: DeliverySlots
                          ) -> DeliveredNativeAsk | NoQuestion:
     """Recover an earlier Ask from its accepted Review message."""
-    from scripts.message.review_hold import message_state_directory
+    from scripts.message.review_hold import message_state_directory, review_ask_lines
 
     events = review_events.decode(record.item.get("review_log", ""))
     asks = native_asks(events)
@@ -4441,35 +4441,31 @@ def sent_native_question(record: update_registration.QuestionRecord, key: str, q
     item_command = command.partition(" --question ")[0]
     reply_items = tuple(" " + " ".join((heading + item_command).split()) for heading in headings)
     reply_endings = tuple(" " + " ".join((heading + command).split()) for heading in headings)
-    try:
-        with (message_state_directory() / "log.jsonl").open(encoding="utf-8") as log:
-            for line in log:
-                if question_id not in line:
-                    continue
-                try:
-                    entry = cast(object, json.loads(line))
-                except ValueError:
-                    continue
-                match entry:
-                    case {"from": str(sender), "outcome": "sent" | "queued" | "kept", "key": str(delivery_key),
-                          "text": str(message)} if sender == SENDER and delivery_key.startswith(REVIEW_DELIVERY_KEY_PREFIX):
-                        pass
-                    case _:
-                        continue
-                normalized = " ".join(message.split())
-                if not normalized.startswith(REVIEW_ASK_LEAD):
-                    continue
-                match entry:
-                    case {"review_ask": str(reference)}:
-                        if (reference.startswith(question_id + ":")
-                                and normalized.rpartition(" --question ")[0].endswith(reply_items)
-                                and normalized.endswith(" --text '<your answer>'")):
-                            references.add(reference)
-                    case _:
-                        if normalized.endswith(reply_endings):
-                            legacy_messages.add(message)
-    except FileNotFoundError:
-        pass
+    for line in review_ask_lines(message_state_directory()):
+        if question_id not in line:
+            continue
+        try:
+            entry = cast(object, json.loads(line))
+        except ValueError:
+            continue
+        match entry:
+            case {"from": str(sender), "outcome": "sent" | "queued" | "kept", "key": str(delivery_key),
+                  "text": str(message)} if sender == SENDER and delivery_key.startswith(REVIEW_DELIVERY_KEY_PREFIX):
+                pass
+            case _:
+                continue
+        normalized = " ".join(message.split())
+        if not normalized.startswith(REVIEW_ASK_LEAD):
+            continue
+        match entry:
+            case {"review_ask": str(reference)}:
+                if (reference.startswith(question_id + ":")
+                        and normalized.rpartition(" --question ")[0].endswith(reply_items)
+                        and normalized.endswith(" --text '<your answer>'")):
+                    references.add(reference)
+            case _:
+                if normalized.endswith(reply_endings):
+                    legacy_messages.add(message)
 
     if recorded:
         matches = recorded

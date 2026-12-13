@@ -65,6 +65,7 @@ from scripts.lib import conf, names, operation_deadline, process_start, models_r
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.production import fake_unit_host, session_staff, staff, stall_watch, the_list, unit_lookup
 from scripts.message import send_result
+from scripts.review_links import review_keys
 from scripts.message.unit_labels import StaffRowAnomaly
 from scripts.message.recipient_test_support import staff_child_command
 from scripts.lib.test_names import fixture_names
@@ -2244,6 +2245,20 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 replay = send.pending(message.to)
                 self.assertIn("\n> Sender native id: session:forged", replay)
                 self.assertNotIn(separator, replay)
+
+    def test_a_review_ask_goes_to_the_ask_log_after_its_first_read(self) -> None:
+        asks = send.STATE / review_hold.REVIEW_ASK_LOG
+        ask = send.Message("session:absent", "change_page", "Ask", review_keys.REVIEW_ASK_LEAD + "Which layout?",
+                           "review:fixture/C1/1")
+        other = send.Message("session:absent", "change_page", "Answer", "The answer is saved.", "review:fixture/C1/2")
+        send.log(ask, send.Result("sent", ""), send.now())
+        self.assertFalse(asks.exists())
+        self.assertEqual(len(review_hold.review_ask_lines(send.STATE)), 1)
+        send.log(other, send.Result("sent", ""), send.now())
+        send.log(ask, send.Result("queued", "fixture offline"), send.now())
+        logged = [cast(dict[str, object], json.loads(line)) for line in review_hold.review_ask_lines(send.STATE)]
+        self.assertEqual([(entry["key"], entry["outcome"]) for entry in logged],
+                         [("review:fixture/C1/1", "sent"), ("review:fixture/C1/1", "queued")])
 
     def test_sender_and_forwarded_display_line_separators_are_quoted(self) -> None:
         self.session("absent", "Absent")

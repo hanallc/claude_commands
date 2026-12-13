@@ -51,7 +51,7 @@ from scripts.production import change_routing, change_review, delivery_state, fo
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, production_staff_record
 from scripts.feature_log import feature_log
-from scripts.review_links import change_browser, change_page, serve, image_store, page_frame, review_events, review_link
+from scripts.review_links import change_browser, change_page, serve, image_store, page_frame, review_events, review_keys, review_link
 from scripts.review_links import answer_sources, list_page
 from scripts.review_links import new_item_dialog, question_path, question_record, reply_tokens, review_actions, review_items, review_page, review_submissions
 from scripts.review_links.server_test_support import started_review_server
@@ -721,8 +721,11 @@ class ChangePageTests(unittest.TestCase):
                  "time": datetime.now().astimezone().isoformat()}
         if reference:
             entry["review_ask"] = reference
-        with path.open("a", encoding="utf-8") as log:
-            _ = log.write(json.dumps(entry) + "\n")
+        # send.py adds a Review Ask to the Ask log once the first read has made that log.
+        for log_path in (path, path.with_name(review_hold.REVIEW_ASK_LOG)):
+            if log_path == path or log_path.exists() and review_keys.is_review_ask(key, message):
+                with log_path.open("a", encoding="utf-8") as log:
+                    _ = log.write(json.dumps(entry) + "\n")
 
     def test_answer_question_saves_three_replies_when_the_first_arrives_last(self) -> None:
         key = self.file_user_question()
@@ -858,6 +861,55 @@ class ChangePageTests(unittest.TestCase):
         logged = cast(dict[str, object], json.loads((state / "log.jsonl").read_text().splitlines()[-1]))
         self.assertEqual(logged.get("review_ask", ""), reference if record_reference else "")
         return question.question_id, delivery
+
+    def test_an_answer_reads_the_ask_log_and_not_the_whole_message_log(self) -> None:
+        key = self.file_user_question()
+        status = change_page.DeliveryStatus(self.root)
+        members = staff.snapshot()
+
+        def question_item() -> review_items.ReviewItem:
+            item, = review_items.read(self.root, members=members, reply_target=key)
+            return review_items.read_current(self.root, item, members)
+
+        item = question_item()
+        assert isinstance(item.source, review_items.QuestionSource)
+        answer_sources.file_saved_question(item.source.record, members)
+        target = review_actions.studio_question_target(question_item())
+
+        def ask(prompt: str) -> str:
+            item = question_item()
+            assert isinstance(item.source, review_items.QuestionSource)
+            record = item.source.record
+            route = change_browser.question_route(record, members)
+            delivery, _ = review_actions.studio_question_action(
+                item, record, "question", prompt, status, route, target, verify_revision=question_item)
+            change_page.deliver(delivery, status)
+            page = review_actions.delivery_page(item, status)
+            current = status.slots(page, page.rows[0]).question
+            assert isinstance(current, change_page.OpenQuestion)
+            self.log_sent_question(delivery, delivery.message)
+            return current.question_id
+
+        state = self.temporary / "state/message"
+        first = ask("Which layout is ready?")
+        with patch.object(review, "review_question", return_value=review.QuestionAccepted("The wide layout.")):
+            self.assertTrue(change_page.answer_item(key, "The wide layout.", first, status))
+        self.assertTrue((state / review_hold.REVIEW_ASK_LOG).exists())
+
+        second = ask("Who checked it?")
+        log = state / "log.jsonl"
+        read = Path.open
+
+        def forbid_log(path: Path, *args: object, **kwargs: object) -> object:
+            self.assertNotEqual(path, log, "the answer opened the whole message log")
+            return cast(Callable[..., object], read)(path, *args, **kwargs)
+
+        with (patch.object(Path, "open", forbid_log),
+              patch.object(review, "review_question", return_value=review.QuestionAccepted("Bob checked it."))):
+            self.assertTrue(change_page.answer_item(key, "Bob checked it.", second, status))
+        page = review_actions.delivery_page(question_item(), status)
+        self.assertEqual(status.slots(page, page.rows[0]).question,
+                         change_page.AnsweredQuestion(second, "Who checked it?", "Bob checked it."))
 
     def test_review_late_reply_preserves_the_ask_line_that_starts_with_for(self) -> None:
         owner = staff.snapshot().by_id(self.showrunner_id)

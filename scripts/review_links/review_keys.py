@@ -9,6 +9,12 @@ from pathlib import Path
 CHANGE_LIST_PREFIX = "change-review - "
 CHANGE_ROW = re.compile(r"^\| C(\d+) \|", re.MULTILINE)
 REVIEW_DELIVERY_KEY_PREFIX = "review:"
+REVIEW_ASK_LEAD = "From the user (via Review), Ask question: "
+
+
+def is_review_ask(key: str, text: str) -> bool:
+    """Identify a Review Ask message by its delivery key and first words."""
+    return key.startswith(REVIEW_DELIVERY_KEY_PREFIX) and " ".join(text.split()).startswith(REVIEW_ASK_LEAD)
 
 
 def split_row_key(key: str) -> tuple[str, str] | None:
