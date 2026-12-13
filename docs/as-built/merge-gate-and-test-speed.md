@@ -1304,6 +1304,9 @@ A group skips checkpoints with live bump claims.
 A merge run for one destination claims the first eligible rows of its own destination and branch.
 A row of another destination ahead of them holds none of them.
 A claim waits only for an unfinished group of its own destination and branch.
+`add` sends an urgent "merge line" notice to the merge unit that serves the destination of the row.
+When a group ends, each other merge unit with free rows gets the same notice. The unit of the ended group gets none.
+The calling merge unit gets no notice. A failed notice prints one line and does not stop the change.
 Before it takes the queue lock, the queue fetches each unit branch whose commit the merge checkout lacks.
 Each fetch has the configured git step deadline. A failed fetch refuses only that row.
 `add` resolves the List items of a checkpoint row once, the way the merge does, and saves them on the row as `items`.

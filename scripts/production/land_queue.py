@@ -1214,6 +1214,77 @@ def release_group(group_id: str, *, refused: bool = False) -> None:
             group = group.close()
         groups[group_id] = group
         _release_finished_groups(items, groups)
+        ended = groups[group_id].step is merge_group_record.Step.DONE
+        waiting = {_target(row)[0] for row in items if _ready(row)}
+    if ended:
+        # The run of this group tells its own merge unit; the other merge units hear only from this notice.
+        wake_merge_units(waiting, f"group {group_id} ended", skip=group.pinned.production)
+
+
+def wake_merge_units(destinations: Collection[str], reason: str, *, skip: str = "") -> None:
+    """Tell each merge unit that serves a destination with waiting rows to claim them.
+
+    Without this notice, a row added during another group, or rows freed at the end of another unit's group,
+    wait until someone messages the merge unit (sdlc, Dec 13). The merge unit of skip, and a merge unit that
+    makes the change itself, get no notice.
+    With no staff record there is no merge unit to tell. A failure prints one line and never stops the queue change.
+    """
+    unreadable = (CheckpointRefusal, OSError, ValueError, LookupError, staff.StaffRefused)
+    try:
+        record = staff.snapshot()
+    except staff.StaffAbsent:
+        return
+    except unreadable as error:
+        print(f"land_queue: no merge wake: {error}", file=sys.stderr)
+        return
+
+    served: dict[staff.StaffId, list[str]] = {}
+    identity = staff.caller_identity()
+    caller = record.by_current_session(identity) if identity else None
+    with staff.supplied_snapshot(record):
+        try:
+            skipped = merge_unit_of(skip, record) if skip else None
+        except unreadable:
+            skipped = None
+        for destination in sorted(name for name in destinations if name and name != skip):
+            try:
+                unit = merge_unit_of(destination, record)
+            except unreadable as error:
+                print(f"land_queue: no merge wake for {destination}: {error}", file=sys.stderr)
+                continue
+            if unit is not None and unit.id not in {skipped.id if skipped else None, caller.id if caller else None}:
+                served.setdefault(unit.id, []).append(destination)
+    for member, waiting in served.items():
+        send_merge_wake(member, f"merge line: {reason}. Rows wait for {', '.join(waiting)}. "
+                        + "If no group of yours runs, run take-bump, then claim-group.")
+
+
+def merge_unit_of(destination: str, record: staff.StaffSnapshot) -> staff.StaffRow | None:
+    """Find the merge unit that serves the production of a destination."""
+    from scripts.production.production_doc import read_production
+
+    return staff.serving_merge_unit(read_production(destination, record).owner.id)
+
+
+def send_merge_wake(member: staff.StaffId, text: str) -> None:
+    """Send one urgent merge wake to the fixed staff id. Print a failure and continue.
+
+    The key collapses an unread earlier wake to the same unit, so repeats do not pile up.
+    """
+    import subprocess
+
+    from scripts.lib.process_failure import failure_detail
+    from scripts.message import session_send
+
+    try:
+        command = [*session_send.session_send_argv(member, urgent=True, sender="land_queue"),
+                   "--key", f"merge-line-{member}"]
+        result = subprocess.run(command, input=text, capture_output=True, text=True, check=False)
+    except OSError as error:
+        print(f"land_queue: merge wake for {member} failed: {error}", file=sys.stderr)
+        return
+    if result.returncode:
+        print(f"land_queue: merge wake for {member} failed: {failure_detail(result)}", file=sys.stderr)
 
 
 def hold_group_descendant(group: merge_group_record.GroupRecord, member: BatchCommit, ancestor: str) -> None:
@@ -1574,6 +1645,7 @@ def main(argv: list[str] | None = None) -> int:
                 add(args.label, batch=args.batch, commits=args.commit or [], first=args.first, before=args.before,
                     item=args.item, invocation=args.invocation, destination=args.destination, branch=args.branch,
                     policy=args.policy, bump=args.bump, replace=args.replace, approved_by=args.approved_by)
+                wake_merge_units({args.destination}, f"row {args.label} added")
             case "approve":
                 if args.commit is None or len(args.commit) != 1:
                     raise Refusal("Give one commit to approve.")
