@@ -9,7 +9,7 @@ from collections import Counter, deque
 from collections.abc import Collection, Generator, Iterable, Mapping, Sequence
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager, nullcontext
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 import errno
 import hashlib
 import heapq
@@ -2129,12 +2129,23 @@ class MacDiskShortage:
     reading: MacDiskReading | NoMacDiskReading = NoMacDiskReading()
 
 
+PROBE_UNREACHABLE = "unreachable"
+
+
+@dataclass
+class ProbeCall:
+    """One probe call on its own thread. Only that thread writes the answer."""
+
+    done: threading.Event = field(default_factory=threading.Event)
+    answer: placement.HostEvidence | Exception | None = None
+
+
 class HostEvidenceWorker:
     """One target reader publishes evidence without blocking the service loop."""
 
     def __init__(self, key: placement.HostEvidenceKey,
                  probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence],
-                 clock: Clock, wake: int, interval: float, *,
+                 clock: Clock, wake: int, interval: float, *, timeout: float,
                  launch_gate: offload.CaptureLaunchGate | None = None) -> None:
         self.key: placement.HostEvidenceKey = key
         self.probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence] = probe
@@ -2149,6 +2160,9 @@ class HostEvidenceWorker:
         self.dispatch_observations: dict[str, DispatchEvidence] = {}
         self.due: dict[placement.HostEvidenceKey, float] = {key: 0.0}
         self.subscriptions: dict[placement.HostEvidenceKey, object] = {key: object()}
+        # The probe time limit of each key; a call that passes it plus one pass gives an unreachable reading.
+        self.timeouts: dict[placement.HostEvidenceKey, float] = {key: timeout}
+        self.probe_call: ProbeCall | None = None
         self.refresh_generation: int = 0
         self.stopped: threading.Event = threading.Event()
         self.requested: threading.Event = threading.Event()
@@ -2254,8 +2268,9 @@ class HostEvidenceWorker:
             _ = self.dispatch_probes.pop(attempt_key, None)
             _ = self.dispatch_observations.pop(attempt_key, None)
 
-    def request(self, key: placement.HostEvidenceKey) -> None:
+    def request(self, key: placement.HostEvidenceKey, timeout: float) -> None:
         with self.lock:
+            self.timeouts[key] = timeout
             if key in self.due:
                 return
             self.due[key] = 0.0
@@ -2284,6 +2299,7 @@ class HostEvidenceWorker:
         with self.lock:
             _ = self.due.pop(key, None)
             _ = self.subscriptions.pop(key, None)
+            _ = self.timeouts.pop(key, None)
             _ = self.observations.pop(key, None)
             for attempt, probe in tuple(self.dispatch_probes.items()):
                 if probe.key == key:
@@ -2351,8 +2367,7 @@ class HostEvidenceWorker:
         observed_at = self.clock.now()
         observed_monotonic = self.clock.monotonic()
         try:
-            with self.probe_controller.own_captures() if self.probe_controller is not None else nullcontext():
-                evidence = self.probe(key)
+            evidence = self._call_probe(key)
             if evidence.key != key:
                 raise ValueError("provider evidence has a different policy key")
             if isinstance(evidence, placement.FreshHostEvidence):
@@ -2422,6 +2437,43 @@ class HostEvidenceWorker:
         self.requested.set()
         if self.probe_controller is not None:
             self.probe_controller.close_captures()
+
+    def _call_probe(self, key: placement.HostEvidenceKey) -> placement.HostEvidence:
+        """End each probe call at its time limit plus one pass with an unreachable reading.
+
+        The call runs on its own thread, which holds no worker lock and writes only its own ProbeCall.
+        A late answer is dropped. No second call starts while a late call still runs.
+        """
+        late = self.probe_call
+        if late is not None and not late.done.is_set():
+            return placement.HostEvidenceUnavailable(key, self.clock.now(), PROBE_UNREACHABLE)
+        with self.lock:
+            limit = self.interval + self.timeouts.get(key, 0.0)
+        call = ProbeCall()
+        self.probe_call = call
+        context = copy_context()
+        threading.Thread(target=context.run, args=(self._answer_probe, call, key),
+                         name="placement-evidence-call-" + key.destination.target, daemon=True).start()
+        if not call.done.wait(limit):
+            if self.probe_controller is not None:
+                # Stop the command that the late call waits on, so its thread can end.
+                self.probe_controller.stop()
+            return placement.HostEvidenceUnavailable(key, self.clock.now(), PROBE_UNREACHABLE)
+        answer = call.answer
+        if isinstance(answer, Exception):
+            raise answer
+        if answer is None:
+            raise ValueError("the probe call ended without an answer")
+        return answer
+
+    def _answer_probe(self, call: ProbeCall, key: placement.HostEvidenceKey) -> None:
+        try:
+            with self.probe_controller.own_captures() if self.probe_controller is not None else nullcontext():
+                call.answer = self.probe(key)
+        except Exception as error:
+            call.answer = error
+        finally:
+            call.done.set()
 
 
 def repeated_refusal(previous: placement.HostEvidence | None, evidence: placement.HostEvidence) -> bool:
@@ -7043,10 +7095,10 @@ class AdmissionServer:
                 reader = self.host_targets.get(target)
                 if reader is None:
                     reader = HostEvidenceWorker(key, lambda current: self.host_probe(current), self.clock,
-                        self.reading_events, interval, launch_gate=self.capture_launch_gate)
+                        self.reading_events, interval, timeout=timeout, launch_gate=self.capture_launch_gate)
                     self.host_targets[target] = reader
                 else:
-                    reader.request(key)
+                    reader.request(key, timeout)
             self.host_readers[key] = HostEvidenceReader(key, reader, timeout)
             if previous is not None:
                 reader.seed_cached_evidence(previous)
