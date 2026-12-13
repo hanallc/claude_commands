@@ -226,6 +226,13 @@ class StepRetryPermissionTests(unittest.TestCase):
                         request = replace(request, constraints=constraints, route=target_config.step_route(
                             local=False, mac_only=False, target="", writes_tree=writes_tree == "1",
                             local_reason="requires local files" if local_only == "1" else ""))
+                        # verify.sh --local-only asks for the local machine; --writes-tree sends the tree-write fact (List 2760).
+                        if local_only == "1":
+                            request = replace(request, identity=replace(
+                                request.identity, asked=wire.AskedMachines(("natedev",))))
+                        if writes_tree == "1":
+                            request = replace(request, identity=replace(request.identity, facts=("tree-write",)),
+                                constraints=replace(request.constraints, command=("cargo", "clippy", "--fix")))
                         reasons = dict(ordered)
                         for candidate in constraints.candidates:
                             if candidate.destination.provider == "local":

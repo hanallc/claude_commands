@@ -14,6 +14,7 @@ from collections.abc import Iterator
 from datetime import UTC, datetime
 from dataclasses import dataclass
 from enum import Enum
+from functools import lru_cache
 from hashlib import file_digest, sha256
 from pathlib import Path
 from typing import NotRequired, TypedDict, cast
@@ -54,6 +55,12 @@ class ImageHeading(TypedDict):
     look_for: list[str]
 
 
+class ImageReviewBrief(TypedDict, total=False):
+    purpose: str
+    changes: str
+    decision: str
+
+
 class SequenceImage(TypedDict):
     file: str
     name: str
@@ -62,6 +69,7 @@ class SequenceImage(TypedDict):
 class ImageRecord(ImageReference, ImageHeading):
     file: str
     subject: str
+    review_brief: NotRequired[ImageReviewBrief]
     # A pair keeps its second image in file and its first image here.
     before: NotRequired[str]
     # A sequence keeps each image and its name in order; file names the first image for older services.
@@ -80,6 +88,7 @@ class ImageAnswer(TypedDict):
     owner_feedback: NotRequired[bool]
     pending: NotRequired[bool]
     waits: NotRequired[dict[str, HandoffWait]]
+    redirected: NotRequired[dict[str, str]]
 
 
 class ImageAnswers(ImageReference):
@@ -135,10 +144,14 @@ def is_removed(folder: Path) -> bool:
 
 
 def saved_answer_ids(directory: Path) -> Iterator[str]:
-    for path in sorted(directory.glob(f"{_ANSWERS_PREFIX}*.json")):
-        identity = path.stem.removeprefix(_ANSWERS_PREFIX)
-        if IDENTITY.fullmatch(identity) and not path.is_symlink():
-            yield identity
+    try:
+        with os.scandir(directory) as listing:
+            identities = [entry.name[len(_ANSWERS_PREFIX):-len(".json")] for entry in listing
+                          if entry.name.startswith(_ANSWERS_PREFIX) and entry.name.endswith(".json")
+                          and not entry.is_symlink()]
+    except FileNotFoundError:
+        return
+    yield from sorted(identity for identity in identities if IDENTITY.fullmatch(identity))
 
 
 def deleted_answer_ids(directory: Path) -> Iterator[str]:
@@ -166,6 +179,17 @@ def _image_heading(title: object, lines: object, identity: str) -> ImageHeading:
             or not all(isinstance(line, str) for line in cast(list[object], lines))):
         raise ValueError(f"{identity}: invalid image title or look-for points")
     return {"title": title, "look_for": cast(list[str], lines)}
+
+
+def _review_brief(value: object) -> ImageReviewBrief:
+    brief: ImageReviewBrief = {}
+    if isinstance(value, dict):
+        fields = cast(dict[str, object], value)
+        for key in ("purpose", "changes", "decision"):
+            answer = fields.get(key)
+            if isinstance(answer, str) and (answer := answer.strip()):
+                brief[key] = answer
+    return brief
 
 
 def read_answers(directory: Path, identity: str) -> ImageAnswers:
@@ -204,6 +228,13 @@ def read_answers(directory: Path, identity: str) -> ImageAnswers:
             saved["owner_feedback"] = True
         if fields.get("pending") is True:
             saved["pending"] = True
+        if "redirected" in fields:
+            redirected = fields["redirected"]
+            if not isinstance(redirected, dict) or not all(
+                    isinstance(recipient, str) and isinstance(reason, str)
+                    for recipient, reason in cast(dict[object, object], redirected).items()):
+                raise ValueError(f"{identity}: invalid image answer routes")
+            saved["redirected"] = cast(dict[str, str], redirected)
         if "waits" in fields:
             waits = fields["waits"]
             if not isinstance(waits, dict):
@@ -211,6 +242,20 @@ def read_answers(directory: Path, identity: str) -> ImageAnswers:
             saved["waits"] = {recipient: HandoffWait(wait) for recipient, wait in cast(dict[str, str], waits).items()}
         answers["attempts"][key] = saved
     return answers
+
+
+def read_page_answers(directory: Path, identity: str) -> ImageAnswers:
+    """Reuse the page's view of an unchanged answer file."""
+    info = _answers_path(directory, identity).stat(follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"{identity}: not a regular image answer record")
+    stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return _read_page_answers(directory, identity, stamp)
+
+
+@lru_cache(maxsize=2048)
+def _read_page_answers(directory: Path, identity: str, _stamp: tuple[int, ...]) -> ImageAnswers:
+    return read_answers(directory, identity)
 
 
 @dataclass(frozen=True)
@@ -224,6 +269,10 @@ class PictureUnavailable(Enum):
 
 class PictureRecordReadError(OSError):
     """An existing picture has an unreadable record."""
+
+    def __init__(self, folder: Path) -> None:
+        super().__init__(f"Cannot read the picture record in {folder}.")
+        self.identity: str = folder.name
 
 
 def picture_replacement_chain(directory: Path, identity: str) -> Iterator[str]:
@@ -247,12 +296,14 @@ def picture_link_destination(directory: Path, identity: str) -> LivePicture | Pi
             mode = folder.lstat().st_mode
         except FileNotFoundError:
             continue
+        except OSError as error:
+            raise PictureRecordReadError(folder) from error
         try:
             if not stat.S_ISDIR(mode):
                 raise ValueError("Expected a picture folder.")
             _ = read_record(folder)
-        except (OSError, ValueError, RecursionError) as error:
-            raise PictureRecordReadError(f"Cannot read the picture record in {folder}.") from error
+        except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
+            raise PictureRecordReadError(folder) from error
         return LivePicture(current)
     return PictureUnavailable.DELETED
 
@@ -303,6 +354,8 @@ def read_record(folder: Path) -> ImageRecord:
         raise ValueError(f"{folder.name}: invalid image record")
     record: ImageRecord = {**image_reference(fields, folder.name), "file": file, "subject": subject,
                            **_image_heading(title, fields.get("look_for", []), folder.name)}
+    if brief := _review_brief(fields.get("review_brief")):
+        record["review_brief"] = brief
     for key in ("before", "feedback_at"):
         value = fields.get(key)
         if value is not None and not isinstance(value, str):
@@ -381,7 +434,8 @@ class ImageQuestionStore:
 def register_file(image: Path, folder: Path, title: str = "", owner: str = "", subject: str = "",
                   *, look_for: tuple[str, ...] = (), before: Path | None = None, identity: str = "",
                   private: bool = False, list_item: str | None = None, list_keeper: str | None = None,
-                  sequence: tuple[tuple[Path, str], ...] = ()) -> ImageRecord:
+                  sequence: tuple[tuple[Path, str], ...] = (),
+                  review_brief: ImageReviewBrief | None = None) -> ImageRecord:
     """Publish one image, a pair or a sequence with one record and one atomic folder rename.
 
     A sequence names every image and its name in order, and image is its first image.
@@ -413,6 +467,8 @@ def register_file(image: Path, folder: Path, title: str = "", owner: str = "", s
         record: ImageRecord = {"id": identity, "file": files[sources[0 if sequence else -1][0]],
                                "title": title.strip(), "look_for": list(look_for), "owner": owner, "subject": subject,
                                "registered_at": datetime.now(UTC).isoformat(timespec="seconds")}
+        if brief := _review_brief(review_brief):
+            record["review_brief"] = brief
         if "before" in files:
             record["before"] = files["before"]
         if sequence:
@@ -540,7 +596,7 @@ def images_root(root: Path) -> Path:
 
 
 def records(root: Path, *, include_removed: bool = False,
-            unavailable: set[str] | None = None) -> list[ImageRecord]:
+            unavailable: set[str] | None = None, unreadable: set[str] | None = None) -> list[ImageRecord]:
     """Read registered images in order. Report unreadable records and skip them."""
     folder = images_root(root)
     found: list[ImageRecord] = []
@@ -562,6 +618,8 @@ def records(root: Path, *, include_removed: bool = False,
                     found.append(read_record(picture))
         except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
             print(f"review-links images: {error}", file=sys.stderr)
+            if unreadable is not None and not isinstance(error, FileNotFoundError):
+                unreadable.add(entry.name)
             if unavailable is not None:
                 unavailable.add(f'image {entry.name}')
     # A new image goes to the end, so the cards above it keep their places.

@@ -113,7 +113,7 @@ TEST_CONFIG_DEFAULTS = {
         "role_map_timeout_seconds=20\n"
         "login_peer_read_timeout_seconds=30\n"
         "codex_credit_accounts=none\n"
-        "no_worker_mode_fyi=morty dwight\n"
+        "no_worker_mode_fyi=no-worker-mode-notices\n"
         "no_worker_mode_on=Codex workers have no capacity. Send no assign. Do your current work yourself: write the code, run the tests and do the reviews directly. Keep to this rule until the workers-back notice arrives.\n"
         "no_worker_mode_off=Codex workers are up again. Use workers again. This notice ends no-worker mode.\n"
         "login_probe_directory=/tmp\n"
@@ -132,6 +132,7 @@ TEST_CONFIG_DEFAULTS = {
     "aws_target.conf": (
         "gpu_size_trial_preflight_timeout_s=30\n"
         "notification_timeout_s=30\n"
+        "notification_settings_read_attempts=3\n"
         "aws_timeout_s=30\n"
         "snapshot_notification_timeout_s=30\n"
         "deployment_timeout_s=30\n"
@@ -140,6 +141,7 @@ TEST_CONFIG_DEFAULTS = {
         "limit_action=drain\n"
         "accounting_zone=UTC\n"
         "cost_explorer_change_recipient=aws-cost-changes\n"
+        "cost_explorer_request_retries=1\n"
         "cost_explorer_tag_key=BuildTarget\n"
         "cost_explorer_tag_value=aws-build\n"
         "instance_type=m7a.4xlarge\n"
@@ -406,6 +408,9 @@ TEST_CONFIG_DEFAULTS = {
         "timeout_seconds=5.0\n"
         "queue_timeout_seconds=30\n"
         "agents_slice=app-agents.slice\n"
+        "# range: 0.5..\nagent_memory.high_gib=6\n"
+        "# range: 0.5..\nagent_memory.max_gib=10\n"
+        "# range: 0..\nagent_memory.swap_max_gib=2\n"
     ),
     "console.conf": (
         "page.accounts.label=Accounts\n"
@@ -794,7 +799,7 @@ TEST_CONFIG_DEFAULTS = {
         "token_expiry.hana_macos_runner_query.ends=2027-11-22\n"
         "mac_token.account=claude2\n"
         "mac_token.gpg_recipient=7E1AAF076B73678BCD8FB72C633FE655092420F1\n"
-        "always=96b016bf-87cf-4a19-af7a-77425852c2e2\n"
+        "always=quota-notices\n"
     ),
     "shutdown.conf": (
         "stop_grace_seconds=2\n"

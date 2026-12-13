@@ -117,10 +117,10 @@ threshold_percent=1
 # range: 0..
 stall_minutes=5
 faults_to=showrunner-faults
-always=director
+always=quota-notices
 """))
         _ = self.enterContext(patch.object(quota_alert, "STATE", self.root / "alerts.json"))
-        _ = self.enterContext(patch.object(quota_alert, "recipients", return_value=["director"]))
+        _ = self.enterContext(patch.object(quota_alert, "recipients", return_value=[quota_alert.QuotaRecipient("director")]))
         _ = self.enterContext(patch.object(quota_alert, "relay", side_effect=self.relay))
         _ = self.enterContext(patch.object(quota_alert, "tell_user", side_effect=self.push))
         _ = self.enterContext(patch.object(accounts, "_codex_live", side_effect=self.live_for_swap))

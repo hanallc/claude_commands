@@ -254,13 +254,41 @@ Both callers read the value when they use it.
 ## gate.conf
 
 `nightly_result_push=on` enables the gate's nightly pushes.
-The gate sends one result push if a failed daily type check on `main` stays unassigned through the assignment window.
-The gate can also send a push if a nightly run on `main` ends without a result.
+The gate sends `nightly.unassigned` if a daily type check failure on `main` stays unassigned through the assignment window.
+The push title is `Nightly check failed: no fix assigned`.
+The check must run in `claude-nightly.service` with `--nightly-report`.
+The gate sends `nightly.not_run` if a nightly run on `main` ends without a result.
 The gate reads the setting before it sends either push. Use `off` to disable both.
 `memory_stop_reruns=1` sets the reruns alone after a module exceeds `gate_memory_limit_gib` from `build_admission.conf`.
 The gate reads the retry count at use. It must be a whole number of at least zero.
-Each memory stop sends sdlc the module, peak, limit, gate, and next action.
+Each memory stop sends the module, peak, limit, gate, and next action to the `gate-alerts` duty holder.
+A gate that reaches its time limit sends its report to the run owner.
 An exhausted retry count fails the gate. A failed message does not change the result.
+
+## Staff duties for alerts
+
+Use `agents duty move DUTY --to STAFF` to change the holder.
+If the duty has no holder, the console owner in `console.conf` under `owner.default` receives the alert.
+The alert names the missing duty.
+
+| Duty | Alerts |
+| --- | --- |
+| `account-launch-warnings` | Accounts page launch warnings. |
+| `build-folder-sweep-alerts` | Build folders that need manual removal and failures in the nightly sweep. |
+| `gate-alerts` | Gate memory stops. |
+| `template-fix-notices` | Push templates that need a fix after failed review. |
+| `quota-notices` | Quota notices in addition to the notices to showrunners. |
+| `aws-gate-faults` | AWS gate faults and CPU gate image faults. |
+| `aws-cost-changes` | Billed Spot hours gaps, changes to settled costs, and the paid-read limit. |
+| `build-queue-alerts` | Queue outages, stall and space alerts, admission faults, and Mac queue repairs. |
+| `machine-outage-alerts` | Machine outages and memory stops. |
+| `disk-floor-alerts` | Disk floor, lock, folder walk, and sweep alerts. |
+| `no-worker-mode-notices` | Copies of no-worker mode notices for information only. |
+| `go-copies` | Copies of List Go messages. The ask target receives the main Go. |
+| `change-record-alerts` | Reserved for change record alerts. Checkpoint failures go to the unit that sent the checkpoint. |
+
+In `showrunners.conf`, `always=quota-notices` selects the duty for the standing quota recipient.
+In `accounts.conf`, `no_worker_mode_fyi=no-worker-mode-notices` selects the duty for each no-worker mode copy.
 
 ## behavior_check.conf
 
@@ -503,8 +531,9 @@ The installed account file supplies these settings:
 - Limits: `daily_limit_usd`, `monthly_limit_usd`, `limit_action`, and `accounting_zone`.
 - Estimates: `fallback_usd_per_hour`, `fixed_usd_per_month`, `retained_storage_usd_per_month`, `root_storage_usd_per_month`, and `ipv4_usd_per_month`.
 - Other estimates: `gp3_iops_usd_per_month`, `gp3_throughput_usd_per_month`, `instance_type`, `spot_max_usd_per_hour`, and `box_minimum_seconds`.
-- Evidence: `price_refresh_seconds`, `price_max_age_seconds`, `observation_max_age_seconds`, `cost_explorer_interval_seconds`, `cost_explorer_lookback_days`, `cost_explorer_watch_days`, `cost_explorer_read_usd`, and `paid_calls.cost_explorer.daily_limit`.
-- Notices: `notification_recipient`, `notification_timeout_s`, and `notification_retry_s`.
+- Evidence keys include `price_refresh_seconds`, `price_max_age_seconds`, and `observation_max_age_seconds`.
+- Cost Explorer keys include `cost_explorer_interval_seconds`, `cost_explorer_lookback_days`, `cost_explorer_watch_days`, `cost_explorer_read_usd`, `paid_calls.cost_explorer.daily_limit`, and `cost_explorer_request_retries`.
+- Notice keys include `notification_recipient`, `notification_timeout_s`, `notification_retry_s`, and `notification_settings_read_attempts`.
 - AWS access and tags: `credentials_profile`, `region`, `cost_explorer_tag_key`, and `cost_explorer_tag_value`.
 
 The checkout retains its source, module selection, build settings, and settings from `cloud_gate.conf`.
@@ -563,12 +592,21 @@ AWS charges USD 0.01 for each page of the answer.
 The 45-day answer can take more than one page.
 The ledger records the actual fee for each read.
 `paid_calls.cost_explorer.daily_limit=24` caps the Cost Explorer reads in one UTC day, good or failed.
-A read past the cap is refused, and gate starts use the last good costs.
-The read that reaches the cap sends one notice to `cost_explorer_change_recipient`.
-`cost_explorer_change_recipient=bob` names the session that receives notices of changes to settled amounts.
+`cost_explorer_request_retries=1` limits retries for each Cost Explorer request.
+Each page and retry counts separately.
+The setup probe counts in the same cap.
+The cap prevents more reads until 00:00 UTC on the next day.
+Gate starts use the last good costs.
+The read that reaches the cap sends one notice to the holder of the duty in `cost_explorer_change_recipient`.
+A failed read starts a failure streak and sends one notice to the duty holder in `notification_recipient`.
+If delivery fails, the next failed read retries the same notice.
+A good read ends the failure streak.
+`cost_explorer_change_recipient=aws-cost-changes` also routes notices about changes to settled amounts.
 
-Only the hourly account refresh reads Cost Explorer. A gate start and a trial use the saved bills and make no paid read.
-It requests daily `UnblendedCost` and `UsageQuantity` for the account, grouped by `USAGE_TYPE`, and reads every page.
+The hourly account refresh and the setup probe read Cost Explorer.
+A gate start and a trial use the saved bills.
+The reader requests daily `UnblendedCost` and `UsageQuantity` for the account, grouped by `USAGE_TYPE`.
+It reads every page.
 It excludes `Credit` and `Refund` records, so the amounts show usage before credits.
 It uses no tag filter and needs no tag activation or deployment change.
 `cost_explorer_tag_key=BuildTarget` and `cost_explorer_tag_value=aws-build` still supply the deployment tags.
@@ -663,7 +701,10 @@ A second stack update then removes the old image permission.
 Then the command deletes the saved gate image, its snapshot, and its cost row.
 Last, it deletes the former builder image, its snapshot, and `image.json`.
 A repeat after a partial removal continues from the live state. A repeat after a full removal changes nothing.
-`aws_target.py serve` reads `refresh_interval_s` between account refresh ticks. `refresh_timeout_s` bounds each tick process.
+`aws_target.py serve` starts a tick at once.
+`account_refresh_interval_seconds` sets the pause between ticks.
+The service checks the AWS switches each second and ends the pause when AWS turns on.
+`account_refresh_timeout_seconds` limits each tick process.
 `remote.py serve` reads `interruption_poll_s` between remote checks.
 The [runbook](../docs/plans/builds-aws-runbook.md) gives the deployment and activation steps.
 
@@ -685,8 +726,10 @@ Each decision publishes current totals and current-day intervals.
 Admission computes the current month and the complete periods needed by overlapping reconciliations.
 Atomic publication preserves previous evidence when replacement fails.
 A corrupt or unreadable ledger refuses spending and remains unchanged.
-`notification_recipient` selects the showrunner through the existing message interface.
+`notification_recipient` names the duty that receives spending limit notices.
 `notification_timeout_s` bounds each delivery attempt.
+`notification_settings_read_attempts=3` limits how many times the guard reads settings for a notice.
+The guard reads again if the settings file changes before the send.
 Each limit event stores a pending or delivered state.
 The guard and a refused gate booking send pending events after releasing the ledger lock.
 Each pending event stores its retry deadline and delivery owner.
@@ -698,7 +741,6 @@ Confirmed delivery prevents further attempts.
 `aws_target.py tick`, `start`, and `stop` serialize lifecycle actions under `controller.lock`.
 `controller.json` retains instance evidence, action intent, capacity retry time, and the drain deadline.
 `instance_type=m7a.4xlarge` selects the Spot price history.
-`refresh_interval_s` sets the interval between account refresh ticks.
 `aws_timeout_s=30` bounds each AWS command. `snapshot_max_age_s=60` bounds queue evidence.
 The controller reads only the saved admission snapshot and excludes rows that left for a local execution slot.
 `permission_ttl_s=90` bounds remote spending permission.
@@ -814,7 +856,7 @@ Rsync replaces complete files and preserves this host's append files.
 | `interval_seconds` | `3` | Set the interval between readings and the page refresh interval. |
 | `history_days` | `7` | Show this many days of build history and top costs; at least `top_cost_recent_days`. |
 | `swap_rows` | `6` | Show this many of the largest swap users; one line sums the rest. |
-| `report_refresh_seconds` | `300` | Read the history charts and top costs again after this many seconds. |
+| `report_refresh_seconds` | `300` | Refresh the history charts, top costs, and Scheduled runs after this many seconds. Also bound each Scheduled runs systemctl and journalctl call. |
 | `remote_memory_light` / `remote_memory_dark` | `#626a78` / `#a0a8b6` | Color memory bars that do not count against natedev. |
 | `machine_natedev_light` / `machine_natedev_dark` | `#6243a6` / `#bba0ef` | Color the natedev name. |
 | `machine_mac_light` / `machine_mac_dark` | `#526b13` / `#b5ca72` | Color the mac and mac-linux names. |
@@ -1055,7 +1097,7 @@ The command edits no tracked file.
 `enabled.claude-aws` in `build_targets.conf` controls cloud gates.
 With the scaler off, eligible gate jobs and targeted tests can use natedev.
 `enabled.hana-gpu` controls the pinned Hana GPU route.
-`hana_gpu_repository` sets the repository that can use `--target hana-gpu`.
+`hana_gpu_repository` sets the repository whose tests a producer's hana-gpu permission can pin to `hana-gpu`.
 The route accepts workspace tests and tests selected by package, target, or name.
 `regions` and `spot_candidate_regions` in `cloud_gate.conf` list the same 11 US and EU regions.
 The first region must match the home region in `aws_target.conf`.

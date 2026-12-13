@@ -287,9 +287,7 @@ export -f fixture_function
 env -0 > "$4/environment"
 env() { return 91; }
 verify_helper "$3"
-compgen() { return 1; }
-verify_helper_environment='caller array name' verify_helper "$3" > "$4/env-without-compgen"
-unset -f compgen
+verify_helper_environment='caller array name' verify_helper "$3" > "$4/shadowed-environment"
 (unset VERIFY_HELPER_INPUT input entry; verify_helper "$3") > "$4/fallback-environment"
 FIXTURE_EXECUTION=next verify_helper "$3" > "$4/next-environment"
 '''
@@ -308,8 +306,8 @@ FIXTURE_EXECUTION=next verify_helper "$3" > "$4/next-environment"
         helper_expected = {name: value for name, value in expected.items()
                            if name not in ("BASH_FUNC_fixture_function%%", "inherited-key")}
         self.assertEqual(actual, helper_expected)
-        without_compgen = cast(dict[str, str], json.loads((self.root / "env-without-compgen").read_text()))
-        self.assertEqual(without_compgen, {**helper_expected, "verify_helper_environment": "caller array name"})
+        shadowed = cast(dict[str, str], json.loads((self.root / "shadowed-environment").read_text()))
+        self.assertEqual(shadowed, {**helper_expected, "verify_helper_environment": "caller array name"})
         fallback = cast(dict[str, str], json.loads((self.root / "fallback-environment").read_text()))
         self.assertEqual(fallback.pop("FIXTURE_EXECUTION"), "local")
         _ = fallback.pop("_", None)
@@ -327,7 +325,6 @@ FIXTURE_EXECUTION=next verify_helper "$3" > "$4/next-environment"
 set -e
 VERIFY_START_DIR=$1; PY=$2
 verify_helper --start
-compgen() { return 1; }
 verify_helper "$3" pid
 for status in 1 0; do
     PATH="$4:$PATH" VALUE=caller FIXTURE_STREAM_EXIT="$status" verify_helper --stdin "$3" "$status" <<< 'fixture input'
@@ -445,7 +442,7 @@ fi
                     self.assertEqual((result.returncode, result.stdout), (128 + int(signal.Signals["SIG" + mode]), ""))
 
     def test_restart_closes_the_killed_helpers_terminal_status(self) -> None:
-        script = shell_functions(DIRECT / "verify.sh", "restart_verify_helper") + r'''
+        script = shell_functions(DIRECT / "verify.sh", "stop_verify_helper", "restart_verify_helper") + r'''
 set -eu
 verify_helper() { [[ "$1" == --start ]]; }
 unset VERIFY_EXIT_STDERR_FD

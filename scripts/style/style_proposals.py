@@ -491,7 +491,8 @@ class DecisionWriter:
                              "--rule", key.rule, "--crate", key.crate, "--rule-blob", key.blob,
                              "--count", str(len(findings)), "--body-file", str(body),
                              "--proposed-ranking", ranking, "--initial-fields", json.dumps({**inherited, **approval}),
-                             "--rules", ",".join(self.linker.urls(findings)), "--filed-path-file", str(filed_path))
+                             "--rules", ",".join(self.linker.urls(findings)), "--filed-path-file", str(filed_path),
+                             "--report-after-style-update")
             issue = Path(filed_path.read_text(encoding="utf-8"))
         if approval:
             print(f"approved {issue}: rule {key.rule} is always approved")
@@ -810,26 +811,48 @@ class DecisionFiling:
     action: JoinAction
 
 
+def confirm_list_report(issue: Path, folder: Path, *, owner: staff.StaffId | None) -> None:
+    """Confirm the List report before any finding changes its state or destination."""
+    try:
+        proposal_issue.ensure_decision_list_report(issue, folder, owner=owner)
+    except (ValueError, OSError, UnicodeError) as error:
+        raise style_ledger.LedgerError(str(error)) from error
+
+
 def file_decision(writer: DecisionWriter, key: DecisionKey, items: tuple[style_ledger.HeldFinding, ...]) -> DecisionFiling:
     """File the findings or waive them when their decision is declined."""
     existing = find_decision(writer.proposals, key, owner=writer.owner)
     issue = writer.create(key, items, {}) if isinstance(existing, DecisionNotFiled) else existing
     action = join_action(writer.ledger, issue)
-    apply_answer(writer.ledger, issue, action, tuple(finding.finding_id for finding in items))
-    if not isinstance(action, WaiveWithAnswer):
+    finding_ids = tuple(finding.finding_id for finding in items)
+    if isinstance(action, ReopenBuiltDecision):
+        apply_answer(writer.ledger, issue, action, finding_ids)
+    elif isinstance(action, JoinOpenDecision) and isinstance(existing, Path):
+        writer.approve_by_rule(Issue(issue, frontmatter(issue)))
+    confirm_list_report(issue, writer.proposals, owner=writer.owner)
+    if isinstance(action, WaiveWithAnswer):
+        apply_answer(writer.ledger, issue, action, finding_ids)
+    else:
         for finding in items:
             writer.ledger.file_held(finding.finding_id, issue)
     return DecisionFiling(issue, action)
 
 
 def file_proposals(ledger: style_ledger.Ledger, proposals: Path, parent: str) -> FilingResult:
+    with ledger.on_demand_tip_facts(limit_trees=True):
+        return _file_proposals(ledger, proposals, parent)
+
+
+def _file_proposals(ledger: style_ledger.Ledger, proposals: Path, parent: str) -> FilingResult:
     from scripts.style.add_style import StandingStyleProduction
 
     writer = decision_writer(ledger, proposals, parent)
     # Filing never puts a site whose declaration moved or is gone in a decision. Its left lines wait for a person.
     follow = run_follow(writer, unfiled_and_filed(ledger), dry_run=False)
     print(follow_totals(follow))
-    skipped = [*follow.skipped, *run_withdrawal(writer, dry_run=False)]
+    follow_skipped = follow.skipped
+    del follow
+    skipped = [*follow_skipped, *run_withdrawal(writer, dry_run=False)]
     directories = workspace_directories(ledger)
     waiting = ledger.held_findings(style_ledger.UnfiledFindingsFromOpenTickets())
     for ticket, count in sorted(Counter(finding.ticket for finding in waiting).items()):
@@ -1372,6 +1395,10 @@ def run_moves(ledger: style_ledger.Ledger, proposals: Path, parent: str, plan: M
     for duplicate in plan.duplicates:
         say(duplicate_line(duplicate))
     if not dry_run:
+        destinations = dict.fromkeys([*(move.issue for move in plan.moves),
+                                      *(duplicate.decision for duplicate in plan.duplicates)])
+        for issue in destinations:
+            confirm_list_report(issue, proposals, owner=writer.owner)
         if plan.refile:
             ledger.return_to_filed(plan.refile)
         for source in plan.sources:
@@ -1630,6 +1657,7 @@ def file_again(ledger: style_ledger.Ledger, source: Issue, parent: str, unbuilt:
             # Open the decision first: a stop before the findings are filed again leaves it built, so complete closes it.
             if source.value("status") != "open":
                 proposal_command("reopen", str(issue))
+            confirm_list_report(issue, issue.parent, owner=_configured_style_owner(ledger.repo))
             ledger.return_to_filed(built)
     else:
         listed = set(source.fields.get("style_findings", []))
@@ -1979,7 +2007,9 @@ def run_follow(writer: DecisionWriter, findings: Iterable[style_ledger.HeldFindi
     """
     ledger = writer.ledger
     ids = tuple(finding.finding_id for finding in findings)
-    planned = ledger.declaration_reading(ids, approved_decision)
+    del findings
+    with ledger.follow_outcomes():
+        planned = ledger.declaration_reading(ids, approved_decision)
     skipped: list[Path] = []
     for issue in sorted({outcome.finding.state.proposal for outcome in planned.outcomes
                          if (isinstance(outcome, (style_ledger.DeclarationMoved, style_ledger.DeclarationRemoved))
@@ -2007,16 +2037,16 @@ def run_follow(writer: DecisionWriter, findings: Iterable[style_ledger.HeldFindi
                if isinstance(outcome.finding.state, style_ledger.Filed) and outcome.finding.state.proposal in skipped}
     # Built means approved and in the code, so the ledger builds a rename only when its decision is approved, reading
     # the answer again under its write lock. The first step after the approval builds it.
-    if dry_run:
-        reading = style_ledger.DeclarationReading(planned.tip, tuple(outcome for outcome in planned.outcomes
-                                                                   if outcome.finding.finding_id not in refused))
-    elif any(isinstance(outcome, (style_ledger.DeclarationMoved, style_ledger.DeclarationRenamed, style_ledger.DeclarationRemoved))
-             or isinstance(outcome, style_ledger.FindingSite) and isinstance(outcome.evidence, style_ledger.UnchangedSite)
-             for outcome in planned.outcomes):
-        reading = ledger.follow_declarations((finding_id for finding_id in ids if finding_id not in refused),
-                                             planned.tip, approved_decision)
-    else:
-        reading = planned
+    reading = (style_ledger.DeclarationReading(planned.tip, tuple(outcome for outcome in planned.outcomes
+                                                                 if outcome.finding.finding_id not in refused))
+               if refused else planned)
+    if not dry_run and any(
+            isinstance(outcome, (style_ledger.DeclarationMoved, style_ledger.DeclarationRenamed, style_ledger.DeclarationRemoved))
+            or isinstance(outcome, style_ledger.FindingSite) and isinstance(outcome.evidence, style_ledger.UnchangedSite)
+            for outcome in reading.outcomes):
+        with ledger.follow_outcomes():
+            reading = ledger.follow_declarations((finding_id for finding_id in ids if finding_id not in refused),
+                                                 reading.tip, approved_decision, reading=reading)
     for outcome in reading.outcomes:
         if not isinstance(outcome, (style_ledger.DeclarationNotRead, style_ledger.DeclarationInPlace,
                                     style_ledger.RenameAwaitingApproval)):

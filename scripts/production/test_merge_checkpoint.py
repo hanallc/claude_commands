@@ -40,7 +40,7 @@ from scripts.worktree import worktrees
 from scripts.production import showrunners
 from scripts.production import change_review, production_doc
 
-from scripts.lib import build_folders, conf_fixture, main_publish, output_sweep_request, process_stop, scratch
+from scripts.lib import build_folders, conf_fixture, main_publish, output_sweep_request, process_stop, scratch, step_report
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 
@@ -930,8 +930,7 @@ done
                                   result.process.stdout)
                 else:
                     self.assertEqual(result.process.returncode, 0, result.process.stderr + result.process.stdout)
-                    # The main change is docs/main.md, so every changed path is a document.
-                    self.assertIn("test: skipped — docs-only", result.process.stdout)
+                    self.assertIn("test: ok — shrink and as-built have no package tests", result.process.stdout)
                     tree = self.git("ls-tree", "-r", "--name-only", "HEAD")
                     self.assertIn("docs/as-built/alpha.md", tree)
                     self.assertNotIn("docs/plans/alpha.md", tree)
@@ -1607,12 +1606,27 @@ raise SystemExit(1)
         with mock.patch.dict(os.environ, self.env):
             worktrees.write_record(worktrees.new_record(tree, branch, self.checkout, base, "alpha", ""))
 
-    def test_checkpoint_on_second_origin_branch_merges_the_checkpoint_and_names_branch(self) -> None:
+    # List 2628: four tests of about six cases each, so one test stays far under the direct-test time limit.
+    def test_checkpoint_on_second_origin_branch_with_a_branch_owner(self) -> None:
+        self.assert_second_origin_branch("live-owner", "recorded-unit", "staff-owner", "separate-rebase",
+                                         "linked-rebase", "linked-worktree")
+
+    def test_checkpoint_on_second_origin_branch_with_a_named_phase_or_main(self) -> None:
+        self.assert_second_origin_branch("ancestor", "explicit-phase", "reused-name", "direct-main", "direct-extra",
+                                         "local-only")
+
+    def test_checkpoint_on_second_origin_branch_with_a_moved_branch(self) -> None:
+        self.assert_second_origin_branch("suffix-only", "equal-patch", "merge-branch", "enrolled-merge-branch", "moved",
+                                         "local-moved")
+
+    def test_checkpoint_on_second_origin_branch_with_no_landing_or_promotion(self) -> None:
+        self.assert_second_origin_branch("unlanded", "local-unlanded", "delete-failed", "unresolved production",
+                                         "no-promotion")
+
+    def assert_second_origin_branch(self, *outcomes: str) -> None:
+        """The checkpoint on a second origin branch merges, and the branch is named or cleaned for each outcome."""
         suffix_ref = "refs/heads/archive/refs/heads/alpha-phase"
-        for outcome in ("live-owner", "recorded-unit", "staff-owner", "separate-rebase", "linked-rebase",
-                        "linked-worktree", "ancestor", "explicit-phase", "reused-name", "direct-main", "direct-extra",
-                        "local-only", "suffix-only", "equal-patch", "merge-branch", "enrolled-merge-branch", "moved",
-                        "local-moved", "unlanded", "local-unlanded", "delete-failed", "unresolved production", "no-promotion"):
+        for outcome in outcomes:
             with self.subTest(outcome=outcome):
                 shutil.rmtree(self.root)
                 _ = shutil.copytree(self.fixture_snapshot, self.root)
@@ -1973,7 +1987,7 @@ raise SystemExit(1)
 
     def test_docs_only_checkpoint_pushes_and_promotes_without_tests(self) -> None:
         self.promotions = str(self.promote)
-        self.production_doc()
+        self.production_doc(merge_tests_line="- **Merge tests:** `missing-checkpoint-gate`")
         _ = self.checkpoint("docs/plans/alpha.md", "# Plan\n")
         _ = self.checkpoint("docs/as-built/alpha.md", "# As built\n")
         checkpoint = self.checkpoint("docs/accounts.md", "# Accounts\n")
@@ -1983,7 +1997,7 @@ raise SystemExit(1)
 
         output = result.process.stdout
         self.assertEqual(result.process.returncode, 0, output + result.process.stderr)
-        self.assertEqual(output.count("test: skipped — docs-only (3 Markdown paths no test names)"), 1)
+        self.assertEqual(output.count("test: skipped — docs-only (3 Markdown files)"), 1)
         self.assertEqual(self.events("checkpoint-test"), [])
         self.assertEqual(self.events("verify.sh"), [])
         self.assertIn("tests skipped for docs-only checkpoint", self.log.read_text())
@@ -2001,6 +2015,33 @@ raise SystemExit(1)
         self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
         self.assertEqual(self.events("checkpoint-test"), [[]])
         self.assertNotIn("test: skipped", result.process.stdout)
+
+    def test_docs_only_handoff_pushes_with_a_missing_merge_test_program(self) -> None:
+        self.production_doc(merge_tests_line="- **Merge tests:** `missing-checkpoint-gate`")
+        _ = self.child_production()
+        checkpoint = self.checkpoint("docs/accounts.md", "# Accounts\n")
+
+        result = self.run_handoff(checkpoint)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("test: skipped — docs-only (1 Markdown file)", result.stdout)
+        self.assertEqual(self.git("rev-parse", "production^2", cwd=self.origin), checkpoint)
+
+    def add_plan_reader(self) -> None:
+        fixture = self.checkpoint("scripts/test_plan.py", 'PLAN = "docs/plans/sdlc-phases-design.md"\n', push=False)
+        _ = self.git("merge", "--ff-only", fixture)
+        _ = self.git("push", "origin", "production", "production:main")
+
+    def test_a_shrink_of_a_plan_that_a_test_reads_runs_no_tests(self) -> None:
+        self.add_plan_reader()
+        checkpoint = self.checkpoint("docs/plans/sdlc-phases-design.md", "# Updated design\n",
+                                     subject="shrink(sdlc-phases-design): phase 2 — Complete the phase")
+
+        result = self.run_checkpoint(checkpoint, "--shrink", review=False)
+
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        self.assertEqual(self.events("checkpoint-test"), [])
+        self.assertIn("test: ok — shrink and as-built have no package tests", result.process.stdout)
 
     def test_python_path_in_plan_folder_runs_merge_tests(self) -> None:
         _ = self.checkpoint("docs/as-built/alpha.md", "# As built\n")
@@ -2460,6 +2501,60 @@ class MacPromotionPathTests(unittest.TestCase):
                     main_publish, "ssh", return_value=subprocess.CompletedProcess(["ssh"], 0, output, "")):
                 self.assertIsInstance(main_publish.run_mac_pull("fixture pull", ssh_program="ssh"), expected)
 
+
+
+@final
+class PublicationFailureTests(unittest.TestCase):
+    """astra round 4 P1-1, P1-6 and P1-7 (List 2467 rule 1): a tool failure never lets a merge run finish."""
+
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.reports: list[tuple[str, str]] = []
+
+    @override
+    def setUp(self) -> None:
+        self.reports.clear()
+        def record(_step: str, state: str, text: str) -> None:
+            self.reports.append((state, text))
+
+        _ = self.enterContext(mock.patch.object(step_report, "report", side_effect=record))
+
+    def publish_without_a_resolved_list(self, doc_text: str) -> int:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        doc = folder / "production.md"
+        _ = doc.write_text(doc_text, encoding="utf-8")
+        pair = change_review.RequiredPair(source="a" * 40, item="L3")
+        with (mock.patch.object(merge_checkpoint, "_publication_list", return_value=iter(())),
+              mock.patch.object(change_review, "merge_required_pairs", return_value=(pair,)),
+              mock.patch.object(sys, "stdin", new=mock.Mock(read=mock.Mock(return_value="")))):
+            return merge_checkpoint._publish_review_command(  # pyright: ignore[reportPrivateUsage]
+                [str(folder), str(doc), "production", "--require-merge", "b" * 40])
+
+    def test_a_run_with_items_and_a_list_that_does_not_resolve_fails(self) -> None:
+        status = self.publish_without_a_resolved_list("- **Change review:** `missing.md` — review list\n")
+        self.assertEqual(status, 1, self.reports)
+        self.assertIn("failed", [state for state, _ in self.reports])
+
+    def test_a_production_without_a_change_review_line_needs_no_entries(self) -> None:
+        self.assertEqual(self.publish_without_a_resolved_list("# Production\n"), 0, self.reports)
+
+    def test_an_unconfirmed_list_write_fails_the_run(self) -> None:
+        unconfirmed = change_review.ReviewListDurabilityUnconfirmed(Path("/list.md"), [], OSError("sync failed"))
+        with mock.patch.object(change_review, "list_ready_rows", side_effect=unconfirmed):
+            written = merge_checkpoint._write_publication_changes(  # pyright: ignore[reportPrivateUsage]
+                Path("/repo"), Path("/production.md"), "production", Path("/list.md"), True, None,
+                change_review.UNKNOWN_PRODUCER)
+        self.assertFalse(written)
+        self.assertIn("failed", [state for state, _ in self.reports])
+
+    def test_unreadable_live_files_hold_the_group(self) -> None:
+        from scripts.lib import main_sync
+
+        with (mock.patch.object(main_sync, "live_file_conflicts",
+                                side_effect=production_doc.ProductionPathsError("document unreadable")),
+              self.assertRaises(checkpoint_gate.Stop) as stop):
+            merge_checkpoint.require_live_files_clear(Path("/checkout"), "c" * 40, "merge")
+        self.assertFalse(merge_checkpoint._row_refusal(stop.exception))  # pyright: ignore[reportPrivateUsage]
 
 if __name__ == "__main__":
     _ = unittest.main()

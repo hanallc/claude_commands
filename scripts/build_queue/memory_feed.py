@@ -60,6 +60,7 @@ from scripts.buildlog import aws_costs, charts, cost_actions, index, mac_idle, m
 from scripts.buildlog.store import host_name, root
 from scripts.build_queue import progress_profile as progress
 from scripts.build_queue import remote_use, rustc_cpu
+from scripts.build_queue import scheduled_runs
 from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue import cloud_progress, limits_view, person_actions, placement, program_memory_feed, queue_snapshot
 from scripts.build_targets import build_targets, targets
@@ -356,6 +357,7 @@ def page_document(interval_seconds: float) -> str:
             .replace("__BUILDS_PAGE_ACTIONS__", actions).replace("__BUILDS_PAGE_DIALOGS__", dialogs)
             .replace("__BUILD_LIMIT_ICONS__", json.dumps(build_limit_icons()))
             .replace("__RUNNING_TABLE_RULE__", json.dumps(RUNNING_TABLE_RULE))
+            .replace("__SCHEDULED_RUN_LOG_PATH__", json.dumps(scheduled_runs.LOG_PATH))
             .replace("__MEMORY_FEED_INTERVAL_SECONDS__", json.dumps(interval_seconds)))
     # The Kill send uses the console held send, so the page needs heldFetch even with no New item dialog.
     held_send = f'<script>{page_frame.HELD_SEND_SCRIPT}</script>'
@@ -1872,7 +1874,7 @@ def step_job(step: str, pid: int | admission_records.PidNotRecorded, proc: Path 
         return NotGateStep()
     if not isinstance(pid, int):
         return pid
-    return gate_job_from_process(step, proc / str(pid), start_time=start_time)
+    return gate_job_from_process(step, proc / str(pid), start_time=start_time, include_landing=True)
 
 
 def job_step(job: StepJobReading, step: str) -> str:
@@ -2382,11 +2384,14 @@ class ReportFile:
 
 
 def report_file(report: ReportSections | charts.IndexUnavailable,
-                costs: aws_costs.AwsCosts | None = None) -> ReportFile:
+                costs: aws_costs.AwsCosts | None = None,
+                schedule: scheduled_runs.Timeline | scheduled_runs.TimelineUnavailable | None = None) -> ReportFile:
     payload = codec.snapshot_value(report)
     assert isinstance(payload, dict)
     if costs is not None:
         payload["aws_costs"] = costs
+    if schedule is not None:
+        payload["scheduled_runs"] = schedule
     text = json.dumps(payload, separators=(",", ":"))
     return ReportFile(text, hashlib.sha256(text.encode()).hexdigest()[:REPORT_VERSION_LENGTH])
 
@@ -5577,7 +5582,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             reason = admission_records.blocking_wait_phrase(waiter.reason, numbered_waiters, follower_place=numbered_place,
                                                             blocker_places=blocker_places)
         elif isinstance(cause, admission_records.NeedsMemory) and not isinstance(cause.attempt, admission_records.RetryAfterMemoryStop):
-            reason = local_memory_wait_text(need, free)
+            reason = local_memory_wait_text(gib(need), free)
         else:
             reason = reason_phrase(waiter.reason, numbered_waiters)
         job = NotGateStep() if ci_label else local_job(waiter)
@@ -5962,7 +5967,7 @@ def page_json(payload: MemoryPage | RetainedReading | PageUnavailable) -> str:
 
 
 def notify_unplaced_mac_runs(reading: queue_view.MacBuildReading, notified: set[tuple[int, float]]) -> None:
-    """Send builds one message with all new unplaced processes."""
+    """Send the build queue duty holder one message with all new unplaced processes."""
     from scripts.buildlog import mac_idle
 
     if reading.error:
@@ -5975,7 +5980,7 @@ def notify_unplaced_mac_runs(reading: queue_view.MacBuildReading, notified: set[
     text += "\nUse mac_queue_run.py for agent and SSH commands."
     keys = [f"mac-unplaced-{run.pid}-{run.started_at!r}" for run in new_runs]
     key = ";".join(keys)
-    if mac_idle.notify_showrunner(text, identity=mac_idle.OutageMessage(int(new_runs[0].started_at), reading.read_at, key)):
+    if mac_idle.notify_build_queue(text, identity=mac_idle.OutageMessage(int(new_runs[0].started_at), reading.read_at, key)):
         notified.update((run.pid, run.started_at) for run in new_runs)
 
 
@@ -6018,6 +6023,12 @@ def main(argv: Sequence[str]) -> int:
     refresh_request = configuration.output_folder / REPORT_REFRESH_REQUEST
     last_refresh_request = ""
     next_report_at = 0.0
+    schedule = scheduled_runs.ScheduledRuns()
+    timeline: scheduled_runs.Timeline | scheduled_runs.TimelineUnavailable | None = None
+    timeline_refresh = None
+    timeline_due = False
+    report_sections: ReportSections | charts.IndexUnavailable = charts.IndexUnavailable("Report is not ready.")
+    report_costs: aws_costs.AwsCosts | None = None
     limit_refresh = limits_view.LimitsRefresh(configuration.report_refresh_seconds, configuration.token_dump_seconds)
     mac_refresh = limits_view.MacRefresh(configuration.interval_seconds)
 
@@ -6043,15 +6054,39 @@ def main(argv: Sequence[str]) -> int:
             requested = refresh_request.read_text(encoding="utf-8")
         except FileNotFoundError:
             requested = ""
-        if now >= next_report_at or requested != last_refresh_request:
-            report = report_file(report_reading(configuration.history_days),
-                                 aws_costs.read_saved_costs(int(time.time())))
+        refresh_report = now >= next_report_at or requested != last_refresh_request
+        if refresh_report:
+            report_sections = report_reading(configuration.history_days)
+            report_costs = aws_costs.read_saved_costs(int(time.time()))
+            last_refresh_request = requested
+            next_report_at = now + configuration.report_refresh_seconds
+        # Keep the refresh due while the previous read is pending.
+        timeline_due |= refresh_report
+        completed = None
+        if timeline_refresh is not None and timeline_refresh.done():
+            completed, timeline_refresh = timeline_refresh, None
+        try:
+            if timeline_due and timeline_refresh is None:
+                timeline_due = False
+                if args.once:
+                    timeline = schedule.refresh(datetime.now(UTC))
+                else:
+                    timeline_refresh = scheduled_runs.start_refresh(schedule, datetime.now(UTC))
+            if completed is None and timeline_refresh is not None and timeline_refresh.done():
+                completed, timeline_refresh = timeline_refresh, None
+            if completed is not None:
+                timeline = completed.result()
+                refresh_report = True
+        except Exception as error:
+            print(f"Scheduled runs: {error}", file=sys.stderr)
+            timeline = {"error": "Scheduled runs are unavailable."}
+            refresh_report = True
+        if refresh_report:
+            report = report_file(report_sections, report_costs, timeline)
             if report.version != report_version:
                 # The report goes first, so memory.json never names a report that is not written.
                 write_text_atomic(configuration.output_folder / REPORT_NAME, report.text, new_file_mode=0o644)
                 report_version = report.version
-            last_refresh_request = requested
-            next_report_at = now + configuration.report_refresh_seconds
         try:
             if now >= next_mac_at:
                 queue_view.refresh_mac_builds()

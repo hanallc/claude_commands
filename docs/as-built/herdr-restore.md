@@ -149,6 +149,9 @@ Each upkeep run uses this order:
 2. Save the shared layout.
 3. Refresh the detection rules.
 4. Check and resume each selected producer through `stop_resume.resume_for_upkeep(row.id)`.
+5. Check unassigned nightly and main red results.
+
+If a Herdr step raises an exception, upkeep still checks those results and the job fails.
 
 `accounts.producer_upkeep_members()` reads the local staff snapshot.
 It selects local, unpaused producers from both families, including producers with exit holds.
