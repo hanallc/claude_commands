@@ -400,6 +400,17 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.assertEqual(machine_watch.refused_credential(), machine_watch.Outage(
             machine_watch.Unusable("AWS could not authenticate the launch credentials."), START - 3 * HOUR))
 
+    def test_a_fallback_counts_only_when_no_row_before_the_newest_launch_requested_its_attempt(self) -> None:
+        """The watch reads from the newest good launch on, but a request row before it still names its attempt."""
+        refused = {"result": "fallback", "error_code": "AuthFailure"}
+        self.write_launches({"time": START - 3 * HOUR, "result": "refused", "attempt": "a", "error_code": "AuthFailure"},
+                            {"time": START - 2 * HOUR, "result": "launched", "attempt": "b"},
+                            {"time": START - HOUR, "attempt": "a", **refused})
+        self.assertIs(machine_watch.refused_credential(), machine_watch.USABLE)
+        self.write_launches({"time": START, "attempt": "c", **refused})
+        self.assertEqual(machine_watch.refused_credential(), machine_watch.Outage(
+            machine_watch.Unusable("AWS could not authenticate the launch credentials."), START))
+
     def test_an_old_credential_refusal_sends_at_the_first_pass(self) -> None:
         notice = self.notice("hana-gpu")
         self.write_launches({"time": START - notice, "result": "refused", "error_code": "AuthFailure"})
