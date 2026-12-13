@@ -130,7 +130,8 @@ def running_gate_box(now: float) -> str:
     from scripts.aws_target import ledger
     from scripts.build_targets import target_config
 
-    evidence = ledger.CostLedger(target_config.ssh_target_state_directory("aws")).read_snapshot()
+    # Open bookings only: the full report read 36 MB and took 72 MB of memory each pass (List 2734).
+    evidence = ledger.CostLedger(target_config.ssh_target_state_directory("aws")).read_open_gate_evidence()
     running = [(row.at, row.state.instance_id) for row in evidence.gate_reservations
                if isinstance(row.state, ledger.GateRunning) and row.expires > now]
     return max(running, default=(0, ""))[1]
