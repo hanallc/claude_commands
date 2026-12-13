@@ -2060,7 +2060,7 @@ class Herdr:
                     return False
                 if is_claude_process(arguments):
                     candidates.append(_foreground_pid(process))
-            return len(candidates) == 1 and staff.runtime_id(candidates[0]) == identity
+            return len(candidates) == 1 and _runtime_id(candidates[0]) == identity
         except (OSError, ValueError, staff.StaffRefused, HerdrFailure, subprocess.SubprocessError):
             return False
 
@@ -2689,11 +2689,11 @@ class Herdr:
 
     @pane_evidence_run()
     def scan_row_panes(self, record: staff.StaffSnapshot,
-                       panes: list[dict[str, object]]) -> RowPaneScan:
+                       panes: list[dict[str, object]], *,
+                       launches: Mapping[str, pane_launch.PaneLaunch] | None = None) -> RowPaneScan:
         """Match native sessions and report each incomplete observation once."""
         found: dict[staff.StaffId, list[dict[str, object]]] = {}
         unknown: list[UnknownPane] = []
-        launches: dict[str, pane_launch.PaneLaunch] | None = None
         run = cast(PaneEvidenceRun, _pane_evidence_run.get())
         observations = [(pane, self._row_pane_sessions(pane, run)) for pane in panes]
         closed = self._closed_pane_ids({str(pane.get("pane_id", "")) for pane, sessions in observations
@@ -5711,6 +5711,37 @@ def codex_pane_process(pid: int, place: HerdrPlace) -> NativeAgentProcess:
     return native_process(pid, "codex", "")
 
 
+type RuntimeIdentities = dict[tuple[int, str], str]
+_runtime_identities: ContextVar[RuntimeIdentities | None] = ContextVar("runtime_identities", default=None)
+
+
+@contextmanager
+def observe_runtime_identities(identities: RuntimeIdentities) -> Generator[None]:
+    """Share Claude registry proofs during move preparation."""
+    token = _runtime_identities.set(identities)
+    try:
+        yield
+    finally:
+        _runtime_identities.reset(token)
+
+
+def _runtime_id(pid: int, started: str | None = None) -> str:
+    identities = _runtime_identities.get()
+    if identities is None:
+        return staff.runtime_id(pid)
+    started = started or runtime_sessions.process_start(pid)
+    if not started:
+        return staff.runtime_id(pid)
+    key = (pid, started)
+    if key in identities:
+        return identities[key]
+    identity = staff.runtime_id(pid)
+    if not identity or runtime_sessions.process_start(pid) != started:
+        return ""
+    identities[key] = identity
+    return identity
+
+
 def _observed_process_placement(pid: int) -> ProcessPlacement:
     observed = _pane_observations.get()
     if observed is None:
@@ -5743,7 +5774,7 @@ def native_process(pid: int, kind: str, reported: str | PaneNotRead = PANE_NOT_R
         identity = codex_launch_identity(pid, reported if isinstance(reported, str) else "")
     elif kind == "claude":
         try:
-            current = staff.runtime_id(pid)
+            current = _runtime_id(pid, started)
         except staff.StaffRefused as error:
             raise ValueError(f"pid {pid}: native registry identity is invalid") from error
         if not current:

@@ -4630,6 +4630,28 @@ class TargetCatastropheTests(StaffTestCase):
             _ = herdr.check_target(self.row.id, action="close", place=herdr.HerdrPlace("fixture", "w1:p1"))
 
 class HerdrTests(unittest.TestCase):
+    def test_move_pane_proof_tracks_the_process_generation(self) -> None:
+        first = fixture_runtime_id("move-first-generation")
+        second = fixture_runtime_id("move-second-generation")
+        pid = 123
+        info: dict[str, object] = {
+            "shell_pid": 12,
+            "foreground_process_group_id": pid,
+            "foreground_processes": [{"pid": pid, "name": "claude", "argv": ["claude"]}],
+        }
+        identities: herdr.RuntimeIdentities = {}
+        with (patch.object(sessions, "process_start", return_value="first") as started,
+              patch.object(staff, "runtime_id", side_effect=[first, second, second]) as proof):
+            with herdr.observe_runtime_identities(identities):
+                self.assertTrue(herdr.Herdr.matches_move_pane(info, first))
+                self.assertTrue(herdr.Herdr.matches_move_pane(info, first))
+                started.return_value = "second"
+                self.assertFalse(herdr.Herdr.matches_move_pane(info, first))
+                self.assertTrue(herdr.Herdr.matches_move_pane(info, second))
+                self.assertEqual(proof.call_args_list, [call(pid), call(pid)])
+            self.assertTrue(herdr.Herdr.matches_move_pane(info, second))
+        self.assertEqual(proof.call_args_list, [call(pid), call(pid), call(pid)])
+
     root: Path = Path()
     fake: Path = Path()
     log: Path = Path()
@@ -8988,8 +9010,9 @@ class RowTabsHerdr(LayoutHerdr):
 
     @override
     def scan_row_panes(self, record: staff.StaffSnapshot,
-                       panes: list[dict[str, object]]) -> herdr.RowPaneScan:
-        scan = super().scan_row_panes(record, panes)
+                       panes: list[dict[str, object]], *,
+                       launches: Mapping[str, pane_launch.PaneLaunch] | None = None) -> herdr.RowPaneScan:
+        scan = super().scan_row_panes(record, panes, launches=launches)
         self.scans.append(scan)
         return scan
 

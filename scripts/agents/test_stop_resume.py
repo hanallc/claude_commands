@@ -10626,6 +10626,7 @@ REAL_PREPARE_MOVE = stop_resume._prepare_move  # pyright: ignore[reportPrivateUs
 REAL_MOVE_NOW = stop_resume._move_now  # pyright: ignore[reportPrivateUsage]
 REAL_TAB_OF = stop_resume._tab_of  # pyright: ignore[reportPrivateUsage]
 REAL_CURRENT_KIND = pane_launch.current_kind
+REAL_RUNNING_ON_ACCOUNT = stop_resume.running_on_account
 REAL_HUNG_ROW_HOLDER = stop_resume._hung_row_holder  # pyright: ignore[reportPrivateUsage]
 # A slow step waits for the deadline to end the holders. Under a load of 60 that takes more than 5 s.
 # This bound only stops a test that hangs; the deadline under test stays 0.5 s.
@@ -10766,6 +10767,25 @@ class MoveNowTests(unittest.TestCase):
             {"pane_id": f"pane-{identity}", "workspace_id": "workspace", "session_id": identity}
             for identity in (alpha, beta)]
         identities = {20: alpha, 21: beta}
+        generation = "fixture-start"
+        registry = self.root / "registry"
+        registry.mkdir()
+        for pid, row in zip(identities, rows.rows, strict=True):
+            _ = (registry / f"{pid}.json").write_text(json.dumps({
+                "sessionId": row.current_session, "pid": pid, "name": row.name, "messagingSocketPath": "",
+                "procStart": generation, "updatedAt": 1,
+            }))
+        directory = pane_record.record_directory()
+        directory.mkdir()
+        shared = directory / "fixture.json"
+        other = directory / "older.json"
+        _ = shared.write_text(json.dumps({
+            pane["pane_id"]: {"staff_id": row.id, "environment": {}, "written_at": "2026-12-11T10:00:00Z"}
+            for pane, row in zip(reported, rows.rows, strict=True)
+        }))
+        _ = other.write_text(json.dumps({
+            "old": {"session_id": alpha, "environment": {}, "written_at": "2026-12-10T10:00:00Z"},
+        }))
 
         def socket_reply(method: str, *, pane_id: str) -> dict[str, object]:
             self.assertEqual(method, "pane.process_info")
@@ -10773,31 +10793,49 @@ class MoveNowTests(unittest.TestCase):
             return {"process_info": {"shell_pid": 10, "foreground_process_group_id": pid,
                     "foreground_processes": [{"pid": pid, "name": "claude", "argv": ["claude"]}]}}
 
-        def native_process(pid: int, kind: str) -> herdr.NativeAgentProcess:
-            self.assertEqual(kind, "claude")
-            return herdr.NativeAgentProcess(herdr.EnvironmentThread(identities[pid]), "fixture", {})
+        def probe(_pid: int, signum: int) -> None:
+            self.assertEqual(signum, 0)
 
-        with (patch.dict(os.environ, {"HERDR_BIN": ""}),
-              patch.object(herdr, "herdr_binary", return_value=MISSING_HERDR_BIN),
-              patch.object(herdr.Herdr, "panes", return_value=reported) as panes,
-              patch.object(herdr.Herdr, "socket_request", side_effect=socket_reply) as socket_request,
-              patch.object(herdr.Herdr, "run", side_effect=AssertionError("Herdr CLI used for source preparation")),
-              patch.object(staff, "initial_snapshot", return_value=rows),
-              patch.object(staff, "runtime_id", side_effect=identities.__getitem__),
-              patch.object(pane_record, "read_strict", return_value={}),
-              patch.object(pane_record, "publication_for_session", return_value=None),
-              patch.object(herdr.Herdr, "scan_row_panes", side_effect=AssertionError("full scan for a known pane")),
-              patch.object(herdr, "native_process", side_effect=native_process) as native,
-              patch.object(pane_launch, "current_kind", wraps=REAL_CURRENT_KIND),
-              patch.object(stop_resume, "_tab_of", wraps=REAL_TAB_OF),
-              patch.object(stop_resume, "running_on_account", return_value=sessions.SessionNotLive()) as account_read):
+        with ExitStack() as scope:
+            _ = cast(object, scope.enter_context(patch.dict(os.environ, {
+                "HERDR_BIN": "", "NOTIFIER_SESSIONS_DIR": str(registry),
+            })))
+            _ = scope.enter_context(patch.object(herdr, "shared_session", return_value=shared.stem))
+            _ = scope.enter_context(patch.object(herdr, "herdr_binary", return_value=MISSING_HERDR_BIN))
+            panes = scope.enter_context(patch.object(herdr.Herdr, "panes", return_value=reported))
+            socket_request = scope.enter_context(patch.object(herdr.Herdr, "socket_request", side_effect=socket_reply))
+            _ = scope.enter_context(patch.object(herdr.Herdr, "run",
+                side_effect=AssertionError("Herdr CLI used for source preparation")))
+            _ = scope.enter_context(patch.object(herdr.Herdr, "scan_row_panes",
+                side_effect=AssertionError("full scan for a known pane")))
+            _ = scope.enter_context(patch.object(staff, "initial_snapshot", return_value=rows))
+            _ = scope.enter_context(patch.object(os, "kill", side_effect=probe))
+            _ = scope.enter_context(patch.object(sessions, "process_start", return_value=generation))
+            _ = scope.enter_context(patch.object(session_records, "process_start", return_value=generation))
+            _ = scope.enter_context(patch.object(herdr, "process_environment", return_value={}))
+            _ = scope.enter_context(patch.object(account, "process_config_dir",
+                return_value=account.ConfiguredClaudeFolder(self.root / ".claude1")))
+            _ = scope.enter_context(patch.object(staff, "session_operation", return_value=nullcontext(rows)))
+            _ = scope.enter_context(patch.object(staff, "mark_row_move", return_value=nullcontext()))
+            _ = scope.enter_context(patch.object(stop_resume, "_own_claim_owner",
+                return_value=moves.ClaimOwner(10, generation)))
+            _ = scope.enter_context(patch.object(pane_launch, "current_kind", wraps=REAL_CURRENT_KIND))
+            _ = scope.enter_context(patch.object(stop_resume, "_tab_of", wraps=REAL_TAB_OF))
+            account_read = scope.enter_context(patch.object(stop_resume, "running_on_account", wraps=REAL_RUNNING_ON_ACCOUNT))
+            launch_read = scope.enter_context(patch.object(pane_launch, "read_strict", wraps=pane_launch.read_strict))
+            registry_read = scope.enter_context(patch.object(sessions, "read_registry", wraps=sessions.read_registry))
+            proof = scope.enter_context(patch.object(staff, "runtime_id", wraps=staff.runtime_id))
+            tab_read = scope.enter_context(patch.object(pane_record, "read", wraps=pane_record.read))
             results = stop_resume.move_sessions([alpha, beta], "claude3", why="fixture", cause="auto")
         self.assertEqual(results, [self.up(alpha), self.up(beta)],
                          [result.reason for result in results if isinstance(result, stop_resume.StopFailed)])
         panes.assert_called_once_with()
         self.assertEqual(socket_request.call_args_list, [
             call("pane.process_info", pane_id=f"pane-{alpha}"), call("pane.process_info", pane_id=f"pane-{beta}")])
-        self.assertEqual(native.call_args_list, [call(20, "claude"), call(21, "claude")])
+        self.assertEqual(launch_read.call_args_list, [call(shared), call(shared), call(other)])
+        tab_read.assert_not_called()
+        registry_read.assert_called_once()
+        self.assertEqual(proof.call_args_list, [call(20), call(21)])
         self.assertEqual(account_read.call_args_list, [
             call(alpha, f"pane-{alpha}", kind="claude", capture_generation=True),
             call(beta, f"pane-{beta}", kind="claude", capture_generation=True)])
