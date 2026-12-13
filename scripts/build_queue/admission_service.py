@@ -11930,6 +11930,16 @@ done
             self._refuse_connection(connection, str(error))
         except (BrokenPipeError, ConnectionResetError):
             self._disconnect(connection)
+        except OSError as error:
+            self._refuse_failed_request(connection, error)
+
+    def _refuse_failed_request(self, connection: Connection, error: OSError) -> None:
+        """Refuse one request that a failed write (a full disk) stopped. The service keeps serving the others.
+
+        The state stays in memory. The saved encodings did not change, so the next pass writes it again.
+        """
+        print(f"memory admission: request refused: {error}", file=sys.stderr)
+        self._refuse_connection(connection, f"admission could not finish the request: {error}")
 
     def _source_paths(self) -> set[Path]:
         paths: set[Path] = set()
@@ -12133,7 +12143,12 @@ done
                             and self.system_reader.latest.started_monotonic < pending.arrived_monotonic):
                         self.deferred_requests.append(pending)
                         continue
-                    for reply in self.handle_request(pending.request, connection):
+                    try:
+                        replies = self.handle_request(pending.request, connection)
+                    except OSError as error:
+                        self._refuse_failed_request(connection, error)
+                        replies = []
+                    for reply in replies:
                         if not connection.sending:
                             self._send(connection, reply)
                     if self.stopped:
@@ -12189,7 +12204,12 @@ done
                 self._schedule_pass()
         self._finish_priority_roster()
         if not self.stopped and self.clock.monotonic() >= self.next_pass and self._pass_gap_open():
-            _ = self.run_pass()
+            try:
+                _ = self.run_pass()
+            except OSError as error:
+                # The state stays in memory. The saved encodings did not change, so the next pass writes it again.
+                print(f"memory admission: pass did not finish; the state stays in memory: {error}", file=sys.stderr)
+                self._schedule_pass()
         if self.stopped:
             return
         if self.clock.monotonic() >= self.next_source_check:
