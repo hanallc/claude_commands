@@ -198,11 +198,23 @@ class OrgChartTests(ListPageFixture):
                                                   linked=the_list.NextNumber.AVAILABLE,
                                                   owner=ALPHA.id, members=staff.snapshot())
         identity = f"L{destination.number}"
+        parked = self.item("A parked item with a read reply", ALPHA)
+        park_key = "submission/question/parked"
+        with the_list.lock_exchange_source(park_key) as source:
+            _ = the_list.file_exchanges(source, (replace(exchange, source_key=park_key),), exchange.question,
+                                        linked=replace(destination, number=parked.number),
+                                        owner=ALPHA.id, members=staff.snapshot())
         closed = self.item("A small Closed item", ALPHA)
+        _ = the_list.update(MORTY.id, closed.id, {"related_to": (large.number,)}, source=MORTY.name)
         _ = the_list.close(MORTY.id, closed.id, "The checks passed.", source="nate")
         damaged = self.item("A damaged item", BETA)
         unclosed = self.item("An item with an unclosed header", BETA)
         folder = the_list.folder(MORTY.id)
+        parked_path = folder / f"{parked.id}.md"
+        receipt = the_list.PageRequest("parked", "park", "Wait for delivery.", parked_until=the_list.ParkUntilDelivered.DELIVERED)
+        saved = parked_path.read_text().replace('parked_until: ""', 'parked_until: "delivered"', 1)
+        _ = parked_path.write_text(saved.rstrip("\n") + "\n- " + json.dumps({
+            "time": NOW.isoformat(), "source": the_list.PAGE_SOURCE, "receipt": the_list.request_fields(receipt)}))
         legacy_path = folder / f"{legacy.id}.md"
         _ = legacy_path.write_text(legacy_path.read_text().replace('state: "Working"', 'state: "Waiting for nate"', 1))
         question_path = folder / f"{identity}.md"
@@ -266,7 +278,7 @@ class OrgChartTests(ListPageFixture):
                     for person in ("", ALPHA.id):
                         with self.subTest(person=person):
                             html = request("/console/studio.html?org-chart=1&person=" + person)
-                            self.assertIn(b'<span class="org-count">2</span>', html)
+                            self.assertIn(b'<span class="org-count">3</span>', html)
                             self.assertNotIn(f'data-org-person="{BETA.id}"'.encode(), html)
                             if person:
                                 self.assertIn(f'data-org-row="{large.id}"'.encode(), html)

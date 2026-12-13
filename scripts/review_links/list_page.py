@@ -560,7 +560,7 @@ def displayed_work(item: the_list.ListItem, schedule: DisplayedSchedule) -> tupl
     return eta, item.next_step
 
 
-def check_row_html(item: the_list.ListItem, today: datetime, *, parked: bool) -> str:
+def check_row_html(item: the_list.ListItem | the_list.ListSummary, today: datetime, *, parked: bool) -> str:
     # A closed item has no next check to show.
     if parked or item.state == the_list.ItemState.CLOSED:
         return ""
@@ -926,7 +926,7 @@ def state_badge(state: the_list.ItemState) -> str:
     return f'<span class="list-state {STATE_TONES.get(state, "muted")}">{html.escape(state.value)}</span>'
 
 
-def state_pill_hidden(item: the_list.ListItem) -> bool:
+def state_pill_hidden(item: the_list.ListItem | the_list.ListSummary) -> bool:
     return not item.marks.isdisjoint(STATE_PILL_HIDING_MARKS)
 
 
@@ -935,7 +935,7 @@ class ItemBadgeLocation(Enum):
     SEQUENCE = "Sequence"
 
 
-def item_state_badges(item: the_list.ListItem, pill: ListChip | None = None, *, show_saved_answer: bool = True,
+def item_state_badges(item: the_list.ListItem | the_list.ListSummary, pill: ListChip | None = None, *, show_saved_answer: bool = True,
                       location: ItemBadgeLocation = ItemBadgeLocation.SUMMARY, question_late: bool = False) -> str:
     """Show the marks and omit the state pill for a Blocked or Paused item."""
     hides_state = state_pill_hidden(item)
@@ -1014,16 +1014,17 @@ def item_card_href(entry: ListRecord) -> str:
     return html.escape(item_link_target(entry.keeper, entry.item).fragment())
 
 
-def item_link_target(keeper: staff.StaffId, item: the_list.ListItem) -> item_links.ItemLinkTarget:
+def item_link_target(keeper: staff.StaffId, item: the_list.ListItem | the_list.ListSummary) -> item_links.ItemLinkTarget:
     return item_links.ItemLinkTarget(keeper, item.number, item.title, item.state is the_list.ItemState.CLOSED)
 
 
-def list_item_link(keeper: staff.StaffId, number: int, found: the_list.ListItem | None, words: str = "") -> str:
+def list_item_link(keeper: staff.StaffId, number: int, found: the_list.ListItem | the_list.ListSummary | None,
+                   words: str = "") -> str:
     """Link an item number and its words to the item card; a missing item says so."""
     if found is None:
         return (f'<a data-list-linked-card aria-haspopup="dialog" href="{html.escape(item_link(keeper, number))}">'
                 + f'#{number} not found</a>')
-    return (f'<a data-list-linked-card aria-haspopup="dialog" href="{item_card_href(ListRecord(keeper, found))}">'
+    return (f'<a data-list-linked-card aria-haspopup="dialog" href="{html.escape(item_link_target(keeper, found).fragment())}">'
             + f'#{number} {html.escape(words or found.title)}</a>')
 
 
@@ -2183,7 +2184,7 @@ class ListLinks:
     """The links and new-item sources of one folder, and a reader for its items."""
 
     sequence: the_list.SequenceLinkIndex
-    read: Callable[[int], the_list.ListItem | None]
+    read: Callable[[int], the_list.ListItem | the_list.ListSummary | None]
     sources: Mapping[int, the_list.NewItemSource]
     held_unlinks: tuple[HeldSequenceUnlink, ...] = ()
     tags: frozenset[str] = frozenset()
@@ -2238,10 +2239,9 @@ class ListLinks:
                 for folder, items in folders.items()}
 
     @staticmethod
-    def loaded(keeper: staff.StaffId, *, held_unlinks: tuple[HeldSequenceUnlink, ...] = (),
-               known: Iterable[the_list.ListItem] = ()) -> ListLinks:
+    def loaded(keeper: staff.StaffId, *, held_unlinks: tuple[HeldSequenceUnlink, ...] = ()) -> ListLinks:
         """Read the links of one folder for a single item; each linked item is read once."""
-        read_items: dict[int, the_list.ListItem | None] = {item.number: item for item in known}
+        read_items: dict[int, the_list.ListItem | None] = {}
 
         def read(number: int) -> the_list.ListItem | None:
             if number not in read_items:
@@ -2259,7 +2259,7 @@ NO_LINKS = ListLinks(the_list.SequenceLinkIndex(()), lambda _: None, {})
 SEQUENCE_NOTE = "Items can run in parallel. The next item starts when all items before it are Delivered."
 
 
-def waiting_befores(item: the_list.ListItem, links: ListLinks) -> tuple[int, ...]:
+def waiting_befores(item: the_list.ListItem | the_list.ListSummary, links: ListLinks) -> tuple[int, ...]:
     """Give the items before this item that are not done yet."""
     if item.state is the_list.ItemState.CLOSED:
         return ()
@@ -2344,7 +2344,7 @@ class SequenceGroup:
     """The layout, records and version of the Sequence shown for an item."""
 
     steps: tuple[tuple[int, ...], ...]
-    items: Mapping[int, the_list.ListItem]
+    items: Mapping[int, the_list.ListItem | the_list.ListSummary]
     waits: Mapping[int, tuple[int, ...]]
     links: tuple[the_list.SequenceLink, ...]
     held_unlinks: tuple[HeldSequenceUnlink, ...]
@@ -2386,7 +2386,7 @@ def sequence_html(entry: ListRecord, sequence: SequenceGroup, members: staff.Sta
                     + f' data-list-linked-card aria-haspopup="dialog" href="{href}">'
                     + f'#{number} not found</a>{remove}</span></li>')
         you = '<span class="sequence-here">this item</span>' if here else ''
-        href = item_card_href(ListRecord(entry.keeper, found))
+        href = html.escape(item_link_target(entry.keeper, found).fragment())
         dialog = '' if here else ' data-list-linked-card aria-haspopup="dialog"'
         link = f'<a class="list-number-reference"{dialog} href="{href}">#{number}</a>'
         identity = f"linked-type-{entry.key.replace('/', '-')}-{number}"
@@ -2474,7 +2474,7 @@ def start_delay_choice(hours: int) -> str:
     return "At once" if not hours else delay_words(hours) + " later"
 
 
-def start_delay_html(item: the_list.ListItem, waiting: Sequence[int]) -> str:
+def start_delay_html(item: the_list.ListItem | the_list.ListSummary, waiting: Sequence[int]) -> str:
     """Set this item's start delay and name the items that it still waits for."""
     if item.state is the_list.ItemState.CLOSED or not the_list.after_numbers(item):
         return ''
@@ -5103,19 +5103,24 @@ def render_closed_rows(root: Path, *, held_unlinks: HeldSequenceUnlinks | None =
     """Render the Closed rows that the page reads after its first paint."""
     members = staff.snapshot()
     names = staff_names.StaffNames(members)
-    closed = sorted((ListRecord(row.keeper, row.item)
-                     for row in the_list.display_list_records(include_closed=True, closed_only=True)),
+    folders = the_list.closed_list_folders()
+    closed = sorted((ListRecord(folder.keeper, item) for folder in folders for item in folder.rows),
                     key=lambda entry: the_list.order(entry.item))
     zone = user_zone()
     today = datetime.now(zone)
     secret = form_secret(root)
     owner_display = owner_displays(names)
-    folders: dict[staff.StaffId, list[the_list.ListItem]] = {}
-    for entry in closed:
-        folders.setdefault(entry.keeper, []).append(entry.item)
-    folder_links = {keeper: ListLinks.loaded(keeper, known=items, held_unlinks=(
-        () if held_unlinks is None else held_unlinks.get(the_list.list_folder_identity(keeper), ())))
-        for keeper, items in folders.items()}
+
+    def links(folder: the_list.ClosedListFolder) -> ListLinks:
+        selected = {item.number: item for item in folder.rows}
+
+        def read(number: int) -> the_list.ListItem | the_list.ListSummary | None:
+            return selected.get(number) or folder.references.get(number)
+
+        held = () if held_unlinks is None else held_unlinks.get(the_list.list_folder_identity(folder.keeper), ())
+        return ListLinks(folder.sequence, read, folder.sources, held, folder.tags)
+
+    folder_links = {folder.keeper: links(folder) for folder in folders}
     pictures = PictureLinkStore(root)
     changes = list_changes(root, closed, members, zone)
     body = ''.join(closed_row(entry, index, names=names, today=today, secret=secret,
