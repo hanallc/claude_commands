@@ -1220,6 +1220,29 @@ class MoveJournalTests(unittest.TestCase):
         assert isinstance(evidence, moves.RecordedAutoEntries)
         self.assertEqual(evidence.entry_ids, frozenset({"workers-first", "workers-claude"}))
 
+    def test_replay_keeps_current_requests_with_a_route_without_why(self) -> None:
+        first: moves.RequestedMove = {**self.requested(), "cause": "auto", "why": "auto: first"}
+        second: moves.RequestedMove = {**first, "move_id": "second", "why": "auto: second"}
+        legacy_route = {"kind": "routed to claude", "at": first["at"], "tool": "codex",
+                        "fallback_at": first["at"], "owner": "codex1", "cause": "auto", "moved": ["direct"]}
+        path = moves.store_file()
+        path.parent.mkdir(parents=True)
+        saved = "".join(json.dumps(row) + "\n" for row in (first, legacy_route, second))
+        _ = path.write_text(saved)
+
+        evidence = moves.read_replay_evidence()
+
+        self.assertEqual(evidence, moves.MoveReplayEvidence((first, second),
+            moves.RecordedAutoEntries(frozenset({"first", "second"}))))
+        self.assertEqual(moves.read_journal(), [first, {**legacy_route, "why": "auto"}, second])
+        self.assertEqual(path.read_text(), saved)
+
+        for bad_route in ({**legacy_route, "why": None}, {**legacy_route, "moved": "direct"}):
+            with self.subTest(route=bad_route):
+                _ = path.write_text("".join(json.dumps(row) + "\n" for row in (first, bad_route, second)))
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(moves.read_replay_evidence(), moves.UnreadableMoveJournal())
+
     def test_replay_reader_skips_only_a_torn_final_line_and_holds_the_journal_lock(self) -> None:
         moves.append_move({**self.requested(), "cause": "auto", "why": "auto: first"})
         path = moves.store_file()
@@ -1296,18 +1319,6 @@ class MoveJournalTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[1], calls[0][7:])
         self.assertEqual(moves.read_moves(), [self.requested()])
-
-    def test_legacy_claude_routing_fills_reason_from_cause_at_read_boundary(self) -> None:
-        path = moves.store_file()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        _ = path.write_text(json.dumps({"kind": "routed to claude", "at": self.common()["at"],
-            "tool": "codex", "fallback_at": self.common()["at"], "owner": "codex1",
-            "cause": "refusal", "moved": ["direct"]}) + "\n")
-        rows = moves.read_journal()
-        self.assertEqual(len(rows), 1)
-        route = rows[0]
-        assert route["kind"] == "routed to claude"
-        self.assertEqual(route["why"], "refusal")
 
     def test_every_transition_kind_round_trips_without_losing_its_semantics(self) -> None:
         entries: list[moves.MoveWriteEntry] = [
@@ -2207,9 +2218,11 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
         renewal: list[Callable[[], None]] = []
         intervals: list[float] = []
         stamps: list[float] = []
+        errors = io.StringIO()
         end = threading.Event()
         stamp = 1_700_000_000
         now = float(stamp)
+        utime = os.utime
 
         def start_thread(*, target: Callable[[], None], daemon: bool) -> Mock:
             self.assertTrue(daemon)
@@ -2217,18 +2230,24 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
 
         def wait(interval: float) -> bool:
             nonlocal now
-            if end.is_set() or intervals:
+            if end.is_set() or len(intervals) == 2:
                 return True
             intervals.append(interval)
             now += interval
             return False
 
+        def touch(path: Path, times: tuple[float, float]) -> None:
+            if len(intervals) == 1:
+                raise RuntimeError("Fixture renewal failed once.")
+            utime(path, times)
+
         def exit_during_stop(*_args: object, **_kwargs: object) -> None:
             claim_file, = moves.member_move_claim_folder().glob("native-*")
-            os.utime(claim_file, (stamp, stamp))
-            with patch.object(time, "time", side_effect=lambda: now):
-                for renew in renewal:
-                    renew()
+            utime(claim_file, (stamp, stamp))
+            renew, = renewal
+            with (patch.object(time, "time", side_effect=lambda: now), patch.object(os, "utime", new=touch),
+                  redirect_stderr(errors)):
+                renew()
             stamps.append(claim_file.stat().st_mtime)
             raise SystemExit("Fixture exit during the stop.")
 
@@ -2239,9 +2258,10 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
               self.assertRaisesRegex(SystemExit, "Fixture exit during the stop")):
             _ = fixture.move("claude2")
 
-        self.assertEqual(intervals, [10])
-        self.assertEqual(stamps, [stamp + 10])
+        self.assertEqual(intervals, [10, 10])
+        self.assertEqual(stamps, [stamp + 20])
         self.assertTrue(end.is_set())
+        self.assertIn("could not refresh the admitted move claim: Fixture renewal failed once.", errors.getvalue())
 
     def test_account_moves_race_a_new_workers_selection(self) -> None:
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
@@ -2685,11 +2705,19 @@ class ProfileWorkerGroupTests(unittest.TestCase):
             capacity.assert_not_called()
             read.return_value = replace(reading, rows=(replace(row, read_at=now, resets_at=now + timedelta(days=7)),))
             with redirect_stderr(io.StringIO()) as errors:
-                self.assertEqual(accounts.main(["run-queued-profile", entry.id]), 3)
+                self.assertEqual(accounts.main(["run-queued-profile", entry.id]), 1)
             self.assertIn("no capacity", errors.getvalue())
             self.assertIsNone(moves.profile_submission_for_request(entry.controller_request))
             self.assertEqual(next_moves.read_profile_next_moves(), (entry,))
-            capacity.return_value = accounts.ProfileAccountCapacity("codex2", (choice,))
+            ready = accounts.ProfileAccountCapacity("codex2", (choice,))
+            unavailable = accounts.ProfileAccountCapacity("", ())
+            for readings in ([ready, unavailable], [ready, ready, unavailable]):
+                capacity.side_effect = readings
+                with redirect_stderr(io.StringIO()) as errors:
+                    self.assertEqual(accounts.main(["run-queued-profile", entry.id]), 1, errors.getvalue())
+                self.assertIsNone(moves.profile_submission_for_request(entry.controller_request))
+            capacity.side_effect = None
+            capacity.return_value = ready
             read.return_value = replace(reading, rows=(
                 replace(row, read_at=now, weekly_left_percent=65, resets_at=accounts.StatusUnavailable()),))
             self.assertEqual(accounts.main(["run-queued-profile", entry.id]), 0)

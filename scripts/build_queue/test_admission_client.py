@@ -399,6 +399,34 @@ print("placement image", flush=True)
                 self.assertEqual(client.admit(nested, lambda _wait: None, lambda: nested), wire.Refused("fixture admission"))
             acquire.assert_called_once()
 
+    def test_in_reservation_needs_the_scope_that_the_sidecar_names(self) -> None:
+        with AdmissionFixture() as fixture:
+            pid = os.getppid()
+            start = records.process_start_time(pid)
+            assert start is not None
+            outer = replace(fixture.request(owner=wire.Owner(pid, start)), sidecar=str(fixture.root / "step.cgroup"))
+            with fixture.loop_turn():
+                grant = only_admitted(fixture.server.handle_request(outer))
+            scope = "/sys/fs/cgroup/builds.slice/fixture-step.scope"
+            detached = "/sys/fs/cgroup/builds.slice/builds-detached.slice/builds-detached-1.slice/fixture-step.scope"
+            cgroup = fixture.root / "cgroup"
+            marker = f"{grant.reservation}\t{pid}\t{fixture.state_dir}\t{fixture.socket_path}"
+            cases: tuple[tuple[str, str, str, dict[str, str], str, bool], ...] = (
+                ("own scope", scope, scope, {}, grant.reservation, True),
+                ("other reservation", scope, scope, {}, "other-reservation", False),
+                ("other scope", scope, "/sys/fs/cgroup/builds.slice/other.scope", {}, grant.reservation, False),
+                ("detached scope", detached, detached, {}, grant.reservation, False),
+                ("named detached scope", detached, detached, {"BUILDLOG_STEP_SCOPE": detached}, grant.reservation, True))
+            for name, named, own, extra, reservation, expected in cases:
+                with self.subTest(case=name):
+                    _ = Path(outer.sidecar).write_text(named + "\n")
+                    _ = cgroup.write_text(f"0::{own.removeprefix('/sys/fs/cgroup')}\n")
+                    with (mock.patch.dict(os.environ, {"BUILDLOG_RESERVED_STEP": marker, "BUILDLOG_STEP_SCOPE": "", **extra}),
+                          mock.patch.object(client, "SELF_CGROUP", cgroup)):
+                        self.assertEqual(client.in_reservation(reservation), expected)
+            with mock.patch.dict(os.environ, {"BUILDLOG_RESERVED_STEP": ""}), mock.patch.object(client, "SELF_CGROUP", cgroup):
+                self.assertFalse(client.in_reservation(grant.reservation))
+
     def test_placement_status_cli_reads_current_closed_and_unknown_over_the_socket(self) -> None:
         from scripts.build_queue import admission_wire as status_wire, placement
         from scripts.build_queue.placement_test_support import placement_request
@@ -2588,6 +2616,54 @@ print("placement image", flush=True)
                     "build queue unreachable for 5 s; step stopped; cargo token given back"), 1)
                 self.doCleanups()
 
+    def no_retry_place_step(self, fixture: AdmissionFixture, *outage: str) -> tuple[int, str, str]:
+        request = fixture.request()
+        arguments = ["place-step", "--once", "--wait-events", "--no-retry", *outage,
+            "--pid", str(request.owner.pid), "--episode", request.episode, "--since", str(request.since),
+            "--repo-root", str(fixture.root), "--assignment-file", str(fixture.root / "assignment.json"),
+            "--", "cargo", "check"]
+        transport = self.use_transport(fixture, *(Exchange(connect_error=FileNotFoundError()) for _ in range(3)))
+        with mock.patch.object(step_estimator, "step_estimate", return_value=step_estimator.StepEstimate(
+                 request.profile, step_estimator.ReusableEstimate())), \
+             redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()) as output:
+            code = client.main(arguments)
+        self.assertEqual(transport.attempts, [0])
+        self.doCleanups()
+        return code, output.getvalue(), errors.getvalue()
+
+    def test_a_no_retry_placement_gives_the_outage_to_the_shell_at_once(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.configure(reconnect_seconds=3, unreachable_limit_seconds=5)
+            before = time.time()
+            code, output, errors = self.no_retry_place_step(fixture)
+            self.assertEqual(code, client.PLACEMENT_OUTAGE_STATUS, errors)
+            kind, since, seconds, noticed = output.strip().split("\t")
+            self.assertEqual((kind, seconds), ("outage", "3"))
+            self.assertGreaterEqual(float(since), before - 1)
+            self.assertGreaterEqual(float(noticed), float(since))
+            self.assertEqual(fixture.clock.monotonic(), 0)
+            self.assertEqual(errors.count("build queue not reachable; trying for 5 s"), 1)
+            self.assertEqual(errors.count("admission service unavailable: no socket; waiting again"), 1)
+            code, output, errors = self.no_retry_place_step(fixture, "--outage-since", since, "--outage-noticed", noticed)
+            self.assertEqual(code, client.PLACEMENT_OUTAGE_STATUS, errors)
+            self.assertEqual(output.strip().split("\t")[1:], [since, "3", noticed])
+            self.assertNotIn("not reachable", errors)
+            self.assertNotIn("waiting again", errors)
+            # A long outage still prints a live line at each outage notice interval.
+            late = str(time.time() - records.read_memory_config().outage_notice_seconds - 1)
+            code, output, errors = self.no_retry_place_step(fixture, "--outage-since", since, "--outage-noticed", late)
+            self.assertEqual(code, client.PLACEMENT_OUTAGE_STATUS, errors)
+            self.assertEqual(errors.count("admission service unavailable: no socket; waiting again"), 1)
+            self.assertGreater(float(output.strip().split("\t")[3]), float(late))
+
+    def test_a_no_retry_placement_past_the_unreachable_limit_stops(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.configure(reconnect_seconds=3, unreachable_limit_seconds=5)
+            code, output, errors = self.no_retry_place_step(fixture, "--outage-since", str(time.time() - 6))
+            self.assertNotEqual(code, client.PLACEMENT_OUTAGE_STATUS, errors)
+            self.assertNotIn("outage", output)
+            self.assertIn("build queue unreachable for 5 s", errors)
+
     def test_repeated_accepted_connections_without_replies_stop_at_the_unreachable_limit(self) -> None:
         with AdmissionFixture() as fixture:
             fixture.configure(unreachable_limit_seconds=0.3)
@@ -2638,6 +2714,26 @@ print("placement image", flush=True)
             self.assertEqual(transport.requests, [request, request])
             self.assertEqual(output.getvalue().count(
                 "build queue unreachable for 0.3 s; step stopped; cargo token given back"), 1)
+
+    def test_an_old_history_call_still_reads_a_later_answer(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.configure(silence_seconds=120, reconnect_seconds=2, unreachable_limit_seconds=300)
+            silent = [Exchange(TimeoutError()) for _ in range(40)]
+            transport = self.use_transport(fixture, *silent, Exchange(reply_bytes(wire.BuildHistoryReply(7))))
+            with redirect_stderr(io.StringIO()):
+                generation = client.build_history_generation()
+            self.assertEqual(generation, records.BuildHistoryGeneration(7))
+            self.assertGreater(fixture.clock.monotonic(), 120)
+            self.assertEqual(len(transport.requests), 41)
+
+    def test_a_silent_history_service_stops_at_the_unreachable_limit(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.configure(silence_seconds=120, reconnect_seconds=2, unreachable_limit_seconds=10)
+            _ = self.use_transport(fixture, *(Exchange(TimeoutError()) for _ in range(10)))
+            with redirect_stderr(io.StringIO()), self.assertRaisesRegex(
+                    client.CheckerFailure, "build queue unreachable for 10 s"):
+                _ = client.build_history_generation()
+            self.assertGreaterEqual(fixture.clock.monotonic(), 10)
 
     def test_a_valid_reply_after_the_unreachable_limit_keeps_the_wait(self) -> None:
         with AdmissionFixture() as fixture:

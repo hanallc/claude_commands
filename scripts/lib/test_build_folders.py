@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import ast
 from concurrent.futures import ThreadPoolExecutor
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Collection, Generator, Sequence
 from datetime import datetime, timezone
 import os
 import errno
@@ -217,7 +217,7 @@ class ChildPublicationTests(unittest.TestCase):
         path = root / "checkout"
         path.mkdir()
         command = ("true",)
-        environment = {"HOME": str(root), copy_record.ROOT_ENV: str(root)}
+        environment = {"HOME": str(root), "CONF_DIR": str(root), copy_record.ROOT_ENV: str(root)}
         with mock.patch.dict(os.environ, environment), folders.independent_publications():
             with folders.hold_path_changes((path,)) as hold:
                 with mock.patch.object(subprocess, "Popen") as start:
@@ -6681,6 +6681,24 @@ os._exit(0)
             self.assertEqual(path, self.root / "verify-2")
         self.assertTrue((self.root / "verify").is_dir())
 
+    def test_a_name_made_between_the_check_and_the_lock_is_passed_over(self) -> None:
+        # Group 8 s50, Dec 12: another run made copies-source-3 after this run checked the name.
+        root = folders.build_root().resolve()
+        root.mkdir(parents=True, exist_ok=True)
+        made = root / "copies"
+        check_roots = folder_publication.check_publication_roots
+
+        def another_run_makes_the_folder(state: Path, names: Collection[folder_publication.VerifiedPublicationName], *,
+                                         bind: bool) -> None:
+            if not made.exists():
+                made.mkdir()
+            check_roots(state, names, bind=bind)
+
+        with (mock.patch.object(folder_publication, "check_publication_roots", another_run_makes_the_folder),
+              folders.tool_folder("copies", root) as path):
+            self.assertEqual(path, root / "copies-2")
+        self.assertTrue(made.is_dir())
+
     def test_a_folder_without_a_lease_record_is_kept_and_passed_over(self) -> None:
         held = self.root / "report"
         held.mkdir()
@@ -6738,6 +6756,35 @@ class MacMirrorHoldTests(unittest.TestCase):
                             pass
                 with folders.mac_mirror_hold(mirror, folders.MacMirrorHold.EXCLUSIVE) as held:
                     self.assertIsInstance(held, int)
+
+    def test_the_removal_probe_holds_existing_locks_without_creating_files(self) -> None:
+        from scripts.mac_test import floor_claims
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        mirror = root / "repository"
+        target = mirror / "nested" / "checkout"
+        target.mkdir(parents=True)
+        parent = self.enterContext(folders.authorized_removal_parent(target, root=root))
+        mode = folders.MacMirrorHold.CHECK_REMOVAL
+        lease = floor_claims.mirror_lock_path(mirror)
+
+        with folders.mac_mirror_hold(target, mode, root=root, removal_parent=parent) as checked:
+            self.assertIs(checked, folders.MacFloorRemovalProbe.CLEAR)
+            self.assertEqual(list(root.iterdir()), [mirror])
+
+        for kind in folders.MacFloorLeaseFile:
+            lock = lease.with_name(lease.name + kind.value)
+            with self.subTest(kind=kind), lock.open("w+") as holder:
+                fcntl.flock(holder, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                with (self.assertRaises(BlockingIOError),
+                      folders.mac_mirror_hold(target, mode, root=root, removal_parent=parent)):
+                    self.fail("the removal probe accepted a held lock")
+                fcntl.flock(holder, fcntl.LOCK_UN)
+                with folders.mac_mirror_hold(target, mode, root=root, removal_parent=parent):
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(holder, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            lock.unlink()
+        self.assertEqual(list(root.iterdir()), [mirror])
 
     def test_upgrade_without_the_shared_hold_of_the_caller_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

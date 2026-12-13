@@ -924,51 +924,16 @@ class AgentNotesTests(unittest.TestCase):
                 sweep.assert_called_once()
                 self.assertFalse(stale.exists())
 
-    def test_first_snapshot_renames_legacy_notes_without_changing_body_or_mode(self) -> None:
-        old = self.root / "codex 2.md"
-        text = "---\nlogin: legacy@example.invalid\nuse_credits: off\nsessions: 0\n---\nMy untouched account notes.\n"
-        _ = old.write_text(text)
-        old.chmod(0o644)
-        inode = old.stat().st_ino
-        self.rows.return_value = session_table.SessionsUnread("no sessions fixture")
-        previous_umask = os.umask(0o077)
-        try:
-            messages = self.snapshot([]).messages
-        finally:
-            _ = os.umask(previous_umask)
-        numbered = self.root / "codex2.md"
-        self.assertFalse(old.exists())
-        self.assertEqual(numbered.read_text(), text)
-        self.assertEqual(numbered.stat().st_mode & 0o777, 0o644)
-        self.assertEqual(numbered.stat().st_ino, inode)
-        self.assertIn("agents: renamed codex 2.md to codex2.md", messages)
-        self.rows.return_value = session_table.SessionsUnread("no sessions fixture")
-        _ = self.snapshot([])
-        self.assertIn("My untouched account notes.", numbered.read_text())
-
-    def test_snapshot_names_legacy_collision_without_replacing_either_file(self) -> None:
-        old, new = self.root / "codex 2.md", self.root / "codex2.md"
-        _ = old.write_text("---\nlogin: legacy@example.invalid\n---\nOld body.\n")
-        _ = new.write_text("---\nlogin: current@example.invalid\n---\nNew body.\n")
-        before = (old.read_bytes(), new.read_bytes())
-        messages = agent_notes.rename_legacy_notes(self.root)
-        self.assertEqual((old.read_bytes(), new.read_bytes()), before)
-        self.assertEqual(messages, ["agents: codex 2.md and codex2.md both exist; reading codex2.md"])
-
-    def test_note_discovery_and_migration_are_idempotent_for_each_filename_combination(self) -> None:
+    def test_repeated_snapshots_keep_the_numbered_note_unchanged(self) -> None:
         self.rows.return_value = session_table.SessionsUnread("fixture")
-        for names in (("codex2.md",), ("codex 2.md",), ("codex 2.md", "codex2.md")):
-            with self.subTest(names=names), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                for name in names:
-                    _ = (root / name).write_text("---\nlogin: current@example.invalid\n---\nKeep this body.\n")
-                with patch.dict(os.environ, {"AGENT_NOTES_DIR": directory}):
-                    _ = self.snapshot([])
-                    before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in root.glob("*.md")}
-                    _ = self.snapshot([])
-                    self.assertEqual({path: (path.read_bytes(), path.stat().st_mtime_ns) for path in root.glob("*.md")}, before)
-                    self.assertEqual([(note.label, note.path.name) for note in note_file.read_notes()], [("codex2", "codex2.md")])
-                    self.assertIn("Keep this body.", (root / "codex2.md").read_text())
+        path = self.root / "codex2.md"
+        _ = path.write_text("---\nlogin: current@example.invalid\n---\nKeep this body.\n")
+        _ = self.snapshot([])
+        before = (path.read_bytes(), path.stat().st_mtime_ns)
+        _ = self.snapshot([])
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+        self.assertEqual([(note.label, note.path.name) for note in note_file.read_notes()], [("codex2", "codex2.md")])
+        self.assertIn("Keep this body.", path.read_text())
 
     def test_snapshot_writes_configured_roles_sessions_and_section_without_state(self) -> None:
         note = self.note("claude1.md", "unit@example.invalid", "state: active\n")

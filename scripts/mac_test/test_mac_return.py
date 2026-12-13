@@ -869,7 +869,7 @@ sys.exit(offload.main())
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.local_runs(), [])
-        self.assertNotIn("verify.sh: test --mac refused:", result.stderr)
+        self.assertNotIn("verify.sh: test on the Mac refused:", result.stderr)
         self.assertEqual({assignment.episode for assignment in authorizations}, {first.assignment.episode})
         self.assertNotEqual(authorizations[-1].attempt, first.assignment.attempt)
         self.assertEqual(reports[-1].outcome, placement.AttemptCompleted(0))
@@ -911,7 +911,7 @@ fi
 
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("mac_test: nextest setup failed\n", result.stderr)
-        self.assertIn("verify.sh: test --mac refused: the Mac claim state cannot be read;", result.stderr)
+        self.assertIn("verify.sh: test on the Mac refused: the Mac claim state cannot be read;", result.stderr)
         self.assertNotIn("the Mac does not answer; stop and submit again", result.stderr)
         report, = reports
         self.assertEqual(report.outcome, placement.PrelaunchRefused("state"))

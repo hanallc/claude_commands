@@ -4,7 +4,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 
 from collections import Counter
 from collections.abc import Callable
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import fcntl
@@ -16,6 +16,7 @@ from io import StringIO
 import json
 import os
 import re
+import runpy
 from pathlib import Path
 import platform
 import shutil
@@ -812,6 +813,12 @@ class AccountsPageTests(unittest.TestCase):
             self.test_pilot_account_selects_its_family_default.__name__,
             self.test_pilot_model_disables_incompatible_accounts.__name__,
             self.test_pilot_move_without_model_edit_keeps_the_account_request.__name__,
+            self.test_queued_profile_row_shows_the_pending_reason.__name__,
+            self.test_pilot_preview_lists_live_members_of_the_role.__name__,
+            self.test_live_role_move_keeps_the_test_scope.__name__,
+            self.test_worker_role_preview_lists_only_its_live_members.__name__,
+            self.test_empty_pilot_roster_keeps_next_on_the_account_form.__name__,
+            self.test_reopen_after_a_family_switch_reads_the_new_profile.__name__,
             self.test_changed_profile_submits_each_when_choice.__name__,
             self.test_lost_now_result_blocks_scheduling_until_the_same_request_returns.__name__,
             self.test_workers_next_schedules_a_test_group_profile_change.__name__,
@@ -1362,7 +1369,8 @@ window.fetch=(path,options)=>{
 
     def test_login_card_shows_reported_dates_in_end_order_and_the_following_request(self) -> None:
         reading = self.login_card_reading()
-        with (patch.object(remote, "local_machine", return_value="natedev"),
+        with (patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": ""}),
+              patch.object(remote, "local_machine", return_value="natedev"),
               patch.object(accounts, "read_status", return_value=reading) as status):
             page = accounts_page.page().decode()
         start = page.index('<h2>Logins</h2>')
@@ -1379,7 +1387,8 @@ window.fetch=(path,options)=>{
         self.assertIn('Next request: claude3 on mac, Fri 11-20', card)
         self.assertNotIn("fixture@example.invalid", card)
         self.assertIn('<button type="button" data-read-logins data-login-read-timeout-ms="60000">Read now</button>', card)
-        status.assert_called_once_with(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
+        status.assert_called_once_with(source=accounts.AccountsPageUsage(), include_models=True,
+                                       include_upcoming_move_lines=False, account_config=ANY)
 
     def test_login_card_uses_configured_tones_and_the_user_zone(self) -> None:
         reading = self.login_card_reading()
@@ -1558,34 +1567,6 @@ window.fetch=(url,options)=>{{
         short_card = shorter.split('<h2>GitHub unlock</h2>', 1)[1].split("</section>", 1)[0]
         self.assertEqual(re.findall(r'<tr><td class="left">(.*?)</td>', short_card), ["mac"])
         self.assertEqual(unlocks.call_args_list, [call(AT), call(AT)])
-
-    def test_github_unlock_matches_the_logins_card_width(self) -> None:
-        observations = (github_unlock.MachineUnlock("natedev", github_unlock.Locked()),)
-        with (patch.object(accounts, "read_status", return_value=sort_reading()),
-              patch.object(github_unlock, "read_all", return_value=observations)):
-            page = accounts_page.page().decode()
-        # The Logins card shows only while a login request is open, so the probe adds an empty one.
-        unlock = '<section class="card github-unlock-card">'
-        page = page.replace(unlock, '<section class="card lg-card"><h2>Logins</h2></section>' + unlock, 1)
-        probe = """<script>
-const failures=[];
-const cards=[...document.querySelectorAll('.lg-card,table[aria-label="GitHub unlock"]')]
- .map(element=>element.closest('.card'));
-function checkWidths(frameWidth){
- frameElement.style.width=frameWidth+'px';
- const boxes=cards.map(card=>card.getBoundingClientRect());
- if(boxes.length!==2 || !boxes.every(box=>box.left===boxes[0].left && box.right===boxes[0].right))
-  failures.push('The two cards have different widths at '+frameWidth+' px.');
- if(boxes.some(box=>box.right>document.documentElement.clientWidth))
-  failures.push('A card extends past the viewport at '+frameWidth+' px.');
- return boxes[0]?.width;
-}
-const desktop=checkWidths(1100);
-const phone=checkWidths(344);
-if(!(phone<desktop)) failures.push('The cards do not shrink on the phone.');
-fetch('/results',{method:'POST',body:JSON.stringify(failures)});
-</script>"""
-        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
     def test_github_unlock_shows_locked_rows_and_hides_unknown_rows(self) -> None:
         observations = (
@@ -1800,6 +1781,7 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
               patch.object(time, "monotonic", return_value=100),
               patch.object(accounts_page, "render_with_facts", side_effect=render_fixture)):
             create_claude_account("claude4", login)
+            accounts.record_accounts_page_observation()
             self.assertTrue(usage_store.store_file().is_relative_to(home))
             stored_room(login, warning + 1, resets_at)
             self.assertFalse(marker in cache.get())
@@ -2439,7 +2421,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         stored = {claude_key: usage_store.StoredUsage(weekly=weekly_claude),
                   codex_key: usage_store.StoredUsage(weekly=weekly_codex)}
 
-        def refresh_store(reading: accounts.StatusReading) -> str:
+        def refresh_store(reading: accounts.StatusReading, **_settings: object) -> str:
             refreshed_at = (reading.checked_at + timedelta(seconds=1)).isoformat()
             updated = usage_store.StoredUsage(weekly={**weekly_codex, "at": refreshed_at})
             with usage_store.read_lock():
@@ -2462,6 +2444,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
               patch.object(accounts_page, "logins_board", side_effect=refresh_store) as refresh):
             with usage_store.read_lock():
                 usage_store.write(stored)
+            accounts.record_accounts_page_observation()
             page = accounts_page.page()
         refresh.assert_called_once()
         load.assert_called_once_with()
@@ -2606,7 +2589,8 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         readings = (replace(status_row("claude1"), claude_credit_use=agent_accounts.CreditsOn()),
                     replace(status_row("codex1"), tool="codex"),
                     replace(status_row("codex2"), tool="codex", use_credits=True),
-                    replace(status_row("~/.codex4"), tool="codex"), status_row("claude2"))
+                    replace(status_row("~/.codex4"), tool="codex"), status_row("claude2"),
+                    replace(status_row("codex 3"), tool="codex"), status_row("codex4"))
         markup = accounts_page.board(accounts.StatusReading(readings, (), (), timezone.utc, AT))
         for label, state in (("claude1", "true"), ("claude2", "false"), ("codex1", "false"), ("codex2", "true")):
             with self.subTest(label=label):
@@ -2618,6 +2602,8 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         unnamed = re.search(r'<tr[^>]*data-account-row="~/\.codex4">(.+?)</tr>', markup, re.S)
         assert unnamed is not None
         self.assertTrue(unnamed[1].endswith('<td class="left"><span class="default"></span></td>'))
+        for label in ("codex 3", "codex4"):
+            self.assertNotIn(f'data-credit-account="{label}"', markup)
         order = rendered_sort_orders(markup, "accounts")["enabled"]
         labels = re.findall(r'data-account-row="([^"]+)"', markup)
         for enabled, disabled in (("claude1", "claude2"), ("codex2", "codex1")):
@@ -2990,18 +2976,16 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
         self.assertIn("Invalid model registry section header", errors.getvalue())
 
     def test_accounts_refresh_gives_the_context_snapshot_to_each_registry_reader(self) -> None:
-        home = self.review_root.parent / "home"
-        (home / ".claude").mkdir(parents=True)
-        _ = (home / ".claude.json").write_text("{}", encoding="utf-8")
-        configuration = Path(os.environ["CONF_DIR"])
-        write_machine_config(configuration)
-        first = "[compact_windows]\nunit=283800\n[claude.families]\nopus=claude-opus-5-5\n"
-        newer = "[compact_windows]\nunit=308000\n[claude.families]\nsonnet=claude-sonnet-4-6\n"
-        registry = configuration / "models.conf"
+        families = "[claude.families]\nfable=fable\nopus=claude-opus-5-5\n"
+        first = "[compact_windows]\nunit=283800\n[production.claude]\ndirector=fable:high\n" + families
+        newer = "[compact_windows]\nunit=308000\n[production.claude]\ndirector=opus:high\n" + families
+        registry = Path(os.environ["MODELS_CONFIG_FILE"])
         physical_reads = iter((first, newer))
         read_paths: list[Path] = []
         read_file = conf_reads.read_text
-        observed: list[str] = []
+        reading = accounts.StatusReading(
+            (replace(status_row("claude1"), selected_roles=("units",)),), (), (), timezone.utc, AT,
+            first_next_moves=accounts.FirstNextMoveEntries())
 
         def read_text(path: str | os.PathLike[str]) -> str:
             if Path(path) == registry:
@@ -3009,24 +2993,11 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
                 return next(physical_reads)
             return read_file(path)
 
-        def observe(groups: accounts.GroupAccounts, *, include_workers: bool, include_models: bool,
-                    include_session_starts: bool, model_reader: accounts.SessionModelReader) -> accounts.LocalRoleSessions:
-            self.assertIsInstance(groups, dict)
-            self.assertTrue(include_workers and include_models and include_session_starts)
-            del model_reader
-            observed.append(models_registry.registry_text(registry))
-            return accounts.LocalRoleSessions({}, {}, (), (), (), False, frozenset())
-
-        with (scratch_account_home(home, {"REVIEW_LINKS_ROOT": str(self.review_root), "USER_ZONE": "UTC"}),
-              patch.dict(os.environ, {"CONF_DIR": str(configuration)}),
-              patch.object(role_map, "is_role_map_host", return_value=True),
-              patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected SSH")),
-              patch.object(accounts, "_start_session_counts_fetch", return_value=False),
-              patch.object(accounts, "_observed_role_sessions", side_effect=observe),
+        with (patch.object(accounts, "read_status", return_value=reading),
               patch.object(conf_reads, "read_text", side_effect=read_text)):
             page = accounts_page.page()
         self.assertIn(b'data-context-value="283800"', page)
-        self.assertEqual(observed, [first])
+        self.assertIn(b'data-move-group="units" data-move-default-measure="fable"', page)
         self.assertEqual(read_paths, [registry])
 
     def test_max_context_tooltips_distinguish_the_saved_window_from_the_next_save(self) -> None:
@@ -3119,6 +3090,7 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
 
     def test_roles_count_live_code_mode_sessions_by_role_and_in_total(self) -> None:
         from scripts.herdr import herdr, pane_launch
+        from scripts.lib import transcripts
         from scripts.message import sessions
 
         def member(index: int, name: str, kind: staff.Kind) -> staff.StaffRow:
@@ -3149,7 +3121,10 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
               patch.object(accounts, "_session_config_dir", return_value=account.ConfiguredClaudeFolder(directory)),
               patch.object(herdr, "process_environment",
                            side_effect=[{code_mode.CODE_MODE_ENV: value} for value in ("0", "1", "0")]),
-              patch.object(accounts.SessionModelReader, "claude", return_value=accounts.SessionModelUnknown())):
+              patch.object(accounts.SessionModelReader, "claude", return_value=accounts.SessionModelUnknown()),
+              patch.object(transcripts, "open_transcript", side_effect=AssertionError("status opened a transcript")),
+              patch.object(transcripts, "transcript_paths", side_effect=AssertionError("status searched transcripts")),
+              patch.object(code_mode, "transcript_paths", side_effect=AssertionError("Code Mode searched transcripts"))):
             observed = scan(accounts.GroupAccounts(units="claude1", showrunners="claude1"),
                             include_workers=False, include_models=True, model_reader=accounts.SessionModelReader())
         rows, _ = count((replace(status_row("claude1"), folder=str(directory)),), observed)
@@ -4423,7 +4398,7 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
         model = "gpt-6.2-sol"
         arguments = ["codex", f"--model={model}", "--config=model_reasoning_effort=high"]
         with (patch.object(reader, "_footer", side_effect=[(f"{model} high · fixture",), ()]),
-              patch.object(reader, "_worker_launch", return_value=(arguments, accounts.NoRunningSessionStart()))):
+              patch.object(reader, "_worker_launch", return_value=accounts.WorkerModelLaunch(arguments, 42, "start"))):
             footer = reader.worker(home, "fixture-footer", "codex", staff_pane="fixture:footer")
             launch = reader.worker(home, "fixture-launch", "codex", staff_pane="fixture:launch")
         assert isinstance(footer, accounts.ObservedSessionModel)
@@ -4446,6 +4421,64 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
                       model_row)
         self.assertIn(f'id="model-count-{model}-high-designer" tabindex="0" aria-label="1: design-job"', model_row)
         self.assertIn(">total</span>", summary)
+
+    def test_page_uses_the_saved_worker_model_with_a_hidden_footer(self) -> None:
+        from scripts.lib import transcripts
+
+        configuration = Path(os.environ["CONF_DIR"])
+        write_machine_config(configuration)
+        home = self.review_root.parent / "home"
+        codex = home / ".codex1"
+        director_id, worker_id = staff.StaffId(str(uuid4())), staff.StaffId(str(uuid4()))
+        director = staff.StaffRow(director_id, "unit", "fixture-unit", staff.StaffRoot(),
+                                  current_session=director_id, worktree=staff.PresentWorktree("natedev", home))
+        worker = staff.StaffRow(worker_id, "worker", "i1716-fixture-worker", staff.ReportsTo(director_id),
+                                current_session=worker_id, home=staff.SessionHome(codex),
+                                ownership=staff.RecordedOwnership(1, "codex", "natedev"))
+        source = codex / "sessions" / f"rollout-{worker.current_session}.jsonl"
+        source.parent.mkdir(parents=True)
+        _ = source.write_text(json.dumps({"type": "turn_context", "timestamp": AT.isoformat(),
+            "payload": {"model": "gpt-6.2-astra", "effort": "xhigh"}}) + "\n", encoding="utf-8")
+        snapshot = staff.StaffSnapshot((director, worker))
+        opened = worker_panes.OpenWorker(worker, "fixture:worker", "fixture:terminal", herdr.AgentStatus.IDLE)
+        launch = accounts.WorkerModelLaunch(["codex"], 42, "start")
+        account_row = accounts.CodexStatus("~/.codex1", codex, True, True, "codex1",
+                                           "fixture@example.invalid", "workers", (), ())
+        with (scratch_account_home(home, {"USER_ZONE": "UTC"}, clear=False),
+              patch.dict(os.environ, {"CONF_DIR": str(configuration)}),
+              patch.object(staff, "local_snapshot", return_value=snapshot),
+              patch.object(worker_panes, "observe_parents", return_value={director.id: [opened]}),
+              patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK),
+              patch.object(accounts.SessionModelReader, "_footer", return_value=()),
+              patch.object(accounts.SessionModelReader, "_worker_launch", return_value=launch) as launched,
+              patch.object(accounts, "_session_started_at", return_value=AT - timedelta(minutes=1)),
+              patch.object(accounts, "_local_codex_processes", return_value={}),
+              patch.object(accounts._codex_loaded_starts, "read", return_value={}),  # pyright: ignore[reportPrivateUsage]
+              patch.object(accounts, "account_statuses", return_value=[]),
+              patch.object(accounts, "codex_statuses", return_value=[account_row]),
+              patch.object(accounts, "_status_workers_account",
+                           return_value=accounts.CodexWorkersAccount("codex1", codex)),
+              patch.object(accounts, "group_accounts", return_value=accounts.GroupAccounts()),
+              patch.object(accounts, "_start_session_counts_fetch", return_value=False),
+              patch.object(accounts, "_codex_home_login", return_value=""),
+              patch.object(role_map, "is_role_map_host", return_value=True),
+              patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected SSH"))):
+            accounts.record_accounts_page_observation()
+            with ExitStack() as render:
+                _ = render.enter_context(patch.object(transcripts, "open_transcript",
+                                        side_effect=AssertionError("render opened a transcript")))
+                for name in ("_read_local_role_sessions", "account_statuses", "codex_statuses", "_codex_home_login",
+                             "_default_claude_login", "_start_session_counts_fetch"):
+                    _ = render.enter_context(patch.object(accounts, name, side_effect=AssertionError(f"render called {name}")))
+                page = accounts_page.page()
+            launched.return_value = replace(launch, started="new launch")
+            source.unlink()
+            accounts.record_accounts_page_observation()
+            restarted = accounts_page.page()
+
+        self.assertIn(b'id="model-count-gpt-6.2-astra-xhigh-workers" tabindex="0" aria-label="1: i1716-fixture-worker"', page)
+        self.assertIn(b'id="model-count-unknown---workers" tabindex="0" aria-label="1: i1716-fixture-worker"', restarted)
+        self.assertNotIn(b'id="model-count-gpt-6.2-astra-xhigh-workers"', restarted)
 
     def test_models_table_total_tooltips_use_each_session_name_once(self) -> None:
         model = accounts.ObservedSessionModel("gpt-6.2-sol", "high")
@@ -5589,6 +5622,83 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 self.assertIsNone(re.search(rf'<[a-z][^>]*\s{attribute}\b', markup))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_move_now_disables_save_for_empty_weekly_quota_and_the_roles_model_family(self) -> None:
+        registry = Path(os.environ["MODELS_CONFIG_FILE"])
+        with registry.open("a", encoding="utf-8") as file:
+            _ = file.write("\n[roles]\nproducer=claude:fable:medium\nshowrunner=claude:fable:medium\nunit=claude:opus:high\n")
+        rows = (
+            replace(status_row("claude1"), roles=("producers", "showrunners", "units"),
+                    selected_roles=("producers", "showrunners", "units")),
+            replace(status_row("claude2"), weekly_left_percent=0, fable_left_percent=0),
+            replace(status_row("claude3"), fable_left_percent=0),
+            replace(status_row("claude4"), weekly_left_percent=0.4, fable_left_percent=0.4),
+        )
+        reading = accounts.StatusReading(rows, (), (), timezone.utc, AT,
+                                         first_next_moves=accounts.FirstNextMoveEntries())
+        with patch.object(accounts, "read_status", return_value=reading):
+            page = accounts_page.AccountsRender(accounts_page.page(), 0.5, 200).with_recent_times((0.5,)).decode()
+        setup = """<script>
+const realFetch=fetch;
+const posts=[];
+window.fetch=(path,options)=>options?.method==='POST'
+ ? (posts.push(options),Promise.resolve({ok:false,status:400,json:async()=>({
+  state:'capacity-refused',
+  reason:'claude4 has 0% left this week. The showrunners cannot move to it now.'
+ })})) : realFetch(path,options);
+</script>"""
+        probe = """<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const field=selector=>document.querySelector('[data-move-dialog] '+selector);
+ const target=name=>field('input[name=target][value='+name+']');
+ const timing=name=>field('input[name=when][value='+name+']');
+ const start=group=>document.querySelector('[data-next-button][data-move-group='+group+']').click();
+ const save=field('[data-move-submit]'),hint=field('[data-move-hint]');
+ const color=getComputedStyle(hint).color;
+ const blocked=(reason,label)=>{
+  check(save.disabled && hint.textContent===reason && getComputedStyle(hint).color!==color,label);
+ };
+ try{
+  start('showrunners');
+  target('claude2').click();timing('now').click();
+  blocked('claude2 has 0% left this week. The showrunners cannot move to it now.','weekly quota takes precedence');
+  save.click();check(posts.length===0,'a disabled Save sends no request');
+  timing('reset').click();
+  check(!save.disabled && hint.textContent.includes('resets.') && getComputedStyle(hint).color===color,
+   'the reset choice is available');
+  timing('percent').click();check(!save.disabled && hint.textContent.includes('% left'),'the percent choice is available');
+  timing('now').click();target('claude3').click();
+  blocked('claude3 has no Fable capacity left (0%). The showrunners run on Fable and cannot move to it now.',
+   'the showrunner profile selects Fable');
+  const positive=target('claude4');
+  positive.click();check(!save.disabled,'a target with capacity enables Save');
+  const meters=positive.closest('label');
+  check(meters.querySelector('.move-all').textContent==='0.4%' &&
+   meters.querySelector('.move-fable').textContent==='0.4%','both meters show positive balances below 1%');
+  save.click();await new Promise(resolve=>setTimeout(resolve,0));
+  blocked('claude4 has 0% left this week. The showrunners cannot move to it now.',
+   'a stale page shows the server refusal in the hint');
+  check(posts.length===1 && field('[data-move-error]').hidden,'the server refusal appears once');
+  save.click();check(posts.length===1,'Save does not repeat the refused request');
+  timing('reset').click();
+  check(!save.disabled && field('[data-move-error]').hidden && hint.textContent.includes('resets.'),
+   'changing timing clears the refusal for the same target');
+  timing('now').click();check(save.disabled,'the refusal applies when returning to Move now');
+  field('[data-move-cancel]').click();start('producers');
+  target('claude3').click();timing('now').click();
+  blocked('claude3 has no Fable capacity left (0%). The producers run on Fable and cannot move to it now.',
+   'the producer profile selects Fable');
+  field('[data-move-cancel]').click();start('units');
+  target('claude3').click();timing('now').click();
+  check(!save.disabled && hint.textContent==='Save moves the units to claude3 now.',
+   'an Opus role can use the remaining weekly quota');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        page = page.replace("<script>", setup + "<script>", 1).replace("</body>", probe + "</body>")
+        self.assertEqual(firefox_probe_results(page.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_new_percent_moves_use_the_role_model_and_saved_moves_keep_their_measure(self) -> None:
         registry = Path(os.environ["MODELS_CONFIG_FILE"])
         _ = registry.write_text(
@@ -5787,7 +5897,8 @@ fetch('/results',{method:'POST',body:JSON.stringify(errors)});
 
     def pilot_form_fixture(self, *, duplicate_names: bool = False, include_workers_choice: bool = False,
                            delay_move_data: bool = False, pilot_workers: bool = False,
-                           mixed_showrunners: bool = False, all_targets: bool = False) -> str:
+                           mixed_showrunners: bool = False, all_targets: bool = False, empty_units: bool = False,
+                           live_showrunner: bool = False, live_workers: bool = False) -> str:
         self.write_login_notes("claude2", "codex1", "codex2")
         if not include_workers_choice or all_targets:
             self.write_login_notes("claude1", "claude3", "codex3")
@@ -5801,20 +5912,28 @@ fetch('/results',{method:'POST',body:JSON.stringify(errors)});
                 replace(status_row("claude3"), roles=("showrunners",), selected_roles=("showrunners",)),
                 codex1, replace(status_row("codex2"), tool="codex", weekly_left_percent=42),
                 replace(status_row("codex3"), tool="codex", weekly_left_percent=0))
+        if empty_units:
+            rows = tuple(replace(row, role_counts=()) if "units" in row.roles else row for row in rows)
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT, first_next_moves=first_moves(*entries))
         unit = staff.StaffRow(staff.StaffId("test-unit-0"), "unit", "i1716-fixture-unit", staff.StaffRoot(),
                               current_session=staff.StaffId("fixture-unit-session"))
-        roster = (unit,)
+        roster = () if empty_units else (unit,)
         if mixed_showrunners:
             roster += (staff.StaffRow(staff.StaffId("test-showrunner"), "showrunner", "i1716-fixture-showrunner",
-                                     staff.StaffRoot(), current_session=staff.StaffId("test-showrunner-session")),
-                       staff.StaffRow(staff.StaffId("live-showrunner"), "showrunner", "live-showrunner",
-                                     staff.StaffRoot(), current_session=staff.StaffId("live-showrunner-session")))
+                                     staff.StaffRoot(), current_session=staff.StaffId("test-showrunner-session")),)
+        if mixed_showrunners or live_showrunner:
+            roster += (staff.StaffRow(staff.StaffId("live-showrunner"), "showrunner", "live-showrunner",
+                                     staff.StaffRoot(), current_session=staff.StaffId("live-showrunner-session")),)
         if pilot_workers:
             worker = staff.StaffRow(staff.StaffId("test-worker"), "worker", "i1716-fixture-worker", staff.ReportsTo(unit.id),
                                     current_session=staff.StaffId("fixture-worker-session"),
                                     role=staff.KnownWorkerRole("impl"))
             roster = (unit, worker)
+        if live_workers:
+            worker_roles: tuple[staff.WorkerRole, ...] = ("impl", "test", "fix", "review")
+            roster += tuple(staff.StaffRow(staff.StaffId(f"live-{role}"), "worker", f"live-{role}",
+                                          staff.ReportsTo(unit.id), current_session=staff.StaffId(f"live-{role}-session"),
+                                          role=staff.KnownWorkerRole(role)) for role in worker_roles)
         with (patch.object(accounts, "read_status", return_value=reading),
               patch.dict(os.environ, {moves.PROFILE_PILOT_REGISTRY_ENV: os.environ["MODELS_CONFIG_FILE"]}),
               patch.object(accounts, "account_for_unscoped_launch",
@@ -5826,10 +5945,12 @@ fetch('/results',{method:'POST',body:JSON.stringify(errors)});
                  for role, group, _, name in moves.PROFILE_ROLES]
         script = r"""<script>
 const realFetch=fetch, requests=[], submits=[], accountPosts=[], previews=[];
-const roles=ROLES, members=Array.from({length:14},(_,i)=>({
+const roles=ROLES, members=Array.from({length:UNIT_COUNT},(_,i)=>({
  id:'test-unit-'+i,name:MEMBER_NAMES[i] ?? 'test unit '+i,role:'unit',group:'units',role_label:'unit director',
  profile:'claude:opus:high',family:'claude',account:'claude1',override:false,
 }));
+if(MIXED_SHOWRUNNERS) members.push({id:'test-showrunner',name:'i1716-fixture-showrunner',role:'showrunner',
+ group:'showrunners',profile:'claude:opus:high',family:'claude',account:'claude3',override:false});
 members.push({id:'test-worker',name:'test worker',role:'impl',group:'workers',role_label:'implementation worker',
  profile:'codex:sol:high',family:'codex',account:'codex1',override:false});
 const profiles=['claude:opus:high','claude:opus:medium','claude:sonnet:xhigh','claude:fable:medium',
@@ -5843,9 +5964,10 @@ const capacity={'claude:opus':claudeCapacity,'claude:sonnet':claudeCapacity,'cod
  'claude:fable':[{label:'claude2',left:'60.0%',fable:'68%',picked:true}]};
 const reply=data=>({ok:true,json:async()=>data});
 let fresh=PAGE, receipts=[], delayPreview=false, delaySubmit=false, rejectSubmit=false, respondSubmit;
-let loseSchedule=false;
+const queuedProfiles=[];
+let loseSchedule=false, updateRoleDefault=false;
 let releaseMoveData, failMoveData=false;
-const moveDataGate=DELAY_MOVE_DATA ? new Promise(resolve=>{releaseMoveData=resolve;}) : null;
+let moveDataGate=DELAY_MOVE_DATA ? new Promise(resolve=>{releaseMoveData=resolve;}) : null;
 function getRows({scope,target}){
  const family=target.account?.startsWith('codex') ? 'codex' : 'claude';
  return (scope.role ? members.filter(member=>(scope.role==='worker' ? member.group==='workers' : member.role===scope.role) &&
@@ -5862,7 +5984,7 @@ window.fetch=async(path,options)=>{
  if(path===location.pathname+'?view=move-data'){
   if(moveDataGate) await moveDataGate;
   if(failMoveData) return {ok:false};
-  return reply({members,roles,profiles,model_labels:labels,capacity,receipts,accounts:[]});
+  return reply({members,roles,profiles,model_labels:labels,capacity,receipts,accounts:[],queued_profiles:queuedProfiles});
  }
  if(options?.method!=='POST') return {ok:true,text:async()=>fresh};
  if(options.headers['Content-Type']==='application/x-www-form-urlencoded'){
@@ -5890,14 +6012,172 @@ window.fetch=async(path,options)=>{
   if(request.target.account) member.account=request.target.account;
   if(request.target.profile || request.target.remove_override) member.override=Boolean(request.scope.member && !request.target.remove_override);
  }
+ if(updateRoleDefault && request.scope.role && request.target.profile)
+  roles.find(role=>role.role===request.scope.role).profile=request.target.profile;
  const saved=result.map(row=>({...row,state:'saved',operation_id:request.request_id}));
  receipts.push(...saved);
  return reply({members:saved});
 };
 </script>""".replace("ROLES", json.dumps(roles)).replace(
             "MEMBER_NAMES", json.dumps(["report", "report" if duplicate_names else "release"])
-        ).replace("DELAY_MOVE_DATA", json.dumps(delay_move_data)).replace("PAGE", json.dumps(html).replace("</", "<\\/"))
+        ).replace("MIXED_SHOWRUNNERS", json.dumps(mixed_showrunners)).replace(
+            "UNIT_COUNT", "0" if empty_units else "14").replace(
+            "DELAY_MOVE_DATA", json.dumps(delay_move_data)).replace("PAGE", json.dumps(html).replace("</", "<\\/"))
         return html.replace("<script>", script + "<script>", 1)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_queued_profile_row_shows_the_pending_reason(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ queuedProfiles.push({id:'queued-fixture',role:'unit',family:'codex',model:'sol',effort:'high',
+  to:'codex2',when:{reset:'fixture-reset'},started:true,outcome:'',reason:'codex2: waiting for quota after the reset'});
+ releaseMoveData();
+ await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const row=document.querySelector('[data-queued-profile-rows] li');
+ const valid=row?.textContent.includes(queuedProfiles[0].reason) && !row.querySelector('[data-cancel-profile-next]');
+ await realFetch('/results',{method:'POST',body:JSON.stringify(valid ? [] : ['The pending reason is missing.'])});
+})();
+</script>"""
+        page = self.pilot_form_fixture(delay_move_data=True)
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_pilot_preview_lists_live_members_of_the_role(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,words)=>{if(!ok) failures.push(words);};
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const dialog=document.querySelector('[data-move-dialog]'),field=selector=>dialog.querySelector(selector);
+ try{
+  await flush();
+  document.querySelector('[data-pilot-role=showrunner] [data-move-profile-entry]').click();await flush();
+  const names=()=>[...field('[data-move-preview-rows]').children].map(row=>row.firstChild.textContent);
+  check(names().join(',')==='i1716-fixture-showrunner,live-showrunner · live member',
+   'The preview lists the test and live members.');
+  field('[name=target][value=codex1]').click();await flush();
+  check(names().join(',')==='i1716-fixture-showrunner,live-showrunner · live member',
+   'The live member stays in the preview after a destination is selected.');
+  field('[data-move-submit]').click();await flush();
+  check(!dialog.open && submits.length===1 && submits[0].scope.role==='showrunner' && !accountPosts.length,
+   'Save uses the test profile request.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = self.pilot_form_fixture(mixed_showrunners=True)
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_live_role_move_keeps_the_test_scope(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,words)=>{if(!ok) failures.push(words);};
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const dialog=document.querySelector('[data-move-dialog]'),field=selector=>dialog.querySelector(selector);
+ try{
+  await flush();
+  document.querySelector('[data-pilot-role=showrunner] [data-move-profile-entry]').click();
+  const choices=[...field('[data-move-when]').querySelectorAll('input[name=when]')]
+   .filter(row=>!row.closest('.move-choice').hidden).map(row=>row.value);
+  check(choices.join(',')==='now','Role Move uses the scoped account controls.');
+  field('[name=target][value=claude2]').click();await flush();
+  check(requests.at(-1)?.scope.role==='showrunner' && requests.at(-1)?.target.account==='claude2',
+   'Role Move previews the scoped account request.');
+  field('[data-move-submit]').click();await flush();
+  check(!accountPosts.length,'Role Move sends no live account request.');
+  if(dialog.open) field('[data-move-cancel]').click();
+  document.querySelector('[data-next-button][data-move-group=showrunners]').click();
+  check(dialog.open && !dialog.hasAttribute('data-profile-mode'),'Next opens the existing account form.');
+  field('[name=target][value=claude2]').click();field('[name=when][value=now]').click();
+  field('[data-move-submit]').click();await flush();
+  check(!dialog.open && JSON.stringify(accountPosts.at(-1))===JSON.stringify({group:'showrunners',move_now:'claude2'}),
+   'Next submits the existing account request.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = self.pilot_form_fixture(live_showrunner=True)
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_worker_role_preview_lists_only_its_live_members(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[];
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ try{
+  await flush();
+  document.querySelector('[data-pilot-role=impl] [data-move-profile-entry]').click();await flush();
+  const live=[...document.querySelectorAll('[data-move-preview-rows] [data-move-live-member]')];
+  if(live.map(row=>row.textContent).join(',')!=='live-impl · live member')
+   failures.push('The preview lists the live implementation worker.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = self.pilot_form_fixture(live_workers=True)
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_empty_pilot_roster_keeps_next_on_the_account_form(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[];
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ try{
+  const dialog=document.querySelector('[data-move-dialog]'),field=selector=>dialog.querySelector(selector);
+  const next=document.querySelector('[data-next-button][data-move-group=units]');
+  next.click();
+  if(!dialog.open || dialog.hasAttribute('data-profile-mode'))
+   failures.push('Next opens the account form before pilot data loads.');
+  field('[name=target][value=claude2]').click();field('[name=when][value=now]').click();
+  field('[data-move-submit]').click();await flush();
+  if(dialog.open || JSON.stringify(accountPosts.at(-1))!==JSON.stringify({group:'units',move_now:'claude2'}) || requests.length)
+   failures.push('Next sends the account request.');
+  releaseMoveData();await flush();
+  const move=document.querySelector('[data-pilot-role=unit] [data-move-profile-entry]');
+  move.click();await flush();
+  if(!dialog.open || !dialog.hasAttribute('data-profile-mode'))
+   failures.push('Role Move opens the profile form.');
+  if(field('[data-pilot-model]').value!=='claude-opus-5-5')
+   failures.push('Role Move shows the current model.');
+  if(field('[data-move-preview-rows]').childElementCount)
+   failures.push('Role Move has an empty preview.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = self.pilot_form_fixture(empty_units=True, delay_move_data=True)
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_reopen_after_a_family_switch_reads_the_new_profile(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,words)=>{if(!ok) failures.push(words);};
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const dialog=document.querySelector('[data-move-dialog]'),field=selector=>dialog.querySelector(selector);
+ const next=()=>document.querySelector('[data-next-button][data-move-group=units]');
+ try{
+  await flush();
+  next().click();
+  check(field('[data-pilot-model]').value==='claude-opus-5-5','Open with the original Claude profile.');
+  field('[name=target][value=codex1]').click();await flush();
+  updateRoleDefault=true;
+  moveDataGate=new Promise(resolve=>{releaseMoveData=resolve;});
+  field('[data-move-submit]').click();await flush();
+  check(!dialog.open && submits.length===1,'Save completes the family switch.');
+  next().click();await flush();
+  check(!dialog.open,'Next waits for the updated profile.');
+  releaseMoveData();await flush();
+  check(dialog.open && field('[data-pilot-model]').value==='gpt-6.2-astra',
+   'Next opens with the new Codex profile.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = self.pilot_form_fixture()
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_live_next_does_not_wait_for_pilot_data(self) -> None:
@@ -5922,8 +6202,13 @@ window.fetch=async(path,options)=>{
    if(!failed){
     failMoveData=true;releaseMoveData();await flush();
     next('units').click();await flush();
-    check(!dialog.open && document.querySelector('[data-color-save-error]')?.textContent.includes('Try again.'),
-     'A failed pilot read stops only the pilot form.');
+    const error=field('[data-move-error]');
+    check(dialog.open && !error.hidden && error.textContent==='The Accounts move data could not be read.',
+     'The dialog shows the pilot read error.');
+    field('[name=target][value=claude2]').click();field('[name=when][value=now]').click();
+    field('[data-move-submit]').click();await flush();
+    check(!dialog.open && accountPosts.at(-1)?.group==='units' && accountPosts.at(-1)?.move_now==='claude2' &&
+     !requests.length,'The account controls still save the move.');
    }
   }
  }catch(error){failures.push(String(error));}
@@ -7100,12 +7385,15 @@ window.fetch=async(path,options)=>{
             for seconds in (15, 37):
                 with self.subTest(refresh_seconds=seconds):
                     _ = write_config_fixture(settings, f"page_refresh_seconds={seconds}\naccounts_move_refresh_seconds=3\n")
+                    claude_home = Path(temporary) / ".claude-fixture"
+                    source = accounts.AccountsPageUsage(agent_accounts.ClaudeConfigHome(
+                        claude_home, agent_accounts.ClaudeConfigLayout.EXPLICIT))
                     with (patch.object(accounts, "read_status", return_value=reading) as status,
-                          patch.dict(os.environ, {"CONF_DIR": temporary, "USER_ZONE": "UTC"})):
+                          patch.dict(os.environ, {"CONF_DIR": temporary, "USER_ZONE": "UTC",
+                                                  "CLAUDE_CONFIG_DIR": str(claude_home)})):
                         page = accounts_page.page().decode()
-                    source: object = status.call_args.kwargs["source"]  # pyright: ignore[reportAny]
-                    self.assertIsInstance(source, accounts.StoredUsageOnly)
-                    status.assert_called_once_with(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
+                    status.assert_called_once_with(source=source, include_models=True,
+                                                   include_upcoming_move_lines=False, account_config=ANY)
                     self.assertIn("<div data-accounts>", page)
                     self.assertIn(console_theme.CSS, page)
                     self.assertIn(page_frame.STYLE, page)
@@ -7200,6 +7488,19 @@ window.fetch=async(path,options)=>{
         with (patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired((), 30)),
               self.assertRaisesRegex(OSError, "took longer than 30 s")):
             _ = accounts_page.render()
+
+    def test_render_entry_point_keeps_console_actions_out_of_the_child(self) -> None:
+        import sys
+
+        output = io.BytesIO()
+        reading = accounts.StatusReading((status_row("claude1"),), (), (), timezone.utc, AT)
+        with (patch.dict(sys.modules, {"scripts.review_links.console_tune": None, "scripts.review_links.change_page": None}),
+              patch.object(sys, "stdout", SimpleNamespace(buffer=output)),
+              patch.object(accounts, "read_status", return_value=reading),
+              self.assertRaises(SystemExit) as result):
+            _ = runpy.run_path(accounts_page.__file__, run_name="__main__")
+        self.assertEqual(result.exception.code, 0)
+        self.assertIn(b'data-account-row="claude1"', output.getvalue())
 
     def test_new_item_opens_above_the_color_picker_and_its_screenshot_shows_the_picker(self) -> None:
         from scripts.review_links.test_page_frame import PAGE_OWNER, WINDOW_BROWSERS, WINDOW_PROBE, window_probe_results

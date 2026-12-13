@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import stat
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import Enum, auto
+from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict, TypeGuard, cast
 
 
-from scripts.lib import conf
+from scripts.lib import atomic_file, conf
 from scripts.lib.conf import UseConfiguredValue
 from scripts.whoami.note_file import NoResetKnown, NumberedAccountLabel, canonical_label
 
@@ -118,34 +121,99 @@ def _fable_reset(value: object) -> datetime | NoResetKnown:
 
 def read_account_history(path: Path) -> AccountReadingHistory:
     """Read weekly usage, Fable usage and credit balances from the same log."""
+    try:
+        with path.open(encoding="utf-8") as stream:
+            info = os.fstat(stream.fileno())
+            if path != READINGS_LOG or not stat.S_ISREG(info.st_mode):
+                return _decode_readings(stream.read().splitlines())
+            stamp = _history_stamp(info)
+            cache_path = path.with_suffix(".history-v1.json")
+            history = _read_history_cache(cache_path, stamp)
+            if history is not None:
+                return history
+            history = _decode_readings(stream.read().splitlines())
+            if stamp == _history_stamp(os.fstat(stream.fileno())):
+                _save_history_cache(cache_path, stamp, history)
+            return history
+    except (OSError, UnicodeError):
+        return AccountReadingHistory({}, {})
+
+
+def _history_stamp(info: os.stat_result) -> list[int]:
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def _read_history_cache(path: Path, stamp: list[int]) -> AccountReadingHistory | None:
+    try:
+        saved = cast(dict[str, object], json.loads(path.read_bytes()))
+        if saved["source"] != stamp:
+            return None
+        at = cache(datetime.fromisoformat)
+        weekly = cast(dict[str, list[tuple[str, float]]], saved["weekly"])
+        credits = cast(dict[str, list[tuple[str, float]]], saved["credits"])
+        spend = cast(dict[str, list[tuple[str, float, float]]], saved["spend"])
+        fable = cast(dict[str, list[tuple[str, float, str | None]]], saved["fable"])
+        reset = cache(_fable_reset)
+        return AccountReadingHistory(
+            {label: [Reading(at(time), value) for time, value in rows] for label, rows in weekly.items()},
+            {label: [CreditReading(at(time), value) for time, value in rows] for label, rows in credits.items()},
+            {label: [ClaudeSpendReading(at(time), ClaudeCreditSpend(limit_usd=limit, spent_usd=spent))
+                     for time, limit, spent in rows] for label, rows in spend.items()},
+            {label: [FableReading(Reading(at(time), value), reset(resets_at)) for time, value, resets_at in rows]
+             for label, rows in fable.items()},
+        )
+    except (AttributeError, KeyError, OSError, RecursionError, TypeError, ValueError):
+        return None
+
+
+def _save_history_cache(path: Path, stamp: list[int], history: AccountReadingHistory) -> None:
+    iso = cache(datetime.isoformat)
+    document = {
+        "source": stamp,
+        "weekly": {label: [(iso(row.at), row.used_percent) for row in rows] for label, rows in history.weekly.items()},
+        "credits": {label: [(iso(row.at), row.credits) for row in rows] for label, rows in history.credits.items()},
+        "spend": {label: [(iso(row.at), row.spend["limit_usd"], row.spend["spent_usd"]) for row in rows]
+                  for label, rows in history.claude_spend.items()},
+        "fable": {label: [(iso(row.reading.at), row.reading.used_percent,
+                           iso(row.reset) if isinstance(row.reset, datetime) else None) for row in rows]
+                  for label, rows in history.fable.items()},
+    }
+    try:
+        atomic_file.write_text_atomic(path, json.dumps(document, separators=(",", ":")), new_file_mode=0o600)
+    except OSError:
+        pass
+
+
+def _decode_readings(lines: Iterable[str]) -> AccountReadingHistory:
     weekly: dict[str, list[Reading]] = {}
     credits: dict[str, list[CreditReading]] = {}
     claude_spend: dict[str, list[ClaudeSpendReading]] = {}
     fable: dict[str, list[FableReading]] = {}
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeError):
-        return AccountReadingHistory(weekly, credits)
+    account_label = cache(canonical_label)
+    reading_time = cache(datetime.fromisoformat)
+    fable_reset = cache(_fable_reset)
     for line in lines:
         try:
             item = cast(object, json.loads(line))
             if not isinstance(item, dict):
                 continue
             value = cast(dict[str, object], item)
-            if not isinstance(value.get("account"), str) or not isinstance(value.get("at"), str):
+            account_text, at_text = value.get("account"), value.get("at")
+            if not isinstance(account_text, str) or not isinstance(at_text, str):
                 continue
-            at = datetime.fromisoformat(cast(str, value["at"]))
+            at = reading_time(at_text)
             if at.tzinfo is None:
                 continue
-            account = canonical_label(cast(str, value["account"]))
+            account = account_label(account_text)
             remaining = value.get("remaining")
             fable_remaining = value.get("fable_remaining")
             balance = value.get("credits")
             if _numeric(remaining):
                 weekly.setdefault(account, []).append(Reading(at, 100 - remaining))
             if _numeric(fable_remaining) and 0 <= fable_remaining <= 100:
+                reset = value.get("fable_reset")
                 fable.setdefault(account, []).append(FableReading(Reading(at, 100 - fable_remaining),
-                                                                 _fable_reset(value.get("fable_reset"))))
+                    fable_reset(reset if isinstance(reset, str) else None)))
             if _numeric(balance) and balance >= 0:
                 credits.setdefault(account, []).append(CreditReading(at, balance))
             if "claude_spend" in value:

@@ -6,6 +6,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from enum import StrEnum
+from functools import cache
 import html
 import json
 from math import ceil
@@ -16,22 +17,25 @@ from statistics import median
 import subprocess
 import sys
 import time
-from typing import Literal, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
 from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, refusals, role_activity, session_state
 from scripts.hooks import context_usage
-from scripts.lib import atomic_file, autocompact, conf, file_lock, live_settings, models_registry, registry_rows, waiting_rows
+from scripts.lib import atomic_file, autocompact, conf, file_lock, models_registry, registry_rows
 from scripts.production import development_roles, staff
-from scripts.review_links import change_page, console_theme, console_tune, page_frame, page_version, review_link, setting_controls
-from scripts.review_links.console_tune import Refused as Refused, Saved as Saved, SaveFailed as SaveFailed
+from scripts.review_links import console_theme, page_frame, page_version, review_link, setting_controls
+from scripts.review_links.console_paths import CONSOLE_FOLDER
 from scripts.review_links.quota_badge import QuotaLevel as QuotaLevel, quota_icon as quota_icon
 from scripts.whoami import agent_accounts, github_unlock, mac_fallback_token, quota_alert, run_out, token_expiry
-from scripts.whoami.note_file import InvalidAccountLabel, NoResetKnown
+from scripts.whoami.note_file import InvalidAccountLabel, NoResetKnown, NumberedAccountLabel, parse_account_label
 # The alias keeps the module apart from this page's quota_state() path function.
 from scripts.whoami import quota_state as worker_quota_state
 
+if TYPE_CHECKING:
+    from scripts.review_links.console_tune import Refused as Refused, Saved as Saved, SaveFailed as SaveFailed
+
 PAGE_NAME = "accounts.html"
-PAGE_PATH = f"/{change_page.CONSOLE_FOLDER}/{PAGE_NAME}"
+PAGE_PATH = f"/{CONSOLE_FOLDER}/{PAGE_NAME}"
 # The child process keeps the status read's stderr capture away from the server's request log.
 MOVES_DIALOG = "accounts-moves-dialog"
 FAULTS_DIALOG = "accounts-faults-dialog"
@@ -49,6 +53,34 @@ class CreditUseSaveFailed:
 @dataclass(frozen=True)
 class MoveInProgress:
     """An active move blocks a new Move now request."""
+
+
+if TYPE_CHECKING:
+    @dataclass(frozen=True)
+    class MoveCapacityRefused(Refused):
+        """The target has an empty quota window for this role."""
+
+
+@cache
+def _move_capacity_refused_type() -> type[MoveCapacityRefused]:
+    from scripts.review_links.console_tune import Refused
+
+    @dataclass(frozen=True)
+    class CapacityRefused(Refused):
+        """The target has an empty quota window for this role."""
+
+    return cast("type[MoveCapacityRefused]", CapacityRefused)
+
+
+def __getattr__(name: str) -> object:
+    """Load action results on first use."""
+    if name == "MoveCapacityRefused":
+        return _move_capacity_refused_type()
+    if name in {"Refused", "Saved", "SaveFailed"}:
+        from scripts.review_links import console_tune
+
+        return cast(object, getattr(console_tune, name))
+    raise AttributeError(name)
 
 
 QUOTA_CLEAR_FILE = ".accounts-quota-cleared.json"
@@ -108,8 +140,9 @@ class UnreadableQuotaState(ValueError):
     """The clear records could not be read or parsed."""
 
 
-def quota_alert_settings() -> QuotaAlertSettings:
-    settings = conf.read("review_links")
+def quota_alert_settings(settings: conf.ConfigRead | None = None) -> QuotaAlertSettings:
+    if settings is None:
+        settings = conf.read("review_links")
     warning = settings.whole("accounts_quota_warning_percent")
     urgent = settings.whole("accounts_quota_urgent_percent")
     if warning <= urgent:
@@ -118,7 +151,7 @@ def quota_alert_settings() -> QuotaAlertSettings:
 
 
 def quota_state(root: Path) -> Path:
-    return root / change_page.CONSOLE_FOLDER / QUOTA_CLEAR_FILE
+    return root / CONSOLE_FOLDER / QUOTA_CLEAR_FILE
 
 
 def account_label(label: str) -> bool:
@@ -172,7 +205,8 @@ def active_quotas(quotas: Mapping[str, accounts.WeeklyQuota], settings: QuotaAle
 def nav_quota(root: Path) -> NavQuota:
     cleared = cleared_quotas(quota_state(root))
     settings = quota_alert_settings()
-    alerts = active_quotas(accounts.stored_weekly_quotas(datetime.now(timezone.utc)), settings, cleared)
+    alerts = active_quotas(accounts.stored_weekly_quotas(datetime.now(timezone.utc), source=accounts.AccountsPageUsage()),
+                           settings, cleared)
     if not alerts:
         return {"level": QuotaLevel.NONE, "name": ""}
     alert = min(alerts.values(), key=lambda alert: (alert.level is not QuotaLevel.URGENT, alert.left))
@@ -181,6 +215,8 @@ def nav_quota(root: Path) -> NavQuota:
 
 def clear_quota(root: Path, label: str, level: str, reset: str) -> Saved | Refused | SaveFailed:
     """Clear the alert if the request names the current level and window."""
+    from scripts.review_links.console_tune import Refused, SaveFailed, Saved
+
     if not account_label(label) or level not in (QuotaLevel.WARNING, QuotaLevel.URGENT):
         return Refused("Use an account label and a warning or urgent level.")
     path = quota_state(root)
@@ -217,6 +253,10 @@ def _quota_button(label: str, alert: QuotaAlert) -> str:
 
 def save_color(key: str, value: str) -> Saved | Refused | SaveFailed:
     """Validate the color and publish it through this checkout's tune."""
+    from scripts.review_links.console_tune import Refused, SaveFailed
+
+    from scripts.lib import waiting_rows
+
     try:
         if host := waiting_rows.model_color_host(key):
             return Refused(f".{host} is a host override, not a model color.")
@@ -228,6 +268,8 @@ def save_color(key: str, value: str) -> Saved | Refused | SaveFailed:
         return Refused("The page has no configured color for that key.")
     if not waiting_rows.model_color_value(value):
         return Refused("Use a color in #rrggbb format.")
+    from scripts.review_links import console_tune
+
     return console_tune.publish_setting("statusline", key, value,
         why="The user chose this color with the Accounts page color chooser.",
         user_words=f"{key} set to {value} with Save on the console Accounts page")
@@ -235,6 +277,10 @@ def save_color(key: str, value: str) -> Saved | Refused | SaveFailed:
 
 def save_credit_use(label: str, on: str) -> Saved | Refused | SaveFailed | CreditUseSaveFailed:
     """Save credit use for one account on the page."""
+    from scripts.review_links.console_tune import Refused, SaveFailed, Saved
+
+    from scripts.lib import live_settings
+
     if on not in ("on", "off"):
         return Refused("Use on or off for credit use.")
     account = live_settings.credit_use_account(label)
@@ -248,6 +294,8 @@ def save_credit_use(label: str, on: str) -> Saved | Refused | SaveFailed | Credi
             return Refused("The page has no account with that label.")
     except (OSError, ValueError) as error:
         return SaveFailed(" ".join(str(error).split()))
+    from scripts.review_links import console_tune
+
     result = console_tune.publish_credit_use(label, on,
         why="The user switched credit use on the console Accounts page.",
         user_words=f"{label} credit use {on} with the switch on the console Accounts page")
@@ -261,6 +309,8 @@ def save_credit_use(label: str, on: str) -> Saved | Refused | SaveFailed | Credi
 
 
 def save_next_move_settings(group: str, target: str, percent: str, measure: str) -> Saved | Refused | SaveFailed:
+    from scripts.review_links.console_tune import Refused, SaveFailed, Saved
+
     try:
         value = float(percent)
         next_moves.check_next_move_percent(value)
@@ -287,6 +337,8 @@ def save_next_move_settings(group: str, target: str, percent: str, measure: str)
 
 def save_reset_move(group: str, target: str, reset: str, now: datetime | None = None) -> Saved | Refused | SaveFailed:
     """Set the group's first entry to move when the target's weekly quota resets."""
+    from scripts.review_links.console_tune import Refused, SaveFailed, Saved
+
     try:
         at = next_moves.TargetReset(datetime.fromisoformat(reset))
     except (ValueError, next_moves.NextMoveError):
@@ -308,20 +360,27 @@ def save_reset_move(group: str, target: str, reset: str, now: datetime | None = 
 
 def move_group_now(group: str, target: str) -> Saved | Refused | SaveFailed | MoveInProgress:
     """Start the accounts hand move outside the request."""
+    from scripts.review_links.console_tune import Refused, SaveFailed, Saved
+
     from scripts.agents import stop_resume
 
-    if group not in ("units", "showrunners", "producers", "workers"):
+    move_group = moves.claude_move_group(group)
+    if move_group is None and group != "workers":
         return Refused("Choose units, showrunners, producers, or workers.")
     try:
-        if group == "workers":
+        if move_group is None:
             accounts.validate_workers_move_target(target)
+            directory = None
         else:
-            _ = accounts.claude_account_dir(target)
+            directory = accounts.claude_account_dir(target)
     except accounts.AccountsError as error:
         return Refused(str(error))
     try:
         if any(move.active for move in moves.read_move_progress()):
             return MoveInProgress()
+        if (move_group is not None and directory is not None
+                and (refusal := accounts.stored_hand_move_capacity_refusal(move_group, target, directory))):
+            return _move_capacity_refused_type()(refusal.reason)
         _ = next_moves.read_next_moves()
         program = Path(quota_alert.__file__) if group == "workers" else Path(accounts.__file__)
         _ = stop_resume.detach(["console-group-move", group, target], "move",
@@ -338,6 +397,8 @@ def move_group_now(group: str, target: str) -> Saved | Refused | SaveFailed | Mo
 
 def clear_next_move(group: str) -> Saved | Refused | SaveFailed:
     """Remove the group's first entry and retain later entries."""
+    from scripts.review_links.console_tune import Refused, SaveFailed, Saved
+
     if group not in ("units", "showrunners", "producers", "workers"):
         return Refused("Choose units, showrunners, producers, or workers.")
     try:
@@ -351,6 +412,8 @@ def clear_next_move(group: str) -> Saved | Refused | SaveFailed:
 
 def clear_moves(batch: str) -> Saved | Refused | SaveFailed:
     """Handle a Moves card action through its same-origin POST form."""
+    from scripts.review_links.console_tune import Refused, SaveFailed, Saved
+
     action, separator, identity = batch.partition("/")
     if separator and action == "stop":
         group = moves.claude_move_group(identity)
@@ -370,6 +433,8 @@ def clear_moves(batch: str) -> Saved | Refused | SaveFailed:
 
 def stop_move(group: accounts.ClaudeGroup) -> Saved | Refused | SaveFailed:
     """Stop the group shown on the progress row."""
+    from scripts.review_links.console_tune import Refused, SaveFailed, Saved
+
     try:
         _ = accounts.stop_group_move(group)
     except (FileNotFoundError, ValueError, accounts.AccountsError) as error:
@@ -381,6 +446,8 @@ def stop_move(group: accounts.ClaudeGroup) -> Saved | Refused | SaveFailed:
 
 def move_back(batch_id: str) -> Saved | Refused | SaveFailed:
     """Start a normal move of the members that moved in this batch."""
+    from scripts.review_links.console_tune import Refused, SaveFailed, Saved
+
     from scripts.agents import stop_resume
 
     try:
@@ -411,6 +478,8 @@ class AccountsRender:
 
 def page_url() -> str:
     """Return the fixed Accounts page path for config/console.conf."""
+    from scripts.review_links import change_page
+
     _ = change_page.console_folder(review_link.review_root().resolve())
     return PAGE_PATH
 
@@ -504,8 +573,10 @@ def _next_sort_value(move: NextMove) -> str | None:
     return None if move == "unselected" else move
 
 
-def _legacy_workers_target() -> str:
+def _legacy_workers_target(reading: accounts.StatusReading) -> str:
     """Resolve the default Claude account for the saved workers choice."""
+    if reading.legacy_workers_target is not None:
+        return reading.legacy_workers_target
     try:
         selected = accounts.account_for_unscoped_launch(os.environ, prepare=False)
     except accounts.AccountsError:
@@ -608,6 +679,8 @@ class ContextWindowSaved:
 
 
 def save_context(role: str, tokens: str) -> ContextWindowSaved | Refused | SaveFailed:
+    from scripts.review_links.console_tune import Refused, SaveFailed
+
     if role not in models_registry.COMPACT_ROLES:
         return Refused("Choose a role for max context.")
     try:
@@ -924,7 +997,7 @@ def _shown_weekly_left(row: accounts.StatusRow, current: run_out.Reading | run_o
 
 
 def _shown_fable_left(row: accounts.StatusRow, measured_left: float, inputs: accounts.AccountUsageRateInputs) -> int | float:
-    measured = round(measured_left)
+    measured = round(measured_left, 1) if 0 < measured_left < 1 else round(measured_left)
     observation = row.fable_observation_time
     if not isinstance(observation, accounts.FableObservationTime) or not isinstance(observation.reset, datetime):
         return measured
@@ -942,11 +1015,12 @@ def _shown_fable_left(row: accounts.StatusRow, measured_left: float, inputs: acc
     return round(estimated, 1)
 
 
-def _left_spans(spans: list[accounts.BoardSpan], weekly_left: float | None) -> list[accounts.BoardSpan]:
+def _left_spans(spans: list[accounts.BoardSpan], weekly_left: float | None, positive_balance: bool) -> list[accounts.BoardSpan]:
     """Show the weekly percent left with one decimal place."""
     if weekly_left is None:
         return spans
-    first: accounts.BoardSpan = {**spans[0], "text": f"{weekly_left:.1f}%"}
+    text = f"{weekly_left:.1f}%"
+    first: accounts.BoardSpan = {**spans[0], "text": "<0.1%" if positive_balance and text == "0.0%" else text}
     return [first, *spans[1:]]
 
 
@@ -958,9 +1032,10 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
                     labels: dict[str, accounts.BoardSpan], alerts: Mapping[str, QuotaAlert],
                     colors: Mapping[str, str],
                     role_arrivals: Sequence[run_out.RoleArrival], *, pilot_groups: Sequence[str] = (),
-                    pilot_enabled: bool = False) -> str:
-    settings = conf.read("accounts")
-    fable_dim_left = conf.read("review_links").whole(FABLE_DIM_LEFT_KEY)
+                    pilot_enabled: bool = False, account_settings: conf.ConfigRead,
+                    page_settings: conf.ConfigRead) -> str:
+    settings = account_settings
+    fable_dim_left = page_settings.whole(FABLE_DIM_LEFT_KEY)
     now = reading.checked_at
     rate_inputs = accounts.read_account_usage_rate_inputs(reading.rows, now, account_config=settings,
                                                          role_arrivals=role_arrivals)
@@ -977,6 +1052,10 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         line.get("group", {}).get("group") == accounts.CODEX_ROLE
         for lines in rows_by_account.values() for line in lines)
     targets: list[MoveTarget] = []
+    move_refusals: dict[str, dict[accounts.ClaudeGroup, str]] = {}
+    role_families = {group: accounts.hand_move_model_families(group) for group in accounts.CLAUDE_GROUPS} if any(
+        row.tool == "claude" and row.fable_left_percent == 0 and row.weekly_left_percent != 0
+        for row in reading.rows) else {}
     workers_targets: list[MoveTarget] = []
     scheduled_targets: list[MoveTarget] = []
     for label, lines in rows_by_account.items():
@@ -986,12 +1065,14 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         fable = row.fable_left_percent if row.tool == "claude" and isinstance(row.fable_left_percent, (int, float)) else None
         shown_fable = _shown_fable_left(row, fable, rate_inputs) if fable is not None else None
         fable_left = f"{shown_fable}%" if shown_fable is not None else "—"
+        if shown_fable == 0 and fable is not None and fable > 0:
+            fable_left = "<0.1%"
         fable_text = "" if row.tool == "codex" else DASH
         if fable is not None:
             fable_tone = "success" if fable > 0 else "error" if fable == 0 else "default"
             dim = (isinstance(row.weekly_left_percent, (int, float)) and row.weekly_left_percent <= fable_dim_left)
             fable_text = (f'<span class="{fable_tone} fable-dim" title="{FABLE_DIM_TITLE.format(limit=fable_dim_left)}">'
-                          if dim else f'<span class="{fable_tone}">') + f'{fable_left}</span>'
+                          if dim else f'<span class="{fable_tone}">') + f'{html.escape(fable_left)}</span>'
         reset_count = row.limit_reset_count if isinstance(row.limit_reset_count, int) else None
         reset_count_text = DASH if reset_count is None else str(reset_count)
         fable_count = row.fable_reset_count if row.tool == "claude" and isinstance(row.fable_reset_count, int) else None
@@ -1028,7 +1109,8 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
                 empty = run_out.weekly_run_out(forecast, reset, current, now)
         empty_text = _empty_cell(empty, reading.zone, now, tone=left_tone, title=empty_title)
         rate_text = f"{rate:.1f}{rate_unit}" if rate is not None else _forecast_dash("No usage rate is available.")
-        left_spans = _left_spans(cells["left"], weekly_left)
+        weekly_positive = isinstance(row.weekly_left_percent, (int, float)) and row.weekly_left_percent > 0
+        left_spans = _left_spans(cells["left"], weekly_left, weekly_positive)
         left = _spans(left_spans)
         if alert := alerts.get(label):
             left = _quota_button(label, alert) + left
@@ -1062,6 +1144,15 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             credit_sort if isinstance(credit_sort, (int, float)) else None,
             "enabled": 1 if credit_use else None,
         }
+        if row.tool == "claude":
+            empty_families: frozenset[refusals.ModelFamily] = frozenset({refusals.FABLE_FAMILY}) if fable == 0 else frozenset()
+            denied: dict[accounts.ClaudeGroup, str] = {
+                group: refusal.reason for group in accounts.CLAUDE_GROUPS
+                if (refusal := accounts.hand_move_capacity_refusal(group, label, row.weekly_left_percent == 0,
+                                                                   empty_families, role_families.get(group, frozenset())))
+            }
+            if denied:
+                move_refusals[label] = denied
         color = accounts.account_color(labels[label].get("color", ""))
         weekly_reset = row.resets_at if isinstance(row.resets_at, datetime) and row.resets_at > now else None
         workers_target = workers_picker and accounts.has_move_target(label, row.tool)
@@ -1086,9 +1177,13 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             + _cell(_swatch(cells["label"])) + _cell(left, "right") + _cell(fable_text, "right")
             + _cell(rate_text, "right", title=rate_title) + _cell(empty_text, "right")
         )
+        try:
+            account = parse_account_label(label)
+        except ValueError:
+            account = InvalidAccountLabel(label)
         enabled = (setting_controls.switch(f"Credit use for {label}", on=credit_use,
                     binding=setting_controls.SwitchData(setting_controls.SwitchHook.CREDIT_ACCOUNT, label))
-                   if live_settings.is_credit_account_label(label, row.tool)
+                   if isinstance(account, NumberedAccountLabel) and account.tool == row.tool and account.label == label
                    else _spans(cells["enabled"]))
         reset_span_attributes = reset_attributes.get(label, ' class="weekly-reset-unknown"')
         reset_text = f'<span{reset_span_attributes}>{_spans(cells["resets"])}</span>'
@@ -1110,6 +1205,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             labels_in_row_order.append(label)
     steps = "".join(f"<li>{html.escape(note.removeprefix('* '))}</li>" for note in reading.hand_steps)
     targets_json = html.escape(json.dumps(targets), quote=True)
+    refusals_json = html.escape(json.dumps(move_refusals), quote=True)
     workers_targets_json = html.escape(json.dumps(workers_targets), quote=True)
     scheduled_targets_json = html.escape(json.dumps(scheduled_targets), quote=True)
     first = reading.first_next_moves
@@ -1128,7 +1224,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
                 measure = entry.measure if isinstance(entry, next_moves.ClaudeGroupMove) else next_moves.QuotaMeasure.ALL_MODELS
                 next_settings[group] = [next_moves.format_next_move_percent(entry.at_percent), measure.value, "", ""]
                 if isinstance(entry, next_moves.WorkersMove) and next_moves.target_label(entry) == "claude":
-                    next_settings[group].append(_legacy_workers_target())
+                    next_settings[group].append(_legacy_workers_target(reading))
     settings_json = html.escape(json.dumps(next_settings), quote=True)
     pilot_next = f' data-pilot-next-groups="{html.escape(" ".join(pilot_groups), quote=True)}"' if pilot_groups else ""
     descending = ("credits", "enabled")
@@ -1141,6 +1237,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
     return _split_card("Accounts", "accounts", "account", ACCOUNT_COLUMNS, rows, orders,
                        descending=descending,
                        attributes=(f' data-detail-columns="{ACCOUNT_DETAIL_COLUMNS}"'
+                                   + f' data-move-refusals="{refusals_json}"'
                                    + f' data-move-percent="{percent}" data-move-targets="{targets_json}"'
                                    + f' data-workers-targets="{workers_targets_json}" data-next-settings="{settings_json}"'
                                    + f' data-scheduled-targets="{scheduled_targets_json}"'
@@ -1571,8 +1668,16 @@ def _document_role_row(row: accounts.StatusRow, observed: accounts.LocalRoleSess
 
 def _board(reading: accounts.StatusReading, alerts: Mapping[str, QuotaAlert] | None,
            role_arrivals: Sequence[run_out.RoleArrival], context: RoleContextWindows | RoleCountsOnly, *,
-           pilot_groups: Sequence[str] = (), pilot_enabled: bool = False) -> str:
-    lines = accounts.status_board(reading, include_empty_total=True)["rows"]
+           pilot_groups: Sequence[str] = (), pilot_enabled: bool = False,
+           account_settings: conf.ConfigRead | None = None, page_settings: conf.ConfigRead | None = None,
+           colors: dict[str, str] | None = None) -> str:
+    if account_settings is None:
+        account_settings = conf.read("accounts")
+    if page_settings is None:
+        page_settings = conf.read("review_links")
+    if colors is None:
+        colors = accounts.role_colors()
+    lines = accounts.status_board(reading, account_config=account_settings, include_empty_total=True, colors=colors)["rows"]
     rows_by_account: dict[str, list[accounts.BoardRow]] = {}
     labels: dict[str, accounts.BoardSpan] = {}
     groups: dict[str, list[tuple[str, accounts.BoardRow]]] = {}
@@ -1587,10 +1692,10 @@ def _board(reading: accounts.StatusReading, alerts: Mapping[str, QuotaAlert] | N
         if role and role != "spare":
             groups.setdefault(role, []).append((label, line))
     selected = {row.label: row.selected_roles for row in reading.rows}
-    colors = accounts.role_colors()
     samples = role_activity.read(reading.checked_at)
     return (_accounts_table(reading, rows_by_account, labels, alerts or {}, colors, role_arrivals,
-                            pilot_groups=pilot_groups, pilot_enabled=pilot_enabled)
+                            pilot_groups=pilot_groups, pilot_enabled=pilot_enabled,
+                            account_settings=account_settings, page_settings=page_settings)
             + _roles_table(reading, groups, labels, selected, lines[-1], colors, samples, context))
 
 
@@ -1604,8 +1709,9 @@ def _model_cell(row: accounts.ModelsBoardRow, column: accounts.BoardColumn) -> s
     return f'<td class="{column["align"]}"{attributes}>{_spans(spans)}</td>'
 
 
-def models_board(reading: accounts.StatusReading) -> str:
-    colors = accounts.role_colors()
+def models_board(reading: accounts.StatusReading, *, colors: dict[str, str] | None = None) -> str:
+    if colors is None:
+        colors = accounts.role_colors()
     table = accounts.models_board(reading, colors)
     jobs = tuple(role for role in DOCUMENT_ROLES if any(role in row.roles for row in reading.rows))
     columns = (*accounts.MODEL_COLUMNS[:-1],
@@ -2161,29 +2267,32 @@ def moves_dialog(history: Sequence[moves.MoveProgress], zone: tzinfo,
     return page_frame.console_dialog(MOVES_DIALOG, "accounts-moves-title", "Moves", body)
 
 
-def _login_read_seconds(settings: conf.ConfigRead) -> float:
+def _login_read_seconds(settings: conf.ConfigRead, page_settings: conf.ConfigRead | None = None) -> float:
     peer_seconds = settings.whole("login_peer_read_timeout_seconds")
-    local_seconds = conf.read("review_links").number("accounts_page_seconds")
+    local_seconds = (conf.read("review_links") if page_settings is None else page_settings).number("accounts_page_seconds")
     return peer_seconds + local_seconds
 
 
-def logins_board(reading: accounts.StatusReading) -> str:
+def logins_board(reading: accounts.StatusReading, *, settings: conf.ConfigRead | None = None,
+                 page_settings: conf.ConfigRead | None = None, colors: dict[str, str] | None = None) -> str:
     heading = '<section class="card lg-card"><h2>Logins</h2>'
     try:
-        settings = conf.read("accounts")
+        if settings is None:
+            settings = conf.read("accounts")
         requests = login_sittings.login_requests(reading, settings)
         if not requests.current:
             return ""
         thresholds = login_sittings.LoginCardThresholds.read(settings)
         if requests.can_read_now:
-            timeout_ms = ceil(_login_read_seconds(settings) * 1000)
+            timeout_ms = ceil(_login_read_seconds(settings, page_settings) * 1000)
             heading = ('<section class="card lg-card"><div class="lg-heading"><h2>Logins</h2>'
                        f'<button type="button" data-read-logins data-login-read-timeout-ms="{timeout_ms}">'
                        'Read now</button></div>'
                        '<p class="lg-next error" data-login-read-error role="status" hidden></p>')
     except (OSError, ValueError):
         return heading + '<p class="lg-next next-muted">Login requests unavailable.</p></section>'
-    colors = accounts.role_colors()
+    if colors is None:
+        colors = accounts.role_colors()
     rows: list[str] = []
     for end in requests.current:
         account = _spans([accounts.account_label_span(end.account, colors)])
@@ -2209,6 +2318,8 @@ def logins_board(reading: accounts.StatusReading) -> str:
 
 def read_logins_now() -> Saved | Refused | SaveFailed:
     """Read login dates in a child process."""
+    from scripts.review_links.console_tune import Refused, SaveFailed, Saved
+
     try:
         done = subprocess.run((*CHILD[:2], "scripts.accounts.login_sittings", "read-now"),
                               capture_output=True, timeout=_login_read_seconds(conf.read("accounts")), check=False)
@@ -2266,12 +2377,16 @@ def _pilot_next_groups(record: staff.StaffSnapshot, snapshot: models_registry.Re
     groups = Counter(group for _, group, _, _ in moves.PROFILE_ROLES if group)
     profile_snapshot = models_registry.ReadOnlyProfileSnapshot(
         snapshot.path, snapshot.text, registry_rows.configuration_rows(snapshot.text), frozen_catalog=True)
+
+    def pilot_group(kind: staff.Kind) -> bool:
+        members = staff.active(record, kind)
+        return bool(members) and all(moves.is_test_profile_member(row, kind) for row in members)
+
     ready: list[str] = []
     for role, group, _, _ in moves.PROFILE_ROLES:
         if groups[group] != 1 or role not in ("unit", "showrunner", "producer"):
             continue
-        members = staff.active(record, role)
-        if not members or not all(moves.is_test_profile_member(row, role) for row in members):
+        if not pilot_group(role):
             continue
         owner = models_registry.resolve_profile_owner(role, "", record)
         try:
@@ -2279,10 +2394,22 @@ def _pilot_next_groups(record: staff.StaffSnapshot, snapshot: models_registry.Re
         except ValueError:
             continue
         ready.append(group)
-    workers = staff.active(record, "worker")
-    if workers and all(moves.is_test_profile_member(row, "worker") for row in workers):
+    if pilot_group("worker"):
         ready.append("workers")
     return tuple(ready)
+
+
+def _pilot_live_members(record: staff.StaffSnapshot) -> str:
+    kinds: tuple[staff.Kind, ...] = ("unit", "showrunner", "producer", "worker")
+    names: dict[str, list[str]] = {}
+    for kind in kinds:
+        for row in staff.active(record, kind):
+            if moves.is_test_profile_member(row, kind):
+                continue
+            names.setdefault(kind, []).append(row.name)
+            if kind == "worker" and isinstance(row.role, staff.KnownWorkerRole):
+                names.setdefault(row.role.value, []).append(row.name)
+    return '<div hidden data-pilot-live-members="' + html.escape(json.dumps(names), quote=True) + '"></div>'
 
 
 def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | DocumentJobDisplay = DocumentJobDisplay.LIVE_ROLES,
@@ -2294,13 +2421,20 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
         context = RoleContextWindows.from_registry(snapshot.text)
     except (OSError, ValueError) as error:
         raise ValueError(f"Cannot read max context from the model registry. {error}") from error
+    account_settings = conf.read("accounts")
+    settings = conf.read("review_links")
+    colors = accounts.role_colors()
     with snapshot.share():
-        reading = accounts.read_status(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
+        configured = os.environ.get("CLAUDE_CONFIG_DIR")
+        home = (agent_accounts.ClaudeConfigHome(Path(configured).expanduser(), agent_accounts.ClaudeConfigLayout.EXPLICIT)
+                if configured else None)
+        reading = accounts.read_status(source=accounts.AccountsPageUsage(home), include_models=True,
+                                       include_upcoming_move_lines=False, account_config=account_settings)
     private_move = serve_move_form or not isinstance(document_jobs, DocumentJobDisplay) or isinstance(profile_revision, int)
     record = document_jobs if isinstance(document_jobs, staff.StaffSnapshot) else None
     pilot_enabled = serve_move_form and moves.is_profile_pilot_registry(snapshot.path)
-    pilot_groups = (_pilot_next_groups(record if record is not None else staff.initial_snapshot(), snapshot)
-                    if pilot_enabled else ())
+    pilot_record = (record if record is not None else staff.initial_snapshot()) if pilot_enabled else None
+    pilot_groups = _pilot_next_groups(pilot_record, snapshot) if pilot_record is not None else ()
     if record is not None:
         document_jobs = _move_form_document_jobs(reading, record)
     if isinstance(document_jobs, accounts.LocalRoleSessions):
@@ -2308,7 +2442,7 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
                                               for row in reading.rows))
     try:
         cleared = cleared_quotas(quota_state(review_link.review_root()))
-        alerts = active_quotas(accounts.weekly_quotas(reading.rows), quota_alert_settings(), cleared)
+        alerts = active_quotas(accounts.weekly_quotas(reading.rows), quota_alert_settings(settings), cleared)
     except (UnreadableQuotaState, InvalidQuotaThresholds) as error:
         reading = replace(reading, notes=(*reading.notes, str(error)), hand_steps=(*reading.hand_steps, str(error)))
         alerts = {}
@@ -2319,17 +2453,18 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
                                      preview=MOVE_PREVIEW if private_move else "")
     with snapshot.share():
         board = _board(reading, alerts, accounts.read_role_arrivals(history, reading.checked_at), context,
-                       pilot_groups=pilot_groups, pilot_enabled=pilot_enabled)
-    body = (moves_board(history, reading.checked_at, reading.zone, retryable=retryable)
-            + logins_board(reading)
-            + github_unlock_board(reading, notice_days=accounts.github_unlock_notice_days())
+                       pilot_groups=pilot_groups, pilot_enabled=pilot_enabled, account_settings=account_settings,
+                       page_settings=settings, colors=colors)
+    shown_after = timedelta(minutes=settings.whole(MOVES_SHOWN_AFTER_END_KEY))
+    body = (moves_board(history, reading.checked_at, reading.zone, retryable=retryable, shown_after_end=shown_after)
+            + logins_board(reading, settings=account_settings, page_settings=settings, colors=colors)
+            + github_unlock_board(reading, notice_days=account_settings.whole("github_unlock_notice_days"))
             + board
-            + profiles + models_board(reading) + tokens_board(reading))
-    settings = conf.read("review_links")
+            + profiles + models_board(reading, colors=colors) + tokens_board(reading))
     refresh_seconds = settings.number("page_refresh_seconds")
     move_refresh_seconds = settings.number(MOVE_REFRESH_KEY)
     request_timeout = settings.whole("page_request_timeout_seconds")
-    stop_timeout = request_timeout + conf.read("accounts").whole("group_stop_drain_seconds")
+    stop_timeout = request_timeout + account_settings.whole("group_stop_drain_seconds")
     retry_failure = html.escape(move_failure_text(moves.MoveFailureKind.OTHER), quote=True)
     retry_refusals = html.escape(json.dumps([reason.value for reason in moves.MoveRetryRefusal]), quote=True)
     endpoint = ' data-accounts-move-endpoint' if serve_move_form else ''
@@ -2337,6 +2472,8 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
         resets = {row.label: (reset.isoformat(), _reset_text(reset, reading.zone))
                   for row in reading.rows if (reset := accounts.profile_account_reset(row, reading.checked_at)) is not None}
         body += f'<div hidden data-profile-resets="{html.escape(json.dumps(resets), quote=True)}"></div>'
+    if pilot_record is not None:
+        body += _pilot_live_members(pilot_record)
     return page_frame.complete_detail(('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             + '<meta name="viewport" content="width=device-width,initial-scale=1"><title>Accounts</title>'
             + f'{STYLE}</head><body><main data-refresh-seconds="{refresh_seconds}"'
@@ -2598,6 +2735,7 @@ background:radial-gradient(circle,var(--accent) 0 3.2px,transparent 3.8px)}
 border-radius:6px;background:var(--bg);color:var(--ink);font:inherit;text-align:right}
 .move-when input::-webkit-inner-spin-button,.move-when input::-webkit-outer-spin-button{appearance:none}
 .move-hint{margin:0 0 12px;padding-top:10px;border-top:1px solid var(--line);color:var(--ink-2);line-height:1.45}
+.move-hint .error{color:var(--error)}
 .move-error{margin:0 0 12px;color:var(--error);overflow-wrap:anywhere}
 .move-actions{display:flex;align-items:center;gap:8px}
 .move-actions button{padding:5px 14px;border:1px solid var(--line);
@@ -2750,7 +2888,7 @@ MOVE_DIALOG = """<dialog class="move-dialog" aria-labelledby="move-title" data-m
 </div></div>
 </fieldset>
 {preview}
-<p class="move-hint" data-move-instructions><span data-move-hint></span></p>
+<p class="move-hint" data-move-instructions><span data-move-hint aria-live="polite"></span></p>
 <p class="move-error" role="alert" hidden data-move-error></p>
 <div class="move-actions">
 <button type="button" data-move-cancel>Cancel</button>
@@ -3086,10 +3224,11 @@ const moveRequests=new Map();
 const moveReceiptKey=receipt=>JSON.stringify([receipt.operation_id,receipt.member_id]);
 const moveReceipts=new Map();
 let moveDraft=null, movePreviewRequest=0;
-let moveDataReading=null;
+let moveDataReading=null, moveDataVersion=0;
 // The open dialog's targets and the group's saved choice.
 let moveButton=null, moveAccountButton=null, moveSaving=false, moveTargets=[];
 let moveSaved={target:'',reset:'',resetText:'',percent:''};
+let moveRefusals={};
 const pendingMoves=new Set();
 const pendingCreditChanges=new Set();
 let loginReading=false, loginReadError='';
@@ -3483,9 +3622,6 @@ function moveClearLabel(){
 function moveChoiceFocus(){
  return moveChoices.querySelector(':checked') ?? moveChoices.querySelector('input:not(:disabled)');
 }
-function updateMoveSave(){
- moveSubmit.disabled=!moveUnavailable.hidden || !moveChoices.querySelector(':checked');
-}
 function moveChoice([label,left,color,tone,fable,fableTone],target,disabled=false){
  const choice=document.createElement('label'), radio=document.createElement('input');
  choice.className='move-choice';radio.type='radio';radio.name='target';radio.value=label;
@@ -3525,6 +3661,12 @@ function updateMoveWhen(){
 }
 function updateMoveHint(){
  const label=moveChoices.querySelector(':checked')?.value;
+ const when=moveWhen.querySelector('[name=when]:checked')?.value;
+ const group=moveAccountButton.dataset.moveGroup;
+ const refusal=when==='now' && moveRefusals[label]?.[group];
+ moveHint.classList.toggle('error',Boolean(refusal));
+ moveSubmit.disabled=!moveUnavailable.hidden || label===undefined || Boolean(refusal);
+ if(refusal){moveHint.textContent=refusal;return;}
  if(label===undefined){moveHint.replaceChildren('Choose an account or '+moveClearLabel()+'.');return;}
  if(!label){
   moveHint.replaceChildren(moveAccountButton.hasAttribute('data-move-auto')
@@ -3532,10 +3674,9 @@ function updateMoveHint(){
   return;
  }
  const name=text=>moveAccountName(text,moveTargets.find(([account])=>account===text)?.[2] ?? '');
- const when=moveWhen.querySelector('input[name=when]:checked')?.value;
  const source=moveWhen.querySelector('[data-move-source]');
  const measure=moveForm.elements.namedItem('measure').value==='fable' ? 'Fable' : 'all models';
- moveHint.replaceChildren('Save moves the '+moveAccountButton.dataset.moveGroup+' to ',name(label),
+ moveHint.replaceChildren('Save moves the '+group+' to ',name(label),
   ...(when==='now' ? [' now.'] : when==='reset' ? [' when ',name(label),' resets.']
    : [' when ',moveAccountName(source.textContent,source.style.color),' has '+movePercent.value+'% left of '+measure+'.']));
 }
@@ -3843,10 +3984,21 @@ function renderPilotMembers(rows,label){
   const row=document.createElement('li');
   row.textContent=member.name;row.dataset.moveMemberId=member.id;
   return row;
- }));
+ }),...pilotLiveMemberRows());
  movePreview.hidden=false;
  movePreviewRows.scrollTop=0;
  updateMoveScrollCue();
+}
+function pilotLiveMemberRows(){
+ if(!pilotEntry.scope.role || pilotEntry.member || pilotEntry.scope.profile_key) return [];
+ const source=view.querySelector('[data-pilot-live-members]');
+ const names=source ? JSON.parse(source.dataset.pilotLiveMembers)[pilotEntry.scope.role] ?? [] : [];
+ return names.map(name=>{
+  const row=document.createElement('li');
+  row.className='next-muted';row.dataset.moveLiveMember='';
+  row.textContent=name+' · live member';
+  return row;
+ });
 }
 function showMoveCapacityNote(message=''){
  const note=moveForm.querySelector('[data-move-capacity-note]');
@@ -4019,6 +4171,7 @@ function moveMemberRow(member,state=''){
 }
 async function previewMove(){
  if(!pilotEntry || moveSaving) return;
+ moveHint.classList.remove('error');
  const sequence=++movePreviewRequest;
  moveDraft=null;movePreview.hidden=true;moveError.hidden=true;
  const selection=pilotSelection();
@@ -4064,7 +4217,7 @@ async function previewMove(){
     row.append(profile);
    }
    return row;
-  }));
+  }),...pilotLiveMemberRows());
   describePilotMove(preview);
   if(pilotEntry.scope.profile_key){
    count.textContent='Next job';
@@ -4137,7 +4290,12 @@ function renderMoveReceipts(board=view){
  restore?.();
 }
 function readMoveReceipts(){
- moveDataReading ??= refreshMoveReceipts().finally(()=>{moveDataReading=null;});
+ if(!moveDataReading){
+  const version=moveDataVersion;
+  moveDataReading=refreshMoveReceipts(version).finally(()=>{
+   if(version===moveDataVersion) moveDataReading=null;
+  });
+ }
  return moveDataReading;
 }
 function renderQueuedProfiles(){
@@ -4156,10 +4314,14 @@ function renderQueuedProfiles(){
    ' when '+source+' has '+percent+'% left of '+(measure==='fable' ? 'Fable' : 'all models');
   row.textContent=name+' → '+profile+' · '+entry.to+timing+' ';
   if(entry.outcome==='refused') row.append(entry.reason || 'Move refused.');
-  else if(entry.started) row.append('Move started.');
   else{
-   cancel.type='button';cancel.textContent='Cancel move';cancel.dataset.cancelProfileNext=entry.id;
-   row.append(cancel);
+   if(entry.reason) row.append(entry.reason+' ');
+   if(entry.started){
+    if(!entry.reason) row.append('Move started.');
+   }else{
+    cancel.type='button';cancel.textContent='Cancel move';cancel.dataset.cancelProfileNext=entry.cancel_id ?? entry.id;
+    row.append(cancel);
+   }
   }
   return row;
  });
@@ -4179,14 +4341,14 @@ document.addEventListener('click',async event=>{
   button.disabled=false;
  }
 });
-async function refreshMoveReceipts(){
+async function refreshMoveReceipts(version){
  if(moveEndpoint){
   try{
    const response=await fetch(location.pathname+'?view=move-data',{cache:'no-store',signal:pageRequestSignal()});
    if(!response.ok) return;
    const {members,accounts,profiles,receipts,roles,model_labels,capacity,capacity_error,
     queued_profiles=[]}=await response.json();
-   if(moveButton || moveSaving) return;
+   if(version!==moveDataVersion || moveButton || moveSaving) return;
    Object.assign(moveEndpoint,{members,accounts,profiles,roles,model_labels,capacity,capacity_error,
     queued_profiles,ready:true});
    moveReceipts.clear();
@@ -4229,14 +4391,14 @@ function pilotRoleForGroup(group){
  if(!moveEndpoint?.ready || !group) return;
  if(group==='workers'){
   const profile=moveEndpoint.roles.find(role=>role.role==='impl' && role.editable)?.profile;
-  if(profile && moveEndpoint.members.some(member=>member.group===group))
+  if(profile)
    return {role:'worker',group,name:'workers',profile};
   return;
  }
  const roles=moveEndpoint.roles.filter(role=>role.group===group);
  if(roles.length!==1) return;
  const [role]=roles;
- if(role.editable && moveEndpoint.members.some(member=>member.role===role.role)) return role;
+ if(role.editable) return role;
 }
 function isPilotNext(button){
  return button.hasAttribute('data-next-button') &&
@@ -4249,6 +4411,7 @@ function showAccountMove(){
  const card=view.querySelector('[data-move-targets]');
  const {moveAccount:account,moveGroup:group,nextTarget:target,moveDefaultMeasure}=moveAccountButton.dataset;
  const settings=JSON.parse(card.dataset.nextSettings), unavailable=settings===null;
+ moveRefusals=JSON.parse(card.dataset.moveRefusals);
  const targets=pilotEntry ? pilotMoveTargets() :
   JSON.parse(group==='workers' ? card.dataset.workersTargets : card.dataset.moveTargets);
  const [percent,measure,reset,resetText,defaultTarget]=settings?.[group] ??
@@ -4295,8 +4458,6 @@ function showAccountMove(){
   moveForm.elements.namedItem('measure').value=draft?.measure ?? measure;
   moveTargets=targets;moveSaved={target:selectedTarget ?? '',reset,resetText,percent};
  }
- if(pilotEntry) moveSubmit.disabled=unavailable;
- else updateMoveSave();
  moveError.hidden=true;
  moveWhenChoice('percent').checked=true;
  updateMoveWhen();
@@ -4316,7 +4477,7 @@ function openMoveDialog(button){
   const role=moveEndpoint.roles.find(role=>role.role===group);
   if(role && pilotRoleForGroup(role.group)===role){
    moveAccountButton=[...view.querySelectorAll('[data-next-button]')]
-    .find(next=>next.dataset.moveGroup===role.group) ?? null;
+    .find(next=>next.dataset.moveGroup===role.group && isPilotNext(next)) ?? null;
   }
  }
  moveButton=button;button.setAttribute('aria-expanded','true');
@@ -4460,18 +4621,25 @@ document.addEventListener('click',event=>{
 document.addEventListener('click',async event=>{
  let button=event.target instanceof Element ? event.target.closest('[data-next-button],[data-move-profile-entry]') : null;
  if(!button || moveButton) return;
- if(moveEndpoint && !moveEndpoint.ready && isPilotNext(button)){
+ if(moveEndpoint && !moveEndpoint.ready && (isPilotNext(button) || button.hasAttribute('data-move-profile-entry'))){
   await readMoveReceipts();
-  if(!moveEndpoint.ready){
-   showActionFailure(message,'The Accounts move data could not be read. Try again.');
-   return;
-  }
   if(!button.isConnected){
    const group=button.dataset.moveGroup;
-   button=[...view.querySelectorAll('[data-next-button]')].find(next=>next.dataset.moveGroup===group);
+   button=button.hasAttribute('data-next-button') ?
+    [...view.querySelectorAll('[data-next-button]')].find(next=>next.dataset.moveGroup===group) : findProfileEntry(button.dataset);
   }
  }
- if(button && !moveButton) openMoveDialog(button);
+ if(button && !moveButton){
+  if(!moveEndpoint?.ready && button.hasAttribute('data-move-profile-entry')){
+   showActionFailure(message,'The Accounts move data could not be read.');
+   return;
+  }
+  openMoveDialog(button);
+  if(moveEndpoint && !moveEndpoint.ready && isPilotNext(button)){
+   showActionFailure(moveError,'The Accounts move data could not be read.');
+   positionMoveDialog();
+  }
+ }
 });
 document.addEventListener('keydown',event=>{
  const button=event.target instanceof Element ? event.target.closest('[data-next-button]') : null;
@@ -4497,7 +4665,6 @@ moveChoices.addEventListener('change',()=>{
   }
  }
  updateMoveWhen();
- if(!pilotEntry) updateMoveSave();
 });
 pilotEffort?.addEventListener('change',()=>{
  pilotEntry.account=moveChoices.querySelector(':checked:not(:disabled)')?.value;
@@ -4556,7 +4723,7 @@ moveDialog.addEventListener('keydown',event=>{
 });
 function showMoveFailure(now,busy,focus,reason){
  moveError.textContent=busy ? 'Another move is in progress. Try again when it ends.'
-  : now ? 'The move did not start. Try again.' : reason || 'The settings were not saved. Try again.';
+  : reason || (now ? 'The move did not start. Try again.' : 'The settings were not saved. Try again.');
  moveError.hidden=false;positionMoveDialog();focus.focus({preventScroll:true});
 }
 async function submitSharedMove(){
@@ -4615,6 +4782,10 @@ async function submitSharedMove(){
   if(refused) moveSubmit.disabled=true;
   moveSaving=false;moveForm.removeAttribute('aria-busy');
   if(accepted){
+   if(!when && (target.profile && !target.profile.startsWith(pilotEntry.family+':') ||
+    target.remove_override && membersChangeFamily(draft))){
+    moveEndpoint.ready=false;moveDataReading=null;moveDataVersion++;
+   }
    closeMoveDialog();
    void updates.refresh(true);
   }
@@ -4623,6 +4794,9 @@ async function submitSharedMove(){
    positionMoveDialog();moveSubmit.focus({preventScroll:true});
   }
  }
+}
+function membersChangeFamily({members}){
+ return members.some(({actual_profile,desired_profile})=>actual_profile?.split(':')[0]!==desired_profile?.split(':')[0]);
 }
 async function submitMoveDialog(){
  if(!moveButton || moveSaving || moveSubmit.disabled) return;
@@ -4656,6 +4830,7 @@ async function submitMoveDialog(){
  for(const control of controls) control.disabled=true;
  let accepted=false;
  let busy=false;
+ let capacityRefused=false;
  let reason='';
  try{
   const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
@@ -4663,7 +4838,11 @@ async function submitMoveDialog(){
   const result=await response.json();
   busy=now && response.status===409 && result?.state==='move-in-progress';
   accepted=response.ok && result?.state==='saved';
-  if(!now && !response.ok && typeof result?.reason==='string') reason=result.reason;
+  if(!response.ok && (!now || response.status===400) && typeof result?.reason==='string'){
+   reason=result.reason;
+   capacityRefused=now && result.state==='capacity-refused';
+   if(capacityRefused) (moveRefusals[target] ??= {})[group]=reason;
+  }
  }catch{
   // Use the action's message for a failed request.
  }finally{
@@ -4671,6 +4850,7 @@ async function submitMoveDialog(){
   updateMoveWhen();
   moveSaving=false;moveForm.removeAttribute('aria-busy');
   if(accepted){closeMoveDialog();void updates.refresh(true);}
+  else if(capacityRefused){positionMoveDialog();moveWhenChoice('now').focus({preventScroll:true});}
   else showMoveFailure(now,busy,focused,reason);
  }
 }
