@@ -6473,6 +6473,46 @@ raise SystemExit(2)
                 self.assertEqual(self.repository_state(), before)
                 self.assertTrue(tree.is_dir())
 
+    def test_finish_ends_a_clean_checkout_on_main_whose_branch_changed_after_make(self) -> None:
+        for discard in (False, True):
+            with self.subTest(discard=discard):
+                if discard:
+                    self.setUp()
+                _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                         f"roots.workspace={self.trees}\n")
+                tree = self.trees / "renamed"
+                self.make(tree, "renamed")
+                recorded = self.git(self.repository, "rev-parse", "refs/heads/renamed").strip()
+                _ = self.git(tree, "switch", "-c", "renamed-real")
+                _ = self.on_main(tree, "renamed-real")
+
+                result = self.finish_worktree(tree, discard=discard)
+
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, f"{tree}: HEAD is on branch renamed-real, not the recorded branch "
+                                                + "renamed; the record now names renamed-real, and branch renamed stays\n"
+                                                + f"finished {tree}: removed the checkout, its build output and "
+                                                + "branch renamed-real here and on origin\n")
+                self.assert_ended(tree, "renamed-real")
+                self.assertEqual(self.git(self.repository, "rev-parse", "refs/heads/renamed").strip(), recorded)
+
+    def test_finish_keeps_a_checkout_whose_changed_branch_is_not_on_main(self) -> None:
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                 f"roots.workspace={self.trees}\n")
+        tree = self.trees / "renamed"
+        self.make(tree, "renamed")
+        _ = self.git(tree, "switch", "-c", "renamed-real")
+        tip = self.commit(tree, "work.txt", "work\n")
+        before = self.repository_state()
+
+        result = self.finish_worktree(tree)
+
+        self.assertEqual((result.returncode, result.stdout),
+                         (1, f"{tree} kept: HEAD is refs/heads/renamed-real, not the recorded branch renamed: "
+                             + f"renamed-real: work has not reached main (local): {tip}\n"), result.stderr)
+        self.assertEqual(self.repository_state(), before)
+        self.assertTrue(tree.is_dir())
+
     def test_finish_discard_drops_the_work_and_both_branches(self) -> None:
         for case in ("uncommitted", "pushed"):
             with self.subTest(case=case):
