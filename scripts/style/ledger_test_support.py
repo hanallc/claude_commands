@@ -434,12 +434,12 @@ class LedgerTestCase(unittest.TestCase):
         with closing(sqlite3.connect(database)) as connection, connection:
             return cast(list[tuple[object, ...]], connection.execute("SELECT * FROM judgments ORDER BY id").fetchall())
 
-    def site_fixture(self, family: rules.Family = "names", *, rule_name: str = "site-rule",
+    def site_fixture(self, family: rules.Family = "names", *, rule_name: str = "site-rule", tier: rules.Tier = "C",
                      scope: str = "file", source: str = "fn work() {\n    let old = 791;\n}\n",
                      line: int = 2, before: str = "old", kind: style_ledger.FindingKind = "rename",
                      keep_ticket_open: bool = False,
                      ) -> tuple[style_ledger.Ledger, str, style_ledger.HeldFinding]:
-        rule = self.rule(rule_name, f"tier: C\nfamily: {family}\ninput_scope: {scope}\n")
+        rule = self.rule(rule_name, f"tier: {tier}\nfamily: {family}\ninput_scope: {scope}\n")
         self.write(PARENT_FILE, source)
         tip = self.commit("Source site")
         ledger = self.ledger()

@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 from threading import Lock
@@ -175,7 +176,8 @@ class BlobFacts:
         from scripts.style import declarations
         try:
             value = json_object(cast(object, json.loads(zlib.decompress(self.archived_declarations))))
-            return declarations.decode_reader_fact(text, self.tokens(), value, tuple(self.token_lines))
+            return declarations.decode_reader_fact(text, value, self.archived_words, self.archived_kinds,
+                                                   self.token_starts, self.token_lines)
         except (KeyError, TypeError, ValueError) as error:
             raise ReaderError(f"the reader returned invalid declaration facts: {error}") from error
 
@@ -186,14 +188,19 @@ class BlobFacts:
             readings: list[declarations.NameSites | declarations.UnreadableBody] = []
             values = json_list(cast(object, json.loads(zlib.decompress(self.archived_name_sites))))
             for item, value in zip(file.declared_items, values, strict=True):
-                body = declarations.item_body(file, item)
-                if value == "unreadable" or isinstance(body, declarations.UnreadableBody):
-                    readings.append(declarations.UnreadableBody())
-                else:
-                    sites = tuple((json_integer(pair[0]), json_integer(pair[1]))
-                                  for pair in (json_list(site) for site in json_list(json_object(value)["sites"])))
-                    readings.append(declarations.NameSites("\n".join(body.lines), sites))
+                readings.append(_name_site(value, declarations.item_body(file, item)))
             return tuple(readings)
+        except (KeyError, IndexError, TypeError, ValueError) as error:
+            raise ReaderError(f"the reader returned invalid name sites: {error}") from error
+
+    def name_site(self, file: declarations.DeclaredFile, number: int,
+                  body: declarations.ReadableBody) -> declarations.NameSites | declarations.UnreadableBody:
+        """Read one item's name sites without expanding the other bodies."""
+        try:
+            values = json_list(cast(object, json.loads(zlib.decompress(self.archived_name_sites))))
+            if len(values) != len(file.declared_items):
+                raise ValueError("the reader returned different item and name site counts")
+            return _name_site(values[number], body)
         except (KeyError, IndexError, TypeError, ValueError) as error:
             raise ReaderError(f"the reader returned invalid name sites: {error}") from error
 
@@ -213,6 +220,96 @@ class BlobFacts:
             return ModuleScanFact(tuple(found))
         except (KeyError, IndexError, TypeError, ValueError) as error:
             raise ReaderError(f"the reader returned invalid module declarations: {error}") from error
+
+
+def _name_site(value: object, body: declarations.ReadableBody | declarations.UnreadableBody
+               ) -> declarations.NameSites | declarations.UnreadableBody:
+    from scripts.style import declarations
+
+    if value == "unreadable" or isinstance(body, declarations.UnreadableBody):
+        return declarations.UnreadableBody()
+    sites = tuple((json_integer(pair[0]), json_integer(pair[1]))
+                  for pair in (json_list(site) for site in json_list(json_object(value)["sites"])))
+    return declarations.NameSites("\n".join(body.lines), sites)
+
+
+class SourceFactCache:
+    """Share compact reader facts in one temporary database."""
+
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self.connection: sqlite3.Connection = connection
+        cache_size, = cast(tuple[int], connection.execute("PRAGMA cache_size").fetchone())
+        page_size, = cast(tuple[int], connection.execute("PRAGMA page_size").fetchone())
+        self.memory_budget: int = cache_size * page_size if cache_size > 0 else -cache_size * 1024
+        _ = connection.execute("CREATE TABLE blob_facts (blob TEXT PRIMARY KEY, words BLOB, kinds BLOB, starts BLOB, "
+                               + "lines BLOB, declarations BLOB, names BLOB, modules, code) WITHOUT ROWID")
+        _ = connection.execute("CREATE TABLE declaration_facts (blob TEXT PRIMARY KEY, value) WITHOUT ROWID")
+        _ = connection.execute("CREATE TABLE item_bodies (blob TEXT, item INTEGER, value BLOB, "
+                               + "PRIMARY KEY (blob, item)) WITHOUT ROWID")
+
+    def blob(self, blob: str) -> BlobFacts | None:
+        row = cast(tuple[bytes, bytes, bytes, bytes, bytes, bytes, bytes | str, bytes | str] | None,
+                   self.connection.execute("SELECT words,kinds,starts,lines,declarations,names,modules,code "
+                                           + "FROM blob_facts WHERE blob=?", (blob,)).fetchone())
+        if row is None:
+            return None
+        words, kinds, starts, lines, items, names, modules, code = row
+        return BlobFacts(words, kinds, array("I", starts), array("I", lines), items, names,
+                         UnreadableFact(UnreadableReason(modules)) if isinstance(modules, str) else modules,
+                         UnreadableFact(UnreadableReason(code)) if isinstance(code, str) else CodeIdentity(code))
+
+    def store_blob(self, blob: str, facts: BlobFacts) -> None:
+        modules, code = facts.archived_modules, facts.code
+        _ = self.connection.execute("INSERT OR IGNORE INTO blob_facts VALUES (?,?,?,?,?,?,?,?,?)",
+                                    (blob, facts.archived_words, facts.archived_kinds, facts.token_starts.tobytes(),
+                                     facts.token_lines.tobytes(), facts.archived_declarations, facts.archived_name_sites,
+                                     modules.reason.value if isinstance(modules, UnreadableFact) else modules,
+                                     code.reason.value if isinstance(code, UnreadableFact) else code.digest))
+
+    def declarations(self, blob: str) -> bytes | UnreadableFact | None:
+        row = cast(tuple[bytes | str] | None, self.connection.execute(
+            "SELECT value FROM declaration_facts WHERE blob=?", (blob,)).fetchone())
+        if row is not None:
+            value = row[0]
+            return UnreadableFact(UnreadableReason(value)) if isinstance(value, str) else value
+        full = cast(tuple[bytes] | None, self.connection.execute(
+            "SELECT declarations FROM blob_facts WHERE blob=?", (blob,)).fetchone())
+        return full[0] if full is not None else None
+
+    def store_declarations(self, blob: str, reading: bytes | UnreadableFact) -> None:
+        if isinstance(reading, UnreadableFact) and reading.reason == UnreadableReason.MISSING_BLOB:
+            return
+        value = reading.reason.value if isinstance(reading, UnreadableFact) else reading
+        _ = self.connection.execute("INSERT OR IGNORE INTO declaration_facts VALUES (?,?)", (blob, value))
+
+    def body(self, key: tuple[str, int]) -> declarations.ReadableBody | declarations.UnreadableBody | None:
+        from scripts.style import declarations
+
+        row = cast(tuple[bytes | None] | None, self.connection.execute(
+            "SELECT value FROM item_bodies WHERE blob=? AND item=?", key).fetchone())
+        if row is None:
+            return None
+        if row[0] is None:
+            return declarations.UnreadableBody()
+        return declarations.ReadableBody(tuple(cast(list[str], json.loads(zlib.decompress(row[0])))))
+
+    def store_body(self, key: tuple[str, int], body: declarations.ReadableBody | declarations.UnreadableBody) -> None:
+        from scripts.style import declarations
+
+        value = _archive(body.lines) if isinstance(body, declarations.ReadableBody) else None
+        _ = self.connection.execute("INSERT OR IGNORE INTO item_bodies VALUES (?,?,?)", (*key, value))
+
+
+def decode_declaration_archive(reading: bytes | UnreadableFact) -> tuple[declarations.DeclaredItem, ...] | UnreadableFact:
+    """Decode the declaration metadata without loading source tokens."""
+    from scripts.style import declarations
+
+    if isinstance(reading, UnreadableFact):
+        return reading
+    try:
+        return declarations.decode_reader_items(json_object(cast(object, json.loads(zlib.decompress(reading)))))
+    except (KeyError, ValueError) as error:
+        raise ReaderError(f"the reader returned invalid declaration facts: {error}") from error
 
 
 def json_object(value: object) -> dict[str, object]:
@@ -239,22 +336,41 @@ def json_integer(value: object) -> int:
     return value
 
 
-def _blob_facts(rows: dict[str, dict[str, object]]) -> BlobFacts | UnreadableFact:
-    if "unreadable" in rows["tokens"]:
-        return UnreadableFact(UnreadableReason(json_text(rows["tokens"]["unreadable"])))
+type ArchivedTokens = tuple[bytes, bytes, array[int], array[int]]
+type TokenFields = tuple[str, str, int, int]
+
+LARGE_FACT_LINE = 1_000_000
+_TOKEN_FIELDS = frozenset({"value", "kind", "start", "line"})
+_TOKEN_FACT = re.compile(rb'^\s*\{\s*"blob"\s*:\s*"[^"]+"\s*,\s*"fact"\s*:\s*"(?:tokens|declarations)"')
+
+
+def _token_fields(token: dict[str, object]) -> TokenFields:
+    return json_text(token["value"]), json_text(token["kind"]), json_integer(token["start"]), json_integer(token["line"])
+
+
+def _archive_tokens(row: dict[str, object]) -> ArchivedTokens | UnreadableFact:
+    if "unreadable" in row:
+        return UnreadableFact(UnreadableReason(json_text(row["unreadable"])))
     words: list[str] = []
     kinds: list[str] = []
     starts = array("I")
     lines = array("I")
-    for entry in json_list(rows["tokens"]["value"]):
-        token = json_object(entry)
-        words.append(json_text(token["value"]))
-        kinds.append(json_text(token["kind"]))
-        starts.append(json_integer(token["start"]))
-        lines.append(json_integer(token["line"]))
+    for entry in json_list(row["value"]):
+        word, kind, start, line = cast(TokenFields, entry) if isinstance(entry, tuple) else _token_fields(json_object(entry))
+        words.append(word)
+        kinds.append(kind)
+        starts.append(start)
+        lines.append(line)
+    return _archive(words), _archive(kinds), starts, lines
+
+
+def _blob_facts(tokens: ArchivedTokens | UnreadableFact,
+                rows: dict[str, dict[str, object]]) -> BlobFacts | UnreadableFact:
+    if isinstance(tokens, UnreadableFact):
+        return tokens
     module = rows["module_scan"]
     code = rows["rust_code"]
-    return BlobFacts(_archive(words), _archive(kinds), starts, lines,
+    return BlobFacts(*tokens,
                      _archive(json_object(rows["declarations"]["value"])),
                      _archive(json_list(rows["name_sites"]["value"])),
                      UnreadableFact(UnreadableReason(json_text(module["unreadable"]))) if "unreadable" in module else _archive(json_object(module["value"])),
@@ -267,11 +383,27 @@ def _archive(value: object) -> bytes:
     return zlib.compress(json.dumps(value, ensure_ascii=True).encode(), level=1)
 
 
+def _compact_token_fact(line: bytes) -> dict[str, object]:
+    """Share token strings and store token fields in tuples for a large reply."""
+    strings: dict[str, str] = {}
+
+    def compact(fields: dict[str, object]) -> dict[str, object] | TokenFields:
+        if fields.keys() == _TOKEN_FIELDS:
+            word, kind, start, number = _token_fields(fields)
+            return strings.setdefault(word, word), strings.setdefault(kind, kind), start, number
+        return fields
+
+    return json_object(cast(object, json.loads(line, object_hook=compact)))
+
+
 def _reply_lines(output: BinaryIO) -> Iterator[dict[str, object]]:
     """Parse one reply line at a time."""
     for line in output:
         try:
-            yield json_object(cast(object, json.loads(line)))
+            row = (_compact_token_fact(line) if len(line) >= LARGE_FACT_LINE and _TOKEN_FACT.match(line)
+                   else json_object(cast(object, json.loads(line))))
+            del line
+            yield row
         except (ValueError, UnicodeError) as error:
             raise ReaderError(f"the reader returned an invalid JSON line: {error}") from error
 
@@ -394,22 +526,51 @@ class ReaderClient:
             raise ReaderError("the reader did not return every requested blob")
         return names
 
+    def read_declaration_items(self, repository: Path, blobs: Sequence[str],
+                               ) -> dict[str, tuple[declarations.DeclaredItem, ...] | UnreadableFact]:
+        """Read only declaration metadata for these blobs."""
+        return {blob: decode_declaration_archive(reading)
+                for blob, reading in self.read_declaration_archives(repository, blobs).items()}
+
+    def read_declaration_archives(self, repository: Path, blobs: Sequence[str]) -> dict[str, bytes | UnreadableFact]:
+        """Read compact declaration metadata for these blobs."""
+        readings: dict[str, bytes | UnreadableFact] = {}
+        try:
+            with self._request(repository, blobs=list(blobs), facts=["declarations"]) as rows:
+                for row in rows:
+                    blob = json_text(row["blob"])
+                    if row.get("fact") != "declarations":
+                        raise ReaderError("the reader returned a fact other than declarations")
+                    readings[blob] = (UnreadableFact(UnreadableReason(json_text(row["unreadable"])))
+                                      if "unreadable" in row else _archive(json_object(row["value"])))
+            if set(readings) != set(blobs):
+                raise ReaderError("the reader did not return every requested declaration")
+            return readings
+        except (KeyError, ValueError) as error:
+            raise ReaderError(f"the reader returned invalid declaration facts: {error}") from error
+
     def read_blob_facts(self, repository: Path, blobs: Sequence[str], *,
                         commits: Sequence[str] = ()) -> dict[str, BlobFacts | UnreadableFact]:
         """Read all Rust facts for the supplied blobs and revisions through one process."""
-        kinds = {"tokens", "declarations", "name_sites", "module_scan", "rust_code"}
+        kinds = {"declarations", "name_sites", "module_scan", "rust_code"}
         try:
             grouped: dict[str, dict[str, dict[str, object]]] = {}
+            tokens: dict[str, ArchivedTokens | UnreadableFact] = {}
             readings: dict[str, BlobFacts | UnreadableFact] = {}
-            with self._request(repository, blobs=list(blobs), commits=list(commits), facts=sorted(kinds)) as rows:
+            with self._request(repository, blobs=list(blobs), commits=list(commits), facts=sorted(kinds | {"tokens"})) as rows:
                 for row in rows:
                     blob = json_text(row["blob"])
+                    fact = json_text(row["fact"])
                     facts = grouped.setdefault(blob, {})
-                    facts[json_text(row["fact"])] = row
-                    if set(facts) == kinds:
-                        readings[blob] = _blob_facts(facts)
-                        del grouped[blob]
-            if not set(blobs).issubset(readings) or grouped:
+                    if fact == "tokens":
+                        tokens[blob] = _archive_tokens(row)
+                    else:
+                        facts[fact] = row
+                    del row
+                    if blob in tokens and set(facts) == kinds:
+                        readings[blob] = _blob_facts(tokens.pop(blob), facts)
+                        del grouped[blob], facts
+            if not set(blobs).issubset(readings) or grouped or tokens:
                 raise ReaderError("the reader did not return every requested blob fact")
             return readings
         except (KeyError, ValueError) as error:
@@ -610,6 +771,21 @@ def read_names(repository: Path, blobs: Sequence[str],
     selected = _client.get()
     client = selected if isinstance(selected, ReaderClient) else ReaderClient(reader_binary())
     return client.read_names(repository, blobs, word_class)
+
+
+def read_declaration_items(repository: Path, blobs: Sequence[str],
+                           ) -> dict[str, tuple[declarations.DeclaredItem, ...] | UnreadableFact]:
+    """Read declaration metadata with the selected client."""
+    selected = _client.get()
+    client = selected if isinstance(selected, ReaderClient) else ReaderClient(reader_binary())
+    return client.read_declaration_items(repository, blobs)
+
+
+def read_declaration_archives(repository: Path, blobs: Sequence[str]) -> dict[str, bytes | UnreadableFact]:
+    """Read compact declaration metadata with the selected client."""
+    selected = _client.get()
+    client = selected if isinstance(selected, ReaderClient) else ReaderClient(reader_binary())
+    return client.read_declaration_archives(repository, blobs)
 
 
 def read_blob_facts(repository: Path, blobs: Sequence[str], *,

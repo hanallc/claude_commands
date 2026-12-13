@@ -12,13 +12,14 @@ import io
 import json
 import os
 import re
+import resource
 import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -86,6 +87,47 @@ status: open
 tags: [issue]
 ---
 '''
+
+
+def prepare_stored_filing(root: Path, count: int) -> None:
+    """Add filed findings with stored declaration proofs."""
+    fixture = StyleProposalsTests(methodName="runTest")
+    fixture.root = root
+    try:
+        fixture.use_fixture()
+        files = {f"alpha/src/batch_{index}.rs": "\n".join(
+            f"pub fn item_{index}_{line}() -> u32 {{ 0 }}" for line in range(384)) + "\n"
+            for index in range(count) if not (fixture.repo / f"alpha/src/batch_{index}.rs").is_file()}
+        with python_reader(), fixture.ledger() as ledger:
+            _ = fixture.commit_tip(ledger, files)
+            sites = tuple((path, 1, source.splitlines()[0]) for path, source in files.items())
+            _ = fixture.judge(ledger, sites, kind="restructure", before="return a constant", after="return the input")
+            if len(fixture.file(ledger)) != 1:
+                raise AssertionError("The fixture must file one batch")
+            changes = {path: source.replace("{ 0 }", "{ 1 }", 1) for path, source in files.items()}
+            _ = fixture.commit_tip(ledger, changes)
+            ids = tuple(finding.finding_id for finding in style_proposals.unfiled_and_filed(ledger))
+            _ = ledger.declaration_reading(ids, style_proposals.approved_decision)
+            with closing(sqlite3.connect(ledger.database)) as connection:
+                row = cast(tuple[int], connection.execute(
+                    "SELECT count(*) FROM refill_findings f JOIN refill_finding_results r ON f.result=r.digest "
+                    + "WHERE f.view='synced' AND f.dirty_version=0 AND json_array_length(r.result,'$.tuple[3].tuple') > 0"
+                ).fetchone())
+            if row[0] != count:
+                raise AssertionError(f"Expected {count} stored proofs with declaration metadata. Found {row[0]}.")
+    finally:
+        _ = fixture.doCleanups()
+
+
+def measure_stored_filing(root: Path) -> int:
+    """Measure peak RSS in a fresh process that uses stored follow results."""
+    with (python_reader(), mock.patch.object(style_rules, "NATE_STYLE_DIR", root / "nate_style"),
+          style_ledger.open_ledger(root / "sample") as ledger, redirect_stdout(io.StringIO())):
+        result = style_proposals.file_proposals(ledger, root / "vault/issues", "parent")
+    if result != FilingResult((), ()):
+        raise AssertionError(result)
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return peak if sys.platform == "darwin" else peak * 1024
 
 
 @final
@@ -331,7 +373,7 @@ class StyleProposalsTests(unittest.TestCase):
             self.assertEqual(filed.finding_id, finding.finding_id)
             with closing(sqlite3.connect(ledger.database)) as reader:
                 saved = cast(tuple[str] | None, reader.execute(
-                    "SELECT finding_id FROM refill_findings WHERE finding_id=? AND view='synced'",
+                    "SELECT finding_id FROM refill_findings WHERE finding_id=? AND view='follow_outcome'",
                     (finding.finding_id,)).fetchone())
             self.assertEqual(saved, (finding.finding_id,))
 
@@ -2831,6 +2873,33 @@ class StyleProposalsTests(unittest.TestCase):
                 self.assertIn("Proposed ranking: goal 1 - Ship Hana · alignment ⭐⭐ · impact ⭐ · urgency ⭐ · effort ⭐⭐\n",
                               path.read_text())
 
+    def test_a_normal_file_step_with_stored_results_stays_below_300_mb(self) -> None:
+        checkout = Path(__file__).resolve().parents[2]
+        script = ("from pathlib import Path\n"
+                  + "import sys\n"
+                  + "from scripts.style.test_style_proposals import measure_stored_filing, prepare_stored_filing\n"
+                  + "root = Path(sys.argv[1])\n"
+                  + "if len(sys.argv) == 3:\n"
+                  + "    prepare_stored_filing(root, int(sys.argv[2]))\n"
+                  + "else:\n"
+                  + "    print(measure_stored_filing(root))")
+
+        def probe(*arguments: str) -> str:
+            run = subprocess.run([sys.executable, "-c", script, str(self.root), *arguments], cwd=checkout,
+                                 capture_output=True, text=True, check=False)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            return run.stdout
+
+        small_count, large_count = 8, 120
+        _ = probe(str(small_count))
+        small = int(probe())
+        _ = probe(str(large_count))
+        large = int(probe())
+        peak = f"Peak RSS was {small:,} bytes for {small_count} findings and {large:,} bytes for {large_count}."
+        print(peak)
+        self.assertLess(large - small, (large_count - small_count) * 64 * 1024, peak)
+        self.assertLess(large, 300_000_000, peak)
+
     def test_rank_reads_workspace_once_and_uses_decision_membership(self) -> None:
         with self.ledger() as ledger:
             for crate in ("alpha", "beta"):
@@ -3729,7 +3798,7 @@ class StyleProposalsTests(unittest.TestCase):
                 self.assertEqual(renumber.call_count, 1)
             self.assertEqual({frontmatter(issue)["status"][0] for issue in issues}, {"closed"})
 
-    def commit_tip(self, ledger: style_ledger.Ledger, files: dict[str, str | None]) -> str:
+    def commit_tip(self, ledger: style_ledger.Ledger, files: Mapping[str, str | None]) -> str:
         """Write each file, or remove it for None, commit on main and sync the ledger there."""
         for path, text in files.items():
             if text is None:
@@ -3779,18 +3848,13 @@ class StyleProposalsTests(unittest.TestCase):
             follow = ledger.follow_declarations
             history_changed = False
 
-            def outcome_after_history_change(finding: style_ledger.HeldFinding, *args: object) -> style_ledger.DeclarationOutcome:
+            def follow_with_history_change(ids: Iterable[str], at: str, approved: Callable[[Path], bool], *,
+                                           reading: style_ledger.DeclarationReading | None = None) -> style_ledger.DeclarationReading:
                 nonlocal history_changed
-                if finding.finding_id == moved.finding_id and not history_changed:
-                    with closing(sqlite3.connect(ledger.database)) as writer, writer:
-                        _ = writer.execute("UPDATE tickets SET updated_at='concurrent update' WHERE id=?", (moved.ticket,))
-                    history_changed = True
-                return outcome_of(finding, *args)
-
-            def follow_with_history_change(ids: Iterable[str], at: str,
-                                           approved: Callable[[Path], bool]) -> style_ledger.DeclarationReading:
-                with mock.patch.object(ledger, "_declaration_outcome", side_effect=outcome_after_history_change):
-                    return follow(ids, at, approved)
+                with closing(sqlite3.connect(ledger.database)) as writer, writer:
+                    _ = writer.execute("UPDATE tickets SET updated_at='concurrent update' WHERE id=?", (moved.ticket,))
+                history_changed = True
+                return follow(ids, at, approved, reading=reading)
 
             with mock.patch.object(ledger, "follow_declarations", side_effect=follow_with_history_change):
                 _ = self.file(ledger)
