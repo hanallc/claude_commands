@@ -28,6 +28,7 @@ from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, BinaryIO, TypeGuard, TypedDict, cast
 from urllib.parse import quote
 
+from scripts.build_hold.override_guard import SharedStateRefused, shared_state_access
 from scripts.buildlog import store, parse
 
 from scripts.lib import conf
@@ -1366,31 +1367,24 @@ def read_line(connection: sqlite3.Connection, raw: bytes, src: str, touched_call
     return 1
 
 
-def cleanup_unused_indexes(root: Path, current: Path, settings: conf.ConfigRead) -> None:
-    """Remove unused indexes and orphan sidecars.
+def cleanup_unused_indexes(root: Path, current: Path) -> None:
+    """Remove every other index, its sidecars and its build files once the current index is complete.
 
     A file removed between a peer's stat and open costs that peer one rebuild.
     """
-    candidates: set[Path] = set()
     for path in root.iterdir():
+        if path == current or path.name.startswith(current.name + BUILD_LOCK_SUFFIX):
+            continue
+        name = path.name.removesuffix(BUILD_LOCK_SUFFIX)
         for suffix in INDEX_SIDECAR_SUFFIXES:
-            if path.name.endswith(suffix):
-                path = path.with_name(path.name.removesuffix(suffix))
+            if name.endswith(suffix):
+                name = name.removesuffix(suffix)
                 break
-        if path != current and INDEX_PATTERN.fullmatch(path.name.removesuffix(STAGING_SUFFIX)):
-            candidates.add(path)
-    if not candidates:
-        return
-    unused_days = settings.number("index_unused_days")
-    cutoff = time.time() - unused_days * 24 * 60 * 60
-    for path in candidates:
-        try:
-            changed = path.stat()
-        except FileNotFoundError:
-            remove_index(path)
-        else:
-            if path.name == LEGACY_INDEX_NAME or changed.st_mtime < cutoff:
-                remove_index(path)
+        if name != current.name and INDEX_PATTERN.fullmatch(name.removesuffix(STAGING_SUFFIX)):
+            if path.name.endswith(BUILD_LOCK_SUFFIX):
+                path.unlink(missing_ok=True)
+            else:
+                remove_index(path.with_name(name))
 
 
 def resolve_mac_repositories(connection: sqlite3.Connection, touched_calls: set[str]) -> None:
@@ -1514,6 +1508,45 @@ def record_read_counts(root: Path, counts: ReadCounts) -> None:
     os.replace(pending, stamp)
 
 
+LOADED_FILE = os.stat(__file__)
+
+
+def may_write(root: Path) -> bool:
+    """Only the installed code that this process loaded writes the live record's index.
+
+    A checkout copy, or an installed process that started before a new install, writes nothing there.
+    """
+    if isinstance(shared_state_access(Path(__file__), "buildlog/index.py", (root,)), SharedStateRefused):
+        return False
+    try:
+        now = os.stat(__file__)
+    except OSError:
+        return False
+    return (now.st_ino, now.st_mtime_ns) == (LOADED_FILE.st_ino, LOADED_FILE.st_mtime_ns)
+
+
+@contextmanager
+def gate_history_reader() -> Generator[sqlite3.Connection]:
+    """Read the gate history: this code's index, else the newest complete one with these gate tables.
+
+    With no such index, the reader sees an empty schema, as on a new machine.
+    """
+    root = store.root()
+    current = index_path_in(root)
+    if current.exists() or any(root.glob("*/*.jsonl")):
+        _ = update_in(root)
+    path = current if current.exists() else NoCompleteGateIndex()
+    if isinstance(path, NoCompleteGateIndex) and any(root.glob(f"{INDEX_PREFIX}-*{INDEX_SUFFIX}")):
+        path = complete_gate_index_in(root)
+    if isinstance(path, Path):
+        connection = sqlite3.connect(read_only_path_uri(path), uri=True, timeout=BUSY_TIMEOUT_MS / 1000)
+    else:
+        connection = sqlite3.connect(":memory:")
+        create_schema(connection)
+    with closing(connection):
+        yield connection
+
+
 def update_in(root: Path) -> int:
     """Update the index in the selected build log root.
 
@@ -1521,6 +1554,8 @@ def update_in(root: Path) -> int:
     and completed reads nothing: that update already holds each line written before the request.
     The counts use no clock, so a clock change or a mocked time cannot skip a needed read.
     """
+    if not may_write(root):
+        return 0
     root.mkdir(parents=True, exist_ok=True)
     requested = read_counts_in(root).started
     staged = build_missing_in(root, index_path_in(root))
@@ -1537,11 +1572,6 @@ def update_in(root: Path) -> int:
         record_read_counts(root, ReadCounts(current.name, started, counts.done))
         connection = open_for_update(current)
         try:
-            now = time.time()
-            settings = conf.read("buildlog")
-            touch_minutes = settings.number("index_touch_minutes")
-            if now - current.stat().st_mtime > touch_minutes * 60:
-                os.utime(current, (now, now))
             _ = connection.execute("BEGIN IMMEDIATE")
             known = {
                 path: (offset, stored)
@@ -1575,7 +1605,7 @@ def update_in(root: Path) -> int:
         finally:
             connection.close()
         record_read_counts(root, ReadCounts(current.name, started, started))
-        cleanup_unused_indexes(root, current, settings)
+        cleanup_unused_indexes(root, current)
     return staged + lines
 
 
