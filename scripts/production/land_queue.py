@@ -1078,6 +1078,47 @@ class BumpExecution:
             _reconcile_bump(items)
 
 
+def _red_fix_path() -> Path:
+    return land_runs.state_dir() / "red-fix-gates.json"
+
+
+def _read_red_fixes() -> dict[str, str]:
+    try:
+        return cast(dict[str, str], json.loads(_red_fix_path().read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return {}
+
+
+def _save_red_fix(commit: str, item: str) -> None:
+    """Remember the List item of a claimed red fix until the bump gate of its commit is green.
+
+    Entries of items that are no longer open merge blocking items go, so the file stays small.
+    """
+    fixes = {saved: number for saved, number in _read_red_fixes().items()
+             if _open_blocking(_find_list_item(number))}
+    write_text_atomic(_red_fix_path(), json.dumps({**fixes, commit: item}, indent=1) + "\n")
+
+
+def release_red_fix_holds(commit: str) -> str:
+    """Release the holds on the List item of a red fix after its green bump gate. Return the item, or "".
+
+    linus, Dec 13 (List 2467): rows held on a main-red item waited until a producer closed the item,
+    after the fix had merged and its gate was green. The item stays open for its producer.
+    """
+    if commit not in _read_red_fixes():
+        return ""
+    with edited(skip_unchanged=True) as items:
+        fixes = _read_red_fixes()
+        if not (item := fixes.pop(commit, "")):
+            return ""
+        number = _item_number(item)
+        for row in items:
+            if holds := row.get("held_on"):
+                row["held_on"] = [hold for hold in holds if not number or _item_number(hold) != number]
+        write_text_atomic(_red_fix_path(), json.dumps(fixes, indent=1) + "\n")
+    return item
+
+
 def _bump_execution_lock() -> Path:
     return _bump_path().with_name("bump-execution.lock")
 
@@ -1118,6 +1159,8 @@ def take_bump(*, retry_filing: RetryFiling | None = None) -> str:
                     and (*_target(row)[:2], entry.row) not in active_checkpoints and not held(row)):
                 claim = BumpClaim(row=row, merged=False, index=index, claim_id=secrets.token_hex(32))
                 _save_bump(claim)
+                if _red_fix(row):
+                    _save_red_fix(entry.row.commit, row.get("item", ""))
                 _remove_request(items, row, f"bump {_bump_id(claim)}")
                 return shlex.join(_bump_words(claim))
     return ""

@@ -1536,10 +1536,13 @@ The merge group rules require a Bug for every intermittent failure, even when th
 Keep the test in the gate.
 A failure that does not reproduce by itself leaves other merges eligible.
 A test that fails on main holds every pending row in the group.
-Release a held row only after every blocking item closes.
+Release a held row only after every blocking item closes, or after a green bump gate of the red fix for that item.
 A fix for an open blocking item goes ahead of ordinary rows, after fixes already in the line.
 `take-bump` takes such a red fix first, ahead of bump rows, as a bump. The row needs no `--bump` and no stop order (nate, Dec 11).
 `land_queue.py list` shows it as `red fix: next for take-bump`.
+`take-bump` saves the commit and List item of a red fix in `red-fix-gates.json`.
+When the bump gate of that commit is green, the gate removes the item from the holds of every row.
+The item stays open for its producer. A red or blocked gate keeps the holds (linus, Dec 13).
 If filing fails, hold the row and notify the merge unit.
 Retry filing on the next claim.
 
