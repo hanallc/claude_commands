@@ -37,6 +37,7 @@ from scripts.aws_target.gate_pin import BOX_TYPE_PIN, REGION_PIN
 from scripts.build_queue import (admission_client, admission_protocol as wire, execution_identity, placement,
     progress_profile, queue_place, snapshot_codec)
 from scripts.build_queue.admission_wire import CloudGroup, NoCloudGroup, NO_CLOUD_GROUP
+from scripts.copies import caller_env
 from scripts.lib import cancellation, file_lock, git_index, process_stop, waits
 from scripts.lib.build_steps import GATE_MACHINE_FAILURE_STATUS
 from scripts.build_targets import target_config
@@ -1253,7 +1254,7 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
                 if isinstance(dispatch, AssignedCloudGate):
                     dispatch.journal.register(dispatch.binding.claim, dispatch.holder, folder)
                 submit = partial(run_gate_controller, unit=gate_unit(folder), folder=folder,
-                                 stop_timeout=stop_timeout, service=service, dispatch=dispatch)
+                                 stop_timeout=stop_timeout, service=service, dispatch=dispatch, resume_after_wait=True)
                 outcome = run_service(repo, folder, request, command, submit, book, dispatch=dispatch)
                 if isinstance(outcome, CloudCompleted):
                     reservation.status = int(not outcome.run.passed)
@@ -1320,7 +1321,10 @@ def service_command(module: str, arguments: Sequence[str], unit: str) -> list[st
 
 def run_gate_controller(command: Sequence[str], unit: str, folder: Path, stop_timeout: float,
                         service: Callable[[Sequence[str]], int], *,
-                        dispatch: AssignedCloudGate | cloud_gate.UnassignedCloudGate = cloud_gate.UNASSIGNED_CLOUD_GATE) -> int:
+                        dispatch: AssignedCloudGate | cloud_gate.UnassignedCloudGate = cloud_gate.UNASSIGNED_CLOUD_GATE,
+                        resume_after_wait: bool = False) -> int:
+    """Submit the controller unit. With resume_after_wait, the gate waits in wait.sh and runs again at the end."""
+
     @contextmanager
     def registration() -> Generator[None]:
         if isinstance(dispatch, AssignedCloudGate):
@@ -1338,7 +1342,7 @@ def run_gate_controller(command: Sequence[str], unit: str, folder: Path, stop_ti
     def start(controller: process_stop.GateController) -> int:
         registration = [f'--setenv={process_stop.GATE_CONTROLLER_ENV}={controller.record}',
                         f'--description={controller.description}']
-        if service is run_user_service and '--wait' in command:
+        if resume_after_wait and service is run_user_service and '--wait' in command:
             return wait_in_shell(controller, [*command[:2], *registration, *command[2:]], dispatch)
         return service([*command[:2], *registration, *command[2:]])
 
@@ -1368,7 +1372,7 @@ def wait_in_shell(controller: process_stop.GateController, command: Sequence[str
         return status
     environment = {**os.environ, 'XDG_RUNTIME_DIR': process_stop.user_systemd_environment()['XDG_RUNTIME_DIR'],
                    waits.WAIT_RESUME_ENV: str(controller.record), file_lock.HELD_FDS_ENV: file_lock.held_fds_value(),
-                   queue_place.HELD_GRANTS_ENV: queue_place.held_grants_value()}
+                   queue_place.HELD_GRANTS_ENV: queue_place.held_grants_value(), **caller_env.renew_prepared_gate_handoff()}
     if isinstance(dispatch, AssignedCloudGate):
         environment[AUTHORIZED_ITEM_ENV] = json.dumps(dispatch.item.payload())
     waits.exec_wait(['--interval', f'{waits.read(waits.WaitSize.FAST).seconds:g}', '--unit', controller.unit,

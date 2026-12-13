@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from scripts.aws_target import cloud_gate_run
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_records, placement, queue_place
+from scripts.copies import caller_env
 from scripts.lib import file_lock, process_stop, waits
 
 
@@ -64,9 +65,11 @@ class GateWaitTests(unittest.TestCase):
         with (mock.patch.object(cloud_gate_run, "run_user_service", side_effect=start) as service,
               mock.patch.object(waits, "exec_wait", side_effect=fixture_exec),
               mock.patch.object(process_stop, "read_user_unit", return_value=gone),
+              mock.patch.object(caller_env, "_handed_off", True),
               mock.patch.dict(os.environ, {}),
               self.assertRaises(Execed) as waited):
-            _ = cloud_gate_run.run_gate_controller(command, self.unit, self.folder, 10, cast(object, service))  # pyright: ignore[reportArgumentType]
+            _ = cloud_gate_run.run_gate_controller(command, self.unit, self.folder, 10, cast(object, service),  # pyright: ignore[reportArgumentType]
+                                                   resume_after_wait=True)
 
         launch, = started
         record = Path(waited.exception.environment[waits.WAIT_RESUME_ENV])
@@ -84,6 +87,26 @@ class GateWaitTests(unittest.TestCase):
         lock = process_stop.gate_controller_lock(self.folder)
         held = waited.exception.environment[file_lock.HELD_FDS_ENV].split()
         self.assertTrue(any(entry.endswith(":" + str(lock.resolve())) for entry in held), held)
+        # The resumed gate gets a new copies.py token, so it runs in its prepared copy again.
+        reader = int(waited.exception.environment[caller_env.PREPARED_GATE_FD])
+        with os.fdopen(reader, "rb", buffering=0) as pipe:
+            self.assertEqual(pipe.read(32), f"{os.getpid()}\n".encode("ascii"))
+
+    def test_a_controller_without_a_resume_waits_in_its_service(self) -> None:
+        command = ["systemd-run", "--user", "--wait", "--pipe", "--collect", f"--unit={self.unit}", "worker"]
+        started: list[list[str]] = []
+
+        def start(argv: Sequence[str]) -> int:
+            started.append(list(argv))
+            return 0
+
+        with (mock.patch.object(cloud_gate_run, "run_user_service", side_effect=start) as service,
+              mock.patch.object(waits, "exec_wait", side_effect=AssertionError("a wait in wait.sh"))):
+            status = cloud_gate_run.run_gate_controller(command, self.unit, self.folder, 10, cast(object, service))  # pyright: ignore[reportArgumentType]
+
+        self.assertEqual(status, 0)
+        launch, = started
+        self.assertIn("--wait", launch)
 
     def test_a_resumed_gate_forgets_a_submission_with_its_receipt(self) -> None:
         controller = self.submitted(receipt=True)
