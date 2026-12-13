@@ -59,6 +59,25 @@ class FileLockTests(unittest.TestCase):
             self.assertIs(guard.result(contender), file_lock.LockResult.ACQUIRED)
             self.assertTrue(acquired.is_set())
 
+    def test_a_waiter_opens_the_path_again_after_the_holder_removes_the_lock_file(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(max_workers=1) as executor:
+            path = Path(directory) / "operation.lock"
+            entered = threading.Event()
+
+            def acquire() -> bool:
+                entered.set()
+                with file_lock.exclusive(path):
+                    # The waiter holds the file the path names, so a third caller waits for it.
+                    return file_lock.probe_existing_exclusive(path) is file_lock.LockAvailability.HELD
+
+            with file_lock.exclusive(path):
+                contender = executor.submit(acquire)
+                self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS), "The lock contender did not start.")
+                path.unlink()
+            guard = LauncherHangGuard("The lock contender did not return after the holder removed the lock")
+            self.assertTrue(guard.result(contender))
+            self.assertTrue(path.exists())
+
     def test_nonblocking_acquire_reports_a_busy_lock_without_entering_it(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "operation.lock"

@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import cast, override
 from unittest import mock
 
+from scripts.build_hold.override_guard import SharedStateRefused
 from scripts.buildlog import index
 from scripts.buildlog.cgroup_test_support import CPU, GIB, ZRAM_READING, slice_reading
 from scripts.buildlog import parse
@@ -356,8 +357,7 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(index.update(), 2)
         self.assertNotEqual(index.index_path(), old_path)
         self.assertEqual(self.rows("SELECT id, vcpus FROM gate_runs ORDER BY id"), [("new", 16), ("old", None)])
-        with closing(sqlite3.connect(old_path)) as connection:
-            self.assertEqual(connection.execute("SELECT count(*) FROM gate_runs").fetchone(), (2,))
+        self.assertFalse(old_path.exists())
 
     def test_gate_config_reads_store_sorted_empty_and_missing_records(self) -> None:
         template = gate_run()["modules"][0]
@@ -599,7 +599,7 @@ class IndexTests(unittest.TestCase):
         with mock.patch.object(time, "time", return_value=100.0):
             _ = index.update()
         self.write(self.host_file, step("retained"), step("new"))
-        with mock.patch.object(time, "time", side_effect=[150.0, RuntimeError("clock failed")]):
+        with mock.patch.object(time, "time", side_effect=RuntimeError("clock failed")):
             with self.assertRaisesRegex(RuntimeError, "clock failed"):
                 _ = index.update()
         self.assertEqual(self.rows("SELECT value FROM meta WHERE key='updated_at'"), [("100.0",)])
@@ -725,7 +725,7 @@ class IndexTests(unittest.TestCase):
         with mock.patch.dict(index.TABLES, alternate):
             self.assertEqual(index.complete_gate_index_in(self.root), original)
             with mock.patch.object(time, "time", return_value=200.0):
-                _ = index.update()
+                _ = index.build_missing_in(self.root, index.index_path())
             newest = index.index_path()
         with mock.patch.object(index, "COST_INDEXES", (*index.COST_INDEXES, FIXTURE_INDEX_SQL)):
             self.assertEqual(index.complete_gate_index_in(self.root), newest)
@@ -738,35 +738,31 @@ class IndexTests(unittest.TestCase):
         _ = index.update()
         valid = index.index_path()
         with mock.patch.object(index, "COST_INDEXES", (*index.COST_INDEXES, FIXTURE_INDEX_SQL)):
-            _ = index.update()
+            _ = index.build_missing_in(self.root, index.index_path())
             with closing(sqlite3.connect(index.index_path())) as writer, writer:
                 writer.execute("UPDATE meta SET value='invalid' WHERE key='updated_at'").close()
         alternate = {"fixture_rows": ([("src", "TEXT", "source")], "", "fixture")}
         with mock.patch.dict(index.TABLES, alternate):
             self.assertEqual(index.complete_gate_index_in(self.root), valid)
 
-    def test_schema_files_keep_independent_rows_and_offsets(self) -> None:
+    def test_a_schema_change_removes_the_other_index_once_the_new_one_is_complete(self) -> None:
         _ = configure_cleanup(self, self.root)
         self.write(self.host_file, step("retained"))
         self.assertEqual(index.update(), 1)
         original_path = index.index_path()
         with closing(sqlite3.connect(original_path)) as connection, connection:
             _ = connection.execute("UPDATE steps SET duration_s=123 WHERE id='retained'")
-        with closing(sqlite3.connect(original_path)) as connection:
-            original_rows = [line for line in connection.iterdump() if "updated_at" not in line]
         alternate = {"fixture_rows": ([("src", "TEXT", "source"), ("value", "TEXT", "fixture value")], "", "fixture")}
         with mock.patch.dict(index.TABLES, alternate):
             alternate_path = index.index_path()
             self.assertNotEqual(alternate_path, original_path)
             self.assertEqual(index.update(), 1)
             self.assertEqual(self.rows("SELECT duration_s FROM steps"), [(10.0,)])
+            self.assertFalse(original_path.exists())
             self.assertEqual(index.update(), 0)
-        self.assertEqual(index.index_path(), original_path)
-        self.assertEqual(index.update(), 0)
-        with closing(sqlite3.connect(original_path)) as connection:
-            self.assertEqual([line for line in connection.iterdump() if "updated_at" not in line], original_rows)
-        self.assertEqual(self.rows("SELECT duration_s FROM steps"), [(123,)])
-        self.assertTrue(alternate_path.is_file())
+        self.assertEqual(index.update(), 1)
+        self.assertEqual(self.rows("SELECT duration_s FROM steps"), [(10.0,)])
+        self.assertFalse(alternate_path.exists())
 
     def test_schema_path_changes_with_columns_and_indexes(self) -> None:
         original_path = index.index_path()
@@ -779,43 +775,54 @@ class IndexTests(unittest.TestCase):
         with mock.patch.object(index, "COST_INDEXES", without_history):
             self.assertNotEqual(index.index_path(), original_path)
 
-    def test_cleanup_reads_the_unused_schema_age_from_config_at_use(self) -> None:
-        config = configure_cleanup(self, self.root)
-        _ = write_config_fixture(config / "buildlog.conf", "index_unused_days=30")
+    def test_update_removes_every_other_index_at_once(self) -> None:
+        _ = configure_cleanup(self, self.root)
         self.write(self.host_file, step("retained"))
         self.assertEqual(index.update(), 1)
         active_path = index.index_path()
         alternate = {"fixture_rows": ([("src", "TEXT", "source")], "", "fixture")}
         with mock.patch.dict(index.TABLES, alternate):
-            self.assertEqual(index.update(), 1)
-            old_path = index.index_path()
-        with mock.patch.object(index, "COST_INDEXES", (*index.COST_INDEXES, FIXTURE_INDEX_SQL)):
-            self.assertEqual(index.update(), 1)
-            recent_path = index.index_path()
-        now = time.time()
-        old = now - 2 * 86400
-        recent = now - 23 * 3600
-        sidecars = [old_path.with_name(old_path.name + suffix) for suffix in SQLITE_SIDECARS]
-        for path in sidecars:
-            _ = path.write_bytes(b"old schema sidecar")
-        for path, accessed, modified in ((old_path, recent, old), (recent_path, old, recent)):
-            os.utime(path, (accessed, modified))
+            other_path = index.index_path()
+            self.assertEqual(index.build_missing_in(self.root, other_path), 1)
+        other = [other_path, *(other_path.with_name(other_path.name + suffix) for suffix in SQLITE_SIDECARS),
+                 other_path.with_name(other_path.name + index.BUILD_LOCK_SUFFIX),
+                 other_path.with_name(other_path.name + index.STAGING_SUFFIX)]
+        for path in other[1:]:
+            _ = path.write_bytes(b"other schema file")
+        active_lock = active_path.with_name(active_path.name + index.BUILD_LOCK_SUFFIX)
+        _ = active_lock.write_bytes(b"")
         self.assertEqual(index.update(), 0)
-        self.assertTrue(old_path.is_file())
-        _ = write_config_fixture(config / "buildlog.conf", "index_unused_days=1")
-        os.utime(active_path, (old, old))
-        self.assertEqual(index.update(), 0)
-        self.assertFalse(old_path.exists())
-        for path in sidecars:
+        for path in other:
             self.assertFalse(path.exists(), path.name)
-        self.assertTrue(recent_path.is_file())
-        os.utime(recent_path, (recent, old))
-        self.assertEqual(index.update(), 0)
-        self.assertFalse(recent_path.exists())
-        self.assertEqual(self.ids(), ["retained"])
-        _ = write_config_fixture(config / "buildlog.conf", "index_unused_days=0")
-        self.assertEqual(index.update(), 0)
         self.assertTrue(active_path.is_file())
+        self.assertTrue(active_lock.is_file())
+        self.assertEqual(self.ids(), ["retained"])
+
+    def test_a_checkout_or_a_stale_process_writes_no_index(self) -> None:
+        self.write(self.host_file, step("retained"))
+        loaded = index.LOADED_FILE
+        stale = os.stat_result((loaded.st_mode, loaded.st_ino + 1, *tuple(loaded)[2:]))
+        for name, patch in (
+            ("checkout", mock.patch.object(index, "shared_state_access",
+                                           return_value=SharedStateRefused("fixture refusal"))),
+            ("stale", mock.patch.object(index, "LOADED_FILE", stale)),
+        ):
+            with self.subTest(name=name), patch:
+                self.assertFalse(index.may_write(self.root))
+                self.assertEqual(index.update(), 0)
+                self.assertFalse(index.index_path().exists())
+        self.assertTrue(index.may_write(self.root))
+
+    def test_gate_history_reader_uses_a_complete_index_or_an_empty_schema(self) -> None:
+        refused = mock.patch.object(index, "may_write", return_value=False)
+        alternate = {"fixture_rows": ([("src", "TEXT", "source")], "", "fixture")}
+        self.write(self.host_file, {**gate_run(), "kind": "gate_run", "v": 1, "id": "kept", "host": "natedev"})
+        with refused, mock.patch.dict(index.TABLES, alternate), index.gate_history_reader() as connection:
+            self.assertEqual(connection.execute("SELECT id FROM gate_runs").fetchall(), [])
+        self.assertEqual(index.update(), 1)
+        with refused, mock.patch.dict(index.TABLES, alternate), index.gate_history_reader() as connection:
+            self.assertEqual(connection.execute("SELECT id FROM gate_runs").fetchall(), [("kept",)])
+        self.assertFalse(any(self.root.glob("*.building")))
 
     def test_update_removes_a_fresh_legacy_index_and_its_sidecars(self) -> None:
         _ = configure_cleanup(self, self.root)
@@ -831,8 +838,7 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(self.ids(), ["retained"])
 
     def test_update_finishes_interrupted_index_cleanup_and_removes_orphan_sidecars(self) -> None:
-        config = configure_cleanup(self, self.root)
-        _ = write_config_fixture(config / "buildlog.conf", "index_unused_days=1")
+        _ = configure_cleanup(self, self.root)
         self.write(self.host_file, step("retained"))
         self.assertEqual(index.update(), 1)
         old = time.time() - 2 * 86400
@@ -933,24 +939,6 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(self.ids(), ["retained"])
         self.assertEqual(index.update(), 0)
 
-    def test_update_reads_the_current_index_touch_interval_from_config_at_use(self) -> None:
-        config = configure_cleanup(self, self.root)
-        self.write(self.host_file, step("retained"))
-        self.assertEqual(index.update(), 1)
-        current = index.index_path()
-        now = time.time()
-        for minutes, age, touches in ((120, 61, False), (60, 59, False), (60, 61, True)):
-            with self.subTest(minutes=minutes, age=age):
-                _ = write_config_fixture(config / "buildlog.conf", f"index_touch_minutes={minutes}")
-                stamp = now - age * 60
-                os.utime(current, (stamp, stamp))
-                self.assertEqual(index.update(), 0)
-                if touches:
-                    self.assertGreater(current.stat().st_mtime, stamp)
-                else:
-                    self.assertEqual(current.stat().st_mtime, stamp)
-                self.assertEqual(self.ids(), ["retained"])
-
     def test_missing_tables_rebuild_records_before_the_saved_offsets(self) -> None:
         self.write(self.host_file, step("retained"), call("retained-call"))
         self.assertEqual(index.update(), 2)
@@ -964,19 +952,6 @@ class IndexTests(unittest.TestCase):
                 self.assertEqual(self.rows("SELECT id FROM calls"), [("retained-call",)])
                 self.assertEqual(index.update(), 0)
                 self.assertEqual(self.host_file.read_bytes(), original)
-
-    def test_update_preserves_an_old_index_during_other_schema_cleanup(self) -> None:
-        _ = configure_cleanup(self, self.root)
-        self.write(self.host_file, step("retained"))
-        self.assertEqual(index.update(), 1)
-        retained_path = index.index_path()
-        old = time.time() - 40 * 86400
-        os.utime(retained_path, (old, old))
-        self.assertEqual(index.update(), 0)
-        self.assertGreater(retained_path.stat().st_mtime, old)
-        with mock.patch.object(index, "COST_INDEXES", (*index.COST_INDEXES, FIXTURE_INDEX_SQL)):
-            self.assertEqual(index.update(), 1)
-        self.assertTrue(retained_path.is_file())
 
     def write(self, path: Path, *records: Record) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1194,7 +1169,7 @@ class IndexTests(unittest.TestCase):
     def test_fast_passes_get_a_gpu_class_only_with_proof(self) -> None:
         config = configure_cleanup(self, self.root)
         _ = write_config_fixture(config / "test_times.conf", "nextest_slow_test_s=1.0")
-        _ = write_config_fixture(config / "buildlog.conf", "index_spill_pages=65536\nindex_touch_minutes=60")
+        _ = write_config_fixture(config / "buildlog.conf", "index_spill_pages=65536")
         passed = "PASS [ 0.010s] hana tests::fast\n"
         summary = "Summary [ 0.010s] 1 test run: 1 passed, 0 skipped\n"
         partial = "Summary [ 0.020s] 2 tests run: 2 passed, 0 skipped\n"
