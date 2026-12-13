@@ -6757,6 +6757,21 @@ class GateDispatchJournalTests(unittest.TestCase):
             self.assertEqual(sorted(path.name for path in folder.iterdir()),
                              ['aws-gate-request-taken.json', 'aws-gate-request-taken.lock'])
 
+    def test_unheld_files_go_and_held_or_locked_files_stay(self) -> None:
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            for attempt in ('held', 'ended', 'locked'):
+                dispatch = self.fixture_dispatch(folder, attempt)
+                dispatch.journal.begin(dispatch.binding, dispatch.holder)
+                dispatch.binding.publish(folder / f'aws-gate-request-{attempt}.json')
+            # A request lock with no request file is left when its writer ended before the write.
+            (folder / 'aws-gate-request-lone.lock').touch()
+            with gate_dispatch.GateDispatchJournal(folder / 'aws-gate-locked.json').lock():
+                self.assertEqual(gate_dispatch.remove_unheld_files(folder, {'held'}), 4)
+            self.assertEqual(sorted(path.name for path in folder.iterdir()), [
+                'aws-gate-held.json', 'aws-gate-held.lock', 'aws-gate-locked.json', 'aws-gate-locked.lock',
+                'aws-gate-request-held.json', 'aws-gate-request-held.lock'])
+
     def test_a_removed_journal_reads_as_a_closed_dispatch(self) -> None:
         with TemporaryDirectory() as directory:
             dispatch = self.fixture_dispatch(Path(directory), 'closed')
@@ -6991,6 +7006,8 @@ class GateDispatchJournalTests(unittest.TestCase):
 
     def test_assigned_route_reports_no_launch_or_an_unknown_result(self) -> None:
         for launch, known_fault, status in (
+            # The worker raises after it claims the request; the route raises the same error.
+            ('raised', False, GATE_PRELAUNCH_REFUSED_STATUS),
             ('none', False, GATE_PRELAUNCH_REFUSED_STATUS),
             ('pending', False, GATE_UNSETTLED_LAUNCH_STATUS),
             ('ended', False, GATE_UNSETTLED_LAUNCH_STATUS),
@@ -7011,7 +7028,7 @@ class GateDispatchJournalTests(unittest.TestCase):
 
                 def no_result(_repo: Path, *, dispatch: cloud_gate.AssignedCloudGate, **_options: object
                               ) -> cloud_gate.CloudDeclined:
-                    if launch != 'none':
+                    if launch not in ('none', 'raised'):
                         folder = root / 'worker'
                         dispatch.journal.register(claim, dispatch.holder, folder)
                         row: dict[str, object] = (
@@ -7021,6 +7038,12 @@ class GateDispatchJournalTests(unittest.TestCase):
                             with ledger.CostLedger(binding.directory).transaction() as state:
                                 state.gate_reservations.append(ledger.GateReservation(
                                     folder.name, 1, 3, Decimal(0), Decimal(0), ledger.GateTerminated(2, 'i-ended')))
+                    request = root / 'aws-gate-request-fixture.json'
+                    dispatch.binding.publish(request)
+                    request.with_suffix('.lock').touch()
+                    dispatch.request = request
+                    if launch == 'raised':
+                        raise OSError('The worker raised')
                     decline = cloud_gate.CloudMachineFailure if known_fault else cloud_gate.CloudDeclined
                     return decline('No result from the worker')
 
@@ -7034,11 +7057,13 @@ class GateDispatchJournalTests(unittest.TestCase):
                       mock.patch.object(cloud_gate, 'run', side_effect=no_result) as run,
                       mock.patch.object(admission_client, 'report_execution', side_effect=report),
                       mock.patch.object(cloud_gate, 'alert_gate_fault') as alert,
-                      self.assertRaises(GatePlacementIncomplete) as failed):
+                      self.assertRaises(OSError if launch == 'raised' else GatePlacementIncomplete) as failed):
                     _ = cloud_gate.route(root, mode=gate.SuiteMode.GATE, full=True,
                         module_time_limit_s=10, assignment=assignment, selected=gate.ALL_MODULES,
                         gate_job=GateJobNotRecorded())
-                self.assertEqual(failed.exception.status, status)
+                raised: BaseException = failed.exception
+                if isinstance(raised, GatePlacementIncomplete):
+                    self.assertEqual(raised.status, status)
                 if status == GATE_UNSETTLED_LAUNCH_STATUS:
                     alert.assert_called_once_with(f'aws-gate-unknown-{claim.claim_id}', mock.ANY)
                 else:
@@ -7049,6 +7074,10 @@ class GateDispatchJournalTests(unittest.TestCase):
                 self.assertEqual(sent.claim, claim)
                 self.assertIsInstance(sent.path, placement.DispatchPathPending if launch == 'pending'
                                       else placement.DispatchPathSettled)
+                # A settled route that raises still releases its request file; an open settlement keeps it.
+                self.assertEqual(sorted(path.name for path in root.glob('aws-gate-request-*')),
+                                 ['aws-gate-request-fixture.json', 'aws-gate-request-fixture.lock']
+                                 if launch == 'pending' else [])
 
 
     def dispatch_fixture(self, root: Path) -> cloud_gate.AssignedCloudGate:

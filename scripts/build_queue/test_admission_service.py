@@ -2840,12 +2840,14 @@ class EndedPlacementPruneTests(unittest.TestCase):
                 self.assertFalse(server.stopped)
 
     def test_pruning_an_ended_aws_episode_removes_its_journal_files(self) -> None:
+        from scripts.aws_target import gate_dispatch
         from scripts.build_queue.placement_test_support import placement_request
 
         with AdmissionFixture() as fixture:
             server = fixture.server
             old = fixture.clock.now() - 10
             journals: dict[str, Path] = {}
+            requests: dict[str, Path] = {}
             for name in ("ended", "recent"):
                 request = replace(placement_request(fixture, since=old if name == "ended" else fixture.clock.now()),
                                   episode=name)
@@ -2858,11 +2860,27 @@ class EndedPlacementPruneTests(unittest.TestCase):
                 journals[name] = server._aws_gate_journal(assignment)  # pyright: ignore[reportPrivateUsage]
                 _ = journals[name].write_text("{}")
                 journals[name].with_suffix(".lock").touch()
+                requests[name] = fixture.state_dir / f"aws-gate-request-{name}.json"
+                gate_dispatch.GateDispatchBinding(placement.assigned_claim_reference(assignment), journals[name],
+                    fixture.state_dir / "aws", fixture.state_dir / "build_targets.conf",
+                    fixture.state_dir / "aws_target.conf").publish(requests[name])
+                requests[name].with_suffix(".lock").touch()
                 fixture.proc.kill(wire.Owner(request.owner.pid, request.owner.start_time))
+            # A journal from before List 2718 has no saved claim.
+            backlog = fixture.state_dir / "aws-gate-backlog.json"
+            _ = backlog.write_text("{}")
             server._prune_ended_placements(fixture.clock.now() - 5)  # pyright: ignore[reportPrivateUsage]
             self.assertNotIn("ended", server.placement_requests)
-            self.assertFalse(journals["ended"].exists() or journals["ended"].with_suffix(".lock").exists())
-            self.assertTrue(journals["recent"].exists() and journals["recent"].with_suffix(".lock").exists())
+            for path in (journals["ended"], requests["ended"], backlog):
+                self.assertFalse(path.exists() or path.with_suffix(".lock").exists(), path.name)
+            for path in (journals["recent"], requests["recent"]):
+                self.assertTrue(path.exists() and path.with_suffix(".lock").exists(), path.name)
+            server.persist()
+            _ = backlog.write_text("{}")
+            fixture.restart()
+            self.assertFalse(backlog.exists())
+            for path in (journals["recent"], requests["recent"]):
+                self.assertTrue(path.exists() and path.with_suffix(".lock").exists(), path.name)
 
     def test_configuration_refusal_skips_waiters_removed_by_a_shared_connection(self) -> None:
         with AdmissionFixture() as fixture:

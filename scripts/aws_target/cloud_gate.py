@@ -4531,9 +4531,10 @@ def route(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: 
         finally:
             if report:
                 settlement = report_assigned_gate(assignment, dispatch)
+                # A settled dispatch releases its request file also when the run raised (List 2718).
+                if not isinstance(settlement, placement.DispatchPathPending):
+                    release_aws_gate_request(dispatch)
     assert settlement is not None
-    if not isinstance(settlement, placement.DispatchPathPending):
-        release_aws_gate_request(dispatch)
     outcome = dispatch.outcome
     if isinstance(outcome, CloudDeclined) and outcome.decline_kind == 'run_ends':
         raise GateRequestRefused(outcome.reason)
