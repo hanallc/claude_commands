@@ -21,8 +21,9 @@ from types import SimpleNamespace
 from typing import Self, cast, override
 from unittest.mock import ANY, MagicMock, call, patch
 
-from scripts.lib.signal_test_support import install_signal_pid_guard
+from scripts.accounts.home_test_support import scratch_accounts_config
 from scripts.lib import conf
+from scripts.lib.signal_test_support import install_signal_pid_guard
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.whoami.note_file import note_name
 
@@ -2285,7 +2286,8 @@ class AgentNotesTests(unittest.TestCase):
     def test_readings_writer_rebuilds_page_history_with_boundary_readings(self) -> None:
         from scripts.whoami import run_out
 
-        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=120\nrate.last_rise_reach_minutes=180\n")
+        config = self.enterContext(scratch_accounts_config())
+        _ = write_config_fixture(config / "accounts.conf", "rate.lookback_minutes=120\nrate.last_rise_reach_minutes=180\n")
         now = self.now
         path = self.root / "readings.jsonl"
         reset = (now + timedelta(days=1)).isoformat()
