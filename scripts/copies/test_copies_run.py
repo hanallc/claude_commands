@@ -87,7 +87,7 @@ class HandGatePlacementTests(unittest.TestCase):
         self.assertIn(ending, source)
         entry = dedent('''\
             if __name__ == "__main__":
-                from scripts.aws_target import cloud_gate as fixture_cloud
+                from scripts.aws_target import cloud_gate_run as fixture_cloud
                 from scripts.copies.test_copies_run import fixture_box
 
                 fixture_cloud.route = fixture_box

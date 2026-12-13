@@ -856,6 +856,15 @@ def history_time_limit(connection: sqlite3.Connection, vcpus: int, modules: Sequ
     return NoGateTimeLimit(f"no passing module history for {vcpus} vCPUs")
 
 
+def read_time_limit(vcpus: int, modules: Sequence[str], jobs: int,
+                    targeted: bool) -> GateTimeLimit | NoGateTimeLimit:
+    """Read the report index and rebuild an index without the vCPU column."""
+    from scripts.buildlog import index
+
+    with index.gate_history_reader() as connection:
+        return history_time_limit(connection, vcpus, modules, jobs, targeted)
+
+
 def used_reads_due(connection: sqlite3.Connection, day_start: datetime) -> bool:
     """Tell whether an AWS merge gate records used reads: no green one started since the day start.
 

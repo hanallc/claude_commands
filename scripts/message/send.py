@@ -2111,9 +2111,14 @@ def log(message: Message, result: Result, at: datetime, route: Route = NO_CLAUDE
         entry["via"] = route.via
         entry["postmaster"] = route.postmaster
         entry["seconds"] = round(route.seconds, 3)
+    asks = STATE / review_hold.REVIEW_ASK_LOG
     try:
-        append_record(STATE / "log.jsonl", entry,
-                      durable=message.key is not None and message.key.startswith("socket-recovery:"))
+        with locked():
+            repeat_guard.append_jsonl(STATE / "log.jsonl", entry,
+                                      durable=message.key is not None and message.key.startswith("socket-recovery:"))
+            # Before its first read, the Ask log does not exist; that read takes this entry from the message log.
+            if review_hold.is_review_ask(message.text) and asks.exists():
+                repeat_guard.append_jsonl(asks, entry)
     except Exception as error:
         repeat_guard.warn(f"message accounting: {error}")
 
