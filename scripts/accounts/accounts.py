@@ -9512,9 +9512,12 @@ def _launch_warning_error(action: str, error: Exception) -> None:
 
 
 def _send_launch_warning(report: LaunchWarningReport) -> None:
-    result = subprocess.run(session_send.send_argv("--to", "brain", "--from", "accounts",
+    from scripts.production import duty_alert, staff
+
+    recipient = duty_alert.recipient(staff.Duty.ACCOUNT_LAUNCH_WARNINGS)
+    result = subprocess.run(session_send.send_argv("--to", recipient.address, "--from", "accounts",
                                                    "--key", report.key.delivery_key(), "--once-per-key",
-                                                   "--text", report.text,
+                                                   "--text", recipient.message(report.text),
                                                    urgent=False, send_script=SCRIPTS / "message/send.py"),
                             stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
     outcome = send_result.send_outcome(result.returncode, result.stdout)
@@ -9532,7 +9535,7 @@ def _launch_warning_report(key: LaunchWarningReportKey, item: DailyLaunchWarning
     reads = "read" if item.read_count == 1 else "reads"
     timing = f"{item.reason} " if _PANE_SCAN_TIMEOUT_REASON.fullmatch(item.reason) else ""
     return LaunchWarningReport(key,
-        "accounts to brain: bug to track (Accounts page launch warning, item 483): "
+        "Track this Accounts page launch warning (item 483): "
         + f"{name} seen; example: {item.first_line}; first seen {stamp}. "
         + timing
         + f"Observed in {item.read_count} status {reads}. The page shows no launch warning. "
@@ -9556,8 +9559,8 @@ def _deliver_launch_warnings(path: Path) -> int:
                     continue
             try:
                 _send_launch_warning(_launch_warning_report(key, item))
-            except (OSError, OverflowError, subprocess.SubprocessError) as error:
-                _launch_warning_error("could not report to brain", error)
+            except (OSError, OverflowError, ValueError, subprocess.SubprocessError) as error:
+                _launch_warning_error("could not send report", error)
                 failed = True
                 continue
             with file_lock.exclusive(lock):
@@ -9569,7 +9572,7 @@ def _deliver_launch_warnings(path: Path) -> int:
                         del record.warnings[key]
                     _save_launch_warning_record(path, record)
     except (OSError, ValueError, KeyError) as error:
-        _launch_warning_error("could not report to brain", error)
+        _launch_warning_error("could not send report", error)
         failed = True
     return int(failed)
 
@@ -9632,7 +9635,7 @@ def _retry_launch_warning_reports(path: Path) -> None:
         try:
             _start_launch_warning_report(path)
         except OSError as error:
-            _launch_warning_error("could not start report to brain", error)
+            _launch_warning_error("could not start report", error)
 
 
 @role_map.role_map_command

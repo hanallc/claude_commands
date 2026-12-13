@@ -18358,6 +18358,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         _ = self.enterContext(patch.object(review_link, "tailscale_ip",
                                           side_effect={4: "192.0.2.1", 6: "2001:db8::1"}.__getitem__))
         morty, item = self.list_keeper_item("Merge the needsme unit")
+        morty = replace(morty, duties=(staff.Duty.GO_COPIES,))
         unit = target or staff.StaffRow(staff.StaffId("fixture-unit"), "unit", "devtools", staff.StaffRoot(),
                                         current_session=staff.StaffId("fixture-unit-session"))
         rows = (morty, unit) if producer is None else (morty, unit, producer)
@@ -18407,7 +18408,10 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
     def test_list_go_writes_the_ledger_sends_the_go_and_closes_the_ask(self) -> None:
         morty, unit, item, _ask, body = self.go_fixture()
         self.assertIsInstance(item.unread_since, datetime)
-        code, reply, delivery = self.post_go(body)
+        holder = replace(fixture_member("producer", name="fixture-go-holder"), duties=(staff.Duty.GO_COPIES,))
+        members = staff.StaffSnapshot((replace(morty, duties=()), unit, holder))
+        with patch.object(staff, "snapshot", return_value=members):
+            code, reply, delivery = self.post_go(body)
         self.assertEqual(code, 200, reply)
         fields = cast(dict[str, str], json.loads(reply))
         self.assertEqual((fields["state"], fields["open_ask"], fields["unread"]), ("sent", "false", "false"))
@@ -18419,8 +18423,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                           "what": "Merge needsme to main.", "client": "127.0.0.1", "used": False})
         self.assertEqual(record["go_id"], go_id)
         self.assertEqual(sorted(cast(str, sent_call.args[0]) for sent_call in delivery.call_args_list),
-                         sorted([unit.id, morty.id]))
-        self.assertEqual(record["sent"], {unit.id: True, morty.id: True})
+                         sorted([unit.id, holder.id]))
+        self.assertEqual(record["sent"], {unit.id: True, holder.id: True})
         message = cast(str, delivery.call_args.args[2])
         self.assertTrue(message.startswith(f"Studio: nate pressed Go for item {item.number}."))
         self.assertIn("What: Merge needsme to main.", message)
@@ -18434,6 +18438,44 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         again, reply = self.post(go_ledger.GO_PATH, body)
         self.assertEqual((again, json.loads(reply)["reason"]), (400, "This ask is no longer open."))
         self.assertEqual(len(self.go_ledger_records()), 1)
+
+    def test_list_go_copies_the_console_owner_and_names_the_missing_duty(self) -> None:
+        morty, unit, _, _, body = self.go_fixture()
+        owner = fixture_member("producer", name="fixture-copy-owner")
+        _ = write_config_fixture(conf.path("console"), f"owner.default={owner.id}\n")
+        members = staff.StaffSnapshot((replace(morty, duties=()), unit, owner))
+        with patch.object(staff, "snapshot", return_value=members):
+            code, reply, delivery = self.post_go(body)
+        self.assertEqual(code, 200, reply)
+        messages = self.sent_messages(delivery)
+        self.assertEqual(set(messages), {unit.id, owner.id})
+        main, = messages[unit.id]
+        copy, = messages[owner.id]
+        self.assertTrue(main.startswith("Studio: nate pressed Go"))
+        self.assertTrue(copy.startswith("No staff row holds go-copies;"))
+        self.assertTrue(copy.endswith(main))
+        entry, = self.go_ledger_records()
+        record = go_ledger.read(self.root, entry.stem)
+        self.assertEqual(record.get("copy_fallback"), owner.id)
+        self.assertEqual(record["sent"], {unit.id: True, owner.id: True})
+
+    def test_list_go_saves_and_sends_to_the_target_when_the_copy_has_no_route(self) -> None:
+        morty, unit, item, _, body = self.go_fixture()
+        owner = fixture_member("producer", name="fixture-missing-copy-owner")
+        _ = write_config_fixture(conf.path("console"), f"owner.default={owner.id}\n")
+        members = staff.StaffSnapshot((replace(morty, duties=()), unit))
+        with patch.object(staff, "snapshot", return_value=members), redirect_stderr(StringIO()) as errors:
+            code, reply, delivery = self.post_go(body)
+        self.assertEqual(code, 200, reply)
+        main, = self.sent_messages(delivery)[unit.id]
+        delivery.assert_called_once()
+        self.assertTrue(main.startswith("Studio: nate pressed Go"))
+        entry, = self.go_ledger_records()
+        self.assertEqual(go_ledger.read(self.root, entry.stem)["sent"], {unit.id: True})
+        saved, = the_list.load(morty.id, item.id).asks
+        self.assertEqual((saved.is_open, saved.go_id), (False, entry.stem))
+        line, = [line for line in errors.getvalue().splitlines() if "cannot route go-copies" in line]
+        self.assertIn("no unique staff row", line)
 
     def sent_messages(self, delivery: Mock) -> dict[str, list[str]]:
         """Group the stubbed sends by recipient."""

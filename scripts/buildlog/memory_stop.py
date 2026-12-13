@@ -9,6 +9,7 @@ from enum import Enum
 import os
 from pathlib import Path
 import re
+import sys
 
 from scripts.alerts import switch
 from scripts.build_hold.override_guard import SharedStateRefused, shared_state_access
@@ -20,7 +21,6 @@ from scripts.lib.display_text import display_field
 
 
 KERNEL_VICTIM = re.compile(r",task=(.*?),pid=([0-9]+)(?:,|$)")
-RECIPIENTS = ("bob", "builds")
 PROC = Path("/proc")
 MACHINE_ID = Path("/etc/machine-id")
 JOURNAL_ROOTS = (Path("/var/log/journal"), Path("/run/log/journal"))
@@ -199,8 +199,9 @@ def send_pane_stop(host: str, stop: MemoryStop, scope: Path) -> bool:
 
 
 def send_stop(host: str, stop: MemoryStop, directory: Path, killed: list[str] | HistoryUnreadable) -> bool:
-    """Tell each recipient about one memory stop. A switched-off alert counts as sent."""
+    """Report one memory stop. A switched-off alert counts as sent."""
     from scripts.build_queue.admission_service import send_admission_alert
+    from scripts.production import duty_alert, staff
 
     if not switch.allowed(MEMORY_STOP_ALERT):
         return True
@@ -219,11 +220,14 @@ def send_stop(host: str, stop: MemoryStop, directory: Path, killed: list[str] | 
     elif killed:
         text.append("Queue steps that ended as killed in this sample window:")
         text.extend(f"- {step}" for step in killed)
-    message = "\n".join(text)
-    # The sender reserves once-per-key keys across all recipients.
-    accepted = [send_admission_alert(recipient, message, once_key=f"memory-stop:{host}:{entry.boot_id}:{entry.cursor}:{recipient}")
-                for recipient in RECIPIENTS]
-    return all(accepted)
+    duty = staff.Duty.MACHINE_OUTAGE_ALERTS
+    try:
+        recipient = duty_alert.recipient(duty)
+    except (OSError, ValueError) as error:
+        print(f"Memory stop: cannot route the alert: {error}", file=sys.stderr)
+        return False
+    return send_admission_alert(recipient.address, recipient.message("\n".join(text)),
+                                once_key=f"memory-stop:{host}:{entry.boot_id}:{entry.cursor}:{duty}")
 
 
 def active_journal_files() -> list[Path]:
@@ -240,7 +244,7 @@ def active_journal_files() -> list[Path]:
 
 
 def watch_once(host: str, now: float) -> None:
-    """Advance the cursor after both recipients accept every stop in the batch."""
+    """Advance the cursor after the duty holder accepts every stop in the batch."""
     root = store.root()
     path = root / "memory-stop.cursor"
     if isinstance(shared_state_access(Path(__file__), "buildlog/memory_stop.py", (path,)), SharedStateRefused):

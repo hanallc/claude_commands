@@ -44,7 +44,7 @@ from scripts.statusline import rebuild_row
 
 
 MORTY = staff.StaffRow(staff.StaffId("536997b5-4415-4cb1-b683-d777e02e9a22"), "producer", "morty", staff.StaffRoot(),
-                        current_session=staff.StaffId("536997b5-4415-4cb1-b683-d777e02e9a22"))
+                        current_session=staff.StaffId("536997b5-4415-4cb1-b683-d777e02e9a22"), duties=(staff.Duty.GO_COPIES,))
 OWNER = staff.StaffRow(staff.StaffId("a0882376-677b-4da5-adbb-f11db9146021"), "showrunner", "sdlc", staff.StaffRoot(),
                         current_session=staff.StaffId("a0882376-677b-4da5-adbb-f11db9146021"),
                         showrunner_log=staff.ShowrunnerLog(Path("progress.log")))
