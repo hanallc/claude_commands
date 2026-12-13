@@ -4723,6 +4723,31 @@ class PaneRunDeliveryTests(unittest.TestCase):
                     agent, fallback=case == "acknowledge_prompt_fallback_once",
                     check_record_retention=case == "acknowledge_releases_unrelated_records")
 
+    def test_a_result_that_ended_before_done_without_delivery_reaches_the_reply(self) -> None:
+        """A run can fail before the DONE while its delivery waits; the saved reply carries its result (List 2792)."""
+        agent = test_worker.DispatchAgent(self.fixture)
+        row = self.fixture.worker("unread-result", family="codex")
+        pane = "w1:p1"
+        self.fixture.world.add(row, pane, family="codex")
+        dispatch, reply = self.begin_pane_pass(row)
+        record = self.record(row, "unread-result")
+        record.update(pid=DEAD_PID, status="finished", exit_code=2, pane_dispatch_id=dispatch,
+                      finished_at=datetime.now(timezone.utc).isoformat(timespec="microseconds"),
+                      delivery=detached_runs.DEFERRED_WORKER_RESULT + "the worker is busy")
+        write_text_atomic(Path(record["log"]).with_suffix(".json"), json.dumps(record))
+        stage = progress_history.dispatch_delivery(worker_panes.worker_pass(row, self.run_dir))
+        agent.append(pane, "user", stage.line)
+        done = f"DONE {dispatch}"
+        agent.append(pane, "assistant", done)
+        self.fixture.world.locations[pane]["agent_status"] = "done"
+        with patch.object(detached_run_process, "supervises", return_value=False):
+            self.assertEqual(self.native_stop(row, done), 0)
+        self.assertEqual(worker_panes.worker_pass(row, self.run_dir)["status"], "completed")
+        saved_reply = reply.read_text()
+        self.assertIn("Detached run: unread-result\n", saved_reply)
+        self.assertIn("Result: FAIL (exit 2)", saved_reply)
+        self.assertTrue(saved_reply.endswith(f"{done}\n"))
+
     def check_result_after_done(
             self, agent: test_worker.DispatchAgent, row: staff.StaffRow, pane: str, *, fallback: bool) -> None:
         dispatch, reply = self.begin_pane_pass(row)

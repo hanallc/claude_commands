@@ -7358,10 +7358,14 @@ class GateDispatchJournalTests(unittest.TestCase):
                 _ = write_config_fixture(root / 'build_admission.conf',
                                          'program_stop_seconds=0.05\nprogram_sample_seconds=0.01\n')
 
+                # Settlement runs in the queue loop, so it reads only its own booking, never the whole ledger.
+                whole_read = mock.patch.object(ledger.CostLedger, 'read_snapshot',
+                                               side_effect=AssertionError('settle read the whole ledger'))
                 with mock.patch.dict(os.environ, {'CONF_DIR': str(root)}):
                     claim = dispatch.binding.claim
-                    self.assertIsInstance(dispatch.journal.settle(claim, dispatch.holder),
-                                          placement.DispatchPathPending)
+                    with whole_read:
+                        self.assertIsInstance(dispatch.journal.settle(claim, dispatch.holder),
+                                              placement.DispatchPathPending)
                     self.assertIsInstance(book.read_snapshot().gate_reservations[0].state, ledger.GateLaunchPending)
                     cloud_gate.save(folder / 'request.json', {'attempt': folder.name})
                     if lock_held:
@@ -7381,7 +7385,8 @@ class GateDispatchJournalTests(unittest.TestCase):
                             self.assertIn('cost ledger lock remains busy', pending.reason)
                             self.assertEqual(dispatch.journal.read().state, 'prelaunch')
                             self.assertIsInstance(book.read_snapshot().gate_reservations[0].state, ledger.GateLaunchPending)
-                    self.assertEqual(dispatch.journal.settle(claim, dispatch.holder), 'no launch')
+                    with whole_read:
+                        self.assertEqual(dispatch.journal.settle(claim, dispatch.holder), 'no launch')
                     self.assertIsInstance(book.read_snapshot().gate_reservations[0].state, ledger.GateAbsent)
 
     def test_worker_uses_the_ledger_named_by_the_queue(self) -> None:

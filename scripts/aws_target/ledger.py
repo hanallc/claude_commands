@@ -7787,6 +7787,40 @@ class _GateJournalIndex:
             position, stop = position + 1, end
         if position != count or stop != mark.version.size:
             raise ValueError('Incomplete launch index')
+        return self._read_history(mark, count, path, database, immutable=immutable)
+
+    def recent_history(self, mark: _GateJournalMark, count: int, path: Path, database: Path) -> GateLaunchHistory:
+        """Check only the index rows from the newest launch on, and the last row against the journal size.
+
+        Each launch evidence pass needs only these rows. A check of every row read 11 MB each minute (List 2734)."""
+        newest = cast(tuple[float, int] | None, self.connection.execute(
+            "SELECT at, position FROM rows WHERE position < ? AND at IS NOT NULL AND result = 'launched' "
+            + 'ORDER BY at DESC LIMIT 1', (count,)).fetchone())
+        first = count - 1 if newest is None else newest[1]
+        since = inf if newest is None else newest[0]
+        position, stop = first, None
+        # Two parts, so each uses its own index: the newest positions, and the rows timed from the newest launch.
+        for row in cast(Iterable[tuple[object, ...]], self.connection.execute(
+                f'SELECT {_LAUNCH_SELECT}, seal FROM rows WHERE position >= :first AND position < :count UNION '
+                + f'SELECT {_LAUNCH_SELECT}, seal FROM rows INDEXED BY rows_at WHERE at >= :since ORDER BY position',
+                {'first': first, 'count': count, 'since': since})):
+            entry, seal = row[:-1], row[-1]
+            if cast(int, entry[0]) >= count:
+                break
+            row_position, start, end = cast(int, entry[0]), cast(int, entry[1]), cast(int, entry[2])
+            if end <= start or _entry_seal(entry) != seal:
+                raise ValueError('Invalid launch index row')
+            if row_position >= first:
+                if row_position != position or (stop is not None and start != stop):
+                    raise ValueError('Invalid launch index row')
+                position, stop = position + 1, end
+        if count and (position != count or stop != mark.version.size):
+            raise ValueError('Incomplete launch index')
+        return self._read_history(mark, count, path, database, immutable=True)
+
+    @staticmethod
+    def _read_history(mark: _GateJournalMark, count: int, path: Path, database: Path, *, immutable: bool
+                      ) -> GateLaunchHistory:
         status = database.stat()
         version = mark.version
         base = _LaunchBase(database, (status.st_dev, status.st_ino), count, immutable)
@@ -7950,6 +7984,18 @@ class GateSpendingReader:
         saved = self._read_launch_history()
         return saved.value if isinstance(saved, _SpendingFileRead) else _EMPTY_GATE_HISTORY
 
+    def read_recent_launch_history(self) -> GateLaunchHistory:
+        """Read the journal when only the rows from the newest launch on decide the result.
+
+        The index check skips older rows. The read keeps no copy for other readers, which check every row."""
+        path = self._book.launch_history_path.absolute()
+        version = _spending_file_version(path)
+        if isinstance(version, _SpendingFileMissing):
+            return _EMPTY_GATE_HISTORY
+        saved = self._refresh_launch_history(path, version, None, keep_snapshot_on_append=False, for_ranking=False,
+                                             publish_index=False, recent_only=True)
+        return saved.history.value
+
     def read_pricing_launch_history(self) -> GateLaunchHistory:
         """Read the journal and prepare an index update for launch pricing."""
         saved = self._read_launch_history(publish_index=True)
@@ -8003,7 +8049,8 @@ class GateSpendingReader:
 
     @staticmethod
     def _refresh_launch_history(path: Path, version: _SpendingFileVersion, saved: _CachedGateJournal | None, *,
-                                keep_snapshot_on_append: bool, for_ranking: bool, publish_index: bool) -> _CachedGateJournal:
+                                keep_snapshot_on_append: bool, for_ranking: bool, publish_index: bool,
+                                recent_only: bool = False) -> _CachedGateJournal:
         index_path = path.with_suffix('.index.sqlite')
         base = None
         publish = publish_index
@@ -8026,6 +8073,7 @@ class GateSpendingReader:
                     if mark is not None and (mark.version == version or mark.append_matches(stream, version)):
                         history = (saved.history.value if saved is not None and saved.mark == mark
                                    and saved.history.value.reads_index(database)
+                                   else index.recent_history(mark, count, path, database) if recent_only
                                    else index.history(mark, count, path, database, immutable=not publish_index))
                         # Immutable reads use the checkpoint without creating WAL files. Discard a concurrent checkpoint.
                         if index_version is None or index_version == _spending_file_version(database):

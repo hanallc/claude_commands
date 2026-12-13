@@ -443,45 +443,57 @@ class StopQuestion:
     choices: tuple[str, str]
     recommend: str
 
+    def arguments(self) -> list[str]:
+        choices = [part for choice in self.choices for part in ("--choice", choice)]
+        return ["--ask", self.ask, "--context", self.context, *choices, "--recommend", self.recommend]
+
 
 def stop_details(outcome: PullStop) -> tuple[StopCause, str, StopQuestion]:
     match outcome:
         case VaultConflict(files):
             return ("conflict", f"The hanadocs merge has a conflict on Mac. Files: {', '.join(files)}.", StopQuestion(
-                "On the Mac, run `git -C ~/rust/hanadocs merge --ff origin/main` and resolve the conflicts.",
-                "Both copies changed the same content. The commits remain available.",
-                ("Combine the edits and commit the result. This keeps the wanted content from both copies.",
-                 "Choose one copy for each file and commit the result. This replaces the other copy's content."),
-                "Combine the edits: the next hourly sync retries the merge."))
+                "The Mac and GitHub changed the same content. Git saved both copies.",
+                "Open Terminal on the Mac. If Git has no merge open, run this command: "
+                + "`git -C ~/rust/hanadocs merge --ff origin/main`. The merge output names the files to edit.",
+                ("Combine and commit the edits in Terminal on the Mac. The next hourly sync tries to send the result.",
+                 "Keep one version per conflict and commit in Terminal on the Mac. The sync tries to send the selected edits."),
+                "Combine and commit the edits to save work from the Mac and GitHub."))
         case NotOnMain():
             return ("not_on_main", "The hanadocs vault on the Mac is not on main.", StopQuestion(
-                "In a terminal on the Mac, select a branch for ~/rust/hanadocs.", "",
-                ("Switch to main. The next hourly sync merges the vault.",
-                 "Keep the current branch. The hourly sync remains stopped."),
-                "Switch to main: the sync starts again."))
+                "The Mac vault is on a different branch. Only main syncs with GitHub.",
+                "Check your edits in Terminal on the Mac before you switch. "
+                + "Work that you commit on the current branch stays on that branch. "
+                + "Git refuses the switch if it would overwrite uncommitted edits.",
+                ("In Terminal on the Mac, run this command: `git -C ~/rust/hanadocs switch main`. "
+                 + "The next hourly sync can run on main.",
+                 "Keep the current branch on the Mac. The vault stays out of sync with GitHub."),
+                "Switch to main to resume the hourly vault sync."))
         case MacUnreachable():
             return ("mac_unreachable", "natedev cannot reach the Mac for the hanadocs sync for at least 24 hours.",
-                    StopQuestion("Wake the Mac and connect it to the network.", "",
-                                 ("Wake the Mac and connect it to the network. The next hourly sync retries.",
-                                  "Keep the Mac offline. The Mac vault remains unchanged."),
-                                 "Wake the Mac: the next hourly sync starts again."))
+                    StopQuestion("natedev cannot reach the Mac to sync the vault.",
+                                 "natedev cannot tell why the Mac is unreachable.",
+                                 ("At the Mac, wake it or reconnect it in System Settings as needed. "
+                                  + "Sync can resume when natedev reaches the Mac.",
+                                  "Leave the Mac as it is. The hourly sync retries until it can reach the Mac."),
+                                 "Check the Mac when you have access so you can restore the connection."))
         case VaultLocked(detail):
             return ("vault_locked", f"A Git index lock stops the hanadocs sync on the Mac. Detail: {detail}", StopQuestion(
-                "In a terminal on the Mac, examine ~/rust/hanadocs/.git/index.lock.", "",
-                ("Let an active Git process finish. Remove the lock if no Git process uses it. The next hourly sync retries.",
-                 "Keep the lock. The sync retries each hour."),
-                "Remove an unused lock: the sync starts again."))
+                "A Git lock on the Mac stops the vault sync.",
+                "On the Mac, check Activity Monitor for running Git commands.",
+                ("When Git is idle, use Terminal on the Mac and run this command: "
+                 + "`rm ~/rust/hanadocs/.git/index.lock`. The next hourly sync can run.",
+                 "Leave the lock on the Mac. The vault stays out of sync until the lock clears."),
+                "Remove an unused lock so the Mac can receive GitHub edits again."))
         case VaultCommandFailed(detail, machine):
+            location = "the Mac" if machine == Machine.MAC else str(machine)
             return ("command_failed", f"The hanadocs sync has an unknown command error on {machine}. Detail: {detail}",
-                    StopQuestion("On natedev, read the buildlog.service log for the failing command and machine.",
-                                 "",
-                                 ("Repair the command error. The next hourly sync retries.",
-                                  "Leave the error unresolved. The vault sync remains stopped."),
-                                 "Repair the error: the sync starts again."))
-
-
-STOPPED_SYNC_LOSS = ("While the sync is stopped, edits in the Mac vault do not reach GitHub, "
-                     "and edits on GitHub do not reach the Mac vault.")
+                    StopQuestion(f"A vault sync command failed on {location}. Edits stop moving in both directions.",
+                                 "The hourly build service on natedev records the vault sync error. "
+                                 + "In Terminal on natedev, run this command: `journalctl --user -u buildlog.service`.",
+                                 ("Read the error in Terminal on natedev. "
+                                  + f"Fix it in Terminal on {location} so the next hourly sync can run.",
+                                  f"Leave the error on {location} for now. Edits stay on the Mac or GitHub."),
+                                 "Repair the sync so the Mac vault can receive new GitHub edits."))
 
 
 def question_text(since: float) -> str:
@@ -513,25 +525,40 @@ def repository(folder: Path) -> Path | None:
 
 
 def root_showrunner(rows: list[staff.StaffRow], home: Path | None,
-                    repository_of: Callable[[Path], Path | None]) -> staff.StaffId | Refused:
+                    repository_of: Callable[[Path], Path | None]) -> staff.StaffRow | Refused:
     """The one root showrunner whose production document is in the repository of this code."""
-    found = [row.id for row in rows if isinstance(row.parent, staff.StaffRoot) and isinstance(row.doc, staff.LiveDoc)
+    found = [row for row in rows if isinstance(row.parent, staff.StaffRoot) and isinstance(row.doc, staff.LiveDoc)
              and home is not None and repository_of(row.doc.path.parent) == home]
     if len(found) == 1:
         return found[0]
     return Refused(f"{len(found)} root showrunners have a production document in the repository {home}")
 
 
-def owner() -> staff.StaffId | Refused:
-    """The staff ID of the showrunner that owns the sync, read from staff at each use."""
+def owner() -> staff.StaffRow | Refused:
+    """Read the showrunner that owns the sync."""
     return root_showrunner(showrunners.showrunner_rows(staff.snapshot()), repository(Path(__file__).parent), repository)
 
 
 def registration(command: str, *args: str) -> Done | Refused:
     if isinstance(receiver := owner(), Refused):
         return receiver
-    result = run(["python3", str(REGISTRATION), command, "--production", receiver, *args], COMMAND_TIMEOUT_S)
+    result = run(["python3", str(REGISTRATION), command, "--production", receiver.id, *args], COMMAND_TIMEOUT_S)
     return outcome_of(result, frozenset((0,)))
+
+
+def approved_question_rewrite(output: str, title: str) -> StopQuestion | None:
+    """Read the approved rewrite from the registration refusal."""
+    _, heading, after_heading = output.partition("\n\nThe Console check rewrote the draft.\n\n")
+    draft, footer, _ = after_heading.rpartition("\n\nSend this text again as written ")
+    blocks = draft.split("\n\n")
+    if not heading or not footer or len(blocks) < 4 or blocks[0] != f"## {title}":
+        return None
+    _, ask, *context, recommendation, choices = blocks
+    lines = choices.splitlines()
+    if (not recommendation.startswith("Recommended: ") or len(lines) != 3 or lines[0] != "Choices:"
+            or not lines[1].startswith("- ") or not lines[2].startswith("- ")):
+        return None
+    return StopQuestion(ask, "\n\n".join(context), (lines[1][2:], lines[2][2:]), recommendation.removeprefix("Recommended: "))
 
 
 def tell_owner(key: str, text: str) -> Done | Refused:
@@ -539,26 +566,56 @@ def tell_owner(key: str, text: str) -> Done | Refused:
     if isinstance(receiver := owner(), Refused):
         return receiver
     result = run(session_send.send_argv(
-        "--to", receiver, "--from", "vault sync", "--key", key, "--once-per-key", "--text", text,
+        "--to", receiver.id, "--from", "vault sync", "--key", key, "--once-per-key", "--text", text,
         urgent=False, send_script=SEND, python_interpreter="python3",
     ), COMMAND_TIMEOUT_S)
     return outcome_of(result, SEND_ACCEPTED)
 
 
 def stop_message(cause: StopCause, reason: str, question: StopQuestion) -> str:
-    return f"The hanadocs vault sync stopped ({cause}). {reason} Step: {question.ask}"
+    return f"The hanadocs vault sync stopped ({cause}). {reason} {question.context} {question.recommend}"
 
 
-def ask_question(reason: str, question: StopQuestion, since: float, title: str) -> Done | Refused:
-    opened = datetime.fromtimestamp(since, UTC)
-    context = " ".join(part for part in (reason, question.context, STOPPED_SYNC_LOSS) if part)
-    choices = [part for choice in question.choices for part in ("--choice", choice)]
-    return registration(
-        "ask",
-        "--text", title, "--ask", question.ask, "--context", context, *choices,
-        "--recommend", question.recommend, "--urgency", "soon",
-        "--due", (opened + timedelta(days=1)).date().isoformat(),
-    )
+def hours_since(then: float, now: float) -> str:
+    hours = max(0, int((now - then) / 3600))
+    return f"{hours} {'hour' if hours == 1 else 'hours'}"
+
+
+def ask_question(question: StopQuestion, last_good: LastGoodPull | NeverPulled,
+                 outage: OpenOutage, now: float) -> Done | Refused:
+    from scripts.notify import review
+
+    if isinstance(receiver := owner(), Refused):
+        return receiver
+    opened = datetime.fromtimestamp(outage.since, UTC)
+    good_sync = "No good sync recorded."
+    if isinstance(last_good, LastGoodPull):
+        try:
+            good_time = shown_time(datetime.fromtimestamp(last_good.at, UTC), labeled=True)
+        except (OverflowError, OSError, ValueError):
+            pass
+        else:
+            good_sync = f"The last good sync was {good_time}, {hours_since(last_good.at, now)} ago."
+    facts = ["The title shows when the outage started.", good_sync]
+    if isinstance(outage.index_lock, ObservedIndexLock):
+        facts.append(f"The sync first saw this lock {hours_since(outage.index_lock.first_seen, now)} ago.")
+    context = "\n\n".join((" ".join(facts), question.context, "Pick one choice here. No session reply is needed."))
+    draft = replace(question, context=context)
+    title = outage.title if outage.title is not None else question_text(outage.since)
+    due = (opened + timedelta(days=1)).date().isoformat()
+    command = ["python3", str(REGISTRATION), "ask", "--production", receiver.id,
+               "--text", title, "--urgency", "soon", "--due", due]
+    key = review.QuestionKey(receiver.name, title)
+    marker = review.state_path() / "console-refusals" / key.digest
+    already_refused = marker.is_file()
+    result = run([*command, *draft.arguments()], COMMAND_TIMEOUT_S)
+    # Only a new model refusal writes this marker. The code check can fail with an old marker present.
+    if (result is not None and result.returncode == 2 and not already_refused and marker.is_file()
+            and any(line.startswith(f"ask: failed — question held for review: {title}:")
+                    for line in result.stdout.splitlines())):
+        retry = approved_question_rewrite(result.stdout, title) or draft
+        result = run([*command, *retry.arguments()], COMMAND_TIMEOUT_S)
+    return outcome_of(result, frozenset((0,)))
 
 
 def withdraw_question(outage: OpenOutage) -> bool:
@@ -623,7 +680,7 @@ def _vault_locked() -> int:
             title = question_text(outage.since)
             outage = replace(outage, asked=True, title=title)
             write_state(replace(state, outage=outage))
-            asked = ask_question(reason, question, outage.since, title)
+            asked = ask_question(question, state.last_good, outage, now)
             if isinstance(asked, Refused):
                 outage = replace(outage, asked=False, title=None)
                 write_state(replace(state, outage=outage))

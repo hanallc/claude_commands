@@ -3771,7 +3771,13 @@ class TurnEndTests(unittest.TestCase):
             self.assertEqual(detached_runs.reap_orphans(str(self.case.run_dir)), [])
         else:
             self.assertEqual(self.case.finish(name), turn_end.TurnOutcome.DONE)
-        self.assertEqual(self.case.reply.read_text().rstrip(), done)
+        if deferred:
+            # The worker never read the deferred result, so the saved reply carries it (List 2792).
+            saved_reply = self.case.reply.read_text().rstrip()
+            self.assertIn(f"Detached run: {name}\n", saved_reply)
+            self.assertTrue(saved_reply.endswith(done.rpartition("\n")[2]))
+        else:
+            self.assertEqual(self.case.reply.read_text().rstrip(), done)
         self.assertEqual(worker_panes.worker_pass(row, self.case.run_dir)["status"], "completed")
         self.assertNotIn(pane, self.case.fixture.world.locations)
         self.assertEqual(self.case.agent.submitted, submissions)
