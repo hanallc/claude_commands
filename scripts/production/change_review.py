@@ -6203,6 +6203,40 @@ class AddBeforePush:
 _READINESS_SCAN = ReadinessScan()
 
 
+def _scan_record(production: Path, merge_branch: str, suffix: str) -> Path:
+    """The record file of the readiness scans of one production and merge branch."""
+    key = sha256(f"{production.expanduser().resolve()}\0{merge_branch}".encode()).hexdigest()
+    return change_routing.review_root() / ".change-review-scanned" / f"{key}{suffix}"
+
+
+class _ImageRefusals:
+    """The image refusals that a readiness scan reported, so that a later scan does not report them again.
+
+    A merge with a refused image still waits: when its image comes back, a later scan writes its row.
+    A rehearsal reads the record and does not write to it.
+    """
+
+    def __init__(self, production: Path, merge_branch: str, *, keep: bool) -> None:
+        self.path: Path = _scan_record(production, merge_branch, ".image-refusals.txt")
+        self.keep: bool = keep
+        try:
+            self.reported: set[str] = set(self.path.read_text(encoding="utf-8").splitlines())
+        except FileNotFoundError:
+            self.reported = set()
+
+    def first(self, checkpoint: str, image: str) -> bool:
+        """Record the refusal of the image of a checkpoint; False when a scan reported it before."""
+        entry = f"{checkpoint}\t{image}"
+        if entry in self.reported:
+            return False
+        self.reported.add(entry)
+        if self.keep:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self.path.open("a", encoding="utf-8") as saved:
+                _ = saved.write(f"{entry}\n")
+        return True
+
+
 class _ScannedMerges:
     """List 2607: the merges whose rows a readiness scan wrote in full, so a later scan reads only the others.
 
@@ -6214,8 +6248,7 @@ class _ScannedMerges:
     """
 
     def __init__(self, production: Path, merge_branch: str) -> None:
-        key = sha256(f"{production.expanduser().resolve()}\0{merge_branch}".encode()).hexdigest()
-        self.path: Path = change_routing.review_root() / ".change-review-scanned" / f"{key}.txt"
+        self.path: Path = _scan_record(production, merge_branch, ".txt")
         self.done: dict[str, tuple[str, tuple[Path, ...]]] = {}
         self.finished: list[tuple[str, str, tuple[Path, ...]]] = []
         self._rows: dict[Path, dict[str, list[dict[str, str]]]] = {}
@@ -6541,6 +6574,7 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
     if scanned is not None:
         merges = [entry for entry in merges if not scanned.skips(entry.split("\t", 1)[0])]
     waiting: set[str] = set()
+    refusals = _ImageRefusals(production, merge_branch, keep=rehearsal is None) if scanned is not None else None
     record = staff.snapshot() if record is None else record
     own_list = _line_value(production)
     scoped: set[Path] = set()
@@ -6651,7 +6685,9 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
         def image_problem(change: PublicationChange, reason: str) -> None:
             commit = commits_by_sha.get(change.checkpoint)
             words = f"{commit.sha[:SHORT]} {commit.subject}" if commit is not None else change.checkpoint[:SHORT]
-            print(f"{short}: {words}: {reason}", file=sys.stderr)
+            # A refusal is reported in the scan that finds it first (List 2467).
+            if refusals is None or refusals.first(change.checkpoint, change.item.image):
+                print(f"{short}: {words}: {reason}", file=sys.stderr)
             # A change that waits for its image gets its row on a later scan.
             waiting.add(merge)
 
