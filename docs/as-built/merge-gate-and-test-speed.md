@@ -1334,6 +1334,8 @@ A group skips checkpoints with live bump claims.
 A merge run for one destination claims the first eligible rows of its own destination and branch.
 A row of another destination ahead of them holds none of them.
 A claim waits only for an unfinished group of its own destination and branch.
+A claim with no destination skips each destination with an unfinished group and takes the next one.
+When every destination has an unfinished group, the claim refuses with the group to run first.
 `add` sends an urgent "merge line" notice to the merge unit that serves the destination of the row.
 When a group ends, each other merge unit with free rows gets the same notice. The unit of the ended group gets none.
 The calling merge unit gets no notice. A failed notice prints one line and does not stop the change.

@@ -731,6 +731,25 @@ class LandQueueTests(unittest.TestCase):
         with self.assertRaisesRegex(land_queue.Refusal, f"Run group {first.group_id} before claiming another group"):
             _ = land_queue.claim_group(destination=("example", "production"))
 
+    def test_a_claim_with_no_destination_skips_a_destination_with_an_open_group(self) -> None:
+        """sdlc Dec 14: group 52 at the head destination refused every claim; rows of other destinations waited."""
+        self._private_list()
+        _ = the_list.add(OTHER.id, "A queued change", owner=RUNNER.id, source="test", changes={})
+        self._add_approved("unit-1 l1", "1" * 40, destination="example")
+        first = land_queue.claim_group(destination=("example", "production"),
+                                       requested=(land_queue.BatchCommit("unit-1", "l1", "1" * 40),))
+        assert first is not None
+        self._add_approved("unit-2 l1", "2" * 40, destination="example")
+        self._add_approved("other-production l1", "a" * 40, destination="different")
+        other = land_queue.claim_group()
+        assert other is not None
+        group = merge_group_record.load(other.group_id)
+        self.assertEqual([member.row.unit for member in group.members], ["other-production"])
+        self.assertEqual(group.pinned.production, "different")
+        self.assertFalse(self._rows()["unit-2 l1"].get("claimed_by"))
+        with self.assertRaisesRegex(land_queue.Refusal, f"Run group {first.group_id} before claiming another group"):
+            _ = land_queue.claim_group()
+
     def test_the_claim_fetches_the_commit_of_a_row_with_no_producer_go(self) -> None:
         self._private_list()
         _ = the_list.add(OTHER.id, "A queued change", owner=RUNNER.id, source="test", changes={})
