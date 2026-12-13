@@ -8655,28 +8655,25 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.assertIn("change_read", fields)
         return fields
 
-    def test_legacy_delivered_refresh_waits_for_a_complete_list_read(self) -> None:
+    def test_legacy_delivered_refresh_keeps_published_keys_until_repair(self) -> None:
         keeper = self.configure_list_keeper()
         item = the_list.add(keeper.id, "A List item", owner=the_list.UnassignedOwner.NATE,
                             source="nate", changes={})
-        path = the_list.folder(keeper.id) / f"{item.id}.md"
-        saved = path.read_text(encoding="utf-8")
+        self.server.publish_list_projections()
         headers = {"Accept": "*/*"}
         place = serve.LEGACY_DELIVERED_PATH
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
             with patch.object(record_store, "state_root", return_value=self.root / "missing-list"):
                 missing = self.request(place, headers=headers)
-            _ = path.write_text("Unreadable List record", encoding="utf-8")
-            deferred = self.request(place, headers=headers)
-            _ = path.write_text(saved, encoding="utf-8")
             refresh = self.request(place, headers=headers)
             navigation = self.request(place, headers={**headers, "Sec-Fetch-Mode": "navigate"})
-        self.assertEqual(missing.status, 503)
+        key = f'data-delivered-key="{keeper.id}/{item.id}"'.encode()
+        self.assertEqual(missing.status, 200)
+        self.assertIn(key, missing.body)
         self.assertNotIn(b"data-script-version", missing.body)
-        self.assertEqual(deferred.status, 503)
-        self.assertNotIn(b"data-script-version", deferred.body)
         self.assertEqual(refresh.status, 200)
-        self.assertIn(f'data-delivered-key="{keeper.id}/{item.id}"'.encode(), refresh.body)
+        self.assertIn(key, refresh.body)
+        self.assertIn(b"data-script-version", refresh.body)
         self.assertEqual(navigation.status, 303)
         self.assertEqual(navigation.headers["location"], serve.STUDIO_DELIVERED_PLACE)
 
@@ -9052,6 +9049,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                 _ = the_list.link(keeper.id, item.id, (change.key,), source="nate")
                 if delivered_item:
                     _ = the_list.update(keeper.id, item.id, {"state": the_list.ItemState.DELIVERED}, source="nate")
+        if delivered_item:
+            self.server.publish_list_projections()
         if show_closed:
             _ = settings_page.save_studio_closed(case.root, "on")
             for number in range(600, 649):

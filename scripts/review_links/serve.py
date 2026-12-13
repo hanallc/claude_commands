@@ -1906,26 +1906,21 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 return None
             if (not delivered_item and self.command == "GET" and self.headers.get("Accept") == "*/*"
                     and self.headers.get("Sec-Fetch-Mode") != "navigate"):
+                published = server.delivered_draft_keys
                 try:
-                    with server.list_store_access(), server.staff_read_scope():
-                        scan = the_list.list_projections(require_root=True)
-                    if scan.unindexed and not scan.unreadable:
-                        server.refresh_list_projections().result()
-                        with server.list_store_access(), server.staff_read_scope():
-                            scan = the_list.list_projections(require_root=True)
-                    if scan.unindexed or scan.unreadable:
-                        raise the_list.IncompleteListScan("The List is not fully readable.")
-                except (OSError, ValueError, RecursionError) as error:
+                    with server.staff_read_scope():
+                        current = the_list.list_record_keys()
+                except (OSError, ValueError) as error:
                     print(f"review-links Delivered refresh: {error}", file=sys.stderr)
-                    self.send_error(503)
-                    return None
-                # The old script checks these keys for drafts before it reloads.
-                keys = "".join(f'<span data-delivered-key="{html.escape(row.summary.key)}"></span>'
-                               for row in scan.rows)
+                    current = frozenset[str]()
+                # The old page keeps its drafts until it sees a new script version.
+                upgrade = (f'<meta http-equiv="refresh" content="0; url={STUDIO_DELIVERED_PLACE}">'
+                           + '<meta data-page-status data-script-version="studio-delivered">'
+                           if current == published.keys and published.ready else "")
+                keys = "".join(f'<span data-delivered-key="{html.escape(key)}"></span>'
+                               for key in sorted(published.keys))
                 self.html_response(200, ('<!doctype html><title>Studio</title>'
-                                         f'<meta http-equiv="refresh" content="0; url={STUDIO_DELIVERED_PLACE}">'
-                                         '<meta data-page-status data-script-version="studio-delivered">'
-                                         f'<div data-delivered>{keys}</div>').encode())
+                                         + upgrade + f'<div data-delivered>{keys}</div>').encode())
                 return None
             place = STUDIO_DELIVERED_PLACE
             if delivered_item:
@@ -3679,6 +3674,17 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if query == list_page.CLOSED_ROWS_QUERY:
             self.list_closed_rows()
             return
+        if query == list_page.ROW_SEARCH_QUERY:
+            started = time.monotonic()
+            try:
+                with server.list_store_access(), server.staff_read_scope():
+                    content = json.dumps(list_page.read_search_words()).encode()
+            except (OSError, ValueError) as error:
+                self.log_error("Studio search words: %s", error)
+                self.send_detail(self.path, b"{}", started, status=503, content_type="application/json")
+            else:
+                self.send_detail(self.path, content, started, content_type="application/json")
+            return
         fields = parse_qs(query)
         if "change-card" in fields:
             started = time.monotonic()
@@ -4888,23 +4894,25 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def list_counts(self, *, include_linked_reviews: bool) -> None:
         """Serve the counts and any pending links after the List rows."""
         server = cast(ReviewLinksServer, self.server)
-        if server.mode is not ServerMode.LIVE:
+        live = server.mode is ServerMode.LIVE
+        if not live and not include_linked_reviews:
             self.send_error(404)
             return
         started = time.monotonic()
         with server.staff_read_scope():
             try:
                 members = staff.snapshot()
-                content = list_page.counts_strip()
+                content = list_page.counts_strip() if live else ""
             except (OSError, ValueError) as error:
                 print(f"review-links List counts: {error}", file=sys.stderr)
                 self.send_detail(self.path, b"", started, status=503)
                 return
             if include_linked_reviews:
                 try:
-                    content += list_page.render_review_updates(
-                        server.root, members, server.list_review_records(fresh_for=members),
-                        disk_cache=server.list_review_cache)
+                    with server.list_store_access():
+                        content += list_page.render_review_updates(
+                            server.root, members, server.list_review_records(fresh_for=members),
+                            disk_cache=server.list_review_cache)
                 except (OSError, ValueError, change_review.ChangeReviewError) as error:
                     print(f"review-links List links: {error}", file=sys.stderr)
                     content += '<template data-list-review-read-error></template>'
@@ -5944,6 +5952,14 @@ class FixtureSendHolds(StudioSendHolds):
                 self._failed[hold_id] = send_hold.replay_response(hold_id, outcome)
 
 
+@dataclass(frozen=True)
+class DeliveredDraftKeys:
+    """Keep the last complete set of keys that can protect drafts."""
+
+    keys: frozenset[str] = frozenset()
+    ready: bool = False
+
+
 class ReviewLinksServer(ThreadingHTTPServer):
     def __init__(self, address: tuple[str, int], root: Path, *, mode: ServerMode = ServerMode.LIVE,
                  initialize_review: bool = False) -> None:
@@ -5954,7 +5970,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.root: Path = Path(".") if mode is ServerMode.LIST_FIXTURE else self.store_folder
         self._list_store_lock: threading.RLock = threading.RLock()
         self._list_projection_lock: threading.Lock = threading.Lock()
-        self._list_projection_refresh: Future[None] | None = None
+        self._list_projection_thread: threading.Thread | None = None
+        self.delivered_draft_keys: DeliveredDraftKeys = DeliveredDraftKeys()
         self.next_list_projection_check: float = time.monotonic()
         self.bound_address: str = address[0]
         self.verified_tailscale_address: str = ""
@@ -6022,7 +6039,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self._image_requests_started: deque[str] = deque(maxlen=256)
         with self.list_store_access(wait=True):
             self.send_holds.recover()
-            the_list.refresh_list_projections()
+            self.publish_list_projections()
         if mode is ServerMode.LIST_FIXTURE:
             return
         self.expire_review_attempts(settings)
@@ -6260,7 +6277,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
                                    status=self.delivery_status, query=query,
                                    held_unlinks=self.send_holds.sequence_unlinks(),
                                    review_records=(list_page.LinkedReviewRead.AFTER_RENDER
-                                                   if live and reviews is list_page.LinkedReviewRead.FROM_DISK
+                                                   if reviews is list_page.LinkedReviewRead.FROM_DISK
                                                    else reviews))
         return owned_document(content, "studio")
 
@@ -6467,6 +6484,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
     def server_close(self) -> None:
         self.review_cache.close()
         self.studio_cache.close()
+        if self._list_projection_thread is not None:
+            self._list_projection_thread.join()
         super().server_close()
 
     @contextmanager
@@ -6512,33 +6531,35 @@ class ReviewLinksServer(ThreadingHTTPServer):
         except OSError as error:
             print(f"review-links Review receipt expiry: {error}", file=sys.stderr)
 
-    def refresh_list_projections(self) -> Future[None]:
-        """Share one repair of the List index between the server and draft checks."""
-        with self._list_projection_lock:
-            active = self._list_projection_refresh
-            if active is not None and not active.done():
-                return active
-            refresh: Future[None] = Future()
-            self._list_projection_refresh = refresh
+    def publish_list_projections(self) -> None:
+        """Repair the index and publish draft keys only after a complete read."""
+        scan = the_list.refresh_list_projections()
+        ready = not scan.unindexed and not scan.unreadable
+        if ready or not self.delivered_draft_keys.ready:
+            self.delivered_draft_keys = DeliveredDraftKeys(frozenset(row.summary.key for row in scan.rows), ready)
 
+    def refresh_list_projections(self) -> None:
+        """Start one background index repair."""
         def rebuild() -> None:
             try:
                 with self.list_store_access(wait=True):
-                    the_list.refresh_list_projections()
-            except Exception as error:
-                refresh.set_exception(error)
-            else:
-                refresh.set_result(None)
+                    self.publish_list_projections()
+            except (OSError, ValueError, RecursionError) as error:
+                print(f"review-links List projection repair: {error}", file=sys.stderr)
 
-        threading.Thread(target=rebuild, name="List projection repair", daemon=True).start()
-        return refresh
+        with self._list_projection_lock:
+            previous = self._list_projection_thread
+            if previous is not None and previous.is_alive():
+                return
+            self._list_projection_thread = threading.Thread(target=rebuild, name="List projection repair", daemon=True)
+            self._list_projection_thread.start()
 
     @override
     def service_actions(self) -> None:
         now = time.monotonic()
         if now >= self.next_list_projection_check:
             self.next_list_projection_check = now + 5
-            _ = self.refresh_list_projections()
+            self.refresh_list_projections()
         if self.mode is ServerMode.LIST_FIXTURE:
             try:
                 present = self.root.samefile(self.store_folder)

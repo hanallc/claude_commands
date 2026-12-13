@@ -46,6 +46,7 @@ REVIEW_UNAVAILABLE = "Linked review status unavailable"
 COUNTS_AND_LINKS_QUERY = COUNTS_QUERY + "&linked-reviews=1"
 # The page reads the Closed rows after its first paint.
 CLOSED_ROWS_QUERY = "closed-rows=1"
+ROW_SEARCH_QUERY = "row-search=1"
 # Closed rows sort after every open row, and their panel ids never meet an open row's id.
 CLOSED_ROW_ORDER = 1_000_000
 NO_CHANGE_KEYS: frozenset[str] = frozenset()
@@ -325,12 +326,14 @@ class ListReply(NamedTuple):
 
 
 def item_reply(item: the_list.ListItem, *, parked: bool, unread_reply: bool,
-               open_question: bool, open_ask: bool, agent_question: bool) -> ListReply:
+               open_question: bool, open_ask: bool, agent_question: bool,
+               open_followup: bool | None = None, answered_to_nate: bool | None = None) -> ListReply:
     """Find the Show chip and the State pill for the row."""
     question_state = item.state if is_question(item) else the_list.NoQuestionItem.ORDINARY
-    if not parked and the_list.answered_question_to_nate(item):
+    if not parked and (the_list.answered_question_to_nate(item) if answered_to_nate is None else answered_to_nate):
         question_state = the_list.NoQuestionItem.ORDINARY
-    open_followup = the_list.has_open_followup(item)
+    if open_followup is None:
+        open_followup = the_list.has_open_followup(item)
     state_reply = ListChip.CLOSED if item.state is the_list.ItemState.CLOSED else the_list.reply_chip(
         open_question=open_question, open_followup=open_followup, parked=parked, open_ask=open_ask,
         question_to_nate=agent_question, question_state=question_state,
@@ -467,7 +470,10 @@ def awaits_check(item: the_list.ListItem) -> bool:
 
 def waiting_updates(request: console.NewsRequest) -> frozenset[str]:
     """Identify each unread update by its record and time."""
-    rows = tuple(row.summary for row in the_list.list_projections().rows)
+    scan = the_list.list_projections()
+    if scan.unindexed:
+        raise the_list.IncompleteListScan("The List index is still refreshing.")
+    rows = tuple(row.summary for row in scan.rows)
     keys = {key for row in rows if row.state is not the_list.ItemState.CLOSED
             for key in row.reviews if change_review.split_row_key(key) is not None}
     changes: ReviewRecords = (review_page.read_linked_changes(request.root, keys, staff.snapshot(), zone=user_zone())
@@ -1525,9 +1531,11 @@ def producer_answering_note(names: staff_names.StaffNames) -> str:
     return f'<small data-open-question-note>{label} answering</small>'
 
 
-def question_answering_note(entry: ListRecord, names: staff_names.StaffNames) -> str:
+def question_answering_note(entry: ListRecord, names: staff_names.StaffNames, *, followup: bool | None = None) -> str:
     item = entry.item
-    if item.question_kind is not the_list.QuestionItemKind.TO_NATE and not the_list.has_open_followup(item):
+    if followup is None:
+        followup = the_list.has_open_followup(item)
+    if item.question_kind is not the_list.QuestionItemKind.TO_NATE and not followup:
         return producer_answering_note(names)
     recipients = {names.html(recipient, owner_name(names.members, recipient)): None
                   for question in item.questions if question.answer is None
@@ -3014,7 +3022,8 @@ class LinkedReviewCache:
 def linked_review_rows(root: Path, members: staff.StaffSnapshot, records: ImmediateReviewRecords,
                        items: Iterable[the_list.ListItem], *, defer_missing: bool = False,
                        disk_cache: LinkedReviewCache | None = None,
-                       sources: review_items.LinkedReviewSourceStamps | None = None) -> list[ReviewRecords]:
+                       sources: review_items.LinkedReviewSourceStamps | None = None,
+                       original_questions: Iterable[str] | None = None) -> list[ReviewRecords]:
     """Give each List item the Review copies it links to."""
     def read(keys: frozenset[str]) -> Iterable[review_items.ReviewItem]:
         if disk_cache is not None:
@@ -3032,7 +3041,9 @@ def linked_review_rows(root: Path, members: staff.StaffSnapshot, records: Immedi
     mode = review_page.ListReviewReadMode.FILL_MISSING
     if defer_missing and records is not LinkedReviewRead.FROM_DISK:
         mode = review_page.ListReviewReadMode.PUBLISHED_ONLY
-    requests = (review_page.ListReviewKeys.for_items((item,)) for item in items)
+    requests = (review_page.ListReviewKeys.for_items((item,)) for item in items) if original_questions is None else (
+        review_page.ListReviewKeys.for_items((item,), original_question=key)
+        for item, key in zip(items, original_questions, strict=True))
     rows = review_page.resolve_list_review_rows(published, requests, read=read, members=members, mode=mode)
     return [{review_page.review_key(key): item for key, item in row.items()} for row in rows]
 
@@ -3397,14 +3408,19 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
               change_keys: frozenset[str] = NO_CHANGE_KEYS,
               change_versions: tuple[tuple[review_items.ReviewItem, change_page.LinkedChange], ...] = (),
               inline_targets: tuple[item_links.ItemLinkTarget, ...] = (),
-              reply: ListReply, unparked_reply: ListReply) -> str:
+              reply: ListReply, unparked_reply: ListReply, facts: the_list.StudioRowFacts) -> str:
     item = entry.item
     pill = reply.state_pill
     producer = owner_name(names.members, item.producer)
-    unread_at = item.unread_at
+    unread_at = the_list.time_value(facts["unread_at"])
     unread = isinstance(unread_at, datetime)
     waiting = isinstance(visibility, list_question_delivery.WaitingForAnswer)
-    progress = item_progress(item, names, schedule)
+    progress = ListProgress("", the_list.NoTimestamp.UNSET, displayed_work(item, schedule)[1], "", True)
+    if facts["repair_step"]:
+        producer_html = names.html(item.producer, producer)
+        progress = progress._replace(next_step=producer + " repairs it again", repair_producer_html=producer_html)
+    if isinstance(item.report, the_list.ListReport) and item.state is the_list.ItemState.DELIVERED and not awaits_check(item):
+        progress = progress._replace(next_step="", show_next_step=False)
     scheduled = not isinstance(schedule, the_list.NoSchedule)
     eta, _ = displayed_work(item, schedule)
     due = the_list.eta_due(eta)
@@ -3424,7 +3440,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         "unread": str(unread).lower(), "parked": parking, "waiting-for-answer": str(waiting).lower(),
         "open-question": str(open_question).lower(), "reply-chip": reply.chip.value, "reply-pill": pill or "",
         "unpark-reply-chip": unparked_reply.chip.value, "unpark-reply-pill": unparked_reply.state_pill or "",
-        "unread-delivery": str(the_list.unread_delivery(item)).lower(),
+        "unread-delivery": str(facts["unread_delivery"]).lower(),
         "unread-answer": str(bool(replies.list_ids)).lower(),
         "title": search_text.title, "owner-name": search_text.owner,
         "order": str(index), "sort-values": json.dumps(values, ensure_ascii=False),
@@ -3448,15 +3464,14 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         attributes["report"] = item.report.kind.value
     if isinstance(question_kind := the_list.question_item(item), the_list.QuestionItemKind):
         attributes["question-item"] = question_kind.value
-        attributes["question-update"] = the_list.question_update_fingerprint(item, change_keys)
-        attributes["question-read-updates"] = json.dumps([
-            seen.fingerprint if isinstance(seen, the_list.UnreadUpdate) else seen.value
-            for seen in the_list.question_read_updates(item)])
+        attributes["question-update"] = the_list.question_row_revision(facts["question_updates"], change_keys)
+        attributes["question-read-updates"] = json.dumps(facts["question_read_updates"])
     keys = linked_review_keys(item)
     if keys:
         attributes["list-review-keys"] = json.dumps(keys, ensure_ascii=False)
-    if reviews is LinkedReviewRead.AFTER_RENDER and review_detail_keys(item, change_keys=change_keys):
-        attributes["list-review-version"] = review_version(item)
+    detail_keys = review_detail_keys(item, change_keys=change_keys, original_question=facts["question_review_key"])
+    if reviews is LinkedReviewRead.AFTER_RENDER and detail_keys:
+        attributes["list-review-version"] = facts["review_version"]
     if item.tags:
         attributes["tags"] = json.dumps([tag.text for tag in item.tags], ensure_ascii=False)
     row_id = key.replace("/", "-")
@@ -3475,14 +3490,16 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         state += question_path.NEW_ANSWER_HTML
     if pill is None or state_pill_hidden(item):
         state += state_note_html(item)
-    if stamp := report_state_time(item, today):
-        state += '<small data-list-state-time>' + stamp + '</small>'
+    if isinstance(item.report, the_list.ListReport) and facts["state_entered"]:
+        state += '<small data-list-state-time>Since ' + time_html(datetime.fromisoformat(facts["state_entered"]), today) + '</small>'
     if open_question:
-        state += question_answering_note(entry, names)
+        state += question_answering_note(entry, names, followup=open_followup)
     state += check_row_html(item, today, parked=parked or scheduled)
     if scheduled:
         state += '<small data-scheduled-note>' + html.escape(schedule_label(schedule, today)) + '</small>'
-        state += delay_note_html(item)
+        if facts["follow_scheduled"] and item.start_delay_hours:
+            state += (f'<small data-start-delay-note>{delay_words(item.start_delay_hours)} after'
+                      + f' {item_names(the_list.after_numbers(item))}</small>')
     parking_label = field_html("parked_until", item.parked_until, today, names) if parked else ""
     if parking_label:
         state += '<small data-parked-note>Parked until ' + parking_label + '</small>'
@@ -3492,15 +3509,12 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         else:
             state += ('<small data-list-review-summary>'
                       + review_summary(item, reviews, today, change_keys=change_keys) + '</small>')
-    sent = the_list.feedback_notice_time(item)
-    if isinstance(sent, datetime):
-        feedback = tuple(notice for notice in the_list.feedback_requests(item).values() if notice.can_deliver())[-1]
-        if feedback.state == "alerted" and not feedback.studio_save_notice:
-            recipient_id = feedback.recipient_id(entry.keeper)
-            recipient = names.html(recipient_id, owner_name(names.members, recipient_id))
-            alert = names.html(feedback.alerted_to) + " told" if feedback.alerted_to else "no showrunner for alert"
-            notice = f"not sent to {recipient}; {alert}"
-            state += '<small data-feedback-notice>' + notice + ", " + html.escape(list_time(sent, today)) + '</small>'
+    sent, recipient_id, alerted_to = facts["feedback"]
+    if sent:
+        recipient = names.html(recipient_id, owner_name(names.members, staff.StaffId(recipient_id)))
+        alert = names.html(alerted_to) + " told" if alerted_to else "no showrunner for alert"
+        state += ('<small data-feedback-notice>not sent to ' + recipient + "; " + alert + ", "
+                  + html.escape(list_time(datetime.fromisoformat(sent), today)) + '</small>')
     overdue = timed and not scheduled and due is not None and due < today
     eta_class = "list-eta warning" if overdue else "list-eta"
     full_eta = html.escape(eta_text(eta, today)) if timed else "—"
@@ -3511,15 +3525,15 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     cells = (number, owner_cell, field_html("producer", item.producer, today, names), eta_cell,
              title + row_tags(tag.text for tag in item.tags), state, "—" if item.state == the_list.ItemState.CLOSED else progress.next_step_html())
     linked_review_versions = (() if reviews is LinkedReviewRead.AFTER_RENDER
-                              else tuple(reviews[key] for key in review_detail_keys(item, change_keys=change_keys) if key in reviews))
-    prose_targets = prose_link_targets(entry, links)
+                              else tuple(reviews[key] for key in detail_keys if key in reviews))
+    prose_targets = resolve_prose_targets(entry.keeper, links, facts["prose_numbers"], facts["prose_tags"])
     prose_version = (hashlib.sha256(repr((prose_targets, inline_targets)).encode()).hexdigest()[:24]
                      if prose_targets or inline_targets else '')
     sequence = links.group(item, today).version if links.has_sequence(item.number) else ""
     # The Late mark turns on when the producer order is sent, so the card version carries it.
-    version_data = (item, mark, visibility, parked, sequence, question_late,
+    version_data = (facts["revision"], mark, visibility, parked, sequence, question_late,
                     linked_review_versions, replies.read_data(), change_versions,
-                    linked_picture_version(pictures, entry, today, names, progress.next_step), prose_version)
+                    closed_picture_versions(pictures, facts["picture_urls"]), prose_version)
     # A new signing key needs fresh forms even when the item stays the same.
     card_version = hmac.new(secret.encode(), repr(version_data).encode(), hashlib.sha256).hexdigest()[:24]
     return list_row_markup(attributes, panel, cells, card_version, prose_version, hidden=hidden)
@@ -5040,34 +5054,30 @@ def list_changes(root: Path, entries: Iterable[ListRecord], members: staff.Staff
     return review_page.read_linked_changes(root, keys, members, zone=zone)
 
 
-def closed_entries(snapshot: list[ListRecord], changes: ReviewRecords) -> list[ListRecord]:
-    """Find the Closed items that have no unread replies."""
-    closed: list[ListRecord] = []
-    for entry in snapshot:
-        if entry.item.state is not the_list.ItemState.CLOSED:
-            continue
-        linked = item_changes(entry, changes)
-        if not unread_item_replies(entry.item, linked):
-            closed.append(entry)
-    return closed
+def read_search_words() -> dict[str, tuple[str, str]]:
+    """Read request text and Closed sort text only for a search or sort."""
+    return {entry.key: (normalize_search_text(request_search_words(entry.item)),
+                        entry.item.next_step.casefold() if entry.item.state is the_list.ItemState.CLOSED else "")
+            for entry in records(include_closed=True)}
 
 
-def closed_search_text(entry: ListRecord,
-                       owner_display: Callable[[the_list.ItemOwner], tuple[str, str, str]]) -> SearchText:
+def closed_search_text(entry: ListRecord, owner_display: Callable[[the_list.ItemOwner], tuple[str, str, str]],
+                       search_words: Mapping[str, tuple[str, str]]) -> SearchText:
     return SearchText(owner_display(entry.item.owner)[2], normalize_search_text(entry.item.title),
-                      normalize_search_text(request_search_words(entry.item)))
+                      search_words.get(entry.key, ("", ""))[0])
 
 
-def closed_filter_rows(closed: list[ListRecord],
-                       owner_display: Callable[[the_list.ItemOwner], tuple[str, str, str]]) -> str:
-    """Give the filter values of the Closed rows, so the first paint counts them before they load."""
+def closed_filter_rows(closed: list[ListRecord], owner_display: Callable[[the_list.ItemOwner], tuple[str, str, str]],
+                       search_words: Mapping[str, tuple[str, str]]) -> str:
+    """Give the filter values of the Closed rows before the rows load."""
     rows: list[dict[str, str]] = []
     for entry in closed:
-        item, text = entry.item, closed_search_text(entry, owner_display)
+        item, text = entry.item, closed_search_text(entry, owner_display, search_words)
         row = {"key": entry.key, "number": str(item.number), "owner": record_table.identity_value(str(item.owner)),
                "producer": record_table.identity_value(item.producer), "itemType": type_value(the_list.item_type(item)),
-               "state": item.state.value, "parked": "false", "title": text.title, "ownerName": text.owner,
-               "requestWords": text.request}
+               "state": item.state.value, "parked": "false", "title": text.title, "ownerName": text.owner}
+        if text.request:
+            row["requestWords"] = text.request
         if item.tags:
             row["tags"] = json.dumps([tag.text for tag in item.tags], ensure_ascii=False)
         rows.append(row)
@@ -5075,16 +5085,16 @@ def closed_filter_rows(closed: list[ListRecord],
 
 
 def closed_version(filter_rows: str, today: datetime, *, pictures: PictureLinkStore, closed: list[ListRecord],
-                   names: staff_names.StaffNames) -> str:
-    """Change when the Closed items or the day change, so a refresh keeps the rows it already read."""
-    picture_versions = tuple((entry.key, version) for entry in closed if (
-        version := linked_picture_version(pictures, entry, today, names,
-            item_progress(entry.item, names, schedule_display(entry.item)).next_step)))
-    return hashlib.sha256(f"{today.date()}\n{filter_rows}\n{picture_versions!r}".encode()).hexdigest()[:24]
+                   facts: Mapping[str, the_list.StudioRowFacts]) -> str:
+    """Change when a Closed row, its picture, or the day changes."""
+    revisions = tuple((entry.key, facts[entry.key]["revision"],
+                       closed_picture_versions(pictures, facts[entry.key]["picture_urls"])) for entry in closed)
+    return hashlib.sha256(f"{today.date()}\n{filter_rows}\n{revisions!r}".encode()).hexdigest()[:24]
 
 
-def project_closed_row(keeper: staff.StaffId, item: the_list.ListItem, revision: str) -> the_list.ClosedRowDisplay:
-    """Prepare the Closed row while the full validated List item is available."""
+def project_studio_row(keeper: staff.StaffId, item: the_list.ListItem, revision: str
+                       ) -> tuple[the_list.StudioRowFacts, the_list.ClosedRowDisplay | None]:
+    """Derive the Studio row from the full List record during publication."""
     entry = ListRecord(keeper, item)
     numbers, tags = prose_references(entry)
     pictures: dict[str, None] = {}
@@ -5102,26 +5112,67 @@ def project_closed_row(keeper: staff.StaffId, item: the_list.ListItem, revision:
         if notice.state == "alerted" and not notice.studio_save_notice:
             feedback = (sent.isoformat(), notice.recipient_id(keeper), notice.alerted_to)
     question_kind = the_list.question_item(item)
-    return {
+    question_updates = (the_list.question_row_updates(item)
+                        if isinstance(question_kind, the_list.QuestionItemKind) else ())
+    question_read_updates = [seen.fingerprint if isinstance(seen, the_list.UnreadUpdate) else seen.value
+                             for seen in the_list.question_read_updates(item)]
+    times = the_list.unread_reply_times(item)
+    words = {entry.what.identity: hashlib.sha256(entry.what.words.encode()).hexdigest() for entry in item.log
+             if isinstance(entry.what, the_list.ReturnedAnswer) and entry.what.identity in times}
+    replies = [(identity.source_key, identity.exchange_id, moment.isoformat(), words.get(identity, ""))
+               if isinstance(identity, the_list.ReturnedAnswerId) else ("", identity, moment.isoformat(), "")
+               for identity, moment in times.items()]
+    progress = item_progress(item, staff_names.StaffNames(staff.StaffSnapshot(())), schedule_display(item))
+    facts: the_list.StudioRowFacts = {
+        "revision": revision,
+        "unread_at": item.unread_at.isoformat() if isinstance(item.unread_at, datetime) else "",
+        "unread_delivery": the_list.unread_delivery(item),
+        "asked_after_park": the_list.asked_after_park(item),
+        "followup": the_list.has_open_followup(item),
+        "answer_seen": the_list.question_can_mark_read(item, frozenset(times)),
+        "state_entered": entered.isoformat() if isinstance(entered := item.state_entered, datetime) else "",
+        "follow_scheduled": the_list.follow_scheduled(item) is not None,
+        "repair_step": bool(progress.repair_producer_html),
+        "feedback": feedback,
+        "review_version": html.unescape(review_version(item)),
+        "question_review_key": the_list.original_question_link(item),
+        "prose_numbers": numbers,
+        "prose_tags": tags,
+        "picture_urls": tuple(pictures),
+        "question_updates": question_updates,
+        "question_read_updates": question_read_updates,
+        "replies": replies,
+    }
+    if item.state is not the_list.ItemState.CLOSED:
+        return facts, None
+    return facts, {
         "revision": revision,
         "opened": item.opened.isoformat() if isinstance(item.opened, datetime) else "",
-        "unread_at": item.unread_at.isoformat() if isinstance(item.unread_at, datetime) else "",
-        "next_step_sort": item.next_step.casefold(),
-        "request_words": normalize_search_text(request_search_words(item)),
+        "unread_at": facts["unread_at"],
         "report": item.report.kind.value if isinstance(item.report, the_list.ListReport) else "",
-        "report_since": entered.isoformat() if isinstance(entered := item.state_entered, datetime) else "",
+        "report_since": facts["state_entered"],
         "question_kind": question_kind.value if isinstance(question_kind, the_list.QuestionItemKind) else "",
-        "question_update": the_list.question_update_fingerprint(item, NO_CHANGE_KEYS)
-        if isinstance(question_kind, the_list.QuestionItemKind) else "",
-        "question_read_updates": [
-            seen.fingerprint if isinstance(seen, the_list.UnreadUpdate) else seen.value
-            for seen in the_list.question_read_updates(item)] if isinstance(question_kind, the_list.QuestionItemKind) else [],
+        "question_update": the_list.question_row_revision(question_updates, NO_CHANGE_KEYS),
+        "question_read_updates": question_read_updates,
         "review_keys": linked_review_keys(item),
         "feedback": feedback,
         "prose_numbers": numbers,
         "prose_tags": tags,
         "picture_urls": tuple(pictures),
     }
+
+
+def projected_replies(facts: the_list.StudioRowFacts, changes: ItemChangesSection) -> UnreadItemReplies:
+    linked = tuple(LinkedChangeReply(change, answer) for change, _ in changes.items
+                   for answer in review_page.unread_linked_change_answers(change))
+    visible = {(reply.change.key, reply.answer.time,
+                hashlib.sha256(reply.answer.words.removeprefix("Answer: ").encode()).hexdigest()) for reply in linked}
+    times: dict[the_list.UnreadAnswerId, datetime] = {}
+    for key, identity, saved_time, digest in facts["replies"]:
+        moment = datetime.fromisoformat(saved_time)
+        if (key, moment, digest) not in visible:
+            times[the_list.ReturnedAnswerId(key, identity) if key else identity] = moment
+    return UnreadItemReplies(times, linked)
 
 
 def closed_picture_versions(pictures: PictureLinkStore, urls: Iterable[str]) -> (
@@ -5148,7 +5199,7 @@ def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay,
     unread = display["unread_at"]
     pill = ListChip.CLOSED if display["question_kind"] or item.kind is the_list.ItemType.QUESTION else None
     values = (item.number, owner_sort, producer.casefold(), (2, ""), item.title.casefold(),
-              item.state.value.casefold(), display["next_step_sort"], datetime.fromisoformat(unread).timestamp() if unread else 0)
+              item.state.value.casefold(), "", datetime.fromisoformat(unread).timestamp() if unread else 0)
     attributes = {
         "key": item.key, "number": str(item.number), "owner": str(item.owner), "producer": item.producer,
         "item-type": type_value(item.kind), "state": item.state.value, "marks": "[]", "unread": str(bool(unread)).lower(),
@@ -5161,8 +5212,6 @@ def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay,
     }
     if item.producer == item.keeper:
         attributes["keeper-produces"] = "true"
-    if display["request_words"]:
-        attributes["request-words"] = display["request_words"]
     if display["report"]:
         attributes["report"] = display["report"]
     if display["question_kind"]:
@@ -5204,16 +5253,16 @@ def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay,
 
 def linked_closed_row(entry: ListRecord, index: int, *, names: staff_names.StaffNames, today: datetime, secret: str,
                owner_display: Callable[[the_list.ItemOwner], tuple[str, str, str]], links: ListLinks,
-               pictures: PictureLinkStore) -> str:
-    owner_cell, owner_sort, _ = owner_display(entry.item.owner)
+               pictures: PictureLinkStore, facts: the_list.StudioRowFacts) -> str:
+    owner_cell, owner_sort, owner_search = owner_display(entry.item.owner)
     reply = ListReply(ListChip.CLOSED, reply_pill(entry.item, ListChip.CLOSED))
     return item_rows(
         entry, names, today, CLOSED_ROW_ORDER + index, secret, {}, pictures=pictures, owner_cell=owner_cell, owner_sort=owner_sort,
-        search_text=closed_search_text(entry, owner_display), parked=False,
+        search_text=SearchText(owner_search, normalize_search_text(entry.item.title), ""), parked=False,
         open_question=False, open_followup=False, open_ask=False,
         visibility=list_question_delivery.QuestionAttention(), replies=UnreadItemReplies(), schedule=the_list.NoSchedule.UNSET,
         mark=TopPriorityMark.HIDDEN, hidden=True,
-        links=links, reply=reply, unparked_reply=reply)
+        links=links, reply=reply, unparked_reply=reply, facts=facts)
 
 
 def list_routing(members: staff.StaffSnapshot, settings: conf.ConfigRead) -> the_list.ListQuestionRouting:
@@ -5234,16 +5283,7 @@ def render_closed_rows(root: Path, *, held_unlinks: HeldSequenceUnlinks | None =
     today = datetime.now(zone)
     secret = form_secret(root)
     owner_display = owner_displays(names)
-    by_keeper: dict[staff.StaffId, list[the_list.ListProjection]] = {}
-    for row in scan.rows:
-        by_keeper.setdefault(row.summary.keeper, []).append(row)
-
-    def links(keeper: staff.StaffId, rows: list[the_list.ListProjection]) -> ListLinks:
-        index = the_list.projection_links(tuple(rows))
-        held = () if held_unlinks is None else held_unlinks.get(the_list.list_folder_identity(keeper), ())
-        return ListLinks(index.sequence, index.references.get, index.sources, held, index.tags)
-
-    folder_links = {keeper: links(keeper, rows) for keeper, rows in by_keeper.items()}
+    folder_links = projected_folder_links(scan.rows, held_unlinks)
     pictures = PictureLinkStore(root)
     keys = {key for row in closed for key in row.summary.reviews}
     changes = review_page.read_linked_changes(root, keys, members, zone=zone)
@@ -5251,9 +5291,24 @@ def render_closed_rows(root: Path, *, held_unlinks: HeldSequenceUnlinks | None =
                 and not any(True for change, _ in _linked_changes(row.summary.keeper, row.summary, changes).items
                             for _ in review_page.unread_linked_change_answers(change)))
     body = ''.join(closed_row(row, display, index, names=names, today=today, secret=secret,
-                              pictures=pictures, owner_display=owner_display, links=folder_links[row.summary.keeper])
+                              pictures=pictures, owner_display=owner_display, links=folder_links[the_list.list_folder_identity(row.summary.keeper)])
                    for index, (row, display) in enumerate(selected)).encode()
+    if scan.unindexed:
+        body += b"<template data-closed-rows-pending></template>"
     return page_frame.complete_detail(body)
+
+
+def projected_folder_links(rows: Iterable[the_list.ListProjection],
+                           held_unlinks: HeldSequenceUnlinks | None) -> dict[Path, ListLinks]:
+    by_folder: dict[Path, list[the_list.ListProjection]] = {}
+    for row in rows:
+        by_folder.setdefault(the_list.list_folder_identity(row.summary.keeper), []).append(row)
+    links: dict[Path, ListLinks] = {}
+    for folder, grouped in by_folder.items():
+        index = the_list.projection_links(tuple(grouped))
+        held = () if held_unlinks is None else held_unlinks.get(folder, ())
+        links[folder] = ListLinks(index.sequence, index.references.get, index.sources, held, index.tags)
+    return links
 
 
 TOP_ITEM_BAND_TEMPLATE = top_band("none", '<div class="list-top-what">'
@@ -5277,30 +5332,37 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     names = staff_names.StaffNames(members)
     folder_aliases: dict[Path, list[staff.StaffId]] = {}
     failures = record_store.RecordReadFailures()
-    snapshot = records(include_closed=True, sources=failures, aliases=folder_aliases)
+    scan = the_list.list_projections(sources=failures, aliases=folder_aliases)
+    projections = {row.summary.key: row for row in scan.rows}
+    snapshot = [ListRecord(row.summary.keeper, row.studio.display)
+                for row in sorted(scan.rows, key=lambda row: the_list.order(row.summary))]
+    facts = {key: row.studio.facts for key, row in projections.items()}
+    request_text = read_search_words() if parse_qs(query).get("q") else {}
     shared_folders = {keeper: keepers for keepers in folder_aliases.values() if len(keepers) > 1
                       for keeper in keepers}
     aliases = {f"{alias}/{entry.item.id}": entry.key for entry in snapshot
                for alias in shared_folders.get(entry.keeper, ()) if alias != entry.keeper}
     zone = user_zone()
     changes = list_changes(root, snapshot, members, zone)
-    closed = closed_entries(snapshot, changes)
+    closed = [entry for entry in snapshot if entry.item.state is the_list.ItemState.CLOSED
+              and not projected_replies(facts[entry.key], item_changes(entry, changes))]
     hidden_closed_keys = {entry.key for entry in closed}
     items = [entry for entry in snapshot if entry.key not in hidden_closed_keys]
     targets = {(the_list.list_folder_identity(entry.keeper), number)
                for entry in snapshot for number in linked_numbers(entry.item)}
-    folder_links = ListLinks.of_records(snapshot, held_unlinks)
+    folder_links = projected_folder_links(scan.rows, held_unlinks)
     if status == "standalone":
         status = change_page.DeliveryStatus(root)
     reviews_by_row: dict[str, ReviewRecords] = {}
     defer_reviews = review_records is LinkedReviewRead.AFTER_RENDER
     review_links_unavailable = False
     review_sources = review_items.LinkedReviewSourceStamps(review_save_bug.file_source_failure)
-    review_rows = [entry for entry in items if review_detail_keys(entry.item)]
+    review_rows = [entry for entry in items if review_detail_keys(entry.item, original_question=facts[entry.key]["question_review_key"])]
     if review_rows and review_records is not LinkedReviewRead.AFTER_RENDER:
         try:
             selected = linked_review_rows(root, members, review_records, (entry.item for entry in review_rows),
-                                          defer_missing=include_counts and defer_counts, sources=review_sources)
+                                          defer_missing=include_counts and defer_counts, sources=review_sources,
+                                          original_questions=(facts[entry.key]["question_review_key"] for entry in review_rows))
             reviews_by_row = dict(zip((entry.key for entry in review_rows), selected, strict=True))
         except (OSError, ValueError, change_review.ChangeReviewError):
             review_links_unavailable = True
@@ -5339,31 +5401,35 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     show_closed = settings_page.studio_shows_closed(root)
 
     for index, (entry, parked, schedule) in enumerate(ordered_items):
+        row_facts = facts[entry.key]
         owners.add(entry.item.owner)
         mark = top_priority_mark(TopPriority.SHOWN, members, entry.item)
         if mark is TopPriorityMark.TOP_ITEM:
             top_items.append(entry)
         open_question = entry.item.state != the_list.ItemState.CLOSED and the_list.has_open_question(entry.item)
-        visibility = (list_question_delivery.question_visibility(entry.keeper, entry.item, status) if open_question
+        visibility = (list_question_delivery.question_visibility(entry.keeper, entry.item, status, answer_seen=row_facts["answer_seen"]) if open_question
                       else list_question_delivery.QuestionAttention())
         linked_changes = item_changes(entry, changes)
-        replies = unread_item_replies(entry.item, linked_changes)
+        replies = projected_replies(row_facts, linked_changes)
         change_keys = linked_changes.keys
-        asked_after_park = parked and the_list.asked_after_park(entry.item)
+        asked_after_park = parked and row_facts["asked_after_park"]
         open_ask = bool(the_list.answerable_asks(entry.item, members))
         agent_question = the_list.has_open_question_to_nate(entry.item)
-        open_followup = the_list.has_open_followup(entry.item)
+        open_followup = row_facts["followup"]
+        answered_to_nate = the_list.answered_question_to_nate(entry.item)
         unread_reply = bool(replies)
         reply = item_reply(entry.item, parked=parked and not asked_after_park, unread_reply=unread_reply,
-                           open_question=open_question, open_ask=open_ask, agent_question=agent_question)
+                           open_question=open_question, open_ask=open_ask, agent_question=agent_question,
+                           open_followup=open_followup, answered_to_nate=answered_to_nate)
         unparked_reply = (item_reply(entry.item, parked=False, unread_reply=unread_reply, open_question=open_question,
-                                     open_ask=open_ask, agent_question=agent_question)
+                                     open_ask=open_ask, agent_question=agent_question, open_followup=open_followup,
+                                     answered_to_nate=answered_to_nate)
                           if parked and not asked_after_park else reply)
         chip = (reply.chip if isinstance(reply.chip, ListChip) else
                 list_chip(entry.item.state, parked=parked and not asked_after_park, marks=entry.item.marks))
         owner_cell, owner_sort, owner_search = owner_display(entry.item.owner)
         search_text = SearchText(owner_search, normalize_search_text(entry.item.title),
-                                 normalize_search_text(request_search_words(entry.item)))
+                                 request_text.get(entry.key, ("", ""))[0])
         tags = {tag.text for tag in entry.item.tags}
         matches_tags = selected_tags <= tags
         matches_other_filters = (
@@ -5378,7 +5444,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         shown += visible
         reviews = reviews_by_row.get(entry.key, {})
         row_reviews: ReviewDisplay = LinkedReviewRead.AFTER_RENDER if defer_reviews else reviews
-        detail_keys = review_detail_keys(entry.item, change_keys=change_keys)
+        detail_keys = review_detail_keys(entry.item, change_keys=change_keys, original_question=row_facts["question_review_key"])
         if detail_keys and (
             defer_reviews
             or (include_counts and defer_counts and review_records is not LinkedReviewRead.FROM_DISK
@@ -5395,7 +5461,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                         links=folder_links.get(the_list.list_folder_identity(entry.keeper), NO_LINKS),
                         change_keys=change_keys, change_versions=linked_changes.items,
                         inline_targets=inline_question_targets(entry, review_records),
-                        reply=reply, unparked_reply=unparked_reply)
+                        reply=reply, unparked_reply=unparked_reply, facts=row_facts)
         if linked:
             linked_row = row
         else:
@@ -5405,7 +5471,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         owners.add(entry.item.owner)
         tags = {tag.text for tag in entry.item.tags}
         matches_tags = selected_tags <= tags
-        if show_closed and selection.eligible(entry, closed_search_text(entry, owner_display), search, parked=False):
+        if show_closed and selection.eligible(entry, closed_search_text(entry, owner_display, request_text), search, parked=False):
             _ = record_table.count_filter_row(
                 FILTER_FACETS, {"itemType": type_value(the_list.item_type(entry.item)), "chip": ListChip.CLOSED,
                                 "owner": entry.item.owner, "producer": entry.item.producer},
@@ -5414,8 +5480,10 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         if the_list.destination_key(entry.destination) in targets or selection.reveals(entry, False):
             rows.append(linked_closed_row(entry, index, names=names, today=today, secret=secret, pictures=pictures,
                                    owner_display=owner_display,
-                                   links=folder_links.get(the_list.list_folder_identity(entry.keeper), NO_LINKS)))
-    closed_rows = closed_filter_rows(closed, owner_display)
+                                   links=folder_links.get(the_list.list_folder_identity(entry.keeper), NO_LINKS),
+                                   facts=facts[entry.key]))
+    closed_rows = closed_filter_rows(closed, owner_display, request_text)
+    search_version = hashlib.sha256("".join(row["revision"] for row in facts.values()).encode()).hexdigest()[:24]
     shows = show_chips(chip_totals["show"], item_type=selection.selected["type"], show=selection.selected["show"],
                        show_closed=show_closed)
     owner_chips = staff_chips(members, owners, chip_totals["owner"])
@@ -5450,13 +5518,14 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     log_max_height = record_table.log_max_height_rem(settings)
     producer_property = f';--producer-label-color:{producer_color.css}' if isinstance(producer_color, accounts.StaffRoleColor) else ''
     counts = ''
-    if include_counts:
-        if defer_counts:
-            counts_query = COUNTS_AND_LINKS_QUERY if deferred_links else COUNTS_QUERY
-            counts = f'<div data-list-counts-url="{studio_page.PAGE_PATH}?{html.escape(counts_query)}"></div>'
-        else:
-            counts = counts_strip()
+    if defer_counts and (include_counts or deferred_links):
+        counts_query = COUNTS_AND_LINKS_QUERY if deferred_links else COUNTS_QUERY
+        counts = f'<div data-list-counts-url="{studio_page.PAGE_PATH}?{html.escape(counts_query)}"></div>'
+    elif include_counts:
+        counts = counts_strip()
     unavailable = [f'List record {path.name}' for path in sorted(failures.unavailable)]
+    if scan.unindexed:
+        unavailable.append("List rows awaiting an index update")
     if review_links_unavailable or review_sources.notices:
         unavailable.append('linked Review records')
     read_status = list_read_notice(unavailable)
@@ -5478,7 +5547,9 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f' data-item-aliases="{html.escape(json.dumps(aliases), quote=True)}"'
                + f' data-show-closed="{str(show_closed).lower()}"'
                + f' data-closed-rows="{html.escape(closed_rows, quote=True)}"'
-               + f' data-closed-version="{closed_version(closed_rows, today, pictures=pictures, closed=closed, names=names)}"'
+               + f' data-closed-version="{closed_version(closed_rows, today, pictures=pictures, closed=closed, facts=facts)}"'
+               + f' data-row-search-version="{search_version}"'
+               + f' data-row-search-url="{studio_page.PAGE_PATH}?{ROW_SEARCH_QUERY}"'
                + f' data-closed-rows-url="{studio_page.PAGE_PATH}?{CLOSED_ROWS_QUERY}"'
                + f' data-parking="{parking}" style="--list-log-max-height:{log_max_height}rem{producer_property}">'
                + page_frame.title(studio_page.TITLE, "studio", SCRIPT_VERSION, frozen_controls=frozen_controls,
@@ -6802,6 +6873,7 @@ const closedHidden=data=>!closedShown() && listRowChip(data)==='closed' &&
 let closedKeys=new Set(closedFilterRows(content).map(row=>row.key));
 // Until the Closed rows load, the filters count them from their filter values.
 let closedPending=pendingClosedRows(content),closedRowsRead=null,closedRowsVersion='',closedRowsFailed=false;
+let closedRowsRetry=null;
 // Item 713: the page reads the Closed rows only when one can show; the last table filter tells which.
 let closedRowsSelection=null,closedRowsLoaded=false,closedRowsEndSeen=false;
 function pendingClosedRows(list){
@@ -6829,7 +6901,7 @@ async function readClosedRows(list){
 }
 function loadClosedRows(){
  const readFrom=content,version=readFrom.dataset.closedVersion;
- if(!readFrom.dataset.closedRowsUrl || closedRowsRead || version===closedRowsVersion) return closedRowsRead;
+ if(!readFrom.dataset.closedRowsUrl || closedRowsRead || closedRowsRetry || version===closedRowsVersion) return closedRowsRead;
  // A List with no Closed items has no rows to read.
  if(!closedFilterRows(readFrom).length){
   closedRowsFailed=false;closedRowsVersion=version;
@@ -6865,8 +6937,13 @@ function loadClosedRows(){
    if(!existing) table.append(row);
    else if(existing.hasAttribute('data-closed-row') && existing!==tableView.openItem) existing.replaceWith(row);
   }
-  closedPending=[];closedRowsLoaded=true;
-  closedRowsVersion=version;
+  closedPending=pendingClosedRows(list);closedRowsLoaded=true;
+  if(closedPending.length || rows.content.querySelector('[data-closed-rows-pending]')){
+   closedRowsRetry=setTimeout(()=>{
+    closedRowsRetry=null;
+    loadClosedRowsWhenShown();
+   },1000);
+  }else closedRowsVersion=version;
   // A link that named a closed item before its row loaded opens the item now.
   if(linkedArrives || linked && closedKeys.has(linked) && !tableView.opened.has(linked))
    tableView.followItemLink({inheritFilters:true});
@@ -7285,6 +7362,26 @@ function restoreEvidenceDetails(fresh){
    details.open=entries.has(details.closest('[data-log-index]').dataset.logIndex);
  }
 }
+let rowSearch=null,rowSearchRead=null;
+function rowSearchValues(data){
+ return rowSearch?.version===content.dataset.rowSearchVersion ? rowSearch.values[data.key] : undefined;
+}
+function loadRowSearch(active){
+ const url=content.dataset.rowSearchUrl,version=content.dataset.rowSearchVersion;
+ const nextStep=content.querySelector('#list-sort-6')?.parentElement;
+ if(!url || rowSearchRead || rowSearch?.version===version ||
+    !(active.query || closedRowsLoaded && nextStep?.getAttribute('aria-sort')!=='none')) return;
+ rowSearchRead=(async()=>{
+  try{
+   const response=await fetch(url,{cache:'no-store',signal:listRequestSignal()});
+   if(!response.ok) return;
+   const values=await response.json();
+   if(version!==content.dataset.rowSearchVersion) return;
+   rowSearch={version,values};
+   tableView.preserveRecordRowTop(()=>tableView.apply(false));
+  }catch(_){}finally{rowSearchRead=null;}
+ })();
+}
 function matchesWords(data,search){
  const savedMarks=itemMarks(data);
  const hiddenStateMark=statePillHidingMarks.find(mark=>savedMarks.includes(mark));
@@ -7293,7 +7390,8 @@ function matchesWords(data,search){
  const state=pill?.[0] ?? primaryMark(data.state,marks) ?? hiddenStateMark ?? data.state;
  const text=field=>field==='parkingLabel' ? (isParked(data) ? parkedSearchLabel : '') :
   field==='state' ? stateSearchText[state] :
-  field==='marks' ? marks.map(mark=>markSearchText[mark]).join(' ') : data[field] || '';
+  field==='marks' ? marks.map(mark=>markSearchText[mark]).join(' ') :
+  field==='requestWords' ? rowSearchValues(data)?.[0] ?? data[field] ?? '' : data[field] || '';
  return searchFields.some(([field,pattern])=>pattern && text(field).includes(search.replace(pattern,''))) ||
   fuzzyMatches(search,searchFields.map(([field])=>text(field)));
 }
@@ -7906,6 +8004,11 @@ function presentListDetail(item,result,view=tableView){
   view.presentItemRevision(item,revision,renderListDetail(revision,text,{retainLinks:true,view}));
 }
 const tableView=createRecordTable({content:()=>content,
+ sortValues:data=>{
+  const values=JSON.parse(data.sortValues);
+  if(data.state==='Closed') values[6]=rowSearchValues(data)?.[1] ?? values[6];
+  return values;
+ },
  shows,
  defaultShow:'all',
  keepHiddenShow:questionChipKept,
@@ -7971,6 +8074,7 @@ const tableView=createRecordTable({content:()=>content,
  },
  applied:(_items,active,{rows,matches,count})=>{
   closedRowsSelection={active,matches,count};
+  loadRowSearch(active);
   const showRow=filterControl.row(content,'show');
   for(const row of rows){
    const chips=listFilterChips(row.dataset);

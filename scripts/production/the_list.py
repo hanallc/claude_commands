@@ -20,6 +20,7 @@ import stat
 import subprocess
 import sys
 import threading
+import zlib
 from bisect import bisect_right
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
@@ -27,14 +28,14 @@ from contextvars import ContextVar
 from dataclasses import dataclass, fields as data_fields, replace
 from datetime import UTC, date, datetime, time, timedelta, timezone, tzinfo
 from enum import Enum, StrEnum
-from functools import cache, lru_cache, partial
+from functools import cache, partial
 from heapq import merge
 from importlib import import_module
 from itertools import chain, dropwhile, islice, takewhile
 from pathlib import Path
 from tempfile import TemporaryFile
 from time import monotonic
-from typing import IO, TYPE_CHECKING, ClassVar, Literal, Never, NewType, Protocol, TypedDict, cast
+from typing import BinaryIO, IO, TYPE_CHECKING, ClassVar, Literal, Never, NewType, Protocol, TypedDict, cast
 from unicodedata import category
 from urllib.parse import parse_qs, quote_plus, urlencode, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -3449,6 +3450,7 @@ def rollback_published_changes() -> Generator[None]:
                         continue
                     else:
                         write_bytes_atomic(path, write.original)
+                        _publish_list_projection(write.store, path)
                         continue
                 _ = unlink(write.store.owner, path.stem, write.added_reviews, source=_PUBLICATION_ROLLBACK_SOURCE)
             except (OSError, ValueError) as failure:
@@ -3641,8 +3643,6 @@ class ClosedRowDisplay(TypedDict):
     revision: str
     opened: str
     unread_at: str
-    next_step_sort: str
-    request_words: str
     report: str
     report_since: str
     question_kind: str
@@ -3653,6 +3653,37 @@ class ClosedRowDisplay(TypedDict):
     prose_numbers: list[int]
     prose_tags: list[str]
     picture_urls: tuple[str, ...]
+
+
+class StudioRowFacts(TypedDict):
+    """Keep results of log reads that the Studio row uses."""
+
+    revision: str
+    unread_at: str
+    unread_delivery: bool
+    asked_after_park: bool
+    followup: bool
+    answer_seen: bool
+    state_entered: str
+    follow_scheduled: bool
+    repair_step: bool
+    feedback: tuple[str, str, str]
+    review_version: str
+    question_review_key: str
+    prose_numbers: list[int]
+    prose_tags: list[str]
+    picture_urls: tuple[str, ...]
+    question_updates: tuple[tuple[str, str], ...]
+    question_read_updates: list[str]
+    replies: list[tuple[str, str, str, str]]
+
+
+@dataclass(frozen=True)
+class StudioRow:
+    """Give row display fields and results derived from the full record."""
+
+    display: ListItem
+    facts: StudioRowFacts
 
 
 class NoClosedRow(Enum):
@@ -3668,6 +3699,7 @@ class ListProjection:
     sources: tuple[tuple[int, NewItemSource], ...]
     tags: tuple[str, ...]
     closed: ClosedRowDisplay | NoClosedRow
+    studio: StudioRow
 
     @property
     def number(self) -> int:
@@ -3698,41 +3730,69 @@ class _SavedListProjection(TypedDict):
     stamp: record_store.FileStamp
     fields: dict[str, str]
     allowance_stamp: record_store.FileStamp
+    zone: str
     has_unread_reply: bool
     news_time: str
     sources: list[tuple[int, int, str, str, bool, str]]
     closed: ClosedRowDisplay | None
+    studio_fields: dict[str, str]
+    studio_next_step: str
+    studio_facts: StudioRowFacts
 
 
-_LIST_PROJECTION_VERSION = 1
-_projection_rejections: dict[Path, tuple[record_store.FileStamp, record_store.FileStamp]] = {}
+_LIST_PROJECTION_VERSION = 3
+_projection_rejections: dict[Path, tuple[record_store.FileStamp, record_store.FileStamp, str]] = {}
 
 
 def _projection_path(folder: Path, identity: str) -> Path:
-    return folder.with_name(f".{folder.name}-projection") / f"{identity}.json"
+    return folder.with_name(f".{folder.name}-projection") / f"{identity}.json.z"
 
 
-def _read_list_projection(store: record_store.NumberedRecords, path: Path, allowance_stamp: record_store.FileStamp) -> (
-        ListProjection | InvalidListRevision | UnindexedListRevision):
+def _read_list_projection(store: record_store.NumberedRecords, path: Path, allowance_stamp: record_store.FileStamp,
+                          zone: str) -> tuple[ListProjection | InvalidListRevision | UnindexedListRevision, bool]:
     stamp = record_store.file_stamp(path)
     if stamp == record_store.MISSING_STAMP or not stat.S_ISREG(stamp[0]):
-        return InvalidListRevision.REJECTED
-    if _projection_rejections.get(path) == (stamp, allowance_stamp):
-        return InvalidListRevision.REJECTED
-    try:
-        return _load_list_projection(store.owner, path, stamp, allowance_stamp)
-    except (OSError, ValueError, KeyError, TypeError, RecursionError):
-        return UnindexedListRevision.MISSING
-
-
-@lru_cache(maxsize=8192)
-def _load_list_projection(keeper: staff.StaffId, path: Path, stamp: record_store.FileStamp,
-                          allowance_stamp: record_store.FileStamp) -> ListProjection:
+        return InvalidListRevision.REJECTED, False
+    if _projection_rejections.get(path) == (stamp, allowance_stamp, zone):
+        return InvalidListRevision.REJECTED, False
     entry = _projection_path(path.parent, path.stem)
-    data = cast(_SavedListProjection, json.loads(entry.read_bytes()))
-    if (data["version"] != _LIST_PROJECTION_VERSION or tuple(data["stamp"]) != stamp
-            or tuple(data["allowance_stamp"]) not in (record_store.MISSING_STAMP, allowance_stamp)):
-        raise ValueError("List projection revision changed")
+    try:
+        # Record the index read even when the decoded row is in memory.
+        with entry.open("rb") as stream:
+            index_stamp = record_store.stat_stamp(os.fstat(stream.fileno()))
+            data = _load_list_projection(store, path, index_stamp, stream)
+        pending = (tuple(data.stamp) != stamp
+                   or tuple(data.allowance_stamp) not in (record_store.MISSING_STAMP, allowance_stamp))
+        if data.zone != zone:
+            return UnindexedListRevision.MISSING, True
+        return data.row, pending
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, zlib.error):
+        kept = _decoded_projections.get(path)
+        if kept is not None and kept[1].zone == zone and kept[1].row.summary.keeper == store.owner:
+            return kept[1].row, True
+        return UnindexedListRevision.MISSING, True
+
+
+@dataclass(frozen=True)
+class ValidatedListProjection:
+    row: ListProjection
+    stamp: record_store.FileStamp
+    allowance_stamp: record_store.FileStamp
+    zone: str
+
+
+_decoded_projections: dict[Path, tuple[record_store.FileStamp, ValidatedListProjection]] = {}
+
+
+def _load_list_projection(store: record_store.NumberedRecords, path: Path,
+                          index_stamp: record_store.FileStamp, stream: BinaryIO) -> ValidatedListProjection:
+    kept = _decoded_projections.get(path)
+    if kept is not None and kept[0] == index_stamp and kept[1].row.summary.keeper == store.owner:
+        return kept[1]
+    data = cast(_SavedListProjection, json.loads(zlib.decompress(stream.read())))
+    if data["version"] != _LIST_PROJECTION_VERSION:
+        raise ValueError("List projection version changed")
+    keeper = store.owner
     fields = data["fields"]
     owner = fields["owner"]
     summary = ListSummary(
@@ -3754,7 +3814,28 @@ def _load_list_projection(keeper: staff.StaffId, path: Path, stamp: record_store
     tags = tuple(tag.text for tag in _read_tags(cast(object, json.loads(fields["tags"]))))
     related = _related(cast(object, json.loads(fields["related_to"])))
     closed = data["closed"]
-    return ListProjection(summary, related, sources, tags, closed if closed is not None else NoClosedRow.OPEN)
+    projected = _studio_display_item(store, data)
+    row = ListProjection(summary, related, sources, tags, closed if closed is not None else NoClosedRow.OPEN,
+                         StudioRow(projected, data["studio_facts"]))
+    saved = ValidatedListProjection(row, data["stamp"], data["allowance_stamp"], data["zone"])
+    if len(_decoded_projections) >= 8192:
+        _ = _decoded_projections.pop(next(iter(_decoded_projections)), None)
+    _decoded_projections[path] = index_stamp, saved
+    return saved
+
+
+def _studio_display_item(store: record_store.NumberedRecords, data: _SavedListProjection) -> ListItem:
+    fields = {**data["fields"], **data["studio_fields"]}
+    fields.update(next_step_length=str(len(data["studio_next_step"])), latest_status_length="0",
+                  evidence_length="0", done_when_length="0")
+    body = (_NEXT_STEP_SECTION + data["studio_next_step"] + record_store.section("Latest status")
+            + record_store.section("Evidence") + record_store.section("Done when") + record_store.section("Log"))
+    exchanges = list_exchange.decode(fields.get("filed_exchanges", "[]"))
+    origin = _read_native_question(fields, exchanges) if "question_source_key" in fields else NoQuestionItem.ORDINARY
+    return _decode_item(store, fields, body, exchanges, origin,
+                        keyless_kind=QuestionItemKind(fields["question_kind"])
+                        if "question_kind" in fields and "question_source_key" not in fields else NoQuestionItem.ORDINARY)
+
 
 
 def _projection_news(item: ListItem, replies: Mapping[UnreadAnswerId, datetime]) -> Timestamp:
@@ -3771,7 +3852,7 @@ def _projection_allowance_stamp() -> record_store.FileStamp:
 
 
 def _project_list_revision(store: record_store.NumberedRecords, path: Path,
-                           allowance_stamp: record_store.FileStamp) -> None:
+                           allowance_stamp: record_store.FileStamp, zone: str) -> None:
     if not stat.S_ISREG(record_store.file_stamp(path)[0]):
         return
     allowance = _AllowanceRead()
@@ -3784,7 +3865,7 @@ def _project_list_revision(store: record_store.NumberedRecords, path: Path,
             fields, body = store.parse_text(path.stem, text)
             item = _read_item(store, path.stem, fields, body, allowance=allowance)
         except (ValueError, RecursionError):
-            _projection_rejections[path] = (stamp, allowance_stamp)
+            _projection_rejections[path] = (stamp, allowance_stamp, zone)
             return
         if record_store.stat_stamp(os.fstat(stream.fileno())) != stamp:
             return
@@ -3806,54 +3887,109 @@ def _project_list_revision(store: record_store.NumberedRecords, path: Path,
                 isinstance(source.answerer, list_exchange.RecordedAnswerer),
                 source.answered.isoformat() if isinstance(source.answered, datetime) else "")
                for target, source in new_item_sources(store.owner, item)]
-    closed: ClosedRowDisplay | None = None
-    if item.state is ItemState.CLOSED:
-        project_closed = cast(Callable[[staff.StaffId, ListItem, str], ClosedRowDisplay],
-                              import_module("scripts.review_links.list_page").project_closed_row)
-        closed = project_closed(store.owner, item, hashlib.sha256(text.encode()).hexdigest())
+    revision = hashlib.sha256(text.encode()).hexdigest()
+    project_studio = cast(Callable[[staff.StaffId, ListItem, str], tuple[StudioRowFacts, ClosedRowDisplay | None]],
+                         import_module("scripts.review_links.list_page").project_studio_row)
+    facts, closed = project_studio(store.owner, item, revision)
+    studio_fields = _studio_display_fields(item)
     data: _SavedListProjection = {
         "version": _LIST_PROJECTION_VERSION,
         "stamp": stamp,
         "allowance_stamp": allowance_stamp if allowance.read else record_store.MISSING_STAMP,
+        "zone": zone,
         "fields": projection,
         "has_unread_reply": bool(replies),
         "news_time": _time_text(_projection_news(item, replies)),
         "sources": sources,
         "closed": closed,
+        "studio_fields": studio_fields,
+        "studio_next_step": item.next_step if item.state is not ItemState.CLOSED or bool(replies) else "",
+        "studio_facts": facts,
     }
     entry = _projection_path(path.parent, path.stem)
     entry.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with exclusive(entry.parent / ".write.lock"):
         if (record_store.file_stamp(path) == stamp
-                and (not allowance.read or _projection_allowance_stamp() == allowance_stamp)):
-            write_locked_atomic(entry, json.dumps(data, ensure_ascii=False, separators=(",", ":")), mode=0o600)
+                and (not allowance.read or _projection_allowance_stamp() == allowance_stamp)
+                and user_zone().key == zone):
+            content = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
+            write_locked_atomic(entry, zlib.compress(content, level=1), mode=0o600)
             _ = _projection_rejections.pop(path, None)
 
 
-def _write_projected_list_item(store: record_store.NumberedRecords, identity: str,
-                               fields: Mapping[str, str], body: str) -> None:
-    store.write(identity, fields, body)
-    path = record_store.folder_identity(store.folder()) / f"{identity}.md"
+def _studio_display_fields(item: ListItem) -> dict[str, str]:
+    """Encode the fields needed to display a row and check its delivery."""
+    fields = {
+        "unit": "", "requested_by": item.requested_by, "opened": _time_text(item.opened), "updated": _time_text(item.updated),
+        "closed": _time_text(item.closed), "closing_words": "", "needs_me_sentence": item.needs_me_sentence,
+    }
+    if item.schedule is not NoSchedule.UNSET:
+        fields["schedule"] = json.dumps(_schedule_fields(item.schedule), ensure_ascii=False)
+    if unanswered := [question_record.stored(question) for question in item.questions if question.answer is None]:
+        fields["questions"] = json.dumps(unanswered, ensure_ascii=False)
+    if item.filed_exchanges:
+        exchanges = tuple(replace(exchange, question="-", answer=replace(exchange.answer, text="-")
+                                  if isinstance(exchange.answer, list_exchange.ExchangeAnswer) else exchange.answer)
+                          for exchange in item.filed_exchanges)
+        fields["filed_exchanges"] = list_exchange.encode(exchanges)
+    if isinstance(origin := item.native_question, NativeQuestionItem):
+        fields.update(question_kind=origin.kind.value, question_source_key=origin.source_key)
+    elif isinstance(kind := item.keyless_question_kind, QuestionItemKind):
+        fields["question_kind"] = kind.value
+    if asks := open_asks(item):
+        fields["asks"] = json.dumps([_stored_ask(replace(ask, what="-", why="-")) for ask in asks], ensure_ascii=False)
+    if isinstance(item.item_type, ItemType):
+        fields["item_type"] = item.item_type.value
+    if isinstance(report := item.report, ListReport):
+        fields["report"] = _stored_report(replace(report, words="-"))
+        if report.original_evidence_key:
+            fields["report_review_key"] = report.evidence_key
+    return fields
+
+
+def _publish_list_projection(store: record_store.NumberedRecords, path: Path) -> None:
     try:
-        _project_list_revision(store, path, _projection_allowance_stamp())
+        path = record_store.folder_identity(path.parent) / path.name
+        _project_list_revision(store, path, _projection_allowance_stamp(), user_zone().key)
     except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
         print(f"List projection {path}: {error}", file=sys.stderr)
 
 
-def _projected_list_folder(keeper: staff.StaffId, *, repair: bool = False) -> ListProjectionScan:
+def publish_list_replacements(paths: Iterable[Path]) -> None:
+    """Update projections after an atomic Review write replaces List files."""
+    for path in paths:
+        if path.parent.name != "list" or path.suffix != ".md":
+            continue
+        store = _store(staff.StaffId(path.parent.parent.name))
+        if store.valid_id(path.stem) and path.is_file():
+            _publish_list_projection(store, path)
+
+
+def _write_projected_list_item(store: record_store.NumberedRecords, identity: str,
+                               fields: Mapping[str, str], body: str) -> None:
+    try:
+        store.write(identity, fields, body)
+    finally:
+        _publish_list_projection(store, store.path(identity))
+
+
+def _projected_list_folder(keeper: staff.StaffId, *, repair: bool = False,
+                           sources: record_store.RecordReadFailures | None = None) -> ListProjectionScan:
     store = _store(keeper)
     folder = record_store.folder_identity(store.folder())
     rows: list[ListProjection] = []
     unindexed = unreadable = False
     allowance = _projection_allowance_stamp()
+    zone = user_zone().key
     for path in issues.source_paths(folder, "L*.md", sources=[]):
         if not store.valid_id(path.stem):
             continue
         try:
-            row = _read_list_projection(store, path, allowance)
-            if repair and row is UnindexedListRevision.MISSING:
-                _project_list_revision(store, path, allowance)
-                row = _read_list_projection(store, path, allowance)
+            row, pending = _read_list_projection(store, path, allowance, zone)
+            if repair and pending:
+                _project_list_revision(store, path, allowance, zone)
+                row, pending = _read_list_projection(store, path, allowance, zone)
+            unindexed |= pending
         except (OSError, ValueError, RecursionError) as error:
             unreadable = True
             print(f"List projection {path}: {error}", file=sys.stderr)
@@ -3865,23 +4001,49 @@ def _projected_list_folder(keeper: staff.StaffId, *, repair: bool = False) -> Li
                 unindexed = True
             case InvalidListRevision.REJECTED:
                 unreadable = True
+                if sources is not None:
+                    sources.unavailable.add(path)
     return ListProjectionScan(tuple(rows), unindexed, unreadable)
 
 
-def refresh_list_projections() -> None:
+def refresh_list_projections() -> ListProjectionScan:
     """Validate missing or changed List entries outside a page request."""
-    _ = _display_list_folders(lambda keeper: [_projected_list_folder(keeper, repair=True)])
+    return _scan_projections(repair=True)
 
 
-def list_projections(*, require_root: bool = False) -> ListProjectionScan:
-    """Read projections only when they match the current record revision."""
-    if require_root and not record_store.saved_path_exists(record_store.state_root()):
-        raise IncompleteListScan(f"{record_store.state_root()}: missing List root")
-    failures = record_store.RecordReadFailures()
-    folders = _display_list_folders(lambda keeper: [_projected_list_folder(keeper)], sources=failures)
+def _scan_projections(*, repair: bool = False, sources: record_store.RecordReadFailures | None = None,
+                      aliases: dict[Path, list[staff.StaffId]] | None = None) -> ListProjectionScan:
+    failures = record_store.RecordReadFailures() if sources is None else sources
+    folders = _display_list_folders(lambda keeper: [_projected_list_folder(keeper, repair=repair, sources=failures)],
+                                    sources=failures, aliases=aliases)
     return ListProjectionScan(tuple(row for folder in folders for row in folder.rows),
                               any(folder.unindexed for folder in folders),
                               bool(failures.unavailable) or any(folder.unreadable for folder in folders))
+
+
+def list_projections(*, require_root: bool = False, sources: record_store.RecordReadFailures | None = None,
+                     aliases: dict[Path, list[staff.StaffId]] | None = None) -> ListProjectionScan:
+    """Read published rows and mark revisions that still need validation."""
+    if require_root and not record_store.saved_path_exists(record_store.state_root()):
+        raise IncompleteListScan(f"{record_store.state_root()}: missing List root")
+    return _scan_projections(sources=sources, aliases=aliases)
+
+
+def list_record_keys() -> frozenset[str]:
+    """Check current List names without reading any records or projections."""
+    if not record_store.saved_path_exists(record_store.state_root()):
+        raise IncompleteListScan("The List folder is unavailable.")
+    failures = record_store.RecordReadFailures()
+
+    def keys(keeper: staff.StaffId) -> list[str]:
+        store = _store(keeper)
+        return [f"{keeper}/{path.stem}" for path in issues.source_paths(store.folder(), "L*.md", sources=[])
+                if store.valid_id(path.stem)]
+
+    current = _display_list_folders(keys, sources=failures)
+    if failures.unavailable:
+        raise IncompleteListScan("The List folder is unavailable.")
+    return frozenset(current)
 
 
 class HandoffIndexRow(TypedDict):
@@ -5586,7 +5748,7 @@ def _closing_staff_question(key: str, exchanges: tuple[list_exchange.FiledExchan
 
 def _save_linked_exchanges(store: record_store.NumberedRecords, item: ListItem, changed: ListItem) -> ListItem:
     if changed != item:
-        with record_store.keep_file_on_error(store.path(item.id)):
+        with _keep_list_projection_on_error(store, store.path(item.id)):
             _save(store, changed)
     else:
         sync_folder(store.folder())
@@ -5608,7 +5770,7 @@ def _save_new_exchanges(store: record_store.NumberedRecords, number: int, title:
     origin = NativeQuestionItem(kind, first.source_key) if isinstance(kind, QuestionItemKind) else kind
     item = _with_filed_exchanges(replace(item, unread_since=NoTimestamp.UNSET), exchanges, filing, origin,
                                  closing_source=closing_source)
-    with record_store.keep_file_on_error(store.path(item.id)):
+    with _keep_list_projection_on_error(store, store.path(item.id)):
         _save(store, item)
     return item
 
@@ -5648,7 +5810,7 @@ def convert_legacy_question_source(keeper: staff.StaffId, identity: str,
         if marks := _acknowledged_replies(row.item):
             fields["legacy_read_replies"] = _write_legacy_reply_marks(marks)
         _ = _read_item(store, identity, fields, body)
-        with record_store.keep_file_on_error(store.path(identity)):
+        with _keep_list_projection_on_error(store, store.path(identity)):
             _write_projected_list_item(store, identity, fields, body)
         return True
 
@@ -5659,7 +5821,7 @@ def migrate_question_item(keeper: staff.StaffId, identity: str, origin: NativeQu
         item = load(keeper, identity)
         changed = project_question_migration(item, submission_question=origin)
         if changed != item:
-            with record_store.keep_file_on_error(store.path(identity)):
+            with _keep_list_projection_on_error(store, store.path(identity)):
                 _save(store, changed)
 
 
@@ -8353,6 +8515,7 @@ def save_sequence_unlink(keeper: staff.StaffId, identity: str, request: PageRequ
                 for path in reversed(attempted):
                     try:
                         _ = copies[path].replace(path)
+                        _publish_list_projection(records, path)
                     except OSError:
                         failed.append(path.stem)
                 try:
@@ -9116,16 +9279,28 @@ def _assign_review_keys(store: record_store.NumberedRecords, identity: str, keys
         for keeper in sorted({row.keeper for row in displaced}):
             if list_folder_identity(keeper) != target_folder:
                 _ = changes.enter_context(_store(keeper).locked())
-        _ = changes.enter_context(record_store.keep_file_on_error(store.path(identity)))
+        _ = changes.enter_context(_keep_list_projection_on_error(store, store.path(identity)))
         for row in displaced:
-            path = _store(row.keeper).path(row.item.id)
-            _ = changes.enter_context(record_store.keep_file_on_error(path))
+            previous = _store(row.keeper)
+            path = previous.path(row.item.id)
+            _ = changes.enter_context(_keep_list_projection_on_error(previous, path))
             before = path.read_bytes().decode()
             remaining = _assigned_review_keys(row.item.reviews, row.item.id, assigned)
             updated = _replace_list_fields(before, issues.located_numbered_note(before),
                                            {"reviews": json.dumps(remaining, ensure_ascii=False)})
             write_bytes_atomic(path, updated.encode())
+            _publish_list_projection(previous, path)
         yield
+
+
+@contextmanager
+def _keep_list_projection_on_error(store: record_store.NumberedRecords, path: Path) -> Generator[None]:
+    try:
+        with record_store.keep_file_on_error(path):
+            yield
+    except Exception:
+        _publish_list_projection(store, path)
+        raise
 
 
 def _replace_list_fields(text: str, note: issues.LocatedNumberedNote, values: dict[str, str]) -> str:
@@ -10058,10 +10233,22 @@ def _update_log(item: ListItem, linked_changes: frozenset[str] = _NO_LINKED_CHAN
                                                        include_question_field_updates=include_question_field_updates)]
 
 
+def question_row_updates(item: ListItem) -> tuple[tuple[str, str], ...]:
+    """Name the visible log entries and the Change replies the row can omit."""
+    return tuple((entry.what.identity.source_key if isinstance(entry.what, ReturnedAnswer) else "",
+                  hashlib.sha256(json.dumps((entry.time.isoformat(), _unread_log_content(entry.what), entry.source),
+                                            ensure_ascii=False).encode()).hexdigest())
+                 for _, _, entry in _indexed_update_log(item, _NO_LINKED_CHANGES,
+                                                        include_question_field_updates=True))
+
+
+def question_row_revision(updates: Iterable[tuple[str, str]], linked_changes: frozenset[str]) -> str:
+    return hashlib.sha256("".join(digest for key, digest in updates if key not in linked_changes).encode()).hexdigest()
+
+
 def question_update_fingerprint(item: ListItem, linked_changes: frozenset[str]) -> str:
     """Find List updates that the open Question must show on request."""
-    text = json.dumps(_update_log(item, linked_changes, include_question_field_updates=True), ensure_ascii=False)
-    return hashlib.sha256(text.encode()).hexdigest()
+    return question_row_revision(question_row_updates(item), linked_changes)
 
 
 def unread_update(item: ListItem) -> UnreadUpdate | NoUnreadUpdate:

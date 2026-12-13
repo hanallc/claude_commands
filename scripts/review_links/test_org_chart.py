@@ -9,12 +9,13 @@ from collections import Counter
 from collections.abc import Buffer
 from contextlib import closing
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from http.client import HTTPConnection
 from pathlib import Path
 from typing import IO, cast, override
 from unittest.mock import patch
 from urllib.parse import urlencode
+from zoneinfo import ZoneInfo
 
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import list_exchange, staff, the_list
@@ -266,6 +267,7 @@ class OrgChartTests(ListPageFixture):
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(serve, "loaded_module_stamps", return_value={}),
               patch.object(studio_cache.StudioPageCache, "start"),
+              patch.object(serve.ReviewLinksServer, "refresh_list_projections"),
               started_review_server(("127.0.0.1", 0), root) as server):
             def request(path: str, *, body: str = "", legacy_refresh: bool = False, status: int = 200) -> bytes:
                 reads.clear()
@@ -285,6 +287,9 @@ class OrgChartTests(ListPageFixture):
             try:
                 signed_request = signed_token = ""
                 with patch.object(Path, "open", counted_open):
+                    first = request("/console/studio.html")
+                    self.assertIn(f'data-key="{MORTY.id}/{large.id}"'.encode(), first)
+                    self.assertNotIn(b"Long Question log.", first)
                     for person in ("", ALPHA.id):
                         with self.subTest(person=person):
                             html = request("/console/studio.html?org-chart=1&person=" + person)
@@ -310,22 +315,49 @@ class OrgChartTests(ListPageFixture):
                         self.assertIn(f'data-key="{MORTY.id}/{closed.id}"'.encode(), html)
                         self.assertNotIn(f'data-key="{MORTY.id}/{large.id}"'.encode(), html)
                     with self.subTest(route="incomplete delivered"):
-                        html = request(serve.LEGACY_DELIVERED_PATH, legacy_refresh=True, status=503)
+                        html = request(serve.LEGACY_DELIVERED_PATH, legacy_refresh=True)
                         self.assertNotIn(b"data-script-version", html)
                 _ = damaged_path.write_text(saved_damaged)
                 _ = empty_log_path.write_text(saved_log)
-                the_list.refresh_list_projections()
+                server.publish_list_projections()
                 with patch.object(Path, "open", counted_open):
                     html = request(serve.LEGACY_DELIVERED_PATH, legacy_refresh=True)
+                    self.assertIn(b"data-script-version", html)
                     self.assertIn(f'data-delivered-key="{MORTY.id}/{large.id}"'.encode(), html)
                     self.assertIn(f'data-delivered-key="{MORTY.id}/{closed.id}"'.encode(), html)
+                # Add a valid record without a projection to model a write from an older worker.
+                added = self.item("A valid record awaiting its projection", ALPHA)
+                entry = folder.with_name(".list-projection") / f"{added.id}.json.z"
+                entry.unlink()
+                guarded.add(folder / f"{added.id}.md")
+                with (patch.object(server, "news_items", console.NewsItemCache(root)),
+                      patch.object(Path, "open", counted_open)):
+                    html = request(serve.LEGACY_DELIVERED_PATH, legacy_refresh=True)
+                    self.assertIn(f'data-delivered-key="{MORTY.id}/{large.id}"'.encode(), html)
+                    self.assertNotIn(b"data-script-version", html)
+                    first = request("/console/studio.html")
+                    self.assertIn(f'data-key="{MORTY.id}/{large.id}"'.encode(), first)
+                    self.assertIn(b"List rows awaiting an index update", first)
+                    closed_rows = request("/console/studio.html?closed-rows=1")
+                    self.assertIn(b"data-closed-rows-pending", closed_rows)
+                    self.assertIn(f'data-key="{MORTY.id}/{closed.id}"'.encode(), closed_rows)
+                    previous = seen.read_bytes()
+                    _ = request("/console/news", body="open=studio")
+                    self.assertEqual(seen.read_bytes(), previous)
+                server.publish_list_projections()
+                with patch.object(Path, "open", counted_open):
+                    html = request(serve.LEGACY_DELIVERED_PATH, legacy_refresh=True)
+                    self.assertIn(b"data-script-version", html)
+                    self.assertIn(f'data-delivered-key="{MORTY.id}/{added.id}"'.encode(), html)
+                    first = request("/console/studio.html")
+                    self.assertIn(f'data-key="{MORTY.id}/{added.id}"'.encode(), first)
                 saved = question_path.read_text()
                 saved = re.sub(r'^state: "[^"]+"$', 'state: "Closed"', saved, count=1, flags=re.M)
                 saved = saved.replace('closed: ""', f'closed: "{NOW.isoformat()}"', 1)
                 saved = re.sub(r'^unread_since: "[^"]+"$', 'unread_since: ""', saved, count=1, flags=re.M)
                 saved = saved.replace('closing_words: ""', 'closing_words: "The checks passed."', 1)
                 _ = question_path.write_text(saved)
-                the_list.refresh_list_projections()
+                _ = the_list.refresh_list_projections()
                 with (patch.object(server, "news_items", console.NewsItemCache(root)),
                       patch.object(Path, "open", counted_open)):
                     _ = request("/console/news", body="open=studio")
@@ -346,6 +378,30 @@ class OrgChartTests(ListPageFixture):
         content = list_page.render_closed_rows(status.root)
         self.assertIn(f'data-key="{MORTY.id}/{item.id}"'.encode(), content)
         self.assertIn(b"sdlc/C1", content)
+
+    def test_moving_a_review_link_publishes_both_rows(self) -> None:
+        old = self.item("The original item", ALPHA)
+        new = self.item("The replacement item", ALPHA)
+        _ = the_list.link(MORTY.id, old.id, ("sdlc/C1",), source="nate")
+        _ = the_list.link(MORTY.id, new.id, ("sdlc/C1",), source="nate")
+        scan = the_list.list_projections()
+        rows = {row.summary.id: row.summary for row in scan.rows}
+        self.assertFalse(scan.unindexed)
+        self.assertEqual(rows[old.id].reviews, ())
+        self.assertEqual(rows[new.id].reviews, ("sdlc/C1",))
+
+    def test_a_zone_change_rebuilds_a_legacy_parking_deadline(self) -> None:
+        item = self.item("A date-only parking deadline", ALPHA)
+        path = the_list.folder(MORTY.id) / f"{item.id}.md"
+        data = path.read_text()
+        _ = path.write_text(data.replace('parked_until: ""', 'parked_until: "2026-12-13"', 1))
+        with patch.object(the_list, "user_zone", return_value=ZoneInfo("America/New_York")):
+            first = the_list.refresh_list_projections().rows[0].summary.parked_until
+        with patch.object(the_list, "user_zone", return_value=ZoneInfo("America/Los_Angeles")):
+            self.assertTrue(the_list.list_projections().unindexed)
+            second = the_list.refresh_list_projections().rows[0].summary.parked_until
+        assert isinstance(first, datetime) and isinstance(second, datetime)
+        self.assertEqual(second - first, timedelta(hours=3))
 
     def test_an_empty_queue_says_so(self) -> None:
         context = org_chart.QueueContext({}, staff_names.StaffNames(MEMBERS), MEMBERS, "", NOW)
