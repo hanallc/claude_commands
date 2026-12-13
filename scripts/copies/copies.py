@@ -3314,8 +3314,8 @@ def _remote_mirror_lock(host: str, path: Path) -> Generator[file_lock.LockResult
         yield state
 
 
-def remote_copies_command(action: str, mirror: RemoteFolderRegistration, *tail: str) -> str:
-    """Build the remote command with one mirror identity."""
+def remote_copies_command(action: str, mirror: RemoteFolderRegistration, *tail: str, local: bool = False) -> str:
+    """Build a command with one mirror identity."""
     if isinstance(mirror, RemoteFixedFolder) or not mirror.path.startswith("/"):
         mirror_word = quote_shell_path_parts(mirror.path)
     else:
@@ -3323,8 +3323,11 @@ def remote_copies_command(action: str, mirror: RemoteFolderRegistration, *tail: 
     arguments = ["--owner", mirror.owner]
     for option, value in (("--repository", mirror.repository.name), ("--session", mirror.session)):
         arguments.extend([f"{option}={value}"] if value.startswith("-") else [option, value])
-    return ("~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py "
-            + f"{shlex.quote(action)} --path {mirror_word} " + shlex.join([*arguments, *tail]))
+    launcher = "~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py"
+    if local:
+        script = Path(__file__).resolve()
+        launcher = shlex.join([str(script.parents[1] / "lib/py"), str(script)])
+    return f"{launcher} {shlex.quote(action)} --path {mirror_word} " + shlex.join([*arguments, *tail])
 
 
 def remote_rsync(source: Path, mirror: RemoteFolderRegistration, excludes: Path, options: list[str],
@@ -3801,32 +3804,36 @@ def request_mirror_removal(mirror: RemoteMirror, *, mode: MirrorRemovalMode,
     request = mirror.retirement if isinstance(retirement, OrdinaryCopyRemoval) else retirement
     allowance = load_config().git_timeout_seconds
     reserve = min(MIRROR_REMOVAL_REPLY_RESERVE_SECONDS, allowance / 2)
+    local = mirror.host in ("localhost", host_name())
+    launcher = ["sh", "-c"] if local else ["ssh", "-o", "BatchMode=yes", mirror.host]
     options = ["--host", mirror.host]
     if mode is MirrorRemovalMode.CHECK:
         options.append("--check")
     elif not isinstance(request, OrdinaryCopyRemoval):
         options.extend(["--cleanup-token", request.token, "--cleanup-machine", request.machine])
     command = (f"{MIRROR_REMOVAL_DEADLINE_ENV}={allowance - reserve} " +
-               remote_copies_command("mirror-remove", mirror, *options))
+               remote_copies_command("mirror-remove", mirror, *options, local=local))
     command += '; copies_status=$?; printf "\\nrc=%s\\n" "$copies_status"; exit "$copies_status"'
     try:
-        answer = mac_transport.run_mac_command(["ssh", "-o", "BatchMode=yes", mirror.host], command,
+        answer = mac_transport.run_mac_command(launcher, command,
             lambda argv: subprocess.run(argv, capture_output=True, timeout=allowance),
             marker=mac_transport.MacStatusMarker.RC)
     except subprocess.TimeoutExpired as error:
-        raise RemoteHostUnreachable(f"{mirror.host}:{mirror.path}: {error}") from error
+        failure = CopyError if local else RemoteHostUnreachable
+        raise failure(f"{mirror.host}:{mirror.path}: {error}") from error
     if isinstance(answer, mac_transport.MacCommandUnconfirmed):
-        failure = (RemoteHostUnreachable if answer.ssh_status == 255 and any(
+        failure = (RemoteHostUnreachable if not local and answer.ssh_status == 255 and any(
             text in answer.stderr.lower() for text in (
                 "ssh: connect to host ", "ssh: connect to address ", "ssh: could not resolve hostname ",
             )) else CopyError)
-        transport = subprocess.CompletedProcess(["ssh"], answer.ssh_status, answer.stdout, answer.stderr)
+        transport = subprocess.CompletedProcess(launcher, answer.ssh_status, answer.stdout, answer.stderr)
         detail = failure_detail(transport)
         if answer.ssh_status == 0:
-            detail = f"remote status is {answer.receipt.value}; {detail}"
+            label = "local" if local else "remote"
+            detail = f"{label} status is {answer.receipt.value}; {detail}"
         raise failure(f"{mirror.host}:{mirror.path}: {detail}")
     if answer.status != 0:
-        command_result = subprocess.CompletedProcess(["ssh"], answer.status, answer.output, answer.stderr)
+        command_result = subprocess.CompletedProcess(launcher, answer.status, answer.output, answer.stderr)
         raise CopyError(f"{mirror.host}:{mirror.path}: rc={answer.status}; {failure_detail(command_result)}")
 
 
@@ -3953,7 +3960,7 @@ def _require_unclaimed_mirror(tree: Path, canonical: Path, current: Path, raw: d
 
 @contextmanager
 def mirror_metadata_locks(tree: Path, *, parent: build_folders.AuthorizedRemovalParent | None = None,
-                          mode: MirrorRemovalMode = MirrorRemovalMode.REMOVE
+                          mode: MirrorRemovalMode = MirrorRemovalMode.REMOVE, mirror_host: str = ""
                           ) -> Generator[floor_claims.ClaimSnapshot]:
     """Read claims, then lock the record while the caller holds the mirror lease."""
     from scripts.mac_test import floor_claims
@@ -3963,7 +3970,8 @@ def mirror_metadata_locks(tree: Path, *, parent: build_folders.AuthorizedRemoval
         timeout = load_config().git_timeout_seconds
     else:
         timeout = max(0, deadline - time.monotonic())
-    claims = floor_claims.read_claims(timeout)
+    claims = (floor_claims.read_claims(timeout, mirror_host=mirror_host)
+              if mirror_host else floor_claims.read_claims(timeout))
     if deadline != worker_lifecycle.NO_LOCK_DEADLINE and "*" in claims.repositories:
         raise CopyError(f"{tree}: busy; claim evidence unavailable")
     location = floor_claims.record_lock_path(tree)
@@ -4245,7 +4253,7 @@ def remove_leased_mirror(tree: Path, args: CopyArguments) -> int:
             tree, parent, enclosing.path / outer_name, removing=True, mode=mode))
         lease = (probe_mirror_removal(tree, parent, enclosing, outer_name) if mode is MirrorRemovalMode.CHECK
                  else _hold_checked_mirror_lease(tree, parent, enclosing, outer_name))
-        with lease, mirror_metadata_locks(tree, parent=parent, mode=mode) as claims:
+        with lease, mirror_metadata_locks(tree, parent=parent, mode=mode, mirror_host=args.host) as claims:
             check_mirror_removal(tree, parent)
             if args.cleanup_token or args.cleanup_machine:
                 from scripts.production import staff
