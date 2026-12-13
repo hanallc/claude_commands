@@ -1016,6 +1016,11 @@ When rows for one account are next to each other, the first row shows the accoun
 When sorting separates those rows, the account details appear at the start of each group.
 An account without a role has an empty role cell.
 The page uses the remaining quota from the displayed weekly reading.
+The readings writer saves `readings.page-history-v1` for the Accounts page.
+The snapshot keeps the forecast windows and the readings needed at their boundaries.
+The page checks the log metadata and uses only the snapshot when it matches and covers the requested window.
+If the snapshot is missing, stale, or unreadable, the page uses its current readings without saved history.
+The next readings write rebuilds the snapshot.
 The key `rate.lookback_minutes` in `config/accounts.conf` sets the lookback to 60 minutes by default.
 The page measures from the start of the lookback or the latest role move in the lookback.
 The rate includes valid spans before and after a weekly reset.

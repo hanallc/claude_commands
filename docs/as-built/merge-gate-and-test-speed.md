@@ -282,7 +282,15 @@ User data contains the download links instead of the program or module paths.
 Production and trial use curl with signed HTTPS links for every box transfer.
 The box installs basedpyright for a nightly or types-only request that names `type_dirs`.
 If a remote result lacks the nightly type check, the gate queues a types-only run under the default placement rule.
+A resumed nightly uses the follow-up placement only for that type check.
+The gate saves the completed test result before the AWS wait and combines it with the type result after resume.
 A cloud result that reports a time limit ends the gate before it queues a type check.
+
+The AWS controller wait uses `wait.sh` under the original gate PID.
+The gate records its operation and checkout lock descriptors so they stay open during the wait.
+When a gate owns an AWS placement, it saves the original queue request beside the assignment.
+After resume, an AWS decline can use that request to obtain a replacement assignment.
+Fast Track keeps its import list in the gate environment across the wait.
 
 The route tries all public zones at `m7a.8xlarge`, then all zones at `m7a.4xlarge`.
 Both sizes use one-time Spot with termination on interruption and shutdown.
@@ -846,7 +854,8 @@ A live selection that read the record age prints `read records: newest full run 
 It prints module names when ten or fewer modules are selected.
 A full run prints `full suite: <reason>` and repeats the reason in the final `Gate tests:` summary.
 An untouched suite prints `skipped (not affected)`.
-A selection of zero modules passes.
+A certified selection of zero modules exits with status 0 and shows `NO TESTS`.
+The gate records `no-tests` and writes no pass for the tree.
 Affected passes record `kind: affected` and never replace the full base.
 Types, admission, isolated reruns, and later checks on the merge keep their existing behavior.
 
@@ -1224,7 +1233,7 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   CPU totals include all attempts, retries, hold restarts, and timeout kills.
   An empty run shows `(none)` and zero.
   `GateRun.passed` requires successful job exits and real, reused, or certified work.
-  A certified empty selection can pass.
+  An affected run with a certified empty selection records `no-tests` and writes no pass for the tree.
 
 **`--tests-only`** runs all modules through `run_suites` on `--repo`, with pass recording and reuse.
 It changes no Git refs or files.

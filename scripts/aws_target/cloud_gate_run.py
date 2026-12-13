@@ -17,12 +17,13 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
 from threading import Lock
 import time
-from typing import BinaryIO, Literal, TextIO, cast, override
+from typing import BinaryIO, Literal, TextIO, cast, get_args, override
 from uuid import uuid4
 
 from scripts.aws_target import gate_box, gate_dispatch, gate_source, key_refusal, ledger
@@ -36,7 +37,8 @@ from scripts.aws_target.gate_pin import BOX_TYPE_PIN, REGION_PIN
 from scripts.build_queue import (admission_client, admission_protocol as wire, execution_identity, placement,
     progress_profile, queue_place, snapshot_codec)
 from scripts.build_queue.admission_wire import CloudGroup, NoCloudGroup, NO_CLOUD_GROUP
-from scripts.lib import cancellation, git_index, process_stop
+from scripts.copies import caller_env
+from scripts.lib import cancellation, file_lock, git_index, process_stop, waits
 from scripts.lib.build_steps import GATE_MACHINE_FAILURE_STATUS
 from scripts.build_targets import target_config
 from scripts.buildlog import store
@@ -176,7 +178,8 @@ def cloud_reservation(repo: Path, sidecar: Path, work: gate.SuiteMode | StepJob,
         return replace(request, place=wire.CloudPlace('aws', group), identity=replace(request.identity, job=job), run=run)
     with ExitStack() as held_slot:
         try:
-            held = held_slot.enter_context(queue_place.held_reservation(queue_place.RefreshedRequest(refresh)))
+            held = held_slot.enter_context(queue_place.held_reservation(queue_place.RefreshedRequest(refresh),
+                                                                        resume_key=str(Path(sidecar).resolve())))
         except queue_place.QueuePlaceRefused as error:
             raise GateRefused(str(error)) from error
         reservation = CloudReservation(sidecar)
@@ -1156,6 +1159,8 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
     resumed_part = previous if deadline_part and same_request else {}
     book = ledger.CostLedger(directory)
     folder = root / ledger.text(previous, 'attempt') if same_request else root / uuid4().hex
+    if same_request:
+        finish_resumed_controller(folder)
     result_path = folder / 'outcome.json'
     try:
         saved_result = gate_availability.read(result_path) if result_path.exists() else {}
@@ -1336,7 +1341,7 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
                 if isinstance(dispatch, AssignedCloudGate):
                     dispatch.journal.register(dispatch.binding.claim, dispatch.holder, folder)
                 submit = partial(run_gate_controller, unit=gate_unit(folder), folder=folder,
-                                 stop_timeout=stop_timeout, service=service, dispatch=dispatch)
+                                 stop_timeout=stop_timeout, service=service, dispatch=dispatch, resume_after_wait=True)
                 outcome = run_service(repo, folder, request, command, submit, book, dispatch=dispatch)
                 if isinstance(outcome, CloudCompleted):
                     reservation.status = int(not outcome.run.passed)
@@ -1403,7 +1408,10 @@ def service_command(module: str, arguments: Sequence[str], unit: str) -> list[st
 
 def run_gate_controller(command: Sequence[str], unit: str, folder: Path, stop_timeout: float,
                         service: Callable[[Sequence[str]], int], *,
-                        dispatch: AssignedCloudGate | cloud_gate.UnassignedCloudGate = cloud_gate.UNASSIGNED_CLOUD_GATE) -> int:
+                        dispatch: AssignedCloudGate | cloud_gate.UnassignedCloudGate = cloud_gate.UNASSIGNED_CLOUD_GATE,
+                        resume_after_wait: bool = False) -> int:
+    """Submit the controller unit. With resume_after_wait, the gate waits in wait.sh and runs again at the end."""
+
     @contextmanager
     def registration() -> Generator[None]:
         if isinstance(dispatch, AssignedCloudGate):
@@ -1421,11 +1429,57 @@ def run_gate_controller(command: Sequence[str], unit: str, folder: Path, stop_ti
     def start(controller: process_stop.GateController) -> int:
         registration = [f'--setenv={process_stop.GATE_CONTROLLER_ENV}={controller.record}',
                         f'--description={controller.description}']
+        if resume_after_wait and service is run_user_service and '--wait' in command:
+            return wait_in_shell(controller, [*command[:2], *registration, *command[2:]], dispatch)
         return service([*command[:2], *registration, *command[2:]])
 
     return process_stop.GateController.submit(unit, stop_timeout, folder, start, registration=registration())
 
 
+
+
+# The resumed gate already has its AWS launch permission; the queue answers a second request with "consumed".
+AUTHORIZED_ITEM_ENV = 'WAIT_AWS_AUTHORIZED_ITEM'
+
+
+def wait_in_shell(controller: process_stop.GateController, command: Sequence[str],
+                  dispatch: AssignedCloudGate | cloud_gate.UnassignedCloudGate) -> int:
+    """Start the controller unit, then replace this gate with wait.sh until the unit ends.
+
+    No python process stays alive during the wait. The pid and its start time stay the same, so the queue,
+    the claim and the journal still name a live holder. The held lock descriptors stay open. At the end,
+    wait.sh runs this gate command again, and run_cloud_request finishes the submission from its saved files.
+    """
+    log = controller.record.with_suffix('.log')
+    output = [f'--property=StandardOutput=append:{log}', f'--property=StandardError=append:{log}']
+    launch = ['--no-block' if part == '--wait' else part for part in command[2:] if part != '--pipe']
+    status = run_user_service([*command[:2], *output, *launch])
+    if status:
+        return status
+    environment = {**os.environ, 'XDG_RUNTIME_DIR': process_stop.user_systemd_environment()['XDG_RUNTIME_DIR'],
+                   waits.WAIT_RESUME_ENV: str(controller.record), file_lock.HELD_FDS_ENV: file_lock.held_fds_value(),
+                   queue_place.HELD_GRANTS_ENV: queue_place.held_grants_value(), **caller_env.renew_prepared_gate_handoff()}
+    if isinstance(dispatch, AssignedCloudGate):
+        environment[AUTHORIZED_ITEM_ENV] = json.dumps(dispatch.item.payload())
+    waits.exec_wait(['--interval', f'{waits.read(waits.WaitSize.FAST).seconds:g}', '--unit', controller.unit,
+                     '--follow', str(log), '--on-stop', shlex.join(['systemctl', '--user', 'stop', controller.unit])],
+                    [sys.executable, *sys.orig_argv[1:]], environment)
+
+
+def finish_resumed_controller(folder: Path) -> None:
+    """Finish the submission of folder when this gate is the resume of a wait in wait.sh."""
+    record = os.environ.get(waits.WAIT_RESUME_ENV, '')
+    if not record or Path(record).parent != folder.resolve():
+        return
+    end = os.environ.pop(waits.WAIT_END_ENV, '')
+    del os.environ[waits.WAIT_RESUME_ENV]
+    try:
+        process_stop.GateController.resume(Path(record))
+    except (process_stop.GateControllerRegistrationFailed, process_stop.GateControllerStopFailed) as error:
+        print(str(error), file=sys.stderr, flush=True)
+    status = waits.stop_status(end)
+    if status is not None:
+        raise SystemExit(status)
 
 
 def booking_terminated(folder: Path, book: ledger.CostLedger) -> bool:
@@ -1559,6 +1613,14 @@ def begin_assigned_gate(assignment: placement.PlacementAssignment) -> AssignedCl
 
 def authorize_assigned_gate(assignment: placement.PlacementAssignment, dispatch: AssignedCloudGate) -> None:
     claim = dispatch.binding.claim
+    authorized = os.environ.pop(AUTHORIZED_ITEM_ENV, None)
+    if authorized is not None and os.environ.get(waits.WAIT_RESUME_ENV):
+        payload = cast(dict[str, str], json.loads(authorized))
+        source = payload['source']
+        if source not in get_args(admission_records.ItemSource):
+            raise gate.AwsGateTookNoRun(f'The resumed AWS gate has an invalid List item source: {source}')
+        dispatch.item = admission_records.ItemRecord(payload['item'], cast(admission_records.ItemSource, source))
+        return
     try:
         authorization = admission_client.consume_permission(
             wire.ConsumePermission(admission_client.request_id(), assignment, claim, dispatch.holder))

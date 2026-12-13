@@ -570,23 +570,43 @@ document.querySelector('[data-refusal-answer="Keep it"]').click();
 const done=arguments[0], card=document.querySelector('.for-you-refusal');
 const status=document.querySelector('[data-for-you-answer-sent]');
 const fetchPage=window.fetch.bind(window);
-let held=false;
+let held=false,partial=false,kept=false,wordsSaved=false;
 window.fetch=async(url,options)=>{
  const response=await fetchPage(url,options);
  if(options?.method==='POST' && response.headers.get('X-Send-Hold')==='held') held=true;
+ if(typeof url==='string' && url.startsWith('/send-hold/') && response.ok &&
+    response.headers.get('X-Send-Hold')!=='pending'){
+  wordsSaved=(await response.clone().json()).words_saved===true;
+ }
+ if(held && !partial && url===location.pathname && response.ok){
+  const page=await response.clone().text();
+  if(!page.includes('class="for-you-refusal"')){
+   partial=true;
+   setTimeout(()=>{
+    kept=card.isConnected && status.hidden;
+    document.dispatchEvent(new Event('visibilitychange'));
+   });
+   return new Response(page.replace(' data-refusal-read-complete',''));
+  }
+ }
  return response;
 };
 const observer=new MutationObserver(()=>{
  if(!status.hidden) finish();
 });
 const timer=setTimeout(finish,19000);
-function finish(){clearTimeout(timer);observer.disconnect();done({held,status:status.hidden ? null : status.textContent});}
+function finish(){
+ clearTimeout(timer);observer.disconnect();
+ done({held,partial,kept,wordsSaved,status:status.hidden ? null : status.textContent});
+}
 observer.observe(status,{attributes:true});
 card.querySelector('[data-refusal-answer="Keep it"]').click();
 """
                 result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
                                                                 {"args": [], "script": probe}))
-                self.assertEqual(result["value"], {"held": True, "status": "Answer sent."})
+                self.assertEqual(result["value"], {
+                    "held": True, "partial": True, "kept": True, "wordsSaved": True, "status": "Answer sent.",
+                })
         send.assert_called_once()
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the delivery status test.")
@@ -605,31 +625,31 @@ card.querySelector('[data-refusal-answer="Keep it"]').click();
             with browser.single_origin_page(url, 1440, 900, dark=True, reduced_motion=True):
                 browser.wait_for_load(url)
                 probe = r"""
-const done=arguments[0], cards=document.querySelector('[data-for-you-cards]');
+const send=arguments[0],done=arguments[1],cards=document.querySelector('[data-for-you-cards]');
 const snapshot=()=>{
  const card=cards.querySelector('[data-action^="question/"]');
  return {status:card?.querySelector('[data-refusal-status]')?.textContent,
   disabled:card?.querySelector('[data-refusal-answer="Keep it"]').disabled,count:cards.dataset.count};
 };
 const timer=setTimeout(finish,10000);
-const observer=new MutationObserver(()=>{
- if(snapshot().status?.includes('Delivery failed')) finish();
-});
+const observer=new MutationObserver(check);
+function check(){if(snapshot().status?.includes('Delivery failed:')) finish();}
 function finish(){clearTimeout(timer);observer.disconnect();done(snapshot());}
 observer.observe(cards,{attributes:true,childList:true,subtree:true});
-cards.querySelector('[data-refusal-answer="Keep it"]').click();
+if(send) cards.querySelector('[data-refusal-answer="Keep it"]').click();
+check();
 """
                 result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
-                                                                {"args": [], "script": probe}))
+                                                                {"args": [True], "script": probe}))
                 self.assertEqual(result["value"], {
                     "status": "Answer saved. Delivery failed: The owner is offline.",
                     "disabled": True, "count": "1",
                 })
                 _ = browser.command("WebDriver:Navigate", {"url": url})
                 browser.wait_for_load(url)
-                self.assertEqual(browser.script(
-                    "return document.querySelector('[data-refusal-status]')?.textContent ?? null;", []),
-                    "Answer saved. Delivery failed: The owner is offline.")
+                reloaded = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
+                                                                  {"args": [False], "script": probe}))
+                self.assertEqual(reloaded["value"], result["value"])
                 send.side_effect = None
                 send.return_value = "sent"
                 change_page.recover_deferred_questions(cast(change_page.DeliveryStatus, defer.call_args.args[0]))

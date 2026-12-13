@@ -108,7 +108,6 @@ from scripts.test_times.gate_record import NoGateTimeLimit
 
 def current_gate_placement(mode, gate_job, *, source):
     assert source == Path(os.environ["BUILDLOG_PREPARED_COPY"])
-    assert FAST_TRACK_IMPORTS not in os.environ
     placed = admission_wire.read_assignment(Path(os.environ["BUILDLOG_PLACEMENT_FILE"]))
     assert placed.assignment.episode == os.environ["BUILDLOG_PLACEMENT_EPISODE"]
     return placed
@@ -119,6 +118,7 @@ def run_guest(repo, *, assignment, selected, mode, module_time_limit_s, **option
     control = Path(os.environ["FAST_TRACK_TEST_CONTROL"])
     request = cloud_gate_run.prepare_request(repo, control / "aws-request",
                                          mode, module_time_limit_s, selected=selected)
+    assert request.get("imports", []) == json.loads(os.environ.get(FAST_TRACK_IMPORTS, "[]"))
     with Path(os.environ["FAST_TRACK_TEST_EVENTS"]).open("a") as output:
         output.write(json.dumps({"kind": "gate", "cwd": str(repo),
                                  "modules": [name.removeprefix("scripts/") for name in request["modules"]],
