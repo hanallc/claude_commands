@@ -5,7 +5,7 @@ import hashlib
 import json
 import re
 import sys
-from collections.abc import Generator, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
@@ -202,10 +202,12 @@ class RefusalAnswerIndexMaintenance:
         (self.root / SCANNED).unlink(missing_ok=True)
         self._refresh("migration")
 
-    def _discover_deliveries(self, operation: str) -> bool:
+    def _discover_deliveries(self, operation: str, stopping: Callable[[], bool]) -> bool:
         examined: dict[Path, ExaminedDelivery] = {}
         recorded = True
         for path in issues.source_paths(self.root, change_routing.DELIVERY_PREFIX + "*", sources=[]):
+            if stopping():
+                return False
             try:
                 if _repair_receipt(path).is_file():
                     continue
@@ -224,17 +226,21 @@ class RefusalAnswerIndexMaintenance:
         self._examined = examined
         return recorded
 
-    def _retry_writes(self) -> None:
+    def _retry_writes(self, stopping: Callable[[], bool]) -> None:
         for receipt in issues.source_paths(self.root / REPAIRS, change_routing.DELIVERY_PREFIX + "*", sources=[]):
+            if stopping():
+                return
             path = self.root / receipt.name
             try:
                 self._examined[path] = _reconcile(path, clear_receipt=True)
             except (OSError, ValueError, RecursionError) as error:
                 print(f"review-links refusal answer index repair {receipt.name}: {error}", file=sys.stderr)
 
-    def _repair_stale_entries(self) -> bool:
+    def _repair_stale_entries(self, stopping: Callable[[], bool]) -> bool:
         recorded = True
         for entry in (self.root / FOLDER).glob("*/*"):
+            if stopping():
+                return False
             if not _entry_name(entry):
                 continue
             path = self.root / (change_routing.DELIVERY_PREFIX + entry.name)
@@ -250,18 +256,23 @@ class RefusalAnswerIndexMaintenance:
                     recorded = _queue_repair(path) and recorded
         return recorded
 
-    def _refresh(self, operation: str) -> None:
-        discovered = self._discover_deliveries(operation)
-        repaired = self._repair_stale_entries()
+    def _refresh(self, operation: str, stopping: Callable[[], bool] = lambda: False) -> None:
+        if stopping():
+            return
+        discovered = self._discover_deliveries(operation, stopping)
+        if stopping():
+            return
+        repaired = self._repair_stale_entries(stopping)
         scanned = self.root / SCANNED
-        if discovered and repaired and not scanned.is_file():
+        if discovered and repaired and not stopping() and not scanned.is_file():
             _ = atomic_file.create_text_atomic(scanned, "")
 
-    def maintain(self) -> None:
+    def maintain(self, *, stopping: Callable[[], bool] = lambda: False) -> None:
         """Compare file metadata and read only new, changed, or damaged records."""
         try:
-            self._retry_writes()
-            self._refresh("discovery")
+            if not stopping():
+                self._retry_writes(stopping)
+                self._refresh("discovery", stopping)
         except OSError as error:
             print(f"review-links refusal answer index maintenance: {error}", file=sys.stderr)
 

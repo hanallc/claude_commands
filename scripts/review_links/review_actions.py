@@ -1177,7 +1177,7 @@ def claim_saved_assignee_copy(delivery: change_page.MessageDelivery | change_pag
     return delivery
 
 
-def recover_interrupted_list_reports() -> None:
+def recover_interrupted_list_reports(*, stopping: Callable[[], bool] = lambda: False) -> None:
     """Complete native reports even when a delivery claim has no first-message marker."""
     pending = ([investigation.InvestigationPurpose.BUG_REPORT], [investigation.InvestigationPurpose.ENHANCEMENT],
                [investigation.InvestigationPurpose.TASK], [investigation.InvestigationPurpose.LIST_INVESTIGATION])
@@ -1187,12 +1187,16 @@ def recover_interrupted_list_reports() -> None:
         print(f"List report recovery: {error}", file=sys.stderr)
         return
     for owner in owners:
+        if stopping():
+            return
         try:
             paths = tuple(investigation.review_record_paths(owner, strict=True))
         except (OSError, ValueError) as error:
             print(f"List report recovery for {owner}: {error}", file=sys.stderr)
             continue
         for path in paths:
+            if stopping():
+                return
             try:
                 header = record_store.read_header(path, keys=frozenset(("purpose", "list_destination")), strict=True)
                 if header.get("purpose") not in pending or header.get("list_destination"):
@@ -1208,9 +1212,12 @@ def recover_interrupted_list_reports() -> None:
                 print(f"List report recovery {path}: {error}", file=sys.stderr)
 
 
-def recover_submission_deliveries(status: change_page.DeliveryStatus, review_path: str) -> None:
+def recover_submission_deliveries(status: change_page.DeliveryStatus, review_path: str, *,
+                                  stopping: Callable[[], bool] = lambda: False) -> None:
     """Claim the first messages that were interrupted before the claim saved."""
-    for pending in review_submissions.pending_initial_deliveries(status.root):
+    for pending in review_submissions.pending_initial_deliveries(status.root, stopping=stopping):
+        if stopping():
+            return
         try:
             page = pending.evidence_origin + review_path if pending.evidence_origin else ""
             with ExitStack() as claims:

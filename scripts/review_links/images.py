@@ -1486,17 +1486,23 @@ class FeedbackRetry:
 
 
 def recover_answers(root: Path, retries: dict[tuple[str, str], FeedbackRetry],
-                    maintenance: image_store.AnswerMaintenance | None = None) -> None:
+                    maintenance: image_store.AnswerMaintenance | None = None, *,
+                    stopping: Callable[[], bool] = lambda: False) -> None:
     """Send saved feedback through the same delivery path as a form."""
     directory = images_root(root)
-    if not directory.is_dir():
+    if stopping() or not directory.is_dir():
         return
-    scan = (maintenance if maintenance is not None else image_store.AnswerMaintenance()).refresh(directory)
+    scan = (maintenance if maintenance is not None else image_store.AnswerMaintenance()).refresh(
+        directory, stopping=stopping)
+    if stopping():
+        return
     attempts = {(identity, key) for identity, keys in scan.retry_keys.items() for key in keys}
     for address in retries.keys() - attempts:
         if address[0] not in scan.saved_ids or address[0] in scan.retry_keys:
             del retries[address]
     for identity, key in sorted(attempts):
+        if stopping():
+            return
         address = (identity, key)
         previous = retries.get(address)
         if previous is not None and monotonic() < previous.due:

@@ -1019,8 +1019,10 @@ def deliver_scheduled_notices(root: Path, draft_id: new_item_dialog.ScheduledDra
     review_submissions.deliver_list_notices(root, draft_id, _deliver_scheduled_notice)
 
 
-def recover_scheduled_notices(root: Path) -> None:
-    for draft_id in review_submissions.pending_scheduled_notices(root):
+def recover_scheduled_notices(root: Path, *, stopping: Callable[[], bool] = lambda: False) -> None:
+    for draft_id in review_submissions.pending_scheduled_notices(root, stopping=stopping):
+        if stopping():
+            return
         try:
             deliver_scheduled_notices(root, draft_id)
         except (OSError, ValueError) as error:

@@ -3992,7 +3992,10 @@ def _write_projected_list_item(store: record_store.NumberedRecords, identity: st
 
 def _projected_list_folder(keeper: staff.StaffId, *, repair: bool = False,
                            sources: record_store.RecordReadFailures | None = None,
-                           source_stamps: dict[Path, record_store.FileStamp] | None = None) -> ListProjectionScan:
+                           source_stamps: dict[Path, record_store.FileStamp] | None = None,
+                           stopping: Callable[[], bool] = lambda: False) -> ListProjectionScan:
+    if stopping():
+        return ListProjectionScan((), True, False)
     store = _store(keeper)
     folder = record_store.folder_identity(store.folder())
     rows: list[ListProjection] = []
@@ -4000,6 +4003,8 @@ def _projected_list_folder(keeper: staff.StaffId, *, repair: bool = False,
     allowance = _projection_allowance_stamp()
     zone = user_zone().key
     for path in issues.source_paths(folder, "L*.md", sources=[]):
+        if stopping():
+            return ListProjectionScan(tuple(rows), True, unreadable)
         if not store.valid_id(path.stem):
             continue
         try:
@@ -4027,17 +4032,19 @@ def _projected_list_folder(keeper: staff.StaffId, *, repair: bool = False,
     return ListProjectionScan(tuple(rows), unindexed, unreadable)
 
 
-def refresh_list_projections() -> ListProjectionScan:
+def refresh_list_projections(*, stopping: Callable[[], bool] = lambda: False) -> ListProjectionScan:
     """Validate missing or changed List entries outside a page request."""
-    return _scan_projections(repair=True)
+    return _scan_projections(repair=True, stopping=stopping)
 
 
 def _scan_projections(*, repair: bool = False, sources: record_store.RecordReadFailures | None = None,
                       aliases: dict[Path, list[staff.StaffId]] | None = None,
-                      source_stamps: dict[Path, record_store.FileStamp] | None = None) -> ListProjectionScan:
+                      source_stamps: dict[Path, record_store.FileStamp] | None = None,
+                      stopping: Callable[[], bool] = lambda: False) -> ListProjectionScan:
     failures = record_store.RecordReadFailures() if sources is None else sources
     folders = _display_list_folders(lambda keeper: [_projected_list_folder(
-                                        keeper, repair=repair, sources=failures, source_stamps=source_stamps)],
+                                        keeper, repair=repair, sources=failures, source_stamps=source_stamps,
+                                        stopping=stopping)],
                                     sources=failures, aliases=aliases)
     return ListProjectionScan(tuple(row for folder in folders for row in folder.rows),
                               any(folder.unindexed for folder in folders),

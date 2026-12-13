@@ -7526,7 +7526,9 @@ addEventListener('DOMContentLoaded', async () => {
                         with (patch.object(list_page, "recover_pending",
                                            side_effect=OSError("The List feedback store failed.")) as recover_list,
                               started_review_server(("127.0.0.1", 0), review_link.review_root()) as restarted):
-                            recover_list.assert_called_once_with(restarted.store_folder, send_notice=restarted.deliver_list_notice)
+                            recover_list.assert_called_once_with(
+                                restarted.store_folder, send_notice=restarted.deliver_list_notice,
+                                stopping=ANY)
                     retry.assert_called_once_with(*first.call_args.args)
                     self.assertEqual(retry.call_args.args[0], producer)
                 self.assertEqual(cast(dict[str, object], json.loads(receipt.read_text()))["confirmed"],
@@ -18534,9 +18536,10 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             sent.clear()
             recovered = threading.Event()
             recover = list_page.recover_pending
-            def recover_and_finish(ledger: Path, *, send_notice: Callable[[review_actions.ListFeedbackDelivery], object]) -> None:
+            def recover_and_finish(ledger: Path, *, send_notice: Callable[[review_actions.ListFeedbackDelivery], object],
+                                   stopping: Callable[[], bool]) -> None:
                 try:
-                    recover(ledger, send_notice=send_notice)
+                    recover(ledger, send_notice=send_notice, stopping=stopping)
                 finally:
                     recovered.set()
             with patch.object(list_page, "recover_pending", side_effect=recover_and_finish):
@@ -19071,9 +19074,10 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         """Start a second server that runs the Go and List Tell recoveries; return each send and its message."""
         recovered = threading.Event()
         recover = list_page.recover_pending
-        def recover_and_finish(ledger: Path, *, send_notice: Callable[[review_actions.ListFeedbackDelivery], object]) -> None:
+        def recover_and_finish(ledger: Path, *, send_notice: Callable[[review_actions.ListFeedbackDelivery], object],
+                               stopping: Callable[[], bool]) -> None:
             try:
-                recover(ledger, send_notice=send_notice)
+                recover(ledger, send_notice=send_notice, stopping=stopping)
             finally:
                 recovered.set()
         with (patch.object(change_page, "send_to_staff", side_effect=send) as delivery,
@@ -19204,9 +19208,10 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         finished = threading.Event()
         recover = list_page.recover_pending
 
-        def finish_recovery(ledger: Path, *, send_notice: Callable[[list_page.ListFeedbackDelivery], object]) -> None:
+        def finish_recovery(ledger: Path, *, send_notice: Callable[[list_page.ListFeedbackDelivery], object],
+                            stopping: Callable[[], bool]) -> None:
             try:
-                recover(ledger, send_notice=send_notice)
+                recover(ledger, send_notice=send_notice, stopping=stopping)
             finally:
                 finished.set()
 
@@ -19295,9 +19300,9 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         """Start a second server on the same root and return the recipients of its Go resend."""
         recovered = threading.Event()
         recover = list_page.recover_goes
-        def recover_and_finish(ledger: Path) -> None:
+        def recover_and_finish(ledger: Path, *, stopping: Callable[[], bool]) -> None:
             try:
-                recover(ledger)
+                recover(ledger, stopping=stopping)
             finally:
                 recovered.set()
         with (patch.object(change_page, "send_to_staff", side_effect=send) as delivery,
@@ -23834,9 +23839,10 @@ class ServerAddressHealthTests(unittest.TestCase):
         maintain = refusal_answer_index.RefusalAnswerIndexMaintenance.maintain
         close = serve.ReviewLinksServer.server_close
 
-        def hold_repair(index: refusal_answer_index.RefusalAnswerIndexMaintenance) -> None:
+        def hold_repair(index: refusal_answer_index.RefusalAnswerIndexMaintenance, *,
+                        stopping: Callable[[], bool] = lambda: False) -> None:
             if release.wait(TEST_HANG_GUARD_SECS):
-                maintain(index)
+                maintain(index, stopping=stopping)
 
         def close_with_pending_repair(server: serve.ReviewLinksServer) -> None:
             worker = server.refusal_index_recovery
@@ -23849,9 +23855,12 @@ class ServerAddressHealthTests(unittest.TestCase):
 
             try:
                 self.assertTrue(worker.is_alive(), "The refusal index repair must be active at shutdown.")
+                marker = server.root / refusal_answer_index.SCANNED
+                marker.unlink()
                 with patch.object(worker, "join", release_and_join):
                     close(server)
                 self.assertFalse(worker.is_alive(), "The refusal index repair outlived server_close.")
+                self.assertFalse(marker.exists(), "The refusal index repair recreated the scan marker.")
             finally:
                 release.set()
                 if worker.is_alive():
@@ -23863,6 +23872,29 @@ class ServerAddressHealthTests(unittest.TestCase):
             _ = serve.main(["--port", "0"])
         self.assertEqual(self.address_checks, [100.0, 160.0, 220.0])
         self.assertEqual(self.stderr.getvalue(), "")
+
+    def test_server_close_reports_a_worker_that_exceeds_the_join_timeout(self) -> None:
+        release = threading.Event()
+        worker = threading.Thread(target=release.wait, name="Stalled index repair", daemon=True)
+        join = worker.join
+
+        def join_with_bound(timeout: float | None = None) -> None:
+            self.assertEqual(timeout, 0)
+            join(timeout)
+
+        with started_review_server(("127.0.0.1", 0), review_link.review_root()) as server:
+            worker.start()
+            try:
+                with (patch.object(server, "_shutdown_timeout", 0),
+                      patch.object(server, "refusal_index_recovery", worker),
+                      patch.object(worker, "join", side_effect=join_with_bound)):
+                    server.server_close()
+                self.assertTrue(worker.is_alive())
+                self.assertEqual(self.stderr.getvalue(), "review-links shutdown timeout: Stalled index repair\n")
+                self.assertEqual(server.socket.fileno(), -1)
+            finally:
+                release.set()
+                join(TEST_HANG_GUARD_SECS)
 
 
 class ServerCodeHealthTests(unittest.TestCase):
@@ -24523,7 +24555,8 @@ class ReviewLinksConfigTests(unittest.TestCase):
         server.next_code_check = 400.0
         server.bound_address = "127.0.0.1"
         server.root = Path("unused")
-        with (patch.object(time, "monotonic", return_value=100.0) as elapsed,
+        with (patch.object(server, "_stopping", threading.Event(), create=True),
+              patch.object(time, "monotonic", return_value=100.0) as elapsed,
               patch.object(conf, "read", wraps=conf.read) as read,
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1") as address,
               patch.object(serve, "sweep_snapshots", return_value=0) as sweep):

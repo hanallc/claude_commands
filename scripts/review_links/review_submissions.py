@@ -1640,9 +1640,11 @@ class PendingInitialDelivery:
     evidence_origin: str
 
 
-def pending_initial_deliveries(root: Path) -> Iterator[PendingInitialDelivery]:
+def pending_initial_deliveries(root: Path, *, stopping: Callable[[], bool] = lambda: False) -> Iterator[PendingInitialDelivery]:
     """Read the first messages that have no durable claim yet."""
     for path in _attachment_root(root).glob("*/first-message.json"):
+        if stopping():
+            return
         try:
             fields = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
             kind = read_kind(fields["kind"])
@@ -2310,9 +2312,12 @@ def deliver_list_notices(root: Path, draft_id: new_item_dialog.ScheduledDraftId,
                 still_unrouted=lambda: True, instruction=f"Pass the notice on to {notice.recipient}.")
 
 
-def pending_scheduled_notices(root: Path) -> Iterator[new_item_dialog.ScheduledDraftId]:
+def pending_scheduled_notices(root: Path, *,
+                              stopping: Callable[[], bool] = lambda: False) -> Iterator[new_item_dialog.ScheduledDraftId]:
     """Find published Scheduled receipts after a restart."""
     for receipt in _attachment_root(root).glob("s1-*/receipt.json"):
+        if stopping():
+            return
         draft = receipt.parent.name
         if new_item_dialog.SCHEDULED_DRAFT_ID.fullmatch(draft) is not None:
             try:
@@ -3052,9 +3057,12 @@ def scoped_submission(scoped: ScopedSubmissionKey, *, members: staff.StaffSnapsh
         yield located
 
 
-def committed_page_captures() -> Iterator[tuple[ScopedSubmissionKey, new_item_dialog.DeferredCaptureIntent, bool]]:
+def committed_page_captures(*, stopping: Callable[[], bool] = lambda: False
+                            ) -> Iterator[tuple[ScopedSubmissionKey, new_item_dialog.DeferredCaptureIntent, bool]]:
     """Read capture intents from the native items named by receipt hints."""
     for folder in _attachment_root().glob("*"):
+        if stopping():
+            return
         if not folder.name.startswith(("r2-", "r4-", "r5-", "r6-")) or not folder.is_dir():
             continue
         try:
