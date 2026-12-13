@@ -527,6 +527,22 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.write_launches({"time": START + 60, "result": "launched"})
         self.assertIs(machine_watch.refused_credential(), machine_watch.USABLE)
 
+    def test_an_unchanged_journal_reuses_the_saved_evidence(self) -> None:
+        """A pass reads no journal or index byte when the journal has not changed since the saved read."""
+        from scripts.aws_target import ledger
+
+        refused = {"result": "refused", "error_code": "AuthFailure"}
+        self.write_launches({"time": START - 10 * HOUR, "result": "launched"}, {"time": START - 2 * HOUR, **refused})
+        log = target_config.ssh_target_state_directory("aws") / "cloud-gate-launches.jsonl"
+        os.utime(log, (START - 60, START - 60))
+        outage = machine_watch.Outage(machine_watch.Unusable("AWS could not authenticate the launch credentials."),
+                                      START - 2 * HOUR)
+        self.assertEqual(machine_watch.refused_credential(), outage)
+        with mock.patch.object(ledger, "GateSpendingReader", side_effect=AssertionError("journal read")):
+            self.assertEqual(machine_watch.refused_credential(), outage)
+        self.write_launches({"time": START + 60, "result": "launched"})
+        self.assertIs(machine_watch.refused_credential(), machine_watch.USABLE)
+
     def test_a_capacity_refusal_does_not_end_a_credential_refusal_run(self) -> None:
         """The watch reads the run as the AWS page does: a capacity refusal is part of the run."""
         refused = {"result": "refused", "error_code": "AuthFailure"}
