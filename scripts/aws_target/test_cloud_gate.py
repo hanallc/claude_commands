@@ -5124,13 +5124,13 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         proposal = ledger.gate_booking(cloud_gate.settings(), 'replacement', int(self.now), int(self.now) + 1200)
         reason = 'Cost files changed during the spending check'
         recheck = self.book.recheck_gate_booking
-        checked_tokens: list[str] = []
+        checks: list[tuple[bool, str]] = []
 
-        def conflict(settings_path: Path, booking_attempt: str, now: int) -> str:
+        def conflict(settings_path: Path, booking_attempt: str, now: int, *, final: bool = False) -> str:
             booking = self.book.read_gate_booking(booking_attempt)
             assert booking is not None
-            checked_tokens.append(booking.client_token)
-            if not booking.client_token:
+            checks.append((final, booking.client_token))
+            if not final:
                 return recheck(settings_path, booking_attempt, now)
             self.assertEqual(booking.client_token, attempt + '-0')
             self.assertIsInstance(booking.owner, ledger.GateWorkerOwner)
@@ -5143,8 +5143,9 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.assertEqual(worker.execute(self.folder, self.request, self.deployment),
                              {'status': 'fallback', 'reason': reason})
 
-        self.assertEqual(checked_tokens, ['', attempt + '-0', attempt + '-0'])
+        self.assertEqual(checks, [(False, ''), (True, attempt + '-0')])
         self.assertFalse(self.fake.launches)
+        self.assertFalse(any('run-instances' in command for command in self.fake.commands))
         self.assertNotIn('arguments', cloud_gate.read(self.folder / 'launch.json'))
         self.assertEqual(self.book.read_open_gate_evidence().gate_reservations, [])
         with closing(sqlite3.connect(staging / ledger.GATE_BOOKING_HISTORY_NAME)) as history:
