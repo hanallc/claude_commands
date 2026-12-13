@@ -23,6 +23,9 @@ Each row is for review only: `removal_guard` never removes a `pass_end` row.
 
 This procedure applies when nate or a showrunner gives the yes. A showrunner approves a written list of exact paths. Each path on the list must lose no work: it has no uncommitted change, and each commit in it is on main. A path that fails this check goes to nate for review.
 
+The unit that owns a path confirms its removal before the removal. The owner is the unit in the path, as in `/build/<repo>/<unit>/...`, or the unit of the worktree that made it.
+With no yes from the owning unit, the path stays.
+
 ## The five checks
 
 Do all five checks for each path. If one check fails, keep the folder and tell the showrunner.
