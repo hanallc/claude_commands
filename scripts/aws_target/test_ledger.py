@@ -1,7 +1,7 @@
 """Cost evidence must survive retries and refuse unsafe spending."""
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Iterator, MutableMapping, Sequence
+from collections.abc import Callable, Generator, MutableMapping, Sequence
 from contextlib import closing, contextmanager, redirect_stderr
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -36,6 +36,7 @@ from scripts.aws_target.ledger_test_support import (
 from scripts.buildlog import aws_costs, store
 from scripts.lib import atomic_file, conf, process_stop, user_zone
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, sync_folder, write_text_atomic
+from scripts.lib.file_lock import LockAvailability, probe_existing_exclusive
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message import send
 from scripts.production import duty_alert, staff
@@ -235,7 +236,7 @@ class LedgerTests(CostFixture):
             self.assertEqual(launch.check_launch_booking(self.settings, pending.attempt, now), 'monthly_limit')
         self.assertEqual(self.book.recheck_gate_booking(self.settings, pending.attempt, now), 'monthly_limit')
 
-    def test_compact_close_and_reserve_price_history_before_locking(self) -> None:
+    def test_compact_close_prices_history_under_both_locks(self) -> None:
         now = self.start + 86400 + 120
         self.inventory(self.start)
         self.observe(self.start, 'terminated')
@@ -251,18 +252,16 @@ class LedgerTests(CostFixture):
         book = ledger.CostLedger(staging)
         price = ledger.CostLedger.price_gates
 
-        def price_before_lock(target: ledger.CostLedger, state: ledger.LedgerEvidence,
+        def price_under_locks(target: ledger.CostLedger, state: ledger.LedgerEvidence,
                               readings: Sequence[ledger.ChargeRead], at: int, **_options: object) -> None:
-            with (staging / 'cost-ledger.lock').open('a') as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for name in ('cost-ledger.lock', ledger.LAUNCH_JOURNAL_LOCK):
+                self.assertIs(probe_existing_exclusive(staging / name), LockAvailability.HELD)
             price(target, state, readings, at)
 
         with book.gate_launch_transaction(pending.attempt, 'us-west-2', self.settings) as launch:
             self.assertEqual(launch.check_launch_booking(self.settings, pending.attempt, now + 1), '')
-        with mock.patch.object(ledger.CostLedger, 'price_gates', price_before_lock):
+        with mock.patch.object(ledger.CostLedger, 'price_gates', price_under_locks):
             book.resolve_gate(pending.attempt, ledger.GateTerminated(now + 1, 'i-open'), settings_path=self.settings)
-            self.assertIsInstance(book.reserve_gate(
-                self.settings, replace(pending, attempt='next', at=now + 1)), ledger.GateReserved)
         ended = book.read_gate_booking(pending.attempt)
         assert ended is not None
         self.assertEqual(ended.region, 'us-west-2')
@@ -2284,7 +2283,7 @@ class LedgerTests(CostFixture):
         def change_prices(history: ledger._GateBookingHistory, epoch: str,  # pyright: ignore[reportPrivateUsage]
                           document: dict[str, object]) -> str:
             revision = save(history, epoch, document)
-            ledger.write_spot_prices(folder, ())
+            write_text_atomic(folder / 'spot-prices.json', '{}')
             return revision
 
         with mock.patch('scripts.aws_target.ledger._GateBookingHistory.write_account', change_prices):
@@ -2294,32 +2293,6 @@ class LedgerTests(CostFixture):
         self.assertEqual(book.read_snapshot(), original)
         book.record_price(ledger.PriceSample(self.start, Decimal('0.2'), 'fixture'))
         self.assertEqual(book.read_snapshot().prices[-1].usd_per_hour, Decimal('0.2'))
-
-    def test_compact_account_pricing_keeps_a_newer_heartbeat(self) -> None:
-        self.inventory(self.start)
-        self.observe(self.start, 'stopped')
-        running = ledger.GateReservation('running', self.start, self.start + 3600, Decimal(1), Decimal(0),
-                                         ledger.GateRunning('i-running'), 'm7a.4xlarge', region='us-east-2')
-        with self.book.transaction() as state:
-            state.gate_reservations.append(running)
-        folder = self.root / 'compact'
-        self.book.stage_gate_start(folder, self.settings, self.start)
-        book = ledger.CostLedger(folder)
-        now = self.start + 1
-        original = book._keep_established_reconciliations  # pyright: ignore[reportPrivateUsage]
-
-        def heartbeat(state: ledger.LedgerEvidence, costs: ledger.CostEstimate) -> None:
-            book.record_gate_runtime(running.attempt, 'i-running', ledger.GateGuestRuntime(self.start, now))
-            original(state, costs)
-
-        with (mock.patch.object(ledger, 'account_settings_path', return_value=self.settings),
-              mock.patch.object(book, '_keep_established_reconciliations', side_effect=heartbeat)):
-            self.assertEqual(book.estimate(config.read_settings(self.settings), now).at, now)
-        record = book.read_open_gate_evidence().gate_start_record
-        assert record is not None
-        self.assertEqual(record.revision, 2)
-        self.assertEqual(record.bookings[0].reservation.instance_last_seen_at, now)
-        self.assertTrue(record.account_revision)
 
     def test_compact_account_keeps_hana_evidence_and_ends_archive_allowance_by_booking(self) -> None:
         self.inventory(self.start)
@@ -2397,7 +2370,7 @@ class LedgerTests(CostFixture):
             revision = save(history, epoch, document)
             if book.bill_paths() and not changed:
                 changed = True
-                ledger.write_spot_prices(folder, ())
+                write_text_atomic(folder / 'spot-prices.json', '{}')
             return revision
 
         def fetch(_start: int, _end: int) -> tuple[ledger.ChargeRead, ...]:
@@ -2662,27 +2635,155 @@ class LedgerTests(CostFixture):
             book.refresh_gate_start(self.settings, now + 60)
         self.assertEqual(book.path.read_bytes(), saved)
 
-    def test_gate_booking_continues_when_a_peer_reserves_during_refresh(self) -> None:
+    def test_spending_steps_hold_the_journal_lock_while_they_price(self) -> None:
         self.inventory(self.start)
         self.observe(self.start, 'stopped')
-        folder = self.root / 'staging'
+        self.costs({'daily_limit_usd': '200', 'monthly_limit_usd': '1000'})
+        now = self.start + 120
+        pending = ledger.GateReservation('pending', self.start, now + 3600, Decimal(1), Decimal(0),
+                                         instance_type='m7a.4xlarge', region='us-east-2')
+        with self.book.transaction() as state:
+            state.gate_reservations.append(pending)
+        steps = ('stage', 'migration', 'refresh', 'live close', 'staged close', 'first recheck', 'estimate')
+        for step in steps:
+            with self.subTest(step=step):
+                folder = self.root / step
+                book = ledger.CostLedger(folder)
+                if step not in ('stage', 'migration'):
+                    self.book.stage_gate_start(folder, self.settings, self.start)
+                source = self.book if step in ('stage', 'migration', 'staged close') else book
+                ledger.publish_spot_snapshot(source.directory, '{}')
+                writer_ready = Event()
+                pricing = Event()
+
+                def write_peer() -> LockAvailability:
+                    self.assertTrue(pricing.wait(TEST_HANG_GUARD_SECS))
+                    access = probe_existing_exclusive(source.directory / ledger.LAUNCH_JOURNAL_LOCK)
+                    if access is LockAvailability.HELD:
+                        writer_ready.set()
+                    ledger.publish_spot_snapshot(source.directory, '{}\n')
+                    writer_ready.set()
+                    return access
+
+                price = ledger.CostLedger.price_gates
+
+                def price_with_peer(target: ledger.CostLedger, *args: object, **kwargs: object) -> None:
+                    price(target, *args, **kwargs)  # pyright: ignore[reportArgumentType]
+                    if target.directory == source.directory:
+                        self.assertIs(probe_existing_exclusive(source.directory / 'cost-ledger.lock'),
+                                      LockAvailability.HELD)
+                        if step in ('stage', 'staged close'):
+                            for name in ('cost-ledger.lock', ledger.LAUNCH_JOURNAL_LOCK):
+                                self.assertIs(probe_existing_exclusive(folder / name), LockAvailability.HELD)
+                        pricing.set()
+                        self.assertTrue(writer_ready.wait(TEST_HANG_GUARD_SECS))
+
+                close = ledger.GateTerminated(now, 'i-fixture')
+                operation: Callable[[], object]
+                if step == 'stage':
+                    operation = partial(self.book.stage_gate_start, folder, self.settings, now)
+                elif step == 'migration':
+                    operation = partial(ledger.CostLedger.migrate_gate_start_copy, self.state, folder, self.settings, now)
+                elif step == 'refresh':
+                    operation = partial(book.refresh_gate_start, self.settings, now)
+                elif step == 'live close':
+                    operation = partial(book.resolve_gate, pending.attempt, close, settings_path=self.settings)
+                elif step == 'staged close':
+                    operation = partial(self.book.close_staged_gate, folder, self.settings, pending.attempt, close, now)
+                elif step == 'first recheck':
+                    operation = partial(book.recheck_gate_booking, self.settings, pending.attempt, now)
+                else:
+                    operation = partial(book.estimate, config.read_settings(self.settings), now)
+
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    write = executor.submit(write_peer)
+                    with mock.patch.object(ledger.CostLedger, 'price_gates', price_with_peer):
+                        _ = operation()
+                    self.assertIs(write.result(timeout=TEST_HANG_GUARD_SECS), LockAvailability.HELD)
+
+    def test_account_update_holds_the_journal_lock_through_publication(self) -> None:
+        self.inventory(self.start)
+        folder = self.root / 'compact'
         self.book.stage_gate_start(folder, self.settings, self.start)
         book = ledger.CostLedger(folder)
-        peer = ledger.CostLedger(folder)
-        pending = ledger.GateReservation('pending', self.start, self.start + 3600, Decimal(1), Decimal(0),
-                                         instance_type='m7a.4xlarge', region='us-east-2')
-        store.append_line(book.launch_history_path, {'result': 'finished', 'time': self.start, 'attempt': 'earlier'})
+        ledger.publish_spot_snapshot(folder, '{}')
+        read = book.gate_start_inputs
+        reading = Event()
+        writer_ready = Event()
 
-        def reserve_peer(*_args: object, **_kwargs: object) -> object:
-            self.assertIsInstance(peer.reserve_gate(self.settings, replace(pending, attempt='peer')), ledger.GateReserved)
-            return cast(object, mock.DEFAULT)
+        def write_peer() -> LockAvailability:
+            self.assertTrue(reading.wait(TEST_HANG_GUARD_SECS))
+            access = probe_existing_exclusive(folder / ledger.LAUNCH_JOURNAL_LOCK)
+            if access is LockAvailability.HELD:
+                writer_ready.set()
+            ledger.publish_spot_snapshot(folder, '{}\n')
+            writer_ready.set()
+            return access
 
-        with book.gate_booking_transaction(self.settings, clock=lambda: self.start) as transaction:
-            with mock.patch.object(book, 'publish_gate_start', wraps=book.publish_gate_start, side_effect=reserve_peer):
-                transaction.saved_charges(self.settings)
-            self.assertIsInstance(transaction.reserve_gate(self.settings, pending), ledger.GateReserved)
-        self.assertIsNotNone(book.read_gate_booking('peer'))
-        self.assertIsNotNone(book.read_gate_booking(pending.attempt))
+        def read_with_peer(path: Path) -> object:
+            inputs = read(path)
+            reading.set()
+            self.assertTrue(writer_ready.wait(TEST_HANG_GUARD_SECS))
+            return inputs
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            write = executor.submit(write_peer)
+            with mock.patch.object(book, 'gate_start_inputs', side_effect=read_with_peer):
+                book.record_price(ledger.PriceSample(self.start, Decimal('.1'), 'fixture'))
+            self.assertIs(write.result(timeout=TEST_HANG_GUARD_SECS), LockAvailability.HELD)
+        self.assertEqual(book.read_snapshot().prices[-1].usd_per_hour, Decimal('.1'))
+
+    def test_compact_reserve_serializes_peer_ledger_and_spot_writes(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        self.costs({'daily_limit_usd': '200', 'monthly_limit_usd': '1000'})
+        peer = ledger.GateReservation('peer', self.start, self.start + 3600, Decimal(1), Decimal(0),
+                                      instance_type='m7a.4xlarge', region='us-east-2')
+        with self.book.transaction() as state:
+            state.gate_reservations.append(peer)
+        pending = replace(peer, attempt='pending')
+
+        for lock_name in ('cost-ledger.lock', ledger.LAUNCH_JOURNAL_LOCK):
+            with self.subTest(lock=lock_name):
+                folder = self.root / lock_name
+                self.book.stage_gate_start(folder, self.settings, self.start)
+                book = ledger.CostLedger(folder)
+                other = ledger.CostLedger(folder)
+                price_started = Event()
+                writer_ready = Event()
+
+                def write_peer() -> LockAvailability:
+                    self.assertTrue(price_started.wait(TEST_HANG_GUARD_SECS))
+                    access = probe_existing_exclusive(folder / lock_name)
+                    if access is LockAvailability.HELD:
+                        writer_ready.set()
+                    if lock_name == 'cost-ledger.lock':
+                        other.gate_region(peer.attempt, 'eu-north-1')
+                    else:
+                        ledger.publish_spot_snapshot(folder, '{}\n')
+                    writer_ready.set()
+                    return access
+
+                price = ledger.CostLedger.priced_reservation_breach
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    write = executor.submit(write_peer)
+
+                    def during_price(*_args: object, **_kwargs: object) -> object:
+                        price_started.set()
+                        self.assertTrue(writer_ready.wait(TEST_HANG_GUARD_SECS))
+                        return cast(object, mock.DEFAULT)
+
+                    with mock.patch.object(ledger.CostLedger, 'priced_reservation_breach',
+                                           wraps=price, side_effect=during_price):
+                        self.assertIsInstance(book.reserve_gate(self.settings, pending), ledger.GateReserved)
+                    self.assertIs(write.result(timeout=TEST_HANG_GUARD_SECS), LockAvailability.HELD)
+                self.assertIsNotNone(book.read_gate_booking(pending.attempt))
+                if lock_name == 'cost-ledger.lock':
+                    updated = book.read_gate_booking(peer.attempt)
+                    assert updated is not None
+                    self.assertEqual(updated.region, 'eu-north-1')
+                else:
+                    self.assertTrue((folder / 'spot-prices.json').is_file())
 
     def test_gate_worker_repeats_spending_checks_after_a_peer_launch(self) -> None:
         self.inventory(self.start)
@@ -2877,7 +2978,7 @@ class LedgerTests(CostFixture):
                 yield
 
         with mock.patch.object(book, '_gate_start_publication_locks', side_effect=move_owner_before_publish):
-            with self.assertRaises(ledger.SpendingInputsChanged):
+            with self.assertRaises(ledger.GateCleanupSuperseded):
                 book.resolve_gate(request.attempt, ledger.GateAbsent(self.start + 1), expected_owner=previous,
                                   settings_path=self.settings)
         with self.assertRaises(ledger.GateCleanupSuperseded):
@@ -2920,14 +3021,13 @@ class LedgerTests(CostFixture):
         reader = ledger.GateSpendingReader(staging)
         self.assertEqual(reader.gate_booking_refusal(reader.read_snapshot(), self.settings, next_request), expected)
 
-    def test_compact_publish_checks_prices_at_replace_without_scanning_under_the_lock(self) -> None:
+    def test_compact_refresh_checks_prices_at_replace(self) -> None:
         self.inventory(self.start)
         self.observe(self.start, 'terminated')
         staging = self.root / 'staging'
         self.book.stage_gate_start(staging, self.settings, self.start)
         book = ledger.CostLedger(staging)
-        pending = ledger.GateReservation('pending', self.start, self.start + 3600, Decimal(1), Decimal(0),
-                                         instance_type='m7a.4xlarge', region='us-east-2')
+        self.costs({'daily_limit_usd': '200'})
         previous = book.path.read_bytes()
 
         def change_price_during_preparation(path: Path, content: str, *, before_replace: Callable[[], None] | None = None) -> None:
@@ -2941,21 +3041,22 @@ class LedgerTests(CostFixture):
 
         with mock.patch.object(ledger, 'write_text_atomic', side_effect=change_price_during_preparation):
             with self.assertRaises(ledger.SpendingInputsChanged):
-                _ = book.reserve_gate(self.settings, pending)
+                book.refresh_gate_start(self.settings, self.start)
         self.assertEqual(book.path.read_bytes(), previous)
 
-        glob = Path.glob
-
-        def check_scan(path: Path, pattern: str) -> Iterator[Path]:
-            if path in (staging / 'charges', staging / 'hana' / 'provider'):
-                with (staging / 'cost-ledger.lock').open('a') as lock:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return glob(path, pattern)
-
-        with ((staging / 'spot-prices.lock').open('a') as refresh,
-              mock.patch.object(Path, 'glob', autospec=True, side_effect=check_scan)):
+        with (staging / 'spot-prices.lock').open('a') as refresh:
             fcntl.flock(refresh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self.assertIsInstance(book.reserve_gate(self.settings, pending), ledger.GateReserved)
+            book.refresh_gate_start(self.settings, self.start)
+        self.assertNotEqual(book.path.read_bytes(), previous)
+
+    def publish_test_reservation(self, book: ledger.CostLedger, reader: ledger.GateSpendingReader,
+                                 snapshot: ledger.GateSpendingSnapshot, request: ledger.GateReservation) -> None:
+        projection = reader.project_start_reservation(snapshot, self.settings, request)
+        assert snapshot.start_record is not None
+        assert projection.record is not None and projection.inputs is not None
+        with book._gate_start_publication_locks('until available'):  # pyright: ignore[reportPrivateUsage]
+            book._publish_gate_start_locked(  # pyright: ignore[reportPrivateUsage]
+                projection.record, snapshot.start_record, projection.inputs, self.settings)
 
     def test_compact_start_merges_heartbeats_and_refuses_changes_to_spending(self) -> None:
         self.inventory(self.start)
@@ -2998,11 +3099,10 @@ class LedgerTests(CostFixture):
 
                 with mock.patch.object(ledger.CostLedger, '_gate_start_publication_locks', before_publish):
                     if change == 'heartbeat':
-                        self.assertIsInstance(reader.reserve_start_record(snapshot, self.settings, proposal),
-                                              ledger.GateReserved)
+                        self.publish_test_reservation(book, reader, snapshot, proposal)
                     else:
                         with self.assertRaisesRegex(ledger.SpendingInputsChanged, 'Cost files changed'):
-                            _ = reader.reserve_start_record(snapshot, self.settings, proposal)
+                            self.publish_test_reservation(book, reader, snapshot, proposal)
 
                 saved = reader.read_snapshot().start_record
                 assert saved is not None
@@ -3029,6 +3129,8 @@ class LedgerTests(CostFixture):
                 folder = self.root / change
                 self.book.stage_gate_start(folder, self.settings, self.start)
                 book = ledger.CostLedger(folder)
+                reader = ledger.GateSpendingReader(folder)
+                snapshot = reader.read_snapshot()
 
                 def during_calculation(*_args: object, **_kwargs: object) -> object:
                     with mock.patch.object(ledger.CostLedger, 'priced_reservation_breach', staticmethod(price)):
@@ -3046,16 +3148,15 @@ class LedgerTests(CostFixture):
                 with mock.patch.object(ledger.CostLedger, 'priced_reservation_breach', wraps=price,
                                        side_effect=during_calculation):
                     if change == 'heartbeat':
-                        self.assertIsInstance(book.reserve_gate(self.settings, proposal), ledger.GateReserved)
+                        self.publish_test_reservation(book, reader, snapshot, proposal)
                         saved = book.read_gate_booking(running.attempt)
                         assert saved is not None
                         self.assertEqual(saved.instance_last_seen_at, self.start + 1)
                     else:
                         with self.assertRaises(ledger.SpendingInputsChanged):
-                            _ = book.reserve_gate(self.settings, proposal)
+                            self.publish_test_reservation(book, reader, snapshot, proposal)
                         self.assertIsNone(book.read_gate_booking(proposal.attempt))
                 if change == 'new booking':
-                    reader = ledger.GateSpendingReader(folder)
                     self.assertEqual(reader.gate_booking_refusal(reader.read_snapshot(), self.settings, proposal),
                                      'daily_limit')
 
@@ -3091,11 +3192,10 @@ class LedgerTests(CostFixture):
                 with mock.patch.object(ledger.CostLedger, '_gate_start_publication_locks', before_publish):
                     if change == 'new price':
                         with self.assertRaises(ledger.SpendingInputsChanged):
-                            _ = reader.reserve_start_record(snapshot, self.settings, proposal)
+                            self.publish_test_reservation(book, reader, snapshot, proposal)
                         self.assertIsNone(book.read_gate_booking(proposal.attempt))
                     else:
-                        self.assertIsInstance(reader.reserve_start_record(snapshot, self.settings, proposal),
-                                              ledger.GateReserved)
+                        self.publish_test_reservation(book, reader, snapshot, proposal)
 
     def test_compact_start_checks_launch_counts_used_for_s3_prices(self) -> None:
         day_end = self.start + 86400
@@ -3126,7 +3226,7 @@ class LedgerTests(CostFixture):
         self.assertEqual(reader.gate_booking_refusal(snapshot, self.settings, proposal), '')
         store.append_line(book.launch_history_path, {**launch, 'attempt': 'same-day'})
         with self.assertRaises(ledger.SpendingInputsChanged):
-            _ = reader.reserve_start_record(snapshot, self.settings, proposal)
+            self.publish_test_reservation(book, reader, snapshot, proposal)
         self.assertIsNone(book.read_gate_booking(proposal.attempt))
 
     def test_compact_publish_holds_the_launch_writer_lock_during_replace(self) -> None:
