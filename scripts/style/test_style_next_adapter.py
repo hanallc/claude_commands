@@ -30,6 +30,7 @@ from scripts.style import style_config, style_ledger, style_next_adapter, style_
 from scripts.style.ledger_test_support import LedgerTestCase, PARENT_FILE, ticket_owner_id
 from scripts.style.style_plan_test_support import StylePlanFixture
 from scripts.style.style_next_adapter import NoLedgerRevision, Observation, PresentLedgerRevision, StaleSelection
+from scripts.style.style_reader_test_support import fixed_reader
 from scripts.style.style_selection_compare_support import SelectionEffects, differences, effect_files, ledger_rows
 from scripts.style.unit_plans import AllCrates, PilotCrates
 
@@ -429,6 +430,7 @@ class FollowEffectTests(LedgerTestCase):
         ledger, effect, mutations = self.mixed_follow()
         baseline = self.root / "python.sqlite"
         style_ledger.backup_ledger(ledger.database, baseline)
+        before = {row[0]: row for row in self.held_rows(ledger.database)}
         identities = tuple(map(style_reader.json_text, style_reader.json_list(effect["finding_ids"])))
         tip = style_reader.json_text(effect["tip"])
         with mock.patch.object(style_ledger, "_now", return_value="2026-12-05T15:00:00+00:00"):
@@ -444,7 +446,44 @@ class FollowEffectTests(LedgerTestCase):
             writer.assert_called_once()
             args = cast(tuple[dict[str, object], str, object], writer.call_args.args)
             self.assertEqual(tuple(args[0]), mutations)
-        self.assertEqual(self.held_rows(ledger.database), self.held_rows(baseline))
+        after = self.held_rows(ledger.database)
+        self.assertEqual(after, self.held_rows(baseline))
+        self.assertEqual({row[0] for row in after if before[row[0]] != row}, set(mutations))
+
+    def test_follow_refuses_a_claim_missing_from_the_locked_read(self) -> None:
+        ledger, effect, mutations = self.mixed_follow()
+        plan = ledger.declaration_reading(mutations, style_proposals.approved_decision)
+        missing = replace(plan, outcomes=plan.outcomes[:-1])
+        context = style_next_adapter.EffectContext(ledger, self.repo)
+        before = self.held_rows(ledger.database)
+        with (mock.patch.object(ledger, "_declaration_reading", side_effect=[plan, missing]) as read,
+              self.assertRaisesRegex(StaleSelection, "different follow candidates"), ledger.selection_write()):
+            style_next_adapter.apply_effects(context, [effect])
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual(self.held_rows(ledger.database), before)
+
+    def test_a_removed_rename_source_replays_without_a_declaration_anchor(self) -> None:
+        ledger = self.ledger()
+        path = "crates/alpha/src/rate_limit/quotas.rs"
+        parent = "crates/alpha/src/rate_limit.rs"
+        source = "pub fn check() {}"
+        _ = self.commit_tip(ledger, {path: source + "\n"})
+        _, (identity,) = self.hold_parent(ledger, ((1, source),), before="quotas.rs",
+                                         after="Rename quotas.rs to github.rs.", path=path)
+        tip = self.commit_tip(ledger, {path: None, parent: source + "\n"})
+        declaration = {"status": "declaration_removed", "declaration": path}
+        claim = {"finding_id": identity, "anchor": {"status": "needs_judgment"}, "declaration": declaration}
+        effect = {"kind": "follow_declarations", "tip": tip, "outcomes": [claim], "finding_ids": [identity]}
+        context = style_next_adapter.EffectContext(ledger, self.repo)
+        with ledger.selection_write():
+            style_next_adapter.apply_effects(context, [effect])
+        withdrawn, = ledger.named_held((identity,))
+        self.assertEqual((withdrawn.path, withdrawn.state),
+                         (path, style_ledger.Withdrawn(style_ledger.NoDecision(), style_ledger.DeclarationGone(tip))))
+        note_line = style_plan._note_line  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(note_line({"kind": "follow", "finding_id": identity, "rule": withdrawn.rule,
+                                    "path": path, "line": 1, "tip": tip, "outcome": {"declaration": declaration}}),
+                         f"withdraw {identity} {withdrawn.rule} {path}:1: {path} declaration gone at {tip[:7]}")
 
     def test_follow_refuses_a_stale_finding_without_writing(self) -> None:
         ledger, effect, (move_id, _, _, _) = self.mixed_follow()
@@ -464,7 +503,10 @@ class FollowEffectTests(LedgerTestCase):
         assert isinstance(anchor, style_ledger.FindingAnchor)
         tip = style_reader.json_text(effect["tip"])
         expected = {self.git("rev-parse", f"{commit}:{finding.path}") for commit in (anchor.commit, tip)}
+        client = style_reader.ReaderClient(fixed_reader(self.root, "follow"))
         with (mock.patch.object(style_config, "refill_reader", return_value=style_config.ReaderSource.RUST),
+              mock.patch.dict(os.environ, {"LC_ALL": "C"}),
+              style_reader.use_client(client),
               mock.patch.object(style_reader, "read_blob_facts", wraps=style_reader.read_blob_facts) as facts,
               style_ledger.Ledger(self.repo, ledger.database) as cold):
             reading = cold.follow_declarations((rename_id,), tip, style_proposals.approved_decision)
@@ -564,6 +606,32 @@ class RefusedAssignmentTests(StylePlanFixture):
         assert isinstance(revision, PresentLedgerRevision)
         return {"main_tip": observed.main_tip, "synced_tip": observed.synced_tip, "unit_tip": observed.unit_tip,
                 "rule_pins": dict(observed.rule_pins), "ledger_revision": revision.value}
+
+    def test_resume_at_capacity_with_unread_decisions(self) -> None:
+        rule = self.rule("read")
+        issue = self.approved_decision(rule, (), "rename")
+        unit = ticket_owner_id("names")
+        self.sync()
+        with self.ledger() as ledger:
+            ledger.ticket_add("1", unit, "read", "names", "crates/alpha", [self.sources[0]], [rule])
+            ledger.ticket_assign("1", "demo-style-names")
+        self.seed_sync_wait()
+
+        def select(_command: str, _repo: Path, _database: Path, _unit: str,
+                   state: style_next_adapter.SelectionState) -> dict[str, object]:
+            self.assertIsInstance(state.board, style_next_adapter.BoardNotRead)
+            with self.ledger() as ledger:
+                return {"status": "resume", "ticket": "1", "observed": self.reply_observation(ledger),
+                        "decisions_read": [], "effects": [{"kind": "clear_sync_wait", "unit": unit}]}
+
+        with (mock.patch.object(style_config, "refill_selection", return_value=style_config.ReaderSource.RUST),
+              mock.patch.object(style_next_adapter, "run_cargo_style", side_effect=select)):
+            code, output, errors = self.run_next()
+
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(output, "resume 1\n")
+        self.assertEqual(self.sync_wait_rows(), [])
+        self.assertTrue(issue.is_file())
 
     def test_refused_rust_assignment_skips_the_ticket_and_selects_other_work(self) -> None:
         rule = self.rule("read")

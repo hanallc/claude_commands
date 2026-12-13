@@ -57,6 +57,7 @@ NonBusyMacDeclineReason = Literal[
     "linux_only",
     "backoff",
     "blocked",
+    "held",
     "state",
     "unreachable",
     "mac_busy",

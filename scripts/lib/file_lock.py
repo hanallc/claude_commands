@@ -174,23 +174,38 @@ def take_exclusive(path: Path) -> ExclusiveLock | Literal[LockResult.BUSY]:
 def exclusive(path: Path, *, wait: bool = True) -> Generator[LockResult]:
     """Release an acquired lock when the operation ends."""
     deadline = _wait_deadline.get() if wait else None
-    with open_lock_file(path) as stream:
-        try:
-            if deadline is None:
-                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
-            else:
-                _wait_until(stream.fileno(), path, deadline)
-        except BlockingIOError:
-            if wait:
-                raise
-            yield LockResult.BUSY
+    while True:
+        with open_lock_file(path) as stream:
+            try:
+                if deadline is None:
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+                else:
+                    _wait_until(stream.fileno(), path, deadline)
+            except BlockingIOError:
+                if wait:
+                    raise
+                yield LockResult.BUSY
+                return
+            if not _names_open_file(path, stream.fileno()):
+                # The holder removed the lock file before it let go, so this lock guards nothing: open the path again.
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+                continue
+            _held[stream.fileno()] = path
+            try:
+                yield LockResult.ACQUIRED
+            finally:
+                del _held[stream.fileno()]
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
             return
-        _held[stream.fileno()] = path
-        try:
-            yield LockResult.ACQUIRED
-        finally:
-            del _held[stream.fileno()]
-            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+
+
+def _names_open_file(path: Path, descriptor: int) -> bool:
+    try:
+        named = os.stat(path)
+    except FileNotFoundError:
+        return False
+    opened = os.fstat(descriptor)
+    return (named.st_dev, named.st_ino) == (opened.st_dev, opened.st_ino)
 
 
 def _wait_until(descriptor: int, path: Path, deadline: float) -> None:

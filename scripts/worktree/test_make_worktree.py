@@ -24,6 +24,7 @@ from scripts.worktree import finished_worktrees, worktree_records, worktrees
 
 
 MAKE_WORKTREE = Path(__file__).with_name("make_worktree.sh").resolve()
+WORKTREES = Path(__file__).with_name("worktrees.py").resolve()
 
 
 class MakeWorktreeTests(unittest.TestCase):
@@ -72,13 +73,19 @@ class MakeWorktreeTests(unittest.TestCase):
             _ = git(source, "worktree", "add", "--detach", str(path), base)
 
         home_checkout = workspace / "claude/home/held"
-        runner_id, unit_id = str(uuid4()), str(uuid4())
+        caller = root / "caller"
+        caller.mkdir()
+        runner_id, unit_id, finished_id, caller_id = (str(uuid4()) for _ in range(4))
         _ = staff_path.write_text(json.dumps({"schema": 2, "rows": [
             {"id": runner_id, "current_session": runner_id, "kind": "showrunner", "name": "fixture",
              "parent": None, "doc": {"machine": local_machine(), "path": str(source / "tracked.txt"),
                                      "state": "live"}},
             {"id": unit_id, "current_session": unit_id, "kind": "unit", "name": "home", "parent": runner_id,
              "worktree": {"machine": local_machine(), "path": str(home_checkout), "state": "present"}},
+            {"id": finished_id, "current_session": finished_id, "kind": "unit", "name": "finished", "parent": runner_id,
+             "worktree": {"machine": local_machine(), "path": str(source), "state": "present"}},
+            {"id": caller_id, "current_session": caller_id, "kind": "unit", "name": "caller", "parent": runner_id,
+             "worktree": {"machine": local_machine(), "path": str(caller), "state": "present"}},
         ]}))
 
         with patch.dict(os.environ, environment, clear=True):
@@ -193,6 +200,25 @@ class MakeWorktreeTests(unittest.TestCase):
                         self.check_refusal(source, unit, environment, expected)
                         self.assertEqual(git(source, "worktree", "list", "--porcelain"), registration)
                         self.assertEqual(git(source, "for-each-ref"), refs)
+                        # The caller session's row decides the unit.
+                        as_caller = {**environment, "CODEX_THREAD_ID": caller_id}
+                        for entry in ("cli", "shell"):
+                            with self.subTest(entry=entry):
+                                if entry == "cli":
+                                    result = subprocess.run(
+                                        [sys.executable, str(WORKTREES), "make", "claude", unit, "new"],
+                                        cwd=caller, env=as_caller, text=True, capture_output=True,
+                                        check=False, timeout=15)
+                                else:
+                                    result = self.shell_make(caller, unit, as_caller)
+                                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                                self.assertEqual(result.stdout, "")
+                                self.assertEqual(result.stderr.splitlines(), [
+                                    "make: unit 'finished' differs from the caller's current name 'caller'",
+                                ])
+                                self.assertFalse(destination.exists())
+                                self.assertEqual(git(source, "worktree", "list", "--porcelain"), registration)
+                                self.assertEqual(git(source, "for-each-ref"), refs)
 
     def mac_process_environment(self, tools: Path, cwd: Path, environment: dict[str, str], *,
                                 omit_pid: bool = False) -> dict[str, str]:
@@ -207,8 +233,7 @@ class MakeWorktreeTests(unittest.TestCase):
             entry.chmod(0o755)
         return {**environment, "PATH": str(tools) + os.pathsep + environment["PATH"]}
 
-    def check_refusal(self, source: Path, unit: str, environment: dict[str, str],
-                      paths: tuple[Path, ...]) -> None:
+    def shell_make(self, caller: Path, unit: str, environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
         command = ["bash", str(MAKE_WORKTREE), "claude", unit, "new"]
         if platform.system() == "Linux":
             # Use a process table that the fixture user can read.
@@ -218,9 +243,13 @@ class MakeWorktreeTests(unittest.TestCase):
             command = [bubblewrap, "--unshare-pid", "--ro-bind", "/", "/", "--proc", "/proc",
                        "--dev-bind", "/dev/null", "/dev/null", "--", *command]
         elif platform.system() == "Darwin":
-            environment = self.mac_process_environment(source.parent / "process-tools", source, environment)
-        result = subprocess.run(command, cwd=source, env=environment, text=True,
-                                capture_output=True, check=False, timeout=15)
+            environment = self.mac_process_environment(caller.parent / "process-tools", caller, environment)
+        return subprocess.run(command, cwd=caller, env=environment, text=True,
+                              capture_output=True, check=False, timeout=15)
+
+    def check_refusal(self, source: Path, unit: str, environment: dict[str, str],
+                      paths: tuple[Path, ...]) -> None:
+        result = self.shell_make(source, unit, environment)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout, "")
         heading, *commands = result.stderr.splitlines()

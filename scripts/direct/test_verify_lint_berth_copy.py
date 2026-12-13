@@ -180,8 +180,10 @@ done
         self.assertTrue(mend, output)
         for call in calls:
             self.assertEqual(call["target"], str(self.root / "target"))
-            manifest = cast(list[str], call["args"])[-1]
-            self.assertEqual(manifest, str(self.root / "target/package/verify-lint-copy/tree/Cargo.toml"))
+            manifest = Path(cast(list[str], call["args"])[-1])
+            copy, tree, name = manifest.relative_to(self.root / "target/package").parts
+            self.assertRegex(copy, r"^verify-lint-copy(?:-[0-9]+(?:-[0-9a-f]{32})?)?$")
+            self.assertEqual((tree, name), ("tree", "Cargo.toml"))
         self.assert_copy_removed(output)
 
     def test_foreign_fix_fails_lint_and_names_its_findings(self) -> None:

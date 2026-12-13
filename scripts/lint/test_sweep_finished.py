@@ -1,6 +1,7 @@
 """Check that the unused-folder sweep handles finished worktree output, and prove it in the platform sandbox."""
 from __future__ import annotations
 
+import errno
 import fcntl
 import io
 import json
@@ -16,6 +17,7 @@ import unittest
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, nullcontext, redirect_stderr, redirect_stdout
+from functools import partial
 from pathlib import Path
 from typing import ClassVar, cast, override
 from unittest import mock
@@ -130,6 +132,123 @@ class FinishedFolderTests(unittest.TestCase):
         with build_folders.folder_removal_lease(path, create=True):
             pass
         return source, path
+
+    def finished_output_for_removal(self) -> Path:
+        (self.worktrees / "proof/unit").mkdir(parents=True)
+        folder = output(self.build, "gone")
+        host = conf.local_host_key_name()
+        _ = write_config_fixture(conf.path("build_folders"),
+                                 f"removal.path_templates.{host}={self.build}/<repo>/<unit>/<short>\n")
+        names = removal_guard.KnownNames(frozenset({"proof"}), frozenset({"unit"}))
+        guard = removal_guard.read(build_top=self.build, names=names, mount_reader=lambda: (Path("/"), self.build))
+        _ = self.enterContext(mock.patch.object(removal_guard, "read", return_value=guard))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"BUILDLOG_DIR": str(self.base / "buildlog")})))
+        _ = self.enterContext(mock.patch.object(finished_output, "form_folder_use", partial(
+            finished_output.form_folder_use, check_hold=lambda _: False,
+            read_linux_uses=partial(finished_output.process_uses, proc=str(self.proc)),
+        )))
+        return folder
+
+    def process(self, pid: int, *, uid: int, cwd: Path, capabilities: int = 0) -> Path:
+        process = self.proc / str(pid)
+        (process / "fd").mkdir(parents=True)
+        (process / "cwd").symlink_to(cwd)
+        _ = (process / "maps").write_text("")
+        _ = (process / "status").write_text(
+            f"State:\tS\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nCapPrm:\t{capabilities:016x}\nThreads:\t1\n")
+        return process
+
+    def unreadable_cwd(self, process: Path) -> AbstractContextManager[object]:
+        readlink = os.readlink
+        cwd = os.fsencode(process / "cwd")
+
+        def read[Name: (bytes, str)](path: Name, *, dir_fd: int | None = None) -> Name:
+            if os.fsencode(path) == cwd:
+                raise PermissionError(errno.EACCES, "permission denied")
+            return readlink(path, dir_fd=dir_fd)
+
+        return mock.patch.object(os, "readlink", read)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
+    def test_an_unreadable_process_of_another_user_does_not_keep_the_finished_folder(self) -> None:
+        folder = self.finished_output_for_removal()
+        process = self.process(1, uid=os.geteuid() + 1, cwd=Path("/"))
+        with self.unreadable_cwd(process):
+            self.assertEqual(finished_worktrees.remove_output(folder), "")
+        self.assertFalse(folder.exists())
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
+    def test_a_process_of_the_current_user_keeps_the_finished_folder(self) -> None:
+        folder = self.finished_output_for_removal()
+        _ = self.process(17, uid=os.geteuid(), cwd=folder)
+        self.assertEqual(finished_worktrees.remove_output(folder), f"pid 17 {tmp_sweep.WORKS_IN} {folder}")
+        self.assertTrue(folder.is_dir())
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
+    def test_an_unreadable_process_of_the_current_user_keeps_the_finished_folder(self) -> None:
+        folder = self.finished_output_for_removal()
+        process = self.process(17, uid=os.geteuid(), cwd=Path("/"))
+        with self.unreadable_cwd(process):
+            reason = finished_worktrees.remove_output(folder)
+        self.assertIn("process use scan is incomplete: pid 17", reason)
+        self.assertIn("permission denied", reason)
+        self.assertTrue(folder.is_dir())
+
+    def kernel_hidden_process(self, folder: Path) -> Path:
+        (self.proc / "self").mkdir()
+        _ = (self.proc / "self/status").write_text(f"CapPrm:\t0000000000000000\nNSpid:\t{os.getpid()}\n")
+        process = self.process(17, uid=os.geteuid(), cwd=folder, capabilities=1)
+        _ = (process / "comm").write_text("fixture-capable\n")
+        return process
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
+    def test_a_kernel_hidden_process_of_the_current_user_keeps_the_finished_folder(self) -> None:
+        folder = self.finished_output_for_removal()
+        process = self.kernel_hidden_process(folder)
+        with self.unreadable_cwd(process), mock.patch.object(os, "kill", return_value=None):
+            scan = tmp_sweep.removal_process_paths(str(folder))
+            assert isinstance(scan, tmp_sweep.ProcessUsesKnown)
+            self.assertEqual(scan.kernel_hidden, (tmp_sweep.KernelHiddenProcess(17, "fixture-capable"),))
+            reason = finished_worktrees.remove_output(folder)
+        self.assertIn("process use scan is incomplete: pid 17 (fixture-capable)", reason)
+        self.assertTrue(folder.is_dir())
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
+    def test_sweep_does_not_list_a_folder_while_a_hidden_process_exists(self) -> None:
+        folder = self.finished_output_for_removal()
+        process = self.kernel_hidden_process(folder)
+        with (self.unreadable_cwd(process), mock.patch.object(os, "kill", return_value=None),
+              redirect_stderr(errors := io.StringIO())):
+            _ = self.sweep()
+        self.assertEqual(self.assessed, [])
+        self.assertIn("process use scan is incomplete: pid 17 (fixture-capable)", errors.getvalue())
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
+    def test_sweep_and_removal_allow_a_folder_after_the_hidden_process_exits(self) -> None:
+        folder = self.finished_output_for_removal()
+        process = self.kernel_hidden_process(folder)
+        with (self.unreadable_cwd(process),
+              mock.patch.object(os, "kill", side_effect=ProcessLookupError("pid exited")) as probe):
+            _ = self.sweep()
+            self.assertEqual(self.assessed, [(folder, finished_output.FINISHED_REASON)])
+            self.assertEqual(finished_worktrees.remove_output(folder), "")
+        probe.assert_any_call(17, 0)
+        self.assertFalse(folder.exists())
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
+    def test_removal_checks_for_a_process_that_starts_after_assessment(self) -> None:
+        folder = self.finished_output_for_removal()
+        publish = removal_guard.RemovalList.publish
+
+        def publish_with_holder(plan: removal_guard.RemovalList) -> Path:
+            path = publish(plan)
+            _ = self.process(17, uid=os.geteuid(), cwd=folder)
+            return path
+
+        with mock.patch.object(removal_guard.RemovalList, "publish", publish_with_holder):
+            reason = finished_worktrees.remove_output(folder)
+        self.assertEqual(reason, f"pid 17 {tmp_sweep.WORKS_IN} {folder}")
+        self.assertTrue(folder.is_dir())
 
     def test_nested_sessions_and_producers_protect_verified_main_output_without_a_link(self) -> None:
         checkout = self.base / "proof-main"
@@ -1085,9 +1204,11 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         path = self.idle_copy(1)
         _ = (path / "source.txt").write_text("unpublished work\n")
         head = commit_repository(path, "Save unpublished work")
-        status, printed = self.run_sweep("remove")
+        with mock.patch.object(sweep, "send_sweep_keep") as send:
+            status, printed = self.run_sweep("remove")
         self.assertEqual(status, 0, printed)
         self.assertIn(f"kept {str(path)!r}: the worktree has commits outside origin/main", printed)
+        send.assert_called_once_with(path, mock.ANY, finished_worktrees.WorktreeKeepReason.AWAITING_MAIN.value)
         self.assertEqual(worktrees.git(path, "rev-parse", "HEAD").stdout.strip(), head)
         self.assertNotIn('"copy release"', self.records())
 
@@ -1134,20 +1255,62 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         send.assert_called_once_with(path, mock.ANY, finished_worktrees.WorktreeKeepReason.DIRTY.value)
         self.assertNotIn('"copy release"', self.records())
 
-    def test_saved_removal_keeps_a_staged_checkout_with_changes(self) -> None:
+    def test_saved_removal_resumes_after_a_stopped_delete(self) -> None:
         path = self.idle_copy(1)
         stage = interrupt_copy_after_staging(path)
-        _ = (stage / "source.txt").write_text("staged work\n")
+        # A delete that stopped in the middle leaves the staged checkout with deleted files.
+        (stage / "source.txt").unlink()
         with mock.patch.object(sweep, "send_sweep_keep") as send:
             status, printed = self.run_sweep("remove")
         self.assertEqual(status, 0, printed)
-        self.assertIn(f"kept {str(path)!r}: the worktree has tracked or untracked changes", printed)
-        self.assertEqual((stage / "source.txt").read_text(), "staged work\n")
-        send.assert_called_once_with(path, mock.ANY, finished_worktrees.WorktreeKeepReason.DIRTY.value)
-        _ = (stage / "source.txt").write_text(CANARY)
-        status, printed = self.run_sweep("remove")
-        self.assertEqual(status, 0, printed)
+        self.assertNotIn(f"kept {str(path)!r}", printed)
+        self.assertIn(f"removed numbered copy {str(path)!r}\n", printed)
         self.assertFalse(stage.exists())
+        send.assert_not_called()
+        self.assertIn('"copy release"', self.records())
+
+    def test_saved_removal_keeps_a_staged_checkout_with_a_live_process(self) -> None:
+        path = self.idle_copy(1)
+        stage = interrupt_copy_after_staging(path)
+        scan = checkout_safety.ProcessDirectoriesRead((stage,))
+        with mock.patch.object(checkout_safety, "process_directories", return_value=scan):
+            status, printed = self.run_sweep("remove")
+        self.assertEqual(status, 0, printed)
+        self.assertIn(f"kept {str(path)!r}: a process works in the checkout", printed)
+        self.assertTrue(stage.is_dir())
+
+    def test_saved_removal_with_no_started_delete_keeps_the_git_checks(self) -> None:
+        # The hand command and the unit release save a removal with no Git check.
+        path = self.idle_copy(1)
+        record = build_folders.numbered_copy_record(path)
+        assert isinstance(record, build_folders.NumberedCopySource)
+        with build_folders.folder_removal_lease(path):
+            build_folders.mark_numbered_copy_removal(record)
+        _ = (path / "untracked.txt").write_text("unsaved work\n")
+        for mode in ("report", "remove"):
+            with self.subTest(mode=mode), mock.patch.object(sweep, "send_sweep_keep") as send:
+                status, printed = self.run_sweep(mode)
+                self.assertEqual(status, 0, printed)
+                self.assertIn(f"kept {str(path)!r}: the worktree has tracked or untracked changes", printed)
+                self.assertNotIn(f"removed numbered copy {str(path)!r}", printed)
+                send.assert_called_once_with(path, mock.ANY, finished_worktrees.WorktreeKeepReason.DIRTY.value)
+        self.assertEqual((path / "untracked.txt").read_text(), "unsaved work\n")
+        self.assertIsInstance(build_folders.numbered_copy_record(path), build_folders.NumberedCopyRemovalPending)
+        self.assertNotIn('"copy release"', self.records())
+
+    def test_report_keeps_a_copy_with_uncommitted_work_off_the_manual_list(self) -> None:
+        path = self.idle_copy(1)
+        _ = (path / "untracked.txt").write_text("unsaved work\n")
+        with mock.patch.object(sweep, "send_sweep_keep") as send:
+            status, printed = self.run_sweep("report")
+        self.assertEqual(status, 0, printed)
+        self.assertIn(f"kept {str(path)!r}: the worktree has tracked or untracked changes", printed)
+        self.assertNotIn(f"kept for a manual removal list: {path}", printed)
+        lists = list((self.root / removal_guard.LIST_DIRECTORY).glob("*.jsonl"))
+        self.assertEqual(len(lists), 1)
+        self.assertNotIn(str(path), lists[0].read_text())
+        send.assert_called_once_with(path, mock.ANY, finished_worktrees.WorktreeKeepReason.DIRTY.value)
+        self.assertTrue((path / "untracked.txt").is_file())
 
     def test_remove_mode_keeps_a_copy_refused_by_the_claim_and_continues(self) -> None:
         busy = self.idle_copy(1)
@@ -1316,6 +1479,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
                 with mock.patch.object(tmp_sweep, "removal_process_paths", return_value=uses):
                     status, printed = self.run_sweep("report")
                 self.assertEqual(status, 0, printed)
+                self.assertIn(f"kept {str(path)!r}: a process works in the checkout (pid {FIRST_FIXTURE_PID} ", printed)
                 self.assertNotIn(f"{path} (sweep, saved numbered copy removal)", printed)
                 self.assertNotIn(f"{stage} (sweep, expired build folder)", printed)
         status, printed = self.run_sweep("report")

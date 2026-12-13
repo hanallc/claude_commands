@@ -24,7 +24,8 @@ import unittest
 from unittest import mock
 
 from scripts.alerts import active, switch
-from scripts.aws_target import aws_target, aws_trial, deploy, key_refusal, ledger, plan_identity, price_days, run_cost, spot_table
+from scripts.aws_target import (aws_target, aws_trial, cloud_gate, deploy, key_refusal, ledger, plan_identity, price_days,
+                                quota_requests, run_cost, spot_table)
 from scripts.aws_target.aws_cli import AwsUnavailable, aws_error_code
 from scripts.aws_target.controller_lock import LEDGER_MIGRATION_PENDING, LedgerWriterFenced, ledger_writer
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT
@@ -34,6 +35,9 @@ from scripts.build_targets import target_config
 from scripts.buildlog import cli
 from scripts.lib import atomic_file, conf
 from scripts.lib.file_lock import exclusive
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.production import staff
+from scripts.production.staff_test_support import duty_holder_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production.fixture_conf_keys import python_key_reads
 
@@ -395,13 +399,14 @@ class AwsServeTests(unittest.TestCase):
         pause = mock.Mock()
         keep_running = iter((True, False))
 
-        self.assertEqual(aws_target.serve(settings, directory, run=run, pause=pause,
-            keep_running=keep_running.__next__, code_version=lambda: 'fixture-version'), 0)
+        with mock.patch.object(aws_target, 'refresh_switch_on', return_value=False):
+            self.assertEqual(aws_target.serve(settings, directory, run=run, pause=pause,
+                keep_running=keep_running.__next__, code_version=lambda: 'fixture-version'), 0)
 
         run.assert_called_once_with([sys.executable, str(settings.parents[1] / 'scripts/aws_target/aws_target.py'),
             'tick', '--settings', str(settings), '--directory', str(directory)],
-            timeout=int(values['refresh_timeout_s'].value), check=False, text=True)
-        pause.assert_called_once_with(int(values['refresh_interval_s'].value))
+            timeout=int(values['account_refresh_timeout_seconds'].value), check=False, text=True)
+        self.assertEqual(pause.call_args_list, [mock.call(1)] * int(values['account_refresh_interval_seconds'].value))
 
 
 class AwsErrorCodeTests(unittest.TestCase):
@@ -608,9 +613,13 @@ class HoursGapPolicyTests(CostFixture):
                                        ('HELD: waits for review', 4, False)):
             with self.subTest(header=header):
                 answer = subprocess.CompletedProcess(['send.py'], code, header + '\n', '')
-                with (mock.patch.object(switch, 'allowed', return_value=True),
-                      mock.patch.object(subprocess, 'run', return_value=answer)):
+                holder = duty_holder_fixture(staff.Duty.AWS_COST_CHANGES)
+                with (mock.patch.object(staff, 'snapshot', return_value=staff.StaffSnapshot((holder,))),
+                      mock.patch.object(switch, 'allowed', return_value=True),
+                      mock.patch.object(subprocess, 'run', return_value=answer) as send):
                     self.assertEqual(aws_target.send_hours_gap('fixture notice', 5), accepted)
+                command = cast(list[str], send.call_args.args[0])
+                self.assertEqual(command[command.index('--to') + 1], f'staff:{holder.id}')
 
     def test_unreadable_settlement_policy_sends_no_gap_notice(self) -> None:
         self.remove('cost_explorer_unchanged_reads')
@@ -620,6 +629,38 @@ class HoursGapPolicyTests(CostFixture):
         notice.assert_not_called()
         self.assertIn('AWS bill settlement unavailable', errors.getvalue())
         self.assertIn('cost_explorer_unchanged_reads', errors.getvalue())
+
+    def test_aws_notices_name_the_missing_duty_for_the_console_owner(self) -> None:
+        holder = duty_holder_fixture(staff.Duty.AWS_GATE_FAULTS)
+        owner = replace(holder, duties=())
+        _ = write_config_fixture(conf.path('console'), f'owner.default={owner.id}\n')
+        answer = subprocess.CompletedProcess([], 0, 'SENT: fixture', '')
+        with (mock.patch.object(staff, 'snapshot', return_value=staff.StaffSnapshot((owner,))),
+              mock.patch.object(switch, 'allowed', return_value=True),
+              mock.patch.object(subprocess, 'run', return_value=answer) as send):
+            self.assertTrue(aws_target.send_hours_gap('fixture cost', 5))
+            self.assertTrue(aws_target.send_cpu_gate_image_notice(conf.read(self.settings), 'fixture image', urgent=True))
+        for call, duty in zip(send.call_args_list, (staff.Duty.AWS_COST_CHANGES, staff.Duty.AWS_GATE_FAULTS), strict=True):
+            command = cast(list[str], call.args[0])
+            self.assertEqual(command[command.index('--to') + 1], f'staff:{owner.id}')
+            self.assertIn(f'No staff row holds {duty}', command[command.index('--text') + 1])
+
+    def test_gate_fault_and_image_notice_use_the_aws_gate_faults_holder(self) -> None:
+        holder = duty_holder_fixture(staff.Duty.AWS_GATE_FAULTS)
+        answer = subprocess.CompletedProcess([], 0, 'SENT: fixture', '')
+        with (mock.patch.object(staff, 'snapshot', return_value=staff.StaffSnapshot((holder,))),
+              mock.patch.object(subprocess, 'run', return_value=answer) as send):
+            self.assertTrue(aws_target.send_cpu_gate_image_notice(conf.read(self.settings), 'fixture image', urgent=True))
+            cloud_gate.alert_gate_fault('fixture-key', 'fixture gate fault')
+        image, fault = send.call_args_list
+        command = cast(list[str], image.args[0])
+        self.assertEqual(command[command.index('--to') + 1], f'staff:{holder.id}')
+        self.assertEqual(command[command.index('--text') + 1], 'fixture image')
+        self.assertIn('--urgent', command)
+        command = cast(list[str], fault.args[0])
+        self.assertEqual(command[command.index('--to') + 1], f'staff:{holder.id}')
+        self.assertEqual(command[command.index('--key') + 1], 'fixture-key')
+        self.assertEqual(fault.kwargs['input'], 'fixture gate fault')
 
 
 class CpuGateImageAlertTests(AwsSettingsFixture):
@@ -642,9 +683,10 @@ class CpuGateImageAlertTests(AwsSettingsFixture):
         revision = 'fixture-revision'
         _ = self.enterContext(mock.patch.object(aws_trial, 'host_nixpkgs_revision', return_value=revision))
         self.description = deploy.cpu_gate_image_description({'revision': revision, 'packages': ['git', 'jq']})
-        _ = self.enterContext(mock.patch.object(aws_target, 'send_bob', side_effect=self.keep_notice))
+        _ = self.enterContext(mock.patch.object(aws_target, 'send_duty_notice', side_effect=self.keep_notice))
 
-    def keep_notice(self, sender: str, message: str, timeout: float, *, urgent: bool = False) -> bool:
+    def keep_notice(self, duty: staff.Duty, sender: str, message: str, timeout: float, *, urgent: bool = False) -> bool:
+        self.assertIs(duty, staff.Duty.AWS_GATE_FAULTS)
         self.notices.append((sender, message, timeout, urgent))
         return True
 
@@ -683,7 +725,7 @@ class CpuGateImageAlertTests(AwsSettingsFixture):
         number = aws_target.CPU_GATE_IMAGE_ALERT
         self.assertEqual(active.active()[number], active.ActiveAlert(
             happened='eu-west-1: no available image for the live package list', since=self.now,
-            action='Run the CPU gate image step.', notice=message, sent_to='bob',
+            action='Run the CPU gate image step.', notice=message, sent_to='aws-gate-faults duty',
             clears='All gate regions have current images.'))
         self.tick(9)
         self.assertEqual(len(self.reads), 2)
@@ -863,6 +905,17 @@ class SpotPlacementTests(CostFixture):
         with mock.patch.dict(os.environ, {'AWS_ACCESS_KEY_ID': 'fixture-other-key', 'AWS_MAX_ATTEMPTS': '5'}):
             aws_target.placement_snapshot(self.settings, self.state, execute=self.execute, clock=lambda: now)
 
+    def test_collector_saves_missing_credentials_for_the_page(self) -> None:
+        def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(arguments, 1, '', 'Unable to locate credentials. Private fixture detail.')
+
+        request = aws_target.spot_placement_requests(conf.read_or_repository('cloud_gate'))[0]
+        api = aws_target.AwsCli('fixture', self.regions[0], 5, execute)
+        reading = aws_target.read_spot_placement(api, request, self.now)
+        ledger.write_spot_placement_scores(self.state, (reading,), self.now)
+        self.assertEqual(ledger.read_spot_placement_scores(self.state),
+                         (ledger.SpotPlacementFailure(request, self.now, 'no credentials'),))
+
     def test_collection_prioritizes_shapes_and_adds_one_accepted_shape_per_hour(self) -> None:
         regional, zonal = ledger.SpotPlacementScope.REGION, ledger.SpotPlacementScope.ZONE
         pair, all_types = ledger.SpotPlacementTypeSet.GATE_32_VCPU, ledger.SpotPlacementTypeSet.ALL_GATE_TYPES
@@ -1021,6 +1074,119 @@ class AccountChargeReadTests(unittest.TestCase):
             _ = aws_target.fetch_account_charges(api, instant('2026-11-30T00:00:00Z'), instant('2026-12-01T00:00:00Z'),
                                                  instant('2026-11-30T12:00:00Z'), Decimal('0.01'))
         self.assertEqual((str(raised.exception), raised.exception.query_usd), ('Cost Explorer requires USD', Decimal('0.01')))
+
+
+class QuotaHistoryFailureTests(unittest.TestCase):
+    def test_collector_saves_failure_causes_with_the_plan_executor(self) -> None:
+        region = 'us-east-1'
+        credential = mock.Mock(spec=plan_identity.PlanCredentials, environment=mock.Mock(return_value={}))
+        cases = (
+            ('Unable to locate credentials. Private detail.', 'no credentials'),
+            ('An error occurred (InvalidClientTokenId) when calling the '
+             + 'ListRequestedServiceQuotaChangeHistoryByQuota operation: Private key detail', 'no credentials'),
+            ('An error occurred (AccessDeniedException) when calling the '
+             + 'ListRequestedServiceQuotaChangeHistoryByQuota operation: Private user cannot perform '
+             + 'servicequotas:GetServiceQuota', 'missing permission (servicequotas:GetServiceQuota)'),
+            (subprocess.TimeoutExpired('private command', 1), 'timeout'),
+        )
+        for error, reason in cases:
+            with self.subTest(reason=reason):
+                def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+                    if isinstance(error, str):
+                        return subprocess.CompletedProcess(arguments, 1, '', error)
+                    raise error
+
+                with mock.patch.object(plan_identity, 'plan_credentials', return_value=credential):
+                    row, = aws_target.read_snapshot_quota_requests((region,), 30, execute)
+                expected = {'state': 'read_failed', 'reason': reason}
+                self.assertEqual(quota_requests.request_record(row.standard), expected)
+                self.assertEqual(quota_requests.request_record(row.gpu), expected)
+
+
+class AccountRefreshServiceTests(AwsSettingsFixture):
+    def tick_times(self, *, enabled: bool, enable_after: int | None = None,
+                   disable_in_first_tick: bool = False, enable_in_first_tick: bool = False) -> list[float]:
+        self.configure_targets(f'enabled.claude-aws={"on" if enabled else "off"}\nenabled.hana-gpu=off')
+        elapsed = 0.0
+        ticks: list[float] = []
+
+        def pause(seconds: float) -> None:
+            nonlocal elapsed
+            before = elapsed
+            elapsed += seconds
+            if enable_after is not None and before < enable_after <= elapsed:
+                self.configure_targets('enabled.claude-aws=off\nenabled.hana-gpu=on')
+
+        def run(arguments: list[str], *, timeout: float, check: bool, text: bool) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(arguments[2], 'tick')
+            self.assertEqual(timeout, 45)
+            self.assertFalse(check)
+            self.assertTrue(text)
+            if disable_in_first_tick and not ticks:
+                self.configure_targets('enabled.claude-aws=off\nenabled.hana-gpu=off')
+            if enable_in_first_tick and not ticks:
+                self.configure_targets('enabled.claude-aws=off\nenabled.hana-gpu=on')
+            ticks.append(elapsed)
+            return subprocess.CompletedProcess(arguments, 0, '', '')
+
+        status = aws_target.serve(self.settings, self.state, run=run, pause=pause,
+                                  keep_running=lambda: len(ticks) < 2, code_version=lambda: 'fixture')
+        self.assertEqual(status, 0)
+        return ticks
+
+    def test_service_starts_the_first_tick_at_once(self) -> None:
+        self.assertEqual(self.tick_times(enabled=True)[0], 0)
+
+    def test_service_uses_saved_values_from_legacy_refresh_keys(self) -> None:
+        self.configure('account_refresh_interval_seconds=17\naccount_refresh_timeout_seconds=29')
+        settings = self.settings.read_text().replace('account_refresh_interval_seconds=', 'refresh_interval_s=')
+        settings = settings.replace('account_refresh_timeout_seconds=', 'refresh_timeout_s=')
+        current_keys = ('\n# whole: 1..\naccount_refresh_interval_seconds=31\n'
+                        + '# whole: 1..\naccount_refresh_timeout_seconds=43\n')
+        self.configure_targets('enabled.claude-aws=off\nenabled.hana-gpu=off')
+        for current, interval, timeout in (('', 17, 29), (current_keys, 31, 43)):
+            with self.subTest(current_keys=bool(current)):
+                _ = self.settings.write_text(settings + current)
+                run = mock.Mock(return_value=subprocess.CompletedProcess([], 0))
+                pause = mock.Mock()
+                keep_running = iter((True, False))
+                with conf.diagnostics(report=False) as warnings:
+                    self.assertEqual(aws_target.serve(self.settings, self.state, run=run, pause=pause,
+                        keep_running=keep_running.__next__, code_version=lambda: 'fixture'), 0)
+                self.assertEqual(warnings, [])
+                self.assertEqual(run.call_count, 1)
+                self.assertEqual(run.call_args.kwargs['timeout'], timeout)
+                self.assertEqual(pause.call_args_list, [mock.call(1)] * interval)
+                self.assertEqual(self.settings.read_text(), settings + current)
+
+    def test_service_ends_the_pause_when_aws_turns_on(self) -> None:
+        for second in (1, 4):
+            with self.subTest(second=second):
+                self.assertEqual(self.tick_times(enabled=False, enable_after=second), [0, second])
+
+    def test_service_starts_the_next_tick_at_once_when_aws_turns_on_during_a_tick(self) -> None:
+        self.assertEqual(self.tick_times(enabled=False, enable_in_first_tick=True), [0, 0])
+
+    def test_service_waits_the_full_interval_when_the_switch_stays_the_same(self) -> None:
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                self.assertEqual(self.tick_times(enabled=enabled), [0, 60])
+
+    def test_service_detects_activation_after_the_first_tick_turns_aws_off(self) -> None:
+        self.assertEqual(self.tick_times(enabled=True, enable_after=1, disable_in_first_tick=True), [0, 1])
+
+    def test_service_checks_a_missing_switch_file_without_recovery_or_warnings(self) -> None:
+        (self.root / 'build_targets.conf').unlink()
+        run = mock.Mock(return_value=subprocess.CompletedProcess([], 0))
+        pause = mock.Mock()
+        keep_running = iter((True, False))
+        with (mock.patch.object(conf, '_committed_settings', return_value=()) as recovery,
+              redirect_stderr(StringIO()) as errors):
+            self.assertEqual(aws_target.serve(self.settings, self.state, run=run, pause=pause,
+                keep_running=keep_running.__next__, code_version=lambda: 'fixture'), 0)
+        self.assertEqual(recovery.call_count, 0)
+        self.assertEqual(errors.getvalue(), '')
+        self.assertEqual(pause.call_args_list, [mock.call(1)] * 60)
 
 
 class TurnOnPriceReadTests(CostFixture):

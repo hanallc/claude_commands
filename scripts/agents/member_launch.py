@@ -21,6 +21,7 @@ ModelId = NewType("ModelId", str)
 Effort = NewType("Effort", str)
 Family = Literal["claude", "codex"]
 DirectorRole = Literal["unit", "showrunner"]
+DOCUMENT_JOB_ENV = "DOCUMENT_JOB"
 UNIT_LAUNCH_INTENT_ENV = "UNIT_LAUNCH_INTENT_FILE"
 
 
@@ -327,6 +328,8 @@ def launch_member(family: Family, arguments: Sequence[str], environment: Mapping
     member_id = staff.StaffId(environment.get("STAFF_ID", ""))
     row = record.by_current_session(session_reference(family, arguments)) or record.by_id(member_id)
     if row is None and not (environment.get("HERDR_AGENT_PANE") == "1" and environment.get("UNIT_TEAM_ROLE")):
+        if environment.get(DOCUMENT_JOB_ENV):
+            return LaunchWithoutStaff()
         if family == "claude" and not member_id:
             options = arguments[:arguments.index("--")] if "--" in arguments else arguments
             if "--print" in options or "-p" in options:
@@ -400,7 +403,7 @@ def staff_launch_settings(row: staff.StaffRow, record: staff.StaffSnapshot,
                     models_registry.role_setting(configuration, row.kind, "", "model"), models_registry.RoleSettingValue):
                 return models_registry.resolve_owned_profile(
                     models_registry.RoleDefaultOwner(f"{row.kind}.model", ""), configuration).settings
-            return _director_settings(row.kind, configuration)
+            return director_launch_settings(row.kind, configuration)
         if isinstance(row.role, staff.KnownWorkerRole):
             return models_registry.worker_launch_settings(row.role.value, worker_family, configuration=configuration)
         raise LaunchConfigurationRefused("the worker role is missing")
@@ -411,7 +414,7 @@ def director_launch(role: DirectorRole) -> ConfiguredLaunch:
     """Read the role settings for a director before staff admission."""
     try:
         configuration = models_registry.current_launch_snapshot()
-        settings = _director_settings(role, configuration)
+        settings = director_launch_settings(role, configuration)
         tier = settings.service_tier if registry_rows.approved_role_form(configuration.text) else ""
         return _launch_settings(settings, role_map.read_role_map(),
                                 "units" if role == "unit" else "showrunners", service_tier=tier)
@@ -466,8 +469,9 @@ def producer_launch(name: str, *,
         raise LaunchConfigurationRefused(f"{name}: {' '.join(str(error).splitlines())}") from error
 
 
-def _director_settings(role: DirectorRole, configuration: models_registry.LaunchModelConfiguration
-                       ) -> models_registry.LaunchSettings:
+def director_launch_settings(role: DirectorRole, configuration: models_registry.LaunchModelConfiguration
+                            ) -> models_registry.LaunchSettings:
+    """Resolve the settings for a director launch."""
     family = "assigned" if registry_rows.approved_role_form(configuration.text) else "claude"
     return models_registry.launch_settings("production", "director" if role == "unit" else "showrunner",
                                            family, configuration=configuration)

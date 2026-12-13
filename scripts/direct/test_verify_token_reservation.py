@@ -153,7 +153,9 @@ class VerifyTokenReservationTests(VerifyTokenWaitFixture):
         shell = self.root / "local-attempt.sh"
         _ = shell.write_text('''set -T
 probe_local_attempt() {
-    if [[ "$BASH_COMMAND" == 'sleep "$pause"' ]]; then : > "$TEST_WAITING"; fi
+    if [[ "${kind:-}" == token-pause && "$BASH_COMMAND" == '"$@"' ]]; then
+        : > "$TEST_WAITING"
+    fi
 }
 trap probe_local_attempt DEBUG
 ''')

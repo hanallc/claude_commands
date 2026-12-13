@@ -155,12 +155,13 @@ class PlacementWaitModeTests(unittest.TestCase):
             calls = Path(directory) / "calls"
             script = "\n".join((
                 "set -euo pipefail",
-                'record() { printf \'%s\\n\' "$4 $5" >> "$CALLS"; }',
+                'record() { printf \'%s\\n\' "$3 $4" >> "$CALLS"; }',
                 "PY=record LOCAL_RELEASE_WAIT_SCRIPT=wait BUILDLOG_CALL_ID=call PHASE_RESOURCE_WAIT=''",
                 "PLACEMENT_WAIT_MEMORY=0 PLACEMENT_EVIDENCE_EPISODE='' HOLD_WAITER_PID=''",
                 "start_routing_wait() { :; }",
                 "build_hold_nothing_held() { return 0; }",
                 shell_function(source, "wait_for_placement"),
+                shell_function(source, "placement_wait_clock"),
                 "PLACEMENT_EPISODE=one; wait_for_placement; wait_for_placement; wait_for_placement",
                 "PLACEMENT_EPISODE=two; wait_for_placement",
                 "PLACEMENT_WAIT_MEMORY=1; PLACEMENT_EPISODE=three; wait_for_placement",
@@ -170,6 +171,53 @@ class PlacementWaitModeTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(calls.read_text().splitlines(), [
                 "one evidence", "one resource", "one resource", "two evidence", "three resource"])
+
+    def run_wait_loop(self, kind: str, poll_seconds: int, change: bool) -> tuple[list[str], float]:
+        source = (Path(__file__).resolve().parent / "verify.sh").read_text()
+        with tempfile.TemporaryDirectory() as directory:
+            calls = Path(directory) / "calls"
+            watched = Path(directory) / "watched"
+            watched.touch()
+            script = "\n".join((
+                "set -euo pipefail",
+                "check_fixture() {",
+                '    printf \'%s\\n\' "$5" >> "$CALLS"',
+                '    [[ $(wc -l < "$CALLS") == 1 ]] || return 0',
+                '    printf \'watch %s\\n\' "$WATCHED"; stat -L -c \'stamp %n %.9Y %i\' -- "$WATCHED"',
+                '    if [[ "$CHANGE" == 1 ]]; then (sleep 0.2; touch -d @1000000000 "$WATCHED") > /dev/null & fi',
+                "    return 3",
+                "}",
+                "PY=check_fixture LOCAL_RELEASE_WAIT_SCRIPT=wait BUILDLOG_CALL_ID=call PHASE_RESOURCE_WAIT=''",
+                "PLACEMENT_EVIDENCE_EPISODE='' HOLD_WAITER_PID='' PLACEMENT_EPISODE=one",
+                f"PLACEMENT_WAIT_MEMORY={int(kind != 'evidence')} BUILD_TARGETS_POLL_S={poll_seconds}",
+                "start_routing_wait() { :; }",
+                "build_hold_nothing_held() { return 0; }",
+                *(shell_function(source, name) for name in
+                  ("wait_for_placement", "placement_wait_stamp", "placement_wait_clock", "wait_placement_step",
+                   "placement_wait_sleep")),
+                "wait_for_placement",
+            ))
+            started = time.monotonic()
+            result = subprocess.run(["bash", "-c", script], env={**verify_test_environment(), "CALLS": str(calls),
+                                    "WATCHED": str(watched), "CHANGE": str(int(change))},
+                                    capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return calls.read_text().splitlines(), time.monotonic() - started
+
+    def test_a_resource_wait_checks_again_after_a_watched_change(self) -> None:
+        calls, seconds = self.run_wait_loop("resource", 60, change=True)
+        self.assertEqual(calls, ["assignment", "assignment"])
+        self.assertLess(seconds, 30)
+
+    def test_an_evidence_wait_ends_at_the_first_change(self) -> None:
+        calls, seconds = self.run_wait_loop("evidence", 60, change=True)
+        self.assertEqual(calls, ["assignment"])
+        self.assertLess(seconds, 30)
+
+    def test_a_wait_with_no_change_ends_at_its_deadline(self) -> None:
+        calls, seconds = self.run_wait_loop("resource", 2, change=False)
+        self.assertEqual(calls, ["assignment"])
+        self.assertGreaterEqual(seconds, 1)
 
     def assert_missing_fixture_ends_wait(self, script: str) -> str:
         with tempfile.TemporaryDirectory() as directory:
@@ -219,6 +267,7 @@ wait_fixture() {
             "start_routing_wait() { :; }",
             "build_hold_nothing_held() { return 0; }",
             shell_function(source, "wait_for_placement"),
+            shell_function(source, "placement_wait_clock"),
             shell_function(source, "route_test"),
             "status=0; route_test || status=$?",
             'printf "waiter=%s\n" "$HOLD_WAITER_PID"; exit "$status"',
@@ -228,7 +277,7 @@ wait_fixture() {
     def test_token_wait_propagates_a_deleted_pause_fixture_failure(self) -> None:
         source = Path(__file__).with_name("verify.sh").read_text()
         script = "\n".join((
-            "TOKEN_USED=1 TOKEN_HELD=0 TOKEN_SUPERSEDED=0 TOKEN_WAIT_NOTE_MIN=5",
+            "TOKEN_USED=1 TOKEN_HELD=0 TOKEN_WAIT_NOTE_MIN=5",
             "TOKEN_FIRST_WAIT_DONE=0 TOKEN_WAIT_HOLD_CHECK='' TOKEN_WAITER_FILE=$FIXTURE.waiter",
             "buildlog_check_nested_step() { :; }",
             "sync_token_state() { :; }",
@@ -239,6 +288,7 @@ wait_fixture() {
             "token_wait_note() { :; }",
             "sleep() { wait_fixture; }",
             shell_function(source, "token_wait_left"),
+            shell_function(source, "check_token_supersession"),
             shell_function(source, "acquire_token"),
             "status=0; acquire_token || status=$?",
             '[[ ! -e "$TOKEN_WAITER_FILE" ]] || exit 75',

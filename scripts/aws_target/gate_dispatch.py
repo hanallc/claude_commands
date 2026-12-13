@@ -4,10 +4,11 @@ from __future__ import annotations
 from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass, replace
 import json
+import os
 from pathlib import Path
 import sys
 import time
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 from scripts.aws_target.ledger import (
     CostLedger, GateAbsent, GateLaunchPending, GateTerminated, LedgerLockBusy, LedgerLockDeadline, LedgerUnavailable,
@@ -21,7 +22,13 @@ from scripts.lib.process_stop import GateController
 
 from scripts.aws_target.controller_lock import ledger_writer
 
+if TYPE_CHECKING:
+    from collections.abc import Collection
+
 LEDGER_WRITER_PROTOCOL = 3
+# The queue folder names each claim journal aws-gate-<claim id>.json and each request file aws-gate-request-<key>.json.
+JOURNAL_PREFIX = 'aws-gate-'
+REQUEST_PREFIX = 'aws-gate-request-'
 
 
 def gate_dispatch_binding_path(sidecar: Path) -> Path:
@@ -134,6 +141,17 @@ class GateDispatchJournal:
     def lock(self, *, wait: bool = True) -> AbstractContextManager[LockResult]:
         return exclusive(self.path.with_suffix('.lock'), wait=wait)
 
+    def remove(self) -> bool:
+        """Remove the journal and its lock file of a closed dispatch; False while another process holds the lock."""
+        lock_path = self.path.with_suffix('.lock')
+        with self.lock(wait=False) as access:
+            if access is LockResult.BUSY:
+                return False
+            self.path.unlink(missing_ok=True)
+            # exclusive() opens the path again when its holder removed the file, so the lock stays safe.
+            lock_path.unlink(missing_ok=True)
+        return True
+
     def register(self, claim: placement.ProviderClaimReference, holder: placement.ClaimHolderIdentity,
                  folder: Path) -> None:
         """Persist a service folder before the service can start."""
@@ -143,7 +161,11 @@ class GateDispatchJournal:
                 write_text_atomic(self.path, _gate_dispatch_text(replace(record, folders=(*record.folders, folder))))
 
     def previous_dispatch_closed(self, binding: GateDispatchBinding) -> bool:
-        record = self.read()
+        try:
+            record = self.read()
+        except FileNotFoundError:
+            # The queue removes a journal only after it forgets the closed episode.
+            return True
         if record.binding != binding:
             raise LedgerUnavailable('The saved AWS request names a different dispatch')
         if record.state == "prelaunch":
@@ -213,3 +235,34 @@ class GateDispatchJournal:
                 return state
         except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
             return placement.DispatchPathPending(f'Local AWS dispatch evidence is unavailable. {error}')
+
+
+def _named_claim(path: Path) -> str | None:
+    """Give the claim id of a journal or request file; None for a request file that is gone."""
+    if not path.name.startswith(REQUEST_PREFIX):
+        return path.stem.removeprefix(JOURNAL_PREFIX)
+    try:
+        return GateDispatchBinding.read(path).claim.claim_id
+    except FileNotFoundError:
+        return None
+
+
+def remove_unheld_files(folder: Path, held: Collection[str]) -> int:
+    """Remove each journal, request and lock file whose claim id is not in held; a busy lock keeps its files."""
+    with os.scandir(folder) as entries:
+        names = {Path(entry.name).stem for entry in entries
+                 if entry.name.startswith(JOURNAL_PREFIX) and entry.name.endswith(('.json', '.lock'))}
+    removed = 0
+    for name in sorted(names):
+        path, lock_path = folder / f'{name}.json', folder / f'{name}.lock'
+        try:
+            with exclusive(lock_path, wait=False) as access:
+                if access is LockResult.BUSY or _named_claim(path) in held:
+                    continue
+                path.unlink(missing_ok=True)
+                # exclusive() opens the path again when its holder removed the file, so the lock stays safe.
+                lock_path.unlink(missing_ok=True)
+                removed += 1
+        except (OSError, ValueError) as error:
+            print(f'The AWS gate file {path.name} stays. {error}', file=sys.stderr, flush=True)
+    return removed

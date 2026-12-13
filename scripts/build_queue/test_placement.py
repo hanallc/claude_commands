@@ -30,7 +30,10 @@ from scripts.aws_target import cloud_gate, cloud_gate_run, gate_dispatch, ledger
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT_FLAG, DailyLimitScope
 from scripts.aws_target.gate_pin import NO_PIN, UNPINNED, Pinned, gate_pin
 from scripts.aws_target.ledger_test_support import account_fixture_path
+from scripts.build_hold import build_hold
+from scripts.build_hold.build_hold_test_support import fixture_hold_words
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
+from scripts.build_hold.shared_state_defaults import ssh_hold_target
 from scripts.build_queue import admission_protocol as wire, admission_records as records, admission_service as service, placement
 from scripts.build_queue import admission_client as client, mac_run, queue_snapshot
 from scripts.build_queue import admission_wire as status_wire
@@ -38,7 +41,7 @@ from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue import cloud_progress, limits_view, memory_feed, progress_profile
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.build_queue.admission_test_support import (
-    AdmissionFixture, FixedSystemReader, GIB, only_admitted,
+    AdmissionFixture, BUILD_QUEUE_ADDRESS, FixedSystemReader, GIB, only_admitted,
 )
 from scripts.buildlog import store
 from scripts.build_targets import build_targets, mac_linux, target_config
@@ -55,7 +58,7 @@ from scripts.message.unit_labels import UnitLabels
 from scripts.lib import atomic_file, conf, free_space, process_start
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.build_queue.queue_fixture import write_memory_config, write_process
-from scripts.build_queue.placement_test_support import adopt_assignment, ALLOWED_HOST, assignment_for, authorize_mac, aws_gate_request, confirm_scaler_absent, consume_guest_permission, consume_permission, coordinator_holder, dispatch_probe_pending, FIXTURE_GUEST_ROUTE, FIXTURE_MAC_SCOPE, guest_gate, HANA_REPOSITORY, local_candidate, local_cargo_request, mac_claim_request, mac_linux_and_natedev_request, mac_linux_candidate, mac_linux_fixture, mac_outage_report, ManualEvidenceWorker, placement_request, PlacementFixture, publish_candidate, read_aws_gate_evidence, register_scaler, scaler_gate_request, scaler_launch, scoped_cargo_request, SUBMITTING_SESSION, with_cargo_folder, write_guest_launch, write_guest_no_start_proof, write_guest_proof
+from scripts.build_queue.placement_test_support import adopt_assignment, ALLOWED_HOST, assignment_for, authorize_mac, aws_gate_request, confirm_scaler_absent, consume_guest_permission, consume_permission, coordinator_holder, dispatch_probe_pending, FIXTURE_GUEST_ROUTE, FIXTURE_MAC_SCOPE, guest_gate, HANA_REPOSITORY, local_candidate, local_cargo_request, mac_claim_request, mac_linux_and_natedev_request, mac_linux_candidate, mac_linux_fixture, mac_outage_report, ManualEvidenceWorker, placement_request, PlacementFixture, publish_candidate, read_aws_gate_evidence, register_scaler, scaler_gate_request, scaler_launch, scoped_cargo_request, SUBMITTING_SESSION, with_cargo_folder, with_route_fields, write_guest_launch, write_guest_no_start_proof, write_guest_proof
 from scripts.build_queue.test_snapshot_codec import OLDER_CLIENTS, pinned_snapshot_reader
 from scripts.build_targets.target_config import ANY_ELIGIBLE_TARGET, LOCAL_CALLER, PinnedTarget, mac_linux_end_proof_journal
 from scripts.message.session_send_test_support import forbid_real_sender
@@ -1432,7 +1435,7 @@ class PlacementTests(unittest.TestCase):
             self.assertIn(scaler_key, startup)
             command = f"-m scripts.build_targets.mac_linux --reconcile-end {shlex.quote(guest.episode)} {int(guest.attempt, 16)}"
             self.assertIn(f"{command})", startup)
-            self.assertEqual(messages, [("builds", startup)])
+            self.assertEqual(messages, [(BUILD_QUEUE_ADDRESS, startup)])
 
     def test_guest_recovery_command_names_the_service_state_root(self) -> None:
         with (PlacementFixture(private_child_starts=True) as fixture,
@@ -1506,7 +1509,7 @@ class PlacementTests(unittest.TestCase):
             assert isinstance(reply, wire.PlacementWait), reply
             self.assertEqual(reply.eligibility[0].eligibility, placement.TemporaryExclusion("busy"))
 
-    def test_unindexed_scaler_alerts_builds_and_keeps_its_settlement_probe(self) -> None:
+    def test_unindexed_scaler_alerts_the_duty_holder_and_keeps_its_settlement_probe(self) -> None:
         reconcile = mock.Mock()
         provider = mock.Mock(spec=service.CloudGateProvider, reconcile_dispatch=reconcile)
         sent = threading.Event()
@@ -1542,7 +1545,7 @@ class PlacementTests(unittest.TestCase):
                                       "--directory", str(fixture.root / ".local/state/build-targets/aws")))
                 self.assertIn(f"{attempt!r} (ledger-wide cleanup, queue unit: run {command})", startup)
                 LauncherHangGuard("Send startup alert").event(sent)
-                alert.assert_called_once_with("builds", startup)
+                alert.assert_called_once_with(BUILD_QUEUE_ADDRESS, startup)
 
             with self.subTest(check="settlement probe"):
                 worker = fixture.server.host_targets.get(("scaler", assignment.destination.target))
@@ -1697,7 +1700,7 @@ class PlacementTests(unittest.TestCase):
                 with self.subTest(pin="--box-type"):
                     # List 931: a pinned run reads only its own rows, so it never shares the reading of an unpinned run.
                     availability.reset_mock()
-                    _ = fixture.read_host_evidence(replace(first, command=(*first.command, "--box-type", "c7a.8xlarge")))
+                    _ = fixture.read_host_evidence(replace(first, aws_only=gate_pin("c7a.8xlarge", "")))
                     availability.assert_called_once_with(mode=SuiteMode.GATE, daily_limit=COUNTED_IN_DAILY_LIMIT,
                                                          pin=gate_pin("c7a.8xlarge", ""))
 
@@ -2922,11 +2925,11 @@ class PlacementTests(unittest.TestCase):
             local = placement_request(fixture, since=fixture.clock.now() - 60)
             mac = local.constraints.candidates[0]
             local = replace(local, prerequisite=placement.TokenNotRequired(), route=LOCAL_CALLER,
+                identity=replace(local.identity, asked=wire.AskedMachines(("natedev",))),
                 constraints=replace(local.constraints, candidates=(local_candidate(fixture),
                     replace(mac, eligibility=placement.FixedExclusion(LOCAL_CALLER.reason)))))
             pinned = placement_request(fixture, since=fixture.clock.now() - 30)
-            pinned = replace(pinned, route=PinnedTarget("natedev"),
-                constraints=replace(pinned.constraints, candidates=(local_candidate(fixture),)))
+            pinned = with_route_fields(pinned, PinnedTarget("mac"))
             routed = placement_request(fixture, since=fixture.clock.now() - 10)
             routed = replace(routed, constraints=replace(routed.constraints,
                 candidates=(local_candidate(fixture), replace(mac, eligibility=placement.FixedExclusion("linux_only")))))
@@ -2935,8 +2938,8 @@ class PlacementTests(unittest.TestCase):
             view, = fixture.connect(wire.ViewRequest()).replies()
             assert isinstance(view, wire.ViewReply)
             self.assertEqual([(row.pid, row.route) for row in view.reading.view.waiting],
-                             [(local.owner.pid, LOCAL_CALLER), (pinned.owner.pid, PinnedTarget("natedev")),
-                              (routed.owner.pid, ANY_ELIGIBLE_TARGET)])
+                             [(local.owner.pid, LOCAL_CALLER), (pinned.owner.pid, PinnedTarget("mac")),
+                              (routed.owner.pid, target_config.LocalRequired("linux_only"))])
             fixture.free(60 * GIB)
             write_pressure_reading(fixture.root / "pressure")
             _ = fixture.run_pass()
@@ -5385,8 +5388,11 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                 request = placement_request(fixture)
                 assert isinstance(request.profile, records.StepProfile)
                 destination = placement.PlacementDestination("mac", "box", "fixture-box", RepositoryScope("hana"))
+                # Only a saved record has no command kind; the reader then reads the kind from the step name.
+                kind = placement.CommandKindNotSent() if step == "unknown" else request.constraints.command_kind
                 request = replace(request, profile=replace(request.profile, step=step), constraints=replace(
-                    request.constraints, repository=str(repository), candidates=(placement.PlacementCandidate(destination),)))
+                    request.constraints, repository=str(repository), candidates=(placement.PlacementCandidate(destination),),
+                    command_kind=kind))
                 key = fixture.server.host_evidence_key(request, destination)
                 fixture.server.host_requests[key] = request
 
@@ -7208,7 +7214,7 @@ class MacOrderTests(unittest.TestCase):
                            answer: MacProbeAnswer, selection: placement.HostSelection,
                            route: target_config.StepRoute) -> wire.PlacementRequest:
         request = placement_request(fixture, session=OwningSession(name), since=fixture.clock.now() - age)
-        request = replace(request, route=route, constraints=replace(request.constraints, selection=selection))
+        request = replace(with_route_fields(request, route), constraints=replace(request.constraints, selection=selection))
         fixture.answers[request.constraints.session] = answer
         self.assertIsInstance(fixture.connect(request).replies()[-1], wire.PlacementWait)
         _ = fixture.run_pass()
@@ -7342,11 +7348,12 @@ class MacOrderTests(unittest.TestCase):
         with MacProbeFixture() as fixture, mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker):
             order = self.probe_mac_order(fixture, "blocked", placement.ConfiguredOrder(), target_config.MAC_ONLY)
             self.assertEqual(self.assigned(fixture, order.older, order.younger), [])
-            prepare = cast(Callable[[service.PlacementEvidenceKeys, int], dict[str, float]],
+            prepare = cast(Callable[[service.PlacementEvidenceKeys, int, int], dict[str, float]],
                            getattr(fixture.server, "_prepare_placements"))
 
-            def finish_probe(keys: service.PlacementEvidenceKeys, hold_seconds: int) -> dict[str, float]:
-                mac_busy_refusals = prepare(keys, hold_seconds)
+            def finish_probe(keys: service.PlacementEvidenceKeys, hold_seconds: int,
+                             slots_used: int) -> dict[str, float]:
+                mac_busy_refusals = prepare(keys, hold_seconds, slots_used)
                 candidate, = fixture.server.placement_eligibility[order.older.episode]
                 self.assertEqual(candidate.eligibility, placement.TemporaryExclusion("blocked"))
                 fixture.answers[order.older.constraints.session] = "free"
@@ -8243,6 +8250,64 @@ class MacOrderTests(unittest.TestCase):
 
 
 NatedevCause = records.HeadCause | records.WaitReason | wire.CloudSlotWait | wire.PlacementEvidenceWait | wire.PlacementResourceWait
+
+
+class NamedTargetHoldTests(unittest.TestCase):
+    def hold(self, target: str, *, keep: tuple[build_hold.ProcessIdentity, ...] = ()) -> Path:
+        with ssh_hold_target(target):
+            directory = build_hold.holder_directory()
+            identity = build_hold.HolderIdentity("hold-fixture", "hold fixture")
+            _ = build_hold.write_hold(directory, identity, "inspect target", build_hold.NoReleaseEta(),
+                                      datetime.now(UTC), keep, words=fixture_hold_words())
+            return build_hold.holder_path(directory, identity.key)
+
+    def test_a_named_hold_keeps_a_waiter_in_place_until_release(self) -> None:
+        for target in ("mac", "mac-linux"):
+            with self.subTest(target=target), PlacementFixture() as fixture:
+                request = (placement_request(fixture) if target == "mac"
+                           else mac_linux_and_natedev_request(fixture, natedev=False))
+                request = replace(request, constraints=replace(request.constraints, selection=placement.PinnedHost(target)))
+                path = self.hold(target)
+                _ = publish_candidate(fixture, request)
+                wait, = fixture.connect(request).replies()
+                assert isinstance(wait, wire.PlacementWait), wait
+                self.assertEqual(wait.position, 1)
+                self.assertEqual(wait.wait, wire.PlacementResourceWait(
+                    target, placement.TARGET_HELD, placement.ResourceHolderUnit("hold fixture")))
+                self.assertNotIn(request.episode, fixture.server.current_assignments)
+                path.unlink()
+                _ = fixture.run_pass()
+                granted = assignment_for(fixture, request)
+                self.assertEqual(granted.since, request.since)
+                self.assertEqual(granted.destination.target, target)
+
+    def test_a_named_hold_checks_an_offer_again_before_launch(self) -> None:
+        for target in ("mac", "mac-linux"):
+            with self.subTest(target=target), PlacementFixture() as fixture:
+                request = (placement_request(fixture) if target == "mac"
+                           else mac_linux_and_natedev_request(fixture, natedev=False))
+                _ = publish_candidate(fixture, request)
+                assignment = assignment_for(fixture, request)
+                if target == "mac":
+                    claim = adopt_assignment(fixture, request, assignment)
+                    consume = consume_permission("named-hold", assignment, claim)
+                else:
+                    gate_process = guest_gate(fixture, assignment)
+                    destination = assignment.destination
+                    claim = placement.ProviderClaimReference(destination.provider, destination.target, destination.scope,
+                        mac_test.MAC_LINUX_CLAIM_ID_PREFIX + "fixture", assignment.episode, assignment.attempt)
+                    holder = placement.ClaimHolderIdentity(assignment.owner.host, gate_process.pid, gate_process.start_time)
+                    consume = wire.ConsumePermission("named-hold", assignment, claim, holder, guest_proof_required=True)
+                path = self.hold(target)
+                with mock.patch.object(mac_run, "claim_held", return_value=True):
+                    refused, = fixture.server.handle_request(consume)
+                    assert isinstance(refused, wire.DispatchStatus), refused
+                    self.assertEqual(refused.permission, placement.NoLaunchPermission(placement.TARGET_HELD))
+                    path.unlink()
+                    kept = build_hold.ProcessIdentity(request.owner.pid, request.owner.start_time)
+                    _ = self.hold(target, keep=(kept,))
+                    started, = fixture.server.handle_request(replace(consume, request_id="named-hold-keep"))
+                    self.assertIsInstance(started, wire.FirstAuthorization)
 
 
 class NatedevOnlyHoldTests(unittest.TestCase):

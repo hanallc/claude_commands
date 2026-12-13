@@ -122,9 +122,9 @@ def availability(mode: gate_routes.SuiteMode = gate_routes.SuiteMode.GATE, daily
         checked_at = time.time()
         now = int(checked_at)
         quota_pause_seconds = values.whole('capacity_pause.maximum_seconds')
-        history = run_cost.read_placement_run_history(snapshot.launch_history, checked_at, values, policy,
-                                                       policy.text('region'))
-        eligible = run_cost.gate_variant_eligibility(variants, history.run_history.evidence, mode.value,
+        journal = snapshot.launch_history
+        timing = run_cost.read_gate_timing(journal, checked_at, policy)
+        eligible = run_cost.gate_variant_eligibility(variants, timing.evidence, mode.value,
                                                     max_gate_minutes=values.whole('max_gate_minutes'))
         if not eligible.variants:
             return Unavailable(NO_GATE_RUN_TIME_VARIANT)
@@ -134,8 +134,10 @@ def availability(mode: gate_routes.SuiteMode = gate_routes.SuiteMode.GATE, daily
                  and not fit.full and not fit.recently_refused]
         if not ready:
             return Unavailable('No gate variant has current Spot quota room')
-        if all((variant.region, variant.instance_type, variant.zone) in history.capacity_pauses
-               or (variant.region, variant.zone) in history.interrupted_zones for variant in ready):
+        placement_history = run_cost.read_placement_run_history(journal, checked_at, values, policy,
+                                                                policy.text('region'))
+        if all((variant.region, variant.instance_type, variant.zone) in placement_history.capacity_pauses
+               or (variant.region, variant.zone) in placement_history.interrupted_zones for variant in ready):
             return Unavailable('All gate variants with Spot quota room are in a zone pause')
         proposed = replace(ledger.gate_booking(values, 'placement-preview', now, now + values.whole('lifetime_minutes') * 60),
                            daily_limit=daily_limit)

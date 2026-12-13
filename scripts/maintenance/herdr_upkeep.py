@@ -28,16 +28,23 @@ def _cadence() -> Schedule:
 
 
 def upkeep() -> None:
+    try:
+        _upkeep_herdr()
+    finally:
+        from scripts.production import gate
+        from scripts.production.gate_modules import GateRefused
+
+        try:
+            _ = gate.check_nightly_assignments()
+        except (GateRefused, OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"herdr-upkeep: nightly result check: {error}", file=sys.stderr)
+
+
+def _upkeep_herdr() -> None:
     from scripts.accounts import accounts
     from scripts.agents import shutdown_record, stop_resume
     from scripts.herdr import detection_rules, herdr
-    from scripts.production import gate, staff, the_list
-    from scripts.production.gate_modules import GateRefused
-
-    try:
-        _ = gate.check_nightly_assignments()
-    except (GateRefused, OSError, ValueError, subprocess.SubprocessError) as error:
-        print(f"herdr-upkeep: nightly result check: {error}", file=sys.stderr)
+    from scripts.production import staff, the_list
 
     if shutdown_record.active():
         return
@@ -48,6 +55,8 @@ def upkeep() -> None:
         _ = herdr.restore_server(herdr.shared_session(),
             int(operation_deadline.remaining(herdr.PROGRAM_TIMEOUT_SECONDS) * 1000),
             session_kind=herdr.security_session())
+        if unavailable := herdr.refresh_pane_shell():
+            print(f"herdr-upkeep: pane shell wrapper: {unavailable}", file=sys.stderr)
         running = {session["name"] for session in herdr.live_sessions()}
         herdr.save_shared_layout(running)
         _ = detection_rules.refresh(running, herdr.reload_agent_rules)

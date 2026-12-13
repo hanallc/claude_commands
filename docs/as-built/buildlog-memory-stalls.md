@@ -116,7 +116,7 @@ A failed write prints `buildlog sample: machine facts not saved: <error>` and th
 ### Memory stop notices
 
 The natedev minute sample reads the journal after the machine checks. The first sample saves the journal tail cursor and sends no notices.
-Each later sample reads through the sample time. The journal record must show an earlyoom kill, a kernel `global_oom` kill, or a kernel OOM at the `builds.slice` limit.
+Each later sample reads through the sample time. The journal record must show an earlyoom kill, a kernel `global_oom` kill, a kernel OOM at the `builds.slice` limit, or a kernel OOM at the limit of an agent pane scope.
 The kernel limit must give the full path of the queue slice in `oom_memcg`.
 The watch gets the queue slice path from `cgroup_capture.builds_path()`.
 The watch skips journal records that have no boot ID.
@@ -125,15 +125,22 @@ The journal read uses `size.fast.seconds` in `waits.conf`. The current limit is 
 If the read reaches the limit or the setting is unusable, the sample reports the reason and keeps the cursor.
 The next sample reads again. Reports and `loan_starts.py` use their existing result for an unavailable journal.
 
-Each stop sends a session message to bob and builds. The message gives the stop time, the process name, and its PID.
-The key contains the host, boot ID, journal cursor, and recipient. The sender accepts each key once.
-The cursor advances after both recipients accept all notices from that read. A failed send retries with the same key on the next sample.
+Each stop sends a session message to the `machine-outage-alerts` duty holder. The message gives the stop time, process name, and PID.
+The key contains the host, boot ID, journal cursor, and duty. The sender accepts each key once.
+The cursor advances after the sender confirms acceptance of all notices from that read.
+A failed send uses the same key on the next sample.
+
+A stop at an agent pane limit (List 890) goes to the pane owner, not to bob and builds. The `oom_memcg` path is a scope in the `agents_slice` of `codex_daemon.conf`.
+`pane_owner` reads the processes still in that scope. The first one with `CODEX_THREAD_ID` or `CLAUDE_CODE_SESSION_ID` gives the address `codex:<thread>` or `session:<id>`.
+When no process in the scope has a session, the message goes to the `unrouted-alerts` duty holder through `duty_alert.recipient`.
+The message gives the stop time, the limit, the process name, its PID and the scope. It says that the pane used more memory than the limit, and that the other processes continue.
+The key ends in `:pane`. The Memory stop switch on the Alerts page also turns this message off.
 
 On a stop, the watch names each queue step that ran at the stop time: admitted before the stop and not ended at it.
 `loan_starts.queue_starts` reads these steps from the queue lifecycle log, `admission/queue_times.jsonl`, over `DEFAULT_LOOKBACK_HOURS`.
 The sample comes up to a minute after the stop, so a step that ended in that time is still named (List 889).
 Each line gives the step, folder, PID, need and peak. The peak comes from the memory trace, else from the end record.
-Both recipients get the same message in each send attempt. A retry names the same steps.
+A retry names the same steps.
 The message still goes when no step ran at the stop or the log is not readable.
 
 An ended queue step with outcome `killed` adds context to the closest journal stop in the same sample window.
