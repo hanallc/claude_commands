@@ -1392,8 +1392,13 @@ def resume_group(group_id: str) -> None:
 
 
 def _recoverable_group(groups: dict[str, merge_group_record.GroupRecord],
-                       destination: tuple[str, str] | None = None) -> merge_group_record.GroupRecord | None:
-    """The first group to run again; with a destination, only a group of that destination and branch."""
+                       destination: tuple[str, str] | None = None,
+                       serves: Callable[[str], bool] = lambda _production: True,
+                       ) -> merge_group_record.GroupRecord | None:
+    """The first group to run again; with a destination, only a group of that destination and branch.
+
+    serves keeps only the groups of the productions that it accepts.
+    """
     from scripts.production import merge_group_record
 
     running = land_runs.running_lands()
@@ -1401,6 +1406,8 @@ def _recoverable_group(groups: dict[str, merge_group_record.GroupRecord],
         if group.step is merge_group_record.Step.DONE or _running(group, running):
             continue
         if destination is not None and (group.pinned.production, group.pinned.merge_branch) != destination:
+            continue
+        if not serves(group.pinned.production):
             continue
         hold = group.hold
         if (hold is None or hold.reason is merge_group_record.HoldReason.FILING_FAILED
@@ -1416,8 +1423,35 @@ def recover_group(*, retry_filing: RetryFiling | None = None) -> Claim | None:
     """Find interrupted work or a requested resume before the next claim."""
     with _reconciled() as (items, groups):
         _release_finished_groups(items, groups, retry_filing=retry_filing)
-        group = _recoverable_group(groups)
+        group = _recoverable_group(groups, serves=_caller_serves())
         return _saved_claim(group) if group is not None else None
+
+
+def _caller_serves() -> Callable[[str], bool]:
+    """Accept the productions that the calling merge unit serves (linus, Dec 14).
+
+    Recovery offered a group of another merge unit to every merge unit. A caller that is no merge unit, or no
+    staff record, accepts every production. A production that no merge unit serves is accepted too.
+    """
+    unreadable = (CheckpointRefusal, OSError, ValueError, LookupError, staff.StaffRefused)
+    try:
+        record = staff.snapshot()
+        identity = staff.caller_identity()
+    except unreadable:
+        return lambda _production: True
+    caller = record.by_current_session(identity) if identity else None
+    if caller is None or caller.unit_type != staff.UnitDetails("merge"):
+        return lambda _production: True
+
+    def serves(production: str) -> bool:
+        with staff.supplied_snapshot(record):
+            try:
+                unit = merge_unit_of(production, record)
+            except unreadable:
+                return True
+        return unit is None or unit.id == caller.id
+
+    return serves
 
 
 def reconcile_group(group_id: str) -> merge_group_record.GroupRecord:
@@ -1587,7 +1621,13 @@ def listing() -> str:
         return "the land line is empty"
     groups = _groups()
     preview_groups(items, groups)
-    recovery = _recoverable_group(groups)
+    # A row waits only for a group of its own destination and branch (linus, Dec 14).
+    recoveries: dict[tuple[str, str], merge_group_record.GroupRecord | None] = {}
+
+    def recovery_of(place: tuple[str, str]) -> merge_group_record.GroupRecord | None:
+        if place not in recoveries:
+            recoveries[place] = _recoverable_group(groups, place)
+        return recoveries[place]
 
     rows: list[str] = []
     with _check_holds(items, None) as held:
@@ -1610,7 +1650,7 @@ def listing() -> str:
                 reason = "ready for take-bump"
             elif _red_fix(item):
                 reason = "red fix: next for take-bump"
-            elif recovery is not None:
+            elif (recovery := recovery_of(_target(item)[:2])) is not None:
                 reason = f"waits for recovery of group {recovery.group_id}"
             suffix = f" ({reason})" if reason else ""
             rows.append(f"{number}. {item['label']}: {', '.join(named) or 'no commit'}{suffix}")

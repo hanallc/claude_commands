@@ -1355,6 +1355,8 @@ The group record saves the request ID for each member.
 Each group record saves a claim sequence number. Recovery takes active groups in claim order, not in group ID order.
 `recover-group` finds interrupted work, failed filings, and requested search resumes before the next claim.
 `recover-group` also finds groups held by a merge record refusal that identifies one checkpoint.
+A merge unit that runs `recover-group` gets only groups of the productions that it serves.
+In `list`, a row waits only for the recovery of a group of its own destination and branch.
 The runner returns that checkpoint with the refusal and plans the remaining rows again.
 If published main contains a checkpoint, the group records it as merged and continues with the remaining checkpoints.
 A saved refusal does not return a row whose batch line changed; the group gates the new line.

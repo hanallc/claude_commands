@@ -750,6 +750,32 @@ class LandQueueTests(unittest.TestCase):
         with self.assertRaisesRegex(land_queue.Refusal, f"Run group {first.group_id} before claiming another group"):
             _ = land_queue.claim_group()
 
+    def test_list_and_recovery_name_only_a_group_of_the_row_or_caller_destination(self) -> None:
+        """linus Dec 14: list and recover-group named group 52 of another destination for every row and unit."""
+        self._private_list()
+        merger = staff.StaffRow(staff.StaffId("5c1d6a8e-3f4b-4e8a-9a51-0d2f4b7c9e13"), "unit", "merger",
+                                staff.ReportsTo(RUNNER.id), unit_type=staff.UnitDetails("merge"),
+                                current_session=staff.StaffId("9b0e2d71-6c3a-4f58-8e14-7a5d3c2b1f60"))
+        _ = (self.root / "staff.json").write_text(
+            json.dumps({"schema": 1, "rows": [row.to_json() for row in (OTHER, RUNNER, merger)]}), encoding="utf-8")
+        _ = the_list.add(OTHER.id, "A queued change", owner=RUNNER.id, source="test", changes={})
+        self._add_approved("unit-1 l1", "1" * 40, destination="example")
+        first = land_queue.claim_group(destination=("example", "production"),
+                                       requested=(land_queue.BatchCommit("unit-1", "l1", "1" * 40),))
+        assert first is not None
+        self._add_approved("unit-2 l1", "2" * 40, destination="example")
+        self._add_approved("other-production l1", "a" * 40, destination="different")
+        rows = {line.split(":", 1)[0].split(". ", 1)[1]: line for line in land_queue.listing().splitlines()}
+        self.assertIn(f"waits for recovery of group {first.group_id}", rows["unit-2 l1"])
+        self.assertNotIn("waits for recovery", rows["other-production l1"])
+        self.merge_units.update({"example": RUNNER, "different": merger})
+        with patch.object(staff, "caller_identity", return_value=str(merger.current_session)):
+            self.assertIsNone(land_queue.recover_group())
+            self.merge_units["example"] = merger
+            recovered = land_queue.recover_group()
+        assert recovered is not None
+        self.assertEqual(recovered.group_id, first.group_id)
+
     def test_the_claim_fetches_the_commit_of_a_row_with_no_producer_go(self) -> None:
         self._private_list()
         _ = the_list.add(OTHER.id, "A queued change", owner=RUNNER.id, source="test", changes={})
