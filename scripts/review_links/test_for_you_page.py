@@ -28,7 +28,9 @@ from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import producer_map, record_store, refused_actions, staff, the_list, update_registration
 from scripts.production.staff_test_support import fixture_runtime_id
-from scripts.review_links import answer_sources, change_page, for_you, for_you_page, item_links, page_frame, review_submissions
+from scripts.review_links import (
+    answer_sources, change_page, for_you, for_you_page, item_links, page_frame, review_submissions, send_hold,
+)
 from scripts.review_links.list_page_test_support import ListPageFixture, NOW, OWNER
 from scripts.review_links.test_page_frame import window_probe_results
 from scripts.statusline import rebuild_row
@@ -556,21 +558,45 @@ document.querySelector('[data-refusal-answer="Keep it"]').click();
     def test_answer_with_undo_shows_confirmed_delivery(self) -> None:
         unit, draft = self.refusal_draft()
         _ = update_registration.file_refusal_question(unit, NOW, draft)
-        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\npage_refresh_seconds=5\n")
+        # Keep the automatic refresh outside the probe.
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\npage_refresh_seconds=60\n")
+        delivered = threading.Event()
+        deliver = change_page.deliver_with_outcome
+        read_hold = send_hold.Holds.result
+
+        def deliver_answer(delivery: change_page.MessageDelivery | change_page.NoMessageDelivery,
+                           status: change_page.DeliveryStatus) -> change_page.DeliveryOutcome:
+            outcome = deliver(delivery, status)
+            if isinstance(outcome, change_page.DeliveryConfirmed):
+                delivered.set()
+            return outcome
+
+        def read_completed_hold(holds: send_hold.Holds, hold_id: str, *,
+                                wait: float) -> send_hold.HeldResponse | send_hold.HoldState:
+            result = read_hold(holds, hold_id, wait=wait)
+            if isinstance(result, send_hold.HeldResponse) and result.status == 200:
+                # Start the refresh after the delivery completes.
+                self.assertTrue(delivered.wait(5), "The answer delivery did not complete.")
+            return result
+
         with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
                                       "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
               patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
               patch.object(change_page, "send_to_staff", return_value="sent") as send,
+              patch.object(change_page, "deliver_with_outcome", deliver_answer),
+              patch.object(send_hold.Holds, "result", read_completed_hold),
               patch.object(review_submissions, "move_reply_proofs"), self.studio_review_server() as origin):
             browser = self.firefox()
             url = origin + for_you_page.PAGE_PATH
             with browser.single_origin_page(url, 1440, 900, dark=True, reduced_motion=True):
                 browser.wait_for_load(url)
                 probe = r"""
-const done=arguments[0], card=document.querySelector('.for-you-refusal');
+const done=arguments[0], cards=document.querySelector('[data-for-you-cards]');
+const currentCard=()=>cards.querySelector('.for-you-refusal');
 const status=document.querySelector('[data-for-you-answer-sent]');
 const fetchPage=window.fetch.bind(window);
-let held=false,partial=false,kept=false,wordsSaved=false;
+const partialToken='fixture-partial-read';
+let held=false,partial=false,kept=false,wordsSaved=false,cardBeforePartial;
 window.fetch=async(url,options)=>{
  const response=await fetchPage(url,options);
  if(options?.method==='POST' && response.headers.get('X-Send-Hold')==='held') held=true;
@@ -578,34 +604,41 @@ window.fetch=async(url,options)=>{
     response.headers.get('X-Send-Hold')!=='pending'){
   wordsSaved=(await response.clone().json()).words_saved===true;
  }
- if(held && !partial && url===location.pathname && response.ok){
+ if(wordsSaved && !partial && url===location.pathname && response.ok){
   const page=await response.clone().text();
-  if(!page.includes('class="for-you-refusal"')){
-   partial=true;
-   setTimeout(()=>{
-    kept=card.isConnected && status.hidden;
-    document.dispatchEvent(new Event('visibilitychange'));
-   });
-   return new Response(page.replace(' data-refusal-read-complete',''));
+  const card=currentCard();
+  if(!partial && card?.hasAttribute('data-refusal-delivery') &&
+     page.includes(' data-refusal-read-complete') && !page.includes('class="for-you-refusal"')){
+   cardBeforePartial=card;
+   return new Response(page.replace(' data-refusal-read-complete','')
+    .replace(/data-clear-token="[^"]*"/,'data-clear-token="'+partialToken+'"'));
   }
  }
  return response;
 };
 const observer=new MutationObserver(()=>{
+ // The page copies the token after it applies the partial response.
+ if(!partial && cards.dataset.clearToken===partialToken){
+  partial=true;
+  kept=currentCard()===cardBeforePartial && status.hidden;
+  document.dispatchEvent(new Event('visibilitychange'));
+ }
  if(!status.hidden) finish();
 });
 const timer=setTimeout(finish,19000);
 function finish(){
  clearTimeout(timer);observer.disconnect();
- done({held,partial,kept,wordsSaved,status:status.hidden ? null : status.textContent});
+ done({held,partial,kept,wordsSaved,removed:!currentCard(),status:status.hidden ? null : status.textContent});
 }
-observer.observe(status,{attributes:true});
-card.querySelector('[data-refusal-answer="Keep it"]').click();
+observer.observe(cards,{attributeFilter:['data-clear-token']});
+observer.observe(status,{attributeFilter:['hidden']});
+currentCard().querySelector('[data-refusal-answer="Keep it"]').click();
 """
                 result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
                                                                 {"args": [], "script": probe}))
                 self.assertEqual(result["value"], {
-                    "held": True, "partial": True, "kept": True, "wordsSaved": True, "status": "Answer sent.",
+                    "held": True, "partial": True, "kept": True, "wordsSaved": True, "removed": True,
+                    "status": "Answer sent.",
                 })
         send.assert_called_once()
 
