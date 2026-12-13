@@ -5963,8 +5963,10 @@ window.fetch=()=>new Promise(resolve=>{
   document.querySelector('#filter-show-closed').click();
   await paint();
   item().querySelector('.list-toggle').click();
+  // A Closed answered Question keeps only its "Make it a work item" menu (List 1677).
   check(recordIsOpen(item()) && detail().querySelector('[data-closed-note]') &&
-        !detail().querySelector('[data-feedback-form], [data-kept-question-updates], [data-go-form]'),
+        !detail().querySelector('[data-feedback-form]:not([data-closed-actions]), [data-closed-actions] [value="read"], '
+                                + '[data-kept-question-updates], [data-go-form]'),
         'The saved Closed card opens before the page refresh.');
  }finally{
   window.fetch=fetchPage;
