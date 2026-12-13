@@ -2554,12 +2554,26 @@ def _enrich_entry(path: Path, lines: list[str], item: Visible, merged: str) -> s
             cells.update({"Change": _cell(item.change), CHECK: _cell(item.how()),
                           "Merged": _HASH.sub(lambda _: merged, cells.get("Merged", ""), count=1)})
             if item.image:
-                cells[IMAGE] = _row_image(item.image, cells.get("#", ""))
+                cells[IMAGE] = _entry_image(item.image, _plain(cells.get(IMAGE, "")), cells.get("#", ""))
             filled = _row(path, columns, cells)
             lines[index] = filled + ("\n" if lines[index].endswith("\n") else "")
             return filled
         return ""
     return None
+
+
+def _entry_image(line_image: str, entry_image: str, row: str) -> str:
+    """The picture of a filled entry: the line's image, else the picture that a merge tool put on the entry.
+
+    A commit trailer cannot change, so a replaced picture on the entry stands for a line image that is gone.
+    Each later scan then finds the merge done and does not read the gone image again (List 2467).
+    """
+    try:
+        return _row_image(line_image, row)
+    except ChangeReviewError:
+        if not entry_image:
+            raise
+        return _row_image(entry_image, row)
 
 
 def _held(columns: list[str], rows: list[str], changes: list[Visible], merged: str) -> str:

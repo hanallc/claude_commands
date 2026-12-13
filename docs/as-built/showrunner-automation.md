@@ -584,6 +584,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   Unknown image ids produce refusals and never produce empty image cells.
   A readiness scan reports a refused image of a checkpoint only the first time; later scans do not report it again.
   The merge stays unfinished, so a later scan writes the row when the image is back.
+  A commit trailer cannot change. When a line's image is gone and its merge's entry row has a picture that a merge tool put there, the line fills the entry with that picture. The merge then finishes, and no later scan reads the gone image.
   `list-ready` and `live` report imageless visible lines and add no rows, including for historical commits.
   Register an image with `change_review.py image --image <png>` or `--output <text file>`.
   Then pass the returned id with `--image`.
