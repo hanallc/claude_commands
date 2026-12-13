@@ -117,13 +117,14 @@ class LedgerTests(CostFixture):
             self.assertNotEqual(attempt, old.attempt)
             return decode(item, attempt)
 
-        with (mock.patch.object(history_type, 'read', side_effect=AssertionError('full booking history')),
+        with (ThreadPoolExecutor(max_workers=1) as worker,
+              mock.patch.object(history_type, 'read', side_effect=AssertionError('full booking history')),
               mock.patch.object(ledger, '_decode_gate_reservation', side_effect=decode_booking),
               mock.patch.object(ledger._GateJournalIndex, 'history',  # pyright: ignore[reportPrivateUsage]
                                 side_effect=AssertionError('full launch index')),
               mock.patch.object(ledger._JournalAppend, 'rows',  # pyright: ignore[reportPrivateUsage]
                                 side_effect=AssertionError('full launch journal'))):
-            self.assertEqual(book.spend_days(settings, now), expected)
+            self.assertEqual(worker.submit(book.spend_days, settings, now).result(), expected)
 
     def test_compact_cap_keeps_the_valid_floor_after_a_late_bill(self) -> None:
         day_end = self.start + 86400

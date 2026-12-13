@@ -1,9 +1,11 @@
 """Test the gate cost estimate and the price of saved time."""
 
 from dataclasses import replace
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 import json
+import sqlite3
 from typing import override
 from unittest.mock import patch
 
@@ -92,6 +94,17 @@ class SettledSpotHoursTests(ledger_test_support.CostFixture):
             (self.size, self.region, self.day.date().isoformat()): Decimal('0.25'),
             (self.size, self.region, self.midnight.date().isoformat()): Decimal('0.25'),
         })
+        book.record_inventory(ledger.ResourceInventory(split - 86400, (), 'fixture', builder_removed=True))
+        directory = self.root / 'compact'
+        book.stage_gate_start(directory, self.settings, split + 3600)
+        compact = ledger.CostLedger(directory)
+        expected = {(self.size, self.region, self.midnight.date().isoformat()): Decimal('0.25')}
+        end = self.midnight + timedelta(days=1)
+        self.assertEqual(run_cost.box_hours(compact, self.midnight, end, self.region, 'm7a.4xlarge'), expected)
+        # The report still supports a compact ledger created before the hours index.
+        with closing(sqlite3.connect(directory / ledger.GATE_BOOKING_HISTORY_NAME)) as db, db:
+            db.execute('DROP INDEX booking_box_hours_end').close()
+        self.assertEqual(run_cost.box_hours(compact, self.midnight, end, self.region, 'm7a.4xlarge'), expected)
 
     def test_first_hour_exemption_requires_an_aws_spot_stop(self) -> None:
         start = int(self.midnight.timestamp()) - 1800

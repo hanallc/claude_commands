@@ -24,19 +24,20 @@ from enum import Enum, StrEnum
 from fractions import Fraction
 from functools import partial
 from html import escape
+from math import inf
 from pathlib import Path
 from statistics import median
 from typing import Literal, NotRequired, TypedDict
 
 from scripts.alerts import aws_reads
 from scripts.aws_target import (
-    admin_secrets, aws_target, cloud_gate, config as aws_config, console_help, hana_image, ledger,
+    admin_secrets, aws_target, cloud_gate, config as aws_config, console_help, hana_image, ledger, measurement,
     quota_amounts, quota_requests, remote, run_cost, spend as aws_spend, spot_table, teardown,
 )
 from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable, execute_command
 from scripts.aws_target.aws_target import PLACEMENT_SCORE_ACTION, QUOTA_HISTORY_ACTION, ReadFailure, read_failure
 from scripts.aws_target.launch_evidence import (
-    LaunchesRefused, LaunchesWorking, NoLaunchEvidence, launch_evidence, launch_requests,
+    LAUNCH_REQUEST_RESULTS, LaunchesRefused, LaunchesWorking, NoLaunchEvidence, launch_evidence,
 )
 from scripts.lib import conf, user_zone
 from scripts.lib.atomic_file import write_text_atomic
@@ -663,7 +664,7 @@ def spend_data(spend: aws_spend.Spend | aws_config.MeasurementUnavailable, now: 
     return {'unavailable': '', 'tiles': tiles, 'forecast': forecast}
 
 
-def launch_state(records: Sequence[Mapping[str, object]], gate_switch: aws_config.CloudGateSwitch) -> LaunchState:
+def launch_state(journal: ledger.GateLaunchHistory | None, gate_switch: aws_config.CloudGateSwitch) -> LaunchState:
     """Show the switch state or the latest launch evidence."""
     if isinstance(gate_switch, aws_config.CloudGateDisabled):
         return {'kind': 'off', 'reason': f'{gate_switch.setting} in build_targets.conf'}
@@ -671,7 +672,14 @@ def launch_state(records: Sequence[Mapping[str, object]], gate_switch: aws_confi
         return {'kind': 'off', 'reason': f'no lane set for {gate_switch.key} in build_targets.conf'}
     if isinstance(gate_switch, aws_config.AwsSwitchUnusable):
         return {'kind': 'invalid'}
-    return launch_evidence(records, launch_requests(records))
+    if journal is None:
+        return {'kind': 'no-evidence'}
+    newest = journal.newest_launch_at()
+    records = [row for _, row in journal.time_window(-inf if newest is None else newest, inf,
+                                                      results=(*LAUNCH_REQUEST_RESULTS, 'fallback'))]
+    fallbacks = {attempt for row in records if row.get('result') == 'fallback'
+                 and isinstance(attempt := row.get('attempt'), str) and attempt}
+    return launch_evidence(records, journal.attempts_with_results(fallbacks, LAUNCH_REQUEST_RESULTS))
 
 
 class QuotaRequestOutcome(StrEnum):
@@ -828,7 +836,7 @@ def snapshot_notices(tables: spot_table.SpotTables, regions: Set[str],
 def page_data(tables: spot_table.SpotTables, spend: SpendData, now: int,
               placement_readings: Sequence[ledger.SpotPlacementReading] = (), *,
               configured_regions: Set[str],
-              launch_records: Sequence[Mapping[str, object]] = (), limit_notes: Sequence[str] = (),
+              launch_history: ledger.GateLaunchHistory | None = None, limit_notes: Sequence[str] = (),
               late_bill: LateBillData = NO_LATE_BILL,
               gate_switch: aws_config.CloudGateSwitch = GATE_SWITCH_ON,
               saved_amounts: quota_amounts.Amounts | None = None,
@@ -849,7 +857,7 @@ def page_data(tables: spot_table.SpotTables, spend: SpendData, now: int,
     return {
         'read_at': now,
         'render_seconds': 0.0,
-        'launch_state': launch_state(launch_records, gate_switch),
+        'launch_state': launch_state(launch_history, gate_switch),
         'spend': spend,
         'limit_notes': list(limit_notes),
         'late_bill': late_bill,
@@ -975,7 +983,7 @@ def next_gate_size(directory: Path, inputs: run_cost.GatePricingInputs, now: int
                                                    max_gate_minutes=values.whole('max_gate_minutes'))
     placement = run_cost.read_placement_run_history(inputs.journal, now, values, policy, policy.text('region'))
     try:
-        snapshot = ledger.CostLedger(directory).read_snapshot()
+        snapshot = ledger.CostLedger(directory).read_open_gate_evidence()
     except ledger.LedgerUnavailable:
         snapshot = ledger.LedgerEvidence()
     quotas = cloud_gate.gate_quota_capacity(directory, snapshot, now, max_age=policy.whole('price_max_age_seconds'),
@@ -1188,7 +1196,7 @@ def _image_storage_data(directory: Path, at: int, now: int, scopes: Sequence[Ima
                         readings: Sequence[RegionalImageRead]) -> ImageStorageData:
     prices: dict[str, Decimal] = {}
     with suppress(ledger.LedgerUnavailable):
-        inventories = ledger.CostLedger(directory).read_snapshot().inventories
+        inventories = ledger.CostLedger(directory).read_account_evidence().inventories
         if inventories:
             prices = {row.name: row.usd_per_month for row in inventories[-1].resources}
     today = datetime.fromtimestamp(now, UTC).date()
@@ -1272,12 +1280,21 @@ def publish(directory: Path, now: int | None, folder: Path, *, settings_path: Pa
     return page_path
 
 
+def _read_spend(settings_path: Path, directory: Path, now: int, today: str) -> aws_spend.Spend | aws_config.MeasurementUnavailable:
+    try:
+        inputs = measurement.read_inputs(aws_config.account_settings_path(), directory, spend_at=now)
+        snapshot = measurement.read_measurement(settings_path, directory, now, inputs=inputs)
+        return aws_spend.spend_from(inputs, snapshot, directory, now, today)
+    except (OSError, ValueError, ArithmeticError) as error:
+        return aws_config.MeasurementUnavailable(str(error))
+
+
 def _publish(directory: Path, now: int, folder: Path, configuration: conf.ConfigRead, settings_path: Path | None,
              image_api: AwsCli | None, force_image_read: bool) -> Path:
     started = time.perf_counter()
     today = datetime.fromtimestamp(now, UTC).date().isoformat()
     source = settings_path or conf.path('aws_target')
-    read = aws_spend.read_spend(source, directory, now, today)
+    read = _read_spend(source, directory, now, today)
     # One git log read of the settings file, about 50 ms: the daily limits of Yesterday (List 1042).
     spend = spend_data(read, now, configuration.whole('spend_pace_days'), aws_spend.daily_limit_changes(source))
     try:
@@ -1309,7 +1326,7 @@ def _publish(directory: Path, now: int, folder: Path, configuration: conf.Config
         saved_amounts = None
     observed_reads: dict[str, str | None] | None = {} if image_api is not None else None
     data = page_data(tables, spend, now, placement, configured_regions=configured_regions,
-                     launch_records=gate_pricing.journal.records,
+                     launch_history=gate_pricing.journal,
                      limit_notes=limit_notes, late_bill=late_bill_data(watched),
                      gate_switch=gate_switch, saved_amounts=saved_amounts, observed_reads=observed_reads)
     if image_api is not None:

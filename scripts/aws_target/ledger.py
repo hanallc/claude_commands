@@ -3688,6 +3688,9 @@ def _encode_gate_account(state: LedgerEvidence) -> dict[str, object]:
     return document
 
 
+_BOX_HOURS_END = "coalesce(json_extract(reservation, '$.termination_observed_at'), usage_end)"
+
+
 class _GateBookingHistory:
     def __init__(self, directory: Path) -> None:
         self.path: Path = directory / GATE_BOOKING_HISTORY_NAME
@@ -3730,6 +3733,7 @@ class _GateBookingHistory:
                 )''').close()
                 db.execute('CREATE INDEX IF NOT EXISTS booking_claim ON bookings (epoch, placement_claim)').close()
                 db.execute('CREATE INDEX IF NOT EXISTS booking_usage_end ON bookings (epoch, usage_end)').close()
+                self._index_box_hours(db)
                 db.execute('''CREATE INDEX IF NOT EXISTS booking_trial ON bookings
                     (epoch, json_extract(reservation, '$.trial.trial_id'), booking_number)''').close()
                 db.executemany('''INSERT INTO bookings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -3751,6 +3755,11 @@ class _GateBookingHistory:
         except (OSError, sqlite3.Error) as error:
             raise LedgerUnavailable(f'ended booking history is unavailable: {error}') from error
 
+    @staticmethod
+    def _index_box_hours(db: sqlite3.Connection) -> None:
+        db.execute(f'CREATE INDEX IF NOT EXISTS booking_box_hours_end ON bookings (epoch, {_BOX_HOURS_END}) '
+                   + "WHERE outcome = 'terminated'").close()
+
     @contextmanager
     def _reader(self) -> Generator[sqlite3.Connection]:
         try:
@@ -3766,6 +3775,7 @@ class _GateBookingHistory:
         try:
             with closing(sqlite3.connect(self.path.resolve().as_uri() + '?mode=rw', uri=True)) as db, db:
                 db.execute('PRAGMA synchronous=FULL').close()
+                self._index_box_hours(db)
                 db.execute('''CREATE TABLE IF NOT EXISTS account_revisions (
                     epoch TEXT NOT NULL, revision TEXT NOT NULL, evidence TEXT NOT NULL,
                     PRIMARY KEY (epoch, revision)
@@ -3890,6 +3900,17 @@ class _GateBookingHistory:
                 selected.update(self._spending_bookings(db, record, open_numbers,
                     "outcome = 'terminated' AND attempt IN (SELECT value FROM json_each(?))", (_json_list(remaining),)))
         return tuple(self._archive_allowance(selected[number], allowances.get(number)) for number in sorted(selected))
+
+    def for_box_hours(self, record: _GateStartRecord, since: int, before: int) -> tuple[_GateStartBooking, ...]:
+        """Read terminated boxes whose billable time overlaps the report window."""
+        open_numbers = frozenset(row.number for row in record.bookings)
+        with self._reader() as db:
+            selected = self._spending_bookings(db, record, open_numbers,
+                f"outcome = 'terminated' AND {_BOX_HOURS_END} > ? AND "
+                + "CASE WHEN json_extract(reservation, '$.termination_observed_at') IS NULL THEN usage_start "
+                + "ELSE coalesce(json_extract(reservation, '$.running_started_at'), "
+                + "json_extract(reservation, '$.guest_boot_at')) END < ?", (since, before))
+        return tuple(selected.values())
 
     def _spending_bookings(self, db: sqlite3.Connection, record: _GateStartRecord, open_numbers: frozenset[int],
                            condition: str, values: tuple[str | int, ...]) -> dict[int, _GateStartBooking]:
@@ -4428,8 +4449,9 @@ class CostLedger:
         self._cost_refresh_lock: Path = directory / 'cost-refresh.lock'
         self._cost_read_status_path: Path = directory / 'cost-read-status.json'
 
-    def _read(self, scope: Literal['account', 'gate', 'gate_mutation', 'report'] = 'account', *,
-              report_since: int | None = None, report_attempts: Sequence[str] = ()) -> LedgerEvidence:
+    def _read(self, scope: Literal['account', 'gate', 'gate_mutation', 'report', 'account_summary'] = 'account', *,
+              report_since: int | Callable[[LedgerEvidence], int] | None = None,
+              report_attempts: Sequence[str] = (), box_hours: tuple[int, int] | None = None) -> LedgerEvidence:
         """Read atomically published evidence without creating files or acquiring locks."""
         try:
             document = mapping(cast(object, json.loads(self.path.read_text())))
@@ -4439,8 +4461,15 @@ class CostLedger:
                     return record.open_evidence()
                 history = _GateBookingHistory(self.directory)
                 state = history.account(record)
-                ended = (history.read(record) if report_since is None
-                         else history.for_report(record, report_since, report_attempts))
+                if scope == 'account_summary':
+                    return state
+                if box_hours is not None:
+                    ended = history.for_box_hours(record, *box_hours)
+                elif report_since is not None:
+                    since = report_since(state) if callable(report_since) else report_since
+                    ended = history.for_report(record, since, report_attempts)
+                else:
+                    ended = history.read(record)
                 bookings = sorted((*record.bookings, *ended), key=lambda row: row.number)
                 state.gate_reservations = [row.reservation for row in bookings]
                 state.gate_quota_refusals = list(record.quota_refusals)
@@ -4450,7 +4479,7 @@ class CostLedger:
                 state = _decode(document)
             if scope == 'gate':
                 state.gate_reservations = [row for row in state.gate_reservations if gate_is_open(row)]
-            else:
+            elif scope != 'account_summary' and box_hours is None:
                 _read_hana_exclusions(state, self.directory)
             return state
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
@@ -4459,6 +4488,23 @@ class CostLedger:
     def read_snapshot(self) -> LedgerEvidence:
         """Read the published evidence without creating coordination files."""
         return self._read('report')
+
+    def read_account_evidence(self) -> LedgerEvidence:
+        """Read the saved account evidence without archived bookings."""
+        return self._read('account_summary')
+
+    def read_box_hours_evidence(self, start: int, end: int) -> LedgerEvidence:
+        """Read the account and the closed boxes in the UTC hours window."""
+        return self._read('report', box_hours=(start, end))
+
+    def read_spend_evidence(self, settings: SpendingSettings, now: int) -> LedgerEvidence:
+        """Read bookings for the accounting month, its reconciliations, and the current UTC day."""
+        def since(state: LedgerEvidence) -> int:
+            month = datetime.fromtimestamp(now, settings.accounting_zone).date().replace(day=1)
+            start, _ = period_bounds(month, settings.accounting_zone)
+            return min(_charge_window(state, now, start)[0], now - now % 86400)
+
+        return self._read('report', report_since=since)
 
     def requires_gate_history(self) -> bool:
         """Check the ledger format and identify the format that needs SQLite."""
@@ -7951,6 +7997,7 @@ class _GateLaunchCache(local):
 
     def __init__(self) -> None:
         self.versions: dict[Path, _CachedGateJournal] = {}
+        self.report_versions: dict[Path, _CachedGateJournal] = {}
 
 
 _gate_launch_cache = _GateLaunchCache()
@@ -8040,13 +8087,8 @@ class GateSpendingReader:
 
     def read_report_launch_history(self) -> GateLaunchHistory:
         """Read indexed report windows without checking unrelated launch rows."""
-        path = self._book.launch_history_path.absolute()
-        version = _spending_file_version(path)
-        if isinstance(version, _SpendingFileMissing):
-            return _EMPTY_GATE_HISTORY
-        saved = self._refresh_launch_history(path, version, None, keep_snapshot_on_append=False, for_ranking=False,
-                                             publish_index=False, index_check='end')
-        return saved.history.value
+        saved = self._read_launch_history(for_report=True)
+        return saved.value if isinstance(saved, _SpendingFileRead) else _EMPTY_GATE_HISTORY
 
     def read_pricing_launch_history(self) -> GateLaunchHistory:
         """Read the journal and prepare an index update for launch pricing."""
@@ -8080,9 +8122,10 @@ class GateSpendingReader:
 
     def _read_launch_history(
         self, *, keep_snapshot_on_append: bool = False, for_ranking: bool = False, publish_index: bool = False,
+        for_report: bool = False,
     ) -> _SpendingFileRead[GateLaunchHistory] | _SpendingFileMissing:
         path = self._book.launch_history_path.absolute()
-        versions = _gate_launch_cache.versions
+        versions = _gate_launch_cache.report_versions if for_report else _gate_launch_cache.versions
         version = _spending_file_version(path)
         if isinstance(version, _SpendingFileMissing):
             _ = versions.pop(path, None)
@@ -8093,7 +8136,8 @@ class GateSpendingReader:
                 and (not publish_index or not saved.needs_publication or (updates is not None and path in updates))):
             return saved.history
         current = self._refresh_launch_history(path, version, saved,
-            keep_snapshot_on_append=keep_snapshot_on_append, for_ranking=for_ranking, publish_index=publish_index)
+            keep_snapshot_on_append=keep_snapshot_on_append, for_ranking=for_ranking, publish_index=publish_index,
+            index_check='end' if for_report else 'all')
         if saved is None and len(versions) == 4:
             del versions[next(iter(versions))]
         versions[path] = current
