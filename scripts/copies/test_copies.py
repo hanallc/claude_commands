@@ -4928,6 +4928,7 @@ with patch.object(subprocess, 'run', pause_clone):
             from pathlib import Path
             from unittest.mock import patch
 
+            from scripts.copies import copies
             from scripts.production import gate
 
             def submit(args, command, policy, merge, *, assignments):
@@ -4939,7 +4940,7 @@ with patch.object(subprocess, 'run', pause_clone):
                 assert assignments == {{"BUILDLOG_GATE_TARGETS": ""}}, assignments
                 return 17
 
-            with patch.object(gate.copies, "run_copy", side_effect=submit) as submit_run:
+            with patch.object(copies, "run_copy", side_effect=submit) as submit_run:
                 result = gate.main()
                 submit_run.assert_called_once()
             raise SystemExit(result)

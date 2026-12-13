@@ -19,7 +19,7 @@ from typing import cast
 import unittest
 from unittest import mock
 
-from scripts.aws_target import cloud_gate
+from scripts.aws_target import cloud_gate_run
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.build_queue import admission_client, admission_records, admission_wire as wire, execution_identity, first_step, placement
 from scripts.build_queue import admission_service as service
@@ -27,7 +27,7 @@ from scripts.build_queue.admission_test_support import AdmissionFixture
 from scripts.build_targets import mac_linux
 from scripts.build_targets.gate_targets import caller_gate_targets
 from scripts.buildlog import treekey
-from scripts.copies import copies
+from scripts.copies import caller_env, copies
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib import build_folders, conf, scratch
 from scripts.lib.testing_folders import PreparedTestRunsParent
@@ -388,6 +388,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                     (source / "validated").write_text(args.repo)
 
                 if __name__ == "__main__":
+                    from scripts.copies import copies
                     from scripts.production import gate
                     from scripts.production.test_gate_default_placement import placed
 
@@ -398,7 +399,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                           mock.patch.object(gate, "test_run_folder", return_value=nullcontext()),
                           mock.patch.object(gate.scratch, "copy_lock", return_value=nullcontext()),
                           mock.patch.object(gate, "gate_recovery", return_value=nullcontext()),
-                          mock.patch.object(gate.copies, "source_owner", return_value=""),
+                          mock.patch.object(copies, "source_owner", return_value=""),
                           mock.patch.object(gate, "run_named_modules", return_value=outcome) as run):
                         assert gate.main() == 0
                     run.assert_called_once_with(Path.cwd(), [{module!r}], gate.SuiteMode.TARGETED)
@@ -476,7 +477,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                         return run(args, gate.SuiteMode.GATE, assigned)
 
                 with (mock.patch.dict(os.environ, environment, clear=True),
-                      mock.patch.object(copies, 'take_prepared_gate_handoff', return_value=prepared),
+                      mock.patch.object(caller_env, 'take_prepared_gate_handoff', return_value=prepared),
                       mock.patch.object(first_step, 'admitted_run', side_effect=admit),
                       mock.patch.object(treekey, 'tree_key', return_value='fixture-source'),
                       mock.patch.object(gate, 'current_gate_placement',
@@ -501,12 +502,12 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 with (self.subTest(status=status),
                       mock.patch.dict(os.environ, {"BUILDLOG_PLACEMENT_FILE": str(path), "BUILDLOG_PREPARED_COPY": str(Path.cwd())}),
                       mock.patch.object(gate, "current_gate_placement", return_value=assignment),
-                      mock.patch.object(copies, "take_prepared_gate_handoff", return_value=True),
+                      mock.patch.object(caller_env, "take_prepared_gate_handoff", return_value=True),
                       mock.patch.object(gate, "gate_recovery", return_value=nullcontext()),
                       mock.patch.object(scratch, "copy_lock", return_value=nullcontext()),
                       mock.patch.object(copies, "source_owner", return_value=""),
-                      mock.patch.object(cloud_gate, "working_tree", return_value=("tree", set())),
-                      mock.patch.object(cloud_gate, "route", side_effect=error),
+                      mock.patch.object(cloud_gate_run, "working_tree", return_value=("tree", set())),
+                      mock.patch.object(cloud_gate_run, "route", side_effect=error),
                       mock.patch.object(gate, "run_suites") as local):
                     self.assertEqual(gate.main(["--tests-only"]), status)
                 local.assert_not_called()
@@ -552,9 +553,10 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 from pathlib import Path
                 from unittest import mock
 
-                from scripts.aws_target import cloud_gate
+                from scripts.aws_target import cloud_gate_run
                 from scripts.build_queue import admission_client, admission_records, admission_wire as wire, first_step, placement
                 from scripts.buildlog import treekey
+                from scripts.copies import copies
                 from scripts.production import gate
                 from scripts.production.test_gate_default_placement import placed
 
@@ -575,10 +577,10 @@ class GateDefaultPlacementTests(unittest.TestCase):
                       mock.patch.object(first_step, "admitted_run") as admit,
                       mock.patch.object(gate.scratch, "copy_lock", return_value=nullcontext()),
                       mock.patch.object(gate, "gate_recovery", return_value=nullcontext()),
-                      mock.patch.object(gate.copies, "source_owner", return_value=""),
+                      mock.patch.object(copies, "source_owner", return_value=""),
                       mock.patch.object(gate, "run_suites") as local,
-                      mock.patch.object(cloud_gate, "working_tree", return_value=("tree", set())),
-                      mock.patch.object(cloud_gate, "route", return_value=result) as aws,
+                      mock.patch.object(cloud_gate_run, "working_tree", return_value=("tree", set())),
+                      mock.patch.object(cloud_gate_run, "route", return_value=result) as aws,
                       redirect_stderr(StringIO()) as errors):
                     assert gate.main(["--tests-only"]) == 0, errors.getvalue()
                 check.assert_called_once_with(saved.episode, saved.attempt)
@@ -598,6 +600,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 from unittest import mock
 
                 from scripts.build_queue import first_step
+                from scripts.copies import copies
                 from scripts.production import gate
 
                 with (mock.patch.object(first_step, "admitted_run") as admit,
@@ -656,12 +659,12 @@ class GateDefaultPlacementTests(unittest.TestCase):
         for target in ('natedev', 'mac-linux', 'aws'):
             assignment = placed(target)
             with (self.subTest(target=target),
-                  mock.patch.object(cloud_gate, 'working_tree', return_value=('tree', set())),
+                  mock.patch.object(cloud_gate_run, 'working_tree', return_value=('tree', set())),
                   mock.patch.object(gate, 'checked_git', return_value='fixture-commit'),
                   mock.patch.object(conf, 'read', return_value=mock.Mock(value=mock.Mock(return_value=True))),
                   mock.patch.object(gate, 'run_suites', return_value=result) as local,
                   mock.patch.object(mac_linux, 'route', return_value=result) as guest,
-                  mock.patch.object(cloud_gate, 'route', return_value=result) as aws):
+                  mock.patch.object(cloud_gate_run, 'route', return_value=result) as aws):
                 self.assertIs(gate.run_gate_suites(Path.cwd(), target=gate.placement_target(assignment)), result)
                 self.assertEqual([local.call_count, guest.call_count, aws.call_count],
                                  [int(target == name) for name in ('natedev', 'mac-linux', 'aws')])
@@ -670,23 +673,23 @@ class GateDefaultPlacementTests(unittest.TestCase):
         assignment = placed('aws')
         with (mock.patch.dict(os.environ, {'BUILDLOG_PLACEMENT_FILE': '/fixture/assignment.json', 'BUILDLOG_PREPARED_COPY': str(Path.cwd())}),
               mock.patch.object(gate, 'current_gate_placement', return_value=assignment),
-              mock.patch.object(copies, 'take_prepared_gate_handoff', return_value=True),
+              mock.patch.object(caller_env, 'take_prepared_gate_handoff', return_value=True),
               mock.patch.object(gate, 'gate_recovery', return_value=nullcontext()),
               mock.patch.object(scratch, 'copy_lock', return_value=nullcontext()),
               mock.patch.object(copies, 'source_owner', return_value=''),
-              mock.patch.object(cloud_gate, 'working_tree', return_value=('tree', set())),
-              mock.patch.object(cloud_gate, 'route', return_value='AWS fixture failed') as aws,
+              mock.patch.object(cloud_gate_run, 'working_tree', return_value=('tree', set())),
+              mock.patch.object(cloud_gate_run, 'route', return_value='AWS fixture failed') as aws,
               mock.patch.object(gate, 'run_suites') as local):
             self.assertEqual(gate.main(['--tests-only']), 1)
         aws.assert_called_once()
         local.assert_not_called()
 
     def test_named_module_selection_uses_the_exact_tree_and_has_no_pass_certificate(self) -> None:
-        for name, route in (('aws', cloud_gate), ('mac-linux', mac_linux)):
+        for name, route in (('aws', cloud_gate_run), ('mac-linux', mac_linux)):
             assignment = placed(name)
             result = gate.GateRun((gate.GateJobResult('fixture', 'test_ok.py', 0, 1, ''),), 1, 0,
                                   selection_certified=True)
-            with (self.subTest(name=name), mock.patch.object(cloud_gate, 'working_tree', return_value=('tree', set())),
+            with (self.subTest(name=name), mock.patch.object(cloud_gate_run, 'working_tree', return_value=('tree', set())),
                   mock.patch.object(gate, 'checked_git', return_value='fixture-commit'),
                   mock.patch.object(conf, 'read', return_value=mock.Mock(value=mock.Mock(return_value=True))),
                   mock.patch.object(route, 'route', return_value=result) as run):
@@ -711,7 +714,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
             settings = root / "config"
             _ = write_config_fixture(settings / "build_targets.conf", "enabled.mac-linux=on\n")
             with (mock.patch.dict(os.environ, config_environment(settings)),
-                  mock.patch.object(cloud_gate, "working_tree", return_value=("tree", set())),
+                  mock.patch.object(cloud_gate_run, "working_tree", return_value=("tree", set())),
                   mock.patch.object(gate, "checked_git", return_value="fixture-commit"),
                   mock.patch.object(mac_linux, "route", return_value=result) as run):
                 checked = gate.run_gate_suites(root, mode=gate.SuiteMode.TARGETED, module_time_limit_s=30,
@@ -726,12 +729,12 @@ class GateDefaultPlacementTests(unittest.TestCase):
             for target, tools in (('natedev', False), ('mac-linux', True), ('mac-linux', False), ('aws', False)):
                 assignment = placed(target)
                 with (self.subTest(target=target, tools=tools),
-                      mock.patch.object(cloud_gate, 'working_tree', return_value=('tree', set())),
+                      mock.patch.object(cloud_gate_run, 'working_tree', return_value=('tree', set())),
                       mock.patch.object(gate, 'checked_git', return_value='fixture-commit'),
                       mock.patch.object(conf, 'read', return_value=mock.Mock(value=mock.Mock(return_value=True))),
                       mock.patch.object(gate, 'guest_has_type_tools', return_value=tools),
                       mock.patch.object(mac_linux, 'route', return_value=result) as guest,
-                      mock.patch.object(cloud_gate, 'route', return_value=result) as aws,
+                      mock.patch.object(cloud_gate_run, 'route', return_value=result) as aws,
                       mock.patch.object(gate, 'run_suites', return_value=result) as local):
                     run = gate.run_gate_suites(repo, ('scripts',), full=True, nightly_types=True,
                                                target=gate.placement_target(assignment))
@@ -789,12 +792,12 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 remote = gate.GateRun((box_types,) if tools else (), 1, 0, selection_certified=True)
                 assignment = placed(target)
                 with (self.subTest(target=target, tools=tools),
-                      mock.patch.object(cloud_gate, 'working_tree', return_value=('tree', set())),
+                      mock.patch.object(cloud_gate_run, 'working_tree', return_value=('tree', set())),
                       mock.patch.object(gate, 'checked_git', return_value='fixture-commit'),
                       mock.patch.object(conf, 'read', return_value=mock.Mock(value=mock.Mock(return_value=True))),
                       mock.patch.object(gate, 'guest_has_type_tools', return_value=tools),
                       mock.patch.object(mac_linux, 'route', return_value=remote) as guest,
-                      mock.patch.object(cloud_gate, 'route', return_value=remote) as aws,
+                      mock.patch.object(cloud_gate_run, 'route', return_value=remote) as aws,
                       mock.patch.object(gate, 'run_suites',
                                         return_value=gate.GateRun((), 1, 0, selection_certified=True)) as local):
                     run = gate.run_gate_suites(repo, ('scripts',), full=True, nightly_types=True, types_only=True,
@@ -818,10 +821,10 @@ class GateDefaultPlacementTests(unittest.TestCase):
             (repo / 'scripts').mkdir()
             for types_only in (True, False):
                 with (self.subTest(types_only=types_only),
-                      mock.patch.object(cloud_gate, 'working_tree', return_value=('tree', set())),
+                      mock.patch.object(cloud_gate_run, 'working_tree', return_value=('tree', set())),
                       mock.patch.object(gate, 'checked_git', return_value='fixture-commit'),
                       mock.patch.object(conf, 'read', return_value=mock.Mock(value=mock.Mock(return_value=True))),
-                      mock.patch.object(cloud_gate, 'route',
+                      mock.patch.object(cloud_gate_run, 'route',
                                         return_value=gate.GateRun((), 1, 0, selection_certified=True)) as aws,
                       mock.patch.object(gate, 'run_suites',
                                         return_value=gate.GateRun((), 1, 0, selection_certified=True)) as local):
@@ -997,7 +1000,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
             repo = Path(directory).resolve()
             environment = {'BUILDLOG_PREPARED_COPY': str(repo), 'BUILDLOG_PLACEMENT_FILE': str(repo / 'assignment')}
             with (mock.patch.dict(os.environ, environment, clear=True),
-                  mock.patch.object(copies, 'take_prepared_gate_handoff', return_value=True),
+                  mock.patch.object(caller_env, 'take_prepared_gate_handoff', return_value=True),
                   mock.patch.object(first_step, 'admitted_run') as place,
                   mock.patch.object(gate, 'current_gate_placement', return_value=assignment),
                   mock.patch.object(treekey, 'tree_key', return_value='fixture-source'),
@@ -1007,10 +1010,10 @@ class GateDefaultPlacementTests(unittest.TestCase):
                   mock.patch.object(scratch, 'copy_lock', return_value=nullcontext()),
                   mock.patch.object(copies, 'source_owner', return_value=''),
                   mock.patch.object(conf, 'read', return_value=mock.Mock(value=mock.Mock(return_value=True))),
-                  mock.patch.object(cloud_gate, 'working_tree', return_value=('tree', set())),
+                  mock.patch.object(cloud_gate_run, 'working_tree', return_value=('tree', set())),
                   mock.patch.object(mac_linux, 'route') as guest,
                   mock.patch.object(gate, 'run_suites') as local,
-                  mock.patch.object(cloud_gate, 'route') as aws,
+                  mock.patch.object(cloud_gate_run, 'route') as aws,
                   redirect_stderr(io.StringIO()) as errors):
                 if isinstance(outcome, GateResultUnknown):
                     guest.side_effect = outcome

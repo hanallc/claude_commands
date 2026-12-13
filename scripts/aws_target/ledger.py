@@ -30,25 +30,25 @@ import time
 from types import MappingProxyType
 from uuid import uuid4
 from weakref import finalize
-from typing import BinaryIO, Literal, Protocol, cast, overload, override
+from typing import TYPE_CHECKING, BinaryIO, Literal, Protocol, cast, overload, override
 from zoneinfo import ZoneInfo
 
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, CountedInDailyLimit, DailyLimitScope,
                                              OutsideDailyLimit, daily_limit_scope)
-from scripts.lib import atomic_file, conf, machines, process_start, user_zone
+from scripts.lib import atomic_file, conf, process_start
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, sync_folder, write_text_atomic
 from scripts.lib.file_lock import LockAvailability, LockResult, exclusive, probe_existing_exclusive
-from scripts.alerts import active, switch
 from scripts.aws_target import machines as aws_machines, paid_calls, remote
-from scripts.message import send_result, session_send
 from scripts.aws_target.config import (
     AwsOn, LimitSettingEvidence, MeasurementUnavailable, SpotPolicy, SpendingConfigurationUnavailable, SpendingSettings,
     account_settings_path, aws_switch, gate_spot_policy, money, read_settings,
 )
-from scripts.production import duty_alert
 from scripts.build_targets.target_config import build_targets_state_root
 from scripts.aws_target.controller_lock import (LEDGER_MIGRATION_PENDING, ledger_migration_fence, ledger_writer,
                                                 release_ledger_migration_fence)
+
+if TYPE_CHECKING:
+    from scripts.production import duty_alert
 
 InstanceState = Literal["pending", "running", "stopping", "stopped", "shutting-down", "terminated", "unknown"]
 SpendingPurpose = Literal["deployment", "start", "admission"]
@@ -2550,6 +2550,11 @@ COST_READ_OVERDUE_GRACE_INTERVALS = 2
 
 def send_settled_changes(settings: SpendingSettings, changes: Sequence[_UnsentSettledChange]) -> bool:
     """Send one keyed notice for the current changes. A switched-off alert counts as sent."""
+    # A gate process imports the alert code only when it sends a notice.
+    from scripts.alerts import switch
+    from scripts.message import session_send
+    from scripts.production import duty_alert
+
     if not switch.allowed(SETTLED_CHANGE_ALERT):
         return True
     identities = tuple((notice.day, notice.change.newest_usd.as_integer_ratio()) for notice in changes)
@@ -2573,6 +2578,10 @@ def send_settled_changes(settings: SpendingSettings, changes: Sequence[_UnsentSe
 def send_read_limit_notice(settings: SpendingSettings, now: int, reads: int,
                            last_good: ChargeRead | MeasurementUnavailable, *, retry_at: int | None = None) -> bool:
     """Send the notice of the read that reaches the daily limit; the key keeps it to one for each UTC day."""
+    from scripts.alerts import switch
+    from scripts.lib import user_zone
+    from scripts.production import duty_alert
+
     if not switch.allowed(COST_READS_ALERT):
         return True
     day = datetime.fromtimestamp(now, ZoneInfo('UTC')).date().isoformat()
@@ -2602,7 +2611,10 @@ def send_read_failure_notice(settings: SpendingSettings, failed_at: int, error: 
     """Send one notice for the failure streak (List 947).
 
     A switched-off alert counts as sent."""
+    from scripts.alerts import switch
     from scripts.aws_target.admin_secrets import redact
+    from scripts.lib import user_zone
+    from scripts.production import duty_alert
 
     if not switch.allowed(COST_READ_FAILED_ALERT):
         return True
@@ -2627,6 +2639,8 @@ def _send_cost_notice(settings: SpendingSettings, key: str, message: str, *,
                       on_sent: Callable[[str, CostNoticeReceipt], None] | None = None,
                       still_due: Callable[[], bool] | None = None) -> bool:
     """Send the notice if it is due. Count a canceled notice as handled."""
+    from scripts.message import send_result, session_send
+
     try:
         recipient = resolve_recipient()
         argv = session_send.send_argv(
@@ -4124,6 +4138,10 @@ SPENDING_ALERT = 21
 
 def send_limit_event(event: LimitEvent) -> bool:
     """Use the existing message interface after persisting the event identity."""
+    from scripts.alerts import switch
+    from scripts.message import send_result, session_send
+    from scripts.production import duty_alert
+
     _, _, period_key = event.event_id.partition(":")
     notice = (f"The AWS spending guard refused new work. The {event.period} limit for {period_key} applies. "
               + f"Drain the target. Estimate ${event.estimate_usd:.2f}. Limit ${event.limit_usd:.2f}.")
@@ -4164,6 +4182,9 @@ class _SpendingAlertReplacementRefused(Exception):
 
 def record_limit_alert(event: LimitEvent, notice: str) -> None:
     """Show the spending limit as active on the Alerts page until its period ends."""
+    from scripts.alerts import active
+    from scripts.lib import machines
+
     try:
         zone = ZoneInfo(conf.read("aws_target").text("accounting_zone"))
         linux_alias = next((workstation.alias for workstation in machines.workstations()
@@ -5060,7 +5081,10 @@ class CostLedger:
 
     def check_cost_read_overdue(self, settings_path: Path, now: int) -> bool:
         """Check for an overdue read and send one keyed notice per overdue streak."""
+        from scripts.alerts import switch
         from scripts.aws_target import key_refusal
+        from scripts.lib import user_zone
+        from scripts.production import duty_alert
 
         if not isinstance(aws_switch('claude-aws', 'hana-gpu'), AwsOn):
             return False
@@ -6448,6 +6472,8 @@ class CostLedger:
                             seconds_left: Callable[[], float] = lambda: inf,
                             prioritize_notices: bool = False, settings_path: Path | None = None,
                             ) -> Generator[tuple[LedgerEvidence, Sequence[ChargeRead]] | None]:
+        from scripts.alerts import active
+
         """Reserve each request before sending it. Hold the ledger lock while saving the result."""
         attempt_at = now
         first_reserved = first_request is not FirstCostExplorerRequest.RESERVE_AT_SEND
@@ -6577,6 +6603,8 @@ class CostLedger:
                              last_good: ChargeRead | MeasurementUnavailable, error: Exception,
                              seconds_left: Callable[[], float], *,
                              request_fees_usd: Decimal, settings_path: Path | None) -> None:
+        from scripts.alerts import active
+
         query_usd = request_fees_usd or (error.query_usd if isinstance(error, ChargeReadError) else Decimal(0))
         reason = str(error) or type(error).__name__
         with self._locked() as state:

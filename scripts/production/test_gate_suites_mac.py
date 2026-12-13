@@ -15,9 +15,10 @@ import sys
 from typing import Literal, cast, final, override
 from unittest import mock
 
-from scripts.aws_target import cloud_gate, ledger
+from scripts.aws_target import cloud_gate, cloud_gate_run, ledger
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT
 from scripts.build_hold import build_hold
+from scripts.test_times import gate_record
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.build_queue import admission_client, admission_records, admission_wire, execution_identity, first_step, placement, progress_profile
 from scripts.build_queue import placement_test_support as placement_fixture
@@ -35,7 +36,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.mac_test import claim_state
 from scripts.production import gate
-from scripts.copies import copies
+from scripts.copies import caller_env
 from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_routes import ModuleCoverage, NoGateRecord, RecordSelection, SuiteMode, TreeSelection
 from scripts.production.gate_suites_test_support import GateSuitesFixture
@@ -119,7 +120,7 @@ class GateRouteSuitesTests(GateSuitesFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
-        _ = cast(object, self.enterContext(mock.patch.object(cloud_gate, "route", self.cloud_route)))
+        _ = cast(object, self.enterContext(mock.patch.object(cloud_gate_run, "route", self.cloud_route)))
         _ = cast(object, self.enterContext(mock.patch.object(admission_client, "placement_status", self.placement_status)))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             **self.environment, "BUILDLOG_PLACEMENT_EPISODE": "episode",
@@ -151,7 +152,7 @@ class GateRouteSuitesTests(GateSuitesFixture):
     def assert_targeted_cloud_selection(
         self, *paths: str, gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED,
     ) -> None:
-        tree, _ = cloud_gate.working_tree(self.checkout)
+        tree, _ = cloud_gate_run.working_tree(self.checkout)
         self.cloud_route.assert_called_once_with(
             self.checkout, mode=SuiteMode.TARGETED, full=False,
             module_time_limit_s=gate.DEFAULT_MODULE_TIME_LIMIT_S, selected=TreeSelection(paths, tree),
@@ -326,7 +327,7 @@ class GateRouteSuitesTests(GateSuitesFixture):
                 released.assert_not_called()
                 owner = build_hold.ProcessIdentity(reply.assignment.owner.pid, reply.assignment.owner.start_time)
                 with (mock.patch.object(build_hold, "caller_processes", return_value=frozenset({owner})),
-                      mock.patch.object(copies, "take_prepared_gate_handoff", return_value=mode_flag == "--affected"),
+                      mock.patch.object(caller_env, "take_prepared_gate_handoff", return_value=mode_flag == "--affected"),
                       mock.patch.object(gate, "gate_job_from_process",
                                         return_value=gate_job_for_command(["gate.py", *argv])),
                       mock.patch.object(mac_linux, "route") as guest,
@@ -521,7 +522,7 @@ class GateRouteSuitesTests(GateSuitesFixture):
         assignment = self.gate_assignment("mac-linux")
         path = self.write_gate_assignment(assignment)
         self.set_placement_status(assignment, placement.CurrentAssignment())
-        tree, _ = cloud_gate.working_tree(self.checkout)
+        tree, _ = cloud_gate_run.working_tree(self.checkout)
         types = gate.GateJobResult("types", "basedpyright", 0, 1, "", kind=gate.GateJobKind.TYPE_CHECK)
         result = gate.GateRun((types,), 1, 0, selection_certified=True)
         job = StepJob("test-affected")
@@ -550,7 +551,7 @@ class GateRouteSuitesTests(GateSuitesFixture):
         assignment = self.gate_assignment("mac-linux")
         path = self.write_gate_assignment(assignment)
         self.set_placement_status(assignment, placement.CurrentAssignment())
-        tree, _ = cloud_gate.working_tree(self.checkout)
+        tree, _ = cloud_gate_run.working_tree(self.checkout)
         result = gate.GateRun((gate.GateJobResult("lib", "test_second.py", 0, 1, ""),), 1, 0)
         job = StepJob("test-affected")
         with (mock.patch.dict(os.environ, {"BUILDLOG_PLACEMENT_FILE": str(path)}),
@@ -674,7 +675,7 @@ class GateRouteSuitesTests(GateSuitesFixture):
         self.set_placement_status(assignment, placement.CurrentAssignment())
         with (mock.patch.dict(os.environ, {"BUILDLOG_PLACEMENT_FILE": str(path),
                                           "BUILDLOG_PREPARED_COPY": str(self.checkout)}),
-              mock.patch.object(copies, "take_prepared_gate_handoff", return_value=True),
+              mock.patch.object(caller_env, "take_prepared_gate_handoff", return_value=True),
               mock.patch.object(mac_linux, "route") as guest,
               mock.patch.object(gate, "run_suites") as local, redirect_stderr(io.StringIO()) as errors):
             self.assertEqual(gate.main(["--tests-only", "--repo", str(self.checkout)]), 1)
@@ -993,7 +994,7 @@ class GateRouteSuitesTests(GateSuitesFixture):
         self.set_placement_status(assignment, placement.CurrentAssignment())
         with (mock.patch.dict(os.environ, {"BUILDLOG_PLACEMENT_FILE": str(path),
                                           "BUILDLOG_PREPARED_COPY": str(self.checkout)}),
-              mock.patch.object(copies, "take_prepared_gate_handoff", return_value=True),
+              mock.patch.object(caller_env, "take_prepared_gate_handoff", return_value=True),
               mock.patch.object(sys, "argv", [script, "--tests-only", "--repo", str(self.checkout)]),
               redirect_stderr(io.StringIO()) as errors,
               self.assertRaises(SystemExit) as exited):
@@ -1015,7 +1016,7 @@ class GateRouteSuitesTests(GateSuitesFixture):
         self.set_placement_status(assignment, placement.CurrentAssignment())
         with (mock.patch.dict(os.environ, {"BUILDLOG_PLACEMENT_FILE": str(path),
                                           "BUILDLOG_PREPARED_COPY": str(self.checkout)}),
-              mock.patch.object(copies, "take_prepared_gate_handoff", return_value=True),
+              mock.patch.object(caller_env, "take_prepared_gate_handoff", return_value=True),
               mock.patch.object(gate, "run_suites") as local):
             status = gate.main(["--affected", "--repo", str(self.checkout)])
         self.assertEqual(status, 0, self.output.getvalue())
@@ -1185,7 +1186,7 @@ class GateRouteSuitesTests(GateSuitesFixture):
         jobs = (gate.GateJobResult("hooks", "test_first.py", 0, 1, ""),
                 gate.GateJobResult("message", "test_first.py", 0, 1, ""))
         self.cloud_route.return_value = gate.GateRun(jobs, 1, 0)
-        with mock.patch.object(gate, "read_time_limit", wraps=gate.read_time_limit) as limit:
+        with mock.patch.object(gate_record, "read_time_limit", wraps=gate_record.read_time_limit) as limit:
             run = gate.run_gate_suites(self.checkout, ("scripts",), mode=SuiteMode.TARGETED,
                                        target=self.aws_assignment())
         self.assertTrue(run.passed, self.output.getvalue())

@@ -179,7 +179,7 @@ class AdmissionItemTests(unittest.TestCase):
             self.assertEqual(tuple(step.item for step in rebuilt.running), (records.MISSING_ITEM, second))
 
     def test_guest_payloads_keep_the_item_from_launch_authorization(self) -> None:
-        from scripts.aws_target import cloud_gate, gate_dispatch
+        from scripts.aws_target import cloud_gate_run, gate_dispatch
         from scripts.build_hold.owning_session import NoOwningSession
         from scripts.build_queue import execution_identity, placement
         from scripts.build_targets import mac_linux
@@ -194,10 +194,10 @@ class AdmissionItemTests(unittest.TestCase):
         claim = placement.assigned_claim_reference(assignment)
         folder = Path("/fixture")
         binding = gate_dispatch.GateDispatchBinding(claim, folder, folder, folder, folder)
-        cloud = cloud_gate.AssignedCloudGate(binding, placement.ClaimHolderIdentity("fixture", 1, "1"))
+        cloud = cloud_gate_run.AssignedCloudGate(binding, placement.ClaimHolderIdentity("fixture", 1, "1"))
         with patch.object(admission_client, "consume_permission", return_value=wire.FirstAuthorization(
                 assignment, claim, item=item)):
-            cloud_gate.authorize_assigned_gate(assignment, cloud)
+            cloud_gate_run.authorize_assigned_gate(assignment, cloud)
         cloud_request: dict[str, object] = {}
         cloud.bind_request(cloud_request)
         self.assertEqual(cloud_request["item"], {"item": "L2467", "source": "PHASE"})
