@@ -567,20 +567,20 @@ An empty group can still select its account.
 The preview and move report an incomplete member list when the Claude registry is unreadable.
 The move saves the group selection and limits session moves to members with live evidence.
 Group discovery uses the staff and session records and skips board activity.
-Source preparation reads the Herdr pane list once for the batch.
+Source preparation reads the Herdr pane list once per preparation pass.
 Each preparation pass reads the launch files once and indexes them by staff and session ID.
 The pass shares a registry scan and checks the PID and start time for each source.
 An incomplete scan still uses the targeted registry read.
-Backend detection and pane matching use the same pane list.
-They share the direct Unix socket reply for each pane.
+Backend detection and the full pane scan share the pane list and socket replies.
+A socket request has 0.5 seconds before the command-line fallback.
 They reuse each Claude registry proof while the PID and start time match.
-Pane matching uses a shared full scan when the pane report cannot prove the match.
+Pane matching refuses multiple proved panes for a single member.
 The stop checks the current process, its start time, and its source again.
 Each member has an independent result.
 The group command prints moved, pending, and failed members by staff name.
 A retry of the selected destination reuses the group transition ID.
 The refusal watcher skips members whose staff rows are busy.
-The watcher resolves refusing owners from staff rows and live registry records.
+The watcher resolves refusing owners from the staff authority and live registry records.
 The owner lookup checks the PID and start time and skips the account inventory.
 An automatic move does not wait for a busy row; that member's move fails at once.
 The next refusal pass after the row is free moves that member to the group account.

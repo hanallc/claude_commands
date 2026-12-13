@@ -1263,15 +1263,19 @@ class MoveBatchProgress:
 
 
 @final
-class MovePaneObservation:
+@dataclass
+class MoveSourcePanes:
+    membership: StaffSnapshot
+    reads: herdr.MovePaneReads = field(default_factory=herdr.MovePaneReads)
+    identities: herdr.RuntimeIdentities = field(default_factory=dict)
+
     @cached_property
     def client(self) -> herdr.Herdr:
         return herdr.Herdr(herdr.shared_session())
 
     @cached_property
     def panes(self) -> list[herdr.PaneIdentity]:
-        with herdr.observation_snapshot():
-            return self.client.panes()
+        return self.client.panes()
 
     @cached_property
     def reported(self) -> dict[str, list[herdr.PaneIdentity]]:
@@ -1284,36 +1288,23 @@ class MovePaneObservation:
     def reported_panes(self, identity: str) -> Sequence[herdr.PaneIdentity]:
         return self.reported.get(identity) or ()
 
-    def __init__(self) -> None:
-        self.fallback: tuple[StaffSnapshot, pane_launch.NativePaneEvidence] | None = None
-
-    def scan(self, record: StaffSnapshot, entries: Mapping[str, pane_launch.PaneLaunch]) -> pane_launch.NativePaneEvidence:
-        if self.fallback is None or self.fallback[0] is not record:
-            panes = [dict(pane) for pane in self.panes]
-            with herdr.observation_snapshot(), herdr.observed_process_candidates(frozenset()):
-                scan = self.client.scan_row_panes(record, panes, launches=entries)
-            self.fallback = (record, pane_launch.NativePaneEvidence(panes, scan))
-        return self.fallback[1]
-
-
-@dataclass
-class MoveSourcePanes:
-    panes: MovePaneObservation
-    membership: StaffSnapshot
-    replies: dict[str, dict[str, object] | None] = field(default_factory=dict)
-    identities: herdr.RuntimeIdentities = field(default_factory=dict)
-
     @cached_property
     def publications(self) -> pane_launch.LaunchPublications:
         return pane_launch.LaunchPublications.read(pane_record.record_directory())
 
     @cached_property
     def entries(self) -> Mapping[str, pane_launch.PaneLaunch]:
-        return self.publications.entries.get(pane_record.record_path(self.panes.client.session), {})
+        return self.publications.entries.get(pane_record.record_path(self.client.session), {})
 
     @cached_property
     def references(self) -> dict[str, set[pane_launch.StaffLaunchReference | pane_launch.NativeLaunchReference]]:
         return pane_launch.index_reference_names(self.membership, self.entries)
+
+    @cached_property
+    def evidence(self) -> pane_launch.NativePaneEvidence:
+        panes = [dict(pane) for pane in self.panes]
+        scan = self.client.scan_row_panes(self.membership, panes, launches=self.entries)
+        return pane_launch.NativePaneEvidence(panes, scan)
 
     @cached_property
     def registry(self) -> dict[str, session_records.RegistryRead] | None:
@@ -1339,19 +1330,8 @@ class MoveSourcePanes:
         with session_records.use_registry_for_liveness(registry.get(identity, session_records.RegistryRead((), ()))):
             return sessions.session_liveness(identity)
 
-    def reported_panes(self, identity: str) -> Sequence[herdr.PaneIdentity]:
-        return self.panes.reported_panes(identity)
-
-    def socket_info(self, pane: str) -> dict[str, object] | None:
-        if pane not in self.replies:
-            self.replies[pane] = self.panes.client.move_pane_process_info(pane)
-        return self.replies[pane]
-
     def process_info(self, pane: str) -> object:
-        info = self.socket_info(pane)
-        if info is not None:
-            return info
-        return self.panes.client.result("pane", "process-info", "--pane", pane).get("process_info")
+        return self.client.result("pane", "process-info", "--pane", pane).get("process_info")
 
 
 @dataclass
@@ -1376,8 +1356,6 @@ class MoveBatch:
     source_accounts: dict[str, str] = field(default_factory=dict)
     saved_retries: dict[str, moves.SavedMoveRequestKey] = field(default_factory=dict)
     superseded_groups: dict[str, moves.MemberMoveRequest] = field(default_factory=dict)
-    panes: MovePaneObservation = field(default_factory=MovePaneObservation)
-    source_panes: MoveSourcePanes | None = None
     preparation: moves.MovePreparation | None = None
     member_step_times: dict[str, dict[moves.MoveStep, float]] = field(default_factory=dict)
 
@@ -1395,7 +1373,17 @@ class MoveBatch:
 
 _NEW_MOVE_REQUEST = NewMoveRequest()
 _move_batch: ContextVar[MoveBatch] = ContextVar("move_batch")
+_move_pass_panes: ContextVar[MoveSourcePanes | None] = ContextVar("move_pass_panes", default=None)
 _move_panes: ContextVar[MoveSourcePanes | None] = ContextVar("move_panes", default=None)
+
+
+@contextmanager
+def _move_source_pass(record: StaffSnapshot) -> Generator[None]:
+    token = _move_pass_panes.set(MoveSourcePanes(record))
+    try:
+        yield
+    finally:
+        _move_pass_panes.reset(token)
 
 
 @contextmanager
@@ -1411,7 +1399,7 @@ def detached_moves() -> Generator[None]:
 def _tab_of(session: str, *, names: LaunchNames | LaunchNamesNotRead = _UNREAD_NAMES) -> herdr.TabSession | SessionNotFound:
     """Find an existing pane and retain its saved conversation when the herdr id is stale."""
     observed = _move_panes.get()
-    client = observed.panes.client if observed is not None else herdr.Herdr(herdr.shared_session())
+    client = observed.client if observed is not None else herdr.Herdr(herdr.shared_session())
     if observed is None:
         entries = pane_record.read(client.session)
         membership = (LaunchNames.read() if isinstance(names, LaunchNamesNotRead) else names).tab_record
@@ -1426,16 +1414,7 @@ def _tab_of(session: str, *, names: LaunchNames | LaunchNamesNotRead = _UNREAD_N
         except staff.StaffRefused:
             return SessionNotFound(session)
         references.add(pane_launch.NativeLaunchReference(session))
-    if observed is not None and len(references) == 1:
-        reference = next(iter(references))
-        owner = membership.by_id(reference.id) if isinstance(reference, pane_launch.StaffLaunchReference) else None
-        identity = str(owner.current_session) if owner is not None else (
-            reference.session if isinstance(reference, pane_launch.NativeLaunchReference) else "")
-        candidates = observed.reported_panes(identity)
-        if len(candidates) == 1 and client.matches_move_pane(observed.socket_info(candidates[0]["pane_id"]), identity):
-            pane = candidates[0]
-            return herdr.TabSession(pane["pane_id"], pane.get("label") or "", pane["workspace_id"], identity)
-    evidence = observed.panes.scan(membership, entries) if observed is not None else pane_launch.ReadNativePanes.CURRENT
+    evidence = observed.evidence if observed is not None else pane_launch.ReadNativePanes.CURRENT
     tabs: dict[str, herdr.TabSession] = {}
     for reference in references:
         owner = membership.by_id(reference.id) if isinstance(reference, pane_launch.StaffLaunchReference) else None
@@ -5057,14 +5036,10 @@ def _read_move_source(member: ResolvedMoveMember, identity: str, record: StaffSn
         return moves.MoveWaitingForRow(identity, "the move owner changed while holding its row",
                                        moves.RETRY_COMMAND if identity else "")
     try:
-        batch = _move_batch.get(None)
-        source_panes = None
-        if batch is None:
+        source_panes = _move_pass_panes.get()
+        if source_panes is None:
             publication = pane_record.publication_for_session(identity, record=record)
         else:
-            if batch.source_panes is None or batch.source_panes.membership is not record:
-                batch.source_panes = MoveSourcePanes(batch.panes, record)
-            source_panes = batch.source_panes
             known_owner = record.by_current_session(identity)
             references = (known_owner.id, identity) if known_owner is not None else (identity,)
             publication = source_panes.publications.newest(references)
@@ -5074,6 +5049,7 @@ def _read_move_source(member: ResolvedMoveMember, identity: str, record: StaffSn
                 if source_panes is not None:
                     _ = scope.enter_context(pane_launch.observed_kind_panes(source_panes))
                     _ = scope.enter_context(herdr.observe_runtime_identities(source_panes.identities))
+                    _ = scope.enter_context(herdr.observed_move_panes(source_panes.reads))
                 if owner is not None and owner.kind == "producer":
                     if is_test_role(owner.name):
                         configuration = models_registry.launch_snapshot()
@@ -5597,34 +5573,34 @@ def _run_move_pass(sessions: list[str], *, watch: MoveHolderWatch, aliases: dict
                            if type(batch.intent) is moves.FollowGroupAccount else target)
                 batch.target = account
                 record = staff.initial_snapshot()
-                batch.source_panes = None
                 ready: dict[str, MoveStopTarget] = {}
                 test_sessions: set[str] = set()
-                for session, row in tuple(locks.items()):
-                    batch.destinations[session] = account
-                    prepared = _prepare_move(row, account, record, check_presence=check_presence)
-                    owner = row.member.staff_row(record)
-                    test_role = owner is not None and development_roles.is_test_role(owner.name)
-                    if isinstance(prepared, MoveStopTarget):
-                        ready[session] = prepared
-                        if test_role:
-                            test_sessions.add(session)
-                        if isinstance(prepared.source, LiveMoveSource):
-                            batch.source_accounts[session] = prepared.source.session.account
-                    else:
-                        outcome = (_retry_live_move(row, prepared, record, batch.request_id, why)
-                                   if batch.is_retry(row.identity) and isinstance(prepared, ClaudeUp) else prepared)
-                        results[session] = outcome
-                        if isinstance(outcome, ClaudeUp):
-                            if test_role and not _finish_group_move_on_target(row, batch, outcome.account):
-                                outcome = ResumePending(row.identity, outcome.account, "move completion unconfirmed")
-                                results[session] = outcome
-                            else:
-                                _complete_recovered_restart(row, outcome, batch)
-                        if isinstance(outcome, (ClaudeUp, SessionNotFound)):
-                            _remove_latest_move(row.identity, batch.request_id)
-                        _write_move_progress(batch, session, outcome)
-                        row.lock.close()
+                with _move_source_pass(record):
+                    for session, row in tuple(locks.items()):
+                        batch.destinations[session] = account
+                        prepared = _prepare_move(row, account, record, check_presence=check_presence)
+                        owner = row.member.staff_row(record)
+                        test_role = owner is not None and development_roles.is_test_role(owner.name)
+                        if isinstance(prepared, MoveStopTarget):
+                            ready[session] = prepared
+                            if test_role:
+                                test_sessions.add(session)
+                            if isinstance(prepared.source, LiveMoveSource):
+                                batch.source_accounts[session] = prepared.source.session.account
+                        else:
+                            outcome = (_retry_live_move(row, prepared, record, batch.request_id, why)
+                                       if batch.is_retry(row.identity) and isinstance(prepared, ClaudeUp) else prepared)
+                            results[session] = outcome
+                            if isinstance(outcome, ClaudeUp):
+                                if test_role and not _finish_group_move_on_target(row, batch, outcome.account):
+                                    outcome = ResumePending(row.identity, outcome.account, "move completion unconfirmed")
+                                    results[session] = outcome
+                                else:
+                                    _complete_recovered_restart(row, outcome, batch)
+                            if isinstance(outcome, (ClaudeUp, SessionNotFound)):
+                                _remove_latest_move(row.identity, batch.request_id)
+                            _write_move_progress(batch, session, outcome)
+                            row.lock.close()
                 if any(plan.identity == caller for plan in ready.values()) or (force_child and ready):
                     if not force_child:
                         _record_launches([plan.member.reference for plan in ready.values()])

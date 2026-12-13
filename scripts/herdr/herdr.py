@@ -1337,6 +1337,7 @@ class HerdrLaunchRefused(HerdrCommandNotStarted):
 
 
 PROGRAM_TIMEOUT_SECONDS = 10.0
+MOVE_SOCKET_TIMEOUT_SECONDS = 0.5
 
 
 def run_program(argv: list[str], timeout: float = PROGRAM_TIMEOUT_SECONDS, *,
@@ -1808,6 +1809,20 @@ _pane_observations: ContextVar[PaneObservations | None] = ContextVar("pane_obser
 _placement_pids: ContextVar[frozenset[int] | None] = ContextVar("placement_pids", default=None)
 
 
+class MovePaneReads(PaneObservations):
+    """Pane replies shared within one move preparation pass."""
+
+
+@contextmanager
+def observed_move_panes(reads: MovePaneReads) -> Generator[None]:
+    token = _pane_observations.set(reads)
+    try:
+        with observed_process_candidates(frozenset()):
+            yield
+    finally:
+        _pane_observations.reset(token)
+
+
 @contextmanager
 def observed_process_candidates(pids: frozenset[int]) -> Generator[None]:
     """Limit the shared placement scan to the processes this reader needs."""
@@ -1959,7 +1974,10 @@ class Herdr:
         shared = observed is not None and arguments[:2] in (
             ("pane", "list"), ("tab", "list"), ("workspace", "list"),
             ("agent", "list"), ("pane", "process-info"))
-        if (observed is not None and arguments[:2] == ("pane", "process-info")
+        if isinstance(observed, MovePaneReads):
+            if key not in observed.replies and not os.environ.get("HERDR_BIN"):
+                self._read_move_pane_reply(observed, arguments, deadline)
+        elif (observed is not None and arguments[:2] == ("pane", "process-info")
                 and worker_lifecycle.effective_deadline(deadline) == math.inf):
             if _placement_pids.get() is None:
                 self._process_info_batch(observed)
@@ -1969,7 +1987,8 @@ class Herdr:
                     observed.replies[key] = self.socket_request("pane.process_info", pane_id=arguments[3])
                 except (OSError, HerdrFailure, ValueError):
                     pass
-        if (observed is not None and key not in observed.replies and deadline == math.inf
+        if (observed is not None and not isinstance(observed, MovePaneReads)
+                and key not in observed.replies and deadline == math.inf
                 and len(arguments) == 2 and arguments in (("pane", "list"), ("agent", "list"))
                 and not os.environ.get("HERDR_BIN")):
             kind = arguments[0]
@@ -1993,6 +2012,22 @@ class Herdr:
                 return {**reply, "process_info": self._pane_process_info(cast(dict[str, object], info),
                                                                         arguments[3], deadline)}
         return reply
+
+    def _read_move_pane_reply(self, observed: MovePaneReads, arguments: tuple[str, ...], deadline: float) -> None:
+        try:
+            socket_deadline = time.monotonic() + MOVE_SOCKET_TIMEOUT_SECONDS
+            with operation_deadline.within(min(deadline, socket_deadline)):
+                if arguments == ("pane", "list"):
+                    reply = self.socket_request("pane.list")
+                    _ = json_items(reply.get("panes"), "herdr pane list")
+                elif len(arguments) == 4 and arguments[:3] == ("pane", "process-info", "--pane"):
+                    reply = self.socket_request("pane.process_info", pane_id=arguments[3])
+                    _ = json_object(reply.get("process_info"), "move pane process info")
+                else:
+                    return
+        except (OSError, ValueError, HerdrFailure, subprocess.SubprocessError):
+            return
+        observed.replies[self.session, arguments] = reply
 
     def _pane_process_info(self, info: dict[str, object], pane: str, deadline: float) -> _PaneProcessInfo:
         def read_again() -> dict[str, object]:
@@ -2033,36 +2068,6 @@ class Herdr:
     def socket_request(self, method: str, **params: object) -> dict[str, object]:
         """Send one request to this session's socket."""
         return session_socket_request(self.session, method, **params)
-
-    def move_pane_process_info(self, pane: str) -> dict[str, object] | None:
-        """Read one candidate pane through its session socket."""
-        if os.environ.get("HERDR_BIN"):
-            return None
-        try:
-            with operation_deadline.within(time.monotonic() + PROGRAM_TIMEOUT_SECONDS):
-                reply = self.socket_request("pane.process_info", pane_id=pane)
-            info = json_object(reply.get("process_info"), "move pane process info")
-            return self._pane_process_info(info, pane, math.inf)
-        except (OSError, ValueError, HerdrFailure, subprocess.SubprocessError):
-            return None
-
-    @staticmethod
-    def matches_move_pane(info: dict[str, object] | None, identity: str) -> bool:
-        """Prove the reported Claude conversation from the foreground and registry."""
-        if info is None:
-            return False
-        try:
-            _ = _pane_process_ids(info, "move pane process info")
-            candidates: list[int] = []
-            for process in _foreground_processes(info):
-                arguments = _reported_foreground_arguments(process)
-                if not arguments or is_codex_process(arguments):
-                    return False
-                if is_claude_process(arguments):
-                    candidates.append(_foreground_pid(process))
-            return len(candidates) == 1 and _runtime_id(candidates[0]) == identity
-        except (OSError, ValueError, staff.StaffRefused, HerdrFailure, subprocess.SubprocessError):
-            return False
 
     def listed(self, kind: str, *arguments: str, deadline: float = math.inf) -> list[dict[str, object]]:
         return [json_object(item, f"herdr {kind}").copy() for item in json_items(
@@ -5725,12 +5730,9 @@ def observe_runtime_identities(identities: RuntimeIdentities) -> Generator[None]
         _runtime_identities.reset(token)
 
 
-def _runtime_id(pid: int, started: str | None = None) -> str:
+def _runtime_id(pid: int, started: str) -> str:
     identities = _runtime_identities.get()
     if identities is None:
-        return staff.runtime_id(pid)
-    started = started or runtime_sessions.process_start(pid)
-    if not started:
         return staff.runtime_id(pid)
     key = (pid, started)
     if key in identities:

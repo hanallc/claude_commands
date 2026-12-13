@@ -895,7 +895,7 @@ class RefusalOwner(TypedDict):
 
 
 def _refusal_owner_rows(only: frozenset[str]) -> list[tuple[sessions.SessionRecord, str]]:
-    membership = staff.local_snapshot()
+    membership = staff.snapshot()
     retired = {identity for row in membership.rows if isinstance(row.worktree, staff.RemovedWorktree)
                for identity in (str(row.id), str(row.current_session))}
     owners: list[tuple[sessions.SessionRecord, str]] = []
@@ -910,7 +910,7 @@ def _refusal_owner_rows(only: frozenset[str]) -> list[tuple[sessions.SessionReco
                   else observation.details.get("kind") == "bg")
         if worker or not session.get("procStart") or not sessions.live_session(session):
             continue
-        owners.append((session, row.name if row is not None else session["name"]))
+        owners.append((session, row.name if row is not None else ""))
     return owners
 
 
