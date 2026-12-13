@@ -2028,6 +2028,33 @@ class ReadyListTests(ProducerFixture):
         self.assertEqual([row["Change"] for row in rows], ["Ready change"])
         self.assertTrue(rows[0].get(change_review.IMAGE), "the unit line brings its picture to the same row")
 
+    def test_a_replaced_entry_picture_stands_for_a_line_image_that_is_gone(self) -> None:
+        """List 2467: a merge tool puts a new picture on the entry when the line's image is gone. The scan fills
+        the entry with the line's words and that picture, and does not read the gone image again."""
+        from scripts.production import merge_records
+
+        work = the_list.add(KEEPER_ID, "Work whose image is gone", owner=self.unit.id, source="test", changes={})
+        merged = self.merge_change(f"Change-Review-Item: {work.id}\n"
+                                   + "Change-Review: Ready change | Read | Ready | image abcdef012345")
+        _ = merge_records.record_delivery(self.repo, merge_records.DeliveryKind.MERGE, self.git("rev-parse", "HEAD^2"),
+                                          f"{merged}^1", merged, "integration")
+        _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
+        short = merged[:change_review.SHORT]
+        entry, = [row for row in change_review.pending(self.listing) if short in row["Merged"]]
+        shot = self.root / "replacement.png"
+        _ = shot.write_bytes(b"replacement image")
+        replacement = image_store.register_change(shot)
+        _ = change_review.edit_row(self.listing, entry["#"], change_review.KeepRowText(), date(2026, 12, 13), self.doc,
+                                   image=replacement)
+        self.promote()
+        for _ in range(2):
+            code, _, error = self.ready()
+            self.assertEqual(code, 0)
+            self.assertNotIn("abcdef012345", error)
+            rows = [row for row in change_review.pending(self.listing) if short in row["Merged"]]
+            self.assertEqual([(row["#"], row["Change"], row.get(change_review.IMAGE)) for row in rows],
+                             [(entry["#"], "Ready change", replacement)])
+
     def test_a_verdict_on_the_entry_stays_when_the_unit_line_comes(self) -> None:
         _, merged = self.recorded_merge("Work with a verdict")
         _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
