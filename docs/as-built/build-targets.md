@@ -48,11 +48,15 @@ A held target admits only work that its hold rules permit.
 
 A Claude gate keeps its configured targets in registry order, including targets with a closed switch or lane.
 The queue reads each switch and lane on each pass.
-While AWS is on, natedev and Mac Linux wait for an automatic gate.
-A request that names its targets keeps those targets without the AWS-first hold.
+An automatic gate that can use AWS waits for AWS while it is on.
+A request with caller-chosen targets skips the AWS-first hold after the queue confirms producer authority.
+A unit request waits for its producer to grant permission.
 An automatic gate can use a ready target while another target needs a reading.
 Hand test and type-check commands submit their commit through the prepared copy wrapper.
 The queue can place a prepared gate on the local target, Mac Linux, or AWS.
+A gate without a prepared handoff sends the `no-handoff` fact when it requests placement.
+The queue uses the registry to select only the local target or a Mac Linux guest for this request.
+The queue refuses the request if all direct targets are off.
 Named module tests on `mac-linux` use `run.time_limit_seconds` for each module and the full run.
 The controller writes a gate record for a full or `--affected` guest run in the `mac-linux` folder of Buildlog.
 The record selection is `full` or `affected`, as on natedev. A named run writes no record.
@@ -63,7 +67,7 @@ In a guest, it checks the parent gate process proof.
 Promotion without tests uses natedev.
 A hand test or type check uses the configured targets even when `BUILDLOG_GATE_TARGETS` is set.
 For a copy command that accepts named targets, explicit targets take precedence over `BUILDLOG_GATE_TARGETS`.
-Only a producer session can ask for named machines (List 845, List 2602). A unit asks its producer to run the command.
+The queue grants named machines to a producer or to a run with the producer's permission (List 2760).
 A request carries the machines of the caller's own word in one field, `asked` (List 2760): a `--targets` list, `BUILDLOG_GATE_TARGETS`, a `place-step --target`, `--local-only` (natedev) or `--mac-only` (the Mac). A route never names a machine. `verify.sh` has no flag that names a machine.
 A request carries what the step needs in the `facts` field: `macos` and `linux-only` (`--needs`), `tree-write` (`--writes-tree`), `gpu` (`--gpu-targets`) and `local-only` (the `gate.py` flags that keep a gate on the local machine).
 The queue builds the route from `asked` and `facts` and keeps no route that the caller sent. A gate's route is any eligible target; its candidates hold its targets.
@@ -350,7 +354,7 @@ It saves no pass because a saved pass describes this machine.
 - The notice time is `excluded_notice_seconds.<machine>` in `config/build_targets.conf`, else `excluded_notice_seconds`. The Mac uses 600 seconds; every other machine uses 3600 seconds.
 - `mac_test.machine_switched_off` reads the machine switch `enabled.<target>=off` for every target (List 2531). It is the one switch for machine messages. A block or a `/build:hold` hold stops work, not messages, so a machine that does not answer while its switch is on is reported. An unreadable record or a bad value counts as on.
   If both the live and committed settings lack the switch, the settings check counts the target as on without a warning.
-- The unusable test follows the target kind. The Mac uses the saved Mac idle reading: unreachable while steps wait. A Hana control target is unusable when its image is stale. A Hana GPU target is unusable when GPU setup is refused, or when the AWS page shows a credential refusal. The watch uses `aws_page.launch_evidence`, the same read as the AWS page. That read takes the refusals after the newest good launch as the current run, and a capacity or price refusal stays in the run. The outage starts at the first refusal of the run, with no time window. Only a credential code or `BLOCKED` as the newest refusal makes the target unusable. A plain SSH target is unusable when its target state is `Unreachable` (failed probe or retry backoff). A busy, starting or unprovisioned Hana box does not count. The work test counts live step records that wait for the target while no step runs on it. A `waiting_hold` step waits for the local target, a `waiting_mac` step for an eligible macOS target, and a `waiting_ssh` step for the target that its state names; `verify.sh` writes that target with each `waiting_ssh` state. The Mac takes this count from its saved reading: a free Mac, an idle claim or a disk exclusion while steps wait.
+- The unusable test follows the target kind. The Mac uses the saved Mac idle reading: unreachable while steps wait. A Hana control target is unusable when its image is stale. A Hana GPU target is unusable when GPU setup is refused, or when the AWS page shows a credential refusal. The watch uses `launch_evidence.launch_evidence`, the same read as the AWS page. That module imports no page code, so a watch pass stays small. That read takes the refusals after the newest good launch as the current run, and a capacity or price refusal stays in the run. The outage starts at the first refusal of the run, with no time window. Only a credential code or `BLOCKED` as the newest refusal makes the target unusable. A plain SSH target is unusable when its target state is `Unreachable` (failed probe or retry backoff). A busy, starting or unprovisioned Hana box does not count. The work test counts live step records that wait for the target while no step runs on it. A `waiting_hold` step waits for the local target, a `waiting_mac` step for an eligible macOS target, and a `waiting_ssh` step for the target that its state names; `verify.sh` writes that target with each `waiting_ssh` state. The Mac takes this count from its saved reading: a free Mac, an idle claim or a disk exclusion while steps wait.
 - A phone push goes to nate only when natedev, the Mac or mac-linux is unusable: only nate can repair a machine that does not answer. The Mac push keeps `mac_idle.unreachable` and its `mac-idle-<since>` key. Another machine uses `machine_watch.unreachable`, with the key `machine-watch-<machine>-<since>` and the clear check `machine_watch.py cleared --machine <machine> --since <since>`.
 - The `machine-outage-alerts` duty holder gets a message when a machine runs no waiting steps or a Hana target is unusable. The key `machine-watch-<machine>-<since>` prevents duplicate deliveries. The watch retries until it confirms the send. These cases send no phone push.
 - One outage sends one notice. The saved file `~/.local/state/machine-watch/<machine>.json` records `since`, `sent` and the notice kind, `push` or `message`. The `sent` mark clears only when the outage ends, the notice kind changes, or the machine switch is off. A change of kind starts a new outage, so its receivers get their own notice. The clear check `machine_watch.py cleared` exits 0 when the saved kind is no longer `push`. A lost or unreadable state file can send one more notice.

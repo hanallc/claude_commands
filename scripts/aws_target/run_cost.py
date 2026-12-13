@@ -255,7 +255,9 @@ def _utc_day_hours(left: int, right: int, start: datetime, end: datetime) -> Ite
 
 
 def box_hours(book: ledger.CostLedger, start: datetime, end: datetime, home: str, builder: str) -> dict[DayKey, Decimal]:
-    return _box_hours(book.read_snapshot(), start, end, home, builder)
+    first = int(start.timestamp() // 86400) * 86400
+    last = int(end.timestamp() // 86400) * 86400
+    return _box_hours(book.read_box_hours_evidence(first, last), start, end, home, builder)
 
 
 def counted_gate_running_interval(reservation: ledger.GateReservation) -> tuple[int, int] | None:
@@ -318,8 +320,7 @@ def day_hours_checks(book: ledger.CostLedger, start: datetime, end: datetime, ho
                                invalid_files=ledger.InvalidChargeFilePolicy.SKIP)
     read_days = {reading.day for reading in readings}
     bills = bills_from_readings(readings)
-    snapshot = book.read_snapshot()
-    boxes = _box_hours(snapshot, start, end, home, builder)
+    boxes = box_hours(book, start, end, home, builder)
     keys = {key for key in boxes.keys() | bills.keys() if key[0] in scope.sizes}
     return {key: hours_check(bills[key][1] if key in bills else Decimal(0) if key[2] in read_days else None,
                              boxes.get(key, Decimal(0)), max_ratio) for key in keys}
@@ -442,9 +443,9 @@ class RecordedGateOutcome:
 def recorded_gate_outcomes(journal: ledger.GateLaunchHistory, start: float, end: float,
                            home: str) -> Iterator[RecordedGateOutcome]:
     """Match recent outcomes to their launches, including launches before the window."""
-    for at, row in journal.time_window(start, end):
+    for at, row in journal.time_window(start, end, results=('finished', EXPIRED_RESULT)):
         result = row.get('result')
-        if at >= end or result not in ('finished', EXPIRED_RESULT):
+        if at >= end:
             continue
         launch = journal.launches.get(str(row.get('attempt', '')), {})
         step = recorded_gate_step(launch) or recorded_gate_step(row)
@@ -718,7 +719,7 @@ def read_gate_pricing_inputs(directory: Path, now: int, values: conf.ConfigRead,
     home = policy.text('region')
     deployed = read_deployed_gate_variants(directory, config.default_gate_types(values), home)
     zone_prices = current_zone_prices(directory, now, policy.whole('price_max_age_seconds')) if deployed else {}
-    journal = ledger.GateSpendingReader(directory).read_launch_history()
+    journal = ledger.GateSpendingReader(directory).read_report_launch_history()
     placement = read_placement_run_history(journal, now, values, policy, home)
     recorded = read_gate_timing(journal, now, policy).evidence
     history = placement.run_history
@@ -765,6 +766,49 @@ def gate_variant_eligibility(
     return GateVariantEligibility(variants, slow, expired)
 
 
+@dataclass(frozen=True)
+class GatePlacement:
+    """The placement facts that rank the live Spot offers of one run.
+
+    They are a few KB. The controller reads them once and sends them in the worker request."""
+    capacity_pauses: Mapping[ledger.GateCapacityPair, CapacityPause]
+    interrupted_zones: frozenset[tuple[str, str]]
+    expired_types: frozenset[tuple[str, str]]
+    slow_box_seconds: Mapping[tuple[str, str], Decimal]
+    finished_runs: Mapping[str, int]
+
+    def eligible(self, variants: Sequence[GateLaunchVariant]) -> tuple[GateLaunchVariant, ...]:
+        """Keep the variants without a latest expiry or a slow median box time."""
+        return tuple(variant for variant in variants if (key := (variant.instance_type, variant.region))
+                     not in self.expired_types and key not in self.slow_box_seconds)
+
+    def payload(self) -> dict[str, object]:
+        return {'capacity_pauses': [[*pair, pause.seconds, pause.ends_at] for pair, pause in self.capacity_pauses.items()],
+                'interrupted_zones': sorted([*zone] for zone in self.interrupted_zones),
+                'expired_types': sorted([*key] for key in self.expired_types),
+                'slow_box_seconds': [[size, region, str(seconds)] for (size, region), seconds in self.slow_box_seconds.items()],
+                'finished_runs': dict(self.finished_runs)}
+
+    @classmethod
+    def from_payload(cls, value: Mapping[str, object]) -> GatePlacement:
+        def rows(key: str) -> list[list[object]]:
+            return cast(list[list[object]], value[key])
+        return cls({(str(region), str(size), str(zone)): CapacityPause(int(str(seconds)), float(str(ends_at)))
+                    for region, size, zone, seconds, ends_at in rows('capacity_pauses')},
+                   frozenset((str(region), str(zone)) for region, zone in rows('interrupted_zones')),
+                   frozenset((str(size), str(region)) for size, region in rows('expired_types')),
+                   {(str(size), str(region)): Decimal(str(seconds)) for size, region, seconds in rows('slow_box_seconds')},
+                   {str(size): int(str(count)) for size, count in ledger.mapping(value['finished_runs']).items()})
+
+
+def gate_placement(history: PlacementRunHistory, timing: GateTiming, variants: Sequence[GateLaunchVariant], mode: str, *,
+                   max_gate_minutes: int) -> GatePlacement:
+    """Keep only the facts that rank these variants for this run kind."""
+    eligibility = gate_variant_eligibility(variants, timing.evidence, mode, max_gate_minutes=max_gate_minutes)
+    return GatePlacement(history.capacity_pauses, history.interrupted_zones, eligibility.expired_types,
+                         eligibility.slow_box_seconds, timing.full_runs_by_type)
+
+
 def gate_comparisons(directory: Path, now: int, values: conf.ConfigRead,
                      policy: conf.ConfigRead, *, gate_pricing: GatePricingInputs | None = None,
                      ) -> tuple[GateTimeComparison, ...]:
@@ -809,7 +853,7 @@ class GateRunHistory:
 
 def read_gate_run_history(book: ledger.CostLedger, start: datetime, end: datetime, home: str) -> GateRunHistory:
     """Read the indexed outcomes and their launches."""
-    return _window_history(ledger.GateSpendingReader(book.directory).read_launch_history(), start, end, home)
+    return _window_history(ledger.GateSpendingReader(book.directory).read_report_launch_history(), start, end, home)
 
 
 def _window_history(journal: ledger.GateLaunchHistory, start: datetime, end: datetime, home: str) -> GateRunHistory:

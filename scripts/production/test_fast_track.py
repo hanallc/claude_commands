@@ -100,7 +100,7 @@ import signal
 import subprocess
 import sys
 
-from scripts.aws_target import cloud_gate
+from scripts.aws_target import cloud_gate, cloud_gate_run
 from scripts.build_queue import admission_wire
 from scripts.production import gate
 from scripts.production.gate_modules import FAST_TRACK_IMPORTS, read_import_paths
@@ -117,7 +117,7 @@ def run_guest(repo, *, assignment, selected, mode, module_time_limit_s, **option
     destination = assignment.destination
     assert destination.target == "claude-aws"
     control = Path(os.environ["FAST_TRACK_TEST_CONTROL"])
-    request = cloud_gate.prepare_request(repo, control / "aws-request",
+    request = cloud_gate_run.prepare_request(repo, control / "aws-request",
                                          mode, module_time_limit_s, selected=selected)
     with Path(os.environ["FAST_TRACK_TEST_EVENTS"]).open("a") as output:
         output.write(json.dumps({"kind": "gate", "cwd": str(repo),
@@ -154,7 +154,7 @@ def stall_gate(repo, control):
     job.process.wait()
     raise AssertionError("The gate outlasted its cleanup limit")
 
-cloud_gate.route = run_guest
+cloud_gate_run.route = run_guest
 gate.current_gate_placement = current_gate_placement
 raise SystemExit(gate.main())
 '''

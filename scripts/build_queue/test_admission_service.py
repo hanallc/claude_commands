@@ -6780,6 +6780,30 @@ class ReplyPublicationTests(unittest.TestCase):
                 _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
 
 
+    def test_a_new_reply_encodes_only_its_own_ledger_entry(self) -> None:
+        """builds, Dec 13: the live ledger held 2,581 replies (1.75 MB), and each new reply encoded all of them again."""
+        with AdmissionFixture() as fixture:
+            server = fixture.server
+            for index in range(3):
+                server.ledger[f"fixture-{index}"] = service.ReplayEntry(wire.Ok(), fixture.clock.now())
+            server.persist()
+            encode = wire.encode_record
+            seen: list[object] = []
+
+            def observe(value: object) -> str:
+                seen.append(value)
+                return encode(value)
+
+            added = service.ReplayEntry(wire.Ok(), fixture.clock.now())
+            server.ledger["fixture-new"] = added
+            with mock.patch.object(wire, "encode_record", side_effect=observe):
+                server.persist()
+            self.assertEqual([value for value in seen if isinstance(value, service.ReplayEntry)], [added])
+            self.assertFalse([value for value in seen if isinstance(value, dict) and "fixture-new" in value])
+            saved = cast(dict[str, dict[str, object]], json.loads((fixture.state_dir / "state.json").read_text()))
+            self.assertEqual(saved["ledger"], json.loads(encode(dict(server.ledger))))
+
+
 class RunnerAuthorizationTests(unittest.TestCase):
     def test_imported_mutations_validate_shared_state_and_each_reservation_path(self) -> None:
         operations = ("construction", "restart", "registration", "persist", "admission", "cancellation", "release", "token return",
@@ -8565,7 +8589,7 @@ class PlacementRestartTests(unittest.TestCase):
 
 class AwsGateReportingTests(unittest.TestCase):
     def test_aws_machine_failure_keeps_placement_until_a_gate_reports_a_verdict(self) -> None:
-        from scripts.aws_target import cloud_gate, gate_dispatch, ledger
+        from scripts.aws_target import cloud_gate, cloud_gate_run, gate_dispatch, ledger
         from scripts.build_queue import first_step
         from scripts.build_queue.placement_test_support import (
             PlacementFixture, aws_gate_request, coordinator_holder, local_candidate, placement_request,
@@ -8598,8 +8622,8 @@ class AwsGateReportingTests(unittest.TestCase):
                     book.resolve_gate(folder.name, ledger.GateTerminated(int(fixture.clock.now()), "i-ended"))
 
                 # A failed last launch can follow other boxes that used the retry limit.
-                fault = (cloud_gate.CloudMachineFailure("The machine lost its verdict") if local else
-                         cloud_gate.CloudMachineFailure("The Spot interruption retry limit is reached", "aws_closed"))
+                fault = (cloud_gate_run.CloudMachineFailure("The machine lost its verdict") if local else
+                         cloud_gate_run.CloudMachineFailure("The Spot interruption retry limit is reached", "aws_closed"))
                 if not local:
                     cloud_gate.save(folder / "outcome.json", cloud_gate.worker_declined(fault))
                     settle_launch()
@@ -8656,20 +8680,20 @@ class AwsGateReportingTests(unittest.TestCase):
                         status = verdict
                     else:
                         if placed == assignment:
-                            dispatch = cloud_gate.AssignedCloudGate(binding, holder)
+                            dispatch = cloud_gate_run.AssignedCloudGate(binding, holder)
                             outcome = fault
                         else:
                             next_binding, _ = scaler_launch(fixture, request, placed)
-                            dispatch = cloud_gate.AssignedCloudGate(next_binding, coordinator_holder(placed))
+                            dispatch = cloud_gate_run.AssignedCloudGate(next_binding, coordinator_holder(placed))
                             ledger.CostLedger(next_binding.directory).resolve_gate(
                                 placed.attempt, ledger.GateTerminated(int(fixture.clock.now()), "i-replacement"))
-                            outcome = cloud_gate.CloudCompleted(run)
-                        with (mock.patch.object(cloud_gate, "begin_assigned_gate", return_value=dispatch),
-                              mock.patch.object(cloud_gate, "run", return_value=outcome)):
+                            outcome = cloud_gate_run.CloudCompleted(run)
+                        with (mock.patch.object(cloud_gate_run, "begin_assigned_gate", return_value=dispatch),
+                              mock.patch.object(cloud_gate_run, "run", return_value=outcome)):
                             try:
-                                result = cloud_gate.route(fixture.root, mode=gate_runner.SuiteMode.GATE, full=True,
+                                result = cloud_gate_run.route(fixture.root, mode=gate_runner.SuiteMode.GATE, full=True,
                                                          module_time_limit_s=10, assignment=placed)
-                            except cloud_gate.AwsGateUnavailable as error:
+                            except cloud_gate_run.AwsGateUnavailable as error:
                                 status = error.status
                             else:
                                 status = int(not result.passed)
@@ -8780,6 +8804,51 @@ class AwsGateReportingTests(unittest.TestCase):
             granted, = fixture.connect(request).replies()
             assert isinstance(granted, wire.LocalPlacementGranted), granted
             self.assertEqual(granted.assignment.destination, local.destination)
+
+    def test_a_gate_without_a_prepared_handoff_keeps_its_direct_targets_while_aws_is_on(self) -> None:
+        """builds, Dec 13 13:36 HKT (L2760 C2): gate.py and copies.py limit a gate without a prepared handoff to natedev or mac-linux.
+
+        The request says so with the no-handoff fact, so the queue adds no AWS target back from its registry.
+        """
+        from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, register_scaler
+        from scripts.build_targets import gate_targets
+        from scripts.build_targets.gate_targets import NO_HANDOFF_REASON, queue_gate_request
+
+        with PlacementFixture() as fixture, mock.patch.object(gate_targets, "is_claude_gate_source", return_value=True):
+            scaler = register_scaler(fixture)
+            fixture.free(12 * GIB)
+            local = local_candidate(fixture)
+            fixture.server.gate_request = queue_gate_request
+            request = self.gate_request(fixture, (local,), (("aws", "the client left it out"),))
+            request = replace(request, identity=replace(request.identity, facts=("no-handoff",)))
+            granted, = fixture.connect(request).replies()
+            assert isinstance(granted, wire.LocalPlacementGranted), granted
+            self.assertEqual(granted.assignment.destination, local.destination)
+            stored = fixture.server.placement_requests[request.episode].identity.gate_targets
+            assert stored is not None
+            self.assertNotIn(scaler.destination.target, stored.names)
+            self.assertEqual(dict(stored.exclusions).get("aws"), NO_HANDOFF_REASON)
+
+    def test_a_gate_without_a_prepared_handoff_is_refused_at_once_while_only_aws_is_on(self) -> None:
+        """builds, Dec 13 14:06 HKT: with natedev and Mac Linux off, a no-handoff gate refuses at once with its reason.
+
+        nate, Dec 12: a wait with no end is as bad as a kill.
+        """
+        from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, register_scaler
+        from scripts.build_targets import gate_targets
+        from scripts.build_targets.gate_targets import NO_HANDOFF_REASON, queue_gate_request
+
+        with PlacementFixture() as fixture, mock.patch.object(gate_targets, "is_claude_gate_source", return_value=True):
+            _ = register_scaler(fixture)
+            fixture.free(12 * GIB)
+            local = local_candidate(fixture)
+            _ = write_config_fixture(fixture.root / "build_targets.conf", f"enabled.{local.destination.target}=off\n")
+            fixture.server.gate_request = queue_gate_request
+            request = self.gate_request(fixture, (local,), (("aws", "the client left it out"),))
+            request = replace(request, identity=replace(request.identity, facts=("no-handoff",)))
+            refused, = fixture.connect(request).replies()
+            self.assertEqual(refused, wire.Refused(NO_HANDOFF_REASON.capitalize()))
+            self.assertNotIn(request.episode, fixture.server.placement_requests)
 
     def test_a_gate_asked_while_aws_is_off_goes_to_aws_at_the_next_pass_after_aws_turns_on(self) -> None:
         """bob, Dec 9 14:55 HKT: a request keeps every configured gate target, on or off; no restart is needed."""

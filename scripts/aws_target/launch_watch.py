@@ -19,7 +19,7 @@ from typing import Literal, NotRequired, TypedDict, cast
 from uuid import uuid4
 
 from scripts.alerts import switch
-from scripts.aws_target import admin_secrets, run_cost
+from scripts.aws_target import admin_secrets
 from scripts.build_queue import snapshot_codec
 from scripts.build_targets.target_config import ssh_target_state_directory
 from scripts.buildlog import store
@@ -151,6 +151,7 @@ def _text(fields: dict[str, object], key: str) -> str:
 
 
 def _record_cause(state: WatchState, row: dict[str, object], notify: bool, replay: Counter[str] | None) -> None:
+    from scripts.aws_target import run_cost
     from scripts.aws_target.cloud_gate import AWS_LAUNCH_ERROR, capacity_error, capacity_fallback, launch_error_code
 
     result = _text(row, "result")

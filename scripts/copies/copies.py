@@ -64,6 +64,9 @@ from scripts.lib.build_steps import (
     current_command_job,
     parse_command_program, read_step_names, type_check_command, verify_command,
 )
+from scripts.copies.caller_env import (CALLER_PLACEMENT_VARIABLES as CALLER_PLACEMENT_VARIABLES,
+    CALLER_ROUTE_VARIABLES as CALLER_ROUTE_VARIABLES, PREPARED_GATE_FD as PREPARED_GATE_FD,
+    take_prepared_gate_handoff as take_prepared_gate_handoff)
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.atomic_file import write_text_atomic
@@ -80,17 +83,7 @@ RSYNC_RECEIVER_WRITE_TIME_FLAGS = "-rlpc"
 LEGACY_WORKER_HOLD_REASON = "legacy crate worker"
 CLONE_STAGE = ".gate-clone"
 active_remote_leases: ContextVar[tuple[tuple[Path, str], ...]] = ContextVar("active_remote_leases", default=())
-PREPARED_GATE_FD = "BUILDLOG_PREPARED_GATE_FD"
 NIGHTLY_REPLACES_ENV = "BUILDLOG_NIGHTLY_REPLACES"
-# A gate reads its placement from these. The gate takes them from its own first step.
-CALLER_PLACEMENT_VARIABLES = ("BUILDLOG_PLACEMENT_FILE", "BUILDLOG_PLACEMENT_EPISODE", "BUILDLOG_PLACEMENT_SIDECAR")
-# copies.py run and a first step export these to their command. A gate that sees them routes
-# to the caller's placement, so a test module, which can run gate code, never gets them.
-CALLER_ROUTE_VARIABLES = (
-    "BUILDLOG_GATE_TARGETS", "BUILDLOG_PREPARED_COPY", NIGHTLY_REPLACES_ENV,
-    "BUILDLOG_FIRST_STEP_ASSIGNMENT", "BUILDLOG_FIRST_STEP_ROUTE", "BUILDLOG_FIRST_STEP_SINCE",
-    *CALLER_PLACEMENT_VARIABLES,
-)
 SUPERVISOR_VARIABLES = ("ADMISSION_SOCKET", "BUILDLOG_RUN")
 
 
@@ -2155,6 +2148,7 @@ def _command_copy(
     release_source: Callable[[Path], None] | None = None,
     hold_command: bool = False,
     assignments: Mapping[str, str] | None = None,
+    no_handoff: bool = False,
 ) -> Generator[AdmittedCommandCopy | DirectCommandCopy]:
     """Hold the copy and any first-step admission through the caller scope."""
     from scripts.build_queue import admission_client, admission_records, first_step
@@ -2182,8 +2176,8 @@ def _command_copy(
                     source = scope.enter_context(requested_source(source, policy, merge, validate=check_source))
                     policy = CommittedSource(commit_at(source, "HEAD"))
                     merge = NO_MERGE
-                admission = first_step.admitted_run(command, source, targets=gate_targets,
-                                                    place_unnamed_gate=place_unnamed_gate, replaces=replaces)
+                admission = first_step.admitted_run(command, source, targets=gate_targets, place_unnamed_gate=place_unnamed_gate,
+                                                    replaces=replaces, no_handoff=no_handoff)
                 if not isinstance(verify_command(command), VerifyCommand):
                     plan = admission_client.caller_step_plan()
                     if isinstance(plan, admission_records.NoStepPlan):
@@ -3315,8 +3309,8 @@ def _remote_mirror_lock(host: str, path: Path) -> Generator[file_lock.LockResult
         yield state
 
 
-def remote_copies_command(action: str, mirror: RemoteFolderRegistration, *tail: str) -> str:
-    """Build the remote command with one mirror identity."""
+def remote_copies_command(action: str, mirror: RemoteFolderRegistration, *tail: str, local: bool = False) -> str:
+    """Build a command with one mirror identity."""
     if isinstance(mirror, RemoteFixedFolder) or not mirror.path.startswith("/"):
         mirror_word = quote_shell_path_parts(mirror.path)
     else:
@@ -3324,8 +3318,11 @@ def remote_copies_command(action: str, mirror: RemoteFolderRegistration, *tail: 
     arguments = ["--owner", mirror.owner]
     for option, value in (("--repository", mirror.repository.name), ("--session", mirror.session)):
         arguments.extend([f"{option}={value}"] if value.startswith("-") else [option, value])
-    return ("~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py "
-            + f"{shlex.quote(action)} --path {mirror_word} " + shlex.join([*arguments, *tail]))
+    launcher = "~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py"
+    if local:
+        script = Path(__file__).resolve()
+        launcher = shlex.join([str(script.parents[1] / "lib/py"), str(script)])
+    return f"{launcher} {shlex.quote(action)} --path {mirror_word} " + shlex.join([*arguments, *tail])
 
 
 def remote_rsync(source: Path, mirror: RemoteFolderRegistration, excludes: Path, options: list[str],
@@ -3802,32 +3799,36 @@ def request_mirror_removal(mirror: RemoteMirror, *, mode: MirrorRemovalMode,
     request = mirror.retirement if isinstance(retirement, OrdinaryCopyRemoval) else retirement
     allowance = load_config().git_timeout_seconds
     reserve = min(MIRROR_REMOVAL_REPLY_RESERVE_SECONDS, allowance / 2)
+    local = mirror.host in ("localhost", host_name())
+    launcher = ["sh", "-c"] if local else ["ssh", "-o", "BatchMode=yes", mirror.host]
     options = ["--host", mirror.host]
     if mode is MirrorRemovalMode.CHECK:
         options.append("--check")
     elif not isinstance(request, OrdinaryCopyRemoval):
         options.extend(["--cleanup-token", request.token, "--cleanup-machine", request.machine])
     command = (f"{MIRROR_REMOVAL_DEADLINE_ENV}={allowance - reserve} " +
-               remote_copies_command("mirror-remove", mirror, *options))
+               remote_copies_command("mirror-remove", mirror, *options, local=local))
     command += '; copies_status=$?; printf "\\nrc=%s\\n" "$copies_status"; exit "$copies_status"'
     try:
-        answer = mac_transport.run_mac_command(["ssh", "-o", "BatchMode=yes", mirror.host], command,
+        answer = mac_transport.run_mac_command(launcher, command,
             lambda argv: subprocess.run(argv, capture_output=True, timeout=allowance),
             marker=mac_transport.MacStatusMarker.RC)
     except subprocess.TimeoutExpired as error:
-        raise RemoteHostUnreachable(f"{mirror.host}:{mirror.path}: {error}") from error
+        failure = CopyError if local else RemoteHostUnreachable
+        raise failure(f"{mirror.host}:{mirror.path}: {error}") from error
     if isinstance(answer, mac_transport.MacCommandUnconfirmed):
-        failure = (RemoteHostUnreachable if answer.ssh_status == 255 and any(
+        failure = (RemoteHostUnreachable if not local and answer.ssh_status == 255 and any(
             text in answer.stderr.lower() for text in (
                 "ssh: connect to host ", "ssh: connect to address ", "ssh: could not resolve hostname ",
             )) else CopyError)
-        transport = subprocess.CompletedProcess(["ssh"], answer.ssh_status, answer.stdout, answer.stderr)
+        transport = subprocess.CompletedProcess(launcher, answer.ssh_status, answer.stdout, answer.stderr)
         detail = failure_detail(transport)
         if answer.ssh_status == 0:
-            detail = f"remote status is {answer.receipt.value}; {detail}"
+            label = "local" if local else "remote"
+            detail = f"{label} status is {answer.receipt.value}; {detail}"
         raise failure(f"{mirror.host}:{mirror.path}: {detail}")
     if answer.status != 0:
-        command_result = subprocess.CompletedProcess(["ssh"], answer.status, answer.output, answer.stderr)
+        command_result = subprocess.CompletedProcess(launcher, answer.status, answer.output, answer.stderr)
         raise CopyError(f"{mirror.host}:{mirror.path}: rc={answer.status}; {failure_detail(command_result)}")
 
 
@@ -3954,7 +3955,7 @@ def _require_unclaimed_mirror(tree: Path, canonical: Path, current: Path, raw: d
 
 @contextmanager
 def mirror_metadata_locks(tree: Path, *, parent: build_folders.AuthorizedRemovalParent | None = None,
-                          mode: MirrorRemovalMode = MirrorRemovalMode.REMOVE
+                          mode: MirrorRemovalMode = MirrorRemovalMode.REMOVE, mirror_host: str = ""
                           ) -> Generator[floor_claims.ClaimSnapshot]:
     """Read claims, then lock the record while the caller holds the mirror lease."""
     from scripts.mac_test import floor_claims
@@ -3964,7 +3965,8 @@ def mirror_metadata_locks(tree: Path, *, parent: build_folders.AuthorizedRemoval
         timeout = load_config().git_timeout_seconds
     else:
         timeout = max(0, deadline - time.monotonic())
-    claims = floor_claims.read_claims(timeout)
+    claims = (floor_claims.read_claims(timeout, mirror_host=mirror_host)
+              if mirror_host else floor_claims.read_claims(timeout))
     if deadline != worker_lifecycle.NO_LOCK_DEADLINE and "*" in claims.repositories:
         raise CopyError(f"{tree}: busy; claim evidence unavailable")
     location = floor_claims.record_lock_path(tree)
@@ -4246,7 +4248,7 @@ def remove_leased_mirror(tree: Path, args: CopyArguments) -> int:
             tree, parent, enclosing.path / outer_name, removing=True, mode=mode))
         lease = (probe_mirror_removal(tree, parent, enclosing, outer_name) if mode is MirrorRemovalMode.CHECK
                  else _hold_checked_mirror_lease(tree, parent, enclosing, outer_name))
-        with lease, mirror_metadata_locks(tree, parent=parent, mode=mode) as claims:
+        with lease, mirror_metadata_locks(tree, parent=parent, mode=mode, mirror_host=args.host) as claims:
             check_mirror_removal(tree, parent)
             if args.cleanup_token or args.cleanup_machine:
                 from scripts.production import staff
@@ -4473,7 +4475,7 @@ def gate_program_start(command: Sequence[str]) -> int:
 def gate_assignments(prefix: Sequence[str]) -> dict[str, str]:
     """Read assignments from an env prefix."""
     assignments = dict(word.split("=", 1) for word in prefix[1:])
-    for key in (*CALLER_ROUTE_VARIABLES, *SUPERVISOR_VARIABLES):
+    for key in (*CALLER_ROUTE_VARIABLES, NIGHTLY_REPLACES_ENV, *SUPERVISOR_VARIABLES):
         if key != "BUILDLOG_GATE_TARGETS":
             _ = assignments.pop(key, None)
     return assignments
@@ -4523,19 +4525,6 @@ def hold_gate_publication(paths: Iterable[Path]) -> Generator[None]:
 def absolute_gate_outputs(environment: Mapping[str, str]) -> tuple[Path, ...]:
     output = Path(environment.get("COPIES_STEP_OUTPUT", ""))
     return (output,) if output.is_absolute() else ()
-
-
-def take_prepared_gate_handoff() -> bool:
-    """Consume the pipe token passed to the prepared gate."""
-    # The pipe binds the checkout handoff to the child. The gate checks placement separately.
-    try:
-        reader = int(os.environ.pop(PREPARED_GATE_FD, "0"))
-        if reader < 3 or not stat.S_ISFIFO(os.fstat(reader).st_mode):
-            return False
-        with os.fdopen(reader, "rb", buffering=0) as pipe:
-            return pipe.read(32) == f"{os.getpid()}\n".encode("ascii")
-    except (OSError, ValueError, OverflowError):
-        return False
 
 
 def start_prepared_gate(command: Sequence[str], *, cwd: Path, descriptors: tuple[int, ...],
@@ -4927,7 +4916,9 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
             prepares_gate = not nightly_launcher and check_source is not None
             with gate_target_environment(assignments):
                 targets = None if nightly_launcher else first_step.gate_targets(source_arguments, source, args.targets)
+                no_handoff = False
                 if targets is not None and targets.names and not prepares_gate:
+                    no_handoff = True
                     direct = first_step.direct_gate_targets(targets.names)
                     other = tuple(name for name in targets.names if name not in direct)
                     local = placement.LOCAL_GATE_REASON_LABEL
@@ -4938,7 +4929,7 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
                         raise CopyError(reason.capitalize())
                     targets = targets.restrict(direct, reason, retained_labels=gate_reason_labels(direct))
             prepared = scope.enter_context(_command_copy(owner, source, policy, command, merge=merge,
-                                                         gate_targets=targets, check_source=check_source,
+                                                         gate_targets=targets, no_handoff=no_handoff, check_source=check_source,
                                                          replaces=replaces, release_source=release_source,
                                                          place_unnamed_gate=prepares_gate,
                                                          hold_command=True, assignments=assignments))

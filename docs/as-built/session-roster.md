@@ -288,7 +288,7 @@ The hook never sends a message. Successes, socket misses, and unrelated failures
 
 Every ssh send runs `"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/message/send.py" --here ...` with the text on stdin. `remote()` reads the outcome word from the last stdout line there, prefixing the detail `on <host>: `; a run that prints no outcome line (usage errors, `cannot take messages`, ambiguity, `no roster session has address`, which go to stderr) returns `FAILED: ssh <host>: <reason>`. Action flags are forwarded only for `--to user`.
 
-Outcomes print as one line and log with the full text to `$XDG_STATE_HOME/message/log.jsonl` (default `~/.local/state/message`):
+Outcomes print as one line and log with the full text to `$XDG_STATE_HOME/message/log.jsonl` (default `~/.local/state/message`). Once Review has made `message/review-asks.jsonl`, a Review Ask entry also goes to that file under the same lock (see [review-links.md](review-links.md)):
 
 | Line | Exit | Meaning |
 |---|---|---|

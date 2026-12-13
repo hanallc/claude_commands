@@ -87,13 +87,15 @@ The gate checks a supplied assignment at startup.
 The assignment source key must match the checkout for `--tests-only`, `--affected`, `--types-only`, and the nightly.
 Hand tests and type checks submit their commit through the prepared copy wrapper.
 If a prepared gate lacks an assignment, it requests placement and confirms the grant before it runs.
-A direct gate cannot use an AWS assignment without a prepared handoff.
 A checkpoint gate requests placement after it creates the merge tree.
+An unprepared checkpoint sends the `no-handoff` fact.
+The queue reads the registry to keep only the local target and Mac Linux guests.
+The gate checks the grant against that request before it accepts the handoff.
 The nightly requests placement for the fetched checkout before it starts the prepared child.
 The nightly uses the registry and ignores caller target lists and AWS pins.
 The queue checks each configured gate target's switch and lane on each pass.
-While AWS is on, automatic gates wait for AWS.
-A request that names its targets does not get the AWS-first hold.
+An automatic gate that can use AWS waits for AWS while it is on.
+A request with caller-chosen targets skips the AWS-first hold after the queue confirms producer authority.
 An automatic gate can use a ready target while another target needs a reading.
 The gate keeps merge writes, validation, push, promotion and nightly publication on natedev.
 The local runner keeps the queue grant until the suites end.
@@ -591,8 +593,8 @@ Both modes accept `--full` because existing repository callers use it.
 AWS and Mac Linux requests send the mode value, `gate` or `test-affected`.
 The live AWS worker checks the mode before any AWS call, including for named modules.
 The worker refuses any value that `SuiteMode` does not accept and tells the caller to merge main first.
-Before a launch, `cloud_gate.accepts_suite_mode` reads the candidate's `SuiteMode` source.
-A candidate without the value gets a final refusal from `cloud_gate.old_candidate_reason`, which ends "Merge main first."
+Before a launch, `cloud_gate_run.accepts_suite_mode` reads the candidate's `SuiteMode` source.
+A candidate without the value gets a final refusal from `cloud_gate_run.old_candidate_reason`, which ends "Merge main first."
 The queue treats both AWS refusals as final and gives the caller no replacement assignment.
 The caller receives the refusal while the queue retains the AWS claim for any pending cleanup.
 The worker prints the refusal to the caller's log before the controller stops.
@@ -1907,7 +1909,7 @@ The migration keeps records whose profile hashes it cannot identify.
 
 ## Cloud gate resource names
 
-The feature uses `scripts/aws_target/cloud_gate.py` and `config/cloud_gate.conf`.
+The feature uses `scripts/aws_target/cloud_gate_run.py`, `scripts/aws_target/cloud_gate.py`, `scripts/aws_target/gate_availability.py` and `config/cloud_gate.conf`.
 The machines use the name `cloud-claude-gate`.
 The instance `Name` tag and the resource `Workload` tags use `cloud-claude-gate`.
 The instance profile has no CloudFormation tag property.

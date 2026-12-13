@@ -213,6 +213,7 @@ A DONE at the next second covers a finish time that an old run record saved with
 DONE also covers an ordinary run that started before DONE and names the exact pass.
 The hook waits for those live runs to finish.
 It adds their late results above the DONE line in the saved reply.
+It also adds there the result of a run that finished before DONE when its delivery to the worker is still deferred or failed.
 The result can arrive later without requiring a new DONE.
 The delivery command records coverage and sends no result if it finds a covering DONE.
 The delivery command defers the result when transcript evidence is uncertain.

@@ -54,9 +54,12 @@ from zoneinfo import ZoneInfo
 from xml.etree import ElementTree
 
 
-from scripts.aws_target import aws_page, machines_page, quota_amounts
+from scripts.aws_target import (
+    admin_secrets, aws_page, aws_target, config as aws_config, ledger_test_support, machines_page, quota_amounts, test_aws_page,
+)
+from scripts.aws_target.aws_cli import AwsCli
 from scripts.accounts import login_sittings, moves
-from scripts.alerts import switch
+from scripts.alerts import aws_reads, switch
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
 from scripts.build_queue import admission_wire, kill_action, memory_feed, memory_files, scheduled_runs
@@ -22341,6 +22344,48 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             publish.side_effect = OSError("Private diagnostic")
             status, response = self.post(path, "read_images=now", origin=origin)
             self.assertEqual((status, json.loads(response)), (503, {"reason": "Image storage could not be read. Try again."}))
+
+    @contextmanager
+    def bounded_aws_publish(self) -> Generator[Path]:
+        settings = conf.path('aws_target')
+        ledger_test_support.install_aws_fixture_settings(settings.parent)
+        ledger_test_support.override_fixture_settings(conf.path('cloud_gate'), 'spot_candidate_regions=us-east-2\n')
+        directory = test_aws_page.seed_publish_history(self.root, settings)
+        output = self.root / 'aws-publish'
+
+        def read_images(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            self.assertIn('describe-images', arguments)
+            return subprocess.CompletedProcess(arguments, 0, '{"Images": []}', '')
+
+        api = AwsCli('fixture', 'us-east-2', 1, execute=read_images)
+        clock = SimpleNamespace(time=lambda: test_aws_page.PUBLISH_AT, perf_counter=time.perf_counter)
+        with (test_aws_page.require_bounded_publish(), patch.object(serve, 'tailscale_ip', return_value='127.0.0.1'),
+              patch.object(aws_page, 'output_folder', return_value=output), patch.object(aws_page, 'time', clock),
+              patch.object(aws_reads, 'deliver'),
+              patch.object(admin_secrets, 'credentials_file', return_value=self.root / 'credentials'),
+              patch.object(aws_target, 'scaler_snapshot_api', return_value=api),
+              patch.object(aws_config, 'account_settings_path', return_value=settings),
+              patch.object(aws_config, 'cloud_gate_launch_switch', return_value=aws_page.GATE_SWITCH_ON),
+              patch('scripts.build_targets.target_config.ssh_target_state_directory', return_value=directory)):
+            yield output / aws_page.PAGE_NAME
+
+    def test_aws_read_now_publishes_with_bounded_history_reads(self) -> None:
+        origin = f'http://127.0.0.1:{self.port}'
+        with self.bounded_aws_publish() as page:
+            status, body = self.post(serve.AWS_IMAGE_READ_PATH, 'read_images=now', origin=origin)
+        self.assertEqual((status, json.loads(body)), (200, {'state': 'read'}))
+        self.assertIn('"code": "AuthFailure"', page.read_text())
+
+    def test_aws_quota_save_publishes_with_bounded_history_reads(self) -> None:
+        origin = f'http://127.0.0.1:{self.port}'
+        amounts = {'standard': {'us-east-2': 256}, 'gpu': {}}
+        with self.bounded_aws_publish() as page:
+            token = self.server.new_item_token
+            form = urlencode({'token': token, 'amounts': json.dumps({'version': 1, 'amounts': amounts})})
+            status, body = self.post(serve.QUOTA_AMOUNTS_PATH, form, origin=origin)
+        self.assertEqual((status, json.loads(body)), (200, {'amounts': amounts}))
+        self.assertIn('"code": "AuthFailure"', page.read_text())
+        self.assertIn('"quota_amounts": {"standard": {"us-east-2": 256}', page.read_text())
 
     def test_builds_tune_saves_only_existing_lane_settings_and_returns_the_live_value(self) -> None:
         document = "build_targets"

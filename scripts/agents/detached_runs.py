@@ -102,9 +102,9 @@ _ENTRY_MODULES: Final = frozenset({
     "scripts.direct.pass_record", "scripts.direct.phase_reservation", "scripts.direct.phase_table",
     "scripts.direct.plan_history", "scripts.direct.progress_history", "scripts.direct.recorder_state",
     "scripts.direct.turn_wait", "scripts.herdr", "scripts.herdr.herdr", "scripts.herdr.herdr_types",
-    "scripts.herdr.launch_records", "scripts.herdr.message_proof", "scripts.herdr.pane_launch",
-    "scripts.herdr.pass_notices", "scripts.herdr.place", "scripts.herdr.turn_end", "scripts.herdr.worker_panes",
-    "scripts.lib", "scripts.lib.agent_program", "scripts.lib.agent_scope", "scripts.lib.atomic_file",
+    "scripts.herdr.launch_records", "scripts.herdr.message_proof", "scripts.herdr.pane_env",
+    "scripts.herdr.pane_launch", "scripts.herdr.pass_notices", "scripts.herdr.place", "scripts.herdr.turn_end",
+    "scripts.herdr.worker_panes", "scripts.lib", "scripts.lib.agent_program", "scripts.lib.agent_scope", "scripts.lib.atomic_file",
     "scripts.lib.autocompact", "scripts.lib.berth_board", "scripts.lib.boot_identity",
     "scripts.lib.build_folder_lock", "scripts.lib.build_folder_names", "scripts.lib.build_folders",
     "scripts.lib.build_steps", "scripts.lib.cancellation", "scripts.lib.cargo_output",
@@ -2220,6 +2220,11 @@ def recover_stop_canceled_worker_pass(run: Path, worker: staff.StaffRow, instanc
 def _worker_result_pending(delivery: str) -> bool:
     return delivery.startswith((DEFERRED_WORKER_RESULT, FAILED_WORKER_SUBMISSION, UNCONFIRMED_WORKER_RESULT,
                                 FAILED_RESULT_PUSH))
+
+
+def result_not_sent(delivery: str) -> bool:
+    """Read whether the result delivery is still waiting and typed nothing into the worker's conversation."""
+    return delivery.startswith((DEFERRED_WORKER_RESULT, FAILED_WORKER_SUBMISSION))
 
 
 def _result_delivery_accepted(delivery: str) -> bool:

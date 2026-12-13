@@ -41,18 +41,23 @@ class MeasurementInputs:
     settings: SpendingSettings | MeasurementUnavailable
 
 
-def read_inputs(settings_path: Path, directory: Path) -> MeasurementInputs:
-    book = ledger.CostLedger(directory)
-    try:
-        state = book.read_snapshot()
-    except ledger.LedgerUnavailable:
-        if book.path.exists():
-            raise
-        state = ledger.LedgerEvidence()
+def read_inputs(settings_path: Path, directory: Path, *, spend_at: int | None = None) -> MeasurementInputs:
     try:
         settings: SpendingSettings | MeasurementUnavailable = read_settings(settings_path)
     except (OSError, ValueError, ArithmeticError) as error:
         settings = MeasurementUnavailable(str(error))
+    book = ledger.CostLedger(directory)
+    try:
+        if spend_at is None:
+            state = book.read_snapshot()
+        elif isinstance(settings, MeasurementUnavailable):
+            state = book.read_account_evidence()
+        else:
+            state = book.read_spend_evidence(settings, spend_at)
+    except ledger.LedgerUnavailable:
+        if book.path.exists():
+            raise
+        state = ledger.LedgerEvidence()
     return MeasurementInputs(state, settings)
 
 

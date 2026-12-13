@@ -77,6 +77,55 @@ class LedgerTests(CostFixture):
         self.book.record_inventory(ledger.ResourceInventory(
             at, (ledger.PricedResource("retained-storage", Decimal(monthly)),), "priced fixture inventory"))
 
+    def test_spend_days_read_only_the_bookings_and_launches_in_scope(self) -> None:
+        first = instant('2026-02-01T00:00:00Z')
+        now = first + 86400 + 3600
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        self.text_setting('accounting_zone', 'UTC')
+        settings = config.read_settings(self.settings)
+        recent = ledger.GateReservation('recent', first + 3600, first + 7200, Decimal(1), Decimal('.08'),
+            ledger.GateTerminated(first + 7200, 'i-recent'), 'm7a.4xlarge', region='us-east-2')
+        crossing = replace(recent, attempt='crossing', at=first - 1800,
+                           state=ledger.GateTerminated(first + 1800, 'i-crossing'))
+        old = replace(recent, attempt='old', at=self.start, expires=self.start + 3600,
+                      state=ledger.GateTerminated(self.start + 3600, 'i-old'))
+        with self.book.transaction() as state:
+            state.gate_reservations.extend((old, crossing, recent))
+        staging = self.root / 'staging'
+        self.book.stage_gate_start(staging, self.settings, now)
+        book = ledger.CostLedger(staging)
+        for row in (old, crossing, recent):
+            store.append_line(book.launch_history_path, {'attempt': row.attempt, 'time': row.at,
+                'result': 'launched', 'instance_type': row.instance_type})
+        _ = ledger.GateSpendingReader(staging).read_pricing_launch_history()
+
+        history_type = ledger._GateBookingHistory  # pyright: ignore[reportPrivateUsage]
+
+        def full_history(history: ledger._GateBookingHistory, record: ledger._GateStartRecord,  # pyright: ignore[reportPrivateUsage]
+                         _since: int, _attempts: Sequence[str]) -> tuple[ledger._GateStartBooking, ...]:  # pyright: ignore[reportPrivateUsage]
+            return history.read(record)
+
+        with mock.patch.object(history_type, 'for_report', autospec=True, side_effect=full_history):
+            expected = book.spend_days(settings, now)
+        self.assertEqual((expected[0].day, expected[0].runs, expected[0].parts.machine),
+                         ('2026-02-01', 1, Decimal('1.5')))
+
+        decode = ledger._decode_gate_reservation  # pyright: ignore[reportPrivateUsage]
+
+        def decode_booking(item: dict[str, object], attempt: str) -> ledger.GateReservation:
+            self.assertNotEqual(attempt, old.attempt)
+            return decode(item, attempt)
+
+        with (ThreadPoolExecutor(max_workers=1) as worker,
+              mock.patch.object(history_type, 'read', side_effect=AssertionError('full booking history')),
+              mock.patch.object(ledger, '_decode_gate_reservation', side_effect=decode_booking),
+              mock.patch.object(ledger._GateJournalIndex, 'history',  # pyright: ignore[reportPrivateUsage]
+                                side_effect=AssertionError('full launch index')),
+              mock.patch.object(ledger._JournalAppend, 'rows',  # pyright: ignore[reportPrivateUsage]
+                                side_effect=AssertionError('full launch journal'))):
+            self.assertEqual(worker.submit(book.spend_days, settings, now).result(), expected)
+
     def test_compact_cap_keeps_the_valid_floor_after_a_late_bill(self) -> None:
         day_end = self.start + 86400
         now = day_end + 120
@@ -1875,7 +1924,7 @@ class LedgerTests(CostFixture):
         for price in ('.1', '.2'):
             with self.subTest(price=price):
                 _ = self.rate_bill('2026-01-14', price)
-                with mock.patch.object(self.book, 'read_snapshot', return_value=state), mock.patch.object(
+                with mock.patch.object(self.book, '_read', return_value=state), mock.patch.object(
                         ledger, 'is_billed_day', wraps=ledger.is_billed_day) as bill_checks:
                     _ = self.book.spend_days(config.read_settings(self.settings), self.start + 60)
                 self.assertLess(bill_checks.call_count, 20)
@@ -6795,6 +6844,30 @@ class SpotPriceEvidenceTests(CostFixture):
             self.assertEqual(tuple(pool.submit(reader.read_launch_history).result().records), (row,))
             self.assertEqual(set(self.state.rglob('*')), paths)
             self.assertEqual(database.read_bytes(), damaged)
+
+    def test_recent_launch_reader_checks_only_the_rows_from_the_newest_launch(self) -> None:
+        path = ledger.CostLedger(self.state).launch_history_path
+        index_path = path.with_suffix('.index.sqlite')
+        old = {'time': 10, 'attempt': 'old', 'result': 'launched'}
+        newest = {'time': 20, 'attempt': 'new', 'result': 'launched'}
+        refused = {'time': 30, 'attempt': 'next', 'result': 'refused'}
+        for row in (old, newest, refused):
+            store.append_line(path, row)
+        _ = ledger.GateSpendingReader(self.state).read_ranking_launch_history(60, lambda: 30)
+        database = index_path.resolve()
+
+        def damage(position: int) -> None:
+            with closing(sqlite3.connect(database)) as connection, connection:
+                _ = connection.execute('UPDATE rows SET seal = seal + 1 WHERE position = ?', (position,))
+
+        damage(0)
+        recent = ledger.GateSpendingReader(self.state).read_recent_launch_history()
+        self.assertTrue(recent.reads_index(database))
+        self.assertEqual([row for _, row in recent.window(20, 30)], [newest, refused])
+        damage(2)
+        rebuilt = ledger.GateSpendingReader(self.state).read_recent_launch_history()
+        self.assertFalse(rebuilt.reads_index(database))
+        self.assertEqual(tuple(rebuilt.records), (old, newest, refused))
 
     def test_cap_pricing_publishes_index_updates_after_ledger_unlock(self) -> None:
         book = ledger.CostLedger(self.state)

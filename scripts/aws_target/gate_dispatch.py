@@ -197,11 +197,11 @@ class GateDispatchJournal:
                 state: GateDispatchSettlement = "no launch"
                 if record.folders:
                     book = CostLedger(record.binding.directory)
-                    reservations = ({row.attempt: row for row in book.read_snapshot().gate_reservations}
-                                    if book.path.exists() else {})
+                    saved_ledger = book.path.exists()
                     lock_wait = None
                     for folder in record.folders:
-                        reservation = reservations.get(folder.name)
+                        # Read only this attempt's booking: the queue loop runs settle, and the whole history is large.
+                        reservation = book.read_gate_booking(folder.name) if saved_ledger else None
                         try:
                             launch = mapping(cast(object, json.loads((folder / 'launch.json').read_text())))
                         except FileNotFoundError:

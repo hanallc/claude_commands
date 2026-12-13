@@ -30,7 +30,7 @@ import unittest
 from unittest.mock import Mock, call, patch
 from uuid import uuid4
 
-from scripts.aws_target import cloud_gate
+from scripts.aws_target import cloud_gate, cloud_gate_run
 from scripts.build_hold.owning_session import OwningSession
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_records, admission_service, admission_wire, execution_identity, first_step, mac_run, placement, progress_profile, queue_place, remote_use
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
@@ -3183,7 +3183,7 @@ fi
                               .replace('"test-affected"', '"other-affected"'))
         _ = self.git('commit', '-qam', 'Use suite mode values this code does not read')
         result = self.route()
-        self.assertEqual(result, 'mac-linux: ' + cloud_gate.old_candidate_reason(SuiteMode.GATE))
+        self.assertEqual(result, 'mac-linux: ' + cloud_gate_run.old_candidate_reason(SuiteMode.GATE))
         self.assertIn('Merge main first.', str(result))
         self.assert_guest_clean()
 

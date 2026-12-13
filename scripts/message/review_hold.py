@@ -126,6 +126,48 @@ def lock_message_state(directory: Path) -> Generator[None]:
         yield
 
 
+REVIEW_ASK_LOG = "review-asks.jsonl"
+REVIEW_ASK_LEAD = "From the user (via Review), Ask question: "
+
+
+def is_review_ask(text: str) -> bool:
+    """Identify a Review Ask message by its first words."""
+    return " ".join(text.split()).startswith(REVIEW_ASK_LEAD)
+
+
+def review_ask_lines(directory: Path) -> list[str]:
+    """Read the logged Review Ask messages without a read of the whole message log.
+
+    send.py adds each Ask to the small Ask log when it writes the message log. On the first read
+    on a machine, one scan of the message log makes the Ask log.
+    """
+    path = directory / REVIEW_ASK_LOG
+    if not path.exists():
+        with lock_message_state(directory):
+            if not path.exists():
+                write_text_atomic(path, "".join(_logged_review_asks(directory / "log.jsonl")))
+    return path.read_text(encoding="utf-8").splitlines()
+
+
+def _logged_review_asks(log: Path) -> Generator[str]:
+    try:
+        with log.open(encoding="utf-8") as lines:
+            for line in lines:
+                if "(via Review), Ask question" not in line:
+                    continue
+                try:
+                    entry = cast(object, json.loads(line))
+                except ValueError:
+                    continue
+                match entry:
+                    case {"text": str(text)} if is_review_ask(text):
+                        yield line if line.endswith("\n") else line + "\n"
+                    case _:
+                        pass
+    except FileNotFoundError:
+        return
+
+
 def read_message_keys(directory: Path, *, require_readable: bool = False) -> object:
     try:
         return cast(object, json.loads((directory / "keys.json").read_text(encoding="utf-8")))

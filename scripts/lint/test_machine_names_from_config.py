@@ -26,7 +26,7 @@ from pathlib import Path, PurePosixPath
 from typing import final
 from unittest import mock
 
-from scripts.aws_target import cloud_gate
+from scripts.aws_target import cloud_gate_run
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.build_queue import admission_wire as wire, execution_identity, first_step, memory_feed, placement
 from scripts.build_queue.admission_client import RESERVED_STEP_ENV, OuterReservation
@@ -391,8 +391,11 @@ class MachineNamesFromConfigTests(unittest.TestCase):
         aws_first_text = "AWS is on; natedev and Mac Linux take Claude gates only while AWS is off"
         aws_first_reasons = {("scripts/build_targets/gate_targets.py", f'{name} = "{aws_first_text}"')
                              for name in ("AWS_FIRST_REASON", "KEPT_AWS_FIRST_REASON")}
+        no_handoff_reason = ("scripts/build_targets/gate_targets.py",
+            'NO_HANDOFF_REASON = "a gate without a prepared handoff runs only on natedev or mac-linux"')
+        reason_text = aws_first_reasons | {no_handoff_reason}
         new = [place for place in repository_places()
-               if place.path not in OPEN_FILES and (place.path, place.text) not in aws_first_reasons]
+               if place.path not in OPEN_FILES and (place.path, place.text) not in reason_text]
         self.assertEqual([], [f"{place.path}:{place.line}: {place.text}" for place in new],
                          "read the machine name with scripts.lib.machines")
 
@@ -476,7 +479,7 @@ class GateRegistryContractTests(unittest.TestCase):
             assignment = placement.PlacementAssignment("episode", "attempt", destination,
                 execution_identity.SourceKeyKnown("key"), placement.SubmittingOwner("host", 1, "1"), NoOwningSession(), 1)
             result = gate.GateRun((), 0, 0, tests_reused=True)
-            with (mock.patch.object(cloud_gate, "working_tree", return_value=("tree", set())),
+            with (mock.patch.object(cloud_gate_run, "working_tree", return_value=("tree", set())),
                   mock.patch.object(gate, "checked_git", return_value="fixture-head"),
                   mock.patch.object(mac_linux, "route", return_value=result) as guest,
                   mock.patch.object(gate, "run_suites", side_effect=AssertionError("The checked SSH gate ran locally"))):
@@ -534,7 +537,7 @@ class GateRegistryContractTests(unittest.TestCase):
             with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}),
                   mock.patch.object(build_folders, "repo_word", return_value="hana"),
                   mock.patch.object(gate, "current_gate_placement", return_value=gate.NO_GATE_ASSIGNMENT),
-                  mock.patch.object(cloud_gate, "working_tree", return_value=("tree", set())),
+                  mock.patch.object(cloud_gate_run, "working_tree", return_value=("tree", set())),
                   mock.patch.object(first_step, "admitted_run") as admit,
                   mock.patch.object(gate, "run_suites", return_value=result) as run):
                 with gate.gate_suite_target(args, fixture.root, gate.checked_gate_target(args)) as target:

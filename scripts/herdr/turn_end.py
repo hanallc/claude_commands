@@ -1546,7 +1546,8 @@ def _recover_pass(event: WorkerEvent, row: staff.StaffRow, parent: staff.StaffRo
                                       require_transcript=require_transcript, verify=verify)
     if (not isinstance(receipt, worker.DispatchComplete) or stage_one
             or (event.kind == EventKind.TURN_END and not isinstance(event.native_stop, dict)
-                and receipt.reply != event.reply and not _result_proves_done(event, receipt))):
+                and (receipt.worker_reply or receipt.reply) != event.reply
+                and not _result_proves_done(event, receipt))):
         return receipt
     path = Path(delivery.reply_file)
     artifacts.reply(path, receipt.reply)
@@ -1871,7 +1872,8 @@ def _handle_locked(event: WorkerEvent,
                 return TurnOutcome.SUBMITTED
             return ignore_turn("the submitted dispatch has no final reply", close_pane=False)
         anomalies = receipt.anomalies if isinstance(receipt, worker.DispatchComplete) else ()
-        if (event.kind == EventKind.TURN_END and (not reply or reply != event.reply)
+        own_reply = (turn_reply.worker_reply or reply) if isinstance(turn_reply, worker.DispatchComplete) else reply
+        if (event.kind == EventKind.TURN_END and (not reply or own_reply != event.reply)
                 and not isinstance(event.native_stop, dict)
                 and not isinstance(turn_cursor, worker.TranscriptCursor)
                 and not _result_proves_done(event, receipt)
