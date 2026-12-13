@@ -71,7 +71,7 @@ from scripts.lib.build_steps import (
     CLAIM_FAILURE_SUFFIX, GATE_MACHINE_FAILURE_STATUS, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS,
 )
 from scripts.lib.checkout_test_support import copy_runtime, write_stdlib_tool
-from scripts.lib.file_lock import LockResult, exclusive
+from scripts.lib.file_lock import LockAvailability, LockResult, exclusive, probe_existing_exclusive, wait_limit
 from scripts.lib.git_test_support import commit_repository
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.fork_test_support import forked_main
@@ -1965,6 +1965,59 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.assertEqual(args[args.index('--instance-types') + 1:args.index('--product-descriptions')],
                              ['m7a.8xlarge', 'c7a.8xlarge', 'm7a.4xlarge'])
             self.assertEqual(args[args.index('--product-descriptions') + 1], 'Linux/UNIX')
+
+    def test_final_spending_recheck_serializes_two_peer_launch_appends(self) -> None:
+        worker, _ = self.live_price_fixture()
+        attempt = ledger.text(self.request, 'attempt')
+        self.request['placement_claim'] = attempt
+        now = int(self.now)
+        booking = self.book.read_gate_booking(attempt)
+        assert booking is not None
+        peers = ('worker-peer-1', 'worker-peer-2')
+        with self.book.transaction() as state:
+            state.gate_reservations.extend(replace(booking, attempt=peer, at=now - 120) for peer in peers)
+        folder = self.root / 'compact'
+        self.book.stage_gate_start(folder, self.settings, now)
+        worker.book = ledger.CostLedger(folder)
+        journal_lock = folder / ledger.LAUNCH_JOURNAL_LOCK
+        timeout = WATCHDOG_RESULT_TIMEOUT_SECS
+
+        def append_peer(peer: str, checked: threading.Event) -> LockAvailability:
+            access = probe_existing_exclusive(journal_lock)
+            if access is LockAvailability.HELD:
+                checked.set()
+            with wait_limit(timeout):
+                cloud_gate.append_launch(folder, {'result': 'launched', 'time': now - 3, 'launched_at': now - 3,
+                    'attempt': peer, 'instance_type': 'm7a.8xlarge', 'mode': 'test-affected'},
+                    gate_job=GATE_JOB_NOT_RECORDED)
+            checked.set()
+            return access
+
+        price = ledger.CostLedger.priced_reservation_breach
+        futures: list[Future[LockAvailability]] = []
+        tokens: list[str] = []
+
+        def start_peers(state: ledger.LedgerEvidence, *_args: object, **_kwargs: object) -> object:
+            token = next(row.client_token for row in state.gate_reservations if row.attempt == attempt)
+            if token:
+                self.assertIs(probe_existing_exclusive(folder / 'cost-ledger.lock'), LockAvailability.HELD)
+                tokens.append(token)
+                if not futures:
+                    for peer in peers:
+                        checked = threading.Event()
+                        futures.append(pool.submit(append_peer, peer, checked))
+                        self.assertTrue(checked.wait(timeout))
+            return cast(object, mock.DEFAULT)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            with mock.patch.object(ledger.CostLedger, 'priced_reservation_breach', wraps=price, side_effect=start_peers):
+                self.assertEqual(worker.launch(self.folder, self.request, self.deployment), 'i-fixture')
+            self.assertEqual([future.result(timeout) for future in futures], [LockAvailability.HELD] * len(peers))
+
+        self.assertEqual(len(tokens), 1)
+        self.assertEqual(len(self.fake.launches), 1)
+        self.assertCountEqual([row['attempt'] for row in worker.book.launches() if row['result'] == 'launched'],
+                              [attempt, *peers])
 
     def test_live_launch_records_the_interrupted_cheapest_zone(self) -> None:
         worker, variants = self.live_price_fixture()
