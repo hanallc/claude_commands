@@ -83,6 +83,62 @@ class VerifyHoldWaitTests(VerifyHoldWaitFixture):
                     self.setUp()
                 self.assert_group_stop_clears_memory_wait(signum)
 
+    def assert_handoff_sigint(self, script: Path, handoff: str) -> None:
+        if signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+            self.skipTest("The caller ignores SIGINT.")
+        state = self.fixture.runner_state
+        release = state / "handoff-release"
+        os.mkfifo(release)
+        verify = self.fixture.verify_script
+        retry = 'acquire_token() {\n'
+        source = verify.read_text()
+        self.assertEqual(source.count(retry), 1)
+        _ = verify.write_text(source.replace(retry, retry + r'''
+    if [[ -s "$TEST_RUNNER_STATE/handoff-pid" ]]; then
+        : > "$TEST_RUNNER_STATE/token-retry"
+    fi
+'''))
+        source = script.read_text()
+        self.assertEqual(source.count(handoff), 1)
+        pause = r'''
+if [[ -n ${TEST_RUNNER_STATE:-} && -e "$TEST_RUNNER_STATE/handoff-armed" &&
+      ! -e "$TEST_RUNNER_STATE/handoff-pid" ]]; then
+    exec {handoff_fd}<>"$TEST_RUNNER_STATE/handoff-release"
+    printf '%s\n' "$0" > "$TEST_RUNNER_STATE/handoff-script"
+    printf '%s\n' "$BASHPID" > "$TEST_RUNNER_STATE/handoff-pid"
+    IFS= read -r -u "$handoff_fd" unused
+    exec {handoff_fd}<&-
+fi
+'''
+        _ = script.write_text(source.replace(handoff, pause + handoff))
+        with release.open("r+b", buffering=0) as control:
+            process = self.start_memory_queued_lint()
+            (state / "handoff-armed").touch()
+            try:
+                self.assertEqual(wait_for_pid(state / "handoff-pid", processes=(process,)), process.pid)
+                self.assertEqual(Path((state / "handoff-script").read_text().strip()).resolve(), script.resolve())
+                self.assertEqual(self.memory_queue_pids(), {process.pid})
+                send_process_group(process.pid, signal.SIGINT)
+            finally:
+                _ = control.write(b"continue\n")
+            code, output = self.finish(process)
+        self.assertEqual(code, 130, output)
+        self.assertFalse((state / "token-retry").exists(), output)
+        self.assertEqual(self.wait_for_owned_exit(process, TEST_HANG_GUARD_SECS), set(), output)
+        self.assertEqual(self.memory_queue_pids(), set(), output)
+        self.assertEqual(self.fixture.last_call()["outcome"], "interrupted", output)
+        self.assertEqual(self.fixture.saved_results(), [], output)
+
+    def test_sigint_before_waiter_exec(self) -> None:
+        waiter = self.fixture.verify_script.parent.parent / "lib" / "wait.sh"
+        self.assert_handoff_sigint(waiter, 'if [[ -n "$finish" ]]; then\n')
+
+    def test_sigint_after_verify_installs_resume_traps(self) -> None:
+        self.assert_handoff_sigint(self.fixture.verify_script, '    resume_end=${WAIT_END:-}\n')
+
+    def test_sigint_after_verify_restores_wait_state(self) -> None:
+        self.assert_handoff_sigint(self.fixture.verify_script, '    continue_verify_wait "$resume_file" "$resume_end"\n')
+
     def test_memory_wait_signal_cleanup_uses_one_new_helper(self) -> None:
         # A new Python start per cleanup step made this exit pass the limit on slow hosts.
         trace = self.fixture.root / "python-starts.tsv"

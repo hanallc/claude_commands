@@ -118,11 +118,19 @@ while :; do
 done
 print_new_lines
 [[ -z "$follow_rest" ]] || printf '%s\n' "$follow_rest"
-handle_stop_request
+
+# Handle stops without the pause pipe until exec replaces this shell.
+finish_stop() {
+    [[ -n "$stop_requested" ]] || stop_requested="${1:-}"
+    handle_stop_request
+    export WAIT_END="$end"
+}
+trap 'finish_stop INT' INT
+trap 'finish_stop HUP' HUP
+trap 'finish_stop TERM' TERM
+finish_stop
 exec {pause_fd}<&-
 [[ -z "$follow_fd" ]] || exec {follow_fd}<&-
-trap - TERM INT HUP
-export WAIT_END="$end"
 if [[ -n "$finish" ]]; then
     eval "exec $finish"
 fi
