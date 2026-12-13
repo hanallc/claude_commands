@@ -845,6 +845,7 @@ Launch counts affect pricing when a closed booking uses a share of billed S3 cos
 The worker takes `cloud-gate-launches.lock` before it takes `cost-ledger.lock`.
 If the ledger lock is busy, the worker releases the launch journal lock before it waits.
 Refresh, cleanup, reserve, both booking rechecks, and account pricing hold both locks through the spending decision and publication.
+Availability and queue admission hold both locks from the spending snapshot through the spending decision.
 Staging holds the source and target locks while it reads and publishes the staged record.
 The worker releases both locks before it delivers notices or sends the AWS launch request.
 The launch journal lock protects launch appends and Spot snapshot replacements.
