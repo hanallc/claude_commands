@@ -443,11 +443,7 @@ class RecordedGateOutcome:
 def recorded_gate_outcomes(journal: ledger.GateLaunchHistory, start: float, end: float,
                            home: str) -> Iterator[RecordedGateOutcome]:
     """Match recent outcomes to their launches, including launches before the window."""
-    for at, row in journal.time_window(start, end, results=('finished', EXPIRED_RESULT)):
-        result = row.get('result')
-        if at >= end:
-            continue
-        launch = journal.launches.get(str(row.get('attempt', '')), {})
+    for row, launch in journal.outcomes_with_launches(start, end, ('finished', EXPIRED_RESULT)):
         step = recorded_gate_step(launch) or recorded_gate_step(row)
         size = launch.get('instance_type') or row.get('instance_type')
         if step not in ('test-all', 'test-affected', 'test-modules') or not isinstance(size, str) or not size:
@@ -462,21 +458,26 @@ def recorded_gate_outcomes(journal: ledger.GateLaunchHistory, start: float, end:
             except (InvalidOperation, KeyError):
                 pass
         region = str(launch.get('region') or row.get('region') or home)
-        yield RecordedGateOutcome(size, region, step, ended_at, box, result == 'finished')
+        yield RecordedGateOutcome(size, region, step, ended_at, box, row.get('result') == 'finished')
 
 
 @dataclass(frozen=True)
 class GateTiming:
-    journal: ledger.GateLaunchHistory
-    span: tuple[int, int]
-    home: str
     evidence: RunEvidence
     full_runs_by_type: Counter[str]
 
 
+@dataclass(frozen=True)
+class _GateTimingRead:
+    journal: ledger.GateLaunchHistory
+    span: tuple[int, int]
+    home: str
+    timing: GateTiming
+
+
 class _GateTimingCache(local):
     def __init__(self) -> None:
-        self.latest: GateTiming | None = None
+        self.latest: _GateTimingRead | None = None
 
 
 _gate_timing_cache = _GateTimingCache()
@@ -489,14 +490,20 @@ def read_gate_timing(journal: ledger.GateLaunchHistory, now: float, policy: conf
     home = policy.text('region')
     cached = _gate_timing_cache.latest
     if cached is not None and cached.journal is journal and cached.span == span and cached.home == home:
-        return cached
+        return cached.timing
+    timing = _gate_timing(recorded_gate_outcomes(journal, start, now, home))
+    _gate_timing_cache.latest = _GateTimingRead(journal, span, home, timing)
+    return timing
+
+
+def _gate_timing(outcomes: Iterable[RecordedGateOutcome]) -> GateTiming:
     by_region: dict[tuple[str, str, str], list[Decimal]] = defaultdict(list)
     by_type: dict[tuple[str, str], list[Decimal]] = defaultdict(list)
     by_mode: dict[str, list[Decimal]] = defaultdict(list)
     counts: Counter[str] = Counter()
     last_finished: dict[tuple[str, str, str], Decimal] = {}
     last_expired: dict[tuple[str, str, str], ExpiredGateRun] = {}
-    for run in recorded_gate_outcomes(journal, start, now, home):
+    for run in outcomes:
         if run.step == 'test-modules':
             continue
         mode = 'gate' if run.step == 'test-all' else run.step
@@ -514,9 +521,7 @@ def read_gate_timing(journal: ledger.GateLaunchHistory, now: float, policy: conf
     expiries = {key: expiry for key, expiry in last_expired.items()
                 if last_finished.get(key, expiry.ended_at) <= expiry.ended_at}
     evidence = RunEvidence(by_region, by_type, by_mode, {}, {}, Decimal(0), expiries)
-    history = GateTiming(journal, span, home, evidence, counts)
-    _gate_timing_cache.latest = history
-    return history
+    return GateTiming(evidence, counts)
 
 
 @dataclass(frozen=True)
@@ -712,20 +717,28 @@ class GatePricingInputs:
     prices: dict[GateLaunchVariant, Decimal]
     history: GateRunHistory
     journal: ledger.GateLaunchHistory
+    outcomes: tuple[RecordedGateOutcome, ...]
+    placement: PlacementRunHistory
+    timing: GateTiming
 
 
 def read_gate_pricing_inputs(directory: Path, now: int, values: conf.ConfigRead,
-                             policy: conf.ConfigRead) -> GatePricingInputs:
+                             policy: conf.ConfigRead, *, journal: ledger.GateLaunchHistory | None = None
+                             ) -> GatePricingInputs:
     home = policy.text('region')
     deployed = read_deployed_gate_variants(directory, config.default_gate_types(values), home)
     zone_prices = current_zone_prices(directory, now, policy.whole('price_max_age_seconds')) if deployed else {}
-    journal = ledger.GateSpendingReader(directory).read_report_launch_history()
+    if journal is None:
+        journal = ledger.GateSpendingReader(directory).read_report_launch_history()
     placement = read_placement_run_history(journal, now, values, policy, home)
-    recorded = read_gate_timing(journal, now, policy).evidence
+    start = now - policy.whole('run_cost_days') * 86400
+    outcomes = tuple(recorded_gate_outcomes(journal, start, now, home))
+    timing = _gate_timing(outcomes)
+    recorded = timing.evidence
     history = placement.run_history
     evidence = history.evidence
     # Keep the request counts and the timing evidence for the targeted scope.
-    timing = replace(
+    priced = replace(
         evidence,
         by_region=({key: times for key, times in evidence.by_region.items() if key[-1] != 'gate'}
                    | {key: times for key, times in recorded.by_region.items() if key[-1] == 'gate'}),
@@ -734,7 +747,7 @@ def read_gate_pricing_inputs(directory: Path, now: int, values: conf.ConfigRead,
         by_mode={**evidence.by_mode, 'gate': recorded.by_mode.get('gate', [])},
     )
     return GatePricingInputs(deployed, deployed_gate_prices(deployed, zone_prices),
-                             replace(history, evidence=timing), journal)
+                             replace(history, evidence=priced), journal, outcomes, placement, timing)
 
 
 @dataclass(frozen=True)

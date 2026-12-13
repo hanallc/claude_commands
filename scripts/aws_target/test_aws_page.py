@@ -1,6 +1,6 @@
 """Check the published AWS table and quota case instructions."""
 
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -202,18 +202,76 @@ def require_bounded_publish() -> Generator[None]:
 
 
 class AwsPageHistoryTests(PageCostFixture):
+    def publish_data(self, directory: Path) -> aws_page.PageData:
+        page = aws_page.publish(directory, PUBLISH_AT, self.root / 'page', settings_path=self.settings)
+        raw = page.read_text().split('<script id="aws-prices-data" type="application/json">', 1)[1]
+        return cast(aws_page.PageData, json.loads(raw.split('</script>', 1)[0]))
+
     def test_publish_reads_only_the_history_needed_by_the_page(self) -> None:
         self.configure_gate('spot_candidate_regions=us-east-2\n')
         directory = seed_publish_history(self.root, self.settings)
         with (require_bounded_publish(),
               mock.patch.object(aws_config, 'cloud_gate_launch_switch', return_value=aws_page.GATE_SWITCH_ON)):
-            page = aws_page.publish(directory, PUBLISH_AT, self.root / 'page', settings_path=self.settings)
-        raw = page.read_text().split('<script id="aws-prices-data" type="application/json">', 1)[1]
-        data = cast(aws_page.PageData, json.loads(raw.split('</script>', 1)[0]))
+            data = self.publish_data(directory)
         state = data['launch_state']
         assert state['kind'] == 'refused'
         self.assertEqual((state['code'], state['count']), ('AuthFailure', 1))
         self.assertEqual(data['spend']['unavailable'], '')
+
+    def append_finished_run(self, directory: Path) -> None:
+        for at, result in ((PUBLISH_AT - 3600, 'launched'), (PUBLISH_AT - 3000, 'finished')):
+            cloud_gate.append_launch(directory, {'time': at, 'attempt': 'extra', 'result': result, 'mode': 'gate',
+                                     'instance_type': 'c7a.8xlarge', 'region': 'us-east-2', 'gate_s': 540},
+                                     gate_job=StepJob('test-all'))
+
+    def test_publish_opens_outcomes_and_gate_configuration_once(self) -> None:
+        self.configure_gate('spot_candidate_regions=us-east-2\n')
+        directory = seed_publish_history(self.root, self.settings)
+        self.append_finished_run(directory)
+        opens: list[Path] = []
+        outcome_opens: list[int] = []
+        journal_path = ledger.CostLedger(directory).launch_history_path
+        original_open = Path.open
+        read_outcomes = ledger.GateLaunchHistory.outcomes_with_launches
+
+        def counted_open(path: Path, *args: object, **kwargs: object) -> object:
+            opens.append(path)
+            return cast(Callable[..., object], original_open)(path, *args, **kwargs)
+
+        def counted_outcomes(history: ledger.GateLaunchHistory, since: float, end: float, results: Sequence[str]
+                             ) -> Iterator[tuple[Mapping[str, object], Mapping[str, object]]]:
+            before = opens.count(journal_path)
+            yield from read_outcomes(history, since, end, results)
+            outcome_opens.append(opens.count(journal_path) - before)
+
+        with (mock.patch.object(Path, 'open', autospec=True, side_effect=counted_open),
+              mock.patch.object(ledger.GateLaunchHistory, 'outcomes_with_launches', counted_outcomes),
+              mock.patch.object(ledger.GateSpendingReader, 'read_report_launch_history', autospec=True,
+                                side_effect=ledger.GateSpendingReader.read_report_launch_history) as read_journal,
+              mock.patch.object(aws_config, 'cloud_gate_launch_switch', return_value=aws_page.GATE_SWITCH_ON)):
+            data = self.publish_data(directory)
+        read_journal.assert_called_once()
+        self.assertEqual(outcome_opens, [1])
+        self.assertEqual([path for path in opens if path.name == 'cloud_gate.conf'], [self.root / 'cloud_gate.conf'])
+        self.assertEqual(data['spend']['unavailable'], '')
+        sizes = data['spend'].get('machine_sizes')
+        assert sizes is not None
+        [size] = [row for row in sizes['rows'] if row['size'] == 'c7a.8xlarge']
+        self.assertEqual(size['groups'][0]['runs'], 2)
+
+    def test_next_publish_reads_new_outcomes_and_machine_settings(self) -> None:
+        self.configure_gate('spot_candidate_regions=us-east-2\n')
+        directory = seed_publish_history(self.root, self.settings)
+        before = self.publish_data(directory)
+        self.append_finished_run(directory)
+        self.configure_gate('machines=m7a.8xlarge cpu 32, c7a.8xlarge cpu 16\n')
+        after = self.publish_data(directory)
+        for data, vcpus, runs in ((before, 32, 1), (after, 16, 2)):
+            self.assertIn(f'c7a.8xlarge ({vcpus} vCPUs)', data['quotas'][0]['headers'])
+            sizes = data['spend'].get('machine_sizes')
+            assert sizes is not None
+            [size] = [row for row in sizes['rows'] if row['size'] == 'c7a.8xlarge']
+            self.assertEqual(size['groups'][0]['runs'], runs)
 
 
 class AwsImageStorageTests(PageCostFixture):
@@ -2319,8 +2377,9 @@ class AwsPageGateTimePriceTests(ledger_test_support.CostFixture):
         for recovery in (False, True):
             with self.subTest(regions='configuration changes during publication', recovery=recovery):
                 def read_before_config_change(directory: Path, stamp: int, values: conf.ConfigRead,
-                                              policy: conf.ConfigRead) -> run_cost.GatePricingInputs:
-                    inputs = read_inputs(directory, stamp, values, policy)
+                                              policy: conf.ConfigRead, *, journal: ledger.GateLaunchHistory
+                                              ) -> run_cost.GatePricingInputs:
+                    inputs = read_inputs(directory, stamp, values, policy, journal=journal)
                     self.configure_gate(f'spot_candidate_regions={north}')
                     if recovery:
                         record_gate_config('Record the changed regions')

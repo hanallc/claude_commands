@@ -1434,7 +1434,7 @@ class LedgerEvidence:
         values = None
         for row in running:
             if values is None:
-                values = conf.read_or_repository('cloud_gate')
+                values = aws_machines.read_configuration()
             pool = SpotQuotaPool(row.region, spot_quota_class(row.instance_type, values))
             counts[pool] = counts.get(pool, 0) + gate_vcpus(row.instance_type, values)
         return counts
@@ -5386,7 +5386,7 @@ class CostLedger:
         needs_root = (any(isinstance(row.state, GateTerminated) for row in state.gate_reservations)
                       and any(row.usage_type.endswith('EBS:VolumeUsage.gp3') and row.quantity > 0
                               for reading in readings for row in reading.usage_types))
-        configuration = conf.read_or_repository('cloud_gate') if needs_root or any(
+        configuration = aws_machines.read_configuration() if needs_root or any(
             not row.region for row in state.gate_reservations) else None
         configured_regions = configuration.words('regions') if configuration is not None else ()
         root_gib = configuration.whole('root_gib') if configuration is not None and needs_root else 0
@@ -5462,9 +5462,11 @@ class CostLedger:
         self.price_gates(state, self.read_bills(), now)
         return state
 
-    def spend_days(self, settings: SpendingSettings, now: int) -> tuple[DailySpend, ...]:
+    def spend_days(self, settings: SpendingSettings, now: int, *,
+                   journal: GateLaunchHistory | None = None) -> tuple[DailySpend, ...]:
         readings = self.read_bills()
-        journal = GateSpendingReader(self.directory).read_report_launch_history()
+        if journal is None:
+            journal = GateSpendingReader(self.directory).read_report_launch_history()
         utc = ZoneInfo('UTC')
         since = min(_gate_spending_start(now, utc), _gate_spending_start(now, settings.accounting_zone))
         bills = _shown_bills(readings, now)
@@ -7527,15 +7529,16 @@ class _JournalRows(Sequence[Mapping[str, object]]):
             yield from self._read(spans)
             position = last
 
-    def rows_at(self, positions: Iterable[int]) -> Iterator[Mapping[str, object]]:
+    def rows_at(self, positions: Iterable[int]) -> Generator[Mapping[str, object]]:
         """Read the rows at the positions, in the given order."""
         wanted = tuple(positions)
         if not wanted:
             return
+        unique = set(wanted)
         spans = {cast(int, span[0]): span for span in self.store.rows(
             'SELECT position, start, stop, digest FROM {rows} WHERE position IN (SELECT value FROM json_each(:positions))',
-            {'positions': _json_list(set(wanted))})}
-        if len(spans) != len(set(wanted)):
+            {'positions': _json_list(unique)})}
+        if len(spans) != len(unique):
             raise SpendingInputsChanged(f'{self.path.name} index rows are missing')
         yield from (row for _, _, row in self._read(spans[position] for position in wanted))
 
@@ -7727,6 +7730,24 @@ class GateLaunchHistory:
             + 'ORDER BY at, position', {'since': since, 'through': through, 'results': _json_list(results)})
         yield from zip((cast(float, row[0]) for row in found),
                        self.records.rows_at(cast(int, row[1]) for row in found), strict=True)
+
+    def outcomes_with_launches(self, since: float, end: float, results: Sequence[str]
+                               ) -> Iterator[tuple[Mapping[str, object], Mapping[str, object]]]:
+        """Read outcomes and their last launches in one pass. Use time order for outcomes."""
+        found = cast(list[tuple[int, str]], self.records.store.rows(
+            'SELECT position, attempt FROM {rows} WHERE at >= :since AND at < :end '
+            + 'AND result IN (SELECT value FROM json_each(:results)) ORDER BY at, position',
+            {'since': since, 'end': end, 'results': _json_list(results)}))
+        if not found:
+            return
+        launches = dict(cast(list[tuple[str, int]], self.records.store.rows(
+            'SELECT attempt, MAX(position) FROM {rows} WHERE attempt IN (SELECT value FROM json_each(:attempts)) '
+            + "AND result = 'launched' AND slim IS NOT NULL GROUP BY attempt",
+            {'attempts': _json_list({attempt for _, attempt in found})})))
+        pairs = [(position, launches.get(attempt)) for position, attempt in found]
+        with closing(self.records.rows_at(position for pair in pairs for position in pair if position is not None)) as rows:
+            for _, launch in pairs:
+                yield next(rows), next(rows) if launch is not None else {}
 
     def run_window(self, since: float, through: float) -> Iterator[tuple[float, Mapping[str, object]]]:
         """Stream the closed time window in journal order as slim rows. Read a fallback row in full.

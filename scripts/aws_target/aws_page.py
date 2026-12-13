@@ -8,7 +8,7 @@ except FileNotFoundError:
 import argparse
 from calendar import monthrange
 from collections import defaultdict
-from collections.abc import Mapping, Sequence, Set
+from collections.abc import Sequence, Set
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 import json
@@ -31,7 +31,7 @@ from typing import Literal, NotRequired, TypedDict
 
 from scripts.alerts import aws_reads
 from scripts.aws_target import (
-    admin_secrets, aws_target, cloud_gate, config as aws_config, console_help, hana_image, ledger, measurement,
+    admin_secrets, aws_target, cloud_gate, config as aws_config, console_help, hana_image, ledger, machines, measurement,
     quota_amounts, quota_requests, remote, run_cost, spend as aws_spend, spot_table, teardown,
 )
 from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable, execute_command
@@ -978,8 +978,8 @@ def next_gate_size(directory: Path, inputs: run_cost.GatePricingInputs, now: int
     """Use saved prices to estimate the first offer for the next gate."""
     if not inputs.prices:
         return None
-    placement = cloud_gate.read_gate_placement(inputs.journal, inputs.deployed, 'gate', values, policy,
-                                               policy.text('region'), now)
+    placement = run_cost.gate_placement(inputs.placement, inputs.timing, inputs.deployed, 'gate',
+                                       max_gate_minutes=values.whole('max_gate_minutes'))
     try:
         snapshot = ledger.CostLedger(directory).read_open_gate_evidence()
     except ledger.LedgerUnavailable:
@@ -991,20 +991,18 @@ def next_gate_size(directory: Path, inputs: run_cost.GatePricingInputs, now: int
     return ranked[0].instance_type if ranked else None
 
 
-def machine_sizes_data(journal: ledger.GateLaunchHistory, prices: Mapping[run_cost.GateLaunchVariant, Decimal],
-                       now: int, values: conf.ConfigRead, policy: conf.ConfigRead,
+def machine_sizes_data(inputs: run_cost.GatePricingInputs, values: conf.ConfigRead, policy: conf.ConfigRead,
                        next_size: str | None) -> MachineSizesData:
     """Summarize finished runs across regions at the cheapest deployed Spot price for each size."""
     days = policy.whole('run_cost_days')
-    start = now - days * 86400
-    sizes = sorted(aws_config.default_gate_types(values), key=lambda size: (ledger.gate_vcpus(size), size))
+    sizes = sorted(aws_config.default_gate_types(values), key=lambda size: (ledger.gate_vcpus(size, values), size))
     step_order = ('test-all', 'test-affected', 'test-modules')
     by_size: dict[tuple[str, str], list[Decimal]] = defaultdict(list)
-    for run in run_cost.recorded_gate_outcomes(journal, start, now, policy.text('region')):
+    for run in inputs.outcomes:
         if run.finished and isinstance(run.box_s, Decimal):
             by_size[run.instance_type, run.step].append(run.box_s)
     cheapest: dict[str, Decimal] = {}
-    for variant, price in prices.items():
+    for variant, price in inputs.prices.items():
         size = variant.instance_type
         cheapest[size] = min(cheapest.get(size, price), price)
     rows: list[MachineSizeRow] = []
@@ -1272,27 +1270,32 @@ def publish(directory: Path, now: int | None, folder: Path, *, settings_path: Pa
     folder.mkdir(parents=True, exist_ok=True)
     with exclusive(folder / '.aws-page.lock'):
         at = int(time.time()) if now is None else now
-        page_path = _publish(directory, at, folder, configuration, settings_path, image_api, force_image_read)
+        gate_configuration = cloud_gate.settings()
+        with machines.use_configuration(gate_configuration):
+            page_path = _publish(directory, at, folder, configuration, gate_configuration, settings_path,
+                                 image_api, force_image_read)
     if image_api is not None and not force_image_read:
         aws_reads.deliver(directory, configuration)
     return page_path
 
 
-def _read_spend(settings_path: Path, directory: Path, now: int, today: str) -> aws_spend.Spend | aws_config.MeasurementUnavailable:
+def _read_spend(settings_path: Path, directory: Path, now: int, today: str, journal: ledger.GateLaunchHistory
+                ) -> aws_spend.Spend | aws_config.MeasurementUnavailable:
     try:
         inputs = measurement.read_inputs(aws_config.account_settings_path(), directory, spend_at=now)
         snapshot = measurement.read_measurement(settings_path, directory, now, inputs=inputs)
-        return aws_spend.spend_from(inputs, snapshot, directory, now, today)
+        return aws_spend.spend_from(inputs, snapshot, directory, now, today, journal=journal)
     except (OSError, ValueError, ArithmeticError) as error:
         return aws_config.MeasurementUnavailable(str(error))
 
 
-def _publish(directory: Path, now: int, folder: Path, configuration: conf.ConfigRead, settings_path: Path | None,
-             image_api: AwsCli | None, force_image_read: bool) -> Path:
+def _publish(directory: Path, now: int, folder: Path, configuration: conf.ConfigRead, gate_configuration: conf.ConfigRead,
+             settings_path: Path | None, image_api: AwsCli | None, force_image_read: bool) -> Path:
     started = time.perf_counter()
     today = datetime.fromtimestamp(now, UTC).date().isoformat()
     source = settings_path or conf.path('aws_target')
-    read = _read_spend(source, directory, now, today)
+    journal = ledger.GateSpendingReader(directory).read_report_launch_history()
+    read = _read_spend(source, directory, now, today, journal)
     # One git log read of the settings file, about 50 ms: the daily limits of Yesterday (List 1042).
     spend = spend_data(read, now, configuration.whole('spend_pace_days'), aws_spend.daily_limit_changes(source))
     try:
@@ -1306,15 +1309,13 @@ def _publish(directory: Path, now: int, folder: Path, configuration: conf.Config
     except (OSError, ValueError, KeyError) as error:
         print(f'aws_page: Spot placement scores unavailable: {type(error).__name__}', file=sys.stderr)
         placement = ()
-    gate_configuration = cloud_gate.settings()
     region_list = tuple(dict.fromkeys(gate_configuration.words('spot_candidate_regions')))
     configured_regions = frozenset(region_list)
-    gate_pricing = run_cost.read_gate_pricing_inputs(directory, now, gate_configuration, configuration)
+    gate_pricing = run_cost.read_gate_pricing_inputs(directory, now, gate_configuration, configuration, journal=journal)
     gate_switch = aws_config.cloud_gate_launch_switch()
     next_size = (next_gate_size(directory, gate_pricing, now, gate_configuration, configuration)
                  if isinstance(gate_switch, aws_config.AwsOn) else None)
-    spend['machine_sizes'] = machine_sizes_data(gate_pricing.journal, gate_pricing.prices,
-                                               now, gate_configuration, configuration, next_size)
+    spend['machine_sizes'] = machine_sizes_data(gate_pricing, gate_configuration, configuration, next_size)
     tables = spot_table.spot_tables(directory, now, gate_configuration, configured_regions=region_list,
                                    settings_path=settings_path, gate_pricing=gate_pricing)
     try:
@@ -1324,7 +1325,7 @@ def _publish(directory: Path, now: int, folder: Path, configuration: conf.Config
         saved_amounts = None
     observed_reads: dict[str, str | None] | None = {} if image_api is not None else None
     data = page_data(tables, spend, now, placement, configured_regions=configured_regions,
-                     launch_history=gate_pricing.journal,
+                     launch_history=journal,
                      limit_notes=limit_notes, late_bill=late_bill_data(watched),
                      gate_switch=gate_switch, saved_amounts=saved_amounts, observed_reads=observed_reads)
     if image_api is not None:

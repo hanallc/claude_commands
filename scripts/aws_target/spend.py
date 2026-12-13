@@ -178,7 +178,8 @@ def highest_daily_limit(changes: Sequence[LimitChange], current: Decimal, day: s
 
 
 def spend_from(inputs: measurement.MeasurementInputs, snapshot: measurement.AwsMeasurement | aws_config.MeasurementUnavailable,
-               directory: Path, instant: int, last_day: str) -> Spend | aws_config.MeasurementUnavailable:
+               directory: Path, instant: int, last_day: str, *, journal: ledger.GateLaunchHistory | None = None
+               ) -> Spend | aws_config.MeasurementUnavailable:
     """The shown spend days from measurement inputs that the caller already read."""
     if isinstance(snapshot, aws_config.MeasurementUnavailable):
         return snapshot
@@ -186,7 +187,7 @@ def spend_from(inputs: measurement.MeasurementInputs, snapshot: measurement.AwsM
         return aws_config.MeasurementUnavailable(snapshot.costs.reason)
     if isinstance(inputs.settings, aws_config.MeasurementUnavailable):
         return inputs.settings
-    spends = ledger.CostLedger(directory).spend_days(inputs.settings, instant)
+    spends = ledger.CostLedger(directory).spend_days(inputs.settings, instant, journal=journal)
     newest_bill_day = max((spend.day for spend in spends if spend.source == 'AWS bill'), default='')
     month_start = last_day[:7] + '-01'
     days = sorted((spend for spend in spends if spend.source == 'AWS bill'

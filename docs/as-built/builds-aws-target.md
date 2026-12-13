@@ -1389,8 +1389,10 @@ The user approved the combined table on 2026-11-18.
    A page refresh keeps the horizontal scroll position.
 
 The region filter shows all configured regions by default.
-The publisher resolves `spot_candidate_regions` from `cloud_gate.conf` once for each publication.
-The filters, regional tables and gate pricing use that list.
+The publisher reads `cloud_gate.conf` once for each publication.
+The filters and regional tables use `spot_candidate_regions` from that read.
+The spend, quota and run calculations use the regions and machine settings from the same read.
+The next publication reads the file again.
 The Geography row uses the groups in that list. It currently shows `us` and `eu`.
 A geography chip shows a mixed state when some of its regions are selected.
 On refresh, the page removes quota amount drafts for regions that left the list.
@@ -1655,6 +1657,10 @@ Reports and the AWS page read the checkpointed database when it is present and v
 They read newer rows from the journal and scan the journal if they cannot use the checkpoint.
 The AWS publisher checks the source record and the last indexed row.
 It queries launch counts and run evidence by time, and pricing facts by attempt ID.
+Spend days, gate timing and the launch alert use one journal snapshot for the publication.
+The timing reader opens the journal once for the selected outcomes and their matching launches.
+The price estimates, next gate size and machine size summary use the results of that read.
+The next publication checks the journal again for new rows.
 The launch alert reads request and fallback rows from the newest good launch on.
 It looks up earlier requests for the fallback attempts. Without a good launch, all recorded requests can affect the alert.
 The regular publish, Read now, and quota Save use these reads.
