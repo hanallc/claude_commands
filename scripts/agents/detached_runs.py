@@ -163,9 +163,10 @@ START_MODULES: Final = (_ENTRY_MODULES - {"scripts.direct.progress_history"}) | 
 })
 FINISH_MODULES: Final = _ENTRY_MODULES | {
     "scripts.astra.astra_roles", "scripts.build_hold.override_guard", "scripts.build_hold.shared_state_defaults",
-    "scripts.lint.style_review",
+    "scripts.lint.style_review", "scripts.lib.run_result",
 }
-DELIVER_MODULES: Final = _ENTRY_MODULES
+# result_text reads the no-tests prefix from run_result.
+DELIVER_MODULES: Final = _ENTRY_MODULES | {"scripts.lib.run_result"}
 
 
 # Exit status of `start` when no worker or director owns the run: run the command attached.
