@@ -465,38 +465,19 @@ def awaits_check(item: the_list.ListItem) -> bool:
     return item.state is the_list.ItemState.DELIVERED and isinstance(item.report, the_list.ListReport)
 
 
-def parked_for_delivery(item: the_list.ListItem | the_list.ListSummary) -> bool:
-    return (item.parked_until is the_list.ParkUntilDelivered.DELIVERED
-            and item.state is not the_list.ItemState.CLOSED)
-
-
 def waiting_updates(request: console.NewsRequest) -> frozenset[str]:
     """Identify each unread update by its record and time."""
-    rows = the_list.list_summaries()
+    rows = the_list.list_summaries(the_list.ListSummaryUse.NEWS)
     keys = {key for row in rows if row.state is not the_list.ItemState.CLOSED
             for key in row.reviews if change_review.split_row_key(key) is not None}
     changes: ReviewRecords = (review_page.read_linked_changes(request.root, keys, staff.snapshot(), zone=user_zone())
                               if keys else {})
     updates: set[str] = set()
     for row in rows:
-        item: the_list.ListSummary | the_list.ListItem = row
-        replies: frozenset[the_list.UnreadAnswerId] = frozenset()
-        if row.has_native_question or (row.has_answer_sources and parked_for_delivery(row)
-                                       and isinstance(row.unread_since, datetime)):
-            saved = the_list.load_summary_item(row)
-            if saved is None:
-                continue
-            item = saved
-            replies = the_list.unread_answer_ids(saved)
-        if isinstance(item, the_list.ListItem) and isinstance(item.native_question, the_list.NativeQuestionItem) and replies:
-            if isinstance(moment := item.unread_at, datetime):
-                updates.add(f"{row.key}/{moment.isoformat()}")
-        elif (item.state not in (the_list.ItemState.CLOSED, the_list.ItemState.SCHEDULED)
-              and isinstance(item.unread_since, datetime) and (not parked_for_delivery(item) or replies
-                   or isinstance(item, the_list.ListItem) and the_list.question_read_kept_updates(item))):
-            updates.add(f"{row.key}/{item.unread_since.isoformat()}")
-        if changes and item.state is not the_list.ItemState.CLOSED:
-            for change, _ in _linked_changes(row.keeper, item, changes).items:
+        if isinstance(row.news_time, datetime):
+            updates.add(f"{row.key}/{row.news_time.isoformat()}")
+        if changes and row.state is not the_list.ItemState.CLOSED:
+            for change, _ in _linked_changes(row.keeper, row, changes).items:
                 for answer in review_page.unread_linked_change_answers(change):
                     updates.add(f"{row.key}/{change.key}/{answer.time.isoformat()}")
     return frozenset(updates)
@@ -1005,9 +986,9 @@ def needs_me_html(item: the_list.ListItem) -> str:
             + html.escape(item.needs_me_sentence) + '</p></section>')
 
 
-def item_eta_text(item: the_list.ListItem, today: datetime) -> str:
+def item_eta_text(item: the_list.ListItem | the_list.ListSummary, today: datetime) -> str:
     """Show the item's ETA in the top-priority band or Org chart."""
-    eta, _ = displayed_work(item, the_list.NoSchedule.UNSET)
+    eta = the_list.working_eta(item.eta) if item.state is the_list.ItemState.WORKING else item.eta
     return "—" if the_list.ItemMark.PAUSED in item.marks else eta_cell_text(eta, today)
 
 
@@ -2257,9 +2238,10 @@ class ListLinks:
                 for folder, items in folders.items()}
 
     @staticmethod
-    def loaded(keeper: staff.StaffId, *, held_unlinks: tuple[HeldSequenceUnlink, ...] = ()) -> ListLinks:
+    def loaded(keeper: staff.StaffId, *, held_unlinks: tuple[HeldSequenceUnlink, ...] = (),
+               known: Iterable[the_list.ListItem] = ()) -> ListLinks:
         """Read the links of one folder for a single item; each linked item is read once."""
-        read_items: dict[int, the_list.ListItem | None] = {}
+        read_items: dict[int, the_list.ListItem | None] = {item.number: item for item in known}
 
         def read(number: int) -> the_list.ListItem | None:
             if number not in read_items:
@@ -5121,18 +5103,24 @@ def render_closed_rows(root: Path, *, held_unlinks: HeldSequenceUnlinks | None =
     """Render the Closed rows that the page reads after its first paint."""
     members = staff.snapshot()
     names = staff_names.StaffNames(members)
-    snapshot = records(include_closed=True)
+    closed = sorted((ListRecord(row.keeper, row.item)
+                     for row in the_list.display_list_records(include_closed=True, closed_only=True)),
+                    key=lambda entry: the_list.order(entry.item))
     zone = user_zone()
     today = datetime.now(zone)
     secret = form_secret(root)
     owner_display = owner_displays(names)
-    folder_links = ListLinks.of_records(snapshot, held_unlinks)
+    folders: dict[staff.StaffId, list[the_list.ListItem]] = {}
+    for entry in closed:
+        folders.setdefault(entry.keeper, []).append(entry.item)
+    folder_links = {keeper: ListLinks.loaded(keeper, known=items, held_unlinks=(
+        () if held_unlinks is None else held_unlinks.get(the_list.list_folder_identity(keeper), ())))
+        for keeper, items in folders.items()}
     pictures = PictureLinkStore(root)
-    closed = [entry for entry in snapshot if entry.item.state is the_list.ItemState.CLOSED]
     changes = list_changes(root, closed, members, zone)
     body = ''.join(closed_row(entry, index, names=names, today=today, secret=secret,
                               pictures=pictures, owner_display=owner_display,
-                              links=folder_links.get(the_list.list_folder_identity(entry.keeper), NO_LINKS))
+                              links=folder_links[entry.keeper])
                    for index, entry in enumerate(closed_entries(closed, changes))).encode()
     return page_frame.complete_detail(body)
 

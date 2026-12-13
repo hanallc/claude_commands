@@ -34,7 +34,7 @@ from itertools import chain, dropwhile, islice, takewhile
 from pathlib import Path
 from tempfile import TemporaryFile
 from time import monotonic
-from typing import IO, TYPE_CHECKING, ClassVar, Literal, Never, NewType, Protocol, TypedDict, cast
+from typing import IO, TYPE_CHECKING, BinaryIO, ClassVar, Literal, Never, NewType, Protocol, TypedDict, cast
 from unicodedata import category
 from urllib.parse import parse_qs, quote_plus, urlencode, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -3092,6 +3092,11 @@ def _load(store: record_store.NumberedRecords, identity: str, zone: ZoneInfo | N
     """Decode a saved item again only when its text or the user zone changed."""
     path = store.path(identity)
     text = store.text(identity, sources=sources, path=path)
+    return _decode_saved_item(store, identity, path, text, zone)
+
+
+def _decode_saved_item(store: record_store.NumberedRecords, identity: str, path: Path, text: str,
+                       zone: ZoneInfo | None) -> ListItem:
     kept = _decoded_items.get(path)
     if zone is not None and kept is not None and kept.text == text and kept.zone == zone:
         return kept.item
@@ -3166,14 +3171,17 @@ def _write_legacy_reply_marks(marks: frozenset[UnreadAnswerId]) -> str:
     return json.dumps([*questions, *exchanges], ensure_ascii=False)
 
 
+_NEXT_STEP_SECTION = "## Next step\n\n"
+_ITEM_SECTIONS = (("next_step", "Latest status"), ("latest_status", "Evidence"),
+                  ("evidence", "Done when"), ("done_when", "Log"))
+
+
 def _item_sections(fields: dict[str, str], body: str) -> tuple[list[str], str]:
-    marker = "## Next step\n\n"
-    if not body.startswith(marker):
+    if not body.startswith(_NEXT_STEP_SECTION):
         raise ListError("missing Next step section")
-    body = body[len(marker):]
+    body = body[len(_NEXT_STEP_SECTION):]
     texts: list[str] = []
-    for key, name in (("next_step", "Latest status"), ("latest_status", "Evidence"),
-                      ("evidence", "Done when"), ("done_when", "Log")):
+    for key, name in _ITEM_SECTIONS:
         text, body = record_store.split_section(body, int(fields[key + "_length"]), name)
         texts.append(text)
     return texts, body
@@ -3247,17 +3255,21 @@ def _project_wait_state(item: ListItem, state: ItemState | LegacyWaitState) -> L
         marks = item.marks | {ItemMark.NEW_ANSWER} if unread else item.marks
     else:
         return item
-    for entry in reversed(item.log):
+    return _with_marks(replace(item, state=_previous_work_state(reversed(item.log))), marks)
+
+
+def _previous_work_state(log: Iterable[ItemChange]) -> ItemState:
+    for entry in log:
         event = entry.what
         if isinstance(event, Reopened) or event == "Reopened":
-            return _with_marks(replace(item, state=ItemState.NEW), marks)
+            return ItemState.NEW
         if isinstance(event, FieldChange):
             previous = event.fields.get("state")
             if previous in MARKABLE_STATES and isinstance(previous, ItemState):
-                return _with_marks(replace(item, state=previous), marks)
+                return previous
             if event.action == "Closed" or previous in (ItemState.DELIVERED, ItemState.SCHEDULED, ItemState.CLOSED):
                 break
-    return _with_marks(replace(item, state=ItemState.WORKING), marks)
+    return ItemState.WORKING
 
 
 def _checked_item(identity: str, item: ListItem) -> ListItem:
@@ -3476,10 +3488,35 @@ def _publish_item(store: record_store.NumberedRecords, item: ListItem, text: rec
                     writes.append(_PublishedListWrite(store, path, original, _list_record_bytes(path), added_reviews))
 
 
+class ClosedRowLeftSelection(Enum):
+    ABSENT = "the item is missing or no longer Closed"
+
+
+@dataclass(frozen=True)
+class ClosedRowReadFailure:
+    error: OSError | ListError
+
+
+def _load_closed_row(store: record_store.NumberedRecords, identity: str,
+                     zone: ZoneInfo | None) -> ListItem | ClosedRowLeftSelection | ClosedRowReadFailure:
+    path = store.path(identity)
+    try:
+        with path.open(encoding="utf-8", newline="") as stream:
+            item = _decode_saved_item(store, identity, path, stream.read(), zone)
+    except FileNotFoundError:
+        return ClosedRowLeftSelection.ABSENT
+    except UnicodeDecodeError as error:
+        return ClosedRowReadFailure(ListError(str(store.invalid(identity, error))))
+    except (ListError, OSError) as error:
+        return ClosedRowReadFailure(error)
+    return item if item.state is ItemState.CLOSED else ClosedRowLeftSelection.ABSENT
+
+
 def records(keeper: staff.StaffId, *, include_closed: bool = False,
             sources: list[Path] | None = None,
             on_read_error: Callable[[Path, Exception], None] | None = None,
-            only_items: frozenset[str] | AllItems = AllItems.INCLUDED) -> list[ListItem]:
+            only_items: frozenset[str] | AllItems = AllItems.INCLUDED,
+            closed_only: bool = False) -> list[ListItem]:
     """Read the available rows for display."""
     if only_items is not AllItems.INCLUDED and not only_items:
         return []
@@ -3490,6 +3527,11 @@ def records(keeper: staff.StaffId, *, include_closed: bool = False,
         if only_items is not AllItems.INCLUDED and identity not in only_items:
             return None
         try:
+            if closed_only:
+                selected = _load_closed_row(store, identity, zone)
+                if isinstance(selected, ClosedRowReadFailure):
+                    raise selected.error
+                return selected if isinstance(selected, ListItem) else None
             return _load(store, identity, zone)
         except (OSError, ListError) as error:
             if on_read_error is not None:
@@ -3499,14 +3541,14 @@ def records(keeper: staff.StaffId, *, include_closed: bool = False,
             print(f"List item {keeper}/{identity}: {error}", file=sys.stderr)
             return None
 
-    items = store.records(read, sources=sources)
+    items = store.records(read, sources=sources, states=(ItemState.CLOSED, _LEGACY_DONE) if closed_only else ())
     visible: list[ListItem] = []
     for item in items:
         if item is None:
             continue
         if isinstance(item.keyless_question_kind, QuestionItemKind):
             print(f"List question conversion for {keeper}/{item.id}: no saved source key.", file=sys.stderr)
-        if include_closed or item.state != ItemState.CLOSED:
+        if include_closed or closed_only or item.state is not ItemState.CLOSED:
             visible.append(item)
     return sorted(visible, key=lambda item: item.number)
 
@@ -3528,14 +3570,16 @@ class ScannedListRow:
 def display_list_records(*, include_closed: bool, sources: list[Path] | None = None,
                          aliases: dict[Path, list[staff.StaffId]] | None = None,
                          on_read_error: Callable[[Path, Exception], None] | None = None,
-                         only_items: frozenset[str] | AllItems = AllItems.INCLUDED) -> list[ScannedListRow]:
+                         only_items: frozenset[str] | AllItems = AllItems.INCLUDED,
+                         closed_only: bool = False) -> list[ScannedListRow]:
     """Read each available List folder once for display."""
     if only_items is not AllItems.INCLUDED and not only_items:
         return []
 
     def read_rows(keeper: staff.StaffId) -> list[ScannedListRow]:
         return [ScannedListRow(keeper, item) for item in records(
-            keeper, include_closed=include_closed, sources=sources, on_read_error=on_read_error, only_items=only_items)]
+            keeper, include_closed=include_closed, sources=sources, on_read_error=on_read_error,
+            only_items=only_items, closed_only=closed_only)]
 
     return _display_list_folders(read_rows, sources=sources, aliases=aliases, on_read_error=on_read_error)
 
@@ -3588,23 +3632,33 @@ def _display_list_folders[T](read: Callable[[staff.StaffId], list[T]], *, source
     return found
 
 
+class ListSummaryUse(Enum):
+    """Select the information a List scan needs."""
+
+    QUEUE = "queue"
+    NEWS = "news"
+
+
 @dataclass(frozen=True)
 class ListSummary:
-    """Give the saved fields needed for queue counts and news."""
+    """Give the saved fields that identify and describe a List row."""
 
     keeper: staff.StaffId
     number: int
+    title: str
     owner: ItemOwner
     producer: staff.StaffId
     state: ItemState
     next_check: NextCheck
+    eta: Eta
     unread_since: Timestamp
     parked_until: Parking
     marks: frozenset[ItemMark]
     reviews: tuple[str, ...]
     kind: ItemType | NoItemType
-    has_native_question: bool
-    has_answer_sources: bool
+    work_group: str
+    has_unread_reply: bool
+    news_time: Timestamp
 
     @property
     def id(self) -> str:
@@ -3615,63 +3669,145 @@ class ListSummary:
         return f"{self.keeper}/{self.id}"
 
 
-def _list_summary(store: record_store.NumberedRecords, identity: str) -> ListSummary:
+def _list_body_start(fields: dict[str, str], body: BinaryIO) -> int:
+    marker = _NEXT_STEP_SECTION.encode()
+    if body.read(len(marker)) != marker:
+        raise ListError("missing Next step section")
+    if any(int(fields[key + "_length"]) < 0 for key, _ in _ITEM_SECTIONS):
+        raise ListError("negative List section length")
+    return body.tell()
+
+
+def _log_tail(fields: dict[str, str], body: BinaryIO, start: int) -> Iterator[ItemChange]:
+    """Walk the log in reverse. Stop before the item text."""
+    # The saved lengths count characters. A UTF-8 character uses at least one byte.
+    earliest = start + sum(int(fields[key + "_length"]) for key, _ in _ITEM_SECTIONS)
+    earliest += sum(len(record_store.section(name)) for _, name in _ITEM_SECTIONS[:-1])
+    cursor = body.seek(0, os.SEEK_END)
+    if cursor <= earliest + len(record_store.section("Log")):
+        raise ListError("missing Log section or entries")
+    allowance = cache(series_run_limit)
+    pending: list[bytes] = []
+
+    def read_schedule(raw: object) -> Schedule:
+        schedule = _read_schedule(cast(object, json.loads(fields.get("schedule", "null"))), allowance)
+        return _read_schedule(raw, lambda: schedule.run_allowance if isinstance(schedule, ScheduledSeries) else allowance())
+
+    number = int(fields["number"])
+    while cursor > earliest:
+        size = min(cursor - earliest, 4096)
+        cursor -= size
+        _ = body.seek(cursor)
+        parts = body.read(size).split(b"\n")
+        pending.append(parts.pop())
+        if not parts and cursor > earliest:
+            continue
+        for line in (b"".join(reversed(pending)), *reversed(parts[1:])):
+            if not line:
+                continue
+            if line == b"## Log":
+                return
+            yield _read_log_line(line.decode("utf-8").removesuffix("\r"), number, read_schedule)
+        pending = parts[:1]
+    raise ListError("missing Log section")
+
+
+def _summary_reply_times(log: Iterable[ItemChange], *, native: bool, question_type: bool, unread: Timestamp,
+                         legacy_marks: frozenset[UnreadAnswerId]) -> dict[UnreadAnswerId, datetime]:
+    if native:
+        return _reply_times(_question_reply_changes(log, legacy_marks))
+    if not isinstance(unread, datetime):
+        return {}
+
+    def changes() -> Iterator[ItemChange]:
+        for entry in log:
+            event = entry.what
+            if (event == "Reopened" or isinstance(event, Reopened)
+                    or isinstance(event, FieldChange) and event.action == "Closed"
+                    or question_type and isinstance(event, MarkedReadKeepingUpdates)):
+                break
+            if isinstance(event, MarkedRead) or event == "Marked read" or not _own_page_entry(entry):
+                yield entry
+
+    return _reply_times(changes())
+
+
+def _list_summary(store: record_store.NumberedRecords, identity: str, use: ListSummaryUse,
+                  open_owner: str) -> ListSummary:
     with store.open_header(identity) as (fields, body):
+        start = _list_body_start(fields, body)
         number = int(fields["number"])
         if identity != f"L{number}":
             raise ListError("the item number must match its path")
-        _ = _line(fields["title"], "title")
+        title = fields["title"]
+        _line(title, "title")
         state = _stored_state(fields["state"])
-        native = ("question_source_key" in fields
-                  and isinstance(_read_native_question(fields, list_exchange.decode(fields.get("filed_exchanges", "[]"))),
-                                 NativeQuestionItem))
-        # An answer has a saved question or filed exchange.
-        has_answer_sources = "questions" in fields or "filed_exchanges" in fields
+        legacy_question = "question_kind" in fields and "question_source_key" not in fields
+        native = False
+        if not legacy_question and ("question_kind" in fields or "question_source_key" in fields):
+            native = isinstance(_read_native_question(fields, list_exchange.decode(fields.get("filed_exchanges", "[]"))),
+                                NativeQuestionItem)
         saved_kind = _read_item_type(fields["item_type"]) if "item_type" in fields else NoItemType.ABSENT
-        report = _read_report(fields.get("report", ""), fields.get("report_review_key", ""))
         kind = saved_kind
         if kind is NoItemType.ABSENT:
+            report = _read_report(fields.get("report", ""), fields.get("report_review_key", ""))
             if isinstance(report, ListReport):
                 kind = TYPE_BY_REPORT[report.kind]
             elif native:
                 kind = ItemType.QUESTION
-            elif "question_kind" not in fields and title_type(fields["title"]) is ItemType.BUG:
+            elif not legacy_question and title_type(title) is ItemType.BUG:
                 kind = ItemType.BUG
-        # Some old states need the log to recover the previous work state.
-        if isinstance(state, LegacyWaitState) or state is ItemState.ANSWERED and kind is not ItemType.QUESTION:
-            item = _read_item(store, identity, fields, body.read().decode("utf-8"))
-            return ListSummary(store.owner, item.number, item.owner, item.producer, item.state, item.next_check,
-                               item.unread_since, item.parked_until, item.marks, item.reviews, item_type(item),
-                               isinstance(item.native_question, NativeQuestionItem), has_answer_sources)
+        question_rules = native and saved_kind in (NoItemType.ABSENT, ItemType.QUESTION)
+        question_type = kind is ItemType.QUESTION or legacy_question and saved_kind is NoItemType.ABSENT
         owner_word = fields["owner"]
         owner = UnassignedOwner(owner_word) if owner_word in UnassignedOwner else staff_id(owner_word, "owner")
-        producer = staff_id(fields.get("producer", store.owner), "producer")
+        unread = time_value(fields["unread_since"])
+        parked = parking_value(fields["parked_until"])
         marks = _read_marks(cast(object, json.loads(fields.get("marks", "[]"))))
-        if state in (ItemState.DELIVERED, ItemState.CLOSED):
+        has_answer_sources = "questions" in fields or "filed_exchanges" in fields
+        old_answer = state is ItemState.ANSWERED and not question_type
+        old_log = tuple(_log_tail(fields, body, start)) if old_answer else ()
+        replies: dict[UnreadAnswerId, datetime] = {}
+        if (old_answer or use is ListSummaryUse.QUEUE and owner == open_owner and kind is not ItemType.QUESTION
+                and has_answer_sources
+                or use is ListSummaryUse.NEWS and (native or
+                    has_answer_sources and parked is ParkUntilDelivered.DELIVERED and isinstance(unread, datetime))):
+            replies = _summary_reply_times(old_log if old_answer else _log_tail(fields, body, start),
+                                           native=question_rules, question_type=question_type, unread=unread,
+                                           legacy_marks=_read_legacy_reply_marks(fields.get("legacy_read_replies", "[]")))
+        if old_answer:
+            logged = any(isinstance(entry.what, (QuestionAnswered, ReturnedAnswer)) for entry in old_log)
+            if (bool(replies) if logged else isinstance(unread, datetime)):
+                marks |= {ItemMark.NEW_ANSWER}
+            state = _previous_work_state(old_log)
+        elif isinstance(state, LegacyWaitState):
+            marks |= {ItemMark(state.value)}
+            state = _previous_work_state(_log_tail(fields, body, start))
+        if state in (ItemState.CLOSED, ItemState.DELIVERED):
             marks = NO_ITEM_MARKS
-        return ListSummary(store.owner, number, owner, producer, state, next_check_value(fields["next_check"]),
-                           time_value(fields["unread_since"]), parking_value(fields["parked_until"]),
-                           marks, _review_keys(cast(object, json.loads(fields.get("reviews", "[]")))),
-                           kind, native, has_answer_sources)
+        news_time: Timestamp = NoTimestamp.UNSET
+        if use is ListSummaryUse.NEWS:
+            if native and replies:
+                news_time = unread if isinstance(unread, datetime) else max(replies.values())
+            elif (state not in (ItemState.CLOSED, ItemState.SCHEDULED) and isinstance(unread, datetime)
+                  and (parked is not ParkUntilDelivered.DELIVERED or replies or question_rules
+                       and _log_kept_question_updates(_log_tail(fields, body, start)))):
+                news_time = unread
+        return ListSummary(store.owner, number, title, owner, staff_id(fields.get("producer", store.owner), "producer"),
+                           state, next_check_value(fields["next_check"]), _read_eta(fields["eta"], fields["eta_kind"]),
+                           unread, parked, marks, _review_keys(cast(object, json.loads(fields.get("reviews", "[]")))),
+                           kind, fields.get("work_group", ""), bool(replies), news_time)
 
 
-def list_summaries() -> list[ListSummary]:
-    """Read the fields for the queue counts and news without reading each List body."""
+def list_summaries(use: ListSummaryUse, *, open_owner: str = "") -> list[ListSummary]:
+    """Read the List fields for the queue or news."""
     def read_rows(keeper: staff.StaffId) -> list[ListSummary]:
         store = _store(keeper)
-        rows = store.records(lambda identity: _list_summary(store, identity), sources=record_store.RecordReadFailures())
+        rows = store.records(lambda identity: _list_summary(store, identity, use, open_owner),
+                             sources=record_store.RecordReadFailures())
         return sorted(rows, key=lambda row: row.number)
 
     return _display_list_folders(read_rows)
-
-
-def load_summary_item(summary: ListSummary) -> ListItem | None:
-    """Read a selected item that can move or disappear after its summary was read."""
-    try:
-        return load(summary.keeper, summary.id)
-    except (OSError, ListError, RecursionError) as error:
-        print(f"List item {summary.key}: {error}", file=sys.stderr)
-        return None
 
 
 class HandoffIndexRow(TypedDict):
@@ -7565,18 +7701,23 @@ class NewItemSource:
 
 def new_item_sources(keeper: staff.StaffId, item: ListItem) -> Iterator[tuple[int, NewItemSource]]:
     """Give each new item that an answer on this item names, with the question that it answers."""
-    for question in item.questions:
+    return _new_item_sources(keeper, item.number, item.questions, item.filed_exchanges)
+
+
+def _new_item_sources(keeper: staff.StaffId, source_number: int, questions: tuple[question_record.Question, ...],
+                      exchanges: tuple[list_exchange.FiledExchange, ...]) -> Iterator[tuple[int, NewItemSource]]:
+    for question in questions:
         answer = question.answer
         if answer is not None:
             for number in new_item_answer.numbers(answer.text):
-                yield number, NewItemSource(item.number, question.words, question.recipient_id(keeper),
+                yield number, NewItemSource(source_number, question.words, question.recipient_id(keeper),
                                             datetime.fromisoformat(answer.answered_at))
-    for exchange in item.filed_exchanges:
+    for exchange in exchanges:
         answer = exchange.answer
         if isinstance(answer, list_exchange.ExchangeAnswer):
             for number in new_item_answer.numbers(answer.text):
                 answerer = exchange.answerer
-                yield number, NewItemSource(item.number, exchange.question,
+                yield number, NewItemSource(source_number, exchange.question,
                                             answerer if isinstance(answerer, list_exchange.RecordedAnswerer)
                                             else staff.StaffId(answerer), answer.time)
 
@@ -7625,14 +7766,33 @@ def _folder_rows(keeper: staff.StaffId) -> Iterable[_FolderRow]:
             row = known.get(path)
             if row is None or row.stamp != stamp:
                 try:
-                    item = load(keeper, path.stem)
-                except (OSError, ListError, UnicodeError):
+                    row = _read_folder_row(store, path.stem, stamp)
+                except (OSError, ValueError, RecursionError):
                     continue
-                row = _FolderRow(stamp, item.number, after_numbers(item), item.related_to,
-                                 tuple(new_item_sources(keeper, item)), tuple(tag.text for tag in item.tags))
             rows[path] = row
         _after_indexes[folder] = rows
     return rows.values()
+
+
+def _read_folder_row(store: record_store.NumberedRecords, identity: str,
+                     stamp: record_store.FileStamp) -> _FolderRow:
+    with store.open_header(identity) as (fields, body):
+        start = _list_body_start(fields, body)
+        number = int(fields["number"])
+        if identity != f"L{number}":
+            raise ListError("the item number must match its path")
+        dependencies = _dependencies(cast(object, json.loads(fields["blocked_by"])))
+        related = _related(cast(object, json.loads(fields["related_to"])))
+        _validate_dependencies(dependencies, number)
+        _validate_related(related, number)
+        befores = tuple(link.number for link in dependencies if link.condition == AFTER_CONDITION)
+        questions = delivery_state.read_list_questions(fields.get("questions", "[]"))
+        exchanges = list_exchange.decode(fields.get("filed_exchanges", "[]"))
+        sources = tuple(_new_item_sources(store.owner, number, questions, exchanges))
+        tags = (_read_tags(cast(object, json.loads(fields["tags"]))) if "tags" in fields
+                else next((event.tags for entry in _log_tail(fields, body, start)
+                           if isinstance(event := entry.what, TagsChanged)), ()))
+        return _FolderRow(stamp, number, befores, related, sources, tuple(tag.text for tag in tags))
 
 
 def folder_tags(keeper: staff.StaffId) -> frozenset[str]:
@@ -9747,32 +9907,35 @@ def start_item(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, so
 
 
 @dataclass(frozen=True)
-class QueueRow:
+class QueueRow[QueueEntry: (ListItem, ListSummary)]:
     """One item of an owner's queue read: its part, its place in the Queued part and its mark."""
 
-    item: ListItem
+    item: QueueEntry
     part: ItemState
     place: int | None
     mark: str | None
     top: bool
 
 
-def owner_queue(owner: staff.StaffId, items: Iterable[ListItem], members: staff.StaffSnapshot) -> tuple[QueueRow, ...]:
+def owner_queue[QueueEntry: (ListItem, ListSummary)](
+    owner: staff.StaffId, items: Iterable[QueueEntry], members: staff.StaffSnapshot,
+) -> tuple[QueueRow[QueueEntry], ...]:
     """Read the owner's Working, Queued and New items in that order (List 1103).
 
     A Question item has no work, so the queue and its counts leave it out (morty, 12-01).
     """
-    mine = {item.id: item for item in items if item.owner == owner and item_type(item) is not ItemType.QUESTION}
+    mine = {item.id: item for item in items if item.owner == owner
+            and (item.kind if isinstance(item, ListSummary) else item_type(item)) is not ItemType.QUESTION}
     order = {identity: index for index, identity in enumerate(queue_order.read(owner))}
 
-    def top(item: ListItem) -> bool:
+    def top(item: QueueEntry) -> bool:
         producer = members.by_id(item.producer)
         return producer is not None and isinstance(producer.top_item, staff.TopItem) and producer.top_item.number == item.number
 
-    def rows(state: ItemState) -> list[ListItem]:
+    def rows(state: ItemState) -> list[QueueEntry]:
         return sorted((item for item in mine.values() if item.state is state), key=lambda item: item.number)
 
-    def row(item: ListItem, place: int | None = None) -> QueueRow:
+    def row(item: QueueEntry, place: int | None = None) -> QueueRow[QueueEntry]:
         mark = next((mark for mark in ItemMark if mark in item.marks), None)
         return QueueRow(item, item.state, place, mark, top(item))
 
@@ -9782,7 +9945,7 @@ def owner_queue(owner: staff.StaffId, items: Iterable[ListItem], members: staff.
             *(row(item) for item in rows(ItemState.NEW)))
 
 
-def queue_json(owner: staff.StaffId, rows: Iterable[QueueRow]) -> str:
+def queue_json[QueueEntry: (ListItem, ListSummary)](owner: staff.StaffId, rows: Iterable[QueueRow[QueueEntry]]) -> str:
     """The fixed read format of the plan: the view and the org chart counts read it."""
     return json.dumps({"owner": owner, "items": [
         {"id": row.item.id, "title": row.item.title, "state": row.part.value, "place": row.place,
@@ -9790,7 +9953,7 @@ def queue_json(owner: staff.StaffId, rows: Iterable[QueueRow]) -> str:
         ensure_ascii=False)
 
 
-def queue_text(rows: Iterable[QueueRow]) -> str:
+def queue_text(rows: Iterable[QueueRow[ListItem]]) -> str:
     lines = ["\t".join((row.part.value, str(row.place or ""), row.item.id, row.mark or "", row.item.work_group,
                         row.item.title)) for row in rows]
     return "\n".join(lines) + "\n" if lines else "The queue is empty.\n"
@@ -9914,7 +10077,11 @@ def question_read_kept_updates(item: ListItem) -> bool:
     """Check if a Question read kept an ask or park unread."""
     if item.question_kind is NoQuestionItem.ORDINARY or not isinstance(item.unread_since, datetime):
         return False
-    for change in reversed(item.log):
+    return _log_kept_question_updates(reversed(item.log))
+
+
+def _log_kept_question_updates(log: Iterable[ItemChange]) -> bool:
+    for change in log:
         event = change.what
         if isinstance(event, MarkedReadKeepingUpdates):
             return True
@@ -9963,8 +10130,12 @@ def _unread_changes(item: ListItem, *, include_park_receipts: bool = False) -> G
 
 
 def _unread_question_replies(item: ListItem) -> Iterator[ItemChange]:
+    return _question_reply_changes(reversed(item.log), item.legacy_read_replies)
+
+
+def _question_reply_changes(log: Iterable[ItemChange], legacy_marks: frozenset[UnreadAnswerId]) -> Iterator[ItemChange]:
     read_times: list[datetime] = []
-    for change in reversed(item.log):
+    for change in log:
         if change.source == _IMAGE_ANSWER_SOURCE:
             continue
         content = change.what
@@ -9973,16 +10144,20 @@ def _unread_question_replies(item: ListItem) -> Iterator[ItemChange]:
             read_times.append(_read_through(change))
         elif isinstance(content, (QuestionAnswered, ReturnedAnswer)):
             identity = content.question_id if isinstance(content, QuestionAnswered) else content.identity
-            if identity not in item.legacy_read_replies and question_path.answer_is_unread(change.time, read_times):
+            if identity not in legacy_marks and question_path.answer_is_unread(change.time, read_times):
                 yield change
 
 
 def unread_reply_times(item: ListItem) -> dict[UnreadAnswerId, datetime]:
     """Find the time of each List reply that needs acknowledgment."""
     question = isinstance(item.question_kind, QuestionItemKind)
+    changes = _unread_question_replies(item) if question else _unread_changes(item, include_park_receipts=True)
+    return _reply_times(changes)
+
+
+def _reply_times(changes: Iterable[ItemChange]) -> dict[UnreadAnswerId, datetime]:
     read_times: list[datetime] = []
     answers: dict[UnreadAnswerId, datetime] = {}
-    changes = _unread_question_replies(item) if question else _unread_changes(item, include_park_receipts=True)
     for change in changes:
         content = change.what
         if isinstance(content, (QuestionAnswered, ReturnedAnswer)):

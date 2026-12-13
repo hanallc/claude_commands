@@ -9,6 +9,7 @@ from __future__ import annotations
 import html
 import json
 import re
+import secrets
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -183,53 +184,47 @@ def chart_html(columns: Iterable[Column], names: staff_names.StaffNames, open_id
 class QueueContext:
     """What one queue render reads besides the rows."""
 
-    records: Mapping[str, list_page.ListRecord]
+    records: Mapping[str, the_list.ListSummary]
     names: staff_names.StaffNames
     members: staff.StaffSnapshot
     secret: str
     today: datetime
 
 
-def _pills(row: QueueItem, item: the_list.ListItem | None, today: datetime) -> str:
+def _pills(row: QueueItem, item: the_list.ListSummary, today: datetime) -> str:
     pills: list[str] = []
     if (word := row["mark"]) is not None and word in the_list.ItemMark:
         mark = the_list.ItemMark(word)
         pills.append(f'<span class="list-state {list_page.MARK_TONES[mark]}">{mark.value}</span>')
-    if item is not None and the_list.unread_answer_ids(item):
+    if item.has_unread_reply:
         pills.append('<span class="list-state state-working">New answer</span>')
-    if item is not None and the_list.parking_active(item.parked_until, today):
+    if the_list.parking_active(item.parked_until, today):
         pills.append('<span class="list-state muted">Parked</span>')
     return ''.join(pills)
 
 
 def _row_html(row: QueueItem, context: QueueContext) -> str:
-    entry = context.records.get(row["id"])
-    item = entry.item if entry is not None else None
+    item = context.records[row["id"]]
     number = row["id"].removeprefix("L")
-    parked = item is not None and the_list.parking_active(item.parked_until, context.today)
+    parked = the_list.parking_active(item.parked_until, context.today)
     lead = ''
     if row["state"] == "Queued":
         lead = (f'<button type="button" class="org-grip" data-org-grip aria-label="Move item {number}">{_GRIP}</button>'
                 + f'<span class="org-place">{row["place"]}</span>')
-    if entry is not None:
-        number_html = f'<a class="org-num" href="{list_page.item_link(entry.keeper, entry.item.number)}">#{number}</a>'
-        producer = (f'<span class="org-by"{context.names.style(entry.item.producer)}>'
-                    + html.escape(context.members.page_name(entry.item.producer)) + '</span>')
-        kind = list_page.type_icon(the_list.item_type(entry.item), draw_icon=page_frame.icon_svg)
-    else:
-        number_html, producer, kind = f'<span class="org-num">#{number}</span>', '<span class="org-by"></span>', ''
+    number_html = f'<a class="org-num" href="{list_page.item_link(item.keeper, item.number)}">#{number}</a>'
+    producer = (f'<span class="org-by"{context.names.style(item.producer)}>'
+                + html.escape(context.members.page_name(item.producer)) + '</span>')
+    kind = list_page.type_icon(item.kind, draw_icon=page_frame.icon_svg)
     end = ''
-    if row["state"] == "Working" and item is not None:
+    if row["state"] == "Working":
         eta = list_page.item_eta_text(item, context.today)
         end = f'<span class="org-eta">{html.escape(eta)}</span>'
-    elif row["state"] == "New" and entry is not None:
+    elif row["state"] == "New":
         end = ''.join(f'<button type="button" data-org-action="{action}">{label}</button>' for action, label in (
             ("queue-bottom", "Bottom of queue"), ("queue-top", "Top of queue"), ("queue-start", "Start now")))
-    signed = ''
-    if entry is not None:
-        request, token = list_page.signed_item_request(entry, context.secret)
-        signed = (f' data-key="{html.escape(entry.key, quote=True)}" data-request="{html.escape(request, quote=True)}"'
-                  + f' data-token="{token}"')
+    request = secrets.token_hex(16)
+    token = list_page.signed_token(context.secret, item.keeper, item.id, request)
+    signed = f' data-key="{html.escape(item.key, quote=True)}" data-request="{request}" data-token="{token}"'
     flag = list_page.TOP_ITEM_MARK if row["top"] else ''
     return (f'<li class="org-row{" org-parked" if parked else ""}" data-org-row="{html.escape(row["id"], quote=True)}"{signed}>'
             + f'<span class="org-lead">{lead}</span>{number_html}{producer}'
@@ -275,31 +270,28 @@ def queues(items: Iterable[the_list.ListItem], owners: Iterable[str],
 
 
 def fragment(root: Path, open_id: str) -> str:
-    """Read queue counts from the headers and load items for the open queue."""
+    """Read the chart counts and the selected owner's queue."""
     members = staff.snapshot()
     names = staff_names.StaffNames(members)
-    summaries = sorted(the_list.list_summaries(), key=the_list.order)
+    summaries = sorted(the_list.list_summaries(the_list.ListSummaryUse.QUEUE, open_owner=open_id), key=the_list.order)
     owners = {str(row.owner) for row in summaries if row.state is not the_list.ItemState.CLOSED}
     open_rows = {(str(row.owner), row.id): row for row in summaries if row.state is not the_list.ItemState.CLOSED
                  and row.kind is not the_list.ItemType.QUESTION}
     counts: dict[str, int] = {}
-    queue_ids: set[str] = set()
+    selected: dict[str, the_list.ListSummary] = {}
     for (owner, identity), row in open_rows.items():
         if row.state not in (the_list.ItemState.WORKING, the_list.ItemState.QUEUED, the_list.ItemState.NEW):
             continue
         counts[owner] = counts.get(owner, 0) + 1
         if owner == open_id:
-            queue_ids.add(identity)
+            selected[identity] = row
     columns = chart(members, counts, owners)
     pictures = studio_page.avatar_root()
     body = chart_html(columns, names, open_id, pictures)
     if (person := people(columns).get(open_id)) is not None:
-        entries = [list_page.ListRecord(row.keeper, item) for row in summaries if row.id in queue_ids
-                   and row.state is not the_list.ItemState.CLOSED
-                   and (item := the_list.load_summary_item(row)) is not None
-                   and item.state is not the_list.ItemState.CLOSED]
-        queue = queues((entry.item for entry in entries), [open_id], members)[open_id]
-        context = QueueContext({entry.item.id: entry for entry in entries}, names, members, list_page.form_secret(root),
+        rows = the_list.owner_queue(person.id, selected.values(), members)
+        queue = cast(OwnerQueue, json.loads(the_list.queue_json(person.id, rows)))
+        context = QueueContext(selected, names, members, list_page.form_secret(root),
                                the_list.now().astimezone(user_zone()))
         body += queue_html(person, queue, context, pictures)
     return body

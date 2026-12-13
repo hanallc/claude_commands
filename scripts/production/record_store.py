@@ -1650,11 +1650,25 @@ class NumberedRecords:
         """Read the numbered header and leave the stream at the start of the body."""
         try:
             with self.path(identity).open("rb", buffering=1024) as stream:
-                header = issues.numbered_header_fields(issues.read_numbered_header(line.decode("utf-8") for line in stream))
-                fields = {key: value.text for key, value in header.items()}
+                if not re.fullmatch(rb"---\r*\n", stream.readline(16)):
+                    raise ValueError("missing frontmatter")
+                fields: dict[str, str] = {}
+                while prefix := stream.readline(1024):
+                    if prefix.rstrip(b"\r\n") == b"---":
+                        break
+                    key, separator, value = prefix.partition(b": ")
+                    if not separator or key.decode() in fields:
+                        raise ValueError("invalid or duplicate numbered field")
+                    if not value.lstrip().startswith(b'"') and value.strip():
+                        raise ValueError("invalid field")
+                    if not prefix.endswith(b"\n"):
+                        value += stream.readline()
+                    fields[key.decode()] = issues.decode_numbered_field(value.decode())
+                else:
+                    raise ValueError("missing frontmatter")
                 if fields["id"] != identity:
                     raise ValueError("record ID differs from the selected ID")
-                if stream.readline() not in (b"\n", b"\r\n"):
+                if stream.readline(2) not in (b"\n", b"\r\n"):
                     raise ValueError("missing blank line after frontmatter")
                 yield fields, stream
         except FileNotFoundError:

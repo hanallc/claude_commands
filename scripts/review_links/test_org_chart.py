@@ -1,19 +1,25 @@
 """Test the org chart view of the Studio: the places, the counts, the render and the queue actions (List 1103)."""
 from __future__ import annotations
 
+import io
 import json
 import re
+import threading
 from collections import Counter
+from collections.abc import Buffer
+from contextlib import closing
 from dataclasses import replace
 from datetime import timedelta
+from http.client import HTTPConnection
 from pathlib import Path
-from typing import override
+from typing import IO, cast, override
 from unittest.mock import patch
 from urllib.parse import urlencode
 
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import record_store, staff, the_list
-from scripts.review_links import change_page, console, list_page, org_chart, review_actions, staff_names
+from scripts.production import list_exchange, staff, the_list
+from scripts.review_links import change_page, console, list_page, org_chart, review_actions, staff_names, serve, studio_cache
+from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.list_page_test_support import DWIGHT, MORTY, NOW, OTHER, OWNER, ListPageFixture
 
 
@@ -177,34 +183,128 @@ class OrgChartTests(ListPageFixture):
                          ["queue-bottom", "queue-top", "queue-start"])
         self.assertNotIn('class="org-queue"', org_chart.fragment(self.root / "reviews", ""))
 
-    def test_chart_and_news_leave_large_list_bodies_unread(self) -> None:
+    def test_list_read_routes_skip_large_unneeded_sections(self) -> None:
         large = self.item("A large List item", ALPHA)
-        _ = the_list.update(MORTY.id, large.id, {"evidence": "a" * 1_100_000}, source=MORTY.name)
-        shown = self.item("A queue item", BETA)
+        _ = the_list.update(MORTY.id, large.id, {"evidence": "é" * 600_000}, source=MORTY.name)
+        legacy = self.item("A large legacy List item", ALPHA)
+        _ = the_list.update(MORTY.id, legacy.id, {"evidence": "a" * 1_100_000}, source=MORTY.name)
+        _ = the_list.start_item(MORTY.id, legacy.id, {}, source=MORTY.name)
+        key = "submission/question/layout"
+        exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "Which layout fits?", NOW, list_exchange.Nate.USER, ALPHA.id,
+            list_exchange.ExchangeAnswer("Use the wide layout.", NOW, list_exchange.AnswerRead.UNREAD))
+        with the_list.lock_exchange_source(key) as source:
+            destination = the_list.file_exchanges(source, (exchange,), exchange.question,
+                                                  linked=the_list.NextNumber.AVAILABLE,
+                                                  owner=ALPHA.id, members=staff.snapshot())
+        identity = f"L{destination.number}"
+        closed = self.item("A small Closed item", ALPHA)
+        _ = the_list.close(MORTY.id, closed.id, "The checks passed.", source="nate")
+        damaged = self.item("A damaged item", BETA)
+        unclosed = self.item("An item with an unclosed header", BETA)
+        folder = the_list.folder(MORTY.id)
+        legacy_path = folder / f"{legacy.id}.md"
+        _ = legacy_path.write_text(legacy_path.read_text().replace('state: "Working"', 'state: "Waiting for nate"', 1))
+        question_path = folder / f"{identity}.md"
+        header, _, body = question_path.read_text().partition("\n---\n\n")
+        header = re.sub(r'^evidence_length: "\d+"$', 'evidence_length: "550000"', header, flags=re.M)
+        _ = question_path.write_text(header + "\n---\n\n" + body.replace(
+            "\n\n## Evidence\n\n", "\n\n## Evidence\n\n" + "é" * 550_000, 1))
+        damaged_path = folder / f"{damaged.id}.md"
+        _ = damaged_path.write_text(damaged_path.read_text().replace("## Next step", "## Missing", 1))
+        unclosed_path = folder / f"{unclosed.id}.md"
+        _ = unclosed_path.write_text(unclosed_path.read_text().replace("\n---\n\n", "\n", 1) + "x" * 1_100_000)
         root = self.root / "reviews"
-        read = record_store.NumberedRecords.text
 
-        def reject_large_read(store: record_store.NumberedRecords, identity: str, *,
-                              sources: list[Path] | None = None, path: Path | None = None) -> str:
-            self.assertNotEqual((store.collection, identity), ("list", large.id), "Read the whole large List record")
-            return read(store, identity, sources=sources, path=path)
+        guarded = {folder / f"{item}.md" for item in (legacy.id, large.id, identity, unclosed.id)}
+        reads: Counter[Path] = Counter()
+        limit = 64 * 1024
+        open_path = Path.open
 
-        with patch.object(record_store.NumberedRecords, "text", reject_large_read):
-            with self.subTest(route="Org chart"):
-                markup = org_chart.fragment(root, "")
-                self.assertIn(f'data-org-person="{ALPHA.id}"', markup)
-                self.assertIn('<span class="org-count">1</span>', markup)
-            with self.subTest(route="Org chart with a queue"):
-                markup = org_chart.fragment(root, BETA.id)
-                self.assertIn(f'data-org-row="{shown.id}"', markup)
-                self.assertNotIn(f'data-org-row="{large.id}"', markup)
-            with self.subTest(route="Console news"):
-                self.assertEqual(list_page.waiting_updates(console.NewsRequest(root)),
-                                 {f"{MORTY.id}/{item.id}/{NOW.isoformat()}" for item in (large, shown)})
-        _ = the_list.park(MORTY.id, large.id, the_list.ParkUntilDelivered.DELIVERED, source=MORTY.name)
-        with patch.object(record_store.NumberedRecords, "text", reject_large_read):
-            self.assertEqual(list_page.waiting_updates(console.NewsRequest(root)),
-                             {f"{MORTY.id}/{shown.id}/{NOW.isoformat()}"})
+        class CountedListFile(io.FileIO):
+            def __init__(self, path: Path) -> None:
+                super().__init__(path, "rb")
+                self.path: Path = path
+
+            @override
+            def readinto(self, buffer: Buffer, /) -> int | None:
+                size = super().readinto(buffer)
+                reads[self.path] += size or 0
+                if reads[self.path] > limit:
+                    raise OSError(f"{self.path.name}: read past the byte limit")
+                return size
+
+        def counted_open(path: Path, mode: str = "r", buffering: int = -1, encoding: str | None = None,
+                         errors: str | None = None, newline: str | None = None) -> IO[str] | IO[bytes]:
+            if path not in guarded:
+                return open_path(path, mode, buffering, encoding, errors, newline)
+            self.assertIn(mode, {"r", "rb"})
+            raw = CountedListFile(path)
+            stream = io.BufferedReader(raw, buffer_size=buffering if buffering > 0 else io.DEFAULT_BUFFER_SIZE)
+            return stream if mode == "rb" else io.TextIOWrapper(stream, encoding=encoding, errors=errors, newline=newline)
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(serve, "loaded_module_stamps", return_value={}),
+              patch.object(studio_cache.StudioPageCache, "start"),
+              started_review_server(("127.0.0.1", 0), root) as server):
+            def request(path: str, *, body: str = "") -> bytes:
+                reads.clear()
+                with closing(HTTPConnection("127.0.0.1", server.server_port, timeout=10)) as connection:
+                    connection.request("POST" if body else "GET", path, body, headers={
+                        "Content-Type": "application/x-www-form-urlencoded"} if body else {})
+                    reply = connection.getresponse()
+                    result = reply.read()
+                self.assertLessEqual(max(reads.values(), default=0), limit, reads)
+                self.assertEqual(reply.status, 200, result)
+                return result
+
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            thread.start()
+            try:
+                signed_request = signed_token = ""
+                with patch.object(Path, "open", counted_open):
+                    for person in ("", ALPHA.id):
+                        with self.subTest(person=person):
+                            html = request("/console/studio.html?org-chart=1&person=" + person)
+                            self.assertIn(b'<span class="org-count">2</span>', html)
+                            self.assertNotIn(f'data-org-person="{BETA.id}"'.encode(), html)
+                            if person:
+                                self.assertIn(f'data-org-row="{large.id}"'.encode(), html)
+                                self.assertIn(f'data-org-row="{legacy.id}"'.encode(), html)
+                                self.assertIn(b"Needs me", html)
+                                signed = re.search(
+                                    rf'data-org-row="{large.id}"[^>]* data-request="([^"]+)" data-token="([^"]+)"',
+                                    html.decode())
+                                assert signed is not None
+                                signed_request, signed_token = signed[1], signed[2]
+                    with self.subTest(route="news"):
+                        _ = request("/console/news", body="open=studio")
+                        seen = root / change_page.CONSOLE_FOLDER / console.SEEN_NAME
+                        keys = cast(dict[str, list[str]], json.loads(seen.read_bytes()))["studio"]
+                        self.assertCountEqual(keys, [f"{MORTY.id}/{item}/{NOW.isoformat()}"
+                                                     for item in (large.id, legacy.id, identity)])
+                    with self.subTest(route="closed"):
+                        html = request("/console/studio.html?closed-rows=1")
+                        self.assertIn(f'data-key="{MORTY.id}/{closed.id}"'.encode(), html)
+                        self.assertNotIn(f'data-key="{MORTY.id}/{large.id}"'.encode(), html)
+                saved = question_path.read_text()
+                saved = re.sub(r'^state: "[^"]+"$', 'state: "Closed"', saved, count=1, flags=re.M)
+                saved = saved.replace('closed: ""', f'closed: "{NOW.isoformat()}"', 1)
+                saved = re.sub(r'^unread_since: "[^"]+"$', 'unread_since: ""', saved, count=1, flags=re.M)
+                saved = saved.replace('closing_words: ""', 'closing_words: "The checks passed."', 1)
+                _ = question_path.write_text(saved)
+                with (patch.object(server, "news_items", console.NewsItemCache(root)),
+                      patch.object(Path, "open", counted_open)):
+                    _ = request("/console/news", body="open=studio")
+                keys = cast(dict[str, list[str]], json.loads(seen.read_bytes()))["studio"]
+                self.assertIn(f"{MORTY.id}/{identity}/{NOW.isoformat()}", keys)
+                _ = request("/console/studio.html", body=urlencode({
+                    "keeper": MORTY.id, "id": large.id, "request": signed_request, "token": signed_token,
+                    "action": "queue-top", "words": "", "until": ""}))
+                self.assertIs(the_list.load(MORTY.id, large.id).state, the_list.ItemState.QUEUED)
+            finally:
+                server.shutdown()
+                thread.join(10)
 
     def test_an_empty_queue_says_so(self) -> None:
         context = org_chart.QueueContext({}, staff_names.StaffNames(MEMBERS), MEMBERS, "", NOW)
