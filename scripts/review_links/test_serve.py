@@ -2626,7 +2626,9 @@ addEventListener('DOMContentLoaded', async () => {
   })();
  });
  const frame=document.querySelector('.workspace iframe[data-console-page=settings]');
- await themeWhen(()=>frame.contentDocument?.querySelector('#theme button'));
+ // The buttons exist before the frame runs the theme script.
+ if(frame.contentDocument?.readyState!=='complete' || !frame.contentDocument.querySelector('#theme button'))
+  await new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
  window.themeDocument=frame.contentDocument;
  window.themeBackgrounds=()=>[getComputedStyle(document.body).backgroundColor,
   getComputedStyle(themeDocument.body).backgroundColor].join(' ');
