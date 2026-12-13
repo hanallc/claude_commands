@@ -110,6 +110,29 @@ class StripSceneTests(unittest.TestCase):
                 expected_jacks = jack(dest, "Bare", inline=inline_jack) + kept_jack + bare_jack
                 self.assertEqual(copied.read_text(), scene(kept, expected_jacks))
 
+    def test_comments_between_jack_fields(self) -> None:
+        kept = tool(1, "hana.fixture")
+        tools = kept + tool(2, "hana.output")
+        dest = endpoint(1, port=r'http://fixture/*port*/ \"', indent="          ", inline=True)
+        changed_dest = endpoint(1, port="changed", indent="          ", inline=True)
+        source = endpoint(2, port="image", indent="", inline=True)
+        for layout, comment, inline in (
+            ("multiline line comment", "// Keep this comment.\n          ", False),
+            ("multiline block comment", "/* Keep\n             this comment. */\n          ", False),
+            ("compact line comment", "// Keep this comment.\n          ", True),
+            ("one-line block comment", "/* Keep /* nested */ comment. */ ", True),
+        ):
+            with self.subTest(layout=layout), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                kept_jack = jack(dest, "Bare", inline=inline).replace("state:", f"{comment}state:")
+                plugged = f"Plugged(source: {source})"
+                to_bare = jack(changed_dest, plugged, inline=inline).replace("state:", f"{comment}state:")
+                original = scene(tools, kept_jack + to_bare)
+                copied = root / "copy.ron"
+                result = self.run_strip(root / "saved.ron", copied, original)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(copied.read_text(), scene(kept, kept_jack + to_bare.replace(plugged, "Bare")))
+
     def test_retains_jack_endpoints_that_survive(self) -> None:
         safe = endpoint(1, port="image", indent="", inline=True)
         removed = endpoint(2, port="image", indent="", inline=True)

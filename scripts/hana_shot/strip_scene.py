@@ -1,5 +1,6 @@
 """Copy a Hana scene without screen sources, cameras, Output tools and Screen assemblies."""
 
+from dataclasses import dataclass
 from pathlib import Path
 import re
 import sys
@@ -18,14 +19,54 @@ ENDPOINT = (
 )
 JACK_LIST = re.compile(r"^      input_jacks:\s*\[", re.MULTILINE)
 JACK_LIST_END = re.compile(r"\s*]")
+JACK_TEXT_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|//[^\n]*|/\*|]')
+BLOCK_COMMENT_DELIMITER = re.compile(r"/\*|\*/")
 JACK = re.compile(
-    rf"\s*\(\s*destination\s*:\s*{ENDPOINT.format('destination')}\s*,\s*state\s*:\s*"
+    rf"\s*(?P<opening>\()\s*destination\s*:\s*{ENDPOINT.format('destination')}\s*,\s*state\s*:\s*"
     + rf"(?P<state>Bare|Plugged\s*\(\s*source\s*:\s*{ENDPOINT.format('source')}\s*,?\s*\)"
     + rf"|Normalled\s*\(\s*normal\s*:\s*{ENDPOINT.format('normal')}\s*,?\s*\)"
     + rf"|PluggedOverNormal\s*\(\s*source\s*:\s*(?P<cable>{ENDPOINT.format('override_source')})"
     + rf"\s*,\s*normal\s*:\s*(?P<retained>{ENDPOINT.format('retained_normal')})\s*,?\s*\))"
     + r"\s*,?\s*\)(?:\s*,|(?=\s*]))",
 )
+
+
+@dataclass(frozen=True)
+class JackListEdit:
+    body_start: int
+    body_end: int
+    replacement: str
+
+
+def block_comment_end(scene: str, start: int) -> int:
+    depth = 1
+    for delimiter in BLOCK_COMMENT_DELIMITER.finditer(scene, start + 2):
+        depth += 1 if delimiter[0] == "/*" else -1
+        if depth == 0:
+            return delimiter.end()
+    line = scene.count("\n", 0, start) + 1
+    raise ValueError(f"line {line}: unclosed block comment in input jacks")
+
+
+def mask_jack_comments(scene: str, start: int) -> str:
+    """Replace jack comments with spaces and keep the original offsets."""
+    parts: list[str] = []
+    copied = 0
+    pos = start
+    while token := JACK_TEXT_TOKEN.search(scene, pos):
+        pos = token.end()
+        if token[0] == "]":
+            break
+        if token[0].startswith('"'):
+            continue
+        if token[0] == "/*":
+            pos = block_comment_end(scene, token.start())
+        parts.extend((scene[copied:token.start()], re.sub(r"[^\n]", " ", scene[token.start():pos])))
+        copied = pos
+    if not parts:
+        return scene
+    parts.append(scene[copied:])
+    return "".join(parts)
 
 
 def blocks(lines: list[str], start: int, end: int, indent: str) -> list[tuple[int, int]]:
@@ -47,39 +88,47 @@ def blocks(lines: list[str], start: int, end: int, indent: str) -> list[tuple[in
     return out
 
 
-def strip_jacks(scene: str, removed: set[int]) -> tuple[int, int, str]:
+def strip_jacks(scene: str, removed: set[int]) -> JackListEdit:
     jack_list = JACK_LIST.search(scene)
     if jack_list is None:
         raise ValueError("no input_jacks list")
     pos = jack_list.end()
+    masked = mask_jack_comments(scene, pos)
     parts: list[str] = []
-    while JACK_LIST_END.match(scene, pos) is None:
-        jack = JACK.match(scene, pos)
+    while (closing := JACK_LIST_END.match(masked, pos)) is None:
+        jack = JACK.match(masked, pos)
         if jack is None:
-            remainder = scene[pos:]
+            remainder = masked[pos:]
             start = pos + len(remainder) - len(remainder.lstrip())
             line = scene.count("\n", 0, start) + 1
             raise ValueError(f"line {line}: cannot parse input jack")
         pos = jack.end()
         dest = int(jack["destination"])
         if dest in removed:
+            before_jack = slice(jack.start(), jack.start("opening"))
+            if scene[before_jack] != masked[before_jack]:
+                parts.append(scene[before_jack])
             continue
         source_text = jack["source"] or jack["override_source"]
         normal_text = jack["normal"] or jack["retained_normal"]
         source_removed = source_text is not None and int(source_text) in removed
         normal_removed = normal_text is not None and int(normal_text) in removed
         if not source_removed and not normal_removed:
-            parts.append(jack[0])
+            parts.append(scene[jack.start():pos])
             continue
         state = "Bare"
         if source_removed and jack["retained"] is not None and not normal_removed:
-            state = f"Normalled(normal: {jack['retained']})"
+            address = scene[jack.start("retained"):jack.end("retained")]
+            state = f"Normalled(normal: {address})"
         elif normal_removed and jack["cable"] is not None and not source_removed:
-            state = f"Plugged(source: {jack['cable']})"
+            address = scene[jack.start("cable"):jack.end("cable")]
+            state = f"Plugged(source: {address})"
         parts.extend((scene[jack.start():jack.start("state")], state, scene[jack.end("state"):pos]))
         if state == "Bare" and source_removed:
             print(f"bare jack into tool {dest} from removed {source_text}")
-    return jack_list.end(), pos, "".join(parts)
+    body_end = closing.end() - 1
+    parts.append(scene[pos:body_end])
+    return JackListEdit(jack_list.end(), body_end, "".join(parts))
 
 
 def strip_scene(scene: str) -> tuple[str, int]:
@@ -119,13 +168,16 @@ def strip_scene(scene: str) -> tuple[str, int]:
         if t in removed:
             drop_lines.update(range(a, b + 1))
             print(f"drop tool {t} {d}")
-    jack_start, jack_end, jacks = strip_jacks(scene, removed)
+    jacks = strip_jacks(scene, removed)
     entity_start = sum(len(line) + 1 for line in lines[:ent_start + 1])
     entity_end = entity_start + sum(len(line) + 1 for line in lines[ent_start + 1:ent_end])
     entities = "".join(f"{lines[i]}\n" for i in range(ent_start + 1, ent_end) if i not in drop_lines)
     parts: list[str] = []
     pos = 0
-    for start, end, replacement in sorted(((jack_start, jack_end, jacks), (entity_start, entity_end, entities))):
+    for start, end, replacement in sorted((
+        (jacks.body_start, jacks.body_end, jacks.replacement),
+        (entity_start, entity_end, entities),
+    )):
         parts.extend((scene[pos:start], replacement))
         pos = end
     parts.append(scene[pos:])
