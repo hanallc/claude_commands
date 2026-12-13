@@ -4770,6 +4770,8 @@ function refreshImages() {
         self.assertNotIn(f'data-image="{identity}"'.encode(), self.http("GET", images.PAGE_PATH)[2])
 
     def test_recovery_delays_each_attempt_and_continues_after_an_exception(self) -> None:
+        assert self.review_server is not None
+        self.review_server.next_code_check = float("inf")
         first, second = self.register("First screen"), self.register("Second screen")
         first, second = sorted((first, second), key=lambda record: record["id"])
         with patch.object(change_page, "send_message", return_value="pending"):
@@ -4779,7 +4781,18 @@ function refreshImages() {
         first_key, = image_store.read_answers(directory, first["id"])["attempts"]
         address = (first["id"], first_key)
         retries: dict[tuple[str, str], images.FeedbackRetry] = {}
+        maintenance = image_store.AnswerMaintenance()
         original = images.send_answer
+        first_index = directory / f".review-link-image-page-answers-{first['id']}.json"
+        second_index = directory / f".review-link-image-page-answers-{second['id']}.json"
+        first_index.unlink()
+        second_index.unlink()
+        write_atomic = atomic_file.write_locked_atomic
+
+        def publish(path: Path, content: str | bytes, *, mode: int | None = None) -> None:
+            if path == first_index:
+                raise PermissionError(path)
+            write_atomic(path, content, mode=mode)
 
         def deliver(root: Path, identity: str, answer: str, feedback: str, *,
                     retry_key: str, recovering: bool) -> images.ImageAnswerSent:
@@ -4788,14 +4801,17 @@ function refreshImages() {
             return original(root, identity, answer, feedback, retry_key=retry_key, recovering=recovering)
 
         with (patch.object(images, "send_answer", side_effect=deliver) as send,
+              patch.object(atomic_file, "write_locked_atomic", side_effect=publish),
               patch.object(images, "monotonic") as clock):
             for now, calls, due in ((0, 2, 5), (4, 2, 5), (5, 3, 15), (15, 4, 35),
                                     (35, 5, 75), (75, 6, 155), (155, 7, 315),
                                     (315, 8, 615), (614, 8, 615), (615, 9, 915)):
                 clock.return_value = now
-                images.recover_answers(self.root, retries)
+                images.recover_answers(self.root, retries, maintenance)
                 self.assertEqual(send.call_count, calls)
                 self.assertEqual(retries[address].due, due)
+        self.assertFalse(first_index.exists())
+        self.assertTrue(second_index.exists())
         self.assertEqual(len(self.sent), 1)
 
     def test_held_answers_name_the_wait_and_offer_no_retry(self) -> None:
@@ -4941,7 +4957,10 @@ function refreshImages() {
             self.assertIn(identity, images.page_feedback(directory, token)[0].pending)
             read.assert_called_once_with(directory, identity)
 
-    def test_picture_routes_do_not_read_answer_files_when_the_index_changes(self) -> None:
+    def test_picture_routes_bound_index_reads_and_keep_replacement_links(self) -> None:
+        server = self.review_server
+        assert server is not None
+        server.next_code_check = float("inf")
         keeper, _, item = self.list_item()
         current = self.register("Current picture")
         directory = images.images_root(self.root)
@@ -4951,17 +4970,22 @@ function refreshImages() {
         saved["id"] = older
         saved["replaced_by"] = current["id"]
         saved["attempts"]["pending"] = {
-            "message": "Delivery-only words " * 4096,
-            "words": "Keep the border.",
-            "answered": [],
-            "recipients": [],
-            "confirmed": [],
+            "message": "Keep the border.", "answered": [], "recipients": [], "confirmed": [],
         }
-        path = directory / f".review-link-image-answers-{older}.json"
+        saved["attempts"]["large-legacy"] = {
+            "message": "Old delivery words " * 16384, "answered": [], "recipients": ["owner"], "confirmed": ["owner"],
+        }
+        for number in range(2048):
+            saved["attempts"][f"delivered-{number}"] = {
+                "message": "Old delivery words", "answered": [], "recipients": ["owner"], "confirmed": ["owner"],
+            }
+        source = directory / f".review-link-image-answers-{older}.json"
         index = directory / f".review-link-image-page-answers-{older}.json"
+        replacement = directory / f".review-link-image-replacement-{older}.json"
         studio = "/console/studio.html?" + urlencode({"item": f"{keeper.id}/{item.id}", "detail": "1"})
-        counts = dict.fromkeys((path, index), 0)
+        counts = dict.fromkeys((source, index, replacement), 0)
         real_open = io.open
+        maintenance = image_store.AnswerMaintenance()
 
         def track_open(file: int | str | Path, mode: str = "r", buffering: int = -1, encoding: str | None = None,
                        errors: str | None = None, newline: str | None = None, closefd: bool = True,
@@ -4976,16 +5000,18 @@ function refreshImages() {
                 return io.TextIOWrapper(buffer, encoding=encoding, errors=errors, newline=newline)
             return real_open(file, mode, buffering, encoding, errors, newline, closefd, opener)
 
-        def check_routes(state: str, *, shown: bool, cold: bool = True) -> None:
-            for route, expected in (
-                (images.PAGE_PATH, b"Keep the border."),
-                (f"{images.PAGE_PATH}?image={older}", f'data-linked-image="{current["id"]}"'.encode()),
-                (f"{images.PAGE_PATH}?after-answer=first@previous", b"Keep the border."),
-                (studio, b"item-picture-thumbnails"),
+        def check_routes(state: str, *, fallback: bool = False, feedback: bool = True, fresh: bool = False) -> None:
+            for route, expected, shown in (
+                (images.PAGE_PATH, b"Keep the border.", feedback),
+                (f"{images.PAGE_PATH}?image={older}", f'data-linked-image="{current["id"]}"'.encode(), not fallback),
+                (f"{images.PAGE_PATH}?after-answer=first@previous", b"Keep the border.", feedback),
+                (studio, b"item-picture-thumbnails", not fallback),
             ):
                 with self.subTest(state=state, route=route):
-                    if cold:
-                        (index if index.exists() else path).touch()
+                    if fresh:
+                        image_store.write_answers(directory, saved)
+                    if index.exists():
+                        index.touch()
                     counts.update(dict.fromkeys(counts, 0))
                     with patch.object(io, "open", track_open), patch.object(builtins, "open", track_open):
                         status, _, page = self.http("GET", route)
@@ -4993,32 +5019,74 @@ function refreshImages() {
                     self.assertEqual(expected in page, shown)
                     if route.endswith("first@previous"):
                         self.assertIn(b'data-handled-answers="first"', page)
-                    self.assertEqual(counts[path], 0)
-                    if shown and cold:
-                        self.assertEqual(counts[index], index.stat().st_size)
+                    if fallback and route == studio:
+                        self.assertIn(f"#image={older}".encode(), page)
+                    if fallback and route.endswith(f"image={older}"):
+                        self.assertIn(f"replacement for image {older}".encode(), page)
+                    self.assertLessEqual(counts[source], 64)
+                    self.assertLessEqual(counts[index], 1024)
+                    self.assertLessEqual(counts[replacement], 128)
+                    if route == studio:
+                        self.assertEqual(counts[index], 0)
                     print(f"{state} {urlsplit(route).path} {urlsplit(route).query}: "
-                          + f"{counts[path]} answer bytes, {counts[index]} index bytes")
+                          + f"{counts[source]} answer bytes, {counts[index]} index bytes, "
+                          + f"{counts[replacement]} legacy replacement bytes", flush=True)
 
-        image_store.write_answers(directory, saved)
+        _ = source.write_text(json.dumps(saved), encoding="utf-8")
+        self.assertGreater(source.stat().st_size, 500_000)
         with patch.object(io, "open", track_open), patch.object(builtins, "open", track_open):
-            self.assertEqual(len(path.read_bytes()), counts[path])
-        check_routes("written", shown=True)
+            self.assertEqual(len(source.read_bytes()), counts[source])
+        check_routes("legacy before repair", fallback=True, feedback=False)
+        _ = maintenance.refresh(directory)
+        check_routes("legacy after one repair pass")
         index.unlink()
-        check_routes("cold legacy", shown=False)
-        image_store.repair_page_answer_indexes(directory)
-        check_routes("indexed legacy", shown=True)
-        _ = index.write_bytes(b"{bad index")
-        check_routes("damaged index", shown=False)
-        image_store.repair_page_answer_indexes(directory)
-        check_routes("repaired index", shown=True)
-        self.assertIn(b"Keep the border.", self.http("GET", images.PAGE_PATH)[2])
-        with path.open("r+b") as source:
-            _ = source.truncate(path.stat().st_size - 1)
-        with self.assertRaises(ValueError):
-            _ = image_store.read_answers(directory, older)
-        check_routes("truncated answer", shown=False, cold=False)
-        image_store.repair_page_answer_indexes(directory)
-        check_routes("truncated answer after repair", shown=False)
+        check_routes("legacy missing index", feedback=False)
+        _ = maintenance.refresh(directory)
+        check_routes("legacy index restored")
+
+        replacement.unlink()
+        check_routes("current answer", fresh=True)
+        index.unlink()
+        check_routes("current answer missing index", feedback=False)
+        _ = maintenance.refresh(directory)
+        header, _, data = index.read_bytes().partition(b"\n")
+        size = int(header.split()[1], 16)
+        metadata = cast(dict[str, object], json.loads(data[:size]))
+        metadata["attempts"] = {}
+        damaged = json.dumps(metadata, separators=(",", ":")).encode()
+        _ = index.write_bytes(f"M1 {len(damaged):016x} ".encode() + header.split()[2] + b"\n" + damaged)
+        check_routes("current answer damaged metadata", feedback=False)
+        _ = maintenance.refresh(directory)
+        check_routes("current answer repaired")
+        sealed = index.read_bytes()
+        _ = index.write_bytes(sealed[:-1] + b"!")
+        check_routes("current answer damaged display", feedback=False)
+        _ = maintenance.refresh(directory)
+        check_routes("current answer display restored")
+
+        with source.open("r+b") as stream:
+            _ = stream.truncate(source.stat().st_size - 1)
+        check_routes("truncated answer", fallback=True, feedback=False)
+        with patch.object(image_store, "read_answers", wraps=image_store.read_answers) as read:
+            _ = maintenance.refresh(directory)
+            _ = maintenance.refresh(directory)
+            read.assert_called_once_with(directory, older)
+        image_store.write_answers(directory, saved)
+        self.assertEqual(maintenance.refresh(directory).retry_keys[older], ("pending",))
+
+        saved["attempts"]["pending"]["message"] = "Hidden pending words " * 16384
+        image_store.write_answers(directory, saved)
+        self.assertGreater(index.stat().st_size, 300_000)
+        token = images.request_token(images.console_token(self.root), older)
+        hold = urlencode({"image": older, "token": token, "action": "feedback"}).encode()
+        counts.update(dict.fromkeys(counts, 0))
+        with patch.object(io, "open", track_open), patch.object(builtins, "open", track_open):
+            held = images.render(server.delivery_status, held_bodies=lambda: (hold,))
+        self.assertNotIn(b"Hidden pending words", held)
+        self.assertEqual(counts[source], 0)
+        self.assertGreater(counts[index], 0)
+        self.assertLessEqual(counts[index], 1024)
+        print(f"held Mockups feedback: {counts[index]} index bytes", flush=True)
 
     def test_server_loads_legacy_feedback_before_a_mockups_request(self) -> None:
         record = self.register()

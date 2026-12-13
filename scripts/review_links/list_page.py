@@ -2092,6 +2092,7 @@ class ListPictureLinks(Enum):
 
 class PlainItemLink(Enum):
     ADDRESS = "show the address without a picture"
+    PICTURE_UNAVAILABLE = "show the address while the replacement is unavailable"
 
 
 @dataclass(frozen=True)
@@ -2118,7 +2119,10 @@ def item_link_rows(item: the_list.ListItem, log: ItemLog, displayed_next_step: s
                 except (OSError, ValueError, KeyError, TypeError, RecursionError):
                     pass
                 else:
-                    if isinstance(record, image_store.PictureUnavailable) or record["id"] in seen_pictures:
+                    if record is image_store.PictureUnavailable.REPLACEMENT_UNAVAILABLE:
+                        yield ItemLinkRow(match, source.field, PlainItemLink.PICTURE_UNAVAILABLE)
+                        continue
+                    if record is image_store.PictureUnavailable.DELETED or record["id"] in seen_pictures:
                         continue
                     seen_pictures.add(record["id"])
                     yield ItemLinkRow(match, source.field, record)
@@ -2133,9 +2137,13 @@ def linked_picture_version(pictures: PictureLinkStore, entry: ListRecord, today:
     if not any(has_picture_link_text(source.text) for source in item_link_sources(item, item.log, next_step)):
         return ()
     log = item_log(entry, today, names, frozenset())
-    return tuple((row.picture["id"], images.shown_files(row.picture), row.picture["title"])
-                 for row in item_link_rows(item, log, next_step, pictures)
-                 if not isinstance(row.picture, PlainItemLink))
+    versions: list[tuple[str, tuple[tuple[str, str], ...], str]] = []
+    for row in item_link_rows(item, log, next_step, pictures):
+        if row.picture is PlainItemLink.PICTURE_UNAVAILABLE:
+            versions.append((row.match.text, (), ""))
+        elif not isinstance(row.picture, PlainItemLink):
+            versions.append((row.picture["id"], images.shown_files(row.picture), row.picture["title"]))
+    return tuple(versions)
 
 
 def picture_thumbnails(record: image_store.ImageRecord) -> str:
