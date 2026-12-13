@@ -16,6 +16,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import time
 import tomllib
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -748,6 +749,35 @@ class FilingResult:
     skipped: tuple[Path, ...]
 
 
+@dataclass
+class FilingTimes:
+    started: float
+    part: str | None = "open"
+    part_started: float = field(init=False)
+    seconds: dict[str, float] = field(default_factory=dict[str, float])
+    findings: int = 0
+    decisions: int = 0
+
+    def __post_init__(self) -> None:
+        self.part_started = self.started
+
+    def start_part(self, part: str | None) -> None:
+        now = time.monotonic()
+        if self.part is not None:
+            self.seconds[self.part] = now - self.part_started
+        self.part = part
+        self.part_started = now
+
+    def line(self) -> str:
+        self.start_part(None)
+        seconds = self.seconds
+        return (f"style_proposals: file times open {seconds.get('open', 0):.1f} s, "
+                f"follow {seconds.get('follow', 0):.1f} s, withdrawal {seconds.get('withdrawal', 0):.1f} s, "
+                f"read {seconds.get('read', 0):.1f} s, write {seconds.get('write', 0):.1f} s "
+                f"({self.findings} findings in {self.decisions} decisions), "
+                f"refresh {seconds.get('refresh', 0):.1f} s, total {self.part_started - self.started:.1f} s")
+
+
 @dataclass(frozen=True)
 class WaiveWithAnswer:
     """The user declined the decision. Its words waive each finding that joins it."""
@@ -838,21 +868,27 @@ def file_decision(writer: DecisionWriter, key: DecisionKey, items: tuple[style_l
     return DecisionFiling(issue, action)
 
 
-def file_proposals(ledger: style_ledger.Ledger, proposals: Path, parent: str) -> FilingResult:
+def file_proposals(ledger: style_ledger.Ledger, proposals: Path, parent: str, *, times: FilingTimes | None = None) -> FilingResult:
+    if times is None:
+        times = FilingTimes(time.monotonic(), part=None)
     with ledger.on_demand_tip_facts(limit_trees=True):
-        return _file_proposals(ledger, proposals, parent)
+        return _file_proposals(ledger, proposals, parent, times)
 
 
-def _file_proposals(ledger: style_ledger.Ledger, proposals: Path, parent: str) -> FilingResult:
+def _file_proposals(ledger: style_ledger.Ledger, proposals: Path, parent: str, times: FilingTimes) -> FilingResult:
     from scripts.style.add_style import StandingStyleProduction
 
     writer = decision_writer(ledger, proposals, parent)
     # Filing never puts a site whose declaration moved or is gone in a decision. Its left lines wait for a person.
+    times.start_part("follow")
     follow = run_follow(writer, unfiled_and_filed(ledger), dry_run=False)
+    times.start_part(None)
     print(follow_totals(follow))
+    times.start_part("withdrawal")
     follow_skipped = follow.skipped
     del follow
     skipped = [*follow_skipped, *run_withdrawal(writer, dry_run=False)]
+    times.start_part("read")
     directories = workspace_directories(ledger)
     waiting = ledger.held_findings(style_ledger.UnfiledFindingsFromOpenTickets())
     for ticket, count in sorted(Counter(finding.ticket for finding in waiting).items()):
@@ -895,6 +931,7 @@ def _file_proposals(ledger: style_ledger.Ledger, proposals: Path, parent: str) -
     for line in sorted(waits):
         print(line)
     written: list[Path] = []
+    times.start_part("write")
     for key, items in sorted(batches.items()):
         issue = proposals / batch_name(key)
         try:
@@ -904,6 +941,8 @@ def _file_proposals(ledger: style_ledger.Ledger, proposals: Path, parent: str) -
                 print(f"waived {len(items)} findings in {issue}: declined: {action.words}")
             else:
                 written.append(issue)
+                times.decisions += 1
+                times.findings += len(items)
                 print(f"filed {issue}")
         except (style_ledger.LedgerError, Refusal) as error:
             skipped.append(issue)
@@ -911,6 +950,7 @@ def _file_proposals(ledger: style_ledger.Ledger, proposals: Path, parent: str) -
     # Also finish a refresh interrupted after all ledger moves reached disk.
     # Only an open decision can get new findings, so a closed one needs no repair.
     # An open decision filed before its rule was always approved leaves the user's list here, whatever its blob.
+    times.start_part("refresh")
     for decision in _open_store_issues(proposals, "style", owner=writer.owner):
         if decision.path not in skipped and is_decision(decision):
             try:
@@ -921,6 +961,7 @@ def _file_proposals(ledger: style_ledger.Ledger, proposals: Path, parent: str) -
             except (style_ledger.LedgerError, Refusal) as error:
                 skipped.append(decision.path)
                 print(skip_line(decision.path, error))
+    times.start_part(None)
     return FilingResult(tuple(written), tuple(skipped))
 
 
@@ -2086,6 +2127,7 @@ def run_follow(writer: DecisionWriter, findings: Iterable[style_ledger.HeldFindi
 
 
 def main(argv: list[str]) -> int:
+    started = time.monotonic()
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     filing = sub.add_parser("file")
@@ -2146,13 +2188,15 @@ def main(argv: list[str]) -> int:
         parser.error("unwaive --id requires a finding id")
     if args.command == "unwaive" and not args.by.strip():
         parser.error("unwaive --by requires a name")
+    times = FilingTimes(started) if args.command == "file" else None
     try:
         source = (style_ledger.preview_ledger(args.repo) if args.command in ("migrate", "reopen", "withdraw", "follow", "drop-duplicates")
                   and args.dry_run
                   else style_ledger.open_ledger(args.repo))
         with source as ledger:
-            if args.command == "file":
-                result = file_proposals(ledger, args.proposals.expanduser().resolve(), args.parent)
+            if times is not None:
+                proposals = args.proposals.expanduser().resolve()
+                result = file_proposals(ledger, proposals, args.parent, times=times)
                 if result.skipped:
                     print(f"style_proposals: skipped {len(result.skipped)} decisions", file=sys.stderr)
                     return 1
@@ -2218,6 +2262,9 @@ def main(argv: list[str]) -> int:
     except (ValueError, OSError) as error:
         print(f"style_proposals: {error}", file=sys.stderr)
         return 2
+    finally:
+        if times is not None:
+            print(times.line(), file=sys.stderr)
 
 
 class ProposalArguments(argparse.Namespace):
