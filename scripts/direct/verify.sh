@@ -257,6 +257,11 @@ verify_wait_owner_start() {
 }
 
 if [[ -n "${WAIT_RESUME:-}" ]]; then
+    # Record a stop before Verify restores the state and starts its helper.
+    resume_signal=""
+    trap 'resume_signal=${resume_signal:-INT}' INT
+    trap 'resume_signal=${resume_signal:-TERM}' TERM
+    trap 'resume_signal=${resume_signal:-HUP}' HUP
     resume_file=$WAIT_RESUME
     unset WAIT_RESUME
     if [[ ! -f "$resume_file" || ! -O "$resume_file" || -L "$resume_file" ]] || ! {
@@ -1925,7 +1930,9 @@ run() {
     if (( resume_coverage )); then
         finish_coverage_watch
         record_coverage_result "$status"
-        VERIFY_COVERAGE_TARGET="" VERIFY_COVERAGE_SOURCE_KEY="" VERIFY_COVERAGE_OWNS_WATCH=0
+        VERIFY_COVERAGE_TARGET=""
+        VERIFY_COVERAGE_SOURCE_KEY=$VERIFY_COVERAGE_PARENT_KEY
+        VERIFY_COVERAGE_OWNS_WATCH=$VERIFY_COVERAGE_PARENT_OWNS_WATCH
     fi
     finish_step_token "$held_before" "$status" || status=$?
     if [[ "${STEP_RECORD_ACTIVE:-0}" == 1 ]] && step_writes_tree "$@"; then
@@ -2136,6 +2143,9 @@ run_step() {
                     rm -f "$step_log"
                     if (( coverage_candidate )) && [[ "${LINT_MAC_FIX:-0}" == 0 ]] && needs_natedev_followup; then
                         local VERIFY_COVERAGE_TARGET=$BUILDLOG_TARGET
+                        # The formatted lint pass can own a watch across several steps.
+                        local VERIFY_COVERAGE_PARENT_KEY=${VERIFY_COVERAGE_SOURCE_KEY:-}
+                        local VERIFY_COVERAGE_PARENT_OWNS_WATCH=${VERIFY_COVERAGE_OWNS_WATCH:-0}
                         step_state local_noncompiling
                         PLACEMENT_EPISODE="" PLACEMENT_OUTCOME=""
                         status=0
@@ -4480,6 +4490,12 @@ continue_verify_wait() {
         verify_helper --start
     fi
     VERIFY_RESUMED=1
+    trap 'verify_interrupted 2' INT
+    trap 'verify_interrupted 15' TERM
+    trap 'verify_interrupted 1' HUP
+    if [[ "$end" != stopped\ * && -n "${resume_signal:-}" ]]; then
+        end="stopped $resume_signal"
+    fi
     if [[ "$end" == stopped\ * && "$VERIFY_WAIT_KIND" == token-* ]]; then
         token_wait_interrupted "${end#stopped }"
     fi
@@ -4497,9 +4513,6 @@ continue_verify_wait() {
     esac
     unset WAIT_HELD_FDS
     trap 'verify_exit "$?" "$BASH_COMMAND"' EXIT
-    trap 'verify_interrupted 2' INT
-    trap 'verify_interrupted 15' TERM
-    trap 'verify_interrupted 1' HUP
     VERIFY_WAIT_RESTORING=1
     run "${VERIFY_WAIT_COMMAND[@]}" || status=$?
     continuation=$VERIFY_STEP_CONTINUATION
@@ -4996,7 +5009,7 @@ wait_for_verify_placement_release() {
         "$BUILDLOG_CALL_ID" "$PLACEMENT_EPISODE" "${BUILD_TARGETS_POLL_S:-15}")
     release+=$'\n''VERIFY_EXIT_STDERR_FD=""'
     release+=$'\n''IFS= read -r -u "$3" _ || exit 2'
-    release+=$'\n''release_fd=$3; exec {release_fd}<&-'
+    release+=$'\n''eval "exec $3<&-"'
     release+=$'\n''wait_for_placement "$1" "$2"'
     PLACEMENT_CLIENT_ACTIVE=1
     [[ $- != *m* ]] || monitor=1
@@ -5148,7 +5161,9 @@ route_test() {
                 if [[ "${verify_can_handoff:-0}" == 1 ]]; then
                     VERIFY_WAIT_ROUTE=$(declare -p last_decline wait_reason wait_holder refresh_source)
                 fi
-                if [[ "$BASH_SUBSHELL" == 0 && "${verify_can_handoff:-0}" != 1 ]]; then stop_verify_helper; fi
+                if [[ "$BASH_SUBSHELL" == 0 && "${verify_can_handoff:-0}" != 1 && -n "${VERIFY_HELPER_PID:-}" ]]; then
+                    stop_verify_helper
+                fi
                 local release_status=0
                 wait_for_placement || release_status=$?
                 if [[ "$BASH_SUBSHELL" == 0 ]]; then verify_helper --start; fi
