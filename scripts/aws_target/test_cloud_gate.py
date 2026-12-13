@@ -4110,14 +4110,23 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         cloud_gate.save(controller, {})
         open_path = cast(Callable[..., object], Path.open)
         heartbeat = ledger.GateGuestRuntime(int(self.now), int(self.now) + 1)
-        recorded = False
+        checked_locks = threading.Event()
+        peers: list[Future[tuple[LockAvailability, LockAvailability]]] = []
+
+        def write_heartbeat() -> tuple[LockAvailability, LockAvailability]:
+            locks = (probe_existing_exclusive(staging / 'cost-ledger.lock'),
+                     probe_existing_exclusive(staging / ledger.LAUNCH_JOURNAL_LOCK))
+            checked_locks.set()
+            book.record_gate_runtime('other', 'i-other', heartbeat)
+            return locks
 
         def open_with_heartbeat(path: Path, mode: str = 'r', **options: object) -> object:
-            nonlocal recorded
-            if path == book.path and mode == 'rb' and not recorded:
-                recorded = True
+            if path == book.path and mode == 'rb' and not peers:
                 self.assertEqual(self.fake.terminated_instances, {'i-' + attempt})
-                book.record_gate_runtime('other', 'i-other', heartbeat)
+                peer = writers.submit(write_heartbeat)
+                peers.append(peer)
+                self.assertTrue(checked_locks.wait(TEST_HANG_GUARD_SECS))
+                self.assertFalse(peer.done())
             return open_path(path, mode, **options)
 
         def close_with_heartbeat(*args: object, **kwargs: object) -> None:
@@ -4127,15 +4136,17 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         close = cast(Callable[..., None], book.resolve_gate)
         arguments = ['cloud_gate', '--cleanup', str(self.folder), '--directory', str(staging),
                      '--sidecar', str(sidecar), '--settings', str(self.settings)]
-        with (mock.patch.dict(os.environ, {process_stop.GATE_CONTROLLER_ENV: str(controller), 'INVOCATION_ID': invocation}),
+        with (ThreadPoolExecutor(max_workers=1) as writers,
+              mock.patch.dict(os.environ, {process_stop.GATE_CONTROLLER_ENV: str(controller), 'INVOCATION_ID': invocation}),
               mock.patch.object(sys, 'argv', arguments), mock.patch.object(cloud_gate, 'AwsCli', return_value=api),
               mock.patch.object(cloud_gate, 'GateWorker', return_value=worker),
               mock.patch.object(book, 'resolve_gate', side_effect=close_with_heartbeat) as resolve):
             self.assertEqual(cloud_gate.main(), 0)
+            self.assertEqual(controller.with_suffix('.clean').read_text(), invocation + '\n')
+            peer, = peers
+            self.assertEqual(peer.result(timeout=TEST_HANG_GUARD_SECS), (LockAvailability.HELD, LockAvailability.HELD))
 
         resolve.assert_called_once()
-        self.assertTrue(recorded)
-        self.assertEqual(controller.with_suffix('.clean').read_text(), invocation + '\n')
         bookings = {row.attempt: row for row in book.read_snapshot().gate_reservations}
         self.assertEqual(bookings[attempt].state, ledger.GateTerminated(int(self.now), 'i-' + attempt))
         self.assertEqual(bookings['other'].instance_last_seen_at, heartbeat.last_seen_at)
