@@ -21,8 +21,9 @@ from types import SimpleNamespace
 from typing import Self, cast, override
 from unittest.mock import ANY, MagicMock, call, patch
 
-from scripts.lib.signal_test_support import install_signal_pid_guard
+from scripts.accounts.home_test_support import scratch_accounts_config
 from scripts.lib import conf
+from scripts.lib.signal_test_support import install_signal_pid_guard
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.whoami.note_file import note_name
 
@@ -2281,6 +2282,52 @@ class AgentNotesTests(unittest.TestCase):
         self.assertEqual(records, [recent, {
             "account": "claude1", "at": "2026-10-05T19:45:00+00:00", "remaining": 60,
         }])
+
+    def test_readings_writer_rebuilds_page_history_with_boundary_readings(self) -> None:
+        from scripts.whoami import run_out
+
+        config = self.enterContext(scratch_accounts_config())
+        _ = write_config_fixture(config / "accounts.conf", "rate.lookback_minutes=120\nrate.last_rise_reach_minutes=180\n")
+        now = self.now
+        path = self.root / "readings.jsonl"
+        reset = (now + timedelta(days=1)).isoformat()
+        old: list[agent_notes.StoredReading] = [
+            {"account": label, "at": (now - timedelta(minutes=age)).isoformat(), "remaining": left,
+             "fable_remaining": left, "fable_reset": reset}
+            for label, age, left in (("claude1", 600, 80), ("claude1", 450, 60), ("claude1", 260, 60),
+                                     ("claude1", 250, 60), ("claude1", 15, 60), ("claude2", 260, 90),
+                                     ("claude2", 247, 89), ("claude2", 236, 88), ("claude2", 123, 87))
+        ]
+        _ = path.write_text("".join(json.dumps(row) + "\n" for row in reversed(old)), encoding="utf-8")
+        cutoff = now - timedelta(minutes=255)
+        recent: list[agent_notes.StoredReading] = [{"account": "codex1", "at": now.isoformat(),
+                                                     "remaining": 0, "credits": 950}]
+        agent_notes.append_readings(recent, now)
+
+        page = run_out.read_page_history(path, cutoff)
+        full = run_out.read_account_history(path)
+        current = run_out.Reading(now, 40)
+        self.assertEqual(run_out.estimated_weekly_left(page.weekly["claude1"], current, 0.02, now), 59.85)
+        self.assertEqual([value.reading for value in page.fable["claude1"]], page.weekly["claude1"])
+        self.assertLess(len(page.weekly["claude1"]), len(full.weekly["claude1"]))
+        arrival = run_out.RoleArrival("units", note_file.NumberedAccountLabel("claude", 2),
+                                      note_file.NumberedAccountLabel("claude", 1), now - timedelta(minutes=119))
+        def source_rate(history: run_out.AccountReadingHistory) -> run_out.PageUsageRate:
+            return run_out.page_usage_rate("claude1", run_out.WeeklyReadingUnavailable(), now,
+                lookback=timedelta(hours=2), last_rise_reach=timedelta(hours=3), histories=history.weekly,
+                current_reset=note_file.NoResetKnown(), arrivals=(arrival,))
+
+        rate = source_rate(full)
+        self.assertIsInstance(rate, run_out.LastKnownRate)
+        self.assertEqual(source_rate(page), rate)
+        self.assertEqual(page.credits["codex1"], [run_out.CreditReading(now, 950)])
+        self.assertEqual(run_out.read_page_history(path, cutoff - timedelta(seconds=1)).weekly, {})
+
+        path.with_suffix(".page-history-v1").unlink()
+        next_at = now + timedelta(minutes=1)
+        agent_notes.append_readings([{"account": "claude1", "at": next_at.isoformat(), "remaining": 59}], next_at)
+        rebuilt = run_out.read_page_history(path, cutoff + timedelta(minutes=1))
+        self.assertEqual(rebuilt.weekly["claude1"][-1], run_out.Reading(next_at, 41))
 
     def test_unwritable_log_reports_once_and_keeps_note_write(self):
         checked = datetime(2026, 10, 5, 19, 45, tzinfo=timezone.utc)
