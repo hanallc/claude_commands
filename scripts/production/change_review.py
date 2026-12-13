@@ -53,7 +53,7 @@ from enum import Enum, StrEnum
 from functools import cache, cached_property, lru_cache
 from hashlib import sha256
 from importlib import import_module
-from itertools import combinations
+from itertools import accumulate, combinations
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, Protocol, TypedDict, TypeVar, cast
@@ -2389,11 +2389,11 @@ def _bind_written_items(path: Path, text: str, rows: list[str], production: Path
     return _PublishedItemBindings([linked.get(row_id(row), row) for row in rows], not errors, warnings)
 
 
-def image_path(identity: str) -> str:
+def image_path(identity: str, *, root: Path | None = None) -> str:
     """Return the public path of a change row's image, or an empty string."""
     if not identity:
         return ""
-    return image_store.change_image(change_routing.review_root(), identity)
+    return image_store.change_image(change_routing.review_root() if root is None else root, identity)
 
 
 def _require_row_image(identity: str, row: str) -> None:
@@ -5364,6 +5364,7 @@ class ReviewedRowRange(NamedTuple):
 class ReviewedRanges(NamedTuple):
     prefix_end: int
     rows: tuple[ReviewedRowRange, ...]
+    pending: tuple[ReviewedRowRange, ...]
 
 
 ALL_REVIEW_ROWS: frozenset[str] = frozenset()
@@ -5371,7 +5372,7 @@ ALL_REVIEW_ROWS: frozenset[str] = frozenset()
 
 def _reviewed_ranges_path(path: Path) -> Path:
     name = sha256(os.fsencode(path.resolve())).hexdigest()
-    return record_store.state_root() / 'counts' / 'change-review-ranges-v1' / f'{name}.json'
+    return record_store.state_root() / 'counts' / 'change-review-ranges-v2' / f'{name}.json'
 
 
 class ReviewedIndexStatus(Enum):
@@ -5438,9 +5439,9 @@ def _saved_reviewed_ranges(path: Path, stamp: record_store.FileStamp) -> Reviewe
     if not isinstance(saved, list):
         return ReviewedIndexStatus.INVALID
     index = cast(list[object], saved)
-    if len(index) != 3:
+    if len(index) != 4:
         return ReviewedIndexStatus.INVALID
-    recorded, prefix_end, rows = index
+    recorded, prefix_end, rows, pending = index
     size = stamp[3]
     if not isinstance(recorded, list):
         return ReviewedIndexStatus.INVALID
@@ -5451,10 +5452,17 @@ def _saved_reviewed_ranges(path: Path, stamp: record_store.FileStamp) -> Reviewe
         return ReviewedIndexStatus.STALE
     if not isinstance(prefix_end, int) or not 0 <= prefix_end <= size:
         return ReviewedIndexStatus.INVALID
+    reviewed_ranges = _read_row_ranges(rows, prefix_end, size)
+    pending_ranges = _read_row_ranges(pending, 0, prefix_end)
+    if isinstance(reviewed_ranges, ReviewedIndexStatus) or isinstance(pending_ranges, ReviewedIndexStatus):
+        return ReviewedIndexStatus.INVALID
+    return ReviewedRanges(prefix_end, reviewed_ranges, pending_ranges)
+
+
+def _read_row_ranges(rows: object, previous: int, size: int) -> tuple[ReviewedRowRange, ...] | ReviewedIndexStatus:
     if not isinstance(rows, list):
         return ReviewedIndexStatus.INVALID
     result: list[ReviewedRowRange] = []
-    previous = prefix_end
     for row in cast(list[object], rows):
         if not isinstance(row, list):
             return ReviewedIndexStatus.INVALID
@@ -5467,34 +5475,41 @@ def _saved_reviewed_ranges(path: Path, stamp: record_store.FileStamp) -> Reviewe
             return ReviewedIndexStatus.INVALID
         result.append(ReviewedRowRange(first, end, identity, active))
         previous = end
-    return ReviewedRanges(prefix_end, tuple(result))
+    return tuple(result)
 
 
 def _index_reviewed_ranges(path: Path, data: bytes, stamp: record_store.FileStamp) -> ReviewedRanges:
     """Index row positions without storing the row contents."""
     raw = data.splitlines(keepends=True)
     lines = [line.decode('utf-8') for line in raw]
-    if not any(line.strip() == REVIEWED for line in lines):
-        return ReviewedRanges(len(data), ())
-    columns, first, end = _table(path, lines, REVIEWED)
-    prefix_end = sum(map(len, raw[:first]))
-    offset = prefix_end
-    result: list[ReviewedRowRange] = []
-    verdict = columns.index('Verdict') if 'Verdict' in columns else len(columns)
-    for line, encoded in zip(lines[first:end], raw[first:end], strict=True):
-        cells = _table_cells(line, columns)
-        identity = _plain(cells[0]) if len(cells) == len(columns) else ''
-        has_verdict = verdict < len(cells) and bool(_plain(cells[verdict]))
-        active = not identity or not has_verdict
-        result.append(ReviewedRowRange(offset, offset + len(encoded), identity, active))
-        offset += len(encoded)
-    ranges = ReviewedRanges(prefix_end, tuple(result))
+    offsets = list(accumulate(map(len, raw), initial=0))
+    prefix_end = len(data)
+    reviewed: tuple[ReviewedRowRange, ...] = ()
+    if any(line.strip() == REVIEWED for line in lines):
+        columns, first, end = _table(path, lines, REVIEWED)
+        prefix_end = offsets[first]
+        reviewed = _table_row_ranges(lines, offsets, columns, first, end)
+    columns, first, end = _table(path, lines, SECTION)
+    pending = _table_row_ranges(lines, offsets, columns, first, end) if offsets[end] <= prefix_end else ()
+    ranges = ReviewedRanges(prefix_end, reviewed, pending)
     if stamp[3] == len(data) and record_store.file_stamp(path) == stamp:
         try:
             write_bytes_atomic(_reviewed_ranges_path(path), json.dumps((stamp, *ranges)).encode(), mode=0o600)
         except OSError:
             pass
     return ranges
+
+
+def _table_row_ranges(lines: list[str], offsets: list[int], columns: list[str],
+                      first: int, end: int) -> tuple[ReviewedRowRange, ...]:
+    result: list[ReviewedRowRange] = []
+    verdict = columns.index('Verdict') if 'Verdict' in columns else len(columns)
+    for index in range(first, end):
+        cells = _table_cells(lines[index], columns)
+        identity = _plain(cells[0]) if len(cells) == len(columns) else ''
+        has_verdict = verdict < len(cells) and bool(_plain(cells[verdict]))
+        result.append(ReviewedRowRange(offsets[index], offsets[index + 1], identity, not identity or not has_verdict))
+    return tuple(result)
 
 
 def _listed_review_text(path: Path, *, include_reviewed: bool, selected_rows: frozenset[str]) -> str:
@@ -5517,7 +5532,14 @@ def _listed_review_text(path: Path, *, include_reviewed: bool, selected_rows: fr
             if isinstance(saved.ranges, Exception):
                 raise saved.ranges
             ranges = saved.ranges
-        parts = [source.read(ranges.prefix_end)]
+        parts: list[bytes] = []
+        offset = 0
+        if selected_rows:
+            for row in ranges.pending:
+                if row.identity and row.identity not in selected_rows:
+                    parts.append(source.read(row.first - offset))
+                    offset = source.seek(row.end)
+        parts.append(source.read(ranges.prefix_end - offset))
         for row in ranges.rows:
             if _include_reviewed_range(row, include_reviewed, selected_rows):
                 _ = source.seek(row.first)

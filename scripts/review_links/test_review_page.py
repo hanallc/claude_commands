@@ -4146,6 +4146,32 @@ function installCardTransport(view){
         self.assertIn(b'1 review for you', reviewed)
         self.assertEqual(reviewed, from_disk.partition(marker)[2].partition(b'</div>')[0])
 
+    def test_snapshot_uses_the_list_projection_and_reads_a_stale_row(self) -> None:
+        keeper, identity, key, _, _ = self.linked_question_copies()
+        path = the_list.folder(keeper) / f'{identity}.md'
+        original_open = Path.open
+        reads: list[Path] = []
+
+        def open_file(source: Path, mode: str = 'r', buffering: int = -1, encoding: str | None = None,
+                      errors: str | None = None, newline: str | None = None) -> TextIO | BinaryIO:
+            if source == path:
+                reads.append(source)
+            return cast(TextIO | BinaryIO, original_open(source, mode, buffering, encoding, errors, newline))
+
+        with patch.object(Path, 'open', open_file):
+            snapshot = review_page.build_snapshot(self.root)
+        self.assertIn(key, snapshot.list_detail_records)
+        self.assertIn(path, snapshot.source_stamps)
+        self.assertEqual(reads, [])
+
+        content = path.read_text()
+        _ = path.write_text(content.replace('Follow up on the question', 'Check the current question', 1))
+        with patch.object(Path, 'open', open_file):
+            snapshot = review_page.build_snapshot(self.root)
+        self.assertEqual(reads, [path])
+        self.assertIn(key, snapshot.list_detail_records)
+        self.assertEqual(snapshot.item_targets[int(identity[1:])].title, 'Check the current question')
+
     def test_snapshot_reuses_question_history_for_a_linked_done_copy(self) -> None:
         _, _, key, current, archive = self.linked_question_copies()
         update_registration.write_question_record(replace(current, status='closed'))
@@ -5351,9 +5377,17 @@ function installCardTransport(view){
                         self.assertLess(measured[listing] - prepared_reads[listing], listing.stat().st_size // 2)
             finally:
                 cache.close()
+            before, heading, history = listing.read_text().partition(change_review.REVIEWED)
+            pending_columns = next(line for line in before.splitlines() if line.startswith('| # |'))
+            pending_fields = pending_columns.strip('|').split('|')
+            unrelated = {'#': 'C2000', 'Change': padding}
+            pending_row = '| ' + ' | '.join(unrelated.get(column.strip(), '') for column in pending_fields) + ' |'
+            refresh_listing(listing, f'{before.rstrip()}\n{pending_row}\n\n{heading}{history}')
+            measured[listing] = 0
             linked = review_page.read_linked_changes(self.root, {'page-owner/C1001'}, snapshot.members, zone=snapshot.zone)
             self.assertEqual(linked['page-owner/C1001'].state, review_items.ReviewState.DONE)
             self.assertTrue(linked['page-owner/C1001'].title.startswith('Earlier '))
+            self.assertLess(measured[listing], len(pending_row.encode()) // 2)
 
         def replace_failed_source(root: Path, prepared: review_page.PreparedReviewQuestions) -> review_page.ReviewSnapshot:
             if listing.read_bytes() == b'\xff':
