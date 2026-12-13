@@ -1711,6 +1711,10 @@ def _publish_review_files(updates: Mapping[Path, bytes | None], source: Path) ->
                     f"{error}. Could not restore the review state. " + " ".join(failures)) from error
             raise
 
+        finally:
+            if list_writes := tuple(path for path in changed if path.parent.name == "list" and path.suffix == ".md"):
+                _list_items_api().publish_list_replacements(list_writes)
+
 
 def _join_paths(folder: Path, old: str, new: str) -> tuple[Path, Path]:
     try:
@@ -3688,6 +3692,8 @@ class _ListItemsAPI(Protocol):
                                    ) -> investigation.ListDestination | investigation.NoListDestination: ...
 
     def apply_linked_change_fault(self, keeper: staff.StaffId, identity: str, key: str, attempt: str, words: str) -> None: ...
+
+    def publish_list_replacements(self, paths: Iterable[Path]) -> None: ...
 
     def remap_change_item_keys(self, names: change_routing.ListRowRemap,
                                original_keys: Mapping[str, str],

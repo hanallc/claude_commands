@@ -220,7 +220,7 @@ def file_change_work(page: change_page.ReviewPage, row: dict[str, str],
         raise OSError(f'Cannot file {key} on the List: {error}') from error
 
 
-def linked_change_target(keeper: staff.StaffId, item: the_list.ListItem,
+def linked_change_target(keeper: staff.StaffId, item: the_list.ListItem | the_list.ListSummary,
                          change: review_items.ReviewItem) -> change_page.LinkedChange | None:
     source = change.source
     if (not isinstance(source, review_items.ChangeSource) or change.key not in item.reviews
@@ -1250,7 +1250,7 @@ def save_delivery(page: change_page.ReviewMessagePage | change_page.UserQuestion
         except BaseException:
             _ = status.request_attempts.pop(attempt, None)
             if studio:
-                status.path(page, row).unlink(missing_ok=True)
+                status.discard_studio_delivery(page, row)
             status.write_slots(previous_page, source.rows[0], previous_slots)
             raise
         page = replace(page,saved={**page.saved,'saved':True})

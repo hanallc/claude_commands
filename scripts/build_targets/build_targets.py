@@ -50,6 +50,7 @@ CONFIGURED_PROVIDER_SETTINGS = ConfiguredProviderSettings()
 
 
 if TYPE_CHECKING:
+    from scripts.build_targets import mac_linux
     from scripts.mac_test import offload
     from scripts.build_hold import build_hold
     from scripts.build_queue.placement import SubmittingSession
@@ -216,6 +217,7 @@ from scripts.build_targets.target_config import (
     SshTarget,
     WRITES_TREE,
     StepRoute,
+    is_gate_guest,
     local_target,
     read_targets,
 )
@@ -329,7 +331,7 @@ class GuestSlotStatusReader(Protocol):
     def saved_guest_slots(self, directory: Path) -> tuple[tuple[float, str], ...]: ...
 
 
-def guest_slot_status(state: TargetState,
+def guest_slot_status(name: str, state: TargetState,
                       labels: Mapping[RunningJob | Held | KeptClaim, roster.UnitLabels]) -> str:
     """Show the guest slot from the queue state, even when its claim file is gone."""
     from scripts.build_targets.targets import Free, StateUnreadable, Unreachable
@@ -342,15 +344,17 @@ def guest_slot_status(state: TargetState,
         return ""
     except (OSError, ValueError) as error:
         if isinstance(state, Free):
-            return format_state("mac-linux", StateUnreadable(str(error)))
+            return format_state(name, StateUnreadable(str(error)))
         return ""
     if not slots:
         return ""
-    line = "mac-linux: busy"
-    for started_at, name in sorted(slots):
-        line += f" · {display_field(name)} since {local_time(datetime.fromtimestamp(started_at, timezone.utc))}"
+    name = display_field(name)
+    line = f"{name}: busy"
+    for started_at, job in sorted(slots):
+        line += f" · {display_field(job)} since {local_time(datetime.fromtimestamp(started_at, timezone.utc))}"
     if isinstance(state, (Unreachable, StateUnreadable)):
-        return f"{line} · {format_state('mac-linux', state).removeprefix('mac-linux: ')}"
+        detail = format_state(name, state).removeprefix(f"{name}: ")
+        return f"{line} · {detail}"
     return line + kept_claims_suffix(state.kept_claims, labels)
 
 
@@ -368,7 +372,7 @@ def command_status(probe: bool = False) -> int:
     except ConfigError as error:
         print(f"build targets: {error}", file=sys.stderr)
         return 2
-    states: list[tuple[str, TargetState]] = []
+    states: list[tuple[LocalTarget | SshTarget, TargetState]] = []
     holders: dict[RunningJob | Held | KeptClaim, str] = {}
     for target in targets:
         state = (
@@ -376,7 +380,7 @@ def command_status(probe: bool = False) -> int:
             if probe and isinstance(target, SshTarget)
             else target_state(target)
         )
-        states.append((target.name, state))
+        states.append((target, state))
         jobs = ((*state.jobs, *state.kept_claims) if isinstance(state, Running) else state.kept_claims
                 if isinstance(state, Free) else (state, *state.kept_claims) if isinstance(state, Held) else ())
         for job in jobs:
@@ -391,8 +395,9 @@ def command_status(probe: bool = False) -> int:
     alert = mac_idle.view_alert_line(time.time(), zone)
     if alert is not None:
         print(f"\033[1;31m{alert}\033[0m" if sys.stdout.isatty() else alert)
-    for name, state in states:
-        guest = guest_slot_status(state, labels) if name == "mac-linux" and not isinstance(state, Held) else ""
+    for target, state in states:
+        name = target.name
+        guest = guest_slot_status(name, state, labels) if not isinstance(state, Held) and is_gate_guest(target) else ""
         if guest:
             print(guest)
             continue
@@ -549,7 +554,7 @@ def fixed_remote_candidates(
     from scripts.build_targets import target_config
     from scripts.mac_test import eligibility
 
-    if target.name == eligibility.MAC_LINUX_TARGET:
+    if target_config.is_gate_guest(target):
         return (fixed_mac_linux_candidate(target, settings, repo_root, kind, command, rule),)
 
     provider: Literal["mac", "ssh"] = "mac" if target.platform == "macos" else "ssh"
@@ -605,6 +610,21 @@ def fixed_remote_candidates(
     return (placement.PlacementCandidate(destination, policy, settings),)
 
 
+def read_gate_guest_settings(target: SshTarget, registry: conf.ConfigRead) -> mac_linux.GuestSettings:
+    """Validate the guest settings for the selected registration."""
+    from scripts.build_targets import mac_linux, target_config
+
+    settings = conf.read(target.settings)
+    identity = mac_linux.read_ssh_identity(settings)
+    jobs = settings.value("test.jobs", int, recover_invalid=False)
+    limit = settings.value("run.time_limit_seconds", int, recover_invalid=False)
+    proof_wait = target_config.unreachable_wait_seconds(registry)
+    connect_attempt_limit = settings.whole("ssh.connect_attempts")
+    if jobs < 1 or limit < 1:
+        raise mac_linux.GuestUnavailable("test.jobs and run.time_limit_seconds must be positive")
+    return mac_linux.GuestSettings(identity.ssh_hops, identity.account, jobs, limit, proof_wait, connect_attempt_limit)
+
+
 def fixed_mac_linux_candidate(target: SshTarget, settings: ProviderSettings, repo_root: Path, kind: CommandKind,
                                command: tuple[str, ...], rule: AnyTarget | NatedevOnly
                                ) -> placement.PlacementCandidate:
@@ -623,12 +643,12 @@ def fixed_mac_linux_candidate(target: SshTarget, settings: ProviderSettings, rep
         policy = placement.FixedExclusion("command")
     else:
         # Only an accepted guest step reads the guest settings.
-        from scripts.build_targets import mac_linux
+        from scripts.build_targets import mac_linux, target_config
         from scripts.lib import build_folders
 
         try:
             if build_folders.repo_word(repo_root) == "claude":
-                host = mac_linux.read_settings(conf.read("build_targets")).ssh_hops[1]
+                host = read_gate_guest_settings(target, target_config.read_registry()).ssh_hops[1]
                 policy = placement.AllowedHost()
             else:
                 policy = placement.FixedExclusion("repo")
@@ -936,7 +956,7 @@ def command_probe_backoff(name: str, *, probe: bool) -> int:
         return 1
     target = target_config.configured_ssh_target(name)
     if target.platform == "linux":
-        if target.name != eligibility.MAC_LINUX_TARGET:
+        if not target_config.is_gate_guest(target):
             print(eligibility.LINUX_SSH_OFFLOAD_REFUSED, file=sys.stderr)
         return 1
     config = ssh_target_config(target)
@@ -1152,8 +1172,9 @@ def ssh_target_config(target: SshTarget) -> eligibility.OffloadConfig | Excluded
     """Read execution settings for a registered SSH target."""
     from scripts.mac_test import eligibility
     from scripts.aws_target import hana_placement
+    from scripts.build_targets import target_config
 
-    if target.name == eligibility.MAC_LINUX_TARGET:
+    if target_config.is_gate_guest(target):
         return ExcludedTarget(target, 'The Mac Linux guest requires an exact queue assignment')
     if isinstance(hana_placement.read_execution_transport(target), HanaGpuNextestTransport):
         return ExcludedTarget(target, 'Hana requires an exact queue assignment')
@@ -1366,7 +1387,7 @@ def reserve_assigned(args: CliArguments) -> int:
     assignment = saved.assignment
     target = target_config.configured_ssh_target(assignment.destination.target)
     transport = target_config.read_execution_transport(target)
-    if (target.platform == "linux" and target.name != eligibility.MAC_LINUX_TARGET
+    if (target.platform == "linux" and not target_config.is_gate_guest(target)
             and isinstance(transport, SshCommandTransport)):
         print(eligibility.LINUX_SSH_OFFLOAD_REFUSED, file=sys.stderr)
         return 1

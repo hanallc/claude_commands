@@ -762,22 +762,54 @@ class HeldReservation:
     status: int = 1
 
 
+# A process that execs scripts/lib/wait.sh keeps its grants: the queue knows the holder by pid and start time.
+# This variable carries each grant with a resume key, and the resumed process adopts it instead of a new request.
+HELD_GRANTS_ENV = "WAIT_HELD_GRANTS"
+_held_grants: dict[str, wire.Admitted] = {}
+_inherited_grants: dict[str, wire.Admitted] | None = None
+
+
+def held_grants_value() -> str:
+    """Name each grant held with a resume key for HELD_GRANTS_ENV."""
+    return "\n".join(f"{key}\t{wire.encode_reply(grant)}" for key, grant in sorted(_held_grants.items()))
+
+
+def _inherited_grant(key: str) -> wire.Admitted | None:
+    global _inherited_grants
+    if _inherited_grants is None:
+        _inherited_grants = {}
+        for line in os.environ.get(HELD_GRANTS_ENV, "").splitlines():
+            name, _, text = line.partition("\t")
+            grant = wire.parse_reply(text)
+            if not isinstance(grant, wire.Admitted):
+                raise QueuePlaceRefused(f"{HELD_GRANTS_ENV}: {name} is not an admission grant")
+            _inherited_grants[name] = grant
+    return _inherited_grants.pop(key, None)
+
+
 @contextmanager
 def held_reservation(request: QueueRequest, *,
-                     before_check: Callable[[], None] = no_hold_wait) -> Generator[HeldReservation]:
-    """Wait for admission, then release the grant with the holder's status."""
-    # service_admit sets the service estimate timing on the output.
+                     before_check: Callable[[], None] = no_hold_wait,
+                     resume_key: str = "") -> Generator[HeldReservation]:
+    """Wait for admission, then release the grant with the holder's status.
+
+    With a resume_key, a grant that this process held before it execed wait.sh is used again."""
     output = admission_client.WaitOutput()
-    reply = request_place(request, output, before_check=before_check)
+    inherited = _inherited_grant(resume_key) if resume_key else None
+    # service_admit sets the service estimate timing on the output.
+    reply = inherited if inherited is not None else request_place(request, output, before_check=before_check)
     if isinstance(reply, wire.Refused):
         raise QueuePlaceRefused(reply.reason)
     if not isinstance(reply, wire.Admitted):
         raise QueuePlaceRefused("left the admission queue")
     held = HeldReservation(reply)
+    if resume_key:
+        _held_grants[resume_key] = reply
     try:
         output.finished()
         yield held
     finally:
+        _ = _held_grants.pop(resume_key, None)
         _ = release_place(reply.reservation, held.status, reply.cleanup_timing)
 
 

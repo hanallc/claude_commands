@@ -280,7 +280,7 @@ sys.meta_path.insert(0, NoRepositoryModules())
                 if edited:
                     self.write(self.main / "subject.txt", "remote local edit\n")
                 result = subprocess.run([sys.executable, "-I", "-c",
-                                         isolation + gate.PROMOTION_TRACKED_CHECK, self.checkpoint],
+                                         isolation + gate.promotion_tracked_check(), self.checkpoint],
                                         cwd=empty, env=environment, text=True,
                                         capture_output=True, timeout=10)
                 self.assertEqual(result.returncode, int(edited), result.stdout + result.stderr)

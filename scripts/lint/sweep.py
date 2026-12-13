@@ -14,6 +14,8 @@ Use --target-dir to assess one named folder.
 Use --floor-only to omit workspace assessment.
 Use --dry-run to print the assessment without writing a list.
 Use rebuilds --days N to report cold rebuild costs from the recorded history.
+Use hand-check <path> before a removal by hand: exit 0 lets the path go, exit 1 prints why it stays.
+A kept target folder also lists its parts that no later build reads; hand-check each part before its removal.
 """
 
 from __future__ import annotations
@@ -69,7 +71,7 @@ from scripts.message import send_budget, send_result, session_send
 from scripts.message.session_send import session_send_argv
 from scripts.lib import file_lock, process_group
 from scripts.lib.file_lock import PROC_LOCKS as PROC_LOCKS
-from scripts.lib import build_folders, conf, finished_output, git_files, removal_guard
+from scripts.lib import build_folders, conf, finished_output, git_files, removal_guard, target_leftovers
 from scripts.production import duty_alert, staff
 from scripts.worktree import finished_worktrees, worktree_records, worktrees
 from scripts.lib.display_text import display_field
@@ -3313,6 +3315,7 @@ def send_phone_push(phone: RenderedPush, *,
 
 def send_floor_alert(message: str, *,
     repeat: CrossingSendKey | NoCrossingSend = NO_CROSSING_SEND,
+    duty: staff.Duty = staff.Duty.DISK_FLOOR_ALERTS,
     lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
 ) -> FloorChannelOutcome:
     """Send the disk floor alert and return its channel outcome."""
@@ -3325,7 +3328,7 @@ def send_floor_alert(message: str, *,
     if isinstance(filesystem, FilesystemFloor) and not filesystem.root_device:
         message = f"Filesystem {filesystem.key} at {filesystem.probe_path}:\n{message}"
     try:
-        recipient = duty_alert.recipient(staff.Duty.DISK_FLOOR_ALERTS)
+        recipient = duty_alert.recipient(duty)
     except (OSError, ValueError) as error:
         print(f"lint sweep: cannot route the disk floor alert: {error}", file=sys.stderr)
         return FloorChannelOutcome.FAILED
@@ -4311,6 +4314,13 @@ class SearchedFloorTargets(tuple[str, ...]):
     """The filtered target search result, including a completed search with no targets."""
 
 
+class FloorPass(Enum):
+    """A cleanup pass can remove output. A check pass only measures free space and alerts."""
+
+    CLEANUP = "cleanup"
+    CHECK = "check"
+
+
 @dataclass(frozen=True)
 class FloorOutcome:
     assessment: tmp_sweep.SweepAssessment
@@ -4321,6 +4331,7 @@ class FloorOutcome:
     protected: tuple[tuple[str, int], ...] = ()
     held_targets: tuple[str, ...] = ()
     targets: SearchedFloorTargets | FloorTargetsNotSearched = FloorTargetsNotSearched()
+    floor_pass: FloorPass = FloorPass.CLEANUP
 
     @property
     def status(self) -> int:
@@ -4731,6 +4742,7 @@ def notify_floor_problem(outcome: FloorOutcome | tmp_sweep.SweepAssessment, *, l
     held_targets = outcome.held_targets if isinstance(outcome, FloorOutcome) else ()
     targets = outcome.targets if isinstance(outcome, FloorOutcome) else FloorTargetsNotSearched()
     removed = outcome.removed if isinstance(outcome, FloorOutcome) else 0
+    floor_pass = outcome.floor_pass if isinstance(outcome, FloorOutcome) else FloorPass.CLEANUP
     filesystem = FLOOR_FILESYSTEM.get()
     root_scope = scope is FloorFailureScope.FILESYSTEM and (
         not isinstance(filesystem, FilesystemFloor) or filesystem.root_device)
@@ -4788,7 +4800,9 @@ def notify_floor_problem(outcome: FloorOutcome | tmp_sweep.SweepAssessment, *, l
                            and crossing.natedev is CrossingReceipt.PENDING)
         phone_due = (crossing_ready and free < phone_floor and isinstance(crossing, OpenPhoneCrossing)
                      and crossing.phone is CrossingReceipt.PENDING and not assessment.status)
-        phone_pending = phone_due and disk_floor_channels() is FloorAlertChannels.NATEDEV_AND_PHONE
+        # A check pass alerts only the machine-outage duty. The phone push stays with the cleanup pass.
+        phone_pending = (phone_due and floor_pass is FloorPass.CLEANUP
+                         and disk_floor_channels() is FloorAlertChannels.NATEDEV_AND_PHONE)
         crossing_pending = natedev_pending or phone_pending
         pending_failure = isinstance(failure, FailurePending)
         if not crossing_pending and not pending_failure:
@@ -4810,7 +4824,8 @@ def notify_floor_problem(outcome: FloorOutcome | tmp_sweep.SweepAssessment, *, l
                 lines.extend([
                     f"Free disk space fell below the {gib(phone_floor)} alert line. {gib(free)} remains."
                     + (" This is the Mac disk." if machine is FloorMachine.MAC else ""),
-                    f"Cleanup removed {gib(removed)}." if removed else "The cleanup run freed nothing.",
+                    *([] if floor_pass is FloorPass.CHECK else
+                      [f"Cleanup removed {gib(removed)}." if removed else "The cleanup run freed nothing."]),
                     *folder_choice_lines(choices, shortfall, folder_count=folder_count),
                 ])
             if isinstance(failure, FailurePending):
@@ -4848,7 +4863,8 @@ def notify_floor_problem(outcome: FloorOutcome | tmp_sweep.SweepAssessment, *, l
                           if identity_saved else CrossingSendKey(UNSAVED_CROSSING_KEY,
                                                                  lint_settings.number("sweep_alert_interval_seconds") / 60))
             allowed = switch.allowed(SWEEP_FAILURE_ALERT if pending_failure else DISK_FLOOR_ALERT)
-            delivery = (send_floor_alert(message, repeat=repeat, lint_settings=lint_settings) if allowed
+            duty = staff.Duty.MACHINE_OUTAGE_ALERTS if floor_pass is FloorPass.CHECK else staff.Duty.DISK_FLOOR_ALERTS
+            delivery = (send_floor_alert(message, repeat=repeat, duty=duty, lint_settings=lint_settings) if allowed
                         else FloorChannelOutcome.SWITCHED_OFF)
             save_delivery(FloorAlertDelivery(delivery, FloorChannelOutcome.NOT_ATTEMPTED))
         if phone_pending and identity_saved and isinstance(crossing, OpenPhoneCrossing):
@@ -4899,6 +4915,21 @@ def notify_floor_problem(outcome: FloorOutcome | tmp_sweep.SweepAssessment, *, l
             record_lock.close()
         except OSError as error:
             print(f"lint sweep: cannot close the notification record: {error}", file=sys.stderr)
+
+
+def check_floor(*, lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> None:
+    """Alert the machine-outage duty when the home disk falls below the alert line. This check removes nothing.
+
+    The check uses the floor pass crossing record: one duty notice per low-disk episode, and no phone push.
+    No job runs the floor pass now: removal waits for nate's go. buildlog disk calls this check after each measurement.
+    """
+    from scripts.lint import tmp_sweep
+
+    if isinstance(lint_settings, UseConfiguredValue):
+        lint_settings = conf.read("lint")
+    free = free_bytes(os.path.expanduser("~"))
+    notify_floor_problem(FloorOutcome(tmp_sweep.CompletedSweepAssessment(0), before=free, after=free,
+                                      floor_pass=FloorPass.CHECK), lint_settings=lint_settings)
 
 
 def _hold_floor_pass(floor: int, dry_run: bool, *,
@@ -5480,6 +5511,47 @@ def _rebuild_causes(steps: Sequence[RebuildStep], events: Sequence[SweepRemoval]
     return cold
 
 
+def hand_check_main(argv: list[str]) -> int:
+    """Run the sweep's checks on one typed path under the build root. Remove nothing."""
+    if len(argv) != 1 or not argv[0].startswith("/"):
+        print("usage: sweep.py hand-check <absolute path>", file=sys.stderr)
+        return 2
+    path = Path(argv[0])
+    if os.path.realpath(path) != str(path):
+        print(f"keep {path}: the path is not its real path")
+        return 1
+    if target_leftovers.names_part(path):
+        return hand_check_part(path)
+    if reason := finished_output.hand_removal_use(path):
+        print(f"keep {path}: {reason}")
+        list_leftovers(path)
+        return 1
+    print(f"may remove {path}: no sweep check keeps it")
+    return 0
+
+
+def hand_check_part(path: Path) -> int:
+    """Check one typed target folder part. A part goes only when no later build reads it."""
+    part = finished_output.output_folder_use(path) or target_leftovers.typed_leftover(path)
+    if isinstance(part, str):
+        print(f"keep {path}: {part}")
+        return 1
+    print(f"may remove {path}: {part.kind.value}, {gib(part.size)}")
+    return 0
+
+
+def list_leftovers(target: Path) -> None:
+    """Print the parts of a kept target folder that no later build reads, for the owner to confirm."""
+    parts = target_leftovers.leftovers(target)
+    if isinstance(parts, str):
+        print(f"no parts listed: {parts}")
+        return
+    for part in parts:
+        print(f"part {part.path}: {part.kind.value}, {gib(part.size)}")
+    if parts:
+        print(f"parts: {len(parts)}, {gib(sum(part.size for part in parts))}; check each part with hand-check")
+
+
 def rebuilds_main(argv: list[str]) -> int:
     lint_settings = conf.read("lint")
     if len(argv) != 2 or argv[0] != "--days" or not argv[1].isdigit() or int(argv[1]) <= 0:
@@ -5934,6 +6006,8 @@ def main(argv: list[str]) -> int:
         return switch_removal_list()
     if argv and argv[0] == "rebuilds":
         return rebuilds_main(argv[1:])
+    if argv[:1] == ["hand-check"]:
+        return hand_check_main(argv[1:])
     if argv[:1] == ["--unused-folders"]:
         return unused_folders_main(argv[1:])
     if argv[:1] == [MAC_FLOOR_WORKER_FLAG]:

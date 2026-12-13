@@ -998,6 +998,8 @@ class RunCopyTests(unittest.TestCase):
                 prepare.assert_called_once()
                 targets = cast(placement.GateTargets, prepare.call_args.kwargs["gate_targets"])
                 self.assertEqual(targets.names, expected)
+                # Only a gate outside the copy has no prepared handoff; its request says so (L2760 C2).
+                self.assertEqual(prepare.call_args.kwargs["no_handoff"], script == "gate.py")
             else:
                 self.assertIn("A gate outside the copy requires natedev or mac-linux", errors.getvalue())
                 self.assertNotEqual(status, 0)
@@ -1044,6 +1046,45 @@ class RunCopyTests(unittest.TestCase):
                 run_gate.assert_called_once()
                 self.assertEqual(errors.getvalue(), "Gate cleanup failed. cannot release gate placement\n")
 
+
+    def test_copy_run_passes_the_aws_handoff_to_both_gate_entry_paths(self) -> None:
+        installed = str(Path(copies.__file__).resolve().parents[1] / "production/gate.py")
+        tree = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for script, requested in (
+            ("scripts/production/gate.py", ("claude-aws", "mac-linux", "natedev")),
+            ("{tree}/scripts/production/gate.py", ("claude-aws", "natedev")),
+            (installed, ("claude-aws", "mac-linux", "natedev")),
+            (installed, ("claude-aws",)),
+        ):
+            command = ["python3", script, "--checkout", "{tree}", "--tests-only"]
+            with self.subTest(script=script, requested=requested):
+                def run_assigned_gate(launch: Callable[[], subprocess.CompletedProcess[str]]
+                                      ) -> subprocess.CompletedProcess[str]:
+                    return launch()
+
+                run_gate = mock.Mock(side_effect=run_assigned_gate)
+                admitted = mock.Mock(spec=first_step.FirstStepAdmission, run_gate=run_gate)
+                targets: list[tuple[str, ...]] = []
+
+                @contextmanager
+                def command_copy(*_: object, gate_targets: placement.GateTargets, **_options: object
+                                 ) -> Generator[copies.AdmittedCommandCopy]:
+                    targets.append(gate_targets.names)
+                    yield copies.AdmittedCommandCopy(tree, admitted)
+
+                override = "BUILDLOG_GATE_TARGETS=" + ",".join(requested)
+                with (mock.patch.object(copies, "caller_owner", return_value="fixture"),
+                      mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "aws"}),
+                      mock.patch.object(copies, "run_prepared_gate",
+                                        return_value=subprocess.CompletedProcess(command, 0)) as handoff,
+                      mock.patch.object(copies, "launch_command", side_effect=AssertionError("Missing gate handoff")),
+                      mock.patch.object(copies, "_command_copy", side_effect=command_copy)):
+                    result = copies.main(["run", "--repo", str(tree), "--commit", "HEAD", "--item", "L2467",
+                                          "env", override, "--", *command])
+                self.assertEqual(targets, [requested])
+                run_gate.assert_called_once()
+                handoff.assert_called_once()
+                self.assertEqual(result, 0)
 
     def test_replace_gives_each_run_id_to_the_first_step_and_refuses_a_bad_id_or_a_verify_run(self) -> None:
         tree = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -3192,6 +3233,62 @@ source_check_seconds=1
                     maker.stdin.close()
                     self.assertEqual(maker.wait(timeout=TEST_HANG_GUARD_SECS), 0)
 
+    def test_owner_remove_uses_the_local_clone_marker_and_lease(self) -> None:
+        remove_cases = ("no registry", "no task record", "ended lease holder")
+        for case in (*remove_cases, "another owner", "live lease", "live claim", "uncommitted changes",
+                     "registered outside scope"):
+            with self.subTest(case=case):
+                session_root = self.base / case
+                session = session_root / "caller"
+                session.mkdir(parents=True)
+                with (mock.patch.dict(os.environ, {session_folder.ROOT_ENV: str(session_root)}),
+                      mock.patch.object(session_folder, "caller_folder", return_value=session)):
+                    tree = copies.clone(self.source, "gate:old-clone", owner=self.owner_id, repository="hana",
+                                        session="fixture", register_mirror=case == "registered outside scope")
+                if case in ("no task record", "uncommitted changes"):
+                    (tree / copy_record.RECORD).unlink()
+                if case == "uncommitted changes":
+                    _ = (tree / "tracked.txt").write_text("keep this edit\n")
+                if case == "another owner":
+                    copies.mark_mirror(tree, "other-owner", "hana", "fixture")
+                lease = build_folders.lease_path(tree)
+                if case in ("ended lease holder", "live lease"):
+                    fields = copies.clone_lease_fields(tree)
+                    if case == "ended lease holder":
+                        with subprocess.Popen(["true"]) as holder:
+                            self.assertEqual(holder.wait(timeout=TEST_HANG_GUARD_SECS), 0)
+                        pid = holder.pid
+                    else:
+                        pid = os.getpid()
+                    _ = lease.write_text(json.dumps({**fields, "released": False, "pid": pid}))
+                claims = frozenset({"hana"}) if case == "live claim" else frozenset[str]()
+                with (mock.patch.dict(os.environ, {session_folder.ROOT_ENV: str(session_root)}),
+                      mock.patch.object(floor_claims, "read_claims", return_value=floor_claims.ClaimSnapshot(claims))):
+                    options = ("--repo", str(self.source)) if case == "registered outside scope" else ()
+                    result = self.cli("remove", *options)
+                if case in remove_cases:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.splitlines(), [f"removed {tree}"])
+                    self.assertFalse(tree.exists())
+                    self.assertFalse(lease.exists())
+                    self.assertFalse(tree.with_name(tree.name + ".lock").exists())
+                    self.assertEqual(copies.owned_remote_mirrors(self.owner_id), [])
+                elif case == "registered outside scope":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertTrue(tree.is_dir())
+                    self.assertTrue(lease.is_file())
+                    mirror, = copies.owned_remote_mirrors(self.owner_id)
+                    self.assertEqual(mirror.path, str(tree))
+                else:
+                    self.assertTrue(tree.is_dir())
+                    self.assertNotEqual(result.returncode, 0)
+                    line, = result.stderr.splitlines()
+                    self.assertIn(str(tree), line)
+                    reason = {"another owner": "another owner", "live lease": "lease holder",
+                              "live claim": "busy", "uncommitted changes": "uncommitted changes"}[case]
+                    self.assertIn(reason, line)
+
     def test_task_end_during_clone_setup_keeps_completion_fields(self) -> None:
         task = "gate:clone-setup"
         ended = time.time()
@@ -4926,6 +5023,7 @@ with patch.object(subprocess, 'run', pause_clone):
             from pathlib import Path
             from unittest.mock import patch
 
+            from scripts.copies import copies
             from scripts.production import gate
 
             def submit(args, command, policy, merge, *, assignments):
@@ -4937,7 +5035,7 @@ with patch.object(subprocess, 'run', pause_clone):
                 assert assignments == {{"BUILDLOG_GATE_TARGETS": ""}}, assignments
                 return 17
 
-            with patch.object(gate.copies, "run_copy", side_effect=submit) as submit_run:
+            with patch.object(copies, "run_copy", side_effect=submit) as submit_run:
                 result = gate.main()
                 submit_run.assert_called_once()
             raise SystemExit(result)

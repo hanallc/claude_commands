@@ -64,14 +64,26 @@ def run_gate(path: Path) -> int:
                     production, tuple(record["paths"]), tuple(tuple(command) for command in record["merge_tests"]),
                     frozenset(record["flakes"]), frozenset(record["flaky_tests"]), Path(record["log"]),
                 )
-        complete_gate(path, record, "green", detail)
+        if complete_gate(path, record, "green", detail):
+            release_red_fix_holds(record["checkpoint"])
         return 0
     except (Stop, copies.CopyError, OSError, ValueError, KeyError, TypeError) as error:
         detail = f"{error.step}: {error.detail}" if isinstance(error, Stop) else f"gate failed before completion: {error}"
         result = "blocked" if isinstance(error, Stop) and error.state == "blocked" else "red"
         print(detail, flush=True)
-        complete_gate(path, record, result, detail)
+        _ = complete_gate(path, record, result, detail)
         return 1
+
+
+def release_red_fix_holds(checkpoint: str) -> None:
+    """Free the rows held on the item of a red fix whose bump gate is green. A failure prints one line."""
+    from scripts.production import land_queue
+
+    try:
+        if item := land_queue.release_red_fix_holds(checkpoint):
+            print(f"bump gate green: rows held on {item} released", flush=True)
+    except (land_queue.Refusal, OSError, ValueError) as error:
+        print(f"bump gate green: hold release failed: {error}", flush=True)
 
 
 def retry_placement(path: Path) -> int:

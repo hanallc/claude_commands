@@ -1743,6 +1743,14 @@ class StyleProposalsTests(unittest.TestCase):
             _ = style_proposals.reopen(ledger, issue, "parent")
         return output.getvalue()
 
+    def assert_file_times(self, errors: str, *, findings: int, decisions: int, skipped: int = 0) -> None:
+        diagnostic = f"style_proposals: skipped {skipped} decisions\n" if skipped else ""
+        seconds = r"\d+\.\d s"
+        pattern = (rf"\A{diagnostic}style_proposals: file times open {seconds}, follow {seconds}, "
+                   rf"withdrawal {seconds}, read {seconds}, write {seconds} "
+                   rf"\({findings} findings in {decisions} decisions\), refresh {seconds}, total {seconds}\n\Z")
+        self.assertRegex(errors, pattern)
+
     def test_a_later_finding_reopens_an_approved_decision_closed_by_hand_with_every_finding_built(self) -> None:
         with self.ledger() as ledger:
             first = self.hold(ledger)
@@ -1753,7 +1761,8 @@ class StyleProposalsTests(unittest.TestCase):
         output, errors = io.StringIO(), io.StringIO()
         with redirect_stdout(output), redirect_stderr(errors):
             code = style_proposals.main(["file", "--repo", str(self.repo), "--proposals", str(self.proposals), "--parent", "parent"])
-        self.assertEqual((code, errors.getvalue()), (0, ""))
+        self.assertEqual(code, 0)
+        self.assert_file_times(errors.getvalue(), findings=1, decisions=1)
         self.assertIn(f"filed {issue}", output.getvalue().splitlines())
         fields = frontmatter(issue)
         self.assertEqual((fields["status"], fields["stage"], fields["unit"], fields["style_count"]),
@@ -1801,7 +1810,8 @@ class StyleProposalsTests(unittest.TestCase):
         output, errors = io.StringIO(), io.StringIO()
         with redirect_stdout(output), redirect_stderr(errors):
             code = style_proposals.main(["file", "--repo", str(self.repo), "--proposals", str(self.proposals), "--parent", "parent"])
-        self.assertEqual((code, errors.getvalue()), (1, "style_proposals: skipped 1 decisions\n"))
+        self.assertEqual(code, 1)
+        self.assert_file_times(errors.getvalue(), findings=0, decisions=0, skipped=1)
         self.assertIn(f"skipped {issue}: closed decision has unbuilt findings", output.getvalue().splitlines())
         self.assertEqual(issue.read_bytes(), before)
         with self.ledger() as ledger:
@@ -1818,7 +1828,8 @@ class StyleProposalsTests(unittest.TestCase):
         output, errors = io.StringIO(), io.StringIO()
         with redirect_stdout(output), redirect_stderr(errors):
             code = style_proposals.main(["file", "--repo", str(self.repo), "--proposals", str(self.proposals), "--parent", "parent"])
-        self.assertEqual((code, errors.getvalue()), (1, "style_proposals: skipped 1 decisions\n"))
+        self.assertEqual(code, 1)
+        self.assert_file_times(errors.getvalue(), findings=0, decisions=0, skipped=1)
         self.assertIn(f"skipped {issue}: closed decision has no approval", output.getvalue().splitlines())
         self.assertEqual(issue.read_bytes(), before)
 
@@ -2420,7 +2431,7 @@ class StyleProposalsTests(unittest.TestCase):
         with redirect_stdout(output), redirect_stderr(errors):
             code = style_proposals.main(["file", "--repo", str(self.repo), "--proposals", str(self.proposals), "--parent", "parent"])
         self.assertEqual(code, 1)
-        self.assertEqual(errors.getvalue(), "style_proposals: skipped 1 decisions\n")
+        self.assert_file_times(errors.getvalue(), findings=1, decisions=1, skipped=1)
         self.assertEqual([line for line in output.getvalue().splitlines() if line.startswith("skipped")],
                          [f"skipped {alpha}: missing generated decision body"])
         with self.ledger() as ledger:

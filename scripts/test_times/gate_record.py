@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import suppress
+from contextlib import AbstractContextManager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum, auto
@@ -15,10 +15,11 @@ import re
 import sqlite3
 import stat
 import statistics
+from importlib import import_module
 from pathlib import Path
 import sys
 import time
-from typing import Final, Literal, NotRequired, TypedDict, cast, get_args
+from typing import Final, Literal, NotRequired, Protocol, TypedDict, cast, get_args
 
 from scripts.buildlog.store import CLOUD_GATE_SOURCE
 from scripts.lib import conf
@@ -91,8 +92,8 @@ class SuiteRun(TypedDict):
     status: int
 
 
-GateEnd = Literal["normal", "red", "sigterm"]
-
+# "no-tests": the gate selected no module, so no test ran and the run is not a pass.
+GateEnd = Literal["normal", "red", "sigterm", "no-tests"]
 
 class GateFolderOwner(TypedDict):
     pid: int
@@ -727,7 +728,7 @@ def gate_folder_status(root: Path) -> list[GateFolderStatus]:
                         candidate.update(sha=sha, step=step)
             else:
                 folders, end = row.get("suite_folders"), row.get("end")
-                if isinstance(folders, list) and end in ("normal", "red", "sigterm"):
+                if isinstance(folders, list) and end in ("normal", "red", "sigterm", "no-tests"):
                     for folder in cast(list[object], folders):
                         if isinstance(folder, str) and (folder, owner) in candidates:
                             ends[folder, owner] = end
@@ -854,6 +855,19 @@ def history_time_limit(connection: sqlite3.Connection, vcpus: int, modules: Sequ
     if medians:
         return GateTimeLimit(factor * max(max(medians), sum(medians) / jobs), factor)
     return NoGateTimeLimit(f"no passing module history for {vcpus} vCPUs")
+
+
+class _GateHistoryIndex(Protocol):
+    def gate_history_reader(self) -> AbstractContextManager[sqlite3.Connection]: ...
+
+
+def read_time_limit(vcpus: int, modules: Sequence[str], jobs: int,
+                    targeted: bool) -> GateTimeLimit | NoGateTimeLimit:
+    """Read the report index and rebuild an index without the vCPU column."""
+    # index imports this module for the read-set and config-read records, so a static import makes a cycle.
+    index = cast(_GateHistoryIndex, cast(object, import_module('scripts.buildlog.index')))
+    with index.gate_history_reader() as connection:
+        return history_time_limit(connection, vcpus, modules, jobs, targeted)
 
 
 def used_reads_due(connection: sqlite3.Connection, day_start: datetime) -> bool:

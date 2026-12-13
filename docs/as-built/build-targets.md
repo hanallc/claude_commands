@@ -46,11 +46,17 @@ A held target admits only work that its hold rules permit.
 
 ### Gate placement
 
-A gate from the claude repository reads the targets in registry order.
-It omits targets with `enabled.<target>=off` and applies the fixed placement rules to the rest.
-Standalone named module tests use the same default targets as full gates.
-Hand gate runs use the prepared copy handoff.
-The queue can place the prepared gate on natedev, `mac-linux` or AWS.
+A Claude gate keeps its configured targets in registry order, including targets with a closed switch or lane.
+The queue reads each switch and lane on each pass.
+An automatic gate that can use AWS waits for AWS while it is on.
+A request with caller-chosen targets skips the AWS-first hold after the queue confirms producer authority.
+A unit request waits for its producer to grant permission.
+An automatic gate can use a ready target while another target needs a reading.
+Hand test and type-check commands submit their commit through the prepared copy wrapper.
+The queue can place a prepared gate on the local target, Mac Linux, or AWS.
+A gate without a prepared handoff sends the `no-handoff` fact when it requests placement.
+The queue uses the registry to select only the local target or a Mac Linux guest for this request.
+The queue refuses the request if all direct targets are off.
 Named module tests on `mac-linux` use `run.time_limit_seconds` for each module and the full run.
 The controller writes a gate record for a full or `--affected` guest run in the `mac-linux` folder of Buildlog.
 The record selection is `full` or `affected`, as on natedev. A named run writes no record.
@@ -61,7 +67,7 @@ In a guest, it checks the parent gate process proof.
 Promotion without tests uses natedev.
 A hand test or type check uses the configured targets even when `BUILDLOG_GATE_TARGETS` is set.
 For a copy command that accepts named targets, explicit targets take precedence over `BUILDLOG_GATE_TARGETS`.
-Only a producer session can ask for named machines (List 845, List 2602). A unit asks its producer to run the command.
+The queue grants named machines to a producer or to a run with the producer's permission (List 2760).
 A request carries the machines of the caller's own word in one field, `asked` (List 2760): a `--targets` list, `BUILDLOG_GATE_TARGETS`, a `place-step --target`, `--local-only` (natedev) or `--mac-only` (the Mac). A route never names a machine. `verify.sh` has no flag that names a machine.
 A request carries what the step needs in the `facts` field: `macos` and `linux-only` (`--needs`), `tree-write` (`--writes-tree`), `gpu` (`--gpu-targets`) and `local-only` (the `gate.py` flags that keep a gate on the local machine).
 The queue builds the route from `asked` and `facts` and keeps no route that the caller sent. A gate's route is any eligible target; its candidates hold its targets.

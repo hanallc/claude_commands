@@ -56,7 +56,8 @@ from scripts.review_links import answer_sources, change_browser, change_page, co
 from scripts.review_links import image_store, page_version, question_path, question_record, reply_proofs, review_link
 from scripts.review_links import decision_items, repair_list_1669, for_you_page, list_page, send_hold, staff_names, test_change_page
 from scripts.review_links import efficiency_reviews, new_item_dialog, reply_tokens, review_actions, review_events, review_later, review_save_bug, review_submissions
-from scripts.review_links.for_you_rows import ForYouRow, RefusalAnswerDelivery
+from scripts.review_links.for_you_rows import ForYouRow
+from scripts.review_links.refusal_answer_index import RefusalAnswerSending
 from scripts.review_links.browser_test_support import (
     FIREFOX_TEST_PREFS, UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results, firefox_start_failure,
     firefox_test_environment, newer_script_reload_results, shared_firefox,
@@ -563,7 +564,7 @@ class ReviewPageTests(unittest.TestCase):
                     receipt = review_page.submit(self.root, self.refusal_answer(snapshot, key, 'Keep the draft.'),
                                                  self.status, snapshot=snapshot)
                     pending, = (row for row in for_you.read().open_rows if row.key == key)
-                    self.assertEqual(pending.refusal_delivery, RefusalAnswerDelivery())
+                    self.assertEqual(pending.refusal_delivery, RefusalAnswerSending())
                     assert isinstance(receipt.delivery, change_page.MessageDelivery)
                     with patch.object(change_page, 'send_to_staff', return_value='sent'):
                         self.assertIsInstance(change_page.deliver_with_outcome(receipt.delivery, self.status),

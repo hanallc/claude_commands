@@ -194,10 +194,11 @@ def file_stamp(path: Path) -> FileStamp:
         status = path.stat()
     except (FileNotFoundError, NotADirectoryError):
         return MISSING_STAMP
-    return status_stamp(status)
+    return stat_stamp(status)
 
 
-def status_stamp(status: os.stat_result) -> FileStamp:
+def stat_stamp(status: os.stat_result) -> FileStamp:
+    """Give the same revision for a path and its open file."""
     return (status.st_mode, status.st_dev, status.st_ino, status.st_size,
             status.st_mtime_ns, status.st_ctime_ns)
 
@@ -1205,7 +1206,7 @@ def prepare_question_encoding(path: Path) -> None:
         if revision[3] < LARGE_QUESTION_BYTES:
             return
         with path.open(encoding='utf-8', errors='surrogateescape', newline='') as stream:
-            if status_stamp(os.fstat(stream.fileno())) != revision:
+            if stat_stamp(os.fstat(stream.fileno())) != revision:
                 return
             _verify_question_encoding(path, revision, stream)
         save_review_source_index(path, QUESTION_ENCODING_INDEX, revision, (RecordEncoding.VALID_UTF8.value,))
@@ -1215,7 +1216,7 @@ def prepare_question_encoding(path: Path) -> None:
 
 
 def _verify_source_revision(path: Path, revision: FileStamp, stream: TextIO) -> None:
-    if status_stamp(os.fstat(stream.fileno())) != revision or file_stamp(path) != revision:
+    if stat_stamp(os.fstat(stream.fileno())) != revision or file_stamp(path) != revision:
         raise ReviewSourceRevisionChanged(f'The Question changed during indexing: {path}')
 
 
@@ -1226,7 +1227,7 @@ def read_question_index_header(path: Path, sources: list[Path] | None, *, keys: 
         sources.append(path)
     try:
         with path.open(encoding='utf-8', errors='surrogateescape', newline='') as stream:
-            revision = status_stamp(os.fstat(stream.fileno()))
+            revision = stat_stamp(os.fstat(stream.fileno()))
             header = issues.read_issue_header(stream)
             for line in header.lines:
                 _ = line.encode('utf-8')

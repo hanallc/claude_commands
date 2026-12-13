@@ -219,7 +219,6 @@ ConfigError = conf.Unusable
 
 
 LANE_EXEMPT_UNIT_KEY = "lanes.exempt_unit"
-SINGLE_LANE_TARGETS = frozenset({"mac", "mac-linux"})
 CLOUD_GATE_OFF_REASON = "cloud gates are off (check the switch and lane in build_targets.conf)"
 
 
@@ -304,7 +303,8 @@ def lane_limit(registry: conf.ConfigRead, target: str, repository: str, *, gpu_t
     key = lane_key(target, repository, gpu_tests=gpu_tests)
 
     def limit(raw: str) -> LaneLimit:
-        if target in SINGLE_LANE_TARGETS and raw not in {"0", "1"}:
+        if raw not in {"0", "1"} and (target == "mac"
+                or registered_gate_guest(registry, target, repository)):
             raise ValueError("expected 0 or 1")
         if not raw.isascii() or not raw.isdecimal():
             raise ValueError("expected 0 or a positive integer")
@@ -327,7 +327,8 @@ def repository_lanes(registry: conf.ConfigRead, target: str, *, gpu_tests: bool 
 
 def enabled_lane_limit(registry: conf.ConfigRead, target: str, repository: str, *, required: bool = False) -> LaneLimit:
     """Return zero when the target switch denies new work."""
-    recover_switch = target == "mac-linux" and not required and registry.repository_allowed
+    recover_switch = (not required and registry.repository_allowed and lane_key_is_missing(registry, f"enabled.{target}")
+                      and registered_gate_guest(registry, target, repository))
     missing = conf.UseConfiguredValue.CURRENT if required or recover_switch else False
     return (lane_limit(registry, target, repository, required=required)
             if target_enabled(registry, target, missing=missing, recover_missing=recover_switch) else ClosedLane())
@@ -425,6 +426,7 @@ def uses_legacy_mac_layout(platform: Platform) -> bool:
 class RegistryRead(Enum):
     REQUIRE_SETTINGS_FILES = auto()
     PLACEMENT = auto()
+    STRICT_PLACEMENT = auto()
 
 
 def _target_names(value: str) -> tuple[str, ...]:
@@ -459,6 +461,11 @@ def _registry_value[Value](config: conf.ConfigRead, key: str, convert: Callable[
                            purpose: RegistryRead) -> Value:
     if purpose is RegistryRead.PLACEMENT:
         return config.value(key, convert)
+    if purpose is RegistryRead.STRICT_PLACEMENT:
+        try:
+            return live_target_value(config, key, convert)
+        except conf.InvalidKey as error:
+            raise ConfigError(f"{config.source}: {key}: {error}") from error
     value = config.value(key, str, default="", allow_blank=True)
     try:
         return convert(value)
@@ -467,7 +474,7 @@ def _registry_value[Value](config: conf.ConfigRead, key: str, convert: Callable[
 
 
 def _read_target(config: conf.ConfigRead, name: str, purpose: RegistryRead) -> RegisteredTarget:
-    if purpose is RegistryRead.PLACEMENT:
+    if purpose is not RegistryRead.REQUIRE_SETTINGS_FILES:
         require_target_name(name)
     kind = _registry_value(config, f"kind.{name}", _target_kind, purpose)
     if kind == "local":
@@ -504,6 +511,31 @@ def read_targets(path: Path | None = None, *, selected: str = "", target_name: s
         purpose=purpose, configuration=configuration) if not isinstance(target, ScalerTarget))
 
 
+def is_gate_guest(target: RegisteredTarget, *, inspect_settings: bool = True) -> bool:
+    """Identify the Linux guest protocol from the SSH settings."""
+    if not isinstance(target, SshTarget) or target.platform != "linux":
+        return False
+    if target.settings.name == conf.path("mac_linux").name:
+        return True
+    if not inspect_settings or not target.settings.is_file():
+        return False
+    try:
+        keys = conf.read(target.settings).keys()
+    except (OSError, conf.Unusable):
+        return False
+    return "ssh.hops" in keys and "guest.user" in keys
+
+
+def local_gate_target(registry: conf.ConfigRead) -> LocalTarget:
+    """Read the local provider for gate placement without checking remote settings files."""
+    local = tuple(target for target in read_targets(purpose=RegistryRead.PLACEMENT, configuration=registry)
+                  if isinstance(target, LocalTarget))
+    if len(local) != 1:
+        names = ", ".join(target.name for target in local) or "none"
+        raise ConfigError(f"The live .claude checkout needs one local target. The registry lists: {names}")
+    return local[0]
+
+
 def local_target() -> LocalTarget:
     """Return the one local target: the home machine, which runs the build queue."""
     local = tuple(target for target in read_targets() if isinstance(target, LocalTarget))
@@ -533,9 +565,23 @@ def read_registered_targets(path: Path | None = None, *, selected: str = "", tar
             if not (pinned and isinstance(target, ScalerTarget)):
                 targets.append(target)
         except ConfigError:
-            if selected or purpose is RegistryRead.REQUIRE_SETTINGS_FILES:
+            if selected or purpose is not RegistryRead.PLACEMENT:
                 raise
     return tuple(targets)
+
+
+def registered_gate_guest(registry: conf.ConfigRead, name: str, repository: str) -> bool:
+    """Check whether the selected registration uses the guest protocol."""
+    try:
+        # A lane-only configuration uses the repository registrations.
+        if lane_key_is_missing(registry, "targets"):
+            registry = read_registry(SCRIPTS.parent / "config" / "build_targets.conf")
+        targets = read_registered_targets(selected=name, purpose=RegistryRead.PLACEMENT, configuration=registry)
+        # Only Claude lanes read custom guest settings.
+        return any(is_gate_guest(target, inspect_settings=lane_repository_name(repository) == "claude_commands")
+                   for target in targets)
+    except (OSError, ConfigError):
+        return False
 
 
 def configured_ssh_target(target: str) -> SshTarget:
