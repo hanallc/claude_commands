@@ -845,6 +845,8 @@ Launch counts affect pricing when a closed booking uses a share of billed S3 cos
 The worker takes `cloud-gate-launches.lock` before it takes `cost-ledger.lock`.
 If the ledger lock is busy, the worker releases the launch journal lock before it waits.
 It holds both locks during the version check and replacement.
+The final launch recheck holds both locks while it reads the snapshot, calculates costs, and saves any cap refusal.
+The worker releases both locks before it delivers notices or sends the AWS launch request.
 The launch journal lock protects launch appends and Spot snapshot replacements.
 The Spot refresh syncs the temporary file before it takes the launch journal lock.
 The check compares the bill and Hana provider directory versions without scanning their files under the ledger lock.
