@@ -5374,7 +5374,12 @@ class ReviewedIndexStatus(Enum):
     INVALID = "unreadable or malformed index"
 
 
-type PreparedReviewedRanges = dict[tuple[Path, record_store.FileStamp], ReviewedRanges | Exception]
+class PreparedReviewedList(NamedTuple):
+    revision: record_store.FileStamp
+    ranges: ReviewedRanges | Exception
+
+
+type PreparedReviewedRanges = dict[Path, PreparedReviewedList]
 _prepared_reviewed_ranges: ContextVar[PreparedReviewedRanges] = ContextVar('prepared_reviewed_ranges')
 
 
@@ -5385,23 +5390,26 @@ def _prepare_reviewed_ranges(path: Path, stamp: record_store.FileStamp) -> Revie
         return ranges
     with path.open('rb') as source:
         data = source.read()
-        if record_store.status_stamp(os.fstat(source.fileno())) != stamp:
-            raise OSError(f'The Change Review list changed during indexing: {path}')
+        if record_store.status_stamp(os.fstat(source.fileno())) != stamp or record_store.file_stamp(path) != stamp:
+            raise record_store.ReviewSourceRevisionChanged(f'The Change Review list changed during indexing: {path}')
         return _index_reviewed_ranges(path, data, stamp)
 
 
 def prepare_reviewed_ranges(paths: Iterable[Path]) -> PreparedReviewedRanges:
-    """Index each changed list revision before the snapshot reads its rows."""
+    """Prepare the row positions or read failure for each list revision."""
     prepared: PreparedReviewedRanges = {}
     for path in paths:
+        stamp = record_store.MISSING_STAMP
         try:
             stamp = record_store.file_stamp(path)
             if stamp != record_store.MISSING_STAMP:
-                prepared[path, stamp] = _prepare_reviewed_ranges(path, stamp)
-        except FileNotFoundError:
-            continue
+                prepared[path] = PreparedReviewedList(stamp, _prepare_reviewed_ranges(path, stamp))
+        except record_store.ReviewSourceRevisionChanged:
+            raise
         except (OSError, UnicodeError, ChangeReviewError) as error:
-            prepared[path, record_store.MISSING_STAMP] = error
+            if isinstance(error, FileNotFoundError) and stamp != record_store.MISSING_STAMP:
+                raise record_store.ReviewSourceRevisionChanged(str(path)) from error
+            prepared[path] = PreparedReviewedList(stamp, error)
     return prepared
 
 
@@ -5485,28 +5493,31 @@ def _index_reviewed_ranges(path: Path, data: bytes, stamp: record_store.FileStam
 
 def _listed_review_text(path: Path, *, include_reviewed: bool, selected_rows: frozenset[str]) -> str:
     """Read To review and the requested ranges of Reviewed."""
-    stamp = record_store.file_stamp(path)
-    if stamp == record_store.MISSING_STAMP:
+    prepared = _prepared_reviewed_ranges.get(None)
+    try:
+        source = path.open('rb', buffering=0)
+    except FileNotFoundError:
+        if prepared is not None and path in prepared:
+            raise record_store.ReviewSourceRevisionChanged(str(path)) from None
         return BODY
-    with path.open('rb', buffering=0) as source:
+    with source:
         stamp = record_store.status_stamp(os.fstat(source.fileno()))
-        prepared = _prepared_reviewed_ranges.get({})
-        ranges = prepared.get((path, stamp))
-        if ranges is None:
-            failure = prepared.get((path, record_store.MISSING_STAMP))
-            if isinstance(failure, Exception):
-                raise failure
-            ranges = _saved_reviewed_ranges(path, stamp)
-        if isinstance(ranges, Exception):
-            raise ranges
-        if isinstance(ranges, ReviewedIndexStatus):
-            # Standalone reads can encounter lists before the worker prepares them.
+        if prepared is None:
             ranges = _prepare_reviewed_ranges(path, stamp)
+        else:
+            saved = prepared.get(path)
+            if saved is None or saved.revision != stamp:
+                raise record_store.ReviewSourceRevisionChanged(str(path))
+            if isinstance(saved.ranges, Exception):
+                raise saved.ranges
+            ranges = saved.ranges
         parts = [source.read(ranges.prefix_end)]
         for row in ranges.rows:
             if _include_reviewed_range(row, include_reviewed, selected_rows):
                 _ = source.seek(row.first)
                 parts.append(source.read(row.end - row.first))
+        if record_store.status_stamp(os.fstat(source.fileno())) != stamp or record_store.file_stamp(path) != stamp:
+            raise record_store.ReviewSourceRevisionChanged(str(path))
     return b''.join(parts).decode('utf-8').replace('\r\n', '\n').replace('\r', '\n')
 
 

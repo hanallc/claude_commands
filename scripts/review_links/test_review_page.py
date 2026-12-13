@@ -22,10 +22,8 @@ import time
 import threading
 from collections.abc import Buffer, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, redirect_stdout
-from contextvars import ContextVar
 from datetime import date, datetime, timedelta, tzinfo
 from functools import partial
-from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import BinaryIO, Callable, ClassVar, Literal, Self, TextIO, cast
 from scripts.lib.fsync_test_support import fsync_skipped
@@ -5259,9 +5257,10 @@ function installCardTransport(view){
         for number in range(1001, 1101):
             values = {'#': f'C{number}', 'Change': 'History ' * 600, 'Verdict': 'Works'}
             rows.append('| ' + ' | '.join(values.get(column.strip(), '') for column in columns) + ' |\n')
-        _ = listing.write_text(content.rstrip() + '\n' + ''.join(rows))
+        large_list = content.rstrip() + '\n' + ''.join(rows)
+        _ = listing.write_text(large_list)
         paths = (listing, question, closed, completed, removed, ledger)
-        measurement: ContextVar[dict[Path, int]] = ContextVar('review_test_measurement')
+        measured = dict.fromkeys(paths, 0)
         original_open = Path.open
 
         class CountRead(io.FileIO):
@@ -5292,7 +5291,6 @@ function installCardTransport(view){
 
         def open_file(path: Path, mode: str = 'r', buffering: int = -1, encoding: str | None = None,
                       errors: str | None = None, newline: str | None = None) -> TextIO | BinaryIO:
-            measured = measurement.get({})
             if path not in measured or mode not in ('r', 'rb'):
                 return cast(TextIO | BinaryIO, original_open(path, mode, buffering, encoding, errors, newline))
             if mode == 'rb' and buffering == 0:
@@ -5302,67 +5300,71 @@ function installCardTransport(view){
                 return reader
             return io.TextIOWrapper(reader, encoding=encoding, errors=errors, newline=newline)
 
-        from scripts.review_links import serve
-
+        prepare = review_page.prepare_review_questions
         build = review_page.build_snapshot
-        handle_get = serve.ReviewLinksHandler.do_GET
-        route_reads = dict.fromkeys(paths, 0)
+        assemble = review_page.assemble_snapshot
+        prepared_reads: dict[Path, int] = {}
+        replace_before_assembly = False
 
-        def measure_assembly(root: Path, *, prepared: review_page.PreparedReviewQuestions) -> review_page.ReviewSnapshot:
-            measured = dict.fromkeys(paths, 0)
-            token = measurement.set(measured)
+        def refresh_listing(path: Path, text: str) -> None:
+            change_review._write_review_table(path, text)  # pyright: ignore[reportPrivateUsage]
+
+        def measure_build(root: Path, *, prepared: review_page.PreparedReviewQuestions) -> review_page.ReviewSnapshot:
+            prepared_reads.update(measured)
+            if replace_before_assembly:
+                refresh_listing(listing, large_list.replace('History ', 'Earlier '))
+                measured.update(prepared_reads)
+            return build(root, prepared=prepared)
+
+        with (patch.object(Path, 'open', open_file), patch.object(review_page, 'build_snapshot', measure_build)):
+            cache = review_page.ReviewSnapshotCache(self.root, interval=TEST_HANG_GUARD_SECS, start_worker=False)
             try:
-                snapshot = build(root, prepared=prepared)
-            finally:
-                measurement.reset(token)
-            for path, count in measured.items():
-                with self.subTest(path=path.name):
-                    self.assertLess(count, path.stat().st_size // 2)
-            return snapshot
-
-        def measure_get(handler: serve.ReviewLinksHandler) -> None:
-            token = measurement.set(route_reads)
-            try:
-                handle_get(handler)
-            finally:
-                measurement.reset(token)
-
-        def get_index(server: serve.ReviewLinksServer) -> bytes:
-            requester = threading.Thread(target=server.handle_request)
-            requester.start()
-            try:
-                connection = HTTPConnection('127.0.0.1', server.server_port, timeout=10)
-                try:
-                    connection.request('GET', review_page.PAGE_PATH + '?index=1')
-                    reply = connection.getresponse()
-                    self.assertEqual(reply.status, 200)
-                    return reply.read()
-                finally:
-                    connection.close()
-            finally:
-                requester.join(TEST_HANG_GUARD_SECS)
-
-        with (patch.object(Path, 'open', open_file), patch.object(review_page, 'build_snapshot', measure_assembly),
-              patch.object(serve.ReviewLinksHandler, 'do_GET', measure_get)):
-            for revision in ('missing index', 'stale index', 'current index'):
-                with self.subTest(revision=revision):
-                    if revision == 'stale index':
-                        with listing.open('a') as stream:
-                            _ = stream.write('\n')
-                    with serve.ReviewLinksServer(('127.0.0.1', 0), self.root) as server:
-                        payload = get_index(server)
-                        self.assertEqual(route_reads, dict.fromkeys(paths, 0))
-                        snapshot = server.review_cache.get()
+                cache.start()
+                for revision in ('cold', 'warm', 'stale index', 'changed after preparation'):
+                    with self.subTest(revision=revision):
+                        if revision == 'stale index':
+                            with listing.open('a') as stream:
+                                _ = stream.write('\n')
+                        if revision != 'cold':
+                            replace_before_assembly = revision == 'changed after preparation'
+                            measured.update(dict.fromkeys(paths, 0))
+                            cache.invalidate()
+                            cache.synchronize()
+                        snapshot = cache.get()
                         self.assertTrue(original_keys <= snapshot.records.keys())
                         self.assertNotIn(removed_key, snapshot.records)
                         self.assertNotIn(f'proposal/{closed}', snapshot.records)
                         self.assertIn(b'data-review-form', snapshot.body('page-owner/C1'))
-                        self.assertIn(key.encode(), payload)
+                        self.assertIn(key.encode(), snapshot.index_response())
                         self.assertEqual(snapshot.records[f'efficiency/{ledger}/201'].title, 'Current check')
                         self.assertEqual(snapshot.notices, ())
-                    self.assertTrue(index.is_file())
+                        self.assertTrue(index.is_file())
+                        if revision in ('cold', 'stale index'):
+                            self.assertEqual(prepared_reads[listing], listing.stat().st_size)
+                        if revision == 'cold':
+                            self.assertGreaterEqual(prepared_reads[question], question.stat().st_size)
+                        if revision == 'warm':
+                            for path, count in measured.items():
+                                with self.subTest(path=path.name):
+                                    self.assertLess(count, path.stat().st_size // 2)
+                        self.assertLess(measured[listing] - prepared_reads[listing], listing.stat().st_size // 2)
+            finally:
+                cache.close()
             linked = review_page.read_linked_changes(self.root, {'page-owner/C1001'}, snapshot.members, zone=snapshot.zone)
             self.assertEqual(linked['page-owner/C1001'].state, review_items.ReviewState.DONE)
+            self.assertTrue(linked['page-owner/C1001'].title.startswith('Earlier '))
+
+        def replace_failed_source(root: Path, prepared: review_page.PreparedReviewQuestions) -> review_page.ReviewSnapshot:
+            if listing.read_bytes() == b'\xff':
+                refresh_listing(listing, content)
+            return assemble(root, prepared)
+
+        _ = listing.write_bytes(b'\xff')
+        prepared = prepare(self.root)
+        with patch.object(review_page, 'assemble_snapshot', replace_failed_source):
+            snapshot = review_page.build_snapshot(self.root, prepared=prepared)
+        self.assertIn('page-owner/C1', snapshot.records)
+        self.assertEqual(snapshot.notices, ())
 
     def test_snapshot_keeps_the_unreadable_notice_for_a_damaged_question_body(self) -> None:
         key = self.question()

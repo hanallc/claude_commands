@@ -32,13 +32,14 @@ import re
 import sys
 from dataclasses import replace
 from datetime import date, datetime
+from functools import lru_cache
 from itertools import islice
 from pathlib import Path
 from typing import NamedTuple, cast
 
 
 from scripts.lib import conf
-from scripts.production import showrunners, staff
+from scripts.production import record_store, showrunners, staff
 from scripts.production.production_doc import Refusal
 from scripts.production.issues import ALL_FIELDS, Issue
 from scripts.production.proposal_issue import AwaitingApproval, InProgress, ProposalProgress, proposal_progress, proposal_proposer, staff_name
@@ -93,6 +94,40 @@ class Row(NamedTuple):
     proposal: str
     date: str
     state: str
+
+
+IMPROVEMENT_INDEX = 'proposed-improvement-rows-v1'
+
+
+def proposed_improvement(line: str) -> Row | None:
+    match = BACKLOG_LINE.fullmatch(line)
+    if match is None or match['state'] != 'proposed':
+        return None
+    return Row('plan backlog', BACKLOG_FILE.sub('', match['title']), match['date'], REVIEW_STATE)
+
+
+@lru_cache(maxsize=128)
+def proposed_improvements(path: Path, revision: record_store.FileStamp) -> tuple[Row, ...]:
+    """Read proposed rows from the index for the requested ledger revision."""
+    saved = record_store.load_review_source_index(path, IMPROVEMENT_INDEX, revision)
+    if not isinstance(saved, record_store.ReviewSourceIndex):
+        rows: list[Row] = []
+        for row in saved:
+            if not isinstance(row, list) or len(cast(list[object], row)) != 2:
+                break
+            title, day = cast(list[object], row)
+            if not isinstance(title, str) or not isinstance(day, str):
+                break
+            rows.append(Row('plan backlog', title, day, REVIEW_STATE))
+        else:
+            return tuple(rows)
+    with path.open(encoding='utf-8') as stream:
+        rows = [row for chunk in stream for line in chunk.splitlines() if (row := proposed_improvement(line)) is not None]
+        if (record_store.status_stamp(os.fstat(stream.fileno())) != revision
+                or record_store.file_stamp(path) != revision):
+            raise record_store.ReviewSourceRevisionChanged(str(path))
+    record_store.save_review_source_index(path, IMPROVEMENT_INDEX, revision, ((row.proposal, row.date) for row in rows))
+    return tuple(rows)
 
 
 def read_lines(path: Path, *, sources: list[Path] | None = None) -> list[str]:

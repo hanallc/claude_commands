@@ -1276,9 +1276,8 @@ def find_review_question_in_folder(folder: QuestionFolder,
 
 def read_question_record(path: Path, owner: str = "", *, index_only: bool = False) -> QuestionRecord:
     """Read one question at its native path."""
-    if index_only:
-        record_store.verify_question_encoding(path)
-    fields = (record_store.read_index_header(path, None) if index_only else record_store.read_header(path, strict=True))
+    fields = (record_store.read_question_index_header(path, None)
+              if index_only else record_store.read_header(path, strict=True))
     records = _question_records([Issue(path, fields)], legacy_owner=owner)
     if len(records) != 1:
         raise OSError(f"Cannot read a saved question at {path}.")
@@ -1323,12 +1322,7 @@ def selected_question_records(paths: list[Path], statuses: tuple[str, ...], owne
         keys = keys | {"registration"}
     for path in paths:
         if index_only:
-            def validated(issue: Issue) -> bool:
-                if issue.value("record_type") == "question":
-                    record_store.verify_question_encoding(path)
-                return wanted(issue)
-
-            fields = record_store.read_index_header(path, sources, keys=keys, select=validated)
+            fields = record_store.read_question_index_header(path, sources, keys=keys, select=wanted)
         elif strict:
             fields = record_store.read_header(path, sources=sources, strict=True)
             if not wanted(Issue(path, fields)):
@@ -1553,6 +1547,7 @@ def _file_question(record: QuestionRecord,
                         proof_id = details.proof_identity(identity)
                         with reply_proofs.publishing(proof_id, reply_proofs.NoteProof(reply=reply_proof)):
                             record_store.create_record_text(path, text)
+                        record_store.prepare_question_encoding(path)
                     except record_store.ReusedReviewRecord:
                         filed = read_review_question(path, record.owner)
                         if filed.owner != record.owner or not (saved_id := _numbered_question_id(filed)):
@@ -2105,11 +2100,13 @@ def _write_question_text(record: QuestionRecord, text: str | None,
             with sequence as locked, locked.write(record.path, identity, record.owner, preview=preview):
                 if not preview:
                     write(record.path, text)
+                    record_store.prepare_question_encoding(record.path)
         elif not preview:
             publication = (record_store.record_number_lock(record_store.RecordKind.QUESTION)
                            if numbers is None else nullcontext())
             with publication, record_store.keep_file_on_error(record.path):
                 write(record.path, text)
+                record_store.prepare_question_encoding(record.path)
         if not preview and record.status == "closed":
             committed.append(record.path)
 

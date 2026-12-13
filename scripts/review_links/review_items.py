@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import Enum, StrEnum
@@ -17,7 +18,7 @@ import re
 import stat
 import sys
 from zoneinfo import ZoneInfo
-from typing import TYPE_CHECKING, Protocol, cast, override
+from typing import TYPE_CHECKING, NamedTuple, Protocol, cast, override
 
 from scripts.production import unit_lookup, showrunner_tree
 from scripts.agents.remote import local_machine
@@ -39,6 +40,7 @@ from scripts.for_you.action import ActionStore
 from scripts.review_links.question_path import NoLaterTime as NoLaterTime
 from scripts.review_links import question_path, efficiency_reviews, new_item_dialog, review_events, review_later, review_submissions
 from scripts.review_links import reply_proofs
+from scripts.review_links.efficiency_reviews import EFFICIENCY_LINE, split_efficiency_line as split_efficiency_line
 from scripts.review_links.review_keys import split_row_key
 from scripts.review_links.for_you_rows import ForYouRow
 from scripts.review_links.review_events import ReviewLog as ReviewLog, ReviewMark
@@ -220,6 +222,8 @@ def guard_source(path: Path, sources: list[Path] | None, *,
         sources.append(path)
     try:
         yield
+    except record_store.ReviewSourceRevisionChanged:
+        raise
     except Exception as error:
         source = error.path if isinstance(error, change_routing.ProductionPathUnreadable) else path
         if isinstance(sources, LinkedReviewSourceStamps) and isinstance(error, change_review.ChangeReviewError):
@@ -251,6 +255,8 @@ def guard_record(path: Path, sources: list[Path] | None, *, entry: str = '',
     sources.append(path)
     try:
         yield True
+    except record_store.ReviewSourceRevisionChanged:
+        raise
     except Exception as error:
         sources.skipped_record(path, entry, error)
 
@@ -1736,11 +1742,11 @@ def backlog_review_rows(path: Path, sources: list[Path] | None, *, exact: bool) 
         yield from (row for row in proposals_table.ledger_rows(path, sources=sources)
                     if row.state == proposals_table.REVIEW_STATE)
         return
-    for line in proposals_table.read_lines(path, sources=sources):
-        match = proposals_table.BACKLOG_LINE.fullmatch(line)
-        if match is not None and match['state'] == 'proposed':
-            title = proposals_table.BACKLOG_FILE.sub('', match['title'])
-            yield proposals_table.Row('plan backlog', title, match['date'], proposals_table.REVIEW_STATE)
+    if sources is not None:
+        sources.append(path)
+    revision = record_store.file_stamp(path)
+    if revision != record_store.MISSING_STAMP:
+        yield from proposals_table.proposed_improvements(path, revision)
 
 
 def improvement_item(path: Path, row: proposals_table.Row, owner: staff.StaffId,
@@ -1896,21 +1902,6 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
 
 
 EFFICIENCY_LEDGER_FIELD = 'Efficiency ledger'
-EFFICIENCY_LINE = re.compile(r'^- \d{4}-\d\d-\d\d (?P<head>.*?) — (?P<status>.*)$')
-EFFICIENCY_OUTCOME = re.compile(
-    r' — (?=(?:proposed|deferred|accepted|declined|no proposal)\b'
-    + r'|(?:done|relayed)(?: \d{4}-\d\d-\d\d\b|$))')
-
-
-def split_efficiency_line(line: str) -> tuple[str, str, str]:
-    """Find the first outcome after the candidate title."""
-    match = EFFICIENCY_OUTCOME.search(line)
-    if match is None:
-        return line.partition(' — ')
-    return line[:match.start()], match[0], line[match.end():]
-
-
-
 def efficiency_ledger(doc: Path) -> Path | NoEfficiencyLedger:
     """Read the ledger path or name its absence."""
     try:
@@ -1945,35 +1936,33 @@ def production_efficiency_ledgers(members: staff.StaffSnapshot, documents: tuple
         yield path, owner
 
 
-@dataclass(frozen=True)
-class EfficiencyLedgerRow:
-    index: int
-    offset: int
-    size: int
-    outcome: str
+class PreparedEfficiencyLedger(NamedTuple):
+    revision: record_store.FileStamp
+    rows: tuple[efficiency_reviews.EfficiencyLedgerRow, ...] | Exception
 
 
-@lru_cache(maxsize=128)
-def efficiency_ledger_index(path: Path, revision: record_store.FileStamp) -> tuple[EfficiencyLedgerRow, ...]:
-    """Index candidate rows and retain their original line numbers."""
-    rows: list[EfficiencyLedgerRow] = []
-    offset = 0
-    index = 0
-    with path.open('rb') as source:
-        for data in source:
-            for line in data.decode('utf-8').splitlines(keepends=True):
-                size = len(line.encode('utf-8'))
-                words = line.splitlines()[0]
-                if EFFICIENCY_LINE.match(words):
-                    result = split_efficiency_line(words)[2]
-                    # The state rule needs only the outcome, without the explanation.
-                    outcome = result.split(maxsplit=1)[0] if result else ''
-                    rows.append(EfficiencyLedgerRow(index, offset, size, outcome))
-                offset += size
-                index += 1
-        if record_store.status_stamp(os.fstat(source.fileno())) != revision:
-            raise OSError(f'The ledger changed during indexing: {path}')
-    return tuple(rows)
+_prepared_efficiency_ledgers: ContextVar[dict[Path, PreparedEfficiencyLedger]] = ContextVar('prepared_efficiency_ledgers')
+
+
+@contextmanager
+def supplied_efficiency_ledgers(ledgers: dict[Path, PreparedEfficiencyLedger]) -> Generator[None]:
+    token = _prepared_efficiency_ledgers.set(ledgers)
+    try:
+        yield
+    finally:
+        _prepared_efficiency_ledgers.reset(token)
+
+
+def prepared_efficiency_rows(path: Path, revision: record_store.FileStamp) -> tuple[efficiency_reviews.EfficiencyLedgerRow, ...]:
+    supplied = _prepared_efficiency_ledgers.get(None)
+    if supplied is None:
+        return efficiency_reviews.efficiency_ledger_index(path, revision)
+    prepared = supplied.get(path)
+    if prepared is None or prepared.revision != revision:
+        raise record_store.ReviewSourceRevisionChanged(str(path))
+    if isinstance(prepared.rows, Exception):
+        raise prepared.rows
+    return prepared.rows
 
 
 class EfficiencyLedgerRead(Enum):
@@ -2015,10 +2004,11 @@ def efficiency_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], 
                 else:
                     logging.getLogger(__name__).warning('Review source %s (%s): %s', source, identity, error)
             with path.open('rb', buffering=0) as ledger, guard_source(efficiency_reviews.path(path), sources):
-                rows = efficiency_ledger_index(path, record_store.status_stamp(os.fstat(ledger.fileno())))
+                revision = record_store.status_stamp(os.fstat(ledger.fileno()))
+                rows = prepared_efficiency_rows(path, revision)
                 reviews = efficiency_reviews.read(path, sources, skipped=skip_review)
                 for row in rows:
-                    index = row.index
+                    index = row.line_number
                     identity = f'E{index+1}'
                     if isinstance(shown_id, ReviewShownId) and identity.casefold() != shown_id.identity:
                         continue
@@ -2035,6 +2025,9 @@ def efficiency_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], 
                         if owner_options is not None:
                             owner_options[owner] = owner_name(owner, members)
                         found.append(item)
+                if (record_store.status_stamp(os.fstat(ledger.fileno())) != revision
+                        or record_store.file_stamp(path) != revision):
+                    raise record_store.ReviewSourceRevisionChanged(str(path))
     return found
 
 

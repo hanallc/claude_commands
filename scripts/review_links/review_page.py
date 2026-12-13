@@ -37,7 +37,7 @@ from scripts.lib import urgency
 from scripts.review_links import change_browser, change_page, console, for_you, item_links, page_frame, page_version, record_table
 from scripts.review_links.for_you_page import REFUSAL_STYLE, refusal_content, requester_fields
 from scripts.review_links.for_you_rows import ForYouRow
-from scripts.review_links import answer_sources, image_store, pasted_image, reply_proofs, review_items, review_link
+from scripts.review_links import answer_sources, efficiency_reviews, image_store, pasted_image, reply_proofs, review_items, review_link
 from scripts.review_links import new_item_dialog, review_submissions
 from scripts.review_links import question_path, question_record, review_actions, review_events, review_save_bug, send_hold, settings_page, staff_names
 from scripts.review_links.review_items import ReviewItem, ReviewSourceStamps, ReviewState, ReviewType, guard_source
@@ -1477,6 +1477,7 @@ class PreparedReviewQuestions:
     actions: for_you.ForYouSnapshot
     change_ranges: change_review.PreparedReviewedRanges
     efficiency_ledgers: tuple[tuple[Path, staff.StaffId], ...]
+    efficiency_indexes: dict[Path, review_items.PreparedEfficiencyLedger]
     started: float
     read_at: float
 
@@ -1503,22 +1504,38 @@ def prepare_review_questions(root: Path, *,
     change_folder = change_review.lists_directory()
     ranges = change_review.prepare_reviewed_ranges(
         source_paths(change_folder, change_review.PREFIX+'*.md', sources=sources))
-    ledgers: list[tuple[Path, staff.StaffId]] = []
-    for path, owner in review_items.production_efficiency_ledgers(actions.members, documents, sources):
-        with guard_source(path, sources, skip=(FileNotFoundError,)):
+    ledgers = tuple(review_items.production_efficiency_ledgers(actions.members, documents, sources))
+    indexes: dict[Path, review_items.PreparedEfficiencyLedger] = {}
+    for path, _ in ledgers:
+        sources.append(path)
+        stamp = record_store.MISSING_STAMP
+        try:
             stamp = record_store.file_stamp(path)
             if stamp != record_store.MISSING_STAMP:
-                _ = review_items.efficiency_ledger_index(path, stamp)
-                ledgers.append((path, owner))
-    return PreparedReviewQuestions(questions, sources, zone, actions, ranges, tuple(ledgers), started, read_at)
+                indexes[path] = review_items.PreparedEfficiencyLedger(stamp, efficiency_reviews.efficiency_ledger_index(path, stamp))
+        except record_store.ReviewSourceRevisionChanged:
+            raise
+        except (OSError, UnicodeError) as error:
+            if isinstance(error, FileNotFoundError) and stamp != record_store.MISSING_STAMP:
+                raise record_store.ReviewSourceRevisionChanged(str(path)) from error
+            indexes[path] = review_items.PreparedEfficiencyLedger(stamp, error)
+    return PreparedReviewQuestions(questions, sources, zone, actions, ranges,
+                                   tuple((path, owner) for path, owner in ledgers if path in indexes),
+                                   indexes, started, read_at)
 
 
 @record_store.shared_record_folders()
 def build_snapshot(root: Path, *, prepared: PreparedReviewQuestions | review_items.QuestionQueueRead
                    = review_items.QuestionQueueRead.FROM_DISK) -> ReviewSnapshot:
     """Read the remaining stores and retain all request dependencies."""
-    if isinstance(prepared, review_items.QuestionQueueRead):
-        prepared = prepare_review_questions(root)
+    try:
+        first = prepare_review_questions(root) if isinstance(prepared, review_items.QuestionQueueRead) else prepared
+        return assemble_snapshot(root, first)
+    except record_store.ReviewSourceRevisionChanged:
+        return assemble_snapshot(root, prepare_review_questions(root))
+
+
+def assemble_snapshot(root: Path, prepared: PreparedReviewQuestions) -> ReviewSnapshot:
     sources, zone, actions, read_at = prepared.sources, prepared.zone, prepared.actions, prepared.read_at
     folder = root / change_page.CONSOLE_FOLDER
     token,initial = change_browser.browser_manifest(folder)
@@ -1531,7 +1548,8 @@ def build_snapshot(root: Path, *, prepared: PreparedReviewQuestions | review_ite
     submission_keys: dict[str, str] = {}
     unavailable_cards: set[str] = set()
     status = change_page.DeliveryStatus(root)
-    with change_review.supplied_reviewed_ranges(prepared.change_ranges):
+    with (change_review.supplied_reviewed_ranges(prepared.change_ranges),
+          review_items.supplied_efficiency_ledgers(prepared.efficiency_indexes)):
         items, numbered_reviews, list_publication = snapshot_review_records(
             root, members, zone, sources, questions=prepared.questions, efficiency_ledgers=prepared.efficiency_ledgers)
     track_list_folders(sources)
@@ -1579,7 +1597,8 @@ def build_snapshot(root: Path, *, prepared: PreparedReviewQuestions | review_ite
     later = record_table.park_settings(settings)
     title_limit = conf.read_or_repository('production').whole('question_title_max_chars')
     log_max_height = record_table.log_max_height_rem(settings)
-    with change_review.supplied_reviewed_ranges(prepared.change_ranges):
+    with (change_review.supplied_reviewed_ranges(prepared.change_ranges),
+          review_items.supplied_efficiency_ledgers(prepared.efficiency_indexes)):
         list_records = publish_list_records(root, records, members, zone, sources, numbered_reviews, list_publication)
     notices = tuple(sources.notices.values())
     action_notices = tuple(review_items.utf8_display(f'{failure.source}: {failure.reason}') for failure in actions.unavailable)
@@ -2187,7 +2206,10 @@ class ReviewSnapshotCache:
 
     @record_store.shared_record_folders()
     def _build_from_stores(self) -> ReviewSnapshot:
-        prepared = prepare_review_questions(self.root, question_queue=self.question_queue)
+        try:
+            prepared = prepare_review_questions(self.root, question_queue=self.question_queue)
+        except record_store.ReviewSourceRevisionChanged:
+            prepared = prepare_review_questions(self.root, question_queue=self.question_queue)
         return build_snapshot(self.root, prepared=prepared)
 
     def _rebuild(self, snapshot: ReviewSnapshot | SnapshotUnavailable, moved: Mapping[Path, FileStamp], *,
