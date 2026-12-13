@@ -5082,6 +5082,27 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertEqual(owners, [{"session_id": "unit", "name": "owner unit",
                                   "config_dir": str(accounts.account_dir("claude1"))}])
 
+    def test_refusal_batch_records_owner_lookup_and_discovery(self) -> None:
+        _ = self.groups()
+        _ = self.owner("unit", host="unit")
+        _ = self.transcript("unit")
+
+        def move_now(selected: list[str], target: str, **_options: object) -> list[stop_resume.MoveResult]:
+            return [stop_resume.ClaudeUp(identity, "w1:p1", target) for identity in selected]
+
+        with (patch.object(stop_resume, "move_sessions", new=REAL_SESSION_MOVES),
+              patch.object(staff, "initial_snapshot", side_effect=self.membership),
+              patch.object(pane_launch, "current_kind", return_value="claude"),
+              patch.object(stop_resume, "_tab_of", side_effect=stop_resume.SessionNotFound),
+              patch.object(stop_resume, "running_on_account", return_value=sessions.SessionNotLive()),
+              patch.object(stop_resume, "_move_now", new=move_now)):
+            _ = self.cli()
+        batch, = moves.read_move_progress()
+        self.assertEqual(batch.group, "units")
+        self.assertEqual(set(batch.step_times), {
+            moves.MoveStep.OWNER_LOOKUP, moves.MoveStep.MEMBER_DISCOVERY, moves.MoveStep.TRIGGER_TO_ADMISSION,
+        })
+
     def test_large_last_entries_and_trailing_blanks_preserve_refusal_detection(self) -> None:
         _ = self.owner("large-refusal")
         refused = self.transcript("large-refusal", "weekly limit " + "detail " * 1000)

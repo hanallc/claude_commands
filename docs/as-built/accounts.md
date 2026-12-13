@@ -442,6 +442,17 @@ A member without a saved name appears as "unnamed session".
 The timer records its rule's account and threshold apart from its initiator.
 Each batch file has one writer. The parent can record a launch failure only after a confirmed refusal.
 The child adopts the same file and keeps the roster and earlier results.
+The batch stores elapsed seconds for trigger to admission, member discovery, and refusal owner lookup in `step_times`.
+Trigger to admission starts when the command starts or when the watcher checks the trigger.
+It ends when the group selection succeeds or the session move accepts its members.
+Discovery includes both membership reads when the watcher needs a fresh read.
+Each member stores elapsed seconds for the row operation, move request claim, and source read in its own `step_times`.
+The member keeps the first result for each step when the batch checks the row again.
+The first signal time measures the stop attempt through successful SIGTERM.
+The confirmed exit time measures from SIGTERM until the stop confirms exit.
+The writer uses its next progress write to save these times.
+The clock is monotonic. A record can omit any step that the writer did not reach or measure.
+The reader accepts records without `step_times`.
 Each write replaces the file atomically. A failed write logs one line and the move continues.
 No age or count limit removes an ended batch. It stays until nate clears it on the Accounts page.
 `moves.clear_moves()` removes one ended batch, or every ended batch. It refuses a running batch with `ActiveMoveNotCleared`.

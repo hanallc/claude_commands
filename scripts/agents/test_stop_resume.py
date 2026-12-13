@@ -10808,6 +10808,48 @@ class MoveNowTests(unittest.TestCase):
         final, = moves.read_move_progress()
         self.assertEqual([type(row.state) for row in final.members], [moves.MemberMoved, moves.MemberMoved])
 
+    def test_move_progress_saves_member_step_times_before_resume(self) -> None:
+        identity = str(uuid4())
+        source = stop_resume.LiveMoveSource(self.up(identity, "claude1"), 123, "fixture")
+        proved = herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), source.started, {})
+        stopped = False
+
+        def signal_process(pid: int, number: int) -> None:
+            nonlocal stopped
+            self.assertEqual((pid, number), (source.pid, signal.SIGTERM))
+            stopped = True
+
+        def same_process(_pid: int, _started: str) -> bool:
+            return not stopped
+
+        def resume(session: str, target: str, *_args: object) -> stop_resume.ClaudeUp:
+            batch, = moves.read_move_progress()
+            row, = batch.members
+            self.assertIn(moves.MoveStep.TRIGGER_TO_ADMISSION, batch.step_times)
+            self.assertEqual(set(row.step_times), {
+                moves.MoveStep.ROW_LOCK, moves.MoveStep.CLAIM, moves.MoveStep.SOURCE_READ,
+                moves.MoveStep.FIRST_SIGNAL, moves.MoveStep.CONFIRMED_EXIT,
+            })
+            self.assertTrue(stopped)
+            return self.up(session, target)
+
+        with ExitStack() as stack:
+            _ = stack.enter_context(patch.object(stop_resume, "_move_now", new=REAL_MOVE_NOW))
+            _ = stack.enter_context(patch.object(accounts, "check_move_target", return_value=accounts.MoveTargetReady(
+                accounts.NamedAccount("claude3", self.root / ".claude3"))))
+            _ = stack.enter_context(patch.object(stop_resume, "running_on_account", return_value=source))
+            _ = stack.enter_context(patch.object(stop_resume, "stop_target", return_value=identity))
+            _ = stack.enter_context(patch.object(stop_resume, "_stop_backend", return_value="claude"))
+            _ = stack.enter_context(patch.object(stop_resume, "_record_launches"))
+            _ = stack.enter_context(patch.object(herdr, "read_conversation",
+                return_value=herdr.LiveConversation("claude", (source.pid,))))
+            _ = stack.enter_context(patch.object(herdr, "native_process", return_value=proved))
+            _ = stack.enter_context(patch.object(herdr, "check_native_target", return_value=True))
+            _ = stack.enter_context(patch.object(stop_resume, "_same_process", new=same_process))
+            _ = stack.enter_context(patch.object(stop_resume, "_signal_process", new=signal_process))
+            _ = stack.enter_context(patch.object(stop_resume, "_resume_move", new=resume))
+            self.assertEqual(stop_resume.move_sessions([identity], "claude3", why="fixture"), [self.up(identity)])
+
     def test_failed_member_write_does_not_stop_the_move_and_the_end_keeps_the_result(self) -> None:
         already = stop_resume.ClaudeUp("alpha", "w1:p1", "claude3", start_state=ClaudeStartState.ALREADY_RUNNING)
         publish = moves.write_move_progress
