@@ -1489,7 +1489,8 @@ def prepare_review_questions(root: Path, *,
                     conf.path(producer_map.STEM), reply_proofs.folder(), root / settings_page.SETTINGS_FILE))
     zone = user_zone()
     sources.extend(for_you.source_paths())
-    actions = for_you.read(skipped_action=lambda path, error: sources.skipped(path, '', error))
+    actions = for_you.read(skipped_action=lambda path, error: sources.skipped(path, '', error),
+                          question_headers_only=True)
     documents = review_items.local_review_documents(actions.members)
     questions = (question_queue.read(actions.members, documents, zone, sources)
                  if isinstance(question_queue, review_items.QuestionQueueCache)

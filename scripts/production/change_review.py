@@ -833,16 +833,17 @@ def visible(commits: list[Commit]) -> list[Visible]:
 
 
 def _line_value(doc: Path, *, sources: list[Path] | None = None,
-                lines: list[str] | None = None) -> str | None:
+                lines: Iterable[str] | None = None) -> str | None:
     """The path the doc's Change review line names: its first `quoted` part, else the words before
     any ` — ` note. None when the doc has no line."""
     if sources is not None:
         sources.append(doc)
-    for line in doc.read_text(encoding="utf-8").splitlines() if lines is None else lines:
-        if line.startswith(LIST_HEADER):
-            value = line.removeprefix(LIST_HEADER).strip()
-            quoted = re.match(r"`([^`]+)`", value)
-            return quoted.group(1).strip() if quoted else value.split(" — ")[0].strip()
+    with doc.open(encoding='utf-8') if lines is None else nullcontext(lines) as source:
+        for line in source:
+            if line.startswith(LIST_HEADER):
+                value = line.removeprefix(LIST_HEADER).strip()
+                quoted = re.match(r"`([^`]+)`", value)
+                return quoted.group(1).strip() if quoted else value.split(" — ")[0].strip()
     return None
 
 
@@ -857,17 +858,11 @@ class NoPublicationList(NamedTuple):
 def list_path(doc: Path, *,
               record: staff.StaffSnapshot | None = None, sources: list[Path] | None = None) -> Path | None:
     """Read the document and resolve its review list."""
-    try:
-        lines = doc.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeError):
-        if sources is not None:
-            sources.append(doc)
-        raise
-    result = list_path_from_lines(doc, lines, record=record, sources=sources)
+    result = list_path_from_lines(doc, None, record=record, sources=sources)
     return result.path if isinstance(result, ResolvedPublicationList) else None
 
 
-def list_path_from_lines(doc: Path, lines: list[str], *,
+def list_path_from_lines(doc: Path, lines: Iterable[str] | None, *,
                          record: staff.StaffSnapshot | None = None,
                          sources: list[Path] | None = None) -> ResolvedPublicationList | NoPublicationList:
     """Resolve the root showrunner's review list from the document lines.
@@ -1102,6 +1097,17 @@ class _ReadinessCommits:
 
 def _write_review_table(path: Path, text: str) -> None:
     write_text_atomic(path, text)
+    _refresh_reviewed_ranges(path)
+
+
+def _refresh_reviewed_ranges(path: Path) -> None:
+    # Prepare the offsets on the writer path so the next Review rebuild can skip history.
+    try:
+        with path.open("rb") as source:
+            stamp = record_store.status_stamp(os.fstat(source.fileno()))
+            _ = _index_reviewed_ranges(path, source.read(), stamp)
+    except (OSError, UnicodeError, ChangeReviewError):
+        pass
 
 
 def _review_path_record(path: Path) -> Path:
@@ -1685,6 +1691,9 @@ def _publish_review_files(updates: Mapping[Path, bytes | None], source: Path) ->
             for parent in dict.fromkeys(path.parent for path in changed):
                 sync_folder(parent)
             yield
+            for path in replacements:
+                if path.name.startswith(PREFIX) and path.suffix == '.md':
+                    _refresh_reviewed_ranges(path)
         except BaseException as error:
             failures: list[str] = []
             for path in reversed(changed):
@@ -2207,7 +2216,7 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
             publication.path.parent.mkdir(parents=True, exist_ok=True)
             write_bytes_atomic(publication.path, json.dumps(journal).encode(), mode=0o600)
         try:
-            write_text_atomic(path, text)
+            _write_review_table(path, text)
         except AtomicDurabilityUnconfirmed as error:
             visible = [WrittenReviewRow(path, row) for row in [*filled, *pending_rows]]
             raise ReviewListDurabilityUnconfirmed(path, visible, error) from error
@@ -5303,6 +5312,7 @@ def move_producer(previous: staff.StaffId, owner: staff.StaffId, *, write: bool)
             try:
                 for path, lines in updates.items():
                     write_bytes_atomic(path, "".join(lines).encode("utf-8"))
+                    _refresh_reviewed_ranges(path)
                     published.append(path)
             finally:
                 if published:
@@ -5338,11 +5348,124 @@ class ReviewListSnapshot:
     owner_rows: list[dict[str, str]] = field(default_factory=list)
 
 
+class ReviewedRowRange(NamedTuple):
+    first: int
+    end: int
+    identity: str
+    active: bool
+
+
+class ReviewedRanges(NamedTuple):
+    prefix_end: int
+    rows: tuple[ReviewedRowRange, ...]
+
+
+ALL_REVIEW_ROWS: frozenset[str] = frozenset()
+
+
+def _reviewed_ranges_path(path: Path) -> Path:
+    name = sha256(os.fsencode(path.resolve())).hexdigest()
+    return record_store.state_root() / 'counts' / 'change-review-ranges-v1' / f'{name}.json'
+
+
+def _saved_reviewed_ranges(path: Path, stamp: record_store.FileStamp) -> ReviewedRanges | None:
+    try:
+        saved = cast(object, json.loads(_reviewed_ranges_path(path).read_bytes()))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(saved, list):
+        return None
+    index = cast(list[object], saved)
+    if len(index) != 3:
+        return None
+    recorded, prefix_end, rows = index
+    size = stamp[3]
+    if recorded != list(stamp) or not isinstance(prefix_end, int) or not 0 <= prefix_end <= size:
+        return None
+    if not isinstance(rows, list):
+        return None
+    result: list[ReviewedRowRange] = []
+    previous = prefix_end
+    for row in cast(list[object], rows):
+        if not isinstance(row, list):
+            return None
+        fields = cast(list[object], row)
+        if len(fields) != 4:
+            return None
+        first, end, identity, active = fields
+        if (not isinstance(first, int) or not isinstance(end, int) or not previous <= first < end <= size
+                or not isinstance(identity, str) or not isinstance(active, bool)):
+            return None
+        result.append(ReviewedRowRange(first, end, identity, active))
+        previous = end
+    return ReviewedRanges(prefix_end, tuple(result))
+
+
+def _index_reviewed_ranges(path: Path, data: bytes, stamp: record_store.FileStamp) -> ReviewedRanges:
+    """Index row positions without storing the row contents."""
+    raw = data.splitlines(keepends=True)
+    lines = [line.decode('utf-8') for line in raw]
+    if not any(line.strip() == REVIEWED for line in lines):
+        return ReviewedRanges(len(data), ())
+    columns, first, end = _table(path, lines, REVIEWED)
+    prefix_end = sum(map(len, raw[:first]))
+    offset = prefix_end
+    result: list[ReviewedRowRange] = []
+    verdict = columns.index('Verdict') if 'Verdict' in columns else len(columns)
+    for line, encoded in zip(lines[first:end], raw[first:end], strict=True):
+        cells = _table_cells(line, columns)
+        identity = _plain(cells[0]) if len(cells) == len(columns) else ''
+        has_verdict = verdict < len(cells) and bool(_plain(cells[verdict]))
+        active = not identity or not has_verdict
+        result.append(ReviewedRowRange(offset, offset + len(encoded), identity, active))
+        offset += len(encoded)
+    ranges = ReviewedRanges(prefix_end, tuple(result))
+    if stamp[3] == len(data) and record_store.file_stamp(path) == stamp:
+        try:
+            write_bytes_atomic(_reviewed_ranges_path(path), json.dumps((stamp, *ranges)).encode(), mode=0o600)
+        except OSError:
+            pass
+    return ranges
+
+
+def _listed_review_text(path: Path, *, include_reviewed: bool, selected_rows: frozenset[str]) -> str:
+    """Read To review and the requested ranges of Reviewed."""
+    stamp = record_store.file_stamp(path)
+    if stamp == record_store.MISSING_STAMP:
+        return BODY
+    with path.open('rb', buffering=0) as source:
+        stamp = record_store.status_stamp(os.fstat(source.fileno()))
+        ranges = _saved_reviewed_ranges(path, stamp)
+        if ranges is None or record_store.file_stamp(path) != stamp:
+            # Index old lists and lists that changed outside the writer.
+            data = source.read()
+            ranges = _index_reviewed_ranges(path, data, stamp)
+            parts = [data[:ranges.prefix_end]]
+            parts.extend(data[row.first:row.end] for row in ranges.rows
+                         if _include_reviewed_range(row, include_reviewed, selected_rows))
+        else:
+            parts = [source.read(ranges.prefix_end)]
+            for row in ranges.rows:
+                if _include_reviewed_range(row, include_reviewed, selected_rows):
+                    _ = source.seek(row.first)
+                    parts.append(source.read(row.end - row.first))
+    return b''.join(parts).decode('utf-8').replace('\r\n', '\n').replace('\r', '\n')
+
+
+def _include_reviewed_range(row: ReviewedRowRange, include_reviewed: bool, selected_rows: frozenset[str]) -> bool:
+    if not row.identity:
+        return True
+    return (not selected_rows or row.identity in selected_rows) if include_reviewed else row.active
+
+
 def review_snapshot(path: Path, *, include_reviewed: bool = True, collect_owners: bool = False,
-                    skipped_row: Callable[[str, ChangeReviewError], None] | None = None) -> ReviewListSnapshot:
+                    skipped_row: Callable[[str, ChangeReviewError], None] | None = None,
+                    selected_rows: frozenset[str] = ALL_REVIEW_ROWS) -> ReviewListSnapshot:
     """Read selected tables and retain only owner fields from excluded history."""
     owner_rows: list[dict[str, str]] = []
-    if include_reviewed or not path.exists():
+    if not collect_owners and (not include_reviewed or selected_rows):
+        text = _listed_review_text(path, include_reviewed=include_reviewed, selected_rows=selected_rows)
+    elif include_reviewed or not path.exists():
         text = read(path)
     else:
         lines: list[str] = []
@@ -7267,7 +7390,7 @@ def batch(file: Path) -> list[str]:
             except (ChangeReviewError, OSError, ValueError) as error:
                 raise ChangeReviewError(f"batch item {index}: {error}") from error
         for path, lines in changed.items():
-            write_text_atomic(path, "".join(lines))
+            _write_review_table(path, "".join(lines))
         owners: dict[str, int] = {}
         for item in items:
             owner = _owner(item.path)

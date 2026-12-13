@@ -157,15 +157,17 @@ PROPOSALS_FIELD = "Proposals"
 
 def issues_folder(doc: Path, *, lines: list[str] | None = None) -> Path | None:
     """Return the configured folder, or None when the document has no proposals field."""
-    if lines is None:
-        try:
-            lines = doc.read_text(encoding="utf-8").splitlines()
-        except UnicodeError as error:
-            raise OSError(f"{doc}: {error}") from error
     try:
-        folder = Path(production_field(lines, PROPOSALS_FIELD)).expanduser()
+        if lines is None:
+            with doc.open(encoding="utf-8") as stream:
+                field = production_field((line.rstrip('\n') for line in stream), PROPOSALS_FIELD)
+        else:
+            field = production_field(lines, PROPOSALS_FIELD)
     except Refusal:
         return None
+    except UnicodeError as error:
+        raise OSError(f"{doc}: {error}") from error
+    folder = Path(field).expanduser()
     if folder.is_absolute():
         return folder
     try:
@@ -187,6 +189,10 @@ def file_stamp(path: Path) -> FileStamp:
         status = path.stat()
     except (FileNotFoundError, NotADirectoryError):
         return MISSING_STAMP
+    return status_stamp(status)
+
+
+def status_stamp(status: os.stat_result) -> FileStamp:
     return (status.st_mode, status.st_dev, status.st_ino, status.st_size,
             status.st_mtime_ns, status.st_ctime_ns)
 
@@ -1115,6 +1121,22 @@ def number_fields(path: Path, keys: frozenset[str]) -> Issue:
     except (OSError, UnicodeError) as error:
         raise OSError(f"Cannot read record {path}: {error}") from error
     return record_text_fields(path, text, keys)
+
+
+def read_index_header(path: Path, sources: list[Path] | None, *, keys: frozenset[str] = ALL_FIELDS,
+                      select: Callable[[Issue], bool] | None = None) -> dict[str, list[str]]:
+    """Select records from frontmatter without reading their bodies."""
+    if sources is not None:
+        sources.append(path)
+    try:
+        with path.open(encoding='utf-8', newline='') as stream:
+            header = issues.read_issue_header(stream)
+    except (OSError, UnicodeError) as error:
+        raise OSError(f"Cannot read record {path}: {error}") from error
+    fields = header.decoded_fields(keys)
+    if select is None:
+        return fields
+    return header.decoded_fields() if select(Issue(path, fields)) else {}
 
 
 def record_text_fields(path: Path, text: str, keys: frozenset[str] = ALL_FIELDS) -> Issue:

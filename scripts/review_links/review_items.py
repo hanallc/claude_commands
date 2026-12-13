@@ -855,7 +855,8 @@ def change_queue_name(doc: Path, members: staff.StaffSnapshot, current: Path, be
 
 
 def read_change_list(path: Path, sources: list[Path] | None, *, include_reviewed: bool = True,
-                     collect_owners: bool = False, selected_row: str = '') -> change_review.ReviewListSnapshot:
+                     collect_owners: bool = False, selected_row: str = '',
+                     selected_rows: frozenset[str] = change_review.ALL_REVIEW_ROWS) -> change_review.ReviewListSnapshot:
     """Keep readable rows and report failures through the page's source collector."""
     def skipped(row: str, error: change_review.ChangeReviewError) -> None:
         if row == selected_row and selected_row:
@@ -863,6 +864,9 @@ def read_change_list(path: Path, sources: list[Path] | None, *, include_reviewed
         if isinstance(sources, ReviewSourceStamps):
             sources.skipped_record(path, row, error)
 
+    if selected_rows:
+        return change_review.review_snapshot(path, include_reviewed=include_reviewed, collect_owners=collect_owners,
+                                             skipped_row=skipped, selected_rows=selected_rows)
     if not selected_row and not isinstance(sources, ReviewSourceStamps):
         return change_review.review_snapshot(path, include_reviewed=include_reviewed, collect_owners=collect_owners)
     if isinstance(sources, LinkedReviewSourceStamps) and not (selected_row or collect_owners):
@@ -907,8 +911,11 @@ def change_items(root: Path, members: staff.StaffSnapshot, *, zone: ZoneInfo, do
             if sources is not None:
                 sources.append(path)
             selected_row = selection.key.rsplit('/', 1)[-1] if isinstance(selection, ExactReviewRecord) else ''
+            selected_rows = (frozenset(key.rsplit('/', 1)[-1] for key in selection.paths[path])
+                             if isinstance(selection, ReviewRecordPaths) else change_review.ALL_REVIEW_ROWS)
             snapshots[path] = read_change_list(path, sources, include_reviewed=ReviewState.DONE in states,
-                                               collect_owners=owner_options is not None, selected_row=selected_row)
+                                               collect_owners=owner_options is not None, selected_row=selected_row,
+                                               selected_rows=selected_rows)
     documents = {member.name: doc for member in members.find(kind="showrunner")
                  if (doc := record_store.local_document(member)) is not None}
     routing = change_routing.StaffRouting(members, documents, sources=sources, lists=(
@@ -1253,8 +1260,7 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
             # Another ref can link this store to a second owner.
             legacy_owner = allowed[0] if len(allowed) == 1 and history_scope is record_store.HistoryScope.ALL else ''
             if legacy_owner and (selected_questions is not None or not isinstance(lookup, AllReviewRecords)):
-                fields = record_store.read_header(path, sources=sources, keys=frozenset(('record_type', 'production_id')),
-                                                  strict=sources is not None)
+                fields = record_store.read_index_header(path, sources, keys=frozenset(('record_type', 'production_id')))
                 header = Issue(path, fields)
                 if (header.value('record_type') == 'question' and not header.value('production_id')
                         and shared_store(path, legacy_owner)):
@@ -1263,7 +1269,8 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
             for record in update_registration.selected_question_records(
                     [path], statuses, identities_found, sources, legacy_owner, strict=sources is not None,
                     allowed_owners=(*allowed, staff.StaffId('')) if shared else allowed,
-                    shown_id=lookup.identity if isinstance(lookup, ReviewShownId) else ''):
+                    shown_id=lookup.identity if isinstance(lookup, ReviewShownId) else '',
+                    index_only=isinstance(sources, ReviewSourceStamps)):
                 if not record.owner and history_scope is record_store.HistoryScope.CHECKOUT:
                     continue
                 if shared and not record.owner:
@@ -1414,31 +1421,35 @@ def investigation_items(members: staff.StaffSnapshot, *, owners: tuple[staff.Sta
                         continue
                     if (isinstance(sources, ReviewSourceStamps) or isinstance(history, LinkedInvestigationHistory)
                             or linked_ids is not None):
-                        try:
-                            with path.open(encoding='utf-8', newline='\n') as stream:
+                        with path.open(encoding='utf-8', newline='\n') as stream:
+                            try:
                                 header = issue_store.numbered_header_fields(issue_store.read_numbered_header(stream))
-                            number, state = header['id'].text, header['state'].text
-                        except (ValueError, KeyError) as error:
-                            raise investigation.InvestigationError(f'{path}: {error}') from error
-                        if linked_ids is not None and number not in linked_ids[identity]:
-                            continue
-                        if state == investigation.InvestigationState.READ:
-                            if ReviewState.DONE not in states:
+                                number, state = header['id'].text, header['state'].text
+                                if linked_ids is not None and number not in linked_ids[identity]:
+                                    continue
+                                if state == investigation.InvestigationState.READ:
+                                    if ReviewState.DONE not in states:
+                                        continue
+                                    if (isinstance(history, LinkedInvestigationHistory)
+                                            and f'investigation/{identity}/{number}' not in history.keys
+                                            and 'list_destination' not in header and 'list_move' not in header):
+                                        continue
+                                if (isinstance(sources, ReviewSourceStamps)
+                                        and (encoded := header.get('review_submission')) is not None):
+                                    proof = new_item_dialog.saved_submission_proof_identity(encoded.text, number)
+                                    if proof is not None:
+                                        sources.append(reply_proofs.path_for(proof))
+                                content = record_store.RecordText({key: value.text for key, value in header.items()},
+                                                                  issue_store.read_numbered_body(stream))
+                            except (ValueError, KeyError) as error:
+                                raise investigation.InvestigationError(f'{path}: {error}') from error
+                        record = investigation.read_review_record(path, content=content)
+                    else:
+                        if ReviewState.DONE not in states:
+                            fields = issue_store.frontmatter(path, sources=sources, keys=frozenset({'state'}))
+                            if fields.get('state') == [investigation.InvestigationState.READ]:
                                 continue
-                            if (isinstance(history, LinkedInvestigationHistory)
-                                    and f'investigation/{identity}/{number}' not in history.keys
-                                    and 'list_destination' not in header and 'list_move' not in header):
-                                continue
-                        if (isinstance(sources, ReviewSourceStamps)
-                                and (encoded := header.get('review_submission')) is not None):
-                            proof = new_item_dialog.saved_submission_proof_identity(encoded.text, number)
-                            if proof is not None:
-                                sources.append(reply_proofs.path_for(proof))
-                    elif ReviewState.DONE not in states:
-                        fields = issue_store.frontmatter(path, sources=sources, keys=frozenset({'state'}))
-                        if fields.get('state') == [investigation.InvestigationState.READ]:
-                            continue
-                    record = investigation.read_review_record(path)
+                        record = investigation.read_review_record(path)
                     if (record.owner != identity or investigation_type(record) not in kinds
                             or record.review_presence is investigation.InvestigationReviewPresence.REMOVED
                             and not (isinstance(selection, ExactReviewRecord)
@@ -1819,8 +1830,12 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
             with guard_record(path, sources, skip=(FileNotFoundError, ValueError)) as readable:
                 if not readable or not path.is_file():
                     continue
-                fields = (issue_store.frontmatter(path, sources=sources) if exact or ReviewState.DONE not in states
-                          else record_store.read_header(path, sources=sources, strict=sources is not None))
+                if exact or ReviewState.DONE not in states:
+                    fields = issue_store.frontmatter(path, sources=sources)
+                elif isinstance(sources, ReviewSourceStamps):
+                    fields = record_store.read_index_header(path, sources)
+                else:
+                    fields = record_store.read_header(path, sources=sources, strict=sources is not None)
                 issue = Issue(path, fields)
                 add_issue(issue, candidates)
     else:

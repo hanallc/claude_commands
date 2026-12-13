@@ -1274,9 +1274,10 @@ def find_review_question_in_folder(folder: QuestionFolder,
     return None
 
 
-def read_question_record(path: Path, owner: str = "") -> QuestionRecord:
+def read_question_record(path: Path, owner: str = "", *, index_only: bool = False) -> QuestionRecord:
     """Read one question at its native path."""
-    records = _question_records([Issue(path, record_store.read_header(path, strict=True))], legacy_owner=owner)
+    fields = (record_store.read_index_header(path, None) if index_only else record_store.read_header(path, strict=True))
+    records = _question_records([Issue(path, fields)], legacy_owner=owner)
     if len(records) != 1:
         raise OSError(f"Cannot read a saved question at {path}.")
     return records[0]
@@ -1292,7 +1293,8 @@ def read_review_question(path: Path, owner: str = "") -> QuestionRecord:
 
 def selected_question_records(paths: list[Path], statuses: tuple[str, ...], owner_ids: set[staff.StaffId] | None,
                               sources: list[Path] | None = None, owner: str = "", *, strict: bool = True,
-                              allowed_owners: tuple[staff.StaffId, ...] = (), shown_id: str = "") -> list[QuestionRecord]:
+                              allowed_owners: tuple[staff.StaffId, ...] = (), shown_id: str = "",
+                              index_only: bool = False) -> list[QuestionRecord]:
     """Select by status and owner before decoding the question registration."""
     def wanted(issue: Issue) -> bool:
         production = record_store.record_owner(record_store.RecordKind.QUESTION, issue, owner)
@@ -1318,7 +1320,9 @@ def selected_question_records(paths: list[Path], statuses: tuple[str, ...], owne
     if shown_id:
         keys = keys | {"registration"}
     for path in paths:
-        if strict:
+        if index_only:
+            fields = record_store.read_index_header(path, sources, keys=keys, select=wanted)
+        elif strict:
             fields = record_store.read_header(path, sources=sources, strict=True)
             if not wanted(Issue(path, fields)):
                 continue

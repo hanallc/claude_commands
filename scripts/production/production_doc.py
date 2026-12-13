@@ -5,7 +5,7 @@ import json
 import re
 import shlex
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from enum import Enum
@@ -161,7 +161,7 @@ class PromoteTo(NamedTuple):
     mac: NoMac | MacCheckout
 
 
-def optional_field(lines: list[str], field: str) -> FieldPresent | FieldAbsent:
+def optional_field(lines: Iterable[str], field: str) -> FieldPresent | FieldAbsent:
     prefix = f"- **{field}:**"
     for line in lines:
         if line.startswith(prefix):
@@ -169,7 +169,7 @@ def optional_field(lines: list[str], field: str) -> FieldPresent | FieldAbsent:
     return FieldAbsent()
 
 
-def production_field(lines: list[str], field: str) -> str:
+def production_field(lines: Iterable[str], field: str) -> str:
     """Read a Production Context field without its commentary."""
     present = optional_field(lines, field)
     value = cell_value(present.text) if isinstance(present, FieldPresent) else ""
