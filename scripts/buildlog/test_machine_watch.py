@@ -897,5 +897,23 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.assertIsInstance(machine_watch.mac_reading(self.paths, START), machine_watch.Outage)
 
 
+@final
+class ScalerReadingImportTests(unittest.TestCase):
+    def test_scaler_reading_does_not_import_the_memory_feed(self) -> None:
+        """A sample pass reads the queue view without the memory page modules (L2734)."""
+        scripts = Path(machine_watch.__file__).resolve().parents[1]
+        command = (
+            "import sys; from scripts.buildlog import machine_watch; "
+            "reading = machine_watch.scaler_reading(None, 0.0); "  # The read fails before the target is used.
+            "assert reading is machine_watch.NO_CHANGE, reading; "
+            "assert 'scripts.build_queue.memory_feed' not in sys.modules, 'scaler reading imported memory_feed'"
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            result = subprocess.run([str(scripts / "lib/py"), "-c", command], cwd=scripts.parent,
+                                    env={**os.environ, "BUILDLOG_DIR": folder}, capture_output=True, text=True,
+                                    check=False, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
 if __name__ == "__main__":
     _ = unittest.main()

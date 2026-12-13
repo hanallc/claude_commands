@@ -1351,16 +1351,8 @@ def ci_target_notes(machine: str) -> TargetNotes:
     return {"runs_on": named.text(), "targets": list(named.targets), "mac_text": ""}
 
 
-DAILY_SPENDING_LIMIT = "the daily spending limit is reached"
-MONTHLY_SPENDING_LIMIT = "the monthly spending limit is reached"
 GATE_REASON_NOT_RECORDED = "the queue did not record a reason"
-GATE_SPENDING_REASONS = {"daily_limit": DAILY_SPENDING_LIMIT, "monthly_limit": MONTHLY_SPENDING_LIMIT}
 CLAUDE_GATE_REPOSITORIES = frozenset({"claude", ".claude", "claude_commands"})
-
-
-def candidate_reason_words(reason: str) -> str:
-    """Give the display words for a placement reason."""
-    return placement.PLACEMENT_REASON_TEXT.get(reason, GATE_SPENDING_REASONS.get(reason, reason))
 
 
 def old_claude_gate(step: str, folder: str, project: str = "") -> bool:
@@ -1417,7 +1409,7 @@ def gate_target_reasons(selection: placement.GateTargets | None,
         reason = reason or excluded.get(machine, "")
         if not reason and (machine in named or machine in named_labels):
             continue
-        words = candidate_reason_words(reason)
+        words = placement.candidate_reason_words(reason)
         reasons.append(f"{machine}: {route_reason(words) or GATE_REASON_NOT_RECORDED}")
     return " · ".join(reasons)
 
@@ -3123,7 +3115,8 @@ def machine_wait_reasons(waiter: admission_records.WaitingStep, notes: TargetNot
         if reason in ("", "its turn") and candidates and not any(isinstance(state, placement.AllowedHost) for state in candidates):
             recorded = next((state.reason for state in candidates
                              if not isinstance(state, placement.AllowedHost) and state.reason), "")
-            reason = ("AWS slot" if recorded == "cloud slots full" else route_reason(candidate_reason_words(recorded))) or reason
+            reason = ("AWS slot" if recorded == "cloud slots full"
+                      else route_reason(placement.candidate_reason_words(recorded))) or reason
         mac_routes = mac_routes_by_target.get(machine)
         if mac_routes is not None:
             mac_held = mac_routes.blocked()
@@ -3189,7 +3182,7 @@ def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
                 continue
             reason = wait_why(local_cause) if destination.provider == "local" else "eligible"
         else:
-            reason = candidate_reason_words(state.reason)
+            reason = placement.candidate_reason_words(state.reason)
             if destination.provider == "mac" and reason.startswith(MAC_ASSIGNMENT_HOLD_PREFIX):
                 mac_assignment_wait = True
             if reason == placement.PLACEMENT_REASON_TEXT["busy"]:
