@@ -257,7 +257,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
         self.staff.setUp()
         self.addCleanup(self.staff.doCleanups)
         configuration = Path(os.environ["CONF_DIR"])
-        _ = write_config_fixture(configuration / "showrunners.conf", "faults_to=showrunner-faults\nalways=\n")
+        _ = write_config_fixture(configuration / "showrunners.conf", "faults_to=showrunner-faults\nalways=quota-notices\n")
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = self.enterContext(private_publication_peer(self.root))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {

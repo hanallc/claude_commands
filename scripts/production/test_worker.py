@@ -766,6 +766,12 @@ class WorkerCommandTests(unittest.TestCase):
                             self.assertEqual((code, errors), (0, ""))
                             replies = expected if placement in ("current", "parallel") else []
                             self.assertEqual(output.splitlines(), ["unit: workers unchanged", *replies])
+                    parent = opened.row.parent
+                    assert isinstance(parent, staff.ReportsTo)
+                    with redirect_stdout(io.StringIO()) as selected, redirect_stderr(io.StringIO()):
+                        _ = worker.restore(parent.id, only=frozenset({staff.StaffId("another-worker")}))
+                    # A restore of one worker lists no pass of another worker.
+                    self.assertNotIn("; dispatch ", selected.getvalue())
                     self.assertEqual((state_path.read_bytes(), len(self.fixture.world.launches)), before)
                 self.assertEqual(self.agent.submitted, [])
                 code, output, errors = self.command("list", "--json")

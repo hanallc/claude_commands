@@ -5795,7 +5795,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_review_window_clears_frozen_controls(self) -> None:
-        review = investigation.file(OWNER.id, "Check the result", "Read the review.", waiting_why="Work continues.")
+        review = investigation.write_record(OWNER.id, "Check the result", "Read the review.", waiting_why="Work continues.")
         key = review_items.investigation_record_key(review)
         for number in range(1, 19):
             item = self.add(f"Item {number}", number=number)
@@ -5963,8 +5963,10 @@ window.fetch=()=>new Promise(resolve=>{
   document.querySelector('#filter-show-closed').click();
   await paint();
   item().querySelector('.list-toggle').click();
+  // A Closed answered Question keeps only its "Make it a work item" menu (List 1677).
   check(recordIsOpen(item()) && detail().querySelector('[data-closed-note]') &&
-        !detail().querySelector('[data-feedback-form], [data-kept-question-updates], [data-go-form]'),
+        !detail().querySelector('[data-feedback-form]:not([data-closed-actions]), [data-closed-actions] [value="read"], '
+                                + '[data-kept-question-updates], [data-go-form]'),
         'The saved Closed card opens before the page refresh.');
  }finally{
   window.fetch=fetchPage;
@@ -6291,6 +6293,8 @@ window.fetch=()=>new Promise(resolve=>{
         # List 2495: nothing stays open, so Mark read closes the question.
         self.assertIs(the_list.mark_read(MORTY.id, item.id, source=the_list.PAGE_SOURCE).state,
                       the_list.ItemState.CLOSED)
+        read = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
+        self.assertIn('data-work-item-menu', read.get("detail_html", ""))
 
         key = "question/read-field-updates"
         exchange = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, key, "initial",
@@ -6483,8 +6487,47 @@ window.fetch=()=>new Promise(resolve=>{
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_make_it_a_work_item_menu_sets_the_kind(self) -> None:
         self.file_answered_studio_question()
+        members = staff.snapshot()
+        exchange = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, f"question/{OWNER.id}/width.md", "initial",
+            list_exchange.Direction.QUESTION_TO_NATE, "Which width fits?", NOW, OWNER.id, list_exchange.Nate.USER,
+            list_exchange.ExchangeAnswer("Use 800 pixels.", NOW, list_exchange.AnswerRead.READ))
+        with the_list.lock_exchange_source(exchange.source_key) as source:
+            waiting = the_list.file_exchanges(source, (exchange,), exchange.question,
+                linked=the_list.NextNumber.AVAILABLE, owner=OWNER.id, members=members)
+        _ = the_list.update(waiting.keeper, f"L{waiting.number}", {"marks": frozenset({the_list.ItemMark.NEEDS_ME})},
+                            source="fixture")
+        delivered = replace(exchange, source_key=f"question/{OWNER.id}/delivered.md")
+        with the_list.lock_exchange_source(delivered.source_key) as source:
+            destination = the_list.file_exchanges(source, (delivered,), "Question: " + delivered.question,
+                linked=the_list.NextNumber.AVAILABLE, owner=OWNER.id, members=members)
+        path = the_list.folder(destination.keeper) / f"L{destination.number}.md"
+        _ = path.write_text(path.read_text().replace('state: "Working"', 'state: "Delivered"', 1))
+        prompt = replace(exchange, source_key=f"question/{OWNER.id}/working.md")
+        with the_list.lock_exchange_source(prompt.source_key) as source:
+            working = the_list.file_exchanges(source, (prompt,), "Question: Which layout fits?",
+                linked=the_list.NextNumber.AVAILABLE, owner=OWNER.id, members=members)
+        reply = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, prompt.source_key, "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "Does it fit a phone?", NOW, list_exchange.Nate.USER, OWNER.id,
+            list_exchange.ExchangeAnswer("Yes.", NOW, list_exchange.AnswerRead.READ))
+        with the_list.lock_exchange_source(prompt.source_key) as source:
+            _ = the_list.file_exchanges(source, (prompt, reply), prompt.question, linked=working,
+                                        owner=OWNER.id, members=members)
+        # List 2495: Mark read on the last answer closes a question, so the fixture writes the Working state.
+        working_path = the_list.folder(working.keeper) / f"L{working.number}.md"
+        _ = working_path.write_text(re.sub(r'^state: ".*"$', 'state: "Working"', working_path.read_text(),
+                                           count=1, flags=re.MULTILINE))
+        pending = replace(exchange, source_key=f"question/{OWNER.id}/waits.md", answer=list_exchange.QuestionWithoutAnswer.OPEN)
+        with the_list.lock_exchange_source(pending.source_key) as source:
+            unready = the_list.file_exchanges(source, (pending,), pending.question,
+                linked=the_list.NextNumber.AVAILABLE, owner=OWNER.id, members=members)
+        foreign = replace(reply, source=list_exchange.Source.LIST, source_key="list/foreign")
+        with the_list.lock_exchange_source(foreign.source_key) as source:
+            _ = the_list.file_exchanges(source, (foreign,), foreign.question, linked=unready,
+                                        owner=OWNER.id, members=members)
+        _ = the_list.update(unready.keeper, f"L{unready.number}", {"related_to": (destination.number,)}, source="fixture")
+        _ = the_list.add_tag(destination.keeper, "L3", the_list.Tag("layout"), source="fixture")
         with self.studio_review_server() as origin:
-            self.open_studio_review_fixture(origin)
+            self.open_studio_review_fixture(origin, "#show=all")
             self.studio_review_check(r"""
  document.querySelector('[data-list]').dataset.undoSeconds='0';
  const item=row(1);
@@ -6502,11 +6545,89 @@ window.fetch=()=>new Promise(resolve=>{
  toggle.click();await paint();
  menu.closest('form').elements.words.click();await paint();
  check(choices.hidden,'A click outside closes the menu.');
- toggle.click();await paint();
- choices.querySelector('[value="work-item-investigation"]').click();
- await until(()=>item.dataset.state==='Working');
- check(!recordDetails(item).querySelector('[data-work-item-menu]'),'A work item has no menu.');
+ toggle.focus();
+ toggle.click();
+ check(choices.matches(':popover-open'),'The menu opens before the search receives focus.');
+ const search=document.querySelector('#list-search');
+ search.focus();
+ search.value='width';
+ search.dispatchEvent(new Event('input',{bubbles:true}));
+ search.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+ if(search.value!=='' || document.activeElement!==search)
+  throw new Error('Escape did not clear the search and keep its focus.');
+ menu.closest('form').querySelector('[value="read"]').click();
+ await until(()=>row(1)?.dataset.state==='Closed' && !recordIsOpen(row(1)));
+ check(row(4).dataset.state==='Working','The Working fixture starts in Working.');
+
+ const cases=[
+  ['Closed',1,'[data-work-item-toggle]','investigation','investigation','Which width?',['investigation']],
+  ['Needs me',2,'[data-work-item-toggle]','proposal','proposal','Which width fits?',['proposal']],
+  ['Working',4,'[data-work-item-toggle]','bug','bug','Bug: Which layout fits?',[]],
+  ['Delivered',3,'[data-work-item-toggle]','efficiency','proposal','Which width fits?',['layout','efficiency']]
+ ];
+ for(const [view,number,selector,choice,type,title,tags] of cases){
+  const linked=view==='Delivered';
+  if(linked){
+   const detail=await openRow(row(5));
+   check(!detail.querySelector('[data-work-item-menu]'),'An unrelated answer does not enable conversion.');
+   const link=detail.querySelector('[data-list-linked-card][href$="L3"]');
+   link.click();
+   check(dialog.open,'The linked item opens in the dialog.');
+   const linkedDetail=await readyDetail(dialog.querySelector('[data-list-item]'));
+   const toggle=linkedDetail.querySelector(selector);
+   const menu=toggle.nextElementSibling;
+   toggle.focus();
+   toggle.click();
+   const escape=()=>toggle.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+   check(menu.matches(':popover-open'),'The linked conversion menu opens.');
+   escape();
+   check(!menu.matches(':popover-open') && dialog.open && document.activeElement===toggle,
+    'The first Escape closes the menu and keeps the linked card open.');
+   escape();
+   check(!dialog.open,'The second Escape closes the linked card.');
+   link.click();
+  }
+  const current=()=>linked ? dialog.querySelector('[data-list-item]') : row(number);
+  const detail=await (linked ? readyDetail(current()) : openRow(current()));
+  if(view!=='Needs me') check(current().dataset.state===view,view+' is the current state.');
+  const button=detail.querySelector(selector);
+  button.scrollIntoView({block:'center',behavior:'instant'});
+  await paint();
+  button.click();
+  const options=[...button.nextElementSibling.querySelectorAll('[role=menuitem]')];
+  const {clientWidth:width,clientHeight:height}=document.documentElement;
+  for(const option of options){
+   const box=option.getBoundingClientRect();
+   const visible=box.width>0 && box.height>0 && box.left>=0 && box.right<=width &&
+    box.top>=0 && box.bottom<=height;
+   const corners=[[box.left+4,box.top+4],[box.right-4,box.bottom-4]];
+   check(visible && corners.every(([x,y])=>option.contains(document.elementFromPoint(x,y))),
+    view+' shows '+option.querySelector('b').textContent+' in full.');
+  }
+  button.nextElementSibling.querySelector('[value="work-item-'+choice+'"]').click();
+  await until(()=>current()?.dataset.state==='Working' && current().dataset.itemType===type);
+  const rowTitle=current().querySelector('[data-label="Item"]');
+  check(rowTitle.querySelector('[data-item-type]')?.dataset.itemType===type,view+' shows the new type icon.');
+  check(rowTitle.querySelector('strong').textContent===title,view+' shows the new title.');
+  const shownTags=JSON.parse(current().dataset.tags||'[]');
+  check(shownTags.sort().join()===tags.sort().join(),view+' shows the saved tags: '+shownTags.join());
+  const saved=linked ? await readyDetail(current()) : await openRow(current());
+  await until(()=>!recordDetails(current())?.querySelector('[data-work-item-menu]'));
+  check(saved && (!linked || dialog.open),view+' keeps the saved detail available.');
+ }
 """)
+        for identity, kind, title, tags in (
+            ("L1", the_list.ItemType.INVESTIGATION, "Which width?", {"investigation"}),
+            ("L2", the_list.ItemType.PROPOSAL, "Which width fits?", {"proposal"}),
+            ("L3", the_list.ItemType.PROPOSAL, "Which width fits?", {"layout", "efficiency"}),
+            ("L4", the_list.ItemType.BUG, "Bug: Which layout fits?", set[str]()),
+        ):
+            with self.subTest(item=identity):
+                saved = the_list.load(MORTY.id, identity)
+                self.assertIs(saved.state, the_list.ItemState.WORKING)
+                self.assertIs(saved.item_type, kind)
+                self.assertEqual(saved.title, title)
+                self.assertEqual({tag.text for tag in saved.tags}, tags)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_shows_an_open_question_update_on_request(self) -> None:
@@ -7130,7 +7251,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_evidence_opens_only_reviews_linked_to_the_item(self) -> None:
-        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         key = review_items.investigation_record_key(review)
         output = io.StringIO()
         with redirect_stdout(output):
@@ -7202,7 +7323,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_review_close_restores_the_source_row_after_refresh(self) -> None:
-        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         key = review_items.investigation_record_key(review)
         for number in range(1, 19):
             item = self.add(f"Item {number}", number=number)
@@ -7240,7 +7361,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_rejects_a_cut_review_card(self) -> None:
-        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         key = review_items.investigation_record_key(review)
         item = self.add("Open the linked Review", number=1)
         _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
@@ -7303,7 +7424,7 @@ window.fetch=()=>new Promise(resolve=>{
         _, page, status = self.linked_change_records(item)
         with patch.object(change_review, "_commit"):
             _ = change_review.set_row_kind(page.review_list, "C1", "See in action", page.production)
-        review = investigation.file(OWNER.id, "Find the cause", "Read the published change.", waiting_why="Work continues.")
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the published change.", waiting_why="Work continues.")
         _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
         published = status.root / "change"
         published.mkdir(parents=True)
@@ -7333,7 +7454,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_review_frame_keeps_a_static_snapshot(self) -> None:
-        review = investigation.file(OWNER.id, "Find the cause", "Read the snapshot.", waiting_why="Work continues.")
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the snapshot.", waiting_why="Work continues.")
         item = self.add("Open the linked Review", number=1)
         _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
         with self.studio_review_server() as origin:
@@ -7359,7 +7480,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_shows_the_missing_review_card(self) -> None:
-        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         item = self.add("Open the linked Review", number=1)
         _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
         with self.studio_review_server() as origin:
@@ -7381,7 +7502,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_reports_a_cut_review_card_after_it_hides(self) -> None:
-        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         item = self.add("Open the linked Review", number=1)
         _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
         send = serve.ReviewLinksHandler.send_encoded_response
@@ -7411,7 +7532,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_clears_a_hidden_source_review_failure_after_recovery_or_close(self) -> None:
-        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         item = self.add("Open the linked Review", the_list.ItemState.NEW, number=1)
         _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
         _ = self.add("Keep Working available", the_list.ItemState.WORKING, number=2)
@@ -7475,7 +7596,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_shows_the_review_card_while_its_image_loads(self) -> None:
-        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         item = self.add("Open the linked Review", number=1)
         _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
         release_image = threading.Event()
@@ -7518,7 +7639,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_refresh_reads_the_current_linked_review(self) -> None:
-        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         item = self.add("Open the linked Review", number=1)
         key = review_items.investigation_record_key(review)
         _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
@@ -7554,7 +7675,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_keeps_the_copy_on_a_pasted_review_link(self) -> None:
-        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         item = self.add("Open the pasted Review link", number=1)
         key = review_items.investigation_record_key(review)
         _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
@@ -7611,7 +7732,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_review_mark_read_updates_the_item_behind_the_window(self) -> None:
-        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         key = review_items.investigation_record_key(review)
         item = self.add("Read the linked answer", number=1)
         _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
@@ -9012,7 +9133,7 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
 
     def test_list_detail_uses_a_published_done_review(self) -> None:
         root = self.root / 'reviews'
-        report = investigation.file(OWNER.id, 'Find the cause', 'Why did it stop?',
+        report = investigation.write_record(OWNER.id, 'Find the cause', 'Why did it stop?',
                                     waiting_why='The owner must complete the investigation.')
         _ = investigation.answer(OWNER.id, report.id, 'The cause is known.')
         _ = investigation.mark_read(OWNER.id, report.id)
@@ -9045,7 +9166,7 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
                 OWNER.id, OWNER.id, "Check " + identity, state, times, (), (), source))
             return key
 
-        question = investigation.file(OWNER.id, "Find the cause", "Why did it stop?", waiting_why='The owner must complete the investigation.')
+        question = investigation.write_record(OWNER.id, "Find the cause", "Why did it stop?", waiting_why='The owner must complete the investigation.')
         _ = investigation.answer(OWNER.id, question.id, "The cause is known.")
         answer = review_items.investigation_items(staff.snapshot())[0]
         waiting, done = review_items.ReviewState.WAITING, review_items.ReviewState.DONE

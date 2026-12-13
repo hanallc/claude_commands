@@ -44,7 +44,7 @@ from scripts.statusline import rebuild_row
 
 
 MORTY = staff.StaffRow(staff.StaffId("536997b5-4415-4cb1-b683-d777e02e9a22"), "producer", "morty", staff.StaffRoot(),
-                        current_session=staff.StaffId("536997b5-4415-4cb1-b683-d777e02e9a22"))
+                        current_session=staff.StaffId("536997b5-4415-4cb1-b683-d777e02e9a22"), duties=(staff.Duty.GO_COPIES,))
 OWNER = staff.StaffRow(staff.StaffId("a0882376-677b-4da5-adbb-f11db9146021"), "showrunner", "sdlc", staff.StaffRoot(),
                         current_session=staff.StaffId("a0882376-677b-4da5-adbb-f11db9146021"),
                         showrunner_log=staff.ShowrunnerLog(Path("progress.log")))
@@ -2574,7 +2574,7 @@ window.fixtureRefreshList=async()=>{
 
     def file_repaired_report(self, title: str, instructions: str = "Open the menu.", *,
                              kind: the_list.ReportKind = the_list.ReportKind.BUG) -> the_list.ListItem:
-        native = investigation.file(OWNER.id, title, "The menu hides choices.", waiting_why="sdlc checks the menu.")
+        native = investigation.write_record(OWNER.id, title, "The menu hides choices.", waiting_why="sdlc checks the menu.")
         report = the_list.ListReport(kind, review_items.investigation_record_key(native), native.question)
         destination = the_list.file_report(MORTY.id, report, native.title, owner=OWNER.id, producer=DWIGHT.id,
                                            unit="", source="nate")

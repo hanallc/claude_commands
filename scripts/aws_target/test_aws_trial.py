@@ -93,9 +93,7 @@ class GuestTests(unittest.TestCase):
         write_guest_config(root)
         _ = write_config_fixture(root / 'gate.conf', 'gate_time_limit_factor=1.5\n')
         _ = (root / 'buildlog.conf').write_text(
-            '# range: 0..\nindex_unused_days=2\n'
-            + '# range: 0..\nindex_touch_minutes=60\n'
-            + '# whole: 1..\nindex_spill_pages=65536\n')
+            '# whole: 1..\nindex_spill_pages=65536\n')
         _ = (root / 'build_folders.conf').write_text(
             f'roots.system={root}\nroots.build={root / "build"}\nroots.gate={root / "gate"}\n'
             + '# whole: 1..\nnames.suffix_length=8\n'

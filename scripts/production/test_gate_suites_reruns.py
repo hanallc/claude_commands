@@ -72,7 +72,7 @@ class MergeGateRerunsTests(GateSuitesFixture):
         self.assertEqual(gate.read_measures(self.state / "runner/module_peak_mib.json"),
                          {"hooks/test_first.py": 48.0})
         message, = [call for call in self.calls() if call["tool"] == "send.py"]
-        self.assertEqual(message["args"][:4], ["--to", "sdlc", "--from", "gate"])
+        self.assertEqual(message["args"][:4], ["--to", self.gate_alert_address, "--from", "gate"])
         text = message["args"][message["args"].index("--text") + 1]
         self.assertIn("the gate fails", text)
         self.assertNotIn("runs again alone", text)
@@ -103,7 +103,7 @@ class MergeGateRerunsTests(GateSuitesFixture):
                 self.assertIn("passed on rerun alone; first run", output.getvalue())
                 messages = [call for call in self.calls() if call["tool"] == "send.py"]
                 self.assertEqual(len(messages), 1)
-                self.assertEqual(messages[0]["args"][:4], ["--to", "sdlc", "--from", "gate"])
+                self.assertEqual(messages[0]["args"][:4], ["--to", self.gate_alert_address, "--from", "gate"])
                 text = messages[0]["args"][messages[0]["args"].index("--text") + 1]
                 for detail in (mode.value, "integration", self.base[:7], "hooks/test_first.py", "5.000 GiB",
                                "limit 4 GiB", "runs again alone"):

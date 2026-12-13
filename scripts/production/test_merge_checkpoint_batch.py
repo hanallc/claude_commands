@@ -383,6 +383,22 @@ print("still waiting for memory: src/alpha.txt", file=sys.stderr, flush=True)
                     self.assertIn(f"{beta_review} has no `## To review` section", result.stdout)
                     self.assertEqual(result.stdout.count("main did not move"), 2, result.stdout)
                     continue
+                if outcome == "second directory sync fails":
+                    # List 2467 rule 1 (astra P1-6): rows of an unconfirmed list write can lack their item links,
+                    # so the run fails. The merges are on main, and the next merge run binds the rows.
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    _ = self.assert_landed(start, [first, second])
+                    self.assertIn(f"change review: failed — {beta_review}: durability unconfirmed", result.stdout)
+                    self.assertIn("fixture directory sync failed", result.stdout)
+                    self.assertNotIn(f"{beta_review} not written", result.stdout)
+                    lines = [line for line in result.stdout.splitlines() if "row(s) added to" in line]
+                    self.assertEqual(len(lines), 2, result.stdout)
+                    for path, change in ((review, "Alpha changes"), (beta_review, "Beta changes")):
+                        self.assertTrue(any(f"1 row(s) added to {path}; | C1 | {change} |" in line for line in lines), lines)
+                    for unit in ("alpha", "beta"):
+                        self.assertIn(f"send {unit}: phase 2 (", result.stdout)
+                    self.assertEqual(result.stdout.count("nothing to resend: the merge is on main"), 2, result.stdout)
+                    continue
                 if push_failed:
                     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                     self.assertEqual(self.showrunner_state(), showrunner)
@@ -434,11 +450,7 @@ print("still waiting for memory: src/alpha.txt", file=sys.stderr, flush=True)
                         self.assertIn(f" · {merges[1][:9]} |", beta_review.read_text(), result.stdout + result.stderr)
                     self.assertIn("alpha phase 2", self.log.read_text())
                     self.assertIn("beta phase 2", beta_log.read_text())
-                    if outcome == "second directory sync fails":
-                        self.assertIn(f"change review: warning — {beta_review}: durability unconfirmed", result.stdout)
-                        self.assertIn("fixture directory sync failed", result.stdout)
-                        self.assertNotIn(f"{beta_review} not written", result.stdout)
-                    if outcome in ("separate lists", "second directory sync fails"):
+                    if outcome == "separate lists":
                         lines = [line for line in result.stdout.splitlines() if "row(s) added to" in line]
                         self.assertEqual(len(lines), 2, result.stdout)
                         for path, change in ((review, "Alpha changes"), (beta_review, "Beta changes")):
@@ -3866,6 +3878,50 @@ if not changed.exists():
         fixture_list_items(self.env, 1)
         self.assert_carried_entry(self.row(
             "gamma", 3, review_text="Change-Review: Change gamma | Open the change | It appears | after deploy | image {image}"))
+
+    def test_two_carried_commits_on_one_item_each_get_an_entry(self) -> None:
+        # astra round 4 P1-2 (List 2467 rule 1): an entry answers one (commit, item) pair, not the item.
+        fixture_list_items(self.env, 1)
+        gamma = self.row("gamma", 3, review_text="Change-Review: none — first repair")
+        delta = self.row("delta", 3, ancestor=gamma, path="src/delta-part.txt",
+                         review_text="Change-Review: none — second repair")
+        alpha = self.row("alpha", 1, ancestor=delta, subject="checkpoint(alpha): phase l1")
+        with self.gate(lambda _: self.red()):
+            result = self.batch(alpha, phase="l1")
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        text = self.review.read_text(encoding="utf-8")
+        self.assertIn("No visible change: first repair", text, self.last_batch_output)
+        self.assertIn("No visible change: second repair", text, self.last_batch_output)
+
+    def test_a_carried_commit_with_the_title_of_its_checkpoint_keeps_its_item(self) -> None:
+        # astra round 4 P1-3 (List 2467 rule 1): the checkpoint replaces only the items it names itself.
+        fixture_list_items(self.env, 1)
+        line = "Change-Review: Same change | Open the change | It appears | image {image}"
+        gamma = self.row("gamma", 3, review_text=line)
+        alpha = self.row("alpha", 1, ancestor=gamma, subject="checkpoint(alpha): phase l1", review_text=line)
+        with self.gate(lambda _: self.red()):
+            result = self.batch(alpha, phase="l1")
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        self.assertEqual(sorted(item for item, _ in self.entries()), ["L1", "L3"], self.last_batch_output)
+
+    def test_a_carried_merge_commit_trailer_gets_an_entry(self) -> None:
+        # astra round 4 P1-4 (List 2467 rule 1): a merge commit that the row carries names L3 in its trailer.
+        fixture_list_items(self.env, 1, 3)
+        gamma = self.row("gamma", 3, names_item=False, review_text="Change-Review: none — gamma part")
+        _ = self.git("merge", "--no-ff", gamma.commit, "-m",
+                     "Merge gamma\n\nChange-Review-Item: L3\nChange-Review: none — carried merge",
+                     cwd=self.unit, fixture_trailer=False)
+        alpha = self.row("alpha", 1, subject="checkpoint(alpha): phase l1")
+        with self.gate(lambda _: self.red()):
+            result = self.batch(alpha, phase="l1")
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        self.assertEqual(sorted(item for item, _ in self.entries()), ["L1", "L3"], self.last_batch_output)
+
+    def test_a_carried_line_whose_image_fails_still_gets_an_entry(self) -> None:
+        # astra round 4 P1-5 (List 2467 rule 1): a ready line counts only when its row is written.
+        fixture_list_items(self.env, 1)
+        self.assert_carried_entry(self.row(
+            "gamma", 3, review_text="Change-Review: Change gamma | Open the change | It appears | image fedcba987654"))
 
     def test_two_changes_on_one_list_item_get_distinct_entries(self) -> None:
         alpha = self.row("alpha", 1)

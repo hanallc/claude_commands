@@ -4442,7 +4442,7 @@ _QUESTION_TRANSITIONS: frozenset[QuestionTransition] = frozenset({
     *((kind, ItemState.WORKING, QuestionMove.REPLY, ItemState.ANSWERED) for kind in QuestionItemKind),
     *((kind, ItemState.ANSWERED, QuestionMove.FOLLOW_UP, ItemState.WORKING) for kind in QuestionItemKind),
     *((kind, state, QuestionMove.MAKE_WORK_ITEM, ItemState.WORKING) for kind in QuestionItemKind
-      for state in (ItemState.NEW, ItemState.ANSWERED)),
+      for state in (ItemState.NEW, ItemState.ANSWERED, ItemState.DELIVERED, ItemState.CLOSED)),
     *((QuestionItemKind.TO_NATE, state, QuestionMove.FILE, target)
       for state in (ItemState.NEW, ItemState.WORKING, ItemState.ANSWERED)
       for target in (ItemState.NEW, ItemState.WORKING, ItemState.CLOSED)),
@@ -5632,7 +5632,7 @@ def apply_linked_change_fault(keeper: staff.StaffId, identity: str, key: str, at
 
 
 def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner: ItemOwner,
-                producer: staff.StaffId, unit: str, source: str,
+                producer: staff.StaffId, unit: str | ReviewListUnit, source: str,
                 reservation: Path | NextNumber | investigation.ListDestination |
                              investigation.PendingListMove | NewReportItem | _ChangeVerdictFiling = NextNumber.AVAILABLE,
                 state: ItemState = ItemState.NEW,
@@ -5733,12 +5733,14 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
             chosen = store.next_number() if isinstance(reserved, NextNumber) else reserved.number
             linked = any(report.evidence_key in row.item.reviews for row in rows)
             reviews = () if linked or report.evidence_key.startswith('investigation/') else (report.evidence_key,)
-            new_fields: ItemChanges = {"producer": producer, "unit": unit, "state": state}
+            members = staff.authority_snapshot()
+            unit_name = _review_unit_name(unit, members) if isinstance(unit, ReviewListUnit) else unit
+            new_fields: ItemChanges = {"producer": producer, "unit": unit_name, "state": state}
             if state is ItemState.WORKING:
                 new_fields["eta"] = EtaStatus.NO_ETA_YET
             item = replace(_new_item(chosen, title, owner, keeper, source, new_fields,
                                      reviews=reviews, requested_by=requested_by), report=report)
-            _require_active_producers((item.producer,), staff.authority_snapshot())
+            _require_active_producers((item.producer,), members)
             if isinstance(reserved, NextNumber):
                 store.reserve_number(chosen)
         if verdict is not None:
@@ -9032,18 +9034,18 @@ def _require_filed_close_before_conversion(keeper: staff.StaffId, item: ListItem
 
 
 def make_work_item(keeper: staff.StaffId, identity: str, kind: WorkItemKind, *, source: str) -> ListItem:
-    """Make an open question item a Working item of the kind; it keeps its number, words and log."""
+    """Make a question a Working item and keep its number, words and log."""
+    item_type = ItemType.PROPOSAL if kind is WorkItemKind.EFFICIENCY else ItemType(kind.value)
+
     def edit(item: ListItem, _: datetime) -> ListItem:
         if not isinstance(item.question_kind, QuestionItemKind):
             raise ListError("Only a question item can become a work item.")
-        if item.state is ItemState.CLOSED:
-            raise ListError("This question is closed.")
         _require_filed_close_before_conversion(keeper, item, question_source)
         tag = WORK_ITEM_TAGS.get(kind)
         tags = item.tags if tag is None or tag in item.tags else (*item.tags, tag)
-        typed = ItemType.BUG if kind is WorkItemKind.BUG else item.item_type
-        converted = replace(item, title=work_item_title(item.title, kind), state=ItemState.WORKING,
-                            item_type=typed,
+        # An answered question converts in each state, Closed included (List 1677).
+        converted = replace(item, title=work_item_title(item.title, kind), state=ItemState.WORKING, item_type=item_type,
+                            closed=NoTimestamp.UNSET, closing_words="",
                             native_question=NoQuestionItem.ORDINARY, keyless_question_kind=NoQuestionItem.ORDINARY, tags=tags)
         refusal_prompt = _refusal_prompt(item) if source == PAGE_SOURCE else None
         if refusal_prompt is not None:
@@ -9058,10 +9060,7 @@ def make_work_item(keeper: staff.StaffId, identity: str, kind: WorkItemKind, *, 
         return converted
 
     def event(item: ListItem) -> FieldChange:
-        fields: LogFields = {"title": item.title, "state": item.state}
-        if kind is WorkItemKind.BUG:
-            fields["item_type"] = ItemType.BUG
-        return FieldChange("Updated", fields)
+        return FieldChange("Updated", {"title": item.title, "state": item.state, "item_type": item_type})
 
     # The edit logs the tag change after this entry.
     with (_studio_refusal(keeper, identity, source == PAGE_SOURCE) as refusal,

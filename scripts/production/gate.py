@@ -6,7 +6,7 @@ The governor starts a job when its expected memory fits and a CPU slot is free.
 With no job running, the governor always starts one job.
 Memory samples update the queue reservation and the recorded peaks.
 A module above the governor's memory limit stops and runs again alone.
-gate.conf sets the memory retry count. Each stop sends a message to sdlc.
+gate.conf sets the memory retry count. Each stop sends a message to the gate-alerts duty holder.
 A job still running at the module time limit fails the gate (default 1800 s).
 After the parallel pass, up to eight failed test modules run once more, alone.
 A rerun names only the failed tests when each failure is inside a named test.
@@ -20,7 +20,7 @@ WholeMachine reruns failures for named or selected modules, or when the caller e
 Merge and tests-only runs omit type checks.
 A daily --types-only run checks all scripts, including hooks.
 A nightly type failure reports the checker output without requiring full test runs.
-The daily service records a red type check on main and notifies sdlc.
+The daily service records a red type check on main and notifies the production owner.
 The nightly run sends type diagnostics to the units that changed the code.
 The user receives one result push if the daily failure stays unassigned past the assignment window.
 A failure before the checks start sends the reason and the next run time.
@@ -96,7 +96,7 @@ from scripts.lib.build_steps import (
 )
 from scripts.lib.waiting_rows import matching_worktree_entries
 from scripts.lint import memory_admit
-from scripts.production import affected_modules, showrunners, staff  # noqa: E402
+from scripts.production import affected_modules, duty_alert, showrunners, staff  # noqa: E402
 from scripts.production.gate_modules import (
     FAST_TRACK_IMPORTS, GateRefused, discover_test_modules, is_test_module, read_import_paths, test_module_name,
 )
@@ -567,7 +567,8 @@ def tell_memory_stop(repo: Path, job: RunningGateJob, limit_gib: float,
         text = (f"{mode.value} gate {branch} checkpoint {checkpoint}.\n"
                 f"{job.suite}/{job.module} stopped at {job.peak_memory_mib / 1024:.3f} GiB; "
                 f"limit {limit_gib:g} GiB; {action}.")
-        sent = subprocess.run(session_send.send_argv("--to", "sdlc", "--from", "gate", "--text", text, urgent=False),
+        recipient = duty_alert.recipient(staff.Duty.GATE_ALERTS)
+        sent = subprocess.run(session_send.send_argv("--to", recipient.address, "--from", "gate", "--text", recipient.message(text), urgent=False),
                               stdin=subprocess.DEVNULL, capture_output=True, text=True,
                               check=False, timeout=send_budget.seconds())
         if sent.returncode:
@@ -3673,7 +3674,7 @@ _NIGHTLY_TESTS_NOT_DUE = "not part of this check"
 
 @dataclass(frozen=True)
 class NightlyNoticeUnreceived:
-    """sdlc has no confirmed delivery of this result."""
+    """The production owner has no confirmed delivery of this result."""
 
 
 @dataclass(frozen=True)
@@ -3909,21 +3910,23 @@ def assign_nightly_red(unit: str, identity: str = "") -> int:
     return 0
 
 
-def alert_nightly_unassigned(directory: Path, result: NightlyRedResult) -> bool:
+def alert_nightly_unassigned(directory: Path, result: NightlyRedResult, *,
+                             owner_for_branch: Callable[[str], str], notices: showrunners.NoticeBatch) -> bool:
     """Tell the production owner once in each assignment window that a red result has no assigned fix."""
     window = timedelta(minutes=conf.read("gate").whole("nightly_assign_minutes"))
     now = datetime.now(UTC)
     since = datetime.fromisoformat(result.alerted.at if isinstance(result.alerted, NightlyAlertSent) else result.finished)
     if now - since < window:
         return False
-    owner = nightly_owner_name(GateArguments(merge_branch=result.branch))
+    owner = owner_for_branch(result.branch)
     minutes = int((now - datetime.fromisoformat(result.finished)).total_seconds() // 60)
     job = read_step_names().shown("test-nightly")
-    outcome = showrunners.tell(owner, f"gate-nightly-unassigned:{result.id}",
+    outcome = notices.tell(owner, f"gate-nightly-unassigned:{result.id}",
         f"The {job} result {result.id} has no assigned fix after {minutes} minutes. "
         + f"{result.branch} tree {result.tree}. Type check: {result.types}. Full tests: {result.tests}. "
         + f"Assign the fix: gate.py nightly-assigned --result {result.id} --unit UNIT.")
-    print(f"Nightly assignment alert: {outcome}", flush=True)
+    if outcome is not None:
+        print(f"Nightly assignment alert: {outcome}", flush=True)
     if outcome != f"told {owner}":
         return False
     save_nightly_red(directory, replace(result, alerted=NightlyAlertSent(now.isoformat())))
@@ -3947,11 +3950,17 @@ def check_nightly_reds(check: Callable[[Path, NightlyRedResult], bool], error_la
 
 
 def check_nightly_assignments() -> int:
+    @cache
+    def owner_for_branch(branch: str) -> str:
+        return nightly_owner_name(GateArguments(merge_branch=branch))
+
+    notices = showrunners.NoticeBatch()
     # Try the main-red lock before the nightly scan.
     with main_red_lock() if (gate_state_dir() / "main-red").is_dir() else nullcontext() as directory:
         pushed, push_failed = check_nightly_reds(send_nightly_red, "Nightly result check")
-        main_alerted, main_failed = alert_main_red_unassigned(directory) if directory is not None else (False, False)
-    alerted, alert_failed = check_nightly_reds(alert_nightly_unassigned, "Nightly assignment alert")
+        main_alerted, main_failed = alert_main_red_unassigned(directory, notices) if directory is not None else (False, False)
+    report = partial(alert_nightly_unassigned, owner_for_branch=owner_for_branch, notices=notices)
+    alerted, alert_failed = check_nightly_reds(report, "Nightly assignment alert")
     print("done" if pushed or main_alerted or alerted else "unchanged")
     return int(push_failed or main_failed or alert_failed)
 
@@ -4209,7 +4218,7 @@ def assign_main_red(row: staff.StaffRow, identity: str) -> int:
     return 0
 
 
-def alert_main_red_unassigned(directory: Path) -> tuple[bool, bool]:
+def alert_main_red_unassigned(directory: Path, notices: showrunners.NoticeBatch) -> tuple[bool, bool]:
     """Tell the team once in each assignment window that an open main red result has no assigned fix."""
     changed = failed = False
     window = timedelta(minutes=conf.read("gate").whole("nightly_assign_minutes"))
@@ -4223,11 +4232,12 @@ def alert_main_red_unassigned(directory: Path) -> tuple[bool, bool]:
                     or now - since < window):
                 continue
             minutes = int((now - datetime.fromisoformat(result.finished)).total_seconds() // 60)
-            outcome = showrunners.tell(result.team, f"main-red-unassigned:{result.id}",
+            outcome = notices.tell(result.team, f"main-red-unassigned:{result.id}",
                 f"Test module {result.module} is red on main since commit {result.commit[:10]}"
                 + f" and has no assigned fix after {minutes} minutes."
                 + f" Assign the fix: gate.py nightly-assigned --result {result.id} --unit UNIT.", sender="gate")
-            print(f"Main red assignment alert: {outcome}", flush=True)
+            if outcome is not None:
+                print(f"Main red assignment alert: {outcome}", flush=True)
             if outcome == f"told {result.team}":
                 save_main_red(directory, replace(result, alerted=NightlyAlertSent(now.isoformat())))
                 changed = True
@@ -5222,10 +5232,15 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
                 repo, type_dirs, module_time_limit_s, source=source, full=full, mode=mode,
                 machine=parent, selected=NO_TEST_MODULES if types_only else ALL_MODULES))
         case "natedev" | NoGateAssignment():
-            if imports:
-                return run_named_modules(repo, named, mode, imports=imports)
-            if named:
-                return run_named_modules(repo, named, mode)
+            if named or imports:
+                # The gate chose natedev for this run, so the named modules do not ask the queue again.
+                token = GATE_CHOSE_NATEDEV.set(True)
+                try:
+                    if imports:
+                        return run_named_modules(repo, named, mode, imports=imports)
+                    return run_named_modules(repo, named, mode)
+                finally:
+                    GATE_CHOSE_NATEDEV.reset(token)
             # A gate assigned to natedev checks its checkout at the end, like every other gate.
             return run_routed(lambda _routed, _dirty: run_local_subset((), type_dirs) if types_only
                               else run_local(type_dirs))
@@ -5314,13 +5329,13 @@ def time_limit_notice(run: GateRun, output: str) -> str:
 
 
 def tell_time_limit(owner: str, repo: Path, run: GateRun) -> None:
-    """Use the failed gate owner message path for a stopped run."""
+    """Report a stopped run to its owner."""
     from scripts.message import send_budget, session_send
 
     if not switch.allowed(GATE_TIME_ALERT):
         return
     try:
-        # The text goes on stdin: an argument has a size limit that a long report passes.
+        # Use stdin because a long report can exceed the argument size limit.
         sent = subprocess.run(session_send.send_argv("--to", owner, "--from", "gate",
                               "--key", f"gate-time-limit:{repo}", urgent=False),
                               input=time_limit_notice(run, gate_output_path()), capture_output=True, text=True,
@@ -5332,6 +5347,10 @@ def tell_time_limit(owner: str, repo: Path, run: GateRun) -> None:
         print(f"Gate time limit notice could not be sent: {error}", flush=True)
 
 
+# Set while a gate runs named modules on natedev by its own choice: a nested parent, a prepared copy or no targets.
+GATE_CHOSE_NATEDEV: ContextVar[bool] = ContextVar("gate_chose_natedev", default=False)
+
+
 def run_named_modules(repo: Path, names: Sequence[str], mode: SuiteMode, *,
                       local_grant: LocalGateAssignment | NoLocalGateGrant = NO_LOCAL_GATE_GRANT,
                       imports: tuple[str, ...] = ()) -> GateRun:
@@ -5340,6 +5359,10 @@ def run_named_modules(repo: Path, names: Sequence[str], mode: SuiteMode, *,
     The unit identity is not proof against a session that claims to be that unit.
     It is the same trust that the run limit exemption uses, and builds accepts it.
     """
+    if (isinstance(local_grant, NoLocalGateGrant) and not GATE_CHOSE_NATEDEV.get()
+            and "BUILDLOG_PLACEMENT_FILE" not in os.environ
+            and not isinstance(outer_reservation(match_cpu_pool=True), OuterReservation)):
+        return run_named_modules_in_queue_place(repo, names, mode)
     try:
         exempt_unit = admission_records.read_memory_config().policy.repository_runs.exempt_unit
     except conf.Unusable as error:
@@ -5357,6 +5380,23 @@ def run_named_modules(repo: Path, names: Sequence[str], mode: SuiteMode, *,
         return run_suites(repo, mode=mode, machine=machine, local_grant=local_grant, selected=selected, imports=imports)
     return run_suites(repo, mode=mode, machine=machine, local_grant=local_grant, selected=selected,
                       time_limit=gate_record.NoGateTimeLimit("named modules"))
+
+
+def named_modules_gate_step(repo: Path, names: Sequence[str], mode: SuiteMode) -> list[str]:
+    """Name the gate-step command that asks the queue for a place for the named modules (List 2754)."""
+    selection = "--affected" if mode is SuiteMode.TARGETED else "--tests-only"
+    modules = [word for name in names for word in ("--module", name)]
+    return [str(repo / "scripts/lib/py"), str(repo / "scripts/copies/copies.py"), "gate-step", "--repo", str(repo), "--",
+            "./scripts/lib/py", "scripts/production/gate.py", selection, "--repo", "{tree}", *modules]
+
+
+def run_named_modules_in_queue_place(repo: Path, names: Sequence[str], mode: SuiteMode) -> GateRun:
+    """Run named modules with no queue place where the queue puts them, through the one start path (List 2602)."""
+    started = time.monotonic()
+    returncode = subprocess.run(named_modules_gate_step(repo, names, mode), cwd=repo, check=False).returncode
+    job = GateJobResult("queue place", ", ".join(names), returncode, time.monotonic() - started,
+                        "" if returncode == 0 else f"copies.py gate-step exit={returncode}")
+    return GateRun((job,), job.seconds, 0.0, coverage=ModuleCoverage.SUBSET)
 
 
 def run_tests_only(args: GateArguments, mode: SuiteMode, target: GateTarget) -> int:

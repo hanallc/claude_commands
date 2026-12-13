@@ -97,6 +97,9 @@ On natedev, the queue must confirm the parent reservation and its current placem
 In an AWS or Mac Linux guest, `GATE_GUEST_PARENT_PID` names the parent gate.
 The nested gate requires the existing module launch proof for that exact parent process.
 An independent gate in a copy requests its own placement.
+A `gate.run_named_modules` call with no queue place and no parent reservation runs `copies.py gate-step` (List 2754).
+The queue then picks the machine, so a natedev lane of 0 does not hold the run.
+A gate that puts its named modules on natedev itself runs them there and does not ask again.
 `--promote-only` runs on natedev.
 Named module results supply no pass certificate.
 If the gate cannot verify a supplied assignment, it reports the reason and starts no runner.
@@ -923,9 +926,12 @@ The check processes due pushes before it alerts the production owner about unass
 The alert repeats once in each later deadline window until the fix is assigned.
 `nightly_assign_minutes=30` sets that window in `config/gate.conf`.
 The alert uses the key `gate-nightly-unassigned:<id>` and names the `nightly-assigned` command.
-A failed alert stays due, and the next check sends it again.
-The existing `scripts/maintenance/herdr_upkeep.py` job runs this check every 120 seconds.
-It checks results before it restores terminal sessions.
+The check discovers showrunners once when it has a due owner alert.
+It reuses each owner's address for main and nightly alerts in that pass.
+If an owner is unavailable or delivery fails, the other alerts for that owner stay due.
+The next check retries those alerts.
+The `scripts/maintenance/herdr_upkeep.py` job runs this check after the Herdr steps in each 120-second interval.
+The job still runs this check if a Herdr step raises an exception.
 Assignment and the check use the same file lock.
 If a push fails, the next check retries it while the result stays unassigned.
 Each result push uses need `note` and a separate key, `nightly-result:<id>`.
@@ -1175,7 +1181,7 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   `memory_stop_reruns` in `config/gate.conf` sets the reruns alone after a memory stop; the default is one.
   The gate reads this count at use. Memory stops do not count toward the eight ordinary failures that prevent reruns.
   Another memory stop after the last allowed rerun fails the gate and retains the reason.
-  Each stop sends sdlc a peer message with the gate, module, peak, limit, and next action.
+  Each stop sends the `gate-alerts` duty holder a message with the gate, module, peak, limit, and next action.
   A failed send prints one line and does not change the gate result.
   The gate record retains the key `cap_mib` for the governor value in MiB.
 - **Running job limit.** A module starts only when memory admits it and fewer than `max(1, (os.cpu_count() or 2) // 2)` jobs run: half the cores, with a minimum of one. The basedpyright job counts as one. `run_suites` accepts `max_running_jobs` for tests; there is no environment variable or command-line flag. The `Gate tests:` line names the limit once. On 2026-10-28, starting nearly all modules at once raised one-minute load from 71.6 to 339.7 and made every module 3–5 times slower.

@@ -60,11 +60,11 @@ from scripts.production.staff_test_support import (
     StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker, isolated_staff_file, private_publication_peer,
 )
 from scripts.agents import stop_resume
-from scripts.agents import remote, restart, stop_results
+from scripts.agents import remote, restart, stop_results, worker_lifecycle
 from scripts.agents.test_support import write_machine_config
 from scripts.accounts import pane_moves
 from scripts.message import codex_daemon, process_table, sessions
-from scripts.herdr import herdr, worker_panes
+from scripts.herdr import herdr, pane_launch, worker_panes
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.accounts import moves, worker_names
 from scripts.whoami import account, note_file
@@ -244,7 +244,7 @@ def accounts_reader_calls(source: str) -> dict[str, set[str]]:
     tree = ast.parse(source)
     configured_names = {"account_config"}
     for node in ast.walk(tree):
-        if (isinstance(node, ast.arg) and isinstance(node.annotation, ast.Attribute)
+        if (isinstance(node, ast.arg) and node.arg != "review_config" and isinstance(node.annotation, ast.Attribute)
                 and isinstance(node.annotation.value, ast.Name)
                 and node.annotation.value.id == "conf" and node.annotation.attr == "ConfigRead"):
             configured_names.add(node.arg)
@@ -340,6 +340,7 @@ class AccountsConfigurationTests(unittest.TestCase):
         self.assertEqual(readers["usage_stale_minutes"], {"whole", "words"})
         self.assertNotEqual(readers, accounts_reader_calls(source))
         self.assertNotIn("unrelated", accounts_reader_calls('other.words("unrelated")'))
+        self.assertNotIn("accounts_quota_warning_percent", accounts_reader_calls(source))
 
         original_read = Path.read_text
 
@@ -367,6 +368,8 @@ class AccountsConfigurationTests(unittest.TestCase):
 
 @final
 class LaunchWarningTests(unittest.TestCase):
+    holder = staff.StaffRow(staff.StaffId("launch-holder"), "producer", "holder", staff.StaffRoot(),
+                            current_session=staff.StaffId("launch-session"), duties=(staff.Duty.ACCOUNT_LAUNCH_WARNINGS,))
     warnings = (
         "herdr agents:w16:p6BC: pane is starting",
         "herdr agents:w16:p6BC tab w16:t4: pane evidence is unknown: agent argv is unavailable; row placement retained",
@@ -393,6 +396,27 @@ class LaunchWarningTests(unittest.TestCase):
         _ = self.enterContext(patch.object(accounts, "_launch_warning_record", return_value=self.record))
         _ = self.enterContext(patch.object(accounts, "_start_launch_warning_report", new=self.deliver))
         _ = self.enterContext(patch.object(accounts, "_send_launch_warning", new=self.send))
+        _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((self.holder,))))
+
+    def test_launch_warning_routes_to_the_duty_or_names_the_missing_duty(self) -> None:
+        duty = staff.Duty.ACCOUNT_LAUNCH_WARNINGS
+        fallback = replace(self.holder, id=staff.StaffId("launch-fallback"), name="fallback", duties=())
+        _ = write_config_fixture(self.record.parent / "console.conf", f"owner.default={fallback.id}\n")
+        report = accounts.LaunchWarningReport(accounts.LaunchWarningReportKey(
+            self.start.date().isoformat(), accounts.LaunchWarningKind.ROW_PANE_STARTING), "Example")
+        for holder in (self.holder, fallback):
+            with (self.subTest(duties=holder.duties),
+                  patch.dict(os.environ, {"CONF_DIR": str(self.record.parent)}),
+                  patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((holder,))),
+                  patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "SENT: fixture", "")) as send):
+                self.send_report(report)
+            argv = cast(list[str], send.call_args.args[0])
+            self.assertEqual(argv[argv.index("--to") + 1], f"staff:{holder.id}")
+            text = argv[argv.index("--text") + 1]
+            if holder.duties:
+                self.assertEqual(text, "Example")
+            else:
+                self.assertEqual(text, f"No staff row holds {duty}; run agents duty move {duty} --to STAFF.\nExample")
 
     def deliver(self, path: Path) -> None:
         self.assertEqual(path, self.record)
@@ -419,6 +443,97 @@ class LaunchWarningTests(unittest.TestCase):
     def test_launch_warning_kinds_never_appear_in_page_notes(self) -> None:
         self.assertEqual(self.read(self.start, *self.warnings), self.account_notes)
         self.assertEqual(self.read(self.start + timedelta(hours=23), *self.warnings), self.account_notes)
+
+    def read_worker_panes(self, *, failure: Literal["", "deadline", "process", "list"] = "",
+                          prior_warning: str = "") -> tuple[str, ...]:
+        parent = staff.StaffRow(staff.StaffId("parent"), "unit", "parent", staff.StaffRoot(),
+                                current_session=staff.StaffId("parent-session"), unit_type=staff.UnitDetails("direct"))
+        worker = staff.StaffRow(staff.StaffId("worker"), "worker", "worker", staff.ReportsTo(parent.id),
+                                current_session=staff.StaffId("worker-session"))
+        membership = staff.StaffSnapshot((parent, worker))
+        account_reader = cast(accounts.AccountPaneReader, cast(object, import_module("scripts.herdr.worker_panes")))
+        reading = accounts.StatusReading((), self.account_notes, (), timezone.utc, self.start)
+        now = 100.0
+
+        def program(argv: list[str], timeout: float = 10.0) -> subprocess.CompletedProcess[str]:
+            nonlocal now
+            data: dict[str, object]
+            if argv[3:5] == ["pane", "list"]:
+                if failure == "list":
+                    now += timeout
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                data = {"panes": [{"pane_id": "w16:p6BC", "tab_id": "w16:t4", "workspace_id": "w16"}]}
+            elif argv[3:5] == ["pane", "process-info"]:
+                if failure == "process":
+                    now += timeout
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                data = {"process_info": {"shell_pid": 2, "foreground_process_group_id": 2,
+                                        "foreground_processes": []}}
+            else:
+                self.assertEqual(argv[3:5], ["agent", "list"])
+                data = {"agents": []}
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": data}), "")
+
+        def emit(*_args: object, **_options: object) -> accounts.StatusReading:
+            if prior_warning:
+                print(prior_warning, file=sys.stderr)
+            if failure == "deadline":
+                listing = herdr.Herdr.panes
+
+                def read_panes(client: herdr.Herdr) -> list[herdr.PaneIdentity]:
+                    nonlocal now
+                    panes = listing(client)
+                    now = 102.625
+                    return panes
+
+                with (worker_lifecycle.operation_deadline(deadline=102.5),
+                      patch.object(herdr.Herdr, "panes", new=read_panes)):
+                    _ = accounts._observe_worker_panes(account_reader, [parent], membership)  # pyright: ignore[reportPrivateUsage]
+            else:
+                _ = accounts._observe_worker_panes(account_reader, [parent], membership)  # pyright: ignore[reportPrivateUsage]
+            return reading
+
+        with (patch.object(accounts, "_read_status", new=emit),
+              patch.object(accounts, "_with_upcoming_moves", return_value=reading),
+              patch.object(accounts, "_launch_warning_now", return_value=self.start),
+              patch.object(time, "monotonic", side_effect=lambda: now),
+              patch.object(herdr, "shared_session", return_value="agents"),
+              patch.object(herdr, "herdr_binary", return_value="fixture-herdr"),
+              patch.object(herdr, "run_program", new=program),
+              patch.object(pane_launch, "record_directory", return_value=self.record.parent)):
+            return accounts.read_status(source=accounts.StoredUsageOnly(), account_config=self.config).notes
+
+    def test_expired_pane_scan_keeps_its_time_limit_and_elapsed_time(self) -> None:
+        with patch.object(accounts, "_start_launch_warning_report"):
+            self.assertEqual(self.read_worker_panes(failure="deadline", prior_warning=self.warnings[1]), self.account_notes)
+        _ = self.read(self.start + timedelta(seconds=1))
+
+        reason = "The Herdr pane scan reached its time limit of 2.500 s. Elapsed scan time was 2.625 s."
+        self.assertIn(reason, self.record.read_text())
+        report, = self.reports
+        self.assertIn(reason, report.text)
+
+    def test_pane_query_timeout_keeps_the_query_limit(self) -> None:
+        self.assertEqual(self.read_worker_panes(failure="process"), self.account_notes)
+        report, = self.reports
+        self.assertIn("A Herdr pane process query reached its time limit of 10.000 s. "
+                      + "Elapsed scan time was 10.000 s.", report.text)
+
+    def test_pane_list_timeout_keeps_the_report_and_the_page_warning(self) -> None:
+        notes = self.read_worker_panes(failure="list")
+        self.assertIn("anomaly: worker: herdr pane list: no answer after 10 s", notes[-1])
+        report, = self.reports
+        self.assertIn("The Herdr pane list query reached its time limit of 10.000 s. "
+                      + "Elapsed scan time was 10.000 s.", report.text)
+
+    def test_good_pane_scan_adds_no_timeout_reason(self) -> None:
+        self.assertEqual(self.read_worker_panes(), self.account_notes)
+        self.assertEqual(self.reports, [])
+        self.assertEqual(self.read_worker_panes(prior_warning=self.warnings[1]), self.account_notes)
+        report, = self.reports
+        self.assertEqual(report.key.kind, accounts.LaunchWarningKind.ROW_PANE_EVIDENCE_UNKNOWN)
+        self.assertNotIn("time limit", report.text)
+        self.assertIn('"reason": "agent argv is unavailable"', self.record.read_text())
 
     def test_each_read_counts_a_kind_once_and_the_next_day_resets_counts(self) -> None:
         first, unrelated = self.warnings[:2]
@@ -461,12 +576,12 @@ class LaunchWarningTests(unittest.TestCase):
             "2026-11-25", accounts.LaunchWarningKind.ROW_PANE_STARTING, legacy=True))
         self.assertNotIn("CODEX_PANE_STARTING", self.record.read_text())
 
-    def test_brain_gets_the_first_line_of_each_kind_per_utc_day(self) -> None:
+    def test_report_keeps_the_first_line_of_each_kind_per_utc_day(self) -> None:
         other = self.warnings[0].replace("p6BC", "p6BD")
         _ = self.read(self.start, *self.warnings, other)
         self.assertEqual([report.key.kind for report in self.reports], list(accounts.LaunchWarningKind))
         self.assertEqual(self.reports[0].text,
-            "accounts to brain: bug to track (Accounts page launch warning, item 483): "
+            "Track this Accounts page launch warning (item 483): "
             + f"row pane starting seen; example: {self.warnings[0]}; first seen 2026-11-26 15:56:00 PST. "
             + "Observed in 1 status read. The page shows no launch warning. "
             + "The record ~/.local/state/accounts/launch_warnings.json "
@@ -565,20 +680,20 @@ class LaunchWarningTests(unittest.TestCase):
         report, = self.reports
         self.assertEqual(report.key.kind, accounts.LaunchWarningKind.ROW_PANE_EVIDENCE_UNKNOWN)
         self.assertIn("first seen 9999-12-31 16:00:00 HKT.", report.text)
-        self.assertIn("could not report to brain", errors.getvalue())
+        self.assertIn("could not send report", errors.getvalue())
         record = cast(dict[str, object], json.loads(self.record.read_text()))
         legacy = cast(dict[str, dict[str, dict[str, object]]], record["legacy"])
         warnings = legacy["9999-12-31"]
         self.assertIs(warnings["ROW_PANE_STARTING"]["reported"], False)
         self.assertIs(warnings["ROW_PANE_EVIDENCE_UNKNOWN"]["reported"], True)
 
-    def test_failed_brain_report_retries_on_the_next_read(self) -> None:
+    def test_failed_launch_warning_report_retries_on_the_next_read(self) -> None:
         line = self.warnings[1]
         self.fail_report = True
         with redirect_stderr(io.StringIO()) as errors:
             self.assertEqual(self.read(self.start, line), self.account_notes)
         self.assertEqual(errors.getvalue().splitlines(),
-                         ["accounts: launch warnings: could not report to brain: fixture offline second line"])
+                         ["accounts: launch warnings: could not send report: fixture offline second line"])
         self.fail_report = False
         _ = self.read(self.start + timedelta(seconds=1), line.replace("p6BC", "p6BD"))
         _ = self.read(self.start + timedelta(seconds=2), line)
@@ -669,7 +784,7 @@ class LaunchWarningTests(unittest.TestCase):
               patch.object(accounts, "_send_launch_warning", new=self.send_report),
               patch.object(subprocess, "run", return_value=rejected)):
             self.assertEqual(self.read(self.start, self.warnings[1]), self.account_notes)
-        self.assertEqual(errors.getvalue(), "accounts: launch warnings: could not report to brain: "
+        self.assertEqual(errors.getvalue(), "accounts: launch warnings: could not send report: "
                          + "stderr: fixture error stdout: fixture output\n")
 
     def test_a_corrupt_record_moves_aside_and_reports_resume(self) -> None:
@@ -13207,6 +13322,18 @@ class PickerTests(unittest.TestCase):
 
 @final
 class StoredWeeklyQuotaTests(unittest.TestCase):
+    def test_weekly_tone_uses_configured_boundaries_and_keeps_unavailable_values_neutral(self) -> None:
+        configuration = Path(self.enterContext(tempfile.TemporaryDirectory())) / "review_links.conf"
+        _ = write_config_fixture(configuration,
+                                 "accounts_quota_warning_percent=30\naccounts_quota_urgent_percent=7\n")
+        thresholds = accounts.quota_tone_thresholds(conf.read(configuration))
+        self.assertEqual([accounts.weekly_left_tone(left, thresholds) for left in (6.9, 7, 30, 30.5, 31)],
+                         ["error", "warning", "warning", "warning", "success"])
+        _ = write_config_fixture(configuration, "accounts_quota_warning_percent=7\n")
+        unavailable = accounts.quota_tone_thresholds(conf.read(configuration))
+        self.assertIsInstance(unavailable, conf.UnavailableValue)
+        self.assertEqual(accounts.weekly_left_tone(6.9, unavailable), "default")
+
     def test_quota_lookup_reads_both_tools_and_skips_an_ended_window(self) -> None:
         now = datetime(2026, 11, 18, tzinfo=timezone.utc)
         reset = now + timedelta(days=1)

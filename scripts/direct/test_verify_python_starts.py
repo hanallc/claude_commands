@@ -71,12 +71,12 @@ class VerifyPythonStartsTests(VerifyLintCacheFixture):
         self.assertNotIn("copies.py", counts, rows)
         # The trace counts interpreter starts, not calls inside the helper.
         self.assertEqual(counts["tree_watch.py"], 2, rows)
-        self.assertEqual(counts["memory_kill.py"], 1, rows)
+        self.assertEqual(counts["memory_kill.py"], 0, rows)
         self.assertEqual(counts["step_context.py"], 0, rows)
         # The live helper serves context and folder calls without new interpreters.
         self.assertEqual(counts["build_folders.py"], 0, rows)
-        # The dev features read also runs in the helper, so no inline Python starts for it.
-        self.assertEqual(len(rows), 6, counts)
+        # Count 6 starts plus 1 per local step. Subtract 1 for memory_kill.py in the restarted helper.
+        self.assertEqual(len(rows), 12, counts)
         # The per-run helper reads the dev features; no Python process of its own starts.
         calls = [line.split("\t") for line in Path(str(trace) + ".calls").read_text().splitlines()]
         in_helper = Counter(call[0] for call in calls)

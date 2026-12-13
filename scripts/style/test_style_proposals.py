@@ -48,7 +48,10 @@ from scripts.production.issues import Issue, frontmatter, open_issues
 from scripts.style.ledger_test_support import style_staff_fixture, style_unit_id
 from scripts.style.style_proposals import FilingResult, proposal_command, renumber as renumber_issues
 from scripts.production.staff_test_support import isolated_staff_file, recorded_unit, fixture_member, fixture_runtime_id
-from scripts.production import record_store, staff, unit_names
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
+from scripts.production import record_store, staff, the_list, unit_names
+from scripts.review_links import decision_items, review_items
+from scripts.review_links.decision_items import file_proposal
 
 from scripts.style.style_reader_test_support import python_reader
 
@@ -156,6 +159,7 @@ class StyleProposalsTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(style_rules, "NATE_STYLE_DIR", self.catalog.parent))
         self.tip = self.template_tip
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
+        _ = self.enterContext(mock.patch("scripts.review_links.decision_items.file_proposal"))
         self.calls = []
         _ = self.enterContext(mock.patch.object(style_proposals, "proposal_command", side_effect=self.issue_command))
         _ = self.enterContext(mock.patch.object(style_proposals, "renumber"))
@@ -398,6 +402,58 @@ class StyleProposalsTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(style_proposals.file_proposals(ledger, current, "parent").filed, ())
             self.assertEqual(frontmatter(issue)["style_count"], ["2"])
+
+    def configure_list_keeper(self) -> staff.StaffRow:
+        configuration = self.root / "list-config"
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, config_environment(configuration))))
+        keeper = fixture_member("producer", name="morty")
+        _ = write_config_fixture(configuration / "console.conf", f"page.list.owner={keeper.id}\n")
+        return keeper
+
+    def test_style_retry_files_the_missing_list_report_before_the_finding(self) -> None:
+        keeper = self.configure_list_keeper()
+        with (self.ledger() as ledger,
+              mock.patch.object(decision_items, "file_proposal", new=file_proposal),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
+            finding = self.hold(ledger)
+            with mock.patch.object(the_list, "file_report", side_effect=OSError("The List save failed.")):
+                first = style_proposals.file_proposals(ledger, self.proposals, "parent")
+            self.assertFalse(first.filed)
+            self.assertEqual(len(first.skipped), 1)
+            issue, = self.proposals.glob("*.md")
+            self.assertFalse(the_list.records(keeper.id))
+            self.assertFalse(ledger.proposal_findings(issue))
+
+            self.assertEqual(self.file(ledger), (issue,))
+            self.assertEqual(self.file(ledger), ())
+            self.assertEqual(list(self.proposals.glob("*.md")), [issue])
+            filed, = ledger.proposal_findings(issue)
+            self.assertEqual(filed.finding_id, finding.finding_id)
+            item, = the_list.records(keeper.id)
+            assert isinstance(item.report, the_list.ListReport)
+            self.assertEqual((item.report.kind, item.report.evidence_key),
+                             (the_list.ReportKind.PROPOSAL, review_items.proposal_record_key(issue)))
+
+    def test_style_filing_reopens_the_proposal_and_keeps_the_list_row_open(self) -> None:
+        keeper = self.configure_list_keeper()
+        with (self.ledger() as ledger,
+              mock.patch.object(decision_items, "file_proposal", new=file_proposal)):
+            first = self.hold(ledger)
+            issue = self.approved_decision(ledger, first)
+            self.built_before_the_check(ledger, first)
+            self.issue_command("close", str(issue), "--reason", "built in 1")
+            self.assertEqual(frontmatter(issue)["status"], ["closed"])
+            item, = the_list.records(keeper.id)
+            self.assertIs(item.state, the_list.ItemState.NEW)
+
+            later = self.hold(ledger, line=2)
+            self.assertEqual(self.file(ledger), (issue,))
+            self.assertEqual(frontmatter(issue)["status"], ["open"])
+            filed = next(finding for finding in ledger.proposal_findings(issue) if finding.finding_id == later.finding_id)
+            self.assertEqual(filed.state, style_ledger.Filed(issue))
+            saved, = the_list.records(keeper.id, include_closed=True)
+            self.assertEqual(saved.id, item.id)
+            self.assertIs(saved.state, the_list.ItemState.NEW)
 
     def test_f080_style_create_files_for_the_standing_production(self) -> None:
         with self.ledger() as ledger:
@@ -951,6 +1007,34 @@ class StyleProposalsTests(unittest.TestCase):
                 results.append(({path.name: path.read_bytes() for path in self.proposals.glob("*.md")}, states))
         self.assertEqual(len(tuple(name for name in results[0][0] if name.startswith("style "))), 2)
         self.assertEqual(results[1], results[0])
+
+    def test_migration_repairs_a_missing_list_report_before_moving_findings(self) -> None:
+        keeper = self.configure_list_keeper()
+        with (self.ledger() as ledger,
+              mock.patch.object(decision_items, "file_proposal", new=file_proposal),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
+            finding = self.hold(ledger)
+            old = self.legacy_issue(ledger, "old", finding)
+            with mock.patch.object(the_list, "file_report", side_effect=OSError("The List save failed.")):
+                with self.assertRaises(style_ledger.LedgerError):
+                    style_proposals.migrate(ledger, self.proposals, "parent")
+            decision, = self.proposals.glob("style *.md")
+            self.assertEqual(frontmatter(old)["status"], ["open"])
+            self.assertEqual(ledger.proposal_findings(old)[0].state, style_ledger.Filed(old))
+            self.assertFalse(the_list.records(keeper.id, include_closed=True))
+
+            style_proposals.migrate(ledger, self.proposals, "parent")
+            style_proposals.migrate(ledger, self.proposals, "parent")
+            self.assertEqual(list(self.proposals.glob("style *.md")), [decision])
+            self.assertEqual(frontmatter(old)["status"], ["closed"])
+            moved, = ledger.proposal_findings(decision)
+            self.assertEqual((moved.finding_id, moved.state), (finding.finding_id, style_ledger.Filed(decision)))
+            items = the_list.records(keeper.id, include_closed=True)
+            self.assertEqual(len(items), 1)
+            item, = items
+            assert isinstance(item.report, the_list.ListReport)
+            self.assertEqual((item.report.kind, item.report.evidence_key),
+                             (the_list.ReportKind.PROPOSAL, review_items.proposal_record_key(decision)))
 
     def test_migration_waives_moved_findings_with_the_words_of_a_declined_decision(self) -> None:
         with self.ledger() as ledger:
