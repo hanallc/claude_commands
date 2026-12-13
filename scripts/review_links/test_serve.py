@@ -88,7 +88,7 @@ from scripts.review_links import (
 )
 from scripts.review_links import (
     accounts_page, alerts_page, answer_sources, change_browser, change_page, console, for_you, image_store, images, investigations_page, list_page, new_item,
-    placement_disk, review_actions, review_events, review_later, review_page, review_items, review_save_bug, send_hold, serve,
+    placement_disk, refusal_answer_index, review_actions, review_events, review_later, review_page, review_items, review_save_bug, send_hold, serve,
     settings_page, studio_page, test_review_page,
 )
 from scripts.lib import atomic_file, conf, file_lock, models_registry, process_group, process_start, scratch, session_folder, user_zone
@@ -16065,6 +16065,79 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body), {"available": False, "partial": True, "other_count": 1,
                                            "rebuild_machines": ["mac"], "rebuild_reasons": reasons})
+
+    def test_for_you_routes_read_refusal_status_without_opening_deliveries(self) -> None:
+        self.check_for_you_refusal_answer_reads(legacy=False)
+
+    def test_for_you_routes_retain_legacy_refusal_answer_delivery(self) -> None:
+        self.check_for_you_refusal_answer_reads(legacy=True)
+
+    def check_for_you_refusal_answer_reads(self, *, legacy: bool) -> None:
+        case = self.review_fixture()
+        question = case.file_refusal(case.fixture.unit)
+        update_registration.write_question_record(
+            replace(question, status="closed", item={**question.item, "closed_by": "nate"}))
+        attempt = "a" * 32
+        row = f"{question.path.stem}/Studio/{attempt}"
+        saved: change_page.StoredUserAnswer = {
+            "saved": True, "source": str(question.path), "production": str(question.path.parent),
+            "owner": question.owner, "question": "Move the file?", "answer": "Move it", "message": "Move it",
+            "kind": "answer", "studio_delivery": True, "studio_delivery_row": row,
+        }
+        page = change_page.UserQuestionPage(question.path, question.path.parent, (row,), "", saved)
+        status = case.status
+        intent = change_page.DeliveryIntent(attempt, "verdict")
+        slots = change_page.DeliverySlots(change_page.NoDelivery(), intent)
+        delivery = change_page.MessageDelivery(page, row, (), "Move it", attempt)
+        with status.locked():
+            if legacy:
+                fields = {"user_answer": saved, "verdict": {"attempt": attempt, "state": "pending"}}
+                _ = status.path(page, row).write_text(json.dumps(fields))
+                refusal_answer_index.upgrade(status.root)
+            else:
+                status.write_slots(page, row, slots)
+        large = case.root / (change_page.DELIVERY_PREFIX + "unrelated")
+        _ = large.write_text(json.dumps({"history": "x" * 100_000}))
+
+        read_text = Path.read_text
+        delivery_reads: list[str] = []
+
+        def read_file(path: Path, encoding: str | None = None, errors: str | None = None,
+                      newline: str | None = None) -> str:
+            if path.parent == case.root and path.name.startswith(change_page.DELIVERY_PREFIX):
+                delivery_reads.append(path.name)
+            return read_text(path, encoding=encoding, errors=errors, newline=newline)
+
+        def check_routes(message: bytes, count: int) -> None:
+            for route in (for_you_page.PAGE_PATH, "/console/for-you.json?view=console",
+                          "/console/for-you.json?view=count"):
+                with self.subTest(route=route, count=count):
+                    delivery_reads.clear()
+                    reply = self.request(route)
+                    self.assertEqual(reply.status, 200, reply.body[-1000:])
+                    if route == for_you_page.PAGE_PATH:
+                        self.assertIn(message, reply.body)
+                    else:
+                        self.assertEqual(json.loads(reply.body)["count"], count)
+                    self.assertEqual(delivery_reads, [])
+
+        rebuild = rebuild_row.RebuildAnswer((), False, needs=())
+        with (patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(case.root)}),
+              patch.object(self.server, "delivery_status", status),
+              patch.object(rebuild_row, "read", return_value=rebuild),
+              patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(Path, "read_text", autospec=True, side_effect=read_file)):
+            check_routes(b"Sending answer.", 1)
+            with status.locked():
+                status.record_result_locked(
+                    delivery, change_page.FailedDelivery(attempt, question.path, row, "The owner is offline."))
+            check_routes(b"Answer saved. Delivery failed: The owner is offline.", 1)
+            with status.locked():
+                if legacy:
+                    status.clear_locked(page, row, slots, "verdict")
+                else:
+                    status.finish_intent_locked(delivery, slots, intent)
+            check_routes(b'data-count="0"', 0)
 
     def test_for_you_routes_keep_action_count_when_the_observed_needs_lock_path_is_invalid(self) -> None:
         _ = write_config_fixture(conf.path("statusline"), "rebuild.cache=/\n")

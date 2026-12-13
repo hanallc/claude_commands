@@ -62,7 +62,7 @@ from scripts.feature_log import feature_log
 from scripts.review_links.question_path import AnswerTime, NO_ANSWER_TIME, answer_log_id
 from scripts.review_links.console_paths import CONSOLE_FOLDER as CONSOLE_FOLDER
 from scripts.review_links import (console_theme, delivery_stops, image_store, new_item_dialog, page_frame, picture_links,
-                                  question_record, review_events, reply_tokens, review_link, staff_names)
+                                  question_record, refusal_answer_index, review_events, reply_tokens, review_link, staff_names)
 from scripts.review_links.question_record import AnswerRefused as AnswerRefused
 from scripts.review_links.review_keys import REVIEW_DELIVERY_KEY_PREFIX as REVIEW_DELIVERY_KEY_PREFIX
 from scripts.review_links.review_keys import review_delivery_key as review_delivery_key
@@ -516,6 +516,11 @@ class SavedVerdictDelivery(NoMessageDelivery):
 
 def studio_review_delivery(page: ReviewPage) -> bool:
     return isinstance(page, UserQuestionPage) and bool(page.saved.get("studio_delivery") or page.saved.get("studio_answer"))
+
+
+def _is_studio_refusal_answer(page: UserQuestionPage, row: str) -> bool:
+    return (page.saved.get("kind") == "answer" and page.saved.get("studio_delivery_row") == row
+            and page.review_list.match(refusal_answer_index.SOURCE_PATTERN))
 
 
 @dataclass(frozen=True)
@@ -1432,6 +1437,16 @@ class DeliveryStatus:
     def path(self, page: ReviewPage, row: str) -> Path:
         return change_routing.delivery_path(self.root, page.review_list, row)
 
+    def discard_studio_delivery(self, page: ReviewPage, row: str) -> None:
+        path = self.path(page, row)
+        path.unlink(missing_ok=True)
+        if isinstance(page, UserQuestionPage) and _is_studio_refusal_answer(page, row):
+            try:
+                atomic_file.sync_folder(path.parent)
+                refusal_answer_index.discard(path, page.review_list)
+            except OSError as error:
+                print(f"review-links refusal answer index {row}: {error}", file=sys.stderr)
+
     def previous_submission_source(self, request: str, current: Path) -> Path:
         """Find a delivery saved before moves retained their original paths."""
         for path in self.read_view().paths:
@@ -1875,6 +1890,10 @@ class DeliveryStatus:
         if saved_question is not None and isinstance(question, (OpenFeedback, CompletedFeedback)):
             saved_question["kind"] = "feedback"
         path = self.path(page, row)
+        refusal_answer = isinstance(page, UserQuestionPage) and _is_studio_refusal_answer(page, row)
+        if refusal_answer and isinstance(slots.verdict, DeliveryIntent):
+            refusal_answer_index.publish(path, page.review_list,
+                                         refusal_answer_index.PendingRefusalAnswer(row, slots.verdict.attempt))
         if fields and re.fullmatch(r"C\d+", row):
             saved_metadata = {} if new_handoff else saved_delivery_metadata(path)
             if new_handoff:
@@ -1894,7 +1913,10 @@ class DeliveryStatus:
                         fields["answered_by"] = saved_by
         published = False
         try:
-            if fields:
+            if refusal_answer and not isinstance(slots.verdict, DeliveryIntent):
+                # The unique answer file exists only while its verdict needs delivery.
+                self.discard_studio_delivery(page, row)
+            elif fields:
                 resume = (change_review.clear_change_later(page.review_list, row)
                           if new_handoff and "handed_at" in fields else nullcontext())
                 with resume:
@@ -1966,7 +1988,7 @@ class DeliveryStatus:
     def finish_intent_locked(self, delivery: MessageDelivery, slots: DeliverySlots, intent: DeliveryIntent) -> None:
         page, row = delivery.page, delivery.row
         if isinstance(page, UserQuestionPage) and page.saved.get("studio_delivery_row") == row:
-            self.path(page, row).unlink(missing_ok=True)
+            self.discard_studio_delivery(page, row)
             self.remove_save_receipt(page, row, intent)
             return
         if intent.kind == "validation":
