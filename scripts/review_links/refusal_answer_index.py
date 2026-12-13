@@ -49,6 +49,7 @@ def upgrade(root: Path) -> None:
     complete = root / FOLDER / "complete"
     if complete.is_file():
         return
+    # New writes publish their own entries. A concurrent finish can leave an ignored entry.
     for path in root.glob(change_routing.DELIVERY_PREFIX + "*"):
         try:
             fields = delivery_state.read_fields(path)

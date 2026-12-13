@@ -5973,8 +5973,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             except (OSError, ValueError) as error:
                 print(f"review-links move recovery: {error}", file=sys.stderr)
             try:
-                with self.delivery_status.locked():
-                    refusal_answer_index.upgrade(self.root)
+                refusal_answer_index.upgrade(self.root)
             except (OSError, ValueError) as error:
                 print(f"review-links refusal answer index: {error}", file=sys.stderr)
         self.accounts_cache: AccountsPageCache = AccountsPageCache()
