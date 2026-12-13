@@ -5071,10 +5071,12 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         proposal = ledger.gate_booking(cloud_gate.settings(), 'replacement', int(self.now), int(self.now) + 1200)
         reason = 'Cost files changed during the spending check'
         recheck = self.book.recheck_gate_booking
+        checked_tokens: list[str] = []
 
         def conflict(settings_path: Path, booking_attempt: str, now: int) -> str:
             booking = self.book.read_gate_booking(booking_attempt)
             assert booking is not None
+            checked_tokens.append(booking.client_token)
             if not booking.client_token:
                 return recheck(settings_path, booking_attempt, now)
             self.assertEqual(booking.client_token, attempt + '-0')
@@ -5084,11 +5086,11 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.advance(1)
             raise ledger.SpendingInputsChanged(reason)
 
-        with mock.patch.object(self.book, 'recheck_gate_booking', side_effect=conflict) as check:
+        with mock.patch.object(self.book, 'recheck_gate_booking', side_effect=conflict):
             self.assertEqual(worker.execute(self.folder, self.request, self.deployment),
                              {'status': 'fallback', 'reason': reason})
 
-        self.assertEqual(check.call_count, 2)
+        self.assertEqual(checked_tokens, ['', attempt + '-0', attempt + '-0'])
         self.assertFalse(self.fake.launches)
         self.assertNotIn('arguments', cloud_gate.read(self.folder / 'launch.json'))
         self.assertEqual(self.book.read_open_gate_evidence().gate_reservations, [])
